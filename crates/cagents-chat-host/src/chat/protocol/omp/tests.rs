@@ -7831,6 +7831,8 @@ struct SavedSession {
     directory: tempfile::TempDir,
     leaf: Option<String>,
     entries: usize,
+    /// Where the launch keeps OMP's data, when it says.
+    data: Option<std::path::PathBuf>,
 }
 
 impl SavedSession {
@@ -7839,6 +7841,7 @@ impl SavedSession {
             directory: tempfile::tempdir().unwrap(),
             leaf: None,
             entries: 0,
+            data: None,
         };
         std::fs::create_dir_all(session.path().parent().unwrap()).unwrap();
         std::fs::create_dir(session.blobs()).unwrap();
@@ -7886,8 +7889,15 @@ impl SavedSession {
     }
 
     fn compaction(&mut self, at: i64) -> Value {
+        self.compaction_with(at, json!({}))
+    }
+
+    /// A compaction that also says what is in `fields`.
+    fn compaction_with(&mut self, at: i64, mut fields: Value) -> Value {
         let summary = format!("Summary at {at}");
-        self.entry(at, json!({"type":"compaction","summary":summary}));
+        fields["type"] = "compaction".into();
+        fields["summary"] = summary.clone().into();
+        self.entry(at, fields);
         json!({"role":"compactionSummary","timestamp":at,"summary":summary})
     }
 
@@ -7896,6 +7906,7 @@ impl SavedSession {
         let mut adapter = Omp {
             session_id: Some(SAVED_SESSION.into()),
             session_file: Some(self.path()),
+            data_root: self.data.clone(),
             ..Default::default()
         };
         let request = adapter.history_page(None);
@@ -7931,14 +7942,14 @@ impl Reopened {
     fn answer(&mut self) -> (Step, usize) {
         let asked = self.adapter.command(Command::LoadEarlier).unwrap();
         assert_eq!(asked.events, [Event::HistoryLoading(true)]);
-        for reads in 1.. {
+        for reads in 1..=100 {
             assert!(self.adapter.metadata_wake().unwrap().at <= Instant::now());
             if let Some(step) = self.adapter.refresh_metadata() {
                 assert!(self.adapter.metadata_wake().is_none());
                 return (step, reads);
             }
         }
-        unreachable!()
+        panic!("no answer after 100 reads");
     }
 
     /// The items of the next earlier page, and whether any come before it.
@@ -7999,7 +8010,7 @@ fn a_compacted_conversation_pages_back_to_its_first_message() {
     for number in 1..=250 {
         session.message(&numbered(number));
     }
-    let mut context = vec![session.compaction(1000)];
+    let mut context = vec![session.compaction_with(1000, json!({"firstKeptEntryId":"entry-241"}))];
     session.message(&numbered(1001));
     context.extend((241..=250).chain([1001]).map(numbered));
 
@@ -8206,7 +8217,7 @@ fn earlier_pictures_come_from_the_blob_store() {
         "data:image/png;base64,{}",
         STANDARD.encode(b"made up pixels")
     );
-    let gone = (String::new(), "Picture no longer saved");
+    let gone = (String::new(), "Picture not found");
     assert_eq!(
         pictures,
         [(shown, ""), gone.clone(), gone.clone(), gone.clone(), gone]
@@ -8301,4 +8312,171 @@ fn an_entry_longer_than_a_slice_is_read() {
     assert_eq!(said(first), "Message 1");
     assert_eq!(said(middle).len(), long.len());
     assert_eq!(said(last), "Message 3");
+}
+
+/// OMP reopens a conversation without the kept messages that failed, so they
+/// are not what came before the ones it kept.
+#[test]
+fn what_omp_leaves_out_of_the_kept_messages_is_not_from_before_them() {
+    let kept_from = json!({"firstKeptEntryId":"entry-5"});
+    let kept_after = json!({"firstKeptEntryId":"","providerReplayThroughEntryId":"entry-4"});
+    // OMP finds nothing to keep here, or keeps it where it shows no messages.
+    let unknown = json!({"firstKeptEntryId":"gone"});
+    let replaced = json!({"firstKeptEntryId":"entry-5","preserveData":{
+        "openaiRemoteCompaction":{"provider":"made-up","replacementHistory":[]}}});
+    for (fields, keeps) in [
+        (kept_from, true),
+        (kept_after, true),
+        (unknown, false),
+        (replaced, false),
+    ] {
+        let mut session = SavedSession::new();
+        for number in 1..=5 {
+            session.message(&numbered(number));
+        }
+        session.message(
+            &json!({"role":"assistant","timestamp":6,"stopReason":"aborted",
+            "content":[{"type":"text","text":"Message 6"},
+                {"type":"toolCall","id":"cut","name":"bash","arguments":{"command":"make"}}]}),
+        );
+        session.message(
+            &json!({"role":"toolResult","timestamp":7,"toolCallId":"cut",
+            "toolName":"bash","content":[{"type":"text","text":"Aborted"}]}),
+        );
+        session.message(&numbered(9));
+        let mut context = vec![session.compaction_with(1000, fields.clone())];
+        if keeps {
+            context.extend([5, 9].map(numbered));
+        }
+
+        let mut reopened = session.reopen(&context);
+        let (items, has_earlier) = reopened.earlier();
+        assert!(!has_earlier, "{fields}");
+        let written: Vec<_> = items
+            .iter()
+            .filter(|item| matches!(item.content, ItemContent::Text { .. }))
+            .map(said)
+            .collect();
+        let expected = if keeps {
+            words(1..=4)
+        } else {
+            words([1, 2, 3, 4, 5, 6, 9])
+        };
+        assert_eq!(written, expected, "{fields}");
+        assert_eq!(
+            items.iter().any(|item| item.id == "tool:cut"),
+            !keeps,
+            "{fields}"
+        );
+    }
+}
+
+#[test]
+fn a_discarded_reply_leaves_no_branch_summary() {
+    let mut session = SavedSession::new();
+    session.message(&numbered(1));
+    session.entry(
+        2,
+        json!({"type":"branch_summary","fromId":"entry-1","summary":""}),
+    );
+    session.message(&numbered(3));
+    session.entry(
+        4,
+        json!({"type":"branch_summary","fromId":"entry-3","summary":"Another paint was tried"}),
+    );
+    session.message(&numbered(5));
+    let summary = session.compaction(1000);
+
+    let (items, _) = session.reopen(&[summary]).earlier();
+    assert_eq!(
+        items.iter().map(said).collect::<Vec<_>>(),
+        [
+            "Message 1",
+            "Message 3",
+            "Summary of the branch left behind: Another paint was tried",
+            "Message 5"
+        ]
+    );
+}
+
+/// OMP can write a compaction again right after it, in place of the first.
+#[test]
+fn a_compaction_written_again_is_shown_once() {
+    let snapped = |first_kept: &str, tokens: i64| json!({"method":"snapcompact","firstKeptEntryId":first_kept,"tokensBefore":tokens});
+    let mut session = SavedSession::new();
+    session.message(&numbered(1));
+    session.compaction_with(500, snapped("entry-1", 10));
+    session.compaction_with(510, snapped("entry-1", 10));
+    // This one had more to compact.
+    session.compaction_with(520, snapped("entry-1", 11));
+    session.message(&numbered(601));
+    session.compaction_with(990, snapped("", 20));
+    let summary = session.compaction_with(1000, snapped("", 20));
+
+    let mut reopened = session.reopen(&[summary]);
+    reopened.earlier();
+    assert_eq!(
+        reopened.shown(),
+        [
+            "Message 1",
+            "Context compacted: Summary at 510",
+            "Context compacted: Summary at 520",
+            "Message 601",
+            "Context compacted: Summary at 1000"
+        ]
+    );
+}
+
+#[test]
+fn a_reply_that_was_retried_is_shown_once() {
+    let mut session = SavedSession::new();
+    session.message(&numbered(1));
+    session.message(
+        &json!({"role":"assistant","timestamp":2,"stopReason":"error",
+        "retryRecovery":{"kind":"made-up"},"content":[
+            {"type":"text","text":"Mess"},
+            {"type":"toolCall","id":"cut","name":"bash","arguments":{"command":"make"}}]}),
+    );
+    session.message(
+        &json!({"role":"toolResult","timestamp":3,"toolCallId":"cut",
+        "toolName":"bash","content":[{"type":"text","text":"Aborted"}]}),
+    );
+    session.message(&numbered(4));
+    let summary = session.compaction(1000);
+
+    let (items, _) = session.reopen(&[summary]).earlier();
+    assert_eq!(items.iter().map(said).collect::<Vec<_>>(), words([1, 4]));
+}
+
+/// The sessions can be kept elsewhere than the rest of OMP's data.
+#[test]
+fn earlier_pictures_come_from_where_the_launch_keeps_its_data() {
+    let mut session = SavedSession::new();
+    std::fs::remove_dir(session.blobs()).unwrap();
+    let data = session.directory.path().join("data");
+    std::fs::create_dir_all(data.join("blobs")).unwrap();
+    let hash = "a".repeat(64);
+    std::fs::write(data.join("blobs").join(&hash), b"made up pixels").unwrap();
+    session.data = Some(data);
+    session.message(&json!({"role":"user","timestamp":1,"content":[
+        {"type":"image","mimeType":"image/png","data":format!("blob:sha256:{hash}")}]}));
+    let summary = session.compaction(1000);
+
+    let (items, _) = session.reopen(&[summary]).earlier();
+    let [
+        Item {
+            content: ItemContent::Image { path, .. },
+            ..
+        },
+    ] = items.as_slice()
+    else {
+        panic!("not a picture: {items:?}");
+    };
+    assert_eq!(
+        *path,
+        format!(
+            "data:image/png;base64,{}",
+            STANDARD.encode(b"made up pixels")
+        )
+    );
 }

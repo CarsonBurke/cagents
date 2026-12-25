@@ -45,14 +45,33 @@ struct Head {
     timestamp: Value,
 }
 
+/// The messages kept beside the compaction's summary. OMP pages them, but for
+/// those it leaves out, such as a reply that was stopped, so they are passed
+/// without a look at what each is.
+struct Kept {
+    /// The entry they start from, or the last one before them.
+    edge: String,
+    /// The edge is kept too.
+    from_edge: bool,
+    /// Where to read from after all when the edge is nowhere before the
+    /// compaction: OMP then keeps nothing.
+    end: u64,
+    parent: String,
+}
+
 pub(super) struct Earlier {
     file: File,
-    blobs: Option<PathBuf>,
+    /// The folders a picture may be in, the likelier first.
+    blobs: Vec<PathBuf>,
     /// Everything before this is unread.
     end: u64,
     window: u64,
     /// `None` once the conversation's first entry is read.
     next: Option<Next>,
+    /// Until what was kept is passed.
+    kept: Option<Kept>,
+    /// What [`snapped`] says of the entry read before this one.
+    newer: Option<[Value; 2]>,
     /// The page being read, newest first.
     page: Vec<Value>,
     bytes: usize,
@@ -66,8 +85,14 @@ pub(super) struct Earlier {
 
 impl Earlier {
     /// Opens the file at `path`, when it is `session`'s, to read what comes
-    /// before the compaction made at `compacted`.
-    pub(super) fn open(path: &Path, session: &str, compacted: i64) -> Option<Self> {
+    /// before the compaction made at `compacted`. The launch keeps OMP's
+    /// other data in `data`, when that is known.
+    pub(super) fn open(
+        path: &Path,
+        session: &str,
+        compacted: i64,
+        data: Option<&Path>,
+    ) -> Option<Self> {
         if !path.is_absolute() {
             return None;
         }
@@ -84,11 +109,18 @@ impl Earlier {
             .filter(|head| head.id.as_deref() == Some(session))?;
         Some(Self {
             file,
-            // `agent/sessions/PROJECT/SESSION.jsonl`, beside `agent/blobs`.
-            blobs: path.ancestors().nth(3).map(|agent| agent.join("blobs")),
+            // Unless told otherwise OMP keeps `sessions/PROJECT/SESSION.jsonl`
+            // beside `blobs`.
+            blobs: data
+                .into_iter()
+                .chain(path.ancestors().nth(3))
+                .map(|data| data.join("blobs"))
+                .collect(),
             end,
             window: SLICE,
             next: Some(Next::Compaction(compacted)),
+            kept: None,
+            newer: None,
             page: Vec::new(),
             bytes: 0,
             awaits_call: false,
@@ -100,7 +132,7 @@ impl Earlier {
     /// Reads one slice. `Some` once a page is ready, with whether anything
     /// comes before it. What `held` has is in the conversation already.
     pub(super) fn read(&mut self, held: &MessageKeys) -> Result<Option<bool>, String> {
-        if self.next.is_none() {
+        if self.next.is_none() && !self.keeps_nothing() {
             return Ok(Some(false));
         }
         if self.end == 0 {
@@ -130,11 +162,11 @@ impl Earlier {
             let line_end = upto - usize::from(bytes[upto - 1] == b'\n');
             let from =
                 memchr::memrchr(b'\n', &bytes[whole..line_end]).map_or(whole, |at| whole + at + 1);
-            self.entry(&bytes[from..line_end], held);
             self.end = start + from as u64;
+            self.entry(&bytes[from..line_end], held);
             upto = from;
             if self.next.is_none() {
-                return Ok(Some(false));
+                return Ok(self.kept.is_none().then_some(false));
             }
             if self.full() {
                 return Ok(Some(true));
@@ -159,12 +191,26 @@ impl Earlier {
 
     /// The file can't be followed further. What was read of it is shown
     /// first, and the next request says why there is no more.
-    fn broken(&self, reason: &str) -> Result<Option<bool>, String> {
-        if self.page.is_empty() {
+    fn broken(&mut self, reason: &str) -> Result<Option<bool>, String> {
+        if self.keeps_nothing() {
+            self.window = SLICE;
+            Ok(None)
+        } else if self.page.is_empty() {
             Err(reason.into())
         } else {
             Ok(Some(true))
         }
+    }
+
+    /// Goes back to read what was passed as kept, when the entry it starts
+    /// from was not found.
+    fn keeps_nothing(&mut self) -> bool {
+        let Some(kept) = self.kept.take() else {
+            return false;
+        };
+        self.end = kept.end;
+        self.next = Some(Next::Entry(kept.parent));
+        true
     }
 
     fn full(&self) -> bool {
@@ -173,6 +219,7 @@ impl Earlier {
             && (self.page.len() >= PAGE_MESSAGES || self.bytes >= PAGE_BYTES)
     }
 
+    /// Takes in the entry on `line`, which starts at `end`.
     fn entry(&mut self, line: &[u8], held: &MessageKeys) {
         let Ok(head) = serde_json::from_slice::<Head>(line) else {
             return;
@@ -189,11 +236,31 @@ impl Earlier {
             Some(Next::Entry(id)) if head.id.as_ref() == Some(id) => false,
             _ => return,
         };
-        self.next = head.parent_id.map(Next::Entry);
+        let parent = head.parent_id;
+        self.next = parent.clone().map(Next::Entry);
+        if let Some(kept) = &self.kept {
+            if head.id.as_ref() != Some(&kept.edge) {
+                return;
+            }
+            let from_edge = kept.from_edge;
+            self.kept = None;
+            self.newer = None;
+            if from_edge {
+                return;
+            }
+        }
+        let Ok(entry) = serde_json::from_slice::<Value>(line) else {
+            return;
+        };
+        let newer = std::mem::replace(&mut self.newer, snapped(&entry));
         if compaction {
+            self.kept = parent.and_then(|parent| kept(&entry, self.end, parent));
             return;
         }
-        let Some(mut message) = serde_json::from_slice(line).ok().and_then(message) else {
+        if newer.is_some() && newer == self.newer {
+            return;
+        }
+        let Some(mut message) = message(entry) else {
             return;
         };
         let role = text(&message, "role");
@@ -202,8 +269,11 @@ impl Earlier {
         } else if role == "assistant" {
             self.awaits_call = false;
         }
-        if held.holds(&message) {
-            // The results of its calls are in the conversation too.
+        // OMP asked again for a reply that broke off, and got it whole.
+        let retried = role == "assistant"
+            && !matches!(message["retryRecovery"], Value::Null | Value::Bool(false));
+        if retried || held.holds(&message) {
+            // The results of its calls go with it.
             let calls: HashSet<&str> = message["content"]
                 .as_array()
                 .into_iter()
@@ -223,14 +293,11 @@ impl Earlier {
     /// Puts back the pictures OMP keeps beside its sessions, and says how
     /// large they are. One that is gone keeps its name, for [`settle`].
     fn pictures(&self, message: &mut Value) -> usize {
-        let Some(blobs) = &self.blobs else {
-            return 0;
-        };
         let mut size = 0;
         for block in message["content"].as_array_mut().into_iter().flatten() {
             if text(block, "type") == "image"
                 && let Some(hash) = text(block, "data").strip_prefix(BLOB)
-                && let Some(picture) = blob(blobs, hash)
+                && let Some(picture) = self.blobs.iter().find_map(|blobs| blob(blobs, hash))
             {
                 let data = STANDARD.encode(picture);
                 size += data.len();
@@ -241,7 +308,7 @@ impl Earlier {
     }
 }
 
-/// Shows `item` as part of the past: a picture OMP no longer has says so, and
+/// Shows `item` as part of the past: a picture that wasn't found says so, and
 /// a call that never got its result is not still running.
 pub(super) fn settle(item: &mut Item) {
     if let ItemContent::Image {
@@ -255,7 +322,7 @@ pub(super) fn settle(item: &mut Item) {
             .is_some_and(|(_, data)| data.starts_with(BLOB))
     {
         path.clear();
-        *description = "Picture no longer saved".into();
+        *description = "Picture not found".into();
         *reference = None;
     }
     if item.content.status() == Some(ToolStatus::Running) {
@@ -295,6 +362,34 @@ fn blob(blobs: &Path, hash: &str) -> Option<Vec<u8>> {
     Some(picture)
 }
 
+/// What `compaction`, which starts at `end` and follows `parent`, kept beside
+/// its summary. One that keeps a provider's own history instead has OMP page
+/// only the messages since that was taken.
+fn kept(compaction: &Value, end: u64, parent: String) -> Option<Kept> {
+    let first = text(compaction, "firstKeptEntryId");
+    let replaced =
+        compaction["preserveData"]["openaiRemoteCompaction"]["replacementHistory"].is_array();
+    let from_edge = !replaced && !first.is_empty();
+    let edge = if from_edge {
+        first
+    } else {
+        text(compaction, "providerReplayThroughEntryId")
+    };
+    (!edge.is_empty()).then(|| Kept {
+        edge: edge.into(),
+        from_edge,
+        end,
+        parent,
+    })
+}
+
+/// What a `snapcompact` compaction has in common with the one OMP can write
+/// right after it, in its place.
+fn snapped(entry: &Value) -> Option<[Value; 2]> {
+    (text(entry, "type") == "compaction" && text(entry, "method") == "snapcompact")
+        .then(|| ["firstKeptEntryId", "tokensBefore"].map(|field| entry[field].clone()))
+}
+
 /// The message OMP makes of an entry, or `None` for one that only records
 /// something, such as a change of model.
 fn message(mut entry: Value) -> Option<Value> {
@@ -302,7 +397,8 @@ fn message(mut entry: Value) -> Option<Value> {
         "message" => return Some(entry["message"].take()).filter(Value::is_object),
         "custom_message" => "custom",
         "compaction" => "compactionSummary",
-        "branch_summary" => "branchSummary",
+        // An empty one marks where an empty reply was discarded.
+        "branch_summary" if !text(&entry, "summary").is_empty() => "branchSummary",
         "reset_boundary" => "resetBoundary",
         _ => return None,
     };

@@ -173,6 +173,10 @@ fn create_reading(
             approval_mode,
             expected_session: launch.session_id.clone(),
             saved_outcome: saved_outcome::SavedOutcome::for_launch(launch),
+            data_root: launch.recipe.environment.get("HOME").and_then(|home| {
+                let home = launch.recipe.working_directory.join(home);
+                crate::agent::omp_data_root(&launch.recipe, &home)
+            }),
             ..Omp::default()
         }),
     ))
@@ -266,6 +270,8 @@ struct Omp {
     /// The opening found while replaying OMP's oldest-first history. A
     /// missing outer option means a page could not establish coverage.
     history_opening: Option<Option<chat::OpeningTitle>>,
+    /// Where the launch has OMP keep its data.
+    data_root: Option<std::path::PathBuf>,
     /// Where OMP last said it keeps this conversation.
     session_file: Option<std::path::PathBuf>,
     /// When the compaction was made whose summary the history being loaded
@@ -1710,7 +1716,8 @@ impl Omp {
         if let Some(compacted) = self.compacted_at.take()
             && let Some(path) = &self.session_file
             && let Some(session) = &self.session_id
-            && let Some(earlier) = earlier::Earlier::open(path, session, compacted)
+            && let Some(earlier) =
+                earlier::Earlier::open(path, session, compacted, self.data_root.as_deref())
         {
             self.earlier = Some(earlier);
             step.events.push(Event::History {
