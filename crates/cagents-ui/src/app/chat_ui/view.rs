@@ -1802,7 +1802,7 @@ impl QueueTiming {
             Self::ForSlot => (Some(Icon::Pending), "Sent once an agent slot is free"),
             Self::ForAccess => (
                 Some(Icon::Pending),
-                "The agent's account or model can't take work now. Sent once it can",
+                "The agent can't take work now. Sent once it can",
             ),
             Self::AfterReader => (
                 Some(Icon::Pending),
