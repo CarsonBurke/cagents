@@ -328,7 +328,6 @@ fn named_resume_case(name: &str, fail_retirement: bool, finish_with_close: bool)
             intent,
             None,
             false,
-            None,
             |_| {},
         )
     };

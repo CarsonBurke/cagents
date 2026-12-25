@@ -55,7 +55,6 @@ const CHAT_IO_TIMEOUT: Duration = Duration::from_secs(5);
 const SWITCH_ASKS: usize = 4;
 /// How long a refused switch waits for the newer state it was refused for.
 const SWITCH_NEWER_STATE: Duration = Duration::from_secs(2);
-const CHAT_LOOKUP_TIMEOUT: Duration = Duration::from_secs(20);
 
 pub fn restore_intent(intent: Intent, policy: crate::instance::WindowRestorePolicy) -> Intent {
     if intent == Intent::Restore && policy == crate::instance::WindowRestorePolicy::ExistingOnly {
@@ -1274,7 +1273,6 @@ impl ClientHandle {
             false,
             None,
             None,
-            None,
             wake,
         )
     }
@@ -1491,86 +1489,12 @@ impl ClientHandle {
         observed
     }
 
-    /// Read-only metadata lookup. Does not subscribe, resume, or write a turn.
-    pub fn preview(
-        session: Session,
-        source: HostSessionProof,
-    ) -> Result<super::BindingPreview, String> {
-        let socket = ipc::daemon_socket_path().map_err(|error| error.to_string())?;
-        let mut stream = connect_daemon(&socket).map_err(|error| error.to_string())?;
-        let mut codec = FrameCodec::new(ipc::MAX_FRAME_BYTES);
-        connect_handshake(&mut stream, &mut codec, Some(&source), CHAT_LOOKUP_TIMEOUT)
-            .map_err(HandshakeError::into_message)?;
-        codec
-            .write(
-                &mut DeadlineWriter::new(&mut stream, Instant::now() + CHAT_IO_TIMEOUT),
-                &ClientEnvelope {
-                    version: PROTOCOL_VERSION,
-                    request_id: 2,
-                    proof: Some(source.clone()),
-                    request: ClientRequest::ChatPreview {
-                        session,
-                        source: source.clone(),
-                    },
-                },
-            )
-            .map_err(|error| error.to_string())?;
-        match receive(
-            &mut stream,
-            &mut codec,
-            2,
-            Some(&source),
-            CHAT_LOOKUP_TIMEOUT,
-        )? {
-            ServerResponse::ChatPreviewed { preview } => Ok(preview),
-            _ => Err("The daemon did not return a verified conversation preview".into()),
-        }
-    }
-
-    /// Read-only listing of the source account's open conversations. It returns
-    /// no token, so a listed row still has to be previewed before it attaches.
-    pub fn candidates(
-        session: Session,
-        source: HostSessionProof,
-    ) -> Result<Vec<super::BindingCandidate>, String> {
-        let socket = ipc::daemon_socket_path().map_err(|error| error.to_string())?;
-        let mut stream = connect_daemon(&socket).map_err(|error| error.to_string())?;
-        let mut codec = FrameCodec::new(ipc::MAX_FRAME_BYTES);
-        connect_handshake(&mut stream, &mut codec, Some(&source), CHAT_LOOKUP_TIMEOUT)
-            .map_err(HandshakeError::into_message)?;
-        codec
-            .write(
-                &mut DeadlineWriter::new(&mut stream, Instant::now() + CHAT_IO_TIMEOUT),
-                &ClientEnvelope {
-                    version: PROTOCOL_VERSION,
-                    request_id: 2,
-                    proof: Some(source.clone()),
-                    request: ClientRequest::ChatCandidates {
-                        session,
-                        source: source.clone(),
-                    },
-                },
-            )
-            .map_err(|error| error.to_string())?;
-        match receive(
-            &mut stream,
-            &mut codec,
-            2,
-            Some(&source),
-            CHAT_LOOKUP_TIMEOUT,
-        )? {
-            ServerResponse::ChatCandidates { candidates } => Ok(candidates),
-            _ => Err("The daemon did not return a verified conversation list".into()),
-        }
-    }
-
     pub fn connect(
         endpoint: DeviceEndpoint,
         session: Session,
         intent: Intent,
         source: Option<HostSessionProof>,
         terminate_source: bool,
-        selection: Option<String>,
         wake: impl Fn(Wake) + Send + Sync + 'static,
     ) -> Result<Self, StartFailure> {
         // A restore runs right after an application update has stopped the
@@ -1583,7 +1507,6 @@ impl ClientHandle {
             intent,
             source,
             terminate_source,
-            selection,
             None,
             None,
             wake,
@@ -1610,7 +1533,6 @@ impl ClientHandle {
             false,
             None,
             None,
-            None,
             Some(PaneConnection::FirstSend(pane)),
             wake,
         )
@@ -1630,7 +1552,6 @@ impl ClientHandle {
             Intent::RestoreExisting,
             None,
             false,
-            None,
             None,
             Some(AttachmentTarget::Exact),
             wake,
@@ -1661,7 +1582,6 @@ impl ClientHandle {
             false,
             None,
             None,
-            None,
             wake,
         )
     }
@@ -1682,7 +1602,6 @@ impl ClientHandle {
             false,
             None,
             None,
-            None,
             Some(PaneConnection::Resume(origin)),
             wake,
         )
@@ -1690,15 +1609,6 @@ impl ClientHandle {
 
     /// Attach only the exact canonical replacement authenticated from this
     /// saved source. Unlike ordinary restore, this never starts a provider.
-    pub fn connect_upgrade(
-        endpoint: DeviceEndpoint,
-        source: Session,
-        expected: Session,
-        wake: impl Fn(Wake) + Send + Sync + 'static,
-    ) -> Result<Self, StartFailure> {
-        Self::connect_upgrade_with_intent(endpoint, source, expected, Intent::Restore, wake)
-    }
-
     pub fn connect_upgrade_with_intent(
         endpoint: DeviceEndpoint,
         source: Session,
@@ -1719,7 +1629,6 @@ impl ClientHandle {
             intent,
             None,
             false,
-            None,
             None,
             Some(AttachmentTarget::Upgrade(Box::new(expected))),
             wake,
@@ -1742,7 +1651,6 @@ impl ClientHandle {
             Intent::Start,
             None,
             false,
-            None,
             Some((source, None)),
             None,
             wake,
@@ -1862,7 +1770,6 @@ impl ClientHandle {
             Intent::Start,
             None,
             false,
-            None,
             Some((source, Some((generation, cancel)))),
             None,
             wake,
@@ -1892,7 +1799,6 @@ impl ClientHandle {
             false,
             None,
             None,
-            None,
             wake,
         )
     }
@@ -1913,7 +1819,6 @@ impl ClientHandle {
             false,
             None,
             None,
-            None,
             |_| {},
         )
     }
@@ -1925,7 +1830,6 @@ impl ClientHandle {
         intent: Intent,
         source: Option<HostSessionProof>,
         terminate_source: bool,
-        selection: Option<String>,
         account_recovery: Option<(Session, Option<(u64, SwitchCancel)>)>,
         attachment: Option<AttachmentTarget>,
         wake: impl Fn(Wake) + Send + Sync + 'static,
@@ -1937,7 +1841,6 @@ impl ClientHandle {
             intent,
             source,
             terminate_source,
-            selection,
             account_recovery,
             attachment,
             None,
@@ -1952,7 +1855,6 @@ impl ClientHandle {
         intent: Intent,
         source: Option<HostSessionProof>,
         terminate_source: bool,
-        selection: Option<String>,
         account_recovery: Option<(Session, Option<(u64, SwitchCancel)>)>,
         attachment: Option<AttachmentTarget>,
         pane: Option<PaneConnection>,
@@ -1982,17 +1884,13 @@ impl ClientHandle {
             }
         })?;
         if intent == Intent::RestoreExisting
-            && (source.is_some()
-                || terminate_source
-                || selection.is_some()
-                || account_recovery.is_some())
+            && (source.is_some() || terminate_source || account_recovery.is_some())
         {
             return Err("Recovery restoration may only attach existing conversations".into());
         }
         if intent == Intent::OpenHistory
             && (source.is_some()
                 || terminate_source
-                || selection.is_some()
                 || account_recovery.is_some()
                 || attachment.is_some()
                 || pane.is_some()
@@ -2009,7 +1907,6 @@ impl ClientHandle {
         if intent == Intent::RetryStart
             && (source.is_some()
                 || terminate_source
-                || selection.is_some()
                 || account_recovery.is_some()
                 || attachment.is_some()
                 || session.terminal.is_some()
@@ -2024,7 +1921,6 @@ impl ClientHandle {
         if intent == Intent::Resume
             && (source.is_some()
                 || terminate_source
-                || selection.is_some()
                 || account_recovery.is_some()
                 || attachment.is_some()
                 || (!retained_resume
@@ -2047,7 +1943,6 @@ impl ClientHandle {
             && (!matches!(intent, Intent::Restore | Intent::RestoreExisting)
                 || source.is_some()
                 || terminate_source
-                || selection.is_some()
                 || account_recovery.is_some()
                 || UpgradeRecovery::candidate(&session, expected).is_none())
         {
@@ -2159,16 +2054,6 @@ impl ClientHandle {
                 replacement: session,
                 idle_generation: automatic.map(|(generation, _)| generation),
                 execution_environment,
-            })
-        } else if let Some(token) = selection {
-            if intent != Intent::Start || terminate_source {
-                return Err("Selected conversation activation requires a non-destructive shared-server attachment".into());
-            }
-            AttachRequest::baseline(ClientRequest::ChatStartSelected {
-                session,
-                source: source
-                    .ok_or("Selected conversation activation requires a proven source terminal")?,
-                token,
             })
         } else if let Some(source) = &direct_resume {
             AttachRequest::baseline(resume_direct(
@@ -3670,13 +3555,6 @@ impl ClientHandle {
             command,
         })
     }
-    /// Sends `command` once under `key`, as [`ClientRequest::ChatDeliver`]
-    /// describes, so that sending it again after an unknown outcome cannot
-    /// deliver it twice.
-    pub fn send_once(&self, command: Command, key: super::DeliveryKey) -> Result<(), String> {
-        self.send_from(self.place(), command, Some(key))
-            .map_err(|failure| failure.message)
-    }
 
     /// Takes a command's place in the order this connection writes them.
     /// Taken where the command is given, it holds that order however late the
@@ -3686,10 +3564,11 @@ impl ClientHandle {
     }
 
     /// Sends `command` from `place`, after everything given before it, and
-    /// once under `key` where it has one, as [`Self::send_once`] does. Keeps
-    /// the daemon's admission classification with a refused delivery. A keyed
-    /// one that was written and not answered fails as an unknown
-    /// [`super::failure::DeliveryOutcome`], and only then.
+    /// once under `key` where it has one, as [`ClientRequest::ChatDeliver`]
+    /// describes, so that sending it again after an unknown outcome cannot
+    /// deliver it twice. Keeps the daemon's admission classification with a
+    /// refused delivery. A keyed one that was written and not answered fails
+    /// as an unknown [`super::failure::DeliveryOutcome`], and only then.
     pub fn send_from(
         &self,
         place: Place,
@@ -4031,23 +3910,6 @@ fn acknowledge_terminal_handoffs_on(
         .collect()
 }
 
-/// Running and starting daemon chats, including detached sessions. Never starts a daemon.
-pub fn inventory() -> Result<Vec<Session>, String> {
-    let socket = ipc::daemon_socket_path().map_err(|e| e.to_string())?;
-    let mut client = match crate::control::ControlClient::connect(&socket) {
-        Ok(client) => client,
-        Err(crate::control::ControlError::Connect(error))
-            if matches!(
-                error.kind(),
-                io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
-            ) =>
-        {
-            return Ok(Vec::new());
-        }
-        Err(error) => return Err(error.to_string()),
-    };
-    client.list_chats().map_err(|e| e.to_string())
-}
 impl Drop for Inner {
     fn drop(&mut self) {
         let Some(retired) = self.owned.take() else {
@@ -4220,7 +4082,6 @@ pub mod fixture {
             Intent::Restore,
             None,
             false,
-            None,
             None,
             None,
             |_| {},

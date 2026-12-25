@@ -1631,7 +1631,6 @@ fn reconnect_restarts_only_the_exact_managed_codex_chat() {
                 crate::chat::Intent::RestoreExisting,
                 None,
                 false,
-                None,
                 |_| {},
             )
             .err()

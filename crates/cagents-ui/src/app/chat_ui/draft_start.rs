@@ -39,15 +39,7 @@ impl Cagents {
         } else if let Some(recreate_reader) = attach_history_resume {
             history_resume::attach(endpoint, session, recreate_reader, wake)
         } else {
-            ClientHandle::connect(
-                endpoint,
-                session,
-                intent,
-                source,
-                terminate_source,
-                None,
-                wake,
-            )
+            ClientHandle::connect(endpoint, session, intent, source, terminate_source, wake)
         }
     }
 

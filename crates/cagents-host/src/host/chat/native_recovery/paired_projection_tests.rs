@@ -236,7 +236,6 @@ fn existing_only_resolution_adopts_the_retained_codex_holder() {
         crate::chat::Intent::RestoreExisting,
         None,
         false,
-        None,
         |_| {},
     )
     .unwrap();

@@ -118,7 +118,6 @@ fn connect(session: &Session, intent: chat::Intent) -> Result<ClientHandle, chat
         intent,
         None,
         false,
-        None,
         |_| {},
     )
 }
