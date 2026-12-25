@@ -353,7 +353,7 @@ impl Cagents {
             }
             model.sequence = model.sequence.max(self.workspace_model.sequence);
         }
-        self.admit_reopened_panes(&model.views);
+        self.admit_reopened_panes(&model.views, &[]);
         if self.shared_views.project_moves_in_flight > 0 {
             // A read taken before the registry answered this window's move
             // would put the project back until the answer arrives. It may
@@ -1705,9 +1705,9 @@ impl Cagents {
         if sequence >= self.shared_views.snapshot_sequence {
             self.observe_terminal_retirement(sequence, edit, &changes);
         }
-        self.shared_views
-            .closed
-            .extend(changes.effects.closed.iter().copied());
+        let closes = self.closes_still_standing(&changes.effects);
+        self.shared_views.closed.extend(closes.iter().copied());
+        self.admit_reopened_panes(&changes.views.views, &closes);
         let mut changed = self.install_edge_views(
             changes.views,
             sequence > self.shared_views.snapshot_sequence,
@@ -2115,7 +2115,7 @@ impl Cagents {
         changes: ViewChanges,
         current: bool,
     ) -> bool {
-        self.admit_reopened_panes(&changes.views);
+        self.admit_reopened_panes(&changes.views, &[]);
         let shared_views = &mut self.shared_views;
         let retirements = &mut shared_views.terminal_retirements;
         let changed = crate::workspace_model::registry_copy::install_view_changes(

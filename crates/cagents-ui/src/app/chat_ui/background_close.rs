@@ -2115,6 +2115,14 @@ impl Cagents {
         self.show_returned_close(card)
     }
 
+    /// Forgets that the closed pane `card` goes again if a view brings it
+    /// back. Its view heard of the close and has reopened the pane since, so
+    /// taking it away now would close it in every window.
+    pub(in crate::app) fn forget_returned_close(&mut self, card: CardId) {
+        self.chat_ui.stopped_closes.remove(&card);
+        self.chat_ui.returns_to_remove.remove(&card);
+    }
+
     /// Forgets the stop saved for the closed pane `card` once the pane is
     /// gone, its conversation having stopped. Until then the next launch
     /// would take the pane away.

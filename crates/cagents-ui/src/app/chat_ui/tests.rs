@@ -24484,6 +24484,36 @@ fn a_pane_a_view_brings_back_after_its_stop_goes_once_it_is_placed() {
     assert!(app.chat_ui.attempt(card).is_none());
 }
 
+/// A view that heard of the close and lists the pane again since, as when an
+/// automation's agent waits anew in the same conversation, keeps it.
+#[test]
+fn a_pane_its_view_reopened_after_its_stop_is_not_taken_away() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let card = live_chat(&mut app, Some(KNOWN_THREAD));
+    let channel = active_shared_channel(&mut app, card);
+    let pane = show_in_channel_view(&mut app, channel, card);
+    drop(app.update(Message::CloseCard(card)));
+    let target = app.background_close_for_test(card).unwrap();
+    drop(app.update(Message::ChatUi(Action::Retired(target, Ok(())))));
+    let CardKind::Chat(session) = &pane.kind else {
+        unreachable!("the fixture shows a chat");
+    };
+    assert!(app.shared_chat_close(card, session).is_some());
+
+    let view = &mut app.workspace_model.views[0];
+    view.revision += 1;
+    view.panes.clear();
+    view.retired.push(card);
+    let mut reopened = view.clone();
+    reopened.revision += 1;
+    reopened.panes.push(pane.clone());
+    reopened.retired.clear();
+    app.shared_views.closed.insert(card);
+    app.admit_reopened_panes(&[reopened], &[]);
+    assert!(app.shared_chat_close(card, session).is_none());
+    assert!(app.card_state(card).is_none(), "it is admitted as new");
+}
+
 /// Another window replaces the conversation in a closed pane before the
 /// view refuses its removal. The new conversation opens with the local
 /// draft while the original conversation keeps its queue and any refusal.

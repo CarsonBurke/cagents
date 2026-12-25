@@ -1990,6 +1990,8 @@ fn attention_managed_activation_uses_canonical_identity_ahead_of_open_or_closed_
                 .unwrap()
                 .existence =
                 super::super::project_ui::removed_existence("explicit canonical close");
+            // No view shows the agent any more, so nothing brings it back.
+            app.workspace_model.views[0].panes.clear();
             let before = app.durable.cards.clone();
             drop(app.update_notifications(Action::Activated(Target::Session(session))));
             assert_eq!(app.workspace.focused(), focused);
@@ -2430,10 +2432,67 @@ fn scheduled_attention_activation_waits_for_modal_and_preserves_local_close() {
             reason: Some("closed locally".into()),
         },
     };
+    app.status = None;
     drop(app.update_notifications(Action::Activated(Target::Session(session))));
     assert!(!app.card_state(card).unwrap().existence.is_open());
     assert_eq!(app.durable.cards.len(), 1);
     assert!(app.notification_ui.session_activation.is_none());
+    assert!(
+        app.status.is_some(),
+        "the person is told why nothing opened"
+    );
+}
+
+/// A window that started again still has the pane saved as closed, though the
+/// agent's next wait has listed it in its view since.
+#[test]
+fn pressing_the_alert_opens_a_listed_agent_whose_pane_was_closed_here() {
+    use crate::workspace_model::views::{Pane, View};
+    for automation in [false, true] {
+        let (mut app, mut agent) = scheduled_attention_fixture();
+        if !automation {
+            agent.origin = crate::agent_execution::Origin::User;
+        }
+        let console = agent.console.clone().unwrap();
+        let session = console.id;
+        let card = CardId::from_uuid(agent.id.as_uuid());
+        let mut saved = CardState {
+            id: card,
+            generation: 0,
+            title: "Scheduled agent".into(),
+            width_fraction: 0.5,
+            existence: Existence::Open,
+            kind: CardKind::Terminal(console),
+        };
+        let pane = Pane::from_card(&saved, Some(agent.spec.target.directory.clone())).unwrap();
+        saved.existence = super::super::project_ui::removed_existence("closed by user");
+        Arc::make_mut(&mut app.durable).cards.push(saved);
+
+        // Pressed as the window starts, it waits for the shared views.
+        let registry = std::mem::replace(
+            &mut app.workspace_model.identity,
+            crate::workspace_model::NO_REGISTRY,
+        );
+        drop(app.update_notifications(Action::Activated(Target::Session(session))));
+        assert_eq!(app.notification_ui.session_activation, Some(session));
+
+        app.workspace_model.identity = registry;
+        app.workspace_model.views = vec![View {
+            revision: 1,
+            panes: vec![pane],
+            ..View::empty(agent.placement.clone())
+        }];
+        app.workspace_model.agents.push(agent);
+        drop(app.retry_notification_activation());
+        app.complete_automation_pane_open_for_test(card);
+        assert!(
+            app.card_state(card).unwrap().existence.is_open(),
+            "automation {automation}"
+        );
+        assert_eq!(app.workspace.focused(), Some(card));
+        assert_eq!(app.durable.cards.len(), 1);
+        assert!(app.notification_ui.session_activation.is_none());
+    }
 }
 
 /// An agent moved to another project's channel than the one it works in

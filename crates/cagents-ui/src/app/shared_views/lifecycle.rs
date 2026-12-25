@@ -1748,8 +1748,10 @@ impl Cagents {
     /// Lets a pane back in once the view that retired it lists it again, as
     /// when an automation's agent waits anew after its pane was closed. Only
     /// a newer revision of that same view shows this; any other listing may
-    /// be older than the close.
-    pub(in crate::app) fn admit_reopened_panes(&mut self, views: &[View]) {
+    /// be older than the close. `closes` are those of the edge that brings
+    /// `views`, which show what followed them: a window that hears of the
+    /// close and the wait together never holds the view in between.
+    pub(in crate::app) fn admit_reopened_panes(&mut self, views: &[View], closes: &[CardId]) {
         if self.shared_views.closed.is_empty() {
             return;
         }
@@ -1767,16 +1769,67 @@ impl Cagents {
                 view.panes
                     .iter()
                     .map(|pane| pane.id)
-                    .filter(move |id| held.retired.contains(id))
+                    .filter(move |id| held.retired.contains(id) || closes.contains(id))
             })
             .filter(|id| self.shared_views.closed.contains(id))
             .collect();
         for id in reopened {
             self.shared_views.closed.remove(&id);
+            self.forget_returned_close(id);
             if self.closed_here(id) {
                 self.forget_closed_card(id);
             }
         }
+    }
+
+    /// The panes an edge closed, less those a view held here already lists
+    /// again: the publisher's receipt and the observer can each deliver a
+    /// close, the later one after the pane was reopened.
+    pub(in crate::app) fn closes_still_standing(
+        &self,
+        effects: &crate::workspace_model::delta::EditEffects,
+    ) -> Vec<CardId> {
+        effects
+            .closed
+            .iter()
+            .copied()
+            .filter(|id| {
+                !self.workspace_model.views.iter().any(|held| {
+                    held.panes.iter().any(|pane| pane.id == *id)
+                        && effects.views.iter().any(|changed| {
+                            changed.scope == held.scope
+                                && changed.after.is_some_and(|after| after <= held.revision)
+                        })
+                })
+            })
+            .collect()
+    }
+
+    /// Whether the person can ask for the closed pane `id` back while a view
+    /// lists it. One whose close has yet to reach that view is only listed
+    /// until it does.
+    pub(in crate::app) fn closed_pane_can_return(&self, id: CardId) -> bool {
+        self.closed_here(id)
+            && !self.shared_views.closed.contains(&id)
+            && !self.durable.pending_pane_closes.contains_key(&id)
+            && !self.durable.deferred_pane_removals.contains_key(&id)
+            && !self
+                .shared_views
+                .pending
+                .iter()
+                .any(|(_, _, change)| change.pane_id() == id)
+    }
+
+    /// Whether `id` is the pane of an automation's agent that is still open.
+    pub(super) fn shows_open_automation(&self, id: CardId) -> bool {
+        self.workspace_model.agents.iter().any(|agent| {
+            agent.id.as_uuid() == id.as_uuid()
+                && !agent.closed
+                && matches!(
+                    agent.origin,
+                    crate::agent_execution::Origin::Automation { .. }
+                )
+        })
     }
 
     /// Lets the pane of an automation's agent back in where this window
@@ -1807,7 +1860,7 @@ impl Cagents {
     }
 
     /// Drops the record of a closed card, so its pane is admitted as new.
-    fn forget_closed_card(&mut self, id: CardId) {
+    pub(in crate::app) fn forget_closed_card(&mut self, id: CardId) {
         Arc::make_mut(&mut self.durable)
             .cards
             .retain(|card| card.id != id);

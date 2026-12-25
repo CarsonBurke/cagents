@@ -1909,11 +1909,29 @@ impl Cagents {
                         .find(|card| card_session(card) == Some(session))
                 })
         };
-        if existing.is_some_and(|card| !card.existence.is_open()) {
-            self.notification_ui.session_activation = None;
-            self.notification_ui.activation_attempt = None;
-            return Task::none();
+        let closed = existing.is_some_and(|card| !card.existence.is_open());
+        if closed {
+            if self.workspace_model.identity == crate::workspace_model::NO_REGISTRY {
+                // The shared views may list the pane again once they arrive.
+                return Task::none();
+            }
+            // The person asks for this pane, so a close saved here doesn't
+            // keep it from them while its view shows it.
+            let returns = managed.as_ref().is_some_and(|activation| {
+                activation.display.pane.is_some()
+                    && self.closed_pane_can_return(CardId::from_uuid(activation.agent.id.as_uuid()))
+            });
+            if !returns {
+                self.notification_ui.session_activation = None;
+                self.notification_ui.activation_attempt = None;
+                self.status = Some(TransientNotice::warning(
+                    Raised::Asked,
+                    "This agent's pane was closed, so its notification can't open it.",
+                ));
+                return Task::none();
+            }
         }
+        let existing = existing.filter(|card| card.existence.is_open());
         if let (Some(activation), Some(card)) = (&managed, existing) {
             let current = match &card.kind {
                 CardKind::Chat(session) => {
@@ -1968,6 +1986,9 @@ impl Cagents {
                 return Task::none();
             }
             let card = CardId::from_uuid(activation.agent.id.as_uuid());
+            if closed {
+                self.forget_closed_card(card);
+            }
             let Some(task) = self.adopt_execution_agent_activation_display(
                 &activation.agent,
                 activation.display.clone(),

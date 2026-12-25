@@ -4930,6 +4930,75 @@ fn an_automation_pane_closed_during_one_wait_returns_when_its_view_lists_it_agai
     assert_eq!(channel.cards, [pane.id]);
 }
 
+/// The view read for a close can already list the pane again, and the same
+/// close can be told once more after that.
+#[test]
+fn an_automation_pane_closed_and_reopened_in_one_edge_stays_shown() {
+    use crate::workspace_model::{
+        delta::ViewRevision,
+        views::{Change, Scope, View},
+    };
+
+    let (mut app, mut agent, pane, destination) = unloaded_chat_label_fixture();
+    agent.origin = crate::agent_execution::Origin::Automation {
+        id: uuid::Uuid::new_v4(),
+    };
+    let scope = Scope::Channel(destination);
+    let mut model = std::mem::take(&mut app.workspace_model).into_model();
+    model.agents = vec![agent];
+    model.views = vec![View {
+        revision: 1,
+        panes: vec![pane.clone()],
+        ..View::empty(scope.clone())
+    }];
+    drop(app.apply_workspace_model_update(connected(model.clone())));
+    assert!(app.card_state(pane.id).unwrap().existence.is_open());
+
+    let mut reopened = model.views[0].clone();
+    reopened.revision = 3;
+    let close = ModelUpdate::Changed {
+        sequence: model.sequence + 1,
+        edit: ModelEdit::ChangeView {
+            scope: scope.clone(),
+            expected_revision: 1,
+            operation: uuid::Uuid::new_v4(),
+            change: Change::Remove { id: pane.id },
+        },
+        changes: EdgeChanges {
+            identity: Some(model.identity),
+            views: ViewChanges {
+                sequence: model.sequence + 2,
+                views: vec![reopened],
+                ..Default::default()
+            },
+            effects: EditEffects {
+                views: vec![ViewRevision {
+                    scope,
+                    before: Some(1),
+                    after: Some(2),
+                }],
+                closed: vec![pane.id],
+                ..Default::default()
+            },
+        },
+    };
+    for told in ["first", "again"] {
+        drop(app.apply_workspace_model_update(close.clone()));
+        assert!(!app.shared_views.closed.contains(&pane.id), "{told}");
+        assert!(
+            app.card_state(pane.id).unwrap().existence.is_open(),
+            "{told}"
+        );
+        let channel = app
+            .durable
+            .channels
+            .iter()
+            .find(|row| row.id == destination)
+            .unwrap();
+        assert_eq!(channel.cards, [pane.id], "{told}");
+    }
+}
+
 #[test]
 fn a_restarted_window_shows_an_automation_pane_it_did_not_close() {
     use crate::workspace_model::views::{Scope, View};
