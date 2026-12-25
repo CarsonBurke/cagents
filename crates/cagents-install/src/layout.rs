@@ -128,14 +128,17 @@ impl Install {
     }
 
     /// The version to go back to from the one that runs: the selected one
-    /// until `running` has proven itself, then the one before it.
+    /// until `running` has proven itself, then the one before it. Never one
+    /// that did not work here or was taken back.
     pub fn before(&self, running: &Tree) -> Result<Option<Tree>> {
-        let current = self.current()?;
-        if current.name() == running.name() {
-            self.previous()
-        } else {
-            Ok(Some(current))
-        }
+        let state = self.state();
+        let works = |tree: &Tree| {
+            tree.name() != running.name() && !state.refuses(tree.name(), tree.version())
+        };
+        Ok(match self.linked(CURRENT)?.filter(works) {
+            Some(current) => Some(current),
+            None => self.previous()?.filter(works),
+        })
     }
 
     /// The version that is ready to run: complete, verified and tried out
@@ -297,6 +300,12 @@ impl Install {
             .ok_or_else(|| invalid(format!("{} does not name a version", path.display())))
     }
 
+    /// Whether `link` names `tree`. One that is damaged names nothing.
+    pub(crate) fn leads_to(&self, link: &str, tree: &Tree) -> bool {
+        self.link(link)
+            .is_ok_and(|name| name.as_deref() == Some(tree.name()))
+    }
+
     fn linked(&self, link: &str) -> Result<Option<Tree>> {
         let Some(name) = self.link(link)? else {
             return Ok(None);
@@ -340,7 +349,7 @@ impl Install {
         }
     }
 
-    /// Replaces a small file in one step, once its bytes are on disk.
+    /// Replaces a small file in one step, for good once this returns.
     pub(crate) fn replace(&self, name: &str, bytes: &[u8], mode: u32) -> Result<()> {
         let path = self.prefix.join(name);
         let new = self.temporary(name)?;
@@ -354,7 +363,10 @@ impl Install {
             file.set_permissions(fs::Permissions::from_mode(mode))?;
             file.sync_all()
         };
-        let written = write().at(&path).and_then(|()| self.rename(&new, &path));
+        let written = write()
+            .at(&path)
+            .and_then(|()| self.rename(&new, &path))
+            .and_then(|()| self.sync());
         if written.is_err() {
             // On a full disk every byte helps.
             let _ = fs::remove_file(&new);

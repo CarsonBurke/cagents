@@ -38,12 +38,15 @@ impl Install {
         for link in [CURRENT, PREVIOUS, NEXT] {
             keep.extend(self.link(link)?);
         }
-        keep.extend(self.state().staged.map(|staged| staged.tree));
+        keep.extend(self.read_state()?.staged.map(|staged| staged.tree));
 
         let versions = self.prefix().join(VERSIONS);
         let trash = self.trash();
         let look = || in_use(&[&versions, &trash]).at(&versions);
         let mut used = look()?;
+        // An error on the way does not keep the versions that are out of
+        // reach by then from their second look.
+        let mut result = Ok(());
         let mut moved = Vec::new();
         for name in self.trees()? {
             let folder = versions.join(&name);
@@ -53,9 +56,17 @@ impl Install {
             {
                 continue;
             }
-            let away = self.discarded(&name)?;
-            self.rename(&folder, &away)?;
-            moved.push((name, folder, away));
+            let away = self.discarded(&name).and_then(|away| {
+                self.rename(&folder, &away)?;
+                Ok(away)
+            });
+            match away {
+                Ok(away) => moved.push((name, folder, away)),
+                Err(error) => {
+                    result = Err(error);
+                    break;
+                }
+            }
         }
         // They are out of reach now, so look again: a program may have
         // started from one in between, and then it goes back. Processes
@@ -74,11 +85,12 @@ impl Install {
                 if free {
                     deleted.push(name);
                 } else {
-                    self.rename(&away, &folder)?;
+                    result = result.and(self.rename(&away, &folder));
                 }
             }
             used = again?;
         }
+        result?;
         // Also what an earlier attempt did not finish, and damaged versions
         // that were replaced while something ran from them.
         let mut doomed = Vec::new();
@@ -135,8 +147,9 @@ fn in_use(parents: &[&Path]) -> io::Result<BTreeSet<PathBuf>> {
         };
         // Whoever cannot see itself sees nobody.
         listed |= pid == std::process::id();
-        let before = used.len();
-        let command = command_line(&process).map(|text| named_in(&text, parents, &mut used));
+        let mut named = false;
+        let command =
+            command_line(&process).map(|text| named |= named_in(&text, parents, &mut used));
         // A sandboxed process hides its program and seems to be the system's,
         // but still shows its command line.
         if process.uid().is_ok_and(|uid| uid != current_uid()) {
@@ -144,7 +157,7 @@ fn in_use(parents: &[&Path]) -> io::Result<BTreeSet<PathBuf>> {
         }
         let program = process
             .executable()
-            .map(|path| named_in(path.as_os_str().as_encoded_bytes(), parents, &mut used));
+            .map(|path| named |= named_in(path.as_os_str().as_encoded_bytes(), parents, &mut used));
         let Err(error) = command.and(program) else {
             continue;
         };
@@ -155,7 +168,7 @@ fn in_use(parents: &[&Path]) -> io::Result<BTreeSet<PathBuf>> {
                     .any(|it| name.starts_with(it))
             })
         };
-        if used.len() == before && ours() && !process.exited().unwrap_or(false) {
+        if !named && ours() && !process.exited().unwrap_or(false) {
             return Err(error);
         }
     }
@@ -166,9 +179,11 @@ fn in_use(parents: &[&Path]) -> io::Result<BTreeSet<PathBuf>> {
     }
 }
 
-/// Every folder in one of `parents` that `text` names. Only the parent's own
-/// name counts, since a path can be spelled in several ways.
-fn named_in(text: &[u8], parents: &[&Path], found: &mut BTreeSet<PathBuf>) {
+/// Adds every folder in one of `parents` that `text` names, and returns
+/// whether there was one. Only the parent's own name counts, since a path can
+/// be spelled in several ways.
+fn named_in(text: &[u8], parents: &[&Path], found: &mut BTreeSet<PathBuf>) -> bool {
+    let mut named = false;
     for parent in parents {
         let mut sign = b"/".to_vec();
         sign.extend(parent.file_name().unwrap_or_default().as_encoded_bytes());
@@ -181,8 +196,10 @@ fn named_in(text: &[u8], parents: &[&Path], found: &mut BTreeSet<PathBuf>) {
             let end = after.iter().position(|byte| !plain(*byte));
             let name = &after[..end.unwrap_or(after.len())];
             found.insert(parent.join(&*String::from_utf8_lossy(name)));
+            named = true;
         }
     }
+    named
 }
 
 #[cfg(target_os = "linux")]
@@ -359,8 +376,9 @@ mod tests {
             b"sh -c '/p/versions/3' /p/incoming/trash/4~0/bin/x",
             b"/p/versions-2/5/x /versions/versions/6/bin/x",
         ] {
-            named_in(text, &[versions, trash], &mut found);
+            assert!(named_in(text, &[versions, trash], &mut found));
         }
+        assert!(!named_in(b"/p/other/1", &[versions, trash], &mut found));
         let expected = [
             "versions/1-a",
             "versions/2",
