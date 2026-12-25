@@ -118,6 +118,7 @@ struct Bridge {
     worker: Option<thread::JoinHandle<()>>,
     sessions: Arc<AtomicUsize>,
     routes: Arc<Mutex<Vec<Route>>>,
+    slept: Arc<AtomicBool>,
     _directory: tempfile::TempDir,
 }
 
@@ -159,15 +160,30 @@ impl Bridge {
         let listener = crate::descriptor::bind(&socket).unwrap();
         listener.set_nonblocking(true).unwrap();
         let owned = transport.clone();
-        let worker = thread::spawn(move || run_bridge(listener, owned));
+        let slept = Arc::new(AtomicBool::new(false));
+        let asleep = slept.clone();
+        let worker = thread::spawn(move || {
+            run_noticing(listener, owned, crate::descriptor::accept, move || {
+                asleep
+                    .swap(false, Ordering::SeqCst)
+                    .then_some(Duration::from_secs(3600))
+            });
+        });
         Self {
             socket,
             transport,
             worker: Some(worker),
             sessions,
             routes,
+            slept,
             _directory: directory,
         }
+    }
+
+    /// The computer sleeps for an hour and wakes, and the bridge notices.
+    fn sleep(&self) {
+        self.slept.store(true, Ordering::SeqCst);
+        assert!(eventually(|| !self.slept.load(Ordering::SeqCst)));
     }
 
     fn connect(&self) -> UnixStream {
@@ -1413,6 +1429,177 @@ fn a_silent_session_is_replaced_once_the_device_can_be_reached_again() {
     held.store(true, Ordering::SeqCst);
     assert_eq!(open.read(&mut [0; 1]).unwrap(), 0);
     assert_eq!(bridge.sessions.load(Ordering::SeqCst), 3);
+    held.store(false, Ordering::SeqCst);
+}
+
+/// A session the device has greeted.
+fn greeted(directory: &Path) -> Session {
+    let transport = transport(directory);
+    let mut session = Session::with_link(device(Arc::new(echo_daemon), false)).unwrap();
+    for _ in 0..500 {
+        session.read(&transport.device).unwrap();
+        if session.greeting == Greeting::Accepted {
+            return session;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    panic!("the device did not greet the session");
+}
+
+/// A wake asks every link once, whatever it asked before, and gives it the
+/// short time to answer. A link that says anything at all is only slow, and
+/// has the time it always had.
+#[test]
+fn a_wake_asks_at_once_and_gives_up_sooner_only_on_silence() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut session = greeted(directory.path());
+    let now = Instant::now();
+    session.ask(now, 1, PING_DEADLINE);
+    assert_eq!(session.answer_by(), Some(now + PING_DEADLINE));
+    // Long past that answer's time by the clock that didn't stop.
+    session.woke(now, 2);
+    assert_eq!(session.ping.map(|ping| ping.token), Some(2));
+    assert_eq!(session.answer_by(), Some(now + WAKE_DEADLINE));
+    assert!(session.keepalive(now, 3, false).is_empty());
+    assert!(!session.retiring);
+
+    session.heard = now + Duration::from_millis(1);
+    assert_eq!(session.answer_by(), Some(now + PING_DEADLINE));
+    session.keepalive(now + WAKE_DEADLINE, 4, false);
+    assert!(!session.retiring);
+
+    session.heard = now;
+    session.keepalive(now + WAKE_DEADLINE, 5, false);
+    assert!(session.retiring);
+    // Nobody uses it, so no other is dialled for its sake.
+    assert!(!session.strands(now + PING_DEADLINE));
+    // One already silent for too long isn't given longer by the next wake.
+    session.woke(now + WAKE_DEADLINE, 6);
+    assert_eq!(session.ping.map(|ping| ping.token), Some(2));
+}
+
+/// The link died while the computer slept: its connections end, and a new
+/// one opens, sooner than the ordinary check would even have given it up.
+#[test]
+fn a_wake_replaces_a_dead_link_without_waiting_for_the_next_check() {
+    let held = Arc::new(AtomicBool::new(false));
+    let stalled = held.clone();
+    let bridge = Bridge::start(move |session| {
+        let link = device(Arc::new(echo_daemon), false);
+        if session == 0 {
+            stalling(link, stalled.clone())
+        } else {
+            link
+        }
+    });
+    let mut open = bridge.connect();
+    round_trip(&mut open, b"before the sleep");
+    held.store(true, Ordering::SeqCst);
+    bridge.sleep();
+    let woke = Instant::now();
+    let mut asked = bridge.connect();
+    round_trip(&mut asked, b"asked on waking");
+    assert!(woke.elapsed() < PING_DEADLINE, "{:?}", woke.elapsed());
+    assert_eq!(open.read(&mut [0; 1]).unwrap(), 0);
+    assert_eq!(bridge.sessions.load(Ordering::SeqCst), 2);
+    held.store(false, Ordering::SeqCst);
+}
+
+/// The device was updated before the sleep, so its session takes no new
+/// connections. Those it has are asked after on waking like any other.
+#[test]
+fn a_wake_asks_a_session_that_takes_no_new_connections() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut session = greeted(directory.path());
+    session.retiring = true;
+    let now = Instant::now();
+    session.ask(now, 1, PING_DEADLINE);
+    // A question under way when the computer slept is asked again.
+    session.woke(now, 2);
+    assert_eq!(session.ping.map(|ping| ping.token), Some(2));
+    session.heard = now;
+    assert_eq!(session.silent_at(), Some(now + WAKE_DEADLINE));
+}
+
+/// The link outlived the sleep: it is asked once, no other is tried, and
+/// what was under way on it goes on.
+#[test]
+fn a_wake_keeps_a_link_that_answers() {
+    let bridge = Bridge::start(|_| device(Arc::new(echo_daemon), false));
+    let mut open = (0..5).map(|_| bridge.connect()).collect::<Vec<_>>();
+    for stream in &mut open {
+        round_trip(stream, b"before the sleep");
+    }
+    bridge.sleep();
+    thread::sleep(WAKE_DEADLINE * 2);
+    for stream in &mut open {
+        round_trip(stream, b"after the sleep");
+    }
+    assert_eq!(bridge.sessions.load(Ordering::SeqCst), 1);
+}
+
+/// The network returns only after the first link was thought dead and
+/// another tried: the request under way is answered on the first, once.
+#[test]
+fn a_link_that_recovers_after_a_wake_loses_and_repeats_nothing() {
+    let held = Arc::new(AtomicBool::new(false));
+    let stalled = held.clone();
+    let bridge = Bridge::start(move |session| {
+        let link = device(Arc::new(echo_daemon), false);
+        if session == 0 {
+            stalling(link, stalled.clone())
+        } else {
+            link
+        }
+    });
+    let mut open = bridge.connect();
+    round_trip(&mut open, b"before the sleep");
+    held.store(true, Ordering::SeqCst);
+    bridge.sleep();
+    open.write_all(b"under way").unwrap();
+    assert!(eventually(|| bridge.sessions.load(Ordering::SeqCst) == 2));
+    held.store(false, Ordering::SeqCst);
+    let mut reply = [0; 9];
+    open.read_exact(&mut reply).unwrap();
+    assert_eq!(&reply, b"under way");
+    // Nothing follows it, neither an end nor a second answer.
+    thread::sleep(REPLACED_GRACE + WAKE_DEADLINE);
+    round_trip(&mut open, b"after the sleep");
+}
+
+/// The network isn't back at the first attempt: the second follows soon,
+/// without anyone asking, and later ones at the ordinary pace.
+#[test]
+fn a_network_that_returns_after_a_wake_is_tried_again_soon() {
+    let held = Arc::new(AtomicBool::new(false));
+    let attempts = Arc::new(Mutex::new(Vec::new()));
+    let (stalled, tried) = (held.clone(), attempts.clone());
+    let bridge = Bridge::with_connector(CarrierDiagnostics::Ssh, move |session| {
+        tried.lock().unwrap().push(Instant::now());
+        match session {
+            0 => Ok(stalling(
+                device(Arc::new(echo_daemon), false),
+                stalled.clone(),
+            )),
+            1..=3 => Err(StartFailure {
+                carrier: CarrierDiagnostics::Ssh,
+                error: io::Error::other("network is unreachable"),
+            }),
+            _ => Ok(device(Arc::new(echo_daemon), false)),
+        }
+    });
+    let mut open = bridge.connect();
+    round_trip(&mut open, b"before the sleep");
+    held.store(true, Ordering::SeqCst);
+    bridge.sleep();
+    assert_eq!(open.read(&mut [0; 1]).unwrap(), 0);
+    let attempts = attempts.lock().unwrap();
+    assert_eq!(attempts.len(), 5);
+    let after = |index: usize| attempts[index].duration_since(attempts[index - 1]);
+    // Each wait runs from a little before the attempt is noted here.
+    let noted = Duration::from_millis(20);
+    assert!(after(2) + noted >= WAKE_RETRY && after(2) < REPLACE_RETRY);
+    assert!(after(3) + noted >= REPLACE_RETRY && after(4) + noted >= REPLACE_RETRY);
     held.store(false, Ordering::SeqCst);
 }
 
