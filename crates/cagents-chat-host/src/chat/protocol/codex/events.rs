@@ -1847,7 +1847,8 @@ impl Codex {
                         .as_ref()
                         .is_some_and(|(turn, text)| turn == turn_id && *text == message);
                     if self.is_child && !reported {
-                        step.events.push(provider_error_notice(message));
+                        let failure = self.child_failed(turn_id, message);
+                        step.events.push(failure);
                     } else if !self.is_child {
                         step.events.push(Event::Error {
                             message,
@@ -2152,10 +2153,10 @@ impl Codex {
                     let message = errors::error_report(error);
                     // Child errors stay in the child timeline. Remember an
                     // explicit error so its later completion can restate it.
-                    if let Some(turn) = params["turnId"].as_str() {
-                        self.child_failure = Some((turn.to_owned(), message.clone()));
-                    }
-                    step.events.push(provider_error_notice(message));
+                    step.events.push(match params["turnId"].as_str() {
+                        Some(turn) => self.child_failed(turn, message),
+                        None => provider_error_notice(message),
+                    });
                 } else {
                     step.events.push(Event::Error {
                         message: errors::error_report(error),
