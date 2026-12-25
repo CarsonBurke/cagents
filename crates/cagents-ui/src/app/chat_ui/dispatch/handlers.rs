@@ -33,13 +33,32 @@ impl Cagents {
             // Its labels missed whatever changed while it was parked.
             runtime.relabel_pull_requests();
             let session = runtime.session.clone();
+            let handle_closed = runtime
+                .handle()
+                .is_some_and(|handle| !handle.is_connected());
+            let mut restored_waiting = false;
+            let mut closed_target = None;
+            if handle_closed && !runtime.disconnected {
+                restored_waiting = runtime.set_disconnected(true);
+                runtime
+                    .error
+                    .get_or_insert_with(|| "Chat connection closed".into());
+                runtime.side_question_lost();
+                closed_target = Some(runtime.target);
+            }
             let disconnected = runtime.disconnected;
             if let Some(CardRuntime::Terminal(terminal)) =
                 self.cards.insert(card, CardRuntime::Chat(runtime))
             {
                 self.retire_switched_terminal(terminal, &session);
             }
+            if let Some(target) = closed_target {
+                self.end_idle_resume(target);
+            }
             self.commit_chat_session(card, session);
+            if restored_waiting {
+                self.persist();
+            }
             // It may have lost its connection behind the terminal, where
             // nothing brings it back.
             if disconnected {
@@ -288,8 +307,9 @@ impl Cagents {
                     queue_changed = true;
                 }
             }
+            let mut restored_waiting = false;
             if let Wake::Disconnected(error) = wake {
-                runtime.set_disconnected(true);
+                restored_waiting = runtime.set_disconnected(true);
                 runtime.error = Some(error);
                 runtime.side_question_lost();
                 self.end_idle_resume(target);
@@ -306,6 +326,8 @@ impl Cagents {
                 {
                     self.keep_chat_on_terminal_return(target.card, terminal.id, None);
                 }
+                self.persist();
+            } else if restored_waiting {
                 self.persist();
             }
             return self.observe_update_resume_advance(target.card);
@@ -557,7 +579,7 @@ impl Cagents {
                         runtime,
                         card_activity,
                     );
-                runtime.set_disconnected(true);
+                let restored_waiting = runtime.set_disconnected(true);
                 runtime.error = Some(error);
                 runtime.side_question_lost();
                 let session = runtime.session.clone();
@@ -565,6 +587,9 @@ impl Cagents {
                 self.decision_inbox
                     .note_disconnected(session.id, pending_before_disconnect);
                 self.commit_chat_session(target.card, session);
+                if restored_waiting {
+                    self.persist();
+                }
                 let rejoin = if lost {
                     // Nobody has to find this pane's Reconnect: the window
                     // tries the connection again by itself.

@@ -4894,13 +4894,23 @@ scripts/prove-update --install RELEASE_DIR --feed FEED --windows --back
   nobody asks for anything in between. `--way update` asks the service to change
   while commands go on: typing, prompts and listings. It takes the `bin` folders of
   versions that know the question, which those up to 0.2.19 don't. `--strikes` then
-  kills one of the processes at another point of every switch.
+  kills one of the processes at another point of every switch, and with `--unasked`
+  no client is there that could start the service again: it has to come back by
+  itself, or within 2 s of the first client where the strike left no process.
+  `--installer` has another installer begin during every switch and keep services
+  from starting for 2 s. The switch is asked for again when it was put off for that,
+  and fails when it gave up for another reason. Each line says whether the installer
+  was in the way, and a run in which it never was fails.
 - `--chats 80 --terminals 30 --providers codex,agy,muse,omp --other-chats 2` is a
   large workload, and `--past 1200` puts that many closed agents with their runs
   into the store.
 - `--rounds N` walks the route again, for many switches in a row.
-- `--flushes` counts what a switch waits for the disk, and how often it looks through
-  all processes, with `strace`. Its times are longer than without.
+- `--flushes` counts what the service flushes to disk during a switch with `--way
+  update` (not `msync`), and how often it looks through all processes, with `strace`.
+  Some flushes run side by side, so their times add up to more than a client waits.
+  `strace` slows the switch, so no time limit applies, and a traced service takes
+  every caller for a sandboxed one.
+- `--steps` keeps what each part of the new version's start took, by its own account.
 - `--computers 3` links three private users, over an `ssh` of its own, and presses
   Update on the first.
 
