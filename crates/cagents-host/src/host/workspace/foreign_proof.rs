@@ -2,7 +2,8 @@
 //!
 //! A second daemon over the same saved data (#4118) stamped panes with its
 //! own proof. Startup gives those panes back to the chats this daemon serves,
-//! and edits can't put another daemon's proof on a pane.
+//! and edits can't put another daemon's proof on a pane. A new pane may only
+//! carry one that an open agent's record holds: the agent waits to be reopened.
 
 use super::*;
 

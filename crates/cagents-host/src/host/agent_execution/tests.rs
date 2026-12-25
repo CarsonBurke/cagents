@@ -2554,15 +2554,23 @@ fn release_fixture(host: &SharedHost, run: &Run) {
 }
 
 pub(in crate::host) fn fixture() -> (SharedHost, Submit, std::path::PathBuf) {
-    fixture_booted(crate::daemon::read_boot_id().unwrap())
+    fixture_served("execution-fixture", crate::daemon::read_boot_id().unwrap())
+}
+
+/// The daemon that serves the same data next, in the same boot.
+pub(in crate::host) fn fixture_after_a_restart() -> (SharedHost, Submit, std::path::PathBuf) {
+    fixture_served("next-fixture", crate::daemon::read_boot_id().unwrap())
 }
 
 /// The daemon that starts once the computer has restarted.
 pub(in crate::host) fn fixture_after_a_reboot() -> (SharedHost, Submit, std::path::PathBuf) {
-    fixture_booted("a-later-boot".into())
+    fixture_served("execution-fixture", "a-later-boot".into())
 }
 
-fn fixture_booted(boot_id: crate::model::BootId) -> (SharedHost, Submit, std::path::PathBuf) {
+fn fixture_served(
+    host_session: &str,
+    boot_id: crate::model::BootId,
+) -> (SharedHost, Submit, std::path::PathBuf) {
     let root = std::path::PathBuf::from(std::env::var_os("CAGENTS_EXECUTION_FIXTURE").unwrap());
     let path = root.join("registry.sqlite3");
     let mut registry = Registry::at(&path).unwrap();
@@ -2574,7 +2582,7 @@ fn fixture_booted(boot_id: crate::model::BootId) -> (SharedHost, Submit, std::pa
         })
         .unwrap();
     let mut state = HostState::new(HostSessionProof {
-        host_session_id: HostSessionId::new("execution-fixture"),
+        host_session_id: HostSessionId::new(host_session),
         boot_id,
         host_incarnation: HostIncarnation::new("incarnation"),
     });
