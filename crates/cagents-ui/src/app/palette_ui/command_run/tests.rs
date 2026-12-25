@@ -167,7 +167,7 @@ fn a_command_takes_the_pull_request_open_in_the_focused_pane() {
     // With no workspace selected, whatever needs only a project runs in the
     // pull request's; one that takes something else keeps asking for it.
     app.active_workspace = None;
-    app.durable.active_channel = None;
+    assert_eq!(app.active_workspace_destination(), None);
     let anywhere = app.command_context(Accepts::Nothing);
     assert_eq!(anywhere.project, context.project);
     assert_eq!(anywhere.label.as_deref(), Some("app"));
@@ -177,6 +177,25 @@ fn a_command_takes_the_pull_request_open_in_the_focused_pane() {
         (issue.project, issue.subject),
         (context.project.clone(), None)
     );
+    let _ = app.update_palette(super::super::Action::OpenCommands);
+    let row = app
+        .palette_entries()
+        .into_iter()
+        .find(|(label, _, _)| label == "Review")
+        .unwrap();
+    assert_eq!(
+        row.1, "PR #48 \u{b7} app",
+        "with its project, as none is selected"
+    );
+    let _ = app.update_palette(super::super::Action::Close);
+    // The list itself says which project it is of.
+    if let CardKind::PullRequests(view) = &mut app.card_state_mut(card).unwrap().kind {
+        view.selected_number = None;
+    }
+    assert_eq!(app.command_context(Accepts::Nothing), anywhere);
+    if let CardKind::PullRequests(view) = &mut app.card_state_mut(card).unwrap().kind {
+        view.selected_number = Some(48);
+    }
 
     let _ = app.update_command_run(Action::Ask(review.id));
     assert!(matches!(flow(&app).stage, Stage::Asking(None)));

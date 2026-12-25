@@ -716,40 +716,41 @@ impl Cagents {
             .unwrap_or_else(|| self.place_context())
     }
 
-    /// The selected workspace or, with none, the project whose pull requests
-    /// are open in the focused pane, in the open one's worktree if it has one.
+    /// The selected workspace or, with none, where the pull request open in
+    /// the focused pane is, or the project whose pull requests that lists.
     fn place_context(&self) -> Context {
         let here = self.workspace_context();
-        if here.project.is_some() {
+        if here.project.is_some() || self.active_workspace_destination().is_some() {
             return here;
         }
-        let focused = self.workspace.focused();
-        let Some(CardKind::PullRequests(view)) = focused
-            .and_then(|card| self.card_state(card))
-            .map(|card| &card.kind)
-        else {
-            return here;
+        let place = self
+            .open_item_context(SubjectKind::PullRequest)
+            .or_else(|| self.listed_project_context());
+        match place {
+            Some(place) => Context {
+                subject: None,
+                ..place
+            },
+            None => here,
+        }
+    }
+
+    /// The project whose pull requests the focused pane lists.
+    fn listed_project_context(&self) -> Option<Context> {
+        let CardKind::PullRequests(view) = &self.card_state(self.workspace.focused()?)?.kind else {
+            return None;
         };
-        let Some(project) = self
+        let project = self
             .sidebar_model
             .projects
             .iter()
-            .find(|project| project.repository == view.repository)
-        else {
-            return here;
-        };
-        match view.selected_number {
-            Some(number) => Context {
-                subject: None,
-                ..pull_request_context(project, number)
-            },
-            None => Context {
-                project: Some(project.repository.clone()),
-                repository: Some(project.repository.clone()),
-                label: Some(project.name.clone()),
-                subject: None,
-            },
-        }
+            .find(|project| project.repository == view.repository)?;
+        Some(Context {
+            project: Some(project.repository.clone()),
+            repository: Some(project.repository.clone()),
+            label: Some(project.name.clone()),
+            subject: None,
+        })
     }
 
     /// The pull request or issue open in the focused pane: its number and
@@ -800,7 +801,7 @@ impl Cagents {
     }
 
     /// The selected workspace, with the pull request of its worktree.
-    fn workspace_context(&self) -> Context {
+    pub(super) fn workspace_context(&self) -> Context {
         let path = match self.active_workspace_destination() {
             Some(WorkspaceDestination::Channel(id)) => self.channel_directory(id),
             _ => self.active_workspace.clone(),

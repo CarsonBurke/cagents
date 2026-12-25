@@ -2500,6 +2500,8 @@ impl Cagents {
         let [anywhere, pull_request, issue] =
             [Accepts::Nothing, Accepts::PullRequest, Accepts::Issue]
                 .map(|accepts| self.command_context(accepts));
+        // Rows name the project of a pull request in any but this one.
+        let here = self.workspace_context();
         entries.extend(self.commands.rows.iter().map(|command| {
             let context = match command.accepts {
                 Accepts::Nothing => &anywhere,
@@ -2508,7 +2510,7 @@ impl Cagents {
             };
             (
                 command.name.clone(),
-                command_run::detail(command, context, &anywhere).into(),
+                command_run::detail(command, context, &here).into(),
                 Message::Palette(Action::SavedCommand(command_run::Action::Choose(
                     command.id,
                 ))),
