@@ -1028,6 +1028,38 @@ fn row_name_with(state: &State, work: &work_ui::State) -> String {
         .expect("the row")
 }
 
+/// A comment that a chat has yet to start on, for want of an agent slot, isn't
+/// called sent until another agent is at work there.
+#[test]
+fn a_row_says_that_a_comment_waits_for_an_agent_slot() {
+    let waits = "Your comment goes out once an agent slot is free";
+    let agent = |id, state| work::Session {
+        id: session(id),
+        provider: Some(Provider::Claude),
+        title: None,
+        state,
+        background: None,
+        standing: None,
+    };
+    let mut item = branch("atlas", "a", "First", 1);
+    item.pull_request = Some(pull_request(1, "First"));
+    item.sessions = vec![agent(1, ActivityState::Working)];
+    let address = item.pull_request.as_ref().unwrap().url.clone();
+    let mut state = viewing(board(&["atlas"], vec![item.clone()]), Vec::new());
+
+    let comment = state.send_comment(address, "Split this".into());
+    assert!(state.comment_answered(comment, Ok(true)).is_none());
+    assert!(row_name(&state).contains(waits));
+    item.sessions.push(agent(2, ActivityState::Idle));
+    state.show_board(Some(&Arc::new(board(&["atlas"], vec![item.clone()]))));
+    assert!(row_name(&state).contains(waits), "nobody has started");
+    item.sessions[1].state = ActivityState::Working;
+    state.show_board(Some(&Arc::new(board(&["atlas"], vec![item]))));
+    let name = row_name(&state);
+    assert!(!name.contains(waits), "{name}");
+    assert!(name.contains("Your comment was sent"), "{name}");
+}
+
 /// An agent that can't go on is said on its row: the one in the worktree, or
 /// the one that filed the work, whose exited chat the board no longer lists.
 /// Another at work there speaks for the row instead.

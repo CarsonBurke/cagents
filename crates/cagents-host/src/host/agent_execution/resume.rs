@@ -565,7 +565,7 @@ pub(super) fn resume(
                 for id in named.into_iter().chain(ids) {
                     if still_open(host, &registry, id)? {
                         return Err(format!(
-                            "Session {id} is still open but has no stopped chat to resume; reopen it from its pane in the app"
+                            "Session {id} is still open but has no stopped chat to resume. Go to its pane in cagents to continue or restart it."
                         ));
                     }
                 }

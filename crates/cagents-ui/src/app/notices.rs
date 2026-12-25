@@ -186,6 +186,8 @@ pub(super) enum NoticeKey {
     PrCheckout(CardId),
     /// Finding the chat to ask about the lines selected in this card.
     AskedLines(CardId),
+    /// A chat with this session was started for the person, out of their sight.
+    ChatStarted(TerminalId),
     /// Queuing the work of the worktree at this path for stewarding.
     StewardWorktree(PathBuf),
     /// The pane that last left the channel this window shows, and the way to
@@ -802,7 +804,7 @@ impl TransientNotice {
     /// work still under way.
     fn lifetime(&self) -> Option<Duration> {
         (self.severity == NoticeSeverity::Success && !self.kept).then_some(match self.key {
-            Some(NoticeKey::PaneMoved) => NOTICE_OFFER_LIFETIME,
+            Some(NoticeKey::PaneMoved | NoticeKey::ChatStarted(_)) => NOTICE_OFFER_LIFETIME,
             _ => NOTICE_SUCCESS_LIFETIME,
         })
     }

@@ -2,7 +2,13 @@
 //! it. The person goes on to the next one as they send, so what comes of a
 //! comment is said on its row, and its text is kept until it has arrived.
 use super::{Effect, State};
-use crate::candidates::{CommentOutcome, SentComment};
+use crate::{
+    agent::ActivityState,
+    candidates::{CommentOutcome, SentComment},
+    model::TerminalId,
+    work::WorkSession as _,
+};
+use std::collections::HashSet;
 use uuid::Uuid;
 
 /// The outcome of a comment whose answer a closed window never saw.
@@ -12,12 +18,22 @@ const CLOSED: &str = "cagents closed before the answer came.";
 pub(super) struct Outbox {
     /// Those not known to have arrived, oldest first.
     comments: Vec<SentComment>,
-    /// The pull requests whose last comment arrived, by address, until their
-    /// work changes.
-    arrived: Vec<String>,
+    /// The last comment that arrived on each pull request, until its work
+    /// changes.
+    arrived: Vec<Arrived>,
     /// Those whose text is in the comment box again. They are kept until the
     /// box is sent or emptied, so that their row goes on saying they failed.
     put_back: Vec<Uuid>,
+}
+
+/// A comment that needs nothing more of the person.
+#[derive(Debug)]
+struct Arrived {
+    /// The address of its pull request.
+    pull_request: String,
+    /// While it waits for an agent slot, the agents that were at work there
+    /// already: another one at work has it.
+    waits_beside: Option<HashSet<TerminalId>>,
 }
 
 /// What a row says of its pull request's last comment.
@@ -26,6 +42,8 @@ pub(super) enum Standing<'a> {
     Sending,
     NotSent(&'a str),
     Unsure,
+    /// It has a chat, which starts on it once an agent slot is free.
+    WaitsForSlot,
     Arrived,
 }
 
@@ -67,7 +85,8 @@ impl Outbox {
 
     /// Forgets that comments arrived on pull requests that changed since.
     pub(super) fn settle(&mut self, changed: impl Fn(&str) -> bool) {
-        self.arrived.retain(|pull_request| !changed(pull_request));
+        self.arrived
+            .retain(|arrived| !changed(&arrived.pull_request));
     }
 
     /// What is most in need of saying about the comments on `pull_request`.
@@ -84,13 +103,15 @@ impl Outbox {
                 Standing::NotSent(_) => 0,
                 Standing::Unsure => 1,
                 Standing::Sending => 2,
-                Standing::Arrived => 3,
+                Standing::WaitsForSlot | Standing::Arrived => 3,
             })
             .or_else(|| {
-                self.arrived
-                    .iter()
-                    .any(|arrived| arrived == pull_request)
-                    .then_some(Standing::Arrived)
+                let arrived =
+                    (self.arrived.iter()).find(|arrived| arrived.pull_request == pull_request)?;
+                Some(match arrived.waits_beside {
+                    Some(_) => Standing::WaitsForSlot,
+                    None => Standing::Arrived,
+                })
             })
     }
 }
@@ -100,7 +121,9 @@ impl State {
     /// and names it for [`Self::comment_answered`].
     pub fn send_comment(&mut self, pull_request: String, text: String) -> Uuid {
         let id = Uuid::new_v4();
-        self.outbox.arrived.retain(|url| *url != pull_request);
+        self.outbox
+            .arrived
+            .retain(|arrived| arrived.pull_request != pull_request);
         self.outbox.comments.push(SentComment {
             id,
             pull_request,
@@ -110,20 +133,28 @@ impl State {
         id
     }
 
-    /// Takes what came of a comment. The person has gone on to another pull
-    /// request, so they hear of one that didn't arrive.
+    /// Takes what came of a comment: whether it waits for an agent slot, or
+    /// why it isn't known to have arrived. The person has gone on to another
+    /// pull request, so they hear of one that didn't.
     pub fn comment_answered(
         &mut self,
         id: Uuid,
-        result: Result<(), CommentOutcome>,
+        result: Result<bool, CommentOutcome>,
     ) -> Option<Effect> {
         let place = (self.outbox.comments.iter()).position(|comment| comment.id == id)?;
-        let Err(outcome) = result else {
-            let arrived = self.outbox.comments.remove(place).pull_request;
-            if !self.outbox.arrived.contains(&arrived) {
-                self.outbox.arrived.push(arrived);
+        let outcome = match result {
+            Ok(waits) => {
+                let pull_request = self.outbox.comments.remove(place).pull_request;
+                let waits_beside = waits.then(|| self.agents_at_work(&pull_request));
+                let arrived = &mut self.outbox.arrived;
+                arrived.retain(|earlier| earlier.pull_request != pull_request);
+                arrived.push(Arrived {
+                    pull_request,
+                    waits_beside,
+                });
+                return None;
             }
-            return None;
+            Err(outcome) => outcome,
         };
         let comment = &mut self.outbox.comments[place];
         let (said, why) = match &outcome {
@@ -232,14 +263,34 @@ impl State {
             .find(|comment| self.row_of(&comment.pull_request).is_none())
     }
 
-    /// Forgets that a comment arrived once its row is to be read again.
+    /// Forgets that a comment arrived once its row is to be read again, and
+    /// that it waits once an agent took it up.
     pub(super) fn settle_comments(&mut self) {
         let mut outbox = std::mem::take(&mut self.outbox);
         outbox.settle(|pull_request| {
             self.row_of(pull_request)
                 .is_some_and(|row| self.unread.contains(&row.card))
         });
+        for arrived in &mut outbox.arrived {
+            let at_work = || self.agents_at_work(&arrived.pull_request);
+            if (arrived.waits_beside.as_ref()).is_some_and(|before| !at_work().is_subset(before)) {
+                arrived.waits_beside = None;
+            }
+        }
         self.outbox = outbox;
+    }
+
+    /// The agents that are doing something in the worktree of `pull_request`.
+    fn agents_at_work(&self, pull_request: &str) -> HashSet<TerminalId> {
+        (self.row_of(pull_request).and_then(|row| self.item(row)))
+            .into_iter()
+            .flat_map(|item| &item.sessions)
+            .filter(|session| {
+                session.is_agent()
+                    && !matches!(session.state, ActivityState::Unknown | ActivityState::Idle)
+            })
+            .map(|session| session.id)
+            .collect()
     }
 
     fn row_of(&self, pull_request: &str) -> Option<&super::Row> {
@@ -268,7 +319,7 @@ mod tests {
     const ONE: &str = "https://github.com/o/r/pull/1";
     const TWO: &str = "https://github.com/o/r/pull/2";
 
-    fn failed(why: &str) -> Result<(), CommentOutcome> {
+    fn failed(why: &str) -> Result<bool, CommentOutcome> {
         Err(CommentOutcome::NotSent(why.to_owned()))
     }
 
@@ -280,7 +331,7 @@ mod tests {
         assert_eq!(state.outbox.standing(ONE), Some(Standing::Sending));
         assert!(state.close_blocker().is_some());
 
-        assert!(state.comment_answered(first, Ok(())).is_none());
+        assert!(state.comment_answered(first, Ok(false)).is_none());
         assert_eq!(state.outbox.standing(ONE), Some(Standing::Arrived));
         assert!(state.comment_to_return(ONE).is_none());
 

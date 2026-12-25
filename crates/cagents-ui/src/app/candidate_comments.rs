@@ -14,6 +14,7 @@ use crate::agent_execution::{
 };
 use crate::candidates::CommentOutcome;
 use crate::control::{ControlClient, ControlError};
+use crate::model::TerminalId;
 use crate::pull_request_review::{
     Action as ReviewAction, AgentAsk, Answering, Triage, discussion_ui::Action as Discussion,
 };
@@ -38,11 +39,21 @@ pub(super) type Chats = HashMap<String, Arc<Mutex<Option<String>>>>;
 /// Where a comment arrived.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Arrival {
-    /// With the agent that has the work.
-    ItsAgent,
+    /// With the agent that has the work, which may have to wait for an agent
+    /// slot.
+    ItsAgent { waits: bool },
     /// In a chat started with it, for the pull request of this number, which
-    /// may have to wait for an agent slot.
-    NewChat { number: u64, waits: bool },
+    /// may have to wait for a slot too.
+    NewChat { number: u64, chat: Taken },
+}
+
+/// How an agent has a comment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Taken {
+    /// Whether it starts on it only once an agent slot is free.
+    waits: bool,
+    /// Its session, once it has one.
+    session: Option<TerminalId>,
 }
 
 impl Cagents {
@@ -109,17 +120,24 @@ impl Cagents {
         result: Result<Arrival, CommentOutcome>,
     ) -> Task<Message> {
         let mut tasks = Vec::new();
-        if let Ok(Arrival::NewChat { number, waits }) = result {
-            let said = if waits {
+        if let Ok(Arrival::NewChat { number, chat }) = result {
+            let said = if chat.waits {
                 format!(
                     "A new chat for your comment on pull request #{number} will start once an agent slot is free"
                 )
             } else {
                 format!("Your comment on pull request #{number} started a new chat in its worktree")
             };
-            self.status = Some(TransientNotice::success(Raised::Asked, said));
+            let notice = TransientNotice::success(Raised::Asked, said);
+            self.status = Some(match chat.session {
+                Some(session) => notice.with_key(NoticeKey::ChatStarted(session)),
+                None => notice,
+            });
         }
-        let result = result.map(|_| ());
+        let result = result.map(|arrival| match arrival {
+            Arrival::ItsAgent { waits } => waits,
+            Arrival::NewChat { chat, .. } => chat.waits,
+        });
         if let Some(effect) = self.candidates_ui.comment_answered(comment, result) {
             tasks.push(self.candidates_effect(effect));
         }
@@ -289,13 +307,14 @@ fn deliver(
             prompt: body,
             idempotency_key: key,
         };
-        return ask(context, connect, request).map(|_| Arrival::ItsAgent);
+        return ask(context, connect, request)
+            .map(|Taken { waits, .. }| Arrival::ItsAgent { waits });
     }
     let request = first_message(shown, whose, body, new_chat, key.clone()).map_err(NotSent)?;
     let outcome = ask(context, connect, request);
     // One whose start isn't known may still have the comment.
     *started = (!matches!(outcome, Err(NotSent(_)))).then_some(key);
-    outcome.map(|waits| Arrival::NewChat { number, waits })
+    outcome.map(|chat| Arrival::NewChat { number, chat })
 }
 
 /// The agent the background service started under `key`, while it is open.
@@ -370,16 +389,16 @@ fn hand_over(
         client.agent(context.authority(), Operation::Deliver(outgoing)),
         |error| failure(context, error),
     )?;
-    Ok(Arrival::ItsAgent)
+    Ok(Arrival::ItsAgent { waits: false })
 }
 
 /// Has a new or an open agent take up what `request` says, and answers once
-/// its provider has it, or whether it waits for an agent slot first.
+/// its provider has it, or once it waits for an agent slot.
 fn ask(
     context: &Context,
     connect: impl Fn() -> Result<ControlClient, CommentOutcome>,
     mut request: Submit,
-) -> Result<bool, CommentOutcome> {
+) -> Result<Taken, CommentOutcome> {
     let mut client = connect()?;
     // That daemon starts it in the person's mode, or the nearest stricter one
     // its policy allows.
@@ -399,7 +418,7 @@ fn ask(
         match client.agent(context.authority(), prompt) {
             Ok(Reply::Prompted { accepted, start }) => {
                 if matches!(start, Start::Queued { .. }) {
-                    return Ok(waits_for_slot(&accepted.run));
+                    return Ok(Taken::as_accepted(&accepted));
                 }
                 Ok(accepted)
             }
@@ -422,24 +441,43 @@ fn ask(
             let accepted = accepted_anyway(error, kept, failed)?;
             // It goes once what the agent is doing is done.
             if follows_up && accepted.run.state == agent_execution::State::Accepted {
-                return Ok(waits_for_slot(&accepted.run));
+                return Ok(Taken::as_accepted(&accepted));
             }
             accepted
         }
     };
     let deadline = Instant::now() + STARTS_WITHIN;
     let run = accepted.run.id;
-    taken_up(accepted.run, || {
+    let mut session = session_of(&accepted.agent);
+    let waits = taken_up(accepted.run, || {
         if Instant::now() >= deadline {
             return Err("The agent hasn’t taken it up yet.".to_owned());
         }
         std::thread::sleep(LOOKS_EVERY);
         match client.agent(context.authority(), Operation::Run(run)) {
-            Ok(Reply::Status { run, .. }) => Ok(run),
+            Ok(Reply::Status { agent, run }) => {
+                session = session_of(&agent);
+                Ok(run)
+            }
             Ok(_) => Err(UNEXPECTED.to_owned()),
             Err(error) => Err(failed(error)),
         }
-    })
+    })?;
+    Ok(Taken { waits, session })
+}
+
+fn session_of(agent: &Agent) -> Option<TerminalId> {
+    agent.session.as_ref().map(HostedSession::id)
+}
+
+impl Taken {
+    /// How the agent of a request that waits for its turn has it.
+    fn as_accepted(accepted: &Accepted) -> Self {
+        Self {
+            waits: waits_for_slot(&accepted.run),
+            session: session_of(&accepted.agent),
+        }
+    }
 }
 
 /// What the daemon has of a request that `error` came of, from what it `kept`
@@ -606,6 +644,29 @@ mod tests {
             }),
             worktree: Some("/atlas/.worktrees/login".into()),
             ..Shown::default()
+        }
+    }
+
+    /// The notice that a comment started a chat leads there, once the chat is
+    /// there to open.
+    #[test]
+    fn a_comment_that_started_a_chat_offers_to_open_it() {
+        let (mut app, _) = super::super::tests::alt_tab_test_app();
+        let session = TerminalId::new();
+        for (session, offered) in [(Some(session), 1), (None, 0)] {
+            app.notices.clear();
+            let address = "https://github.com/o/r/pull/7".to_owned();
+            let comment = app.candidates_ui.send_comment(address, "Split this".into());
+            let chat = Taken {
+                waits: false,
+                session,
+            };
+            let result = Ok(Arrival::NewChat { number: 7, chat });
+            drop(app.comment_answered(comment, result));
+            let notice = app.status.take().expect("it is said");
+            app.notices.record(notice);
+            let entry = app.notices.recent().next().unwrap();
+            assert_eq!(app.entry_actions(entry).len(), offered);
         }
     }
 

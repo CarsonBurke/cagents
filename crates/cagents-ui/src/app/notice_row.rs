@@ -204,6 +204,8 @@ pub enum Action {
     ToggleDetails(Source),
     /// Go to the pane a notice is about.
     OpenPane(CardId),
+    /// Go to the chat with this session, which may have no pane here yet.
+    OpenChat(TerminalId),
     /// Go to the page of Settings a notice speaks of.
     OpenSettings(SettingsCategory),
 }
@@ -332,6 +334,12 @@ impl Cagents {
                     self.chrome_ui.close();
                 }
                 return self.focus_attention_card(card);
+            }
+            Action::OpenChat(session) => {
+                if self.chrome_ui.open_popup() == Some(chrome_ui::Popup::Notices) {
+                    self.chrome_ui.close();
+                }
+                return self.handle_chat_ui(chat_ui::Action::OpenSession(session.to_string()));
             }
             Action::OpenSettings(page) => {
                 if self.chrome_ui.open_popup() == Some(chrome_ui::Popup::Notices) {
@@ -524,6 +532,12 @@ impl Cagents {
                 })
                 .collect(),
             Some(NoticeKey::PaneMoved) => self.moved_pane_action().into_iter().collect(),
+            Some(NoticeKey::ChatStarted(session)) => vec![NoticeAction::new(
+                "Open chat",
+                "Open the chat that was started",
+                chrome_ui::notice_open_pane_id(entry.id),
+                Message::NoticeRow(Action::OpenChat(*session)),
+            )],
             Some(NoticeKey::WorktreeRestore(offer)) => self
                 .worktree_restore_action(*offer, chrome_ui::notice_restore_id(entry.id))
                 .into_iter()

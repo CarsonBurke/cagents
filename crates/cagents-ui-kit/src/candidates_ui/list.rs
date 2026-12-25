@@ -1008,6 +1008,10 @@ impl<'a> View<'a> {
                     "Your comment may not have arrived".into(),
                     design::warning_text,
                 ),
+                Standing::WaitsForSlot => (
+                    "Your comment goes out once an agent slot is free".into(),
+                    design::muted_text,
+                ),
                 Standing::Arrived => ("Your comment was sent".into(), design::muted_text),
             };
             said.push(Said {

@@ -929,13 +929,14 @@ files it changes; press one for its diff. The box beneath has the keyboard. Writ
 what should change and press `Enter`: it goes to the agent that made the pull
 request, whose chat is reopened if it had stopped, and the next one opens. If
 cagents doesn't know which agent made it, or you closed that agent, a new chat in
-its worktree starts with what you wrote, and gets what you write there next.
-`Enter` in an empty box only goes on, and `↓` and `↑` there open the next and the
-previous one. `Page Down` and `Page Up` scroll the description, `Alt+S` marks the
-pull request for stewarding, and `Escape` goes back to the list, or from a file's
-diff to the description. **Comment on GitHub** posts what you wrote there instead.
-Where Enter starts a new line in chats, it does here once something is written,
-and `Ctrl+Enter` sends.
+its worktree starts with what you wrote, and gets what you write there next. If
+its branch has no worktree on this computer, your text comes back to the box with
+the reason. `Enter` in an empty box only goes on, and `↓` and `↑` there open the
+next and the previous one. `Page Down` and `Page Up` scroll the description,
+`Alt+S` marks the pull request for stewarding, and `Escape` goes back to the list,
+or from a file's diff to the description. **Comment on GitHub** posts what you
+wrote there instead. Where Enter starts a new line in chats, it does here once
+something is written, and `Ctrl+Enter` sends.
 
 Until your comment has reached its agent, the row says how it stands. One that
 wasn't sent is back in the box when you open the pull request again. One that
