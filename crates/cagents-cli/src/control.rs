@@ -620,6 +620,7 @@ where
                 | DaemonCommand::VerifyUpdateCensus { .. }
                 | DaemonCommand::InspectUpdateRecovery { .. }
                 | DaemonCommand::InspectPendingUpdateRecovery { .. }
+                | DaemonCommand::SettleInterruptedUpdate { .. }
                 | DaemonCommand::RecoverUpdate { .. }
                 | DaemonCommand::ReopenUpdateWindows { .. }
                 | DaemonCommand::PrepareUpgrade { .. }
@@ -713,6 +714,7 @@ where
                     | DaemonCommand::RecoverUpdate { .. }
                     | DaemonCommand::ReopenUpdateWindows { .. }
                     | DaemonCommand::InspectPendingUpdateRecovery { .. }
+                    | DaemonCommand::SettleInterruptedUpdate { .. }
                     | DaemonCommand::InspectUpdateRecovery { .. }
                     | DaemonCommand::CaptureUpdateCensus { .. }
                     | DaemonCommand::VerifyUpdateCensus { .. }
@@ -809,6 +811,31 @@ where
         };
     }
 
+    let stopping_daemon = matches!(
+        &cli.command,
+        TopCommand::Daemon {
+            command: DaemonCommand::Stop { .. }
+        }
+    );
+    // Reading status must observe the daemon, never start it to answer.
+    let reading_daemon_status = matches!(
+        &cli.command,
+        TopCommand::Daemon {
+            command: DaemonCommand::Status
+        }
+    );
+    // The policy a staged owner must inherit. Status is left out: an owner
+    // that predates `--no-start` (v0.1.x) would refuse to parse it, and the
+    // installer reads `--json daemon status` from that owner.
+    let inherited_no_start = stopping_daemon
+        || cli.global.no_start
+        || std::env::var("CAGENTS_NO_START")
+            .is_ok_and(|value| matches!(value.to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
+    let no_start = inherited_no_start || reading_daemon_status;
+    let _start_policy = StartPolicy::apply(no_start);
+    let _output_policy =
+        OutputPolicy(JSON_OUTPUT.swap(cli.global.json, std::sync::atomic::Ordering::Relaxed));
+
     if let TopCommand::Account {
         command: command @ (AccountCommand::LoginHistory { .. } | AccountCommand::Forecasts),
     } = &cli.command
@@ -838,31 +865,6 @@ where
             }
         };
     }
-
-    let stopping_daemon = matches!(
-        &cli.command,
-        TopCommand::Daemon {
-            command: DaemonCommand::Stop { .. }
-        }
-    );
-    // Reading status must observe the daemon, never start it to answer.
-    let reading_daemon_status = matches!(
-        &cli.command,
-        TopCommand::Daemon {
-            command: DaemonCommand::Status
-        }
-    );
-    // The policy a staged owner must inherit. Status is left out: an owner
-    // that predates `--no-start` (v0.1.x) would refuse to parse it, and the
-    // installer reads `--json daemon status` from that owner.
-    let inherited_no_start = stopping_daemon
-        || cli.global.no_start
-        || std::env::var("CAGENTS_NO_START")
-            .is_ok_and(|value| matches!(value.to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
-    let no_start = inherited_no_start || reading_daemon_status;
-    let _start_policy = StartPolicy::apply(no_start);
-    let _output_policy =
-        OutputPolicy(JSON_OUTPUT.swap(cli.global.json, std::sync::atomic::Ordering::Relaxed));
 
     // Local evidence must remain readable when a staged owner, backend, or
     // daemon cannot start. Do not select/prepare a device or follow a route.
@@ -1277,6 +1279,7 @@ fn routes_to_staged_owner(command: &TopCommand) -> bool {
                     | DaemonCommand::VerifyUpdateCensus { .. }
                     | DaemonCommand::InspectUpdateRecovery { .. }
                     | DaemonCommand::InspectPendingUpdateRecovery { .. }
+                    | DaemonCommand::SettleInterruptedUpdate { .. }
                     | DaemonCommand::RecoverUpdate { .. }
                 | DaemonCommand::ReopenUpdateWindows { .. }
                     | DaemonCommand::StopForRebuild { .. }
@@ -1887,8 +1890,12 @@ fn handshake_reports_already_running(error: &io::Error) -> bool {
 
 /// Retained native conversations that the last daemon upgrade could not
 /// reattach and that have not since been reattached or closed, as structured
-/// data and a human warning. `None` when nothing needs attention.
+/// data and a human warning. `None` when nothing needs attention, and for
+/// another device, whose record this computer doesn't have.
 fn upgrade_attention() -> Option<(Value, String)> {
+    if cagents::device::is_remote() {
+        return None;
+    }
     let (evidence, conversations) = match cagents::upgrade::handoff::Store::existing() {
         Ok(None) => return None,
         Ok(Some(store)) => (Some(store.unattached_path()), store.unattached()),
@@ -2200,6 +2207,25 @@ fn execute_daemon(command: DaemonCommand) -> Result<CommandOutput, AppError> {
                 data: json!({"reopened":true,"notes":notes}),
                 human: notes
                     .map_or_else(|| message.into(), |notes| format!("{message}\n\n{notes}")),
+            })
+        }
+        DaemonCommand::SettleInterruptedUpdate {
+            prefix,
+            yes,
+            ignore_running_agents,
+        } => {
+            let set_aside =
+                cagents::update::settle_for_installer(&prefix, yes, ignore_running_agents)
+                    .map_err(|error| AppError::new("interrupted_update", error))?;
+            Ok(CommandOutput {
+                command: "daemon.settle_interrupted_update",
+                data: json!({ "set_aside": set_aside }),
+                // The installer reads this. Nothing in the way says nothing.
+                human: if set_aside {
+                    "set-aside".into()
+                } else {
+                    String::new()
+                },
             })
         }
         DaemonCommand::VerifyUpdateLease => {

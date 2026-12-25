@@ -168,6 +168,34 @@ pub(super) fn running_commands(
     reply::<ChatRunningCommands>(frame, proof, ChatRunningCommandsReply(running), Vec::new())
 }
 
+pub(super) fn waiting_work(
+    host: &SharedHost,
+    client_id: ClientId,
+    frame: &NamedEnvelope,
+    proof: &HostSessionProof,
+) -> Result<(NamedEnvelope, Vec<ServerMessage>), ProtocolError> {
+    use crate::chat::waiting_work::Request;
+    let ChatWaitingWork(request) = payload::<ChatWaitingWork>(frame)?;
+    let gate = control_gate(host);
+    let _shared = gate.shared();
+    // Dropping what waits is a person's window's, as settling what stopped
+    // agents left is.
+    let admitted_as = match request {
+        Request::Read(_) => ClientRequest::ReadNotifications,
+        Request::Remove { .. } => ClientRequest::AcknowledgeNotification {
+            id: uuid::Uuid::nil(),
+        },
+    };
+    admit_shared_request(host, client_id, &admitted_as)?;
+    let waiting = match request {
+        Request::Read(chat) => crate::host::chat_activity::waiting_work(host, client_id, chat),
+        Request::Remove { chat, id } => {
+            crate::host::chat_activity::remove_waiting_work(host, client_id, chat, id)
+        }
+    }?;
+    reply::<ChatWaitingWork>(frame, proof, ChatWaitingWorkReply(waiting), Vec::new())
+}
+
 pub(super) fn sent(
     host: &SharedHost,
     client_id: ClientId,

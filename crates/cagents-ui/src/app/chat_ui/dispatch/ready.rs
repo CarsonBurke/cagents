@@ -450,6 +450,7 @@ impl Cagents {
                     if runtime.session.id != session.id {
                         runtime.restored_queue = None;
                         runtime.forget_limit_wait();
+                        runtime.waiting_work = Default::default();
                     }
                     runtime.complete_exit_queue = false;
                     let previous_session = std::mem::replace(&mut runtime.session, session.clone());
@@ -813,6 +814,7 @@ impl Cagents {
                     } else {
                         self.ask_limit_wait(target)
                     },
+                    self.read_waiting_work_of(target),
                 ])
             }
             Err(failure)

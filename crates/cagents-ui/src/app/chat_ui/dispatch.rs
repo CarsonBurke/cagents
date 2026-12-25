@@ -3940,7 +3940,7 @@ impl Cagents {
                 return self.session_window_backend(slot, session, wayland);
             }
             Action::SessionLinkToken(slot, session, token) => {
-                return session_links::handoff_session_window(slot, session, token);
+                return self.session_window_token(slot, session, token);
             }
             Action::SessionLinkOpened(result) => {
                 if let Err(error) = result {
@@ -4181,6 +4181,13 @@ impl Cagents {
             }
             Action::LimitWaitRead(target, asked, answer) => {
                 return self.limit_wait_read(target, &asked, answer);
+            }
+            Action::WaitingWorkRead(answers) => self.waiting_work_read(answers),
+            Action::RemoveWaitingWork(target, id) => {
+                return self.remove_waiting_work(target, id);
+            }
+            Action::WaitingWorkRemoved(target, id, result) => {
+                return self.waiting_work_removed(target, id, result);
             }
             Action::SideQuestionSent(target, id, result) => {
                 return self.side_question_sent(target, id, result);
