@@ -8,8 +8,8 @@ use crate::{
     model::{HostSessionProof, TerminalId},
     terminal_ipc::{
         EncodedFrame, FrameCodec, FrameError, PROTOCOL_VERSION, ProtocolError, ProtocolErrorCode,
-        ServerEnvelope, ServerEnvelopeRef, ServerMessage, ServerResponse,
-        capabilities::Capabilities, named::NamedEnvelope,
+        ServerEnvelope, ServerEnvelopeRef, ServerMessage, ServerResponse, capabilities::Trailer,
+        named::NamedEnvelope,
     },
 };
 
@@ -57,7 +57,7 @@ pub(crate) struct Outbound {
 #[derive(Debug)]
 enum Encoding {
     Baseline,
-    Hello(Capabilities, Option<crate::device::DeviceId>),
+    Hello(Trailer),
     Named(Box<NamedEnvelope>),
 }
 
@@ -174,12 +174,9 @@ impl Outbound {
         }
     }
 
-    pub(crate) fn with_hello(
-        mut self,
-        answer: Option<(Capabilities, Option<crate::device::DeviceId>)>,
-    ) -> Self {
-        if let Some((capabilities, device_id)) = answer {
-            self.encoding = Encoding::Hello(capabilities, device_id);
+    pub(crate) fn with_hello(mut self, answer: Option<Trailer>) -> Self {
+        if let Some(answer) = answer {
+            self.encoding = Encoding::Hello(answer);
         }
         self
     }
@@ -204,8 +201,8 @@ impl Outbound {
         codec: &mut FrameCodec,
         writer: &mut impl io::Write,
     ) -> Result<(), String> {
-        let result = if let Encoding::Hello(capabilities, device_id) = self.encoding {
-            codec.write(writer, &capabilities.with_device_id(self.wire(), device_id))
+        let result = if let Encoding::Hello(trailer) = self.encoding {
+            codec.write(writer, &trailer.with_frame(self.wire()))
         } else if let Encoding::Named(reply) = &self.encoding {
             codec.write(writer, &reply.wire())
         } else if let Payload::Shared(publication) = &self.payload

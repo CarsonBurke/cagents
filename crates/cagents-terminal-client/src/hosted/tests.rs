@@ -289,6 +289,37 @@ fn connection_loss_invalidates_activity_without_discarding_grid_or_high_water() 
     }
 }
 
+/// The next daemon hosts the same terminal and counts from the start.
+#[test]
+fn what_the_next_turn_of_the_daemon_says_is_news() {
+    use cagents::model::TerminalOutputActivity;
+
+    let (published, _) = published_state(false);
+    let (events, received) = crossbeam_channel::bounded(4);
+    let output = |sequence| TerminalOutputActivity {
+        sequence,
+        last_output_at_unix_ms: 1_000,
+    };
+    published.follow_turn(Some(DaemonTurn::FIRST));
+    accept_server_event(&events, &published, 7, TerminalEvent::Bell).unwrap();
+    published.observe_activity(Some(output(40)));
+
+    // Reaching the same daemon again starts nothing over.
+    published.follow_turn(Some(DaemonTurn::FIRST));
+    accept_server_event(&events, &published, 1, TerminalEvent::Bell).unwrap();
+    published.observe_activity(Some(output(2)));
+    assert_eq!(received.try_iter().count(), 1);
+    assert_eq!(published.activity(), Some(output(40)));
+
+    let next = DaemonTurn::FIRST.next();
+    published.follow_turn(Some(next));
+    assert_eq!(published.turn(), Some(next));
+    accept_server_event(&events, &published, 1, TerminalEvent::Bell).unwrap();
+    published.observe_activity(Some(output(2)));
+    assert_eq!(received.try_iter().count(), 1);
+    assert_eq!(published.activity(), Some(output(2)));
+}
+
 #[test]
 fn permanent_handshake_failure_waits_for_inbox_space_or_stop() {
     for cancel in [false, true] {

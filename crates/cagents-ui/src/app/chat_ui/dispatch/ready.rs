@@ -206,8 +206,7 @@ impl Cagents {
         let missing_cli = result
             .as_ref()
             .err()
-            .and_then(|failure| chat::failure::not_installed_provider(&failure.message))
-            .filter(|provider| self.account_ui.cli_installed(*provider) != Some(true));
+            .and_then(|failure| chat::failure::not_installed_provider(&failure.message));
         let result = result.map_err(|failure| self.explain_missing_provider(target.card, failure));
         match result {
             Ok(handle) => {
