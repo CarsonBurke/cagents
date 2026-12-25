@@ -1,11 +1,11 @@
 //! Commits and stopped Git operations for local and device checkouts.
 
-use crate::replaced_folders;
+use crate::{abort_snapshot, replaced_folders};
 use cagents::{
     repository::{
-        CancellationToken, CommandSpec, CommitOutcome, CommitRequest, HeadState, MutationFailure,
-        MutationOutcome, MutationScope, Oid, OperationKind, ProcessExecutor, RepositoryError,
-        RepositoryService, ShownCheckout, ShownStep, ValidationError, git_failure,
+        AbortedOperation, CancellationToken, CommandSpec, CommitOutcome, CommitRequest, HeadState,
+        MutationFailure, MutationOutcome, MutationScope, Oid, OperationKind, ProcessExecutor,
+        RepositoryError, RepositoryService, ShownCheckout, ShownStep, ValidationError, git_failure,
         repository_warning,
     },
     worktree_cleanup,
@@ -50,8 +50,9 @@ impl<'a, E: ProcessExecutor> HistoryMutations<'a, E> {
     }
 
     /// Abandons the operation the worktree stopped in, restoring what it
-    /// held before the operation began. Resolutions already made are lost,
-    /// which is why the panel asks first.
+    /// held before the operation began. Saves a `refs/cagents/snapshots/`
+    /// snapshot first so unrelated edits can be restored afterwards; if the
+    /// snapshot fails, nothing is changed.
     ///
     /// `expected` is the operation the user saw; a worktree that has since
     /// moved on to a different one, or finished, is refused rather than
@@ -62,27 +63,87 @@ impl<'a, E: ProcessExecutor> HistoryMutations<'a, E> {
         expected: OperationKind,
         cancellation: &CancellationToken,
     ) -> Result<MutationOutcome, RepositoryError> {
+        self.abort_operation_with_snapshot(worktree, expected, cancellation)
+            .map(|aborted| aborted.outcome)
+    }
+
+    /// [`Self::abort_operation`], returning the saved snapshot alongside the
+    /// abort outcome so the caller can offer to restore edits lost by Git's
+    /// `--abort`.
+    pub fn abort_operation_with_snapshot(
+        &self,
+        worktree: &Path,
+        expected: OperationKind,
+        cancellation: &CancellationToken,
+    ) -> Result<AbortedOperation, RepositoryError> {
         let _protection = worktree_cleanup::protect(worktree)
             .map_err(|error| ValidationError::Io(error.to_string()))?;
         if let Some(refusal) = self.operation_refusal(worktree, expected, cancellation)? {
-            return Ok(refusal);
+            return Ok(AbortedOperation {
+                outcome: refusal,
+                snapshot: None,
+                restorable_files: 0,
+            });
         }
         let files =
             replaced_folders::put_back_by_abort(self.repository, worktree, expected, cancellation)?;
         if let Some(refusal) =
             replaced_folders::refusal(self.repository, worktree, "Aborting", &files, cancellation)?
         {
-            return Ok(refusal);
+            return Ok(AbortedOperation {
+                outcome: refusal,
+                snapshot: None,
+                restorable_files: 0,
+            });
         }
+        let saved = match abort_snapshot::save(self.repository, worktree, expected, cancellation) {
+            Ok(saved) => saved,
+            Err(error) => {
+                return Ok(AbortedOperation {
+                    outcome: MutationOutcome::NotApplied {
+                        failure: MutationFailure::Rejected {
+                            reason: format!(
+                                "Couldn't save a snapshot of the worktree before aborting, so nothing was changed: {error}"
+                            ),
+                        },
+                    },
+                    snapshot: None,
+                    restorable_files: 0,
+                });
+            }
+        };
         let command = self
             .repository
             .git_mutation(worktree, [expected.command(), "--abort"]);
-        Ok(self.repository.run_mutation(
+        let outcome = self.repository.run_mutation(
             &command,
             Vec::new(),
             MutationScope::AllOrNothing,
             cancellation,
-        ))
+        );
+        if matches!(outcome, MutationOutcome::NotApplied { .. }) {
+            abort_snapshot::forget(self.repository, worktree, &saved.snapshot);
+            return Ok(AbortedOperation {
+                outcome,
+                snapshot: None,
+                restorable_files: 0,
+            });
+        }
+        Ok(AbortedOperation {
+            outcome,
+            snapshot: Some(saved.snapshot),
+            restorable_files: saved.restorable_files,
+        })
+    }
+
+    /// Restores uncommitted changes saved in `snapshot` before an abort.
+    pub fn restore_abort_snapshot(
+        &self,
+        worktree: &Path,
+        snapshot: &str,
+        cancellation: &CancellationToken,
+    ) -> Result<MutationOutcome, RepositoryError> {
+        abort_snapshot::restore(self.repository, worktree, snapshot, cancellation)
     }
 
     /// Resumes the operation the worktree stopped in, once its conflicts are

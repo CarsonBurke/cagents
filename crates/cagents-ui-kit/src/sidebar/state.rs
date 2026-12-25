@@ -2875,13 +2875,18 @@ impl SidebarState {
                     paths: paths.clone(),
                 });
             }
-            SidebarAction::RequestAbortOperation { key, kind } => {
+            SidebarAction::RequestAbortOperation {
+                key,
+                kind,
+                extra_changed_files,
+            } => {
                 if !self.is_active_worktree(key) {
                     return;
                 }
                 self.git_confirmation = Some(GitConfirmation::AbortOperation {
                     key: key.clone(),
                     kind: *kind,
+                    extra_changed_files: *extra_changed_files,
                 });
             }
             SidebarAction::StashesRead { key, stashes } => {
