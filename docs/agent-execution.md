@@ -967,7 +967,7 @@ or its channel, or `unknown`. Its `sent_back` says what became of its pull reque
 when nothing more happens without you.
 `--fields` names the fields of each card to keep and prints only the cards,
 each with every field named, even one the row would leave out, and
-`data.omitted`; with `holder` among them, also `data.reading_holders` and
+`data.omitted`; with `holder` or `sent_back` among them, also `data.reading_holders` and
 `data.holders_unavailable` where some holders can't be known yet. It implies `--json`; an unknown field is refused with the list
 of valid ones.
 

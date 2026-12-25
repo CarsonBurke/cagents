@@ -188,6 +188,12 @@ fn card_json_states_each_fact_once() {
     assert_eq!(moved["pull_request"]["unpushed"], true);
     assert_eq!(moved["pull_request"]["unpulled"], true);
     assert_eq!(complete["error"], Value::Null);
+    // `--fields` offers every field a card can carry.
+    let mut carried: Vec<_> = complete.as_object().unwrap().keys().collect();
+    let mut offered = FIELDS.to_vec();
+    carried.sort();
+    offered.sort();
+    assert_eq!(carried, offered);
     // A card named by its worktree names its branch too, and a base
     // other than the project's is given.
     card.key = ItemKey::Worktree("/repo/.worktrees/login".into());
@@ -751,6 +757,11 @@ fn a_listing_says_which_problems_went_back_or_need_the_user() {
     assert_eq!(json["cards"][1].get("sent_back"), None);
     let selected = board_json(&board, &Scope::All, &told, &["sent_back".into()], NOW);
     assert_eq!(selected["cards"][1], json!({ "sent_back": null }));
+    // Named without `holder`, it is asked for all the same.
+    assert!(tells_of_holders(&["sent_back".into()]));
+    assert!(tells_of_holders(&["card".into(), "holder".into()]));
+    assert!(tells_of_holders(&[]));
+    assert!(!tells_of_holders(&["card".into()]));
 }
 
 /// The listing's own options carry into its hints: the device, the
