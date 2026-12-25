@@ -1,5 +1,10 @@
 //! Plain tables for interactive CLI output; JSON uses explicit command DTOs.
-use std::{borrow::Cow, path::Path};
+use std::{
+    borrow::Cow,
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+    sync::Mutex,
+};
 
 use serde_json::Value;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
@@ -248,7 +253,19 @@ pub(super) fn location(path: &Path, root: Option<&Path>) -> String {
 /// The project whose registry key is `repository`, by its checkout's path,
 /// which every command taking a project accepts.
 pub(super) fn project_location(repository: &Path) -> String {
-    location(cagents::workspace_model::primary_checkout(repository), None)
+    location(&project_folder(repository), None)
+}
+
+/// [`cagents::project_location::project_folder`], which may have to ask Git,
+/// once for each project however many rows of a listing name it.
+pub(super) fn project_folder(repository: &Path) -> PathBuf {
+    static FOUND: Mutex<BTreeMap<PathBuf, PathBuf>> = Mutex::new(BTreeMap::new());
+    FOUND
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .entry(repository.to_path_buf())
+        .or_insert_with(|| cagents::project_location::project_folder(repository))
+        .clone()
 }
 
 fn location_in(path: &Path, root: Option<&Path>, home: Option<&Path>) -> String {

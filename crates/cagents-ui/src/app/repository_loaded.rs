@@ -131,6 +131,9 @@ impl Cagents {
                             display_path(&checkout)
                         )));
                     }
+                    if location.kind == ProjectKind::Git {
+                        crate::project_location::remember_opened_checkout(&checkout, &location.key);
+                    }
                     location
                 };
                 Ok(PickedRepository {
@@ -847,6 +850,44 @@ mod tests {
         git(&primary, &["config", "core.worktree", "../primary"]);
         let reopened = load_repository_checkout(&linked, None, &CancellationToken::new()).unwrap();
         assert_eq!(reopened.project.name, "primary");
+    }
+
+    /// Another window and a restart have only the project's key to read it by.
+    #[test]
+    fn a_project_with_a_separate_git_directory_is_read_again_by_its_key() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let output = std::process::Command::new("git")
+            .current_dir(&root)
+            .args([
+                "init",
+                "--template=",
+                "--separate-git-dir",
+                "metadata",
+                "primary",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let (primary, metadata) = (root.join("primary"), root.join("metadata"));
+        let read = || load_repository_checkout(&metadata, None, &CancellationToken::new());
+
+        // One saved by an older version says how to bring it back.
+        let refusal = read().err().unwrap();
+        assert!(
+            refusal.contains("Open the main folder as a project"),
+            "{refusal}"
+        );
+        let picked = crate::project_location::discover_checkout(&primary).unwrap();
+        assert_eq!(picked.key, metadata);
+        let again = read().unwrap();
+        assert_eq!(again.project.name, "primary");
+        assert_eq!(again.primary, Some(primary.clone()));
+        assert_eq!(again.worktrees[0].0.path, primary);
     }
 
     /// A submodule's Git directory names its checkout in `core.worktree`.
