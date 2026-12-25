@@ -56,9 +56,12 @@ impl Cagents {
         if let Some(unsent) = unsent.iter().find(|unsent| dialog.takes_back(unsent)) {
             dialog.put_back(unsent.clone());
         }
+        dialog.reading = pull_request_branch::BranchState::of(&dialog);
         self.dialogs.pull_request_generation = self.dialogs.pull_request_generation.wrapping_add(1);
         self.dialogs.pull_request = Some(dialog);
-        iced::widget::operation::focus(pull_request_dialog_focus_id()).map(cosmic::Action::App)
+        let focus =
+            iced::widget::operation::focus(pull_request_dialog_focus_id()).map(cosmic::Action::App);
+        Task::batch([focus, self.read_pull_request_branch()])
     }
 
     /// Saves the open dialog soon, after the person changed it.

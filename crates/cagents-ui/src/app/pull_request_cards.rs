@@ -1,6 +1,8 @@
 //! Pull-request review cards, repository-pane attachment, and PR submission for [`Cagents`].
 
 use super::*;
+use crate::repository::MutationFailure;
+use cagents_source_control::NotPublished;
 use cosmic::app::Task;
 
 impl Cagents {
@@ -727,13 +729,39 @@ impl Cagents {
             None
         };
         self.pull_request_sending(&dialog);
+        let push = dialog.push().cloned();
+        let branch = dialog.branch.clone();
+        self.report_notice(TransientNotice::progress(
+            Raised::Asked,
+            NoticeKey::PullRequestCreate(dialog.project_id, dialog.worktree.clone()),
+            if push.is_some() {
+                format!("Publishing {branch}, then creating the pull request…")
+            } else {
+                "Creating the pull request…".to_owned()
+            },
+        ));
         let creation = cosmic::task::future(async move {
-            let result = tokio::task::spawn_blocking(move || match device_request {
-                Some(device_request) => device_github::create_on_device(device_request),
-                // gh never ran: every failure after it starts is an outcome.
-                None => GitHubService::system("gh")
-                    .create(&request, &CancellationToken::default())
-                    .map_err(|error| PullRequestNotSent::Refused(error.to_string())),
+            let result = tokio::task::spawn_blocking(move || {
+                // Without its new commits, GitHub would make it from old ones.
+                if let Some(push) = push {
+                    cagents_source_control::publish_branch(
+                        push,
+                        &CancellationToken::default(),
+                        pull_request_branch::ask_checkout,
+                    )
+                    .map_err(|why| PullRequestNotSent::NotPublished {
+                        branch,
+                        why,
+                        device: crate::device::selected().map(|device| device.name.clone()),
+                    })?;
+                }
+                match device_request {
+                    Some(device_request) => device_github::create_on_device(device_request),
+                    // gh never ran: every failure after it starts is an outcome.
+                    None => GitHubService::system("gh")
+                        .create(&request, &CancellationToken::default())
+                        .map_err(|error| PullRequestNotSent::Refused(error.to_string())),
+                }
             })
             .await;
             let result = joined_creation(result);
@@ -829,6 +857,13 @@ pub enum PullRequestNotSent {
     /// The device whose checkout it is runs a cagents too old to be asked;
     /// its name, when the window knows it.
     DeviceOutdated(Option<String>),
+    /// Its branch wasn't published first, or may not have been. `device` has
+    /// the checkout, when that isn't this computer.
+    NotPublished {
+        branch: String,
+        why: NotPublished,
+        device: Option<String>,
+    },
 }
 
 impl PullRequestNotSent {
@@ -850,6 +885,61 @@ impl PullRequestNotSent {
                     ),
                 )
             }
+            Self::NotPublished {
+                branch,
+                why: NotPublished::Refused(failure),
+                ..
+            } => match *failure {
+                MutationFailure::Rejected { reason } => TransientNotice::warning(
+                    Raised::Asked,
+                    format!(
+                        "{reason}. Nothing was published. Your title and description are kept, so check what this sends and try again."
+                    ),
+                ),
+                failure => TransientNotice::failure(
+                    Raised::Asked,
+                    format!(
+                        "Couldn't publish {branch}, so no pull request was created. Your title and description are kept."
+                    ),
+                    sidebar::failure_text(&failure),
+                ),
+            },
+            Self::NotPublished {
+                branch,
+                why:
+                    NotPublished::Unknown {
+                        cause,
+                        timed_out: true,
+                    },
+                device,
+            } => {
+                let instead = match device {
+                    Some(device) => format!("in a terminal on {device}"),
+                    None => "in Changes, which can wait".to_owned(),
+                };
+                TransientNotice::failure(
+                    Raised::Asked,
+                    format!(
+                        "Publishing {branch} took too long and was stopped. Push it {instead}, then create the pull request."
+                    ),
+                    cause,
+                )
+            }
+            Self::NotPublished {
+                branch,
+                why:
+                    NotPublished::Unknown {
+                        cause,
+                        timed_out: false,
+                    },
+                ..
+            } => TransientNotice::failure(
+                Raised::Asked,
+                format!(
+                    "Couldn't tell whether {branch} was published. No pull request was created, so you can safely try again."
+                ),
+                cause,
+            ),
         }
     }
 }

@@ -1855,3 +1855,19 @@ fn a_checkout_says_whether_the_pull_requests_branch_still_exists() {
         );
     }
 }
+
+#[test]
+fn an_ssh_alias_is_another_host_with_the_same_repository() {
+    let key = GitHubRepoKey::new("github.com", None, "o", "r").unwrap();
+    for (address, alias) in [
+        ("git@work:O/r.git", true),
+        ("ssh://git@ssh.github.com:443/o/r", true),
+        ("git@github.com:o/r.git", false),
+        ("git@work:me/r.git", false),
+        ("git@gitlab.com:o/r.git", false),
+        ("https://mirror.example/o/r", false),
+        ("/srv/o/r", false),
+    ] {
+        assert_eq!(is_ssh_alias(address, &key), alias, "{address}");
+    }
+}

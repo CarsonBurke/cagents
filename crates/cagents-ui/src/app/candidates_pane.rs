@@ -848,8 +848,11 @@ impl Cagents {
                 dialog.title = candidate.title.clone();
                 dialog.body = candidate.description.clone().into();
             }
-            if dialog.base.trim().is_empty() {
-                dialog.base = git::short_ref(&candidate.base_branch).to_owned();
+            // The branch's own read finds what a remote branch is on GitHub.
+            if dialog.base.trim().is_empty()
+                && let Some(base) = candidate.base_branch.strip_prefix("refs/heads/")
+            {
+                dialog.base = base.to_owned();
             }
             dialog.candidate = Some(candidate.id);
         }
@@ -1226,14 +1229,8 @@ mod tests {
         assert!(!app.unusable_providers().contains(&Provider::Codex));
     }
 
-    /// Work filed for review has a page to read, which its row opens and
-    /// leaving gives the keyboard back to.
-    #[test]
-    fn a_row_opens_the_page_of_what_was_filed_from_it() {
-        let mut app = crate::app::tests::context_inspector_test_app(false);
-        app.settings.candidates_enabled = true;
-        drop(app.open_candidates(None));
-        let filed = wire::Candidate {
+    fn filed() -> wire::Candidate {
+        wire::Candidate {
             id: CandidateId::from(uuid::Uuid::from_u128(7)),
             title: "Close the seam".into(),
             description: String::new(),
@@ -1249,7 +1246,58 @@ mod tests {
             last_viewed_ms: None,
             worktree_gone: false,
             session_ended: false,
-        };
+        }
+    }
+
+    /// GitHub knows a base by its own name, not as `origin/main`.
+    #[test]
+    fn a_pull_request_from_a_candidate_never_goes_into_a_remote_s_copy() {
+        for (base_branch, base) in [
+            ("refs/heads/release", "release"),
+            ("refs/remotes/origin/main", ""),
+        ] {
+            let mut app = crate::app::tests::context_inspector_test_app(false);
+            let candidate = wire::Candidate {
+                base_branch: base_branch.into(),
+                ..filed()
+            };
+            let project_id = ProjectId::new();
+            app.sidebar_model.projects.push(SidebarProject::new(
+                project_id,
+                crate::repository::RepositoryId::new(),
+                "atlas".into(),
+                candidate.project.clone(),
+                vec![SidebarWorktree::from_durable(
+                    crate::model::WorktreeId::new(),
+                    candidate.worktree.clone(),
+                    Some(candidate.branch.clone()),
+                )],
+                Vec::new(),
+            ));
+            app.repository_load.github_availability.insert(
+                project_id,
+                GitHubAvailability::Ready {
+                    repository_key: GitHubRepoKey::new("github.com", None, "owner", "repo")
+                        .unwrap(),
+                    pull_requests: Vec::new(),
+                    read: None,
+                },
+            );
+            drop(app.candidate_pull_request(candidate));
+            let dialog = app.dialogs.pull_request.as_ref().expect("the dialog");
+            assert_eq!(dialog.title, "Close the seam");
+            assert_eq!(dialog.base, base);
+        }
+    }
+
+    /// Work filed for review has a page to read, which its row opens and
+    /// leaving gives the keyboard back to.
+    #[test]
+    fn a_row_opens_the_page_of_what_was_filed_from_it() {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        app.settings.candidates_enabled = true;
+        drop(app.open_candidates(None));
+        let filed = filed();
         let id = filed.id;
         let card = CardRef {
             project: filed.project.clone(),

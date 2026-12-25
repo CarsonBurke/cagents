@@ -544,13 +544,19 @@ unavailable, cagents shows a notice and checks once a minute until watching
 recovers. Network filesystems and submodules retain this fallback because their
 changes may not produce local filesystem events.
 
+### Create a pull request
+
+**Open or create pull request…** on a worktree publishes its branch first when
+GitHub doesn't have it, or pushes its new commits. The dialog says how many, and
+the button says so. It never pushes the branch your work lands on.
+
 ### If creating a pull request fails
 
 If pull-request creation fails, cagents restores the submitted title,
 description, branches, and draft setting. If the remote outcome is uncertain,
 the form stays editable but another attempt is blocked until you check GitHub
 and confirm that no pull request was created. A GitHub refresh immediately
-revokes mutation authority: missing CLI, unauthenticated, unassociated, loading,
+revokes mutation authority: missing CLI, unauthenticated, unassociated,
 failed, and ready-empty are distinct states. Pull request rows kept from an
 earlier refresh are stale display data, never a target for changes, and only a
 matching refresh re-enables creation.

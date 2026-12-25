@@ -5797,7 +5797,7 @@ fn submitted_pull_request(app: &mut Cagents) -> PullRequestDialog {
 }
 
 /// The current submission of `dialog` completing with `result`.
-fn pull_request_completion(
+pub(super) fn pull_request_completion(
     app: &Cagents,
     dialog: &PullRequestDialog,
     result: Result<PullRequestCreationOutcome, PullRequestNotSent>,
@@ -5809,7 +5809,7 @@ fn pull_request_completion(
     }
 }
 
-fn pull_request_test_dialog() -> PullRequestDialog {
+pub(super) fn pull_request_test_dialog() -> PullRequestDialog {
     PullRequestDialog {
         project_id: ProjectId::new(),
         repository: GitHubRepoKey::new("github.com", None, "owner", "repo").unwrap(),
@@ -5823,10 +5823,11 @@ fn pull_request_test_dialog() -> PullRequestDialog {
         retry_confirmation: None,
         candidate: None,
         edited: false,
+        reading: None,
     }
 }
 
-fn authorize_pull_request_test(app: &mut Cagents, dialog: &PullRequestDialog) {
+pub(super) fn authorize_pull_request_test(app: &mut Cagents, dialog: &PullRequestDialog) {
     app.repository_load.github_availability.insert(
         dialog.project_id,
         GitHubAvailability::Ready {
@@ -5837,7 +5838,7 @@ fn authorize_pull_request_test(app: &mut Cagents, dialog: &PullRequestDialog) {
     );
 }
 
-fn pull_request_test_failure(exit_code: i32) -> crate::repository::ProcessFailure {
+pub(super) fn pull_request_test_failure(exit_code: i32) -> crate::repository::ProcessFailure {
     crate::repository::ProcessFailure {
         kind: crate::repository::ProcessFailureKind::Exit,
         program: "gh".into(),
@@ -8047,6 +8048,7 @@ fn dirty_close_restores_the_actual_underlying_modal_focus_target() {
         retry_confirmation: None,
         candidate: None,
         edited: false,
+        reading: None,
     });
     assert_eq!(
         app.nested_modal_focus_target().unwrap().to_string(),

@@ -1087,13 +1087,18 @@ impl Cagents {
     }
 
     pub(in crate::app) fn pull_request_dictation_dismiss(&mut self) {
-        if !matches!(
-            self.chat_ui.dictation.pull_request.pane,
-            Some(Pane::Session(_))
-        ) {
+        if !self.pull_request_dictating() {
             self.chat_ui.dictation.pull_request.pane = None;
         }
         self.chat_ui.dictation.pull_request.note = None;
+    }
+
+    /// Whether the description is being dictated.
+    pub(in crate::app) fn pull_request_dictating(&self) -> bool {
+        matches!(
+            self.chat_ui.dictation.pull_request.pane,
+            Some(Pane::Session(_))
+        )
     }
 
     pub(in crate::app) fn pull_request_dictation_edited(&mut self) {
@@ -3020,6 +3025,7 @@ mod tests {
             retry_confirmation: None,
             candidate: None,
             edited: false,
+            reading: None,
         });
         // Put the caret at the end of "Summary:".
         let end = last_position(&app.dialogs.pull_request.as_ref().unwrap().body.0);

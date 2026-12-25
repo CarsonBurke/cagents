@@ -11,6 +11,8 @@ mod discard_recovery;
 mod files;
 mod history_mutations;
 mod index;
+#[cfg(feature = "ui")]
+mod pull_request;
 mod stash;
 pub mod upstream;
 
@@ -29,6 +31,10 @@ pub use commit_all::{CommitAll, commit_all};
 pub use device_review::{DeviceReview, device_polling_scope, review_outdated, window_review};
 pub use history_mutations::HistoryMutations;
 pub use index::Index;
+#[cfg(feature = "ui")]
+pub use pull_request::{
+    BranchPush, NotPublished, PullRequestBranch, Sends, publish_branch, read_pull_request_branch,
+};
 
 use cagents::github::{GitHubAvailability, GitHubService};
 use cagents::repository::{

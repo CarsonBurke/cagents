@@ -17,7 +17,7 @@ use crate::sidebar::{self, ActiveWorktreeKey};
 
 use super::{
     DIALOG_TRANSITION_DURATION, SaveHealthState, SettingsCategory, context_sections,
-    pane_inspector, pull_request_ui, slots,
+    pane_inspector, pull_request_branch::BranchState, pull_request_ui, slots,
 };
 
 /// Per-project GitHub availability with a monotonic revision counter so
@@ -160,6 +160,9 @@ pub struct PullRequestDialog {
     pub(super) candidate: Option<crate::candidates::CandidateId>,
     /// Whether the person changed it, now or before it was put back.
     pub(super) edited: bool,
+    /// The branch as Git has it; `None` without a worktree on one, and where
+    /// the device is too old to be asked.
+    pub(super) reading: Option<Box<BranchState>>,
 }
 
 impl PullRequestDialog {
@@ -168,6 +171,7 @@ impl PullRequestDialog {
             && !self.head.trim().is_empty()
             && !self.base.trim().is_empty()
             && self.retry_confirmation != Some(false)
+            && !self.held()
     }
 }
 

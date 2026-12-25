@@ -774,6 +774,12 @@ pub enum Message {
     PullRequestDictationDownload,
     PullRequestDictationDismiss,
     SubmitPullRequest,
+    /// What the open create pull request dialog's branch would send, or why
+    /// it couldn't be read.
+    PullRequestBranchRead {
+        read_id: u64,
+        result: Result<Box<cagents_source_control::PullRequestBranch>, String>,
+    },
     PullRequestCreated {
         dialog: Box<PullRequestDialog>,
         generation: u64,

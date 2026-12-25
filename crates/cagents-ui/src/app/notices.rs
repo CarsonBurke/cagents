@@ -94,6 +94,9 @@ pub(super) enum NoticeKey {
     GitFetch(ActiveWorktreeKey),
     /// Pulling into this exact worktree identity.
     GitPull(ActiveWorktreeKey),
+    /// Creating a pull request from this checkout of the project, and
+    /// publishing its branch first.
+    PullRequestCreate(ProjectId, Option<PathBuf>),
     /// Returning this chat to a terminal, or saving that it did.
     ChatReturn(CardId),
     /// Closing this chat, which the daemon refused.

@@ -1856,6 +1856,20 @@ pub(crate) fn review_aliases<'a>(
     })
 }
 
+/// Whether `address` can be `key`'s repository under a host that SSH's own
+/// configuration names, as `git@work:owner/repo` is.
+pub fn is_ssh_alias(address: &str, key: &GitHubRepoKey) -> bool {
+    let Some(url) = remote_url(address).filter(|url| url.scheme() == "ssh") else {
+        return false;
+    };
+    repository_key_from_url(&url).is_some_and(|candidate| {
+        !candidate.host.eq_ignore_ascii_case(&key.host)
+            && !OTHER_FORGES.contains(&candidate.host.as_str())
+            && candidate.owner.eq_ignore_ascii_case(&key.owner)
+            && candidate.name.eq_ignore_ascii_case(&key.name)
+    })
+}
+
 /// Whether checking the effective SSH hostname could identify the fetch remote.
 pub fn has_review_alias_candidate(
     remotes: &[crate::git::RemoteRecord],
