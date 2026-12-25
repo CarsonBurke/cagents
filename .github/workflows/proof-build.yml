@@ -1,0 +1,84 @@
+name: Proof build
+
+# The programs scripts/prove-update moves a working cagents between, built with
+# production identity from the pushed head. Runs only for the branches it names.
+on:
+  push:
+    branches:
+      - "proof/build/way-in-*"
+
+permissions:
+  contents: read
+
+env:
+  RUSTUP_TOOLCHAIN: 1.93.0
+  RUSTUP_AUTO_INSTALL: "0"
+  # One more trusted key, for made-up releases only; these programs are never published.
+  CAGENTS_UPDATE_REHEARSAL_KEYS: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHNy1/x0tIZcazIUAVLrZ4EWbiteFIYwi3NvlIUlIyOB\nssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILBoT4sq5onVJD+xACZyw/f3aG1RYa1aHm2kvG3eRsV4"
+  CAGENTS_BUILD_METADATA: "_"
+
+jobs:
+  build:
+    name: ${{ matrix.version }} ${{ matrix.program }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: true
+      matrix:
+        version: [this]
+        program: [cagents, cagentsd, cagents-ui]
+    steps:
+      - name: Check out the pushed head
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Install native build dependencies
+        run: |
+          sudo apt-get -qq update
+          sudo apt-get -qq install --yes --no-install-recommends \
+            libasound2-dev libdbus-1-dev libegl1-mesa-dev libfontconfig1-dev libfreetype6-dev libgbm-dev \
+            libgl1-mesa-dev libssl-dev libudev-dev libwayland-dev libxkbcommon-dev
+      - name: Make up the next version
+        if: matrix.version == 'next'
+        run: |
+          test -x scripts/made-up-next || { echo "no made-up next version yet"; exit 1; }
+          scripts/made-up-next .
+          git diff
+      - name: Install the pinned toolchain
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update
+      - name: Download crates
+        run: cargo fetch
+      - name: Download Ghostty's release and Zig
+        if: matrix.program == 'cagentsd'
+        run: |
+          archives=$RUNNER_TEMP/ghostty-vt
+          mkdir "$archives"
+          grep -E ' libghostty-vt-[0-9.]+(-deps)?\.tar\.gz$' crates/ghostty-vt-sys/upstream/SHA256SUMS > "$archives/SHA256SUMS"
+          cd "$archives"
+          while read -r _ name; do
+            version=${name#libghostty-vt-} version=${version%.tar.gz} version=${version%-deps}
+            curl --proto '=https' -fsSL --retry 3 "https://release.files.ghostty.org/libghostty-vt/$version/$name" -o "$name"
+          done < SHA256SUMS
+          sha256sum --check --strict SHA256SUMS
+          printf '%s\n' "GHOSTTY_VT_ARCHIVE_DIR=$archives" >> "$GITHUB_ENV"
+          curl --proto '=https' -fsSL --retry 3 https://ziglang.org/download/0.17.1/zig-x86_64-linux-0.17.1.tar.xz -o "$RUNNER_TEMP/zig.tar.xz"
+          echo "3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a  $RUNNER_TEMP/zig.tar.xz" | sha256sum --check --strict
+          tar -xJf "$RUNNER_TEMP/zig.tar.xz" -C "$RUNNER_TEMP"
+          printf '%s\n' "$RUNNER_TEMP/zig-x86_64-linux-0.17.1" >> "$GITHUB_PATH"
+      - name: Build
+        run: |
+          case ${{ matrix.program }} in
+            cagents) package=cagents-cli ;;
+            cagentsd) package=cagents-host ;;
+            *) package=${{ matrix.program }} ;;
+          esac
+          cargo build --offline --profile local -p "$package" --bin ${{ matrix.program }}
+          strip --strip-debug target/local/${{ matrix.program }}
+      - name: Keep the program
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.version }}-${{ matrix.program }}
+          path: target/local/${{ matrix.program }}
+          if-no-files-found: error
+          retention-days: 2
