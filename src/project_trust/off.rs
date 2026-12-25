@@ -8,7 +8,10 @@
 //! because of what can't be told.
 
 use super::*;
-use crate::{agent_execution::permission::codex_launch, chat::clear_claude_mode_options};
+use crate::{
+    agent_execution::permission::codex_launch,
+    chat::{clear_claude_mode_options, permission_mode::spec_mode},
+};
 use std::ffi::OsStr;
 
 /// The row of a chat in a project that is off. `settings_unread` says that it
@@ -1040,15 +1043,26 @@ impl Asked {
 
 /// Settles a Codex thread of `recipe` in a project that is off, and its row.
 /// `asked` says which modes its launch names because somebody asked for them.
-/// Those stand where what the project forbids can't be told.
+/// Those stand where what the project forbids can't be told, and so does the
+/// mode `picked` for the conversation since, in place of what the launch names.
 pub fn start_codex_off(
     recipe: &LaunchRecipe,
     place: &Place,
     asked: Asked,
     settings_unread: bool,
+    picked: Option<&str>,
 ) -> (CodexTrust, Item) {
     let system = Path::new(codex::SYSTEM);
-    codex_off(recipe, place, asked, settings_unread, system)
+    codex_off(recipe, place, asked, settings_unread, picked, system)
+}
+
+/// `mode`, a chat's, by the names of its settings in `thread/start`.
+fn codex_modes(mode: &str) -> Option<BTreeMap<&'static str, &'static str>> {
+    let (approval, sandbox) = codex_launch(spec_mode(Provider::Codex, mode));
+    [(&codex::APPROVAL, approval), (&codex::SANDBOX, sandbox?)]
+        .into_iter()
+        .map(|(choice, mode)| Some((choice.setting, choice.mode(choice.rank(mode)?))))
+        .collect()
 }
 
 fn codex_off(
@@ -1056,6 +1070,7 @@ fn codex_off(
     place: &Place,
     asked: Asked,
     settings_unread: bool,
+    picked: Option<&str>,
     system: &Path,
 ) -> (CodexTrust, Item) {
     let mut unread = BTreeSet::new();
@@ -1084,7 +1099,14 @@ fn codex_off(
     // Whether the project's modes allow more than the person's own, and whether
     // that can't be told.
     let (mut held, mut untold) = (false, false);
-    let launched = codex::launched(&recipe.arguments);
+    let picked = picked.and_then(codex_modes).unwrap_or_default();
+    let mut launched = codex::launched(&recipe.arguments);
+    launched.extend(picked.clone());
+    let asked = if picked.is_empty() {
+        asked
+    } else {
+        Asked::Both
+    };
     // The rank of a mode that somebody asked for with the launch, where it isn't
     // the strictest. A resumed thread can have a looser one from the project.
     let chosen = |choice: &codex::Choice| {
@@ -1094,7 +1116,13 @@ fn codex_off(
             .filter(|rank| *rank > 0)
     };
     let own = codex::Own::read(recipe, system);
-    let saved = saved_sandbox(&project, own.as_ref().ok(), &launched, recipe);
+    let mut saved = saved_sandbox(&project, own.as_ref().ok(), &launched, recipe);
+    if let Ok(own) = &own {
+        let known = [&codex::SANDBOX, &codex::APPROVAL]
+            .into_iter()
+            .filter_map(|choice| own.known(choice, chosen(choice)));
+        saved.known.extend(known);
+    }
     match own {
         Ok(own) => {
             trust.modes = own.defaults();
@@ -1204,6 +1232,16 @@ fn codex_off(
     if trust.limits.get(sandbox) == Some(&codex::SANDBOX.modes[0]) {
         trust.resumed.insert(sandbox, codex::SANDBOX.modes[0]);
     }
+    // It may have what was picked and no more. That isn't sent with a resume: the
+    // thread can have been made stricter elsewhere since, and stays so.
+    for choice in [&codex::SANDBOX, &codex::APPROVAL] {
+        let rank = picked
+            .get(choice.setting)
+            .and_then(|mode| choice.rank(mode));
+        trust
+            .limits
+            .extend(rank.and_then(|rank| choice.limit(rank)));
+    }
     let mut sentences = vec![
         "This chat started without the project’s settings, MCP servers and AGENTS.md. Its skills may still be offered.".to_owned(),
     ];
@@ -1282,6 +1320,7 @@ fn saved_sandbox(
         .map(|named| sandbox.modes[named]);
     SavedSandbox {
         mode,
+        known: BTreeMap::new(),
         workspace,
         profiles: own.map(codex::Own::profiles).unwrap_or_default(),
         folders: own_folders(own, recipe),

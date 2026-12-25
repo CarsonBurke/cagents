@@ -185,6 +185,9 @@ pub(super) fn return_terminal(
     let permissions_checked =
         check_antigravity_terminal_permissions(&recipe, &execution_environment)
             .map_err(unavailable)?;
+    if let Some(chats) = host.services().unfinished() {
+        chats.mode_unsure(&session);
+    }
     if session.launch.provider == Provider::Codex
         && (session.terminal.is_some()
             || session

@@ -805,10 +805,14 @@ pub fn reads_until_chosen() -> Item {
 }
 
 /// The row of a resumed Codex chat whose project is off, for what it was saved
-/// with that can have come from the project and that no update takes away: a
-/// permission `profile`, and `folders` it can write to. `None` without either.
-pub fn kept_from_project(profile: Option<&str>, folders: &[&str]) -> Option<Item> {
+/// with that can have come from the project and that nothing takes away: a
+/// `mode` nobody is known to have picked, a permission `profile`, and `folders`
+/// it can write to. `None` without any.
+pub fn kept_from_project(mode: bool, profile: Option<&str>, folders: &[&str]) -> Option<Item> {
     let quoted = |name: &str| format!("“{}”", plain(name, MAX_NAME));
+    let mode = mode.then(|| {
+        "Its permission mode allows more than your own Codex configuration, and may come from the project. Choose a mode in the chat to keep or change it.".to_owned()
+    });
     let profile = profile.map(|profile| {
         format!(
             "Codex keeps the permission profile {} for it, which your own configuration doesn’t choose. Choose a mode in the chat to leave it.",
@@ -822,7 +826,7 @@ pub fn kept_from_project(profile: Option<&str>, folders: &[&str]) -> Option<Item
             enumerated(&names)
         )
     });
-    let sentences: Vec<_> = profile.into_iter().chain(folders).collect();
+    let sentences: Vec<_> = mode.into_iter().chain(profile).chain(folders).collect();
     (!sentences.is_empty()).then(|| Item {
         id: "cagents-project-kept".into(),
         ..notice(
@@ -950,13 +954,17 @@ pub struct CodexTrust {
     pub left: BTreeSet<String>,
 }
 
-/// What a project that is off leaves of the sandbox a Codex thread was saved
-/// with, which can have come from the project's own file.
+/// What a project that is off leaves of the sandbox and modes a Codex thread was
+/// saved with, which can have come from the project's own file.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SavedSandbox {
     /// The sandbox its launch names, where the person's own may allow more:
     /// Codex goes by that one if it can't restore the thread's.
     pub mode: Option<&'static str>,
+    /// The loosest sandbox and approval policy it is known to have without the
+    /// project, by their names in `thread/start`. One that may be any, or that
+    /// can't be told, isn't here.
+    pub known: BTreeMap<&'static str, &'static str>,
     /// Settings of a sandbox that writes to the project, by their names in
     /// `thread/settings/update`.
     pub workspace: BTreeMap<&'static str, bool>,
@@ -1823,6 +1831,28 @@ mod codex {
             } else {
                 Err(Left)
             }
+        }
+
+        /// The loosest mode of `choice` a thread can have without the project:
+        /// the person's own, or the one at `asked`, which its launch named for
+        /// somebody. `None` where that is any mode, or can't be told.
+        pub(super) fn known(
+            &self,
+            choice: &Choice,
+            asked: Option<usize>,
+        ) -> Option<(&'static str, &'static str)> {
+            // Codex puts the administrator's before a project's.
+            let managed = self
+                .configurations
+                .last()
+                .is_some_and(|managed| managed.contains_key(choice.key));
+            if managed {
+                return None;
+            }
+            // In a project it trusted before, Codex lets a chat write.
+            let own = self.rank(choice, &Launched::new()).ok()?.unwrap_or(1);
+            let rank = asked.map_or(own, |asked| asked.max(own));
+            (rank + 1 < choice.modes.len()).then(|| (choice.setting, choice.modes[rank]))
         }
 
         /// The strictest mode of `choice`, for where what the project forbids

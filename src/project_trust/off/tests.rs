@@ -725,7 +725,14 @@ fn a_nested_folder_starts_without_what_a_folder_that_is_off_brings() {
     let around = format!("It is off with {},", shown(&fixture.path("project")));
     assert!(started.says.unwrap().starts_with(&around));
     let recipe = fixture.recipe("project/nested", &[]);
-    let (trust, notice) = codex_off(&recipe, &place, Asked::Both, false, &fixture.path("etc"));
+    let (trust, notice) = codex_off(
+        &recipe,
+        &place,
+        Asked::Both,
+        false,
+        None,
+        &fixture.path("etc"),
+    );
     assert_eq!(held(&trust), STRICTEST[..1]);
     for folder in ["project", "project/nested"] {
         let folder = fixture.path(folder);
@@ -769,7 +776,14 @@ fn a_home_that_is_off_limits_a_chat_in_it_to_nothing() {
     let off = start_claude_off(&mut arguments, &recipe, &place, None, None, false).unwrap();
     assert!(off.limits.is_empty(), "{:?}", off.limits);
     assert!(off.notice.is_none());
-    let (trust, _) = codex_off(&recipe, &place, Asked::Both, false, &fixture.path("etc"));
+    let (trust, _) = codex_off(
+        &recipe,
+        &place,
+        Asked::Both,
+        false,
+        None,
+        &fixture.path("etc"),
+    );
     assert_eq!(held(&trust), []);
     assert!(start_off(Provider::Muse, &recipe, &place, false).is_none());
 }
@@ -878,7 +892,7 @@ fn an_unread_choice_is_said_to_be_why_the_project_is_off() {
     assert!(!refused.contains("The project is off"), "{refused}");
     let settings = crate::instance::settings_path().unwrap();
     assert!(refused.contains(&shown(&settings)), "{refused}");
-    let (_, notice) = start_codex_off(&recipe, &place, Asked::Both, true);
+    let (_, notice) = start_codex_off(&recipe, &place, Asked::Both, true, None);
     assert!(says(notice).starts_with(why));
     assert!(says(joined_server(true)).starts_with(why));
     assert!(!says(joined_server(false)).contains(why));
@@ -900,6 +914,7 @@ fn codex_asked(
         &fixture.place(directory).unwrap(),
         asked,
         false,
+        None,
         &fixture.path("etc"),
     );
     (trust, says(notice))
@@ -1170,6 +1185,115 @@ fn a_codex_chat_nobody_chose_a_mode_for_goes_no_further_than_the_persons_own() {
     assert!(said.contains("“approval_policy”"), "{said}");
 }
 
+/// A mode somebody picked for a conversation stands in place of what its launch
+/// names and of what the project's files say, or may say.
+#[test]
+fn a_mode_picked_for_a_codex_chat_stands() {
+    let fixture = Fixture::new();
+    let project = "project/.codex/config.toml";
+    let written = [
+        ("approvalPolicy", "on-request"),
+        ("sandbox", "workspace-write"),
+    ];
+    let nothing: &[&str] = &[];
+    let stricter: &[&str] = &["-a", "untrusted", "-s", "read-only"];
+    for (projects, forbids) in [
+        (
+            "approval_policy = 'never'\nsandbox_mode = 'danger-full-access'",
+            false,
+        ),
+        (
+            "approval_policy = 'untrusted'\nsandbox_mode = 'read-only'",
+            false,
+        ),
+        ("sandbox_mode = ", true),
+    ] {
+        fixture.write(project, projects);
+        for launch in [nothing, stricter] {
+            let start = |picked| {
+                let (trust, notice) = codex_off(
+                    &fixture.recipe("project", launch),
+                    &fixture.place("project").unwrap(),
+                    Asked::Neither,
+                    false,
+                    Some(picked),
+                    &fixture.path("etc"),
+                );
+                (trust, says(notice))
+            };
+            // Nothing holds one that may do anything.
+            let none: &[(&str, &str)] = &[];
+            for (mode, limits) in [("workspaceWrite", &written[..]), ("yolo", none)] {
+                let (trust, said) = start(mode);
+                assert_eq!(held(&trust), limits, "{projects} {launch:?}");
+                assert_eq!(trust.resumed, BTreeMap::new());
+                assert!(!said.contains(HELD_TO_OWN), "{said}");
+                let left = said.contains("what the project forbids there doesn’t hold");
+                assert_eq!(left, forbids, "{said}");
+            }
+        }
+    }
+    // None is sent with a resume, not even the strictest sandbox. Codex would then
+    // give up the policy it saved.
+    fixture.write(project, "");
+    let (trust, _) = codex_off(
+        &fixture.recipe("project", nothing),
+        &fixture.place("project").unwrap(),
+        Asked::Both,
+        false,
+        Some("readOnly"),
+        &fixture.path("etc"),
+    );
+    let reads = [("approvalPolicy", "on-request"), ("sandbox", "read-only")];
+    assert_eq!(held(&trust), reads);
+    assert_eq!(trust.resumed, BTreeMap::new());
+}
+
+/// What a chat has beyond the person's own modes, and beyond what somebody named
+/// for it, may come from the project, whatever its files say by now.
+#[test]
+fn a_codex_chat_is_known_to_have_what_the_person_or_its_launch_chose() {
+    let fixture = Fixture::new();
+    let own = "home/.codex/config.toml";
+    let written = [
+        ("approvalPolicy", "on-request"),
+        ("sandbox", "workspace-write"),
+    ];
+    let yolo = "approval_policy = 'never'\nsandbox_mode = 'danger-full-access'";
+    let nothing: &[&str] = &[];
+    let known = |persons: &str, launch: &[&str], asked| {
+        fixture.write(own, persons);
+        let (trust, _) = codex_asked(&fixture, "project", launch, asked);
+        trust.saved.unwrap().known
+    };
+    for (persons, launch, asked, expected) in [
+        ("", nothing, Asked::Both, &written[..]),
+        (
+            "sandbox_mode = 'read-only'",
+            &[],
+            Asked::Both,
+            &[("approvalPolicy", "on-request"), ("sandbox", "read-only")],
+        ),
+        (yolo, &[], Asked::Both, &[]),
+        ("", &["--yolo"], Asked::Both, &[]),
+        // Another agent passed that on.
+        ("", &["--yolo"], Asked::Neither, &written),
+        // It can't be told.
+        ("profile = 'mine'", &[], Asked::Both, &[]),
+    ] {
+        let expected: BTreeMap<_, _> = expected.iter().copied().collect();
+        assert_eq!(
+            known(persons, launch, asked),
+            expected,
+            "{persons} {launch:?}"
+        );
+    }
+    // The administrator's comes before a project's.
+    fixture.write("etc/managed_config.toml", "sandbox_mode = 'read-only'");
+    let approval = BTreeMap::from([written[0]]);
+    assert_eq!(known("", nothing, Asked::Both), approval);
+}
+
 /// Codex restores the sandbox a thread was saved with, which the project's file
 /// can have widened, and falls back on the person's own.
 #[test]
@@ -1375,7 +1499,14 @@ fn codex_is_told_no_by_every_name_of_the_project() {
     std::os::unix::fs::symlink(fixture.path("project"), fixture.path("link")).unwrap();
     let recipe = fixture.recipe("link/a \"b\".c", &[]);
     let place = fixture.place("project/a \"b\".c").unwrap();
-    let (trust, _) = codex_off(&recipe, &place, Asked::Both, false, &fixture.path("etc"));
+    let (trust, _) = codex_off(
+        &recipe,
+        &place,
+        Asked::Both,
+        false,
+        None,
+        &fixture.path("etc"),
+    );
     let names = ["link", "link/a \"b\".c", "project", "project/a \"b\".c"]
         .map(|name| fixture.path(name).to_string_lossy().into_owned());
     let told: Vec<_> = trust.projects.as_object().unwrap().keys().collect();

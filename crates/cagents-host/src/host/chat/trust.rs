@@ -51,7 +51,8 @@ fn own_settings() -> Option<AppSettings> {
 /// as much of it as its project leaves a chat where that is off. The provider
 /// reported the mode, so the project itself can have set it while it was on.
 /// `launch` starts the next process, and a mode somebody asked for with it
-/// stands. The caller doesn't hold the registry.
+/// stands, as does one somebody picked for the conversation. The caller holds
+/// neither the registry nor the host.
 pub(in crate::host) fn mode_within_limits(
     host: &SharedHost,
     session: &Session,
@@ -71,6 +72,9 @@ fn mode_within(
     if !matches!(launch.provider, Provider::Claude | Provider::Codex) {
         return mode;
     }
+    if super::super::agent_execution::continuation::is_picked(host, session, &mode) {
+        return mode;
+    }
     let mut spec = ProcessSpec::from(&launch.recipe);
     let Some((place, asked)) = off_now(host, session, &spec, settings) else {
         return mode;
@@ -85,7 +89,8 @@ fn mode_within(
             }
         }
         Provider::Codex => {
-            let (trust, _) = project_trust::start_codex_off(&launch.recipe, &place, asked, unread);
+            let (trust, _) =
+                project_trust::start_codex_off(&launch.recipe, &place, asked, unread, None);
             chat::protocol::codex::mode_within(&trust, mode)
         }
         _ => mode,
@@ -136,7 +141,10 @@ fn off_notice_with(
             .ok()
             .and_then(|off| off.notice),
         Provider::Codex => {
-            Some(project_trust::start_codex_off(&launch.recipe, &place, asked, unread).1)
+            let chats = host.services().unfinished();
+            let picked = chats.and_then(|chats| chats.picked_mode(session));
+            let picked = picked.as_deref();
+            Some(project_trust::start_codex_off(&launch.recipe, &place, asked, unread, picked).1)
         }
         provider => project_trust::start_off(provider, &launch.recipe, &place, unread),
     };
@@ -236,7 +244,10 @@ fn apply_with(
     if let Some(place) = &off {
         let unknown = if unread { Asked::Neither } else { Asked::Both };
         let asked = registered.as_ref().map_or(unknown, |(.., asked)| *asked);
-        return turn_off(launch, place, asked, settings.is_none(), spec, adapter);
+        let chats = host.services().unfinished();
+        let picked = chats.and_then(|chats| chats.picked_mode(session));
+        let unread = settings.is_none();
+        return turn_off(launch, place, asked, unread, picked, spec, adapter);
     }
     let place = Place::of(&spec.working_directory, &projects, home);
     // A server this chat doesn't start is as it is.
@@ -422,13 +433,15 @@ fn keep_asking(
 
 /// Starts the chat of `launch` without what `place`, a project that is off,
 /// brings. `asked` says which modes it names because somebody asked for them,
-/// and `settings_unread` that the project is off because cagents' settings
-/// couldn't be read.
+/// `settings_unread` that the project is off because cagents' settings couldn't
+/// be read, and `picked` which mode the conversation has because somebody picked
+/// it.
 fn turn_off(
     launch: &chat::Launch,
     place: &Place,
     asked: Asked,
     settings_unread: bool,
+    picked: Option<String>,
     spec: &mut ProcessSpec,
     adapter: &mut dyn Adapter,
 ) -> Result<Option<Item>, String> {
@@ -443,8 +456,13 @@ fn turn_off(
             Ok(off.notice)
         }
         Provider::Codex => {
-            let (trust, notice) =
-                project_trust::start_codex_off(&launch.recipe, place, asked, settings_unread);
+            let (trust, notice) = project_trust::start_codex_off(
+                &launch.recipe,
+                place,
+                asked,
+                settings_unread,
+                picked.as_deref(),
+            );
             // Codex reads the project's servers for the whole process too.
             spec.arguments.splice(0..0, trust.options());
             adapter.trust_project(trust);

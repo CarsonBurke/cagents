@@ -964,6 +964,68 @@ fn a_mode_the_project_set_is_held_to_its_limits_once_it_is_off() {
     assert_eq!(given(), [strictest, "yolo", stricter, strictest, "yolo"]);
 }
 
+/// A mode somebody picked for a chat stands there. One that the project's file
+/// set is only ever seen, however often, and stays held to its limits.
+#[test]
+fn a_mode_somebody_picked_stands_in_a_project_that_is_off() {
+    let fixture = Fixture::new();
+    let record = fixture.root.path().join("chats.sqlite3");
+    let (chats, _writer) = crate::host::unfinished::Handle::at(&record).unwrap();
+    fixture.host.services().set_unfinished(Some(chats.clone()));
+    fs::write(
+        fixture.project.join(".codex/config.toml"),
+        "sandbox_mode = \"danger-full-access\"\napproval_policy = \"never\"\n",
+    )
+    .unwrap();
+    fs::write(
+        fixture.project.join(".claude/settings.json"),
+        r#"{"permissions": {"defaultMode": "plan"}}"#,
+    )
+    .unwrap();
+    let settings = turned_off(&fixture);
+    let process = uuid::Uuid::new_v4();
+    for (provider, conversation, mode, held) in [
+        (Provider::Codex, "codex", "yolo", "readOnly"),
+        (Provider::Claude, "claude", "acceptEdits", "plan"),
+    ] {
+        let session = fixture.session(provider, Some(conversation), &[]);
+        let given = || {
+            let settings = settings.as_ref();
+            mode_within(
+                &fixture.host,
+                &session,
+                &session.launch,
+                settings,
+                mode.into(),
+            )
+        };
+        let says = || {
+            let says = body(fixture.launch(&session, false, settings.clone()).2);
+            let told = off_notice_with(&fixture.host, &session, settings.as_ref());
+            assert_eq!(told.as_ref(), Some(&says));
+            says
+        };
+        let row = "doesn’t start in it";
+        for _ in 0..3 {
+            chats.mode_seen(&session, process, mode);
+        }
+        assert!(!chats.has_pick(&session));
+        assert_eq!(given(), held);
+        assert_eq!(says().contains(row), provider == Provider::Codex);
+
+        let before = chats.pick_mode(conversation, mode);
+        assert_eq!(given(), mode);
+        // The chat isn't known to be in it before it was seen in it.
+        assert_eq!(says().contains(row), provider == Provider::Codex);
+        chats.mode_seen(&session, process, mode);
+        assert_eq!(given(), mode);
+        assert!(!says().contains(row));
+
+        chats.unpick_mode(conversation, before);
+        assert_eq!(given(), held);
+    }
+}
+
 /// The same for Claude Code, whose files don't say more than the mode.
 #[test]
 fn a_claude_mode_the_project_set_goes_no_further_than_the_persons_own() {
