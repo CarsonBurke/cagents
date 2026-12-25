@@ -821,7 +821,8 @@ keeps the branch it made; the message says so, and creating the worktree again
 uses that branch. **OutcomeUnknown** requires manual inspection, except for a
 pull request: check it out again, also after a restart. Cagents finishes what
 Git had begun and opens the worktree, with your own files in it kept, or names
-the folder or files in the way and what to do.
+the folder or files in the way and what to do. A file that you deleted there
+comes back if the pull request changes it and Cagents has to finish the update.
 The Git ownership lock is held through the durable Created commit, and a
 failure to release it is reported rather than hidden.
 
