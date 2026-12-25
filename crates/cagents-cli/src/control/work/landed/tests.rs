@@ -385,6 +385,8 @@ fn landed_takes_no_card_and_no_way_to_lose_work() {
             .is_ok()
     };
     assert!(parse(&["--landed", "--dry-run"]));
+    assert!(parse(&["--landed", "--fetch", "--dry-run"]));
+    assert!(parse(&["--landed", "--fetch", "--yes"]));
     assert!(parse(&["--landed", "--project", "repo", "--dry-run"]));
     assert!(parse(&["--landed", "--project=-repo", "--dry-run"]));
     assert!(parse(&["--landed", "--project=-my repo", "--dry-run"]));
@@ -392,13 +394,156 @@ fn landed_takes_no_card_and_no_way_to_lose_work() {
     assert!(parse(&["--landed", "--yes", "--delete-branch"]));
     assert!(parse(&["fix/login", "--yes"]));
     assert!(!parse(&[]));
-    for refused in [
-        "fix/login",
-        "--discard",
-        "--snapshot",
-        "--token=a",
-        "--fetch",
-    ] {
+    for refused in ["fix/login", "--discard", "--snapshot", "--token=a"] {
         assert!(!parse(&["--landed", refused]), "{refused}");
     }
+}
+
+#[test]
+fn prepare_board_fetches_before_reading_a_fresh_board_and_stops_on_fetch_error() {
+    let empty_board = || Board {
+        generated_at_unix_ms: 0,
+        stale_after_days: 7,
+        projects: Vec::new(),
+        items: Vec::new(),
+        linear_unavailable: None,
+    };
+
+    let mut steps = Vec::new();
+    prepare_board(
+        &mut steps,
+        true,
+        |steps| {
+            steps.push("fetch");
+            Ok(())
+        },
+        |steps, fresh| {
+            assert!(fresh);
+            steps.push("board:fresh");
+            Ok(empty_board())
+        },
+    )
+    .unwrap();
+    assert_eq!(steps, ["fetch", "board:fresh"]);
+
+    let mut skipped = Vec::new();
+    prepare_board(
+        &mut skipped,
+        false,
+        |steps| {
+            steps.push("fetch");
+            Ok(())
+        },
+        |steps, fresh| {
+            assert!(!fresh);
+            steps.push("board:cached");
+            Ok(empty_board())
+        },
+    )
+    .unwrap();
+    assert_eq!(skipped, ["board:cached"]);
+
+    let mut failed = Vec::new();
+    let error = prepare_board(
+        &mut failed,
+        true,
+        |steps| {
+            steps.push("fetch");
+            Err(AppError::new(
+                "rejected",
+                "Fetching failed: remote unreachable",
+            ))
+        },
+        |steps, _| {
+            steps.push("board");
+            Ok(empty_board())
+        },
+    )
+    .unwrap_err();
+    assert_eq!(failed, ["fetch"]);
+    assert_eq!(error.message, "Fetching failed: remote unreachable");
+}
+
+#[test]
+fn dirty_or_active_merged_worktrees_are_reported_in_kept_instead_of_omitted() {
+    let merged = |branch: &str, column: Column| {
+        let mut item = landed(branch);
+        item.column = column;
+        item.derived = column;
+        item.dirty = Some(cagents::work::Dirty::default());
+        let pull_request = item.pull_request.as_mut().unwrap();
+        pull_request.state = PullRequestState::Merged;
+        pull_request.contains_local_head = true;
+        item
+    };
+
+    let mut dirty = merged("dirty", Column::InProgress);
+    dirty.dirty.as_mut().unwrap().paths = 2;
+
+    let mut active_session = merged("active-session", Column::Active);
+    active_session.sessions = card("active-session", Column::Active).sessions;
+
+    let mut ahead = merged("ahead", Column::InProgress);
+    ahead.pull_request.as_mut().unwrap().contains_local_head = false;
+
+    let mut ahead_and_dirty = merged("ahead-dirty", Column::Active);
+    ahead_and_dirty
+        .pull_request
+        .as_mut()
+        .unwrap()
+        .contains_local_head = false;
+    ahead_and_dirty.dirty.as_mut().unwrap().paths = 1;
+
+    let mut unread = merged("unread", Column::InProgress);
+    unread.dirty = None;
+    unread.error = Some("git status failed".into());
+
+    let mut pinned_away = merged("pinned-away", Column::InProgress);
+    pinned_away.pinned = true;
+
+    let mut open_dirty = landed("open-dirty");
+    open_dirty.column = Column::InReview;
+    open_dirty.pull_request.as_mut().unwrap().state = PullRequestState::Open;
+
+    let mut planned = Vec::new();
+    let sorted = sort(
+        vec![
+            landed("clean"),
+            dirty,
+            active_session,
+            ahead,
+            ahead_and_dirty,
+            unread,
+            pinned_away,
+            open_dirty,
+        ],
+        None,
+        |_, _, path| {
+            planned.push(path.clone());
+            Ok(ClearingPlan {
+                plan: plan(&path),
+                stays: None,
+            })
+        },
+    )
+    .unwrap();
+
+    assert_eq!(planned, ["/repo/.worktrees/clean"]);
+    assert_eq!(
+        sorted
+            .kept
+            .iter()
+            .map(|kept| (kept.item.as_str(), kept.reason.as_str()))
+            .collect::<Vec<_>>(),
+        [
+            ("dirty", "it has uncommitted changes"),
+            ("active-session", "a terminal or chat is open there"),
+            ("ahead", "it has commits beyond its merged pull request"),
+            (
+                "ahead-dirty",
+                "it has commits beyond its merged pull request; it has uncommitted changes",
+            ),
+            ("unread", "its changes could not be read: git status failed"),
+        ]
+    );
 }

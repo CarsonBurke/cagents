@@ -1419,6 +1419,7 @@ too old to report its ID always holds them up.
 
 ```sh
 cagents work rm --landed --dry-run               # what would go, and why the rest stays
+cagents work rm --landed --fetch --dry-run       # fetch remotes and refresh before judging
 cagents work rm --landed --yes                   # remove them, keeping their branches
 cagents work rm --landed --delete-branch --yes   # delete their branches too
 ```
