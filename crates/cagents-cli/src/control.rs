@@ -734,6 +734,31 @@ where
         };
     }
 
+    let stopping_daemon = matches!(
+        &cli.command,
+        TopCommand::Daemon {
+            command: DaemonCommand::Stop { .. }
+        }
+    );
+    // Reading status must observe the daemon, never start it to answer.
+    let reading_daemon_status = matches!(
+        &cli.command,
+        TopCommand::Daemon {
+            command: DaemonCommand::Status
+        }
+    );
+    // The policy a staged owner must inherit. Status is left out: an owner
+    // that predates `--no-start` (v0.1.x) would refuse to parse it, and the
+    // installer reads `--json daemon status` from that owner.
+    let inherited_no_start = stopping_daemon
+        || cli.global.no_start
+        || std::env::var("CAGENTS_NO_START")
+            .is_ok_and(|value| matches!(value.to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
+    let no_start = inherited_no_start || reading_daemon_status;
+    let _start_policy = StartPolicy::apply(no_start);
+    let _output_policy =
+        OutputPolicy(JSON_OUTPUT.swap(cli.global.json, std::sync::atomic::Ordering::Relaxed));
+
     if let TopCommand::Account {
         command: command @ (AccountCommand::LoginHistory { .. } | AccountCommand::Forecasts),
     } = &cli.command
@@ -763,31 +788,6 @@ where
             }
         };
     }
-
-    let stopping_daemon = matches!(
-        &cli.command,
-        TopCommand::Daemon {
-            command: DaemonCommand::Stop { .. }
-        }
-    );
-    // Reading status must observe the daemon, never start it to answer.
-    let reading_daemon_status = matches!(
-        &cli.command,
-        TopCommand::Daemon {
-            command: DaemonCommand::Status
-        }
-    );
-    // The policy a staged owner must inherit. Status is left out: an owner
-    // that predates `--no-start` (v0.1.x) would refuse to parse it, and the
-    // installer reads `--json daemon status` from that owner.
-    let inherited_no_start = stopping_daemon
-        || cli.global.no_start
-        || std::env::var("CAGENTS_NO_START")
-            .is_ok_and(|value| matches!(value.to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
-    let no_start = inherited_no_start || reading_daemon_status;
-    let _start_policy = StartPolicy::apply(no_start);
-    let _output_policy =
-        OutputPolicy(JSON_OUTPUT.swap(cli.global.json, std::sync::atomic::Ordering::Relaxed));
 
     // Local evidence must remain readable when a staged owner, backend, or
     // daemon cannot start. Do not select/prepare a device or follow a route.

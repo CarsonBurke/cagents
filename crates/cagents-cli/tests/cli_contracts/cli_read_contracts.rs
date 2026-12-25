@@ -105,6 +105,7 @@ fn every_read_can_skip_daemon_start_through_flag_or_environment() {
             vec!["sessions", "--channel"],
             vec!["transcript", "0000"],
             vec!["account", "info"],
+            vec!["account", "login-history", "plan1"],
             vec!["usage"],
             vec!["daemon", "start"],
         ] {
