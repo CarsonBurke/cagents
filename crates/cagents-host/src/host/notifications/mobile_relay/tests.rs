@@ -710,7 +710,7 @@ fn a_new_daemon_alerts_for_what_the_last_one_had_yet_to() {
     delivery
         .poll(|| now, &mut fixture.journal, &settings, never)
         .unwrap();
-    save_covered(&covered_path, delivery.through);
+    save_covered(&covered_path, delivery.covered().as_ref());
 
     // The daemon is killed before the alert goes.
     let restarted = || Delivery {
@@ -743,7 +743,7 @@ fn a_new_daemon_alerts_for_what_the_last_one_had_yet_to() {
             waiting.event.source_session.unwrap()
         ))
     );
-    save_covered(&covered_path, delivery.through);
+    save_covered(&covered_path, delivery.covered().as_ref());
 
     // Another start has nothing left to send.
     let mut delivery = restarted();
@@ -752,6 +752,808 @@ fn a_new_daemon_alerts_for_what_the_last_one_had_yet_to() {
             .poll(|| at, &mut fixture.journal, &settings, never)
             .unwrap();
     }
+    // Pre-lineage files written as a bare ordinal still load cleanly.
+    write_private(&covered_path, b"7").unwrap();
+    assert_eq!(
+        load_covered(&covered_path),
+        Some(Covered {
+            through: 7,
+            lineage: None,
+        })
+    );
     save_covered(&covered_path, None);
     assert_eq!(load_covered(&covered_path), None);
+}
+
+/// A journal whose unread-event read fails after `latest_ordinal` succeeds,
+/// as a busy database can during a poll.
+struct UnreadEventsFail<'a>(&'a mut Journal);
+
+impl Attention for UnreadEventsFail<'_> {
+    fn lineage(&mut self) -> rusqlite::Result<Option<String>> {
+        self.0.lineage()
+    }
+
+    fn latest_ordinal(&mut self) -> rusqlite::Result<i64> {
+        self.0.latest_ordinal()
+    }
+
+    fn sequence_watermark(&mut self) -> rusqlite::Result<i64> {
+        self.0.sequence_watermark()
+    }
+
+    fn old_through(&mut self, after: i64) -> rusqlite::Result<i64> {
+        self.0.old_through(after)
+    }
+
+    fn unread_events_since(&mut self, _: i64, _: i64) -> rusqlite::Result<Vec<String>> {
+        Err(rusqlite::Error::QueryReturnedNoRows)
+    }
+}
+
+/// A journal whose `old_through` read fails on the first startup pass.
+struct OldThroughFail<'a>(&'a mut Journal);
+
+impl Attention for OldThroughFail<'_> {
+    fn lineage(&mut self) -> rusqlite::Result<Option<String>> {
+        self.0.lineage()
+    }
+
+    fn latest_ordinal(&mut self) -> rusqlite::Result<i64> {
+        self.0.latest_ordinal()
+    }
+
+    fn sequence_watermark(&mut self) -> rusqlite::Result<i64> {
+        self.0.sequence_watermark()
+    }
+
+    fn old_through(&mut self, _: i64) -> rusqlite::Result<i64> {
+        Err(rusqlite::Error::QueryReturnedNoRows)
+    }
+
+    fn unread_events_since(&mut self, after: i64, through: i64) -> rusqlite::Result<Vec<String>> {
+        self.0.unread_events_since(after, through)
+    }
+}
+
+fn record_notice(journal: &mut Journal, kind: Kind) -> crate::notifications::Notice {
+    let event = Event::session(
+        TerminalId::new(),
+        Provider::Claude,
+        PathBuf::from("/private/workspace"),
+        Evidence {
+            key: "evidence".into(),
+            kind,
+        },
+    );
+    journal.record(event, false).unwrap().unwrap()
+}
+
+/// Corrupts the secondary `attention_notices_ordinal` index page and notes the
+/// damage so `Journal::open_or_repair` salvages all surviving rows and lineage
+/// onto a new inode.
+fn corrupt_ordinal_index(path: &Path) {
+    let db = rusqlite::Connection::open(path).unwrap();
+    db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
+        .unwrap();
+    let page: usize = db
+        .query_row(
+            "SELECT rootpage FROM sqlite_schema WHERE name = 'attention_notices_ordinal'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    drop(db);
+    let mut bytes = fs::read(path).unwrap();
+    let page_size = usize::from(u16::from_be_bytes([bytes[16], bytes[17]]));
+    let offset = (page - 1) * page_size;
+    bytes[offset..offset + 512].fill(0xff);
+    fs::write(path, &bytes).unwrap();
+    crate::damaged_database::note(path);
+}
+
+#[test]
+fn reopens_and_delivers_after_live_journal_replacement() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("agent-attention.sqlite3");
+    let settings = Settings {
+        enabled: true,
+        ..Settings::default()
+    };
+    let start = Instant::now();
+    let mut delivery = Delivery::default();
+    let mut reader = Reader::default();
+
+    // Ordinal 1 is startup backlog, ordinal 2 is delivered.
+    let mut writer = Journal::open(&path).unwrap();
+    record_notice(&mut writer, Kind::Waiting);
+    let opened = reader.at(&path).unwrap();
+    assert!(!opened.replaced);
+    delivery
+        .poll(
+            || start,
+            opened.journal,
+            &settings,
+            |_| panic!("startup backlog must not deliver"),
+        )
+        .unwrap();
+    record_notice(&mut writer, Kind::Waiting);
+    let opened = reader.at(&path).unwrap();
+    assert!(!opened.replaced);
+    delivery
+        .poll(
+            || start,
+            opened.journal,
+            &settings,
+            |_| panic!("still coalescing"),
+        )
+        .unwrap();
+    let sent = Cell::new(0usize);
+    let first_sent_at = start + COALESCE;
+    let opened = reader.at(&path).unwrap();
+    assert!(!opened.replaced);
+    delivery
+        .poll(
+            || first_sent_at,
+            opened.journal,
+            &settings,
+            |_| {
+                sent.set(sent.get() + 1);
+                Ok(())
+            },
+        )
+        .unwrap();
+    assert_eq!(sent.get(), 1);
+    assert_eq!(delivery.through, Some(2));
+
+    // 1. Salvaged replacement (same lineage, `latest >= through`): corrupt an
+    // index page so `open_or_repair` swaps the inode while retaining all rows.
+    drop(writer);
+    corrupt_ordinal_index(&path);
+    let mut writer = Journal::open_or_repair(&path).unwrap();
+    let opened = reader.at(&path).unwrap();
+    assert!(opened.replaced);
+    assert!(!opened.lineage_changed);
+    assert!(opened.journal.latest_ordinal().unwrap() >= 2);
+    delivery.journal_replaced(opened.lineage_changed);
+
+    // Already-delivered notices must not duplicate after salvaged replacement.
+    let after_salvage = first_sent_at + MIN_INTERVAL;
+    delivery
+        .poll(
+            || after_salvage,
+            opened.journal,
+            &settings,
+            |_| panic!("salvaged notices must not re-deliver"),
+        )
+        .unwrap();
+    let opened = reader.at(&path).unwrap();
+    assert!(!opened.replaced);
+    delivery
+        .poll(
+            || after_salvage + COALESCE,
+            opened.journal,
+            &settings,
+            |_| panic!("salvaged notices must not re-deliver"),
+        )
+        .unwrap();
+
+    // New ordinal 3 on the salvaged journal delivers normally.
+    record_notice(&mut writer, Kind::Failed);
+    let third_at = after_salvage + COALESCE + MIN_INTERVAL;
+    let opened = reader.at(&path).unwrap();
+    assert!(!opened.replaced);
+    delivery
+        .poll(
+            || third_at,
+            opened.journal,
+            &settings,
+            |_| panic!("coalescing ordinal 3"),
+        )
+        .unwrap();
+    let opened = reader.at(&path).unwrap();
+    assert!(!opened.replaced);
+    delivery
+        .poll(
+            || third_at + COALESCE,
+            opened.journal,
+            &settings,
+            |_| {
+                sent.set(sent.get() + 1);
+                Ok(())
+            },
+        )
+        .unwrap();
+    assert_eq!(sent.get(), 2);
+    assert_eq!(delivery.through, Some(3));
+    drop(writer);
+
+    // 2. Empty rebuild (`latest < through`) with transient errors both before
+    // reopen (`Reader::reset`) and mid-poll (`unread_events_since` failure):
+    // `Reader` retains the pre-replace inode and lineage across `reset`,
+    // `Delivery` keeps replacement latched across the failed poll, and ordinal
+    // 1 on the rebuilt journal delivers once reads succeed.
+    reader.reset();
+    fs::write(&path, b"unrecoverable corrupt header").unwrap();
+    assert!(reader.at(&path).is_err());
+    reader.reset();
+
+    let mut rebuilt = Journal::open_or_repair(&path).unwrap();
+    // Notice arrives at ordinal 1 before the next poll (1 < through == 3).
+    record_notice(&mut rebuilt, Kind::Waiting);
+
+    let rebuilt_at = third_at + COALESCE + MIN_INTERVAL;
+    let opened = reader.at(&path).unwrap();
+    assert!(opened.replaced);
+    assert!(opened.lineage_changed);
+    assert_eq!(opened.journal.latest_ordinal().unwrap(), 1);
+    delivery.journal_replaced(opened.lineage_changed);
+    assert!(
+        delivery
+            .poll(
+                || rebuilt_at,
+                &mut UnreadEventsFail(opened.journal),
+                &settings,
+                |_| panic!("failed read must not deliver"),
+            )
+            .is_err()
+    );
+    // Just as `run()` does after a read error: close connection, keep identity.
+    reader.reset();
+
+    // Reopening the same rebuilt inode reports `replaced == false`, yet the
+    // latched replacement flag still resets `through` and delivers ordinal 1.
+    let opened = reader.at(&path).unwrap();
+    assert!(!opened.replaced);
+    delivery
+        .poll(
+            || rebuilt_at,
+            opened.journal,
+            &settings,
+            |_| panic!("coalescing ordinal 1"),
+        )
+        .unwrap();
+    assert_eq!(delivery.through, Some(0));
+    let opened = reader.at(&path).unwrap();
+    assert!(!opened.replaced);
+    delivery
+        .poll(
+            || rebuilt_at + COALESCE,
+            opened.journal,
+            &settings,
+            |_| {
+                sent.set(sent.get() + 1);
+                Ok(())
+            },
+        )
+        .unwrap();
+    assert_eq!(sent.get(), 3);
+    assert_eq!(delivery.through, Some(1));
+
+    // 3. Empty rebuild polled while still empty (`latest == 0 < through`):
+    // advance `through` to 2, rebuild empty, verify `through` resets to 0,
+    // and then deliver ordinal 1 when it arrives.
+    record_notice(&mut rebuilt, Kind::Waiting);
+    let second_rebuilt_at = rebuilt_at + COALESCE + MIN_INTERVAL;
+    let opened = reader.at(&path).unwrap();
+    delivery
+        .poll(
+            || second_rebuilt_at,
+            opened.journal,
+            &settings,
+            |_| panic!("coalescing ordinal 2"),
+        )
+        .unwrap();
+    let opened = reader.at(&path).unwrap();
+    delivery
+        .poll(
+            || second_rebuilt_at + COALESCE,
+            opened.journal,
+            &settings,
+            |_| {
+                sent.set(sent.get() + 1);
+                Ok(())
+            },
+        )
+        .unwrap();
+    assert_eq!(sent.get(), 4);
+    assert_eq!(delivery.through, Some(2));
+    drop(rebuilt);
+
+    fs::write(&path, b"second corrupt header").unwrap();
+    let mut rebuilt_empty = Journal::open_or_repair(&path).unwrap();
+    let opened = reader.at(&path).unwrap();
+    assert!(opened.replaced);
+    assert!(opened.lineage_changed);
+    assert_eq!(opened.journal.latest_ordinal().unwrap(), 0);
+    delivery.journal_replaced(opened.lineage_changed);
+    let empty_at = second_rebuilt_at + COALESCE + MIN_INTERVAL;
+    delivery
+        .poll(
+            || empty_at,
+            opened.journal,
+            &settings,
+            |_| panic!("empty rebuilt journal must not deliver"),
+        )
+        .unwrap();
+    assert_eq!(delivery.through, Some(0));
+
+    record_notice(&mut rebuilt_empty, Kind::Waiting);
+    let opened = reader.at(&path).unwrap();
+    assert!(!opened.replaced);
+    delivery
+        .poll(
+            || empty_at,
+            opened.journal,
+            &settings,
+            |_| panic!("coalescing rebuilt ordinal 1"),
+        )
+        .unwrap();
+    let opened = reader.at(&path).unwrap();
+    delivery
+        .poll(
+            || empty_at + COALESCE,
+            opened.journal,
+            &settings,
+            |_| {
+                sent.set(sent.get() + 1);
+                Ok(())
+            },
+        )
+        .unwrap();
+    assert_eq!(sent.get(), 5);
+    assert_eq!(delivery.through, Some(1));
+}
+
+#[test]
+fn empty_rebuild_with_ordinals_at_or_above_through_delivers_new_alerts() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("agent-attention.sqlite3");
+    let settings = Settings {
+        enabled: true,
+        ..Settings::default()
+    };
+    let start = Instant::now();
+    let sent = Cell::new(0usize);
+    let never = |_| panic!("unexpected delivery");
+    let count = |_| {
+        sent.set(sent.get() + 1);
+        Ok(())
+    };
+    let mut delivery = Delivery::default();
+    let mut reader = Reader::default();
+
+    let mut writer = Journal::open(&path).unwrap();
+    record_notice(&mut writer, Kind::Waiting); // ordinal 1 (backlog)
+    let opened = reader.at(&path).unwrap();
+    delivery
+        .poll(|| start, opened.journal, &settings, never)
+        .unwrap();
+    record_notice(&mut writer, Kind::Waiting); // ordinal 2
+    let opened = reader.at(&path).unwrap();
+    delivery
+        .poll(|| start, opened.journal, &settings, never)
+        .unwrap();
+    let first_sent = start + COALESCE;
+    let opened = reader.at(&path).unwrap();
+    delivery
+        .poll(|| first_sent, opened.journal, &settings, count)
+        .unwrap();
+    assert_eq!(sent.get(), 1);
+    assert_eq!(delivery.through, Some(2));
+    drop(writer);
+
+    // Case 1: empty rebuild where `latest == through` (2 new notices before poll).
+    fs::write(&path, b"corrupt header equal through").unwrap();
+    let mut rebuilt = Journal::open_or_repair(&path).unwrap();
+    record_notice(&mut rebuilt, Kind::Waiting);
+    record_notice(&mut rebuilt, Kind::Waiting);
+    let equal_at = first_sent + MIN_INTERVAL;
+    let opened = reader.at(&path).unwrap();
+    assert!(opened.replaced);
+    assert!(opened.lineage_changed);
+    assert_eq!(opened.journal.latest_ordinal().unwrap(), 2);
+    delivery.journal_replaced(opened.lineage_changed);
+    delivery
+        .poll(|| equal_at, opened.journal, &settings, never)
+        .unwrap();
+    assert_eq!(delivery.through, Some(0));
+    let opened = reader.at(&path).unwrap();
+    delivery
+        .poll(|| equal_at + COALESCE, opened.journal, &settings, count)
+        .unwrap();
+    assert_eq!(sent.get(), 2);
+    assert_eq!(delivery.through, Some(2));
+    drop(rebuilt);
+
+    // Case 2: empty rebuild where `latest > through` (3 > 2) and the trailing
+    // ordinal 3 is non-alertable (`Interrupted`), while ordinals 1 and 2 wait.
+    fs::write(&path, b"corrupt header above through").unwrap();
+    let mut rebuilt = Journal::open_or_repair(&path).unwrap();
+    record_notice(&mut rebuilt, Kind::Waiting);
+    record_notice(&mut rebuilt, Kind::Waiting);
+    record_notice(&mut rebuilt, Kind::Interrupted);
+    let above_at = equal_at + COALESCE + MIN_INTERVAL;
+    let opened = reader.at(&path).unwrap();
+    assert!(opened.replaced);
+    assert!(opened.lineage_changed);
+    assert_eq!(opened.journal.latest_ordinal().unwrap(), 3);
+    delivery.journal_replaced(opened.lineage_changed);
+    delivery
+        .poll(|| above_at, opened.journal, &settings, never)
+        .unwrap();
+    assert_eq!(delivery.through, Some(0));
+    let opened = reader.at(&path).unwrap();
+    delivery
+        .poll(|| above_at + COALESCE, opened.journal, &settings, count)
+        .unwrap();
+    assert_eq!(sent.get(), 3);
+    assert_eq!(delivery.through, Some(3));
+}
+
+#[test]
+fn salvaged_replacement_after_tail_retirement_does_not_redeliver() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("agent-attention.sqlite3");
+    let settings = Settings {
+        enabled: true,
+        ..Settings::default()
+    };
+    let start = Instant::now();
+    let sent = Cell::new(0usize);
+    let never = |_| panic!("unexpected delivery");
+    let count = |_| {
+        sent.set(sent.get() + 1);
+        Ok(())
+    };
+    let mut delivery = Delivery::default();
+    let mut reader = Reader::default();
+
+    let mut writer = Journal::open(&path).unwrap();
+    record_notice(&mut writer, Kind::Waiting); // ordinal 1 (backlog)
+    let opened = reader.at(&path).unwrap();
+    delivery
+        .poll(|| start, opened.journal, &settings, never)
+        .unwrap();
+
+    record_notice(&mut writer, Kind::Waiting); // ordinal 2 (stays unread)
+    let opened = reader.at(&path).unwrap();
+    delivery
+        .poll(|| start, opened.journal, &settings, never)
+        .unwrap();
+    let second_sent = start + COALESCE;
+    let opened = reader.at(&path).unwrap();
+    delivery
+        .poll(|| second_sent, opened.journal, &settings, count)
+        .unwrap();
+    assert_eq!(sent.get(), 1);
+
+    let third = record_notice(&mut writer, Kind::Waiting); // ordinal 3
+    let third_at = second_sent + MIN_INTERVAL;
+    let opened = reader.at(&path).unwrap();
+    delivery
+        .poll(|| third_at, opened.journal, &settings, never)
+        .unwrap();
+    let third_sent = third_at + COALESCE;
+    let opened = reader.at(&path).unwrap();
+    delivery
+        .poll(|| third_sent, opened.journal, &settings, count)
+        .unwrap();
+    assert_eq!(sent.get(), 2);
+    assert_eq!(delivery.through, Some(3));
+
+    // Retire the highest-ordinal session so `latest_ordinal` drops to 2 (< 3)
+    // while `sequence_watermark` stays 3, then salvage onto a new inode.
+    writer.retire(third.event.target()).unwrap();
+    drop(writer);
+    corrupt_ordinal_index(&path);
+    let mut writer = Journal::open_or_repair(&path).unwrap();
+
+    let after_salvage = third_sent + MIN_INTERVAL;
+    let opened = reader.at(&path).unwrap();
+    assert!(opened.replaced);
+    assert!(!opened.lineage_changed);
+    assert_eq!(opened.journal.latest_ordinal().unwrap(), 2);
+    assert_eq!(opened.journal.sequence_watermark().unwrap(), 3);
+    delivery.journal_replaced(opened.lineage_changed);
+    delivery
+        .poll(
+            || after_salvage,
+            opened.journal,
+            &settings,
+            |_| panic!("unread ordinal 2 must not re-deliver after salvage"),
+        )
+        .unwrap();
+    let opened = reader.at(&path).unwrap();
+    delivery
+        .poll(
+            || after_salvage + COALESCE,
+            opened.journal,
+            &settings,
+            |_| panic!("unread ordinal 2 must not re-deliver after salvage"),
+        )
+        .unwrap();
+    assert_eq!(delivery.through, Some(3));
+
+    // Ordinal 4 still delivers normally.
+    record_notice(&mut writer, Kind::Failed);
+    let fourth_at = after_salvage + COALESCE + MIN_INTERVAL;
+    let opened = reader.at(&path).unwrap();
+    delivery
+        .poll(|| fourth_at, opened.journal, &settings, never)
+        .unwrap();
+    let opened = reader.at(&path).unwrap();
+    delivery
+        .poll(|| fourth_at + COALESCE, opened.journal, &settings, count)
+        .unwrap();
+    assert_eq!(sent.get(), 3);
+    assert_eq!(delivery.through, Some(4));
+}
+
+#[test]
+fn first_pass_failure_then_live_rebuild_delivers_rebuilt_notice() {
+    for legacy_saved in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("agent-attention.sqlite3");
+        let covered_path = root.path().join("phone-relay.json");
+        let settings = Settings {
+            enabled: true,
+            ..Settings::default()
+        };
+        let mut writer = Journal::open(&path).unwrap();
+        record_notice(&mut writer, Kind::Waiting);
+        record_notice(&mut writer, Kind::Waiting);
+        let old_lineage = writer.lineage().unwrap();
+        assert!(old_lineage.is_some());
+        if legacy_saved {
+            write_private(&covered_path, b"2").unwrap();
+        } else {
+            save_covered(
+                &covered_path,
+                Some(&Covered {
+                    through: 2,
+                    lineage: old_lineage,
+                }),
+            );
+        }
+
+        // Restarted worker (`through == None`) fails its first pass after
+        // opening the old journal, then the journal is rebuilt live with new
+        // ordinal 1 before the second pass.
+        let mut delivery = Delivery {
+            resume: load_covered(&covered_path),
+            ..Delivery::default()
+        };
+        let mut reader = Reader::default();
+        let start = Instant::now();
+        let never = |_| panic!("unexpected delivery");
+        let opened = reader.at(&path).unwrap();
+        assert!(!opened.replaced);
+        assert!(
+            delivery
+                .poll(
+                    || start,
+                    &mut OldThroughFail(opened.journal),
+                    &settings,
+                    never,
+                )
+                .is_err()
+        );
+        assert_eq!(delivery.through, None);
+        reader.reset();
+        drop(writer);
+
+        fs::write(&path, b"unrecoverable header during startup").unwrap();
+        let mut rebuilt = Journal::open_or_repair(&path).unwrap();
+        record_notice(&mut rebuilt, Kind::Waiting);
+
+        let opened = reader.at(&path).unwrap();
+        assert!(opened.replaced);
+        assert!(opened.lineage_changed);
+        delivery.journal_replaced(opened.lineage_changed);
+        delivery
+            .poll(|| start, opened.journal, &settings, never)
+            .unwrap();
+        assert_eq!(delivery.through, Some(0));
+
+        let opened = reader.at(&path).unwrap();
+        delivery
+            .poll(|| start, opened.journal, &settings, never)
+            .unwrap();
+        let sent = Cell::new(0usize);
+        let count = |_| {
+            sent.set(sent.get() + 1);
+            Ok(())
+        };
+        let opened = reader.at(&path).unwrap();
+        delivery
+            .poll(|| start + COALESCE, opened.journal, &settings, count)
+            .unwrap();
+        assert_eq!(sent.get(), 1, "legacy_saved={legacy_saved}");
+        assert_eq!(delivery.through, Some(1));
+    }
+}
+
+#[test]
+fn replacement_while_batch_is_active_handles_salvage_and_rebuild() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("agent-attention.sqlite3");
+    let settings = Settings {
+        enabled: true,
+        ..Settings::default()
+    };
+    let start = Instant::now();
+    let sent = Cell::new(0usize);
+    let never = |_| panic!("unexpected delivery");
+    let count = |_| {
+        sent.set(sent.get() + 1);
+        Ok(())
+    };
+    let mut delivery = Delivery::default();
+    let mut reader = Reader::default();
+
+    let mut writer = Journal::open(&path).unwrap();
+    record_notice(&mut writer, Kind::Waiting); // ordinal 1 (backlog)
+    let opened = reader.at(&path).unwrap();
+    delivery
+        .poll(|| start, opened.journal, &settings, never)
+        .unwrap();
+    record_notice(&mut writer, Kind::Waiting); // ordinal 2 (delivered)
+    let opened = reader.at(&path).unwrap();
+    delivery
+        .poll(|| start, opened.journal, &settings, never)
+        .unwrap();
+    let first_sent = start + COALESCE;
+    let opened = reader.at(&path).unwrap();
+    delivery
+        .poll(|| first_sent, opened.journal, &settings, count)
+        .unwrap();
+    assert_eq!(sent.get(), 1);
+
+    // 1. Start coalescing ordinal 3 so `delivery.batch` is active, then
+    // perform a salvaged replacement; the active batch stays intact.
+    record_notice(&mut writer, Kind::Waiting); // ordinal 3
+    let third_at = first_sent + MIN_INTERVAL;
+    let opened = reader.at(&path).unwrap();
+    delivery
+        .poll(|| third_at, opened.journal, &settings, never)
+        .unwrap();
+    assert!(delivery.batch.is_some());
+    drop(writer);
+
+    corrupt_ordinal_index(&path);
+    let mut writer = Journal::open_or_repair(&path).unwrap();
+    let opened = reader.at(&path).unwrap();
+    assert!(opened.replaced);
+    assert!(!opened.lineage_changed);
+    delivery.journal_replaced(opened.lineage_changed);
+    delivery
+        .poll(|| third_at + COALESCE, opened.journal, &settings, count)
+        .unwrap();
+    assert_eq!(sent.get(), 2);
+    assert_eq!(delivery.through, Some(3));
+
+    // 2. Start coalescing ordinal 4 so `delivery.batch` is active, then perform
+    // an empty rebuild with rebuilt ordinal 1 and advance past `MAX_AGE`: the
+    // stale expired batch from the replaced lineage must not advance `through`.
+    record_notice(&mut writer, Kind::Waiting); // ordinal 4
+    let fourth_at = third_at + COALESCE + MIN_INTERVAL;
+    let opened = reader.at(&path).unwrap();
+    delivery
+        .poll(|| fourth_at, opened.journal, &settings, never)
+        .unwrap();
+    assert!(delivery.batch.is_some());
+    drop(writer);
+
+    fs::write(&path, b"corrupt during active batch").unwrap();
+    let mut rebuilt = Journal::open_or_repair(&path).unwrap();
+    record_notice(&mut rebuilt, Kind::Waiting); // rebuilt ordinal 1
+
+    let after_expiry = fourth_at + MAX_AGE + Duration::from_secs(1);
+    let opened = reader.at(&path).unwrap();
+    assert!(opened.replaced);
+    assert!(opened.lineage_changed);
+    delivery.journal_replaced(opened.lineage_changed);
+    delivery
+        .poll(|| after_expiry, opened.journal, &settings, never)
+        .unwrap();
+    assert_eq!(delivery.through, Some(0));
+    let opened = reader.at(&path).unwrap();
+    delivery
+        .poll(|| after_expiry + COALESCE, opened.journal, &settings, count)
+        .unwrap();
+    assert_eq!(sent.get(), 3);
+    assert_eq!(delivery.through, Some(1));
+}
+
+#[test]
+fn pre_lineage_journal_rebuilt_empty_delivers_rebuilt_notice() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("agent-attention.sqlite3");
+    let covered_path = root.path().join("phone-relay.json");
+    let settings = Settings {
+        enabled: true,
+        ..Settings::default()
+    };
+    let start = Instant::now();
+    let sent = Cell::new(0usize);
+    let never = |_| panic!("unexpected delivery");
+    let count = |_| {
+        sent.set(sent.get() + 1);
+        Ok(())
+    };
+
+    // Create a pre-lineage DB (`attention_lineage` absent) with ordinals 1..=2.
+    let mut writer = Journal::open(&path).unwrap();
+    record_notice(&mut writer, Kind::Waiting);
+    record_notice(&mut writer, Kind::Waiting);
+    drop(writer);
+    {
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
+            .unwrap();
+        db.execute_batch("DROP TABLE attention_lineage").unwrap();
+    }
+
+    // 1. Live case: reader opens pre-lineage DB (`lineage == None`), then
+    // `open_or_repair` rebuilds it empty with a new `attention_lineage` and
+    // ordinal 1 arrives (`watermark == 1 < through == 2`).
+    let mut reader = Reader::default();
+    let mut delivery = Delivery::default();
+    let opened = reader.at(&path).unwrap();
+    assert!(!opened.replaced);
+    assert!(!opened.lineage_changed);
+    assert_eq!(opened.journal.lineage().unwrap(), None);
+    delivery
+        .poll(|| start, opened.journal, &settings, never)
+        .unwrap();
+    assert_eq!(delivery.through, Some(2));
+    assert_eq!(delivery.lineage, None);
+
+    fs::write(&path, b"corrupt pre-lineage header").unwrap();
+    let mut rebuilt = Journal::open_or_repair(&path).unwrap();
+    record_notice(&mut rebuilt, Kind::Waiting); // rebuilt ordinal 1
+
+    let rebuilt_at = start + MIN_INTERVAL;
+    let opened = reader.at(&path).unwrap();
+    assert!(opened.replaced);
+    assert!(!opened.lineage_changed);
+    assert!(opened.journal.lineage().unwrap().is_some());
+    delivery.journal_replaced(opened.lineage_changed);
+    delivery
+        .poll(|| rebuilt_at, opened.journal, &settings, never)
+        .unwrap();
+    assert_eq!(delivery.through, Some(0));
+    assert!(delivery.lineage.is_some());
+
+    let opened = reader.at(&path).unwrap();
+    delivery
+        .poll(|| rebuilt_at + COALESCE, opened.journal, &settings, count)
+        .unwrap();
+    assert_eq!(sent.get(), 1);
+    assert_eq!(delivery.through, Some(1));
+
+    // 2. Startup case: pre-lineage `phone-relay.json` (`through == 2`,
+    // `lineage == None`) starts against the already-rebuilt DB (`watermark == 1`,
+    // `current_lineage.is_some()`).
+    write_private(&covered_path, b"2").unwrap();
+    let mut restarted = Delivery {
+        resume: load_covered(&covered_path),
+        ..Delivery::default()
+    };
+    let opened = reader.at(&path).unwrap();
+    restarted
+        .poll(|| start, opened.journal, &settings, never)
+        .unwrap();
+    assert_eq!(restarted.through, Some(0));
+    let opened = reader.at(&path).unwrap();
+    restarted
+        .poll(|| start, opened.journal, &settings, never)
+        .unwrap();
+    let opened = reader.at(&path).unwrap();
+    restarted
+        .poll(|| start + COALESCE, opened.journal, &settings, count)
+        .unwrap();
+    assert_eq!(sent.get(), 2);
+    assert_eq!(restarted.through, Some(1));
 }

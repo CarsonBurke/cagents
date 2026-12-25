@@ -1967,7 +1967,10 @@ fn a_reader_goes_on_with_the_journal_that_replaced_the_one_it_read() {
     let mut reader = Reader::default();
     assert!(reader.at(&path).is_err());
     let damaged = Journal::open(&path).unwrap();
-    assert_eq!(reader.at(&path).unwrap().latest_ordinal().unwrap(), 0);
+    let opened = reader.at(&path).unwrap();
+    assert!(!opened.replaced);
+    assert!(!opened.lineage_changed);
+    assert_eq!(opened.journal.latest_ordinal().unwrap(), 0);
     drop(damaged);
 
     let mut journal = Journal::open(&repaired).unwrap();
@@ -1980,7 +1983,108 @@ fn a_reader_goes_on_with_the_journal_that_replaced_the_one_it_read() {
         let _ = std::fs::remove_file(directory.path().join(log));
     }
     std::fs::rename(&repaired, &path).unwrap();
-    assert_eq!(reader.at(&path).unwrap().latest_ordinal().unwrap(), 1);
+    let opened = reader.at(&path).unwrap();
+    assert!(opened.replaced);
+    assert!(opened.lineage_changed);
+    assert_eq!(opened.journal.latest_ordinal().unwrap(), 1);
+    let reopened = reader.at(&path).unwrap();
+    assert!(!reopened.replaced);
+    assert!(!reopened.lineage_changed);
+}
+
+#[test]
+fn reader_reset_retains_identity_across_transient_errors_and_repair() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("attention.sqlite3");
+    let mut writer = Journal::open(&path).unwrap();
+    let first = writer
+        .record(event(TerminalId::new(), "before-repair"), false)
+        .unwrap()
+        .unwrap();
+    let first_lineage = writer.lineage().unwrap().unwrap();
+    assert_eq!(writer.sequence_watermark().unwrap(), 1);
+    // Retiring the newest notice lowers `latest_ordinal` without lowering
+    // `sequence_watermark`.
+    writer.retire(first.event.target()).unwrap();
+    assert_eq!(writer.latest_ordinal().unwrap(), 0);
+    assert_eq!(writer.sequence_watermark().unwrap(), 1);
+    writer
+        .0
+        .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
+        .unwrap();
+    drop(writer);
+
+    let mut reader = Reader::default();
+    let opened = reader.at(&path).unwrap();
+    assert!(!opened.replaced);
+    assert!(!opened.lineage_changed);
+    assert_eq!(
+        opened.journal.lineage().unwrap().as_deref(),
+        Some(first_lineage.as_str())
+    );
+    assert_eq!(opened.journal.sequence_watermark().unwrap(), 1);
+
+    // Reopening the same file after a transient read error is not a replacement.
+    reader.reset();
+    let opened = reader.at(&path).unwrap();
+    assert!(!opened.replaced);
+    assert!(!opened.lineage_changed);
+
+    // Salvaged repair preserves the journal's lineage across an inode swap.
+    {
+        let db = Connection::open(&path).unwrap();
+        let page: usize = db
+            .query_row(
+                "SELECT rootpage FROM sqlite_schema WHERE name = 'attention_notices_ordinal'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        drop(db);
+        let mut bytes = std::fs::read(&path).unwrap();
+        let page_size = usize::from(u16::from_be_bytes([bytes[16], bytes[17]]));
+        let offset = (page - 1) * page_size;
+        bytes[offset..offset + 512].fill(0xff);
+        std::fs::write(&path, &bytes).unwrap();
+    }
+    crate::damaged_database::note(&path);
+    let salvaged = Journal::open_or_repair(&path).unwrap();
+    drop(salvaged);
+    let opened = reader.at(&path).unwrap();
+    assert!(opened.replaced);
+    assert!(!opened.lineage_changed);
+    assert_eq!(
+        opened.journal.lineage().unwrap().as_deref(),
+        Some(first_lineage.as_str())
+    );
+    assert_eq!(opened.journal.sequence_watermark().unwrap(), 1);
+
+    // A transient open error before an unrecoverable rebuild completes must
+    // retain both the pre-replace identity and lineage.
+    reader.reset();
+    std::fs::write(&path, b"corrupt notification journal").unwrap();
+    assert!(reader.at(&path).is_err());
+
+    let mut repaired = Journal::open_or_repair(&path).unwrap();
+    let opened = reader.at(&path).unwrap();
+    assert!(opened.replaced);
+    assert!(opened.lineage_changed);
+    assert_ne!(
+        opened.journal.lineage().unwrap().as_deref(),
+        Some(first_lineage.as_str())
+    );
+    assert_eq!(opened.journal.latest_ordinal().unwrap(), 0);
+    assert_eq!(opened.journal.sequence_watermark().unwrap(), 0);
+
+    repaired
+        .record(event(TerminalId::new(), "after-repair"), false)
+        .unwrap()
+        .unwrap();
+    let opened = reader.at(&path).unwrap();
+    assert!(!opened.replaced);
+    assert!(!opened.lineage_changed);
+    assert_eq!(opened.journal.latest_ordinal().unwrap(), 1);
+    assert_eq!(opened.journal.sequence_watermark().unwrap(), 1);
 }
 
 #[test]
