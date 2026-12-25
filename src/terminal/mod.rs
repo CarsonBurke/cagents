@@ -1,4 +1,4 @@
-#[cfg(feature = "host")]
+#[cfg(any(feature = "host", feature = "ui"))]
 pub mod holder;
 pub mod ipc;
 #[cfg(any(feature = "host", feature = "ui"))]
