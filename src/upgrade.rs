@@ -1607,6 +1607,28 @@ pub mod handoff {
             }
         }
 
+        /// The conversations the next daemon starts again, each with the pane
+        /// that opens it. The restore stops while any other process names one
+        /// of them in its arguments.
+        #[cfg(feature = "host")]
+        pub fn restarted_conversations(
+            &self,
+        ) -> Vec<(crate::model::TerminalId, crate::agent::Provider, uuid::Uuid)> {
+            let terminals = self.terminals.iter().filter_map(|terminal| {
+                let (provider, id) = exact_conversation(&terminal.recipe)?;
+                Some((terminal.source.id, provider, id))
+            });
+            let chats = self
+                .chats
+                .iter()
+                .filter(|chat| !chat.source.native_continuity.retains_provider())
+                .filter_map(|chat| {
+                    let (provider, id) = exact_conversation(&chat.launch.terminal_recipe()?)?;
+                    Some((chat.source.id, provider, id))
+                });
+            terminals.chain(chats).collect()
+        }
+
         /// The oldest version that can hold this checkpoint.
         fn format(&self) -> u16 {
             if self

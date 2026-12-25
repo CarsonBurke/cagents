@@ -592,6 +592,7 @@ pub(super) fn prepare_upgrade_with_carry_policy(
     }
     let mut checkpoint = Checkpoint::new(proof, saved, carried, chats);
     checkpoint.preserve_carried = require_continuity;
+    refuse_agents_launched_into_restarted_conversations(&checkpoint, &prepared_input)?;
     let counts = (
         (checkpoint.terminals.len() + checkpoint.carried.len()) as u64,
         checkpoint.chats.len() as u64,
@@ -652,6 +653,39 @@ pub(super) fn prepare_upgrade_with_carry_policy(
     state.begin_shutdown();
     state.shutdown_capabilities.clear();
     Ok(counts)
+}
+
+/// An agent typed into a shell pane keeps naming the conversation it was
+/// launched into after leaving it, and only its process shows that: the pane's
+/// launch is the shell. The restore can't tell it from a second writer, and
+/// would stop once this daemon is gone. `carried` holds the handles of
+/// `checkpoint.carried`, in its order.
+fn refuse_agents_launched_into_restarted_conversations(
+    checkpoint: &crate::upgrade::handoff::Checkpoint,
+    carried: &[PreparedTerminalInput],
+) -> Result<(), ProtocolError> {
+    let restarted = checkpoint.restarted_conversations();
+    if restarted.is_empty() {
+        return Ok(());
+    }
+    for (terminal, input) in checkpoint.carried.iter().zip(carried) {
+        let Some(agent) = input.handle.observe_agent_process() else {
+            continue;
+        };
+        if restarted.iter().any(|&(pane, provider, conversation)| {
+            pane != terminal.source.id
+                && provider == agent.provider
+                && agent.launched_into(conversation)
+        }) {
+            return Err(upgrade_error(format!(
+                "{} in {} (terminal {}) was started on a conversation that is now open in another pane, which this update has to restart. Close one of the two, then update again; nothing was stopped",
+                agent.provider.label(),
+                agent.launch.working_directory.display(),
+                terminal.source.id
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// A Codex conversation checkpointed from its own terminal, which the update
