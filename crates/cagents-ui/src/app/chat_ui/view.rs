@@ -2720,9 +2720,12 @@ fn turn_state_row<'a>(
     }
     if let Some(elapsed) = elapsed {
         parts.push(
-            widget::container(elapsed.view())
-                .padding(iced::Padding::ZERO.left(step::GAP_S))
-                .into(),
+            widget::tooltip(
+                widget::container(elapsed.view()).padding(iced::Padding::ZERO.left(step::GAP_S)),
+                design::caption("Since your message"),
+                widget::tooltip::Position::Top,
+            )
+            .into(),
         );
     }
     let status = widget::scrollable(widget::row::with_children(parts).align_y(Alignment::Center))

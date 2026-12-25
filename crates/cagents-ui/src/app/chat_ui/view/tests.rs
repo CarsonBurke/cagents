@@ -3137,6 +3137,78 @@ fn a_turn_that_only_writes_counts_from_the_message_that_began_it() {
     assert_eq!(runtime.turn_began, Some(50_000));
 }
 
+/// A message stopped before it had an answer began neither the turn after it
+/// nor one the agent begins by itself, and what ran in the background says it
+/// finished without having asked for anything.
+#[test]
+fn a_turn_counts_neither_from_a_stopped_message_nor_from_a_notice() {
+    use crate::app::chat_ui::tests::publish_runtime;
+
+    let user = |id: &str, content: ItemContent, at: u64| {
+        Arc::new(chat::Item {
+            id: id.into(),
+            role: chat::Role::User,
+            content,
+            started_at: Some(at),
+            at: Some(at),
+        })
+    };
+    let asks = |id: &str, at: u64| {
+        let content = ItemContent::Text {
+            text: id.into(),
+            thinking: false,
+            phase: chat::Phase::Final,
+        };
+        user(id, content, at)
+    };
+    for finished_at in [Some(12_000), None] {
+        let (mut runtime, handle) = frame_cost::live_runtime(&[]);
+        publish_runtime(&mut runtime, &handle, |snapshot| {
+            snapshot.ready = true;
+            snapshot.busy = true;
+            snapshot.turn_generation = 1;
+            snapshot.items.push(asks("stopped", 10_000));
+        });
+        assert_eq!(runtime.turn_began, Some(10_000));
+        publish_runtime(&mut runtime, &handle, |snapshot| {
+            snapshot.busy = false;
+            snapshot.finished_at = finished_at;
+        });
+
+        // The turn begins before its message is here.
+        publish_runtime(&mut runtime, &handle, |snapshot| {
+            snapshot.busy = true;
+            snapshot.finished_at = None;
+            snapshot.turn_generation = 2;
+        });
+        if finished_at.is_some() {
+            assert_eq!(runtime.turn_began, None);
+        }
+        publish_runtime(&mut runtime, &handle, |snapshot| {
+            snapshot.items.push(asks("again", 610_000));
+        });
+        assert_eq!(runtime.turn_began, Some(610_000));
+    }
+
+    let (mut runtime, handle) = frame_cost::live_runtime(&[]);
+    publish_runtime(&mut runtime, &handle, |snapshot| {
+        snapshot.ready = true;
+        snapshot.busy = true;
+        snapshot.turn_generation = 1;
+    });
+    publish_runtime(&mut runtime, &handle, |snapshot| {
+        let notice = ItemContent::Delivery {
+            kind: chat::DeliveryKind::Notice,
+            from: String::new(),
+            sender: String::new(),
+            summary: "Background command finished".into(),
+            body: String::new(),
+        };
+        snapshot.items.push(user("notice", notice, 600_000));
+    });
+    assert_eq!(runtime.turn_began, None);
+}
+
 #[test]
 fn long_activity_remains_one_line_in_a_narrow_pane() {
     let renderer = crate::app::tests::headless_renderer();

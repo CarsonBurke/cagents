@@ -918,7 +918,11 @@ impl Runtime {
     /// How long the turn under way has taken, for a closing line that alone
     /// says it is: where a step or a thought does, its own row counts.
     pub(super) fn closing_elapsed(&self, shown: TurnStateGlyph) -> Option<disclosure::Elapsed> {
-        if shown != TurnStateGlyph::Spinner || !self.snapshot.busy || self.snapshot.has_later {
+        if shown != TurnStateGlyph::Spinner
+            || !self.snapshot.busy
+            || self.snapshot.has_later
+            || self.stopping_turn()
+        {
             return None;
         }
         self.turn_began
