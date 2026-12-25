@@ -42,6 +42,7 @@ use crate::{
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
+    sync::{Mutex, MutexGuard, TryLockError},
     time::Duration,
 };
 
@@ -1170,10 +1171,9 @@ impl Attempt<'_> {
             .filter(|agent| !agent.closed)
             .map(|agent| agent.id);
         let gate = agent.map(|agent| super::super::start_gate(host, agent));
-        let _start = match gate.as_ref().map(|gate| gate.try_lock()) {
-            Some(Ok(start)) => Some(start),
-            Some(Err(_)) => return Ok(None),
-            None => None,
+        let _start = match gate.as_deref().map(begin_start) {
+            Some(None) => return Ok(None),
+            start => start.flatten(),
         };
         // An account isn't removed while a process has it, so one still here
         // is one nobody can account for.
@@ -1233,7 +1233,7 @@ impl Attempt<'_> {
                 .filter(|agent| !agent.closed);
             if let Some(agent) = agent {
                 let gate = super::super::start_gate(host, agent.id);
-                let Ok(_start) = gate.try_lock() else {
+                let Some(_start) = begin_start(&gate) else {
                     return Ok(None);
                 };
                 let Some(HostedSession::Chat(source)) = &agent.session else {
@@ -1468,6 +1468,15 @@ fn sooner_than_known(
         (model, effort),
         |other| waits.closed.contains(&other.id()),
     )
+}
+
+/// Holds the `gate` of an agent's starts, unless another start has it.
+fn begin_start(gate: &Mutex<()>) -> Option<MutexGuard<'_, ()>> {
+    match gate.try_lock() {
+        Ok(start) => Some(start),
+        Err(TryLockError::Poisoned(start)) => Some(start.into_inner()),
+        Err(TryLockError::WouldBlock) => None,
+    }
 }
 
 /// Whether the usage `wait` is for has been back so long that starting the old
