@@ -85,7 +85,7 @@ const BUNDLED: &[&str] = &[
     // Agents end their work and wait for others as their user has them.
     "7dcd267d18f5daf66f5748b99aaa76d4200b33940b41719b03d5239de744f999",
     // Agents set up the worktrees they make.
-    "dd3cd28ca3cdf01c266e7929de2bc0c22657be01163d52f8ce819585c89674fa",
+    "eb690eebcac183bd5a4fa9ecd4befa5ee3bf7559f9254dd4a5ff34863d1ce07d",
 ];
 
 /// Antigravity's plugin that gives an agent in a cagents terminal its
