@@ -88,6 +88,7 @@ use thiserror::Error;
 
 use crate::{
     daemon::{self, HostLease, PlatformError, RuntimePaths},
+    supervisor::Supervision,
     terminal_ipc::{
         PROTOCOL_VERSION, ProtocolError, ProtocolErrorCode, ServerEnvelope, ServerMessage,
         write_frame,
@@ -340,6 +341,7 @@ pub struct DaemonAdmission {
     #[cfg(target_os = "linux")]
     workspace_candidate: Option<std::path::PathBuf>,
     standby: Option<daemon::standby::Activated>,
+    supervision: Supervision,
     #[cfg(all(test, target_os = "linux"))]
     fixture_user: Option<FixtureUser>,
     #[cfg(test)]
@@ -578,6 +580,9 @@ impl DaemonAdmission {
     }
 }
 
+/// How long a daemon that was started again waits for the launch fence.
+const SUCCESSOR_PATIENCE: Duration = Duration::from_secs(2);
+
 /// Authenticate startup authority before diagnostics or runtime threads exist.
 ///
 /// # Safety
@@ -585,15 +590,34 @@ impl DaemonAdmission {
 /// markers so later terminal children cannot inherit a consumed descriptor.
 pub unsafe fn prepare_daemon_admission(
     #[cfg(target_os = "macos")] standby: Option<&daemon::standby::Activated>,
+    supervision: Supervision,
 ) -> Result<DaemonAdmission, HostError> {
     use crate::instance::DaemonAdmissionGuard;
     #[cfg(target_os = "macos")]
-    let admission = standby.map_or_else(
-        DaemonAdmissionGuard::acquire,
-        DaemonAdmissionGuard::acquire_for_standby,
-    )?;
+    let acquire = || {
+        standby.map_or_else(
+            DaemonAdmissionGuard::acquire,
+            DaemonAdmissionGuard::acquire_for_standby,
+        )
+    };
     #[cfg(not(target_os = "macos"))]
-    let admission = DaemonAdmissionGuard::acquire()?;
+    let acquire = DaemonAdmissionGuard::acquire;
+    // A window that starts in this moment holds the fence too. Whoever starts
+    // a daemon looks again; one that was started again does it itself.
+    let deadline = supervision
+        .successor()
+        .map(|_| Instant::now() + SUCCESSOR_PATIENCE);
+    let admission = loop {
+        match acquire() {
+            Err(error)
+                if error.kind() == io::ErrorKind::WouldBlock
+                    && deadline.is_some_and(|deadline| Instant::now() < deadline) =>
+            {
+                thread::sleep(Duration::from_millis(20));
+            }
+            admission => break admission?,
+        }
+    };
     // The authenticated inherited launch fence belongs to the updater until
     // it has reopened and verified every saved window. A plain cold start owns
     // its own post-Ready completion instead.
@@ -620,6 +644,7 @@ pub unsafe fn prepare_daemon_admission(
         #[cfg(target_os = "linux")]
         workspace_candidate,
         standby: None,
+        supervision,
         #[cfg(all(test, target_os = "linux"))]
         fixture_user: None,
         #[cfg(test)]
@@ -1619,6 +1644,7 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
     #[cfg(not(test))]
     let provider_scheduler_enabled = true;
     let mut standby = admission.standby.take();
+    let supervision = std::mem::take(&mut admission.supervision);
     #[cfg(target_os = "macos")]
     let mut ready_admission = standby
         .as_mut()
@@ -1656,7 +1682,10 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
                 .workspace_candidate
                 .as_ref()
                 .is_some_and(|path| path.canonicalize().is_ok_and(|path| path == executable)));
-    let lease = acquire_runtime(admission.lease.take())?;
+    let lease = match supervision.successor() {
+        Some(place) => place.acquire(&paths, &proof)?,
+        None => acquire_runtime(admission.lease.take())?,
+    };
     // The lease excludes daemons only in this runtime directory. Before this
     // daemon restores, publishes or saves anything, it also claims the saved
     // data, which a daemon in another runtime directory may already serve.
@@ -1776,7 +1805,11 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
         .map(|_| reserve_serving_listener(&paths))
         .transpose()?;
     #[cfg(not(target_os = "macos"))]
-    let reserved_listener = None;
+    let reserved_listener = supervision
+        .successor()
+        .map(|place| place.listener(&paths))
+        .transpose()?
+        .flatten();
     #[cfg(target_os = "macos")]
     let mut parked_installed = if let Some(ready) = &ready_admission
         && local_publication.is_some()
@@ -2323,6 +2356,12 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
     }
     #[cfg(target_os = "linux")]
     acknowledge_standby(standby.take());
+    let arguments = if editor_requested {
+        vec![crate::instance::CEDITOR_NOTIFICATION_ARGUMENT.to_owned()]
+    } else {
+        Vec::new()
+    };
+    let _supervised = supervision.serve(&listener, &lease, arguments);
     // The settlement thread authenticates the serving socket. Start it only
     // when synchronous startup work is done and the accept loop can answer.
     #[cfg(not(target_os = "macos"))]
@@ -2492,8 +2531,15 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
         } else if exit_requested {
             match begin_ordinary_exit(&host, runtime_error.is_none()) {
                 OrdinaryExit::WaitingForControl => {}
-                OrdinaryExit::CommittedUpgrade => break,
+                OrdinaryExit::CommittedUpgrade => {
+                    daemon::supervision::SERVICE.leave();
+                    break;
+                }
                 OrdinaryExit::Draining(drain) => {
+                    // One that ends because its listener broke comes back.
+                    if runtime_error.is_none() {
+                        daemon::supervision::SERVICE.leave();
+                    }
                     ordinary_exit_drain = Some(drain);
 
                     // Stop autonomous producers once, then use the original
