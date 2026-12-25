@@ -106,6 +106,9 @@ pub struct CarriedState {
     values: HashMap<(CarriedKey, String), Found>,
     /// Up to which change the file had them all, once it was read in full.
     changes: Option<u64>,
+    /// Whether it has something that only another version knows and that the
+    /// window's store never had.
+    for_others: bool,
 }
 
 impl std::fmt::Debug for CarriedState {
@@ -173,7 +176,9 @@ impl CarriedState {
     /// was saved by a process that had all of it, and later than the file.
     /// Nothing, if the file has something only another version knows.
     pub fn later(&self) -> Option<u64> {
-        self.changes.map(|changes| changes + 1)
+        self.changes
+            .filter(|_| !self.for_others)
+            .map(|changes| changes + 1)
     }
 
     /// What `database`'s window carries, read beside a window that has it
@@ -191,7 +196,7 @@ impl CarriedState {
         )?;
         connection.busy_timeout(DEFAULT_BUSY_TIMEOUT)?;
         let mut state = Self::default();
-        state.load(&connection, None)?;
+        state.load(&connection, &[], None)?;
         Ok(state)
     }
 
@@ -222,18 +227,18 @@ impl CarriedState {
                     | OpenFlags::SQLITE_OPEN_NOFOLLOW,
             )?
         };
-        let written = self.load(&connection, Some(saved))?;
-        if self.values.iter().any(|((_, facet), value)| {
-            !facets.contains(&facet.as_str()) && !value.saved && value.change <= written
-        }) {
-            self.changes = None;
-        }
+        self.load(&connection, facets, Some(saved))?;
         Ok(())
     }
 
     /// Reads all of the file, or up to where it is damaged. Returns up to which
     /// change it has them all.
-    fn load(&mut self, connection: &Connection, saved: Option<&Saved>) -> Result<u64> {
+    fn load(
+        &mut self,
+        connection: &Connection,
+        facets: &[&str],
+        saved: Option<&Saved>,
+    ) -> Result<u64> {
         // Ended before its tables were made.
         if check_schema(connection)? == 0 {
             self.changes = Some(0);
@@ -246,13 +251,16 @@ impl CarriedState {
             connection.prepare("SELECT key, facet, value, missed, change FROM carried")?;
         let mut rows = statement.query([])?;
         while let Some(row) = rows.next()? {
+            let facet: String = row.get(1)?;
+            let change = i64_to_u64(row.get(4)?, "carried changes")?;
+            self.for_others |=
+                change > saved_to && change <= written && !facets.contains(&facet.as_str());
             // A key of a kind this version doesn't know stays in the file.
             let Some(key) = CarriedKey::parse(&row.get::<_, String>(0)?) else {
                 continue;
             };
-            let change = i64_to_u64(row.get(4)?, "carried changes")?;
             self.values.insert(
-                (key, row.get(1)?),
+                (key, facet),
                 Found {
                     json: row.get(2)?,
                     change,
@@ -736,7 +744,7 @@ fn take_over(
     saved: &Saved,
     found: &mut CarriedState,
 ) -> Result<(u64, bool)> {
-    let written = found.load(connection, Some(saved))?;
+    let written = found.load(connection, facets, Some(saved))?;
     let missed = saved.missed(written);
     // Ahead of what the store counted, so that every save from here on is
     // known to have been made by a process that had what is here.
@@ -1063,6 +1071,21 @@ mod tests {
         state
     }
 
+    /// Opens the window where the file can be read, but not a byte written.
+    fn open_on_a_full_disk(window: &Window) -> CarriedState {
+        let database = Connection::open(window.path()).unwrap();
+        database
+            .execute_batch(
+                "CREATE TRIGGER full BEFORE UPDATE ON progress
+                 BEGIN SELECT RAISE(ABORT, 'disk is full'); END",
+            )
+            .unwrap();
+        let (carried, state) = Carried::open(&window.store, window.saved.id, FACETS);
+        assert!(carried.is_err());
+        database.execute_batch("DROP TRIGGER full").unwrap();
+        state
+    }
+
     fn draft(state: &mut CarriedState, card: CardId) -> Option<(String, bool)> {
         state.take(CarriedKey::Card(card), "draft")
     }
@@ -1314,20 +1337,22 @@ mod tests {
 
     #[test]
     fn a_process_that_could_only_read_does_not_answer_for_facets_it_does_not_know() {
-        let mut window = Window::new();
-        let later = &["draft", "later"];
-        let (newer, _) = window.open_with(later);
-        newer.keep(CarriedKey::Window, "later", &1);
-        drop(newer);
-        let state = open_without_room(&window);
-        assert_eq!(state.later(), None);
-        window.save(state.later());
-        let (_newer, mut state) = window.open_with(later);
-        assert!(!state.was_saved(CarriedKey::Window, "later"));
-        assert_eq!(
-            state.take::<u32>(CarriedKey::Window, "later"),
-            Some((1, true))
-        );
+        for open in [open_without_room, open_on_a_full_disk] {
+            let mut window = Window::new();
+            let later = &["draft", "later"];
+            let (newer, _) = window.open_with(later);
+            newer.keep(CarriedKey::Window, "later", &1);
+            drop(newer);
+            let state = open(&window);
+            assert_eq!(state.later(), None);
+            window.save(state.later());
+            let (_newer, mut state) = window.open_with(later);
+            assert!(!state.was_saved(CarriedKey::Window, "later"));
+            assert_eq!(
+                state.take::<u32>(CarriedKey::Window, "later"),
+                Some((1, true))
+            );
+        }
     }
 
     #[test]

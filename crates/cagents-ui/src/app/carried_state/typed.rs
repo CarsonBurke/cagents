@@ -62,7 +62,10 @@ impl State {
                 workspace.unsent_text = found.text;
             }
             // The store had it, or there is nothing to keep.
-            Some((found, true)) if found.text.is_empty() || found.saved == digest(&found.text) => {}
+            Some((found, true))
+                if found.text.is_empty()
+                    || found.text == workspace.unsent_text
+                    || found.saved == digest(&found.text) => {}
             Some((found, true)) => {
                 self.set_aside(CarriedKey::Window, UNSENT_ASIDE, &found.text);
             }
@@ -292,16 +295,20 @@ mod tests {
             let mut window = Window::new();
             typed(&mut window, "old", "old, and more");
             older(&mut window, "newer");
-            // SQLite can't make its index of the log here.
-            let shared = window.directory.path().join("carried.sqlite3-shm");
+            let file = window.directory.path().join("carried.sqlite3");
+            let file = rusqlite::Connection::open(file).unwrap();
             if !room {
-                let _ = std::fs::remove_file(&shared);
-                std::fs::create_dir(&shared).unwrap();
+                file.execute_batch(
+                    "CREATE TRIGGER full BEFORE UPDATE ON progress
+                     BEGIN SELECT RAISE(ABORT, 'disk is full'); END",
+                )
+                .unwrap();
             }
             let (mut carried, workspace) = window.open();
             assert_eq!(carried.store.is_some(), room);
-            if let Some(store) = &carried.store {
-                store.hold();
+            match &carried.store {
+                Some(store) => store.hold(),
+                None => assert_eq!((carried.aside, carried.later.is_some()), (u64::MAX, true)),
             }
             let mut snapshot = Arc::new(workspace);
             carried.mark(&mut snapshot);
@@ -309,7 +316,7 @@ mod tests {
             window.save(&snapshot);
             std::mem::forget(carried);
             if !room {
-                std::fs::remove_dir(&shared).unwrap();
+                file.execute_batch("DROP TRIGGER full").unwrap();
             }
             let (mut carried, workspace) = window.open();
             assert_eq!(message(&workspace), "newer");
