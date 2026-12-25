@@ -2032,7 +2032,7 @@ fn settings_layout<'a>(
         }
         // Said once for the rows that have nothing to press.
         let chosen_there = format!(
-            "Change those that say \u{201c}{}\u{201d} in cagents on {device}, or in its settings.toml.",
+            "To change a setting that says \u{201c}{}\u{201d}, use cagents on {device} or its settings.toml.",
             chosen_on(device)
         );
         let accounts =
@@ -2047,7 +2047,7 @@ fn settings_layout<'a>(
                 | SettingsCategory::Projects
                 | SettingsCategory::Notifications
         ) {
-            format!("Settings are saved on this computer. {chosen_there}")
+            format!("{chosen_there} Other settings are saved on this computer.")
         } else {
             "Settings are saved on this computer.".into()
         };
@@ -3560,22 +3560,22 @@ mod keyboard_table_tests {
                 (
                     SettingsCategory::General,
                     "",
-                    "Change those that say \u{201c}Chosen on amd\u{201d} in cagents on amd",
+                    "To change a setting that says \u{201c}Chosen on amd\u{201d}, use cagents on amd",
                 ),
                 (
                     SettingsCategory::Projects,
                     "",
-                    "Change those that say \u{201c}Chosen on amd\u{201d} in cagents on amd",
+                    "To change a setting that says \u{201c}Chosen on amd\u{201d}, use cagents on amd",
                 ),
                 (
                     SettingsCategory::Notifications,
                     "",
-                    "Change those that say \u{201c}Chosen on amd\u{201d} in cagents on amd",
+                    "To change a setting that says \u{201c}Chosen on amd\u{201d}, use cagents on amd",
                 ),
                 (
                     SettingsCategory::Appearance,
                     "send_problems_back",
-                    "Change those that say \u{201c}Chosen on amd\u{201d} in cagents on amd",
+                    "To change a setting that says \u{201c}Chosen on amd\u{201d}, use cagents on amd",
                 ),
             ] {
                 let scope_is_visible = |device| {
