@@ -36521,6 +36521,8 @@ fn a_codex_ended_for_chat_leaves_the_keyboard_where_the_person_types() {
     let _entered = executor.enter();
     for dialog in [false, true] {
         let (mut app, _directory, card, id) = codex_typed_into_a_shell();
+        // The sidebar offers its search once it has a project.
+        super::new_chat_scope_tests::add_project(&mut app, "acme-api", "/workspace/acme-api");
         let _ = app.update(Message::ChatUi(Action::Switch(card)));
         let mut window = crate::app::tests::Keyboard::new(&mut app);
         window.update(Message::FocusProjectSearch);
@@ -36534,8 +36536,8 @@ fn a_codex_ended_for_chat_leaves_the_keyboard_where_the_person_types() {
             id,
             Ok(codex_hint()),
         )));
-        window.run_operations(ended);
         window.app.dialogs.transient_work_close = None;
+        window.run_operations(ended);
 
         let chat = window.app.workspace.focused().unwrap();
         assert_ne!(chat, card, "dialog: {dialog}");
