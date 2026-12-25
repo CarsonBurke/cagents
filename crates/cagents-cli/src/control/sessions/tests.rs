@@ -1649,7 +1649,7 @@ fn rows_say_whose_agent_runs_need_attention() {
     assert_eq!(row(Relation::Parent, State::Running), "my parent");
     assert_eq!(
         row(Relation::Child, State::Succeeded),
-        "my agent 00000000, run finished"
+        "my agent 00000000, run succeeded"
     );
 }
 

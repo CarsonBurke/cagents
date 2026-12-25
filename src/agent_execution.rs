@@ -853,22 +853,6 @@ impl State {
         }
     }
 
-    /// How the state reads to a person. A run that succeeded reads as
-    /// finished: its turn ended, which says nothing of whether the agent did
-    /// what it was asked. An interrupted one was not simply cut short: its
-    /// effects may have happened.
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Accepted => "Starting",
-            Self::Running => "Running",
-            Self::Waiting => "Waiting for input",
-            Self::Succeeded => "Finished",
-            Self::Failed => "Failed",
-            Self::Cancelled => "Cancelled",
-            Self::Interrupted => "Outcome unknown",
-        }
-    }
-
     /// The state [`State::key`] names.
     pub fn from_key(key: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|state| state.key() == key)
@@ -1353,21 +1337,6 @@ pub enum ProviderEvent {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn an_agents_run_reads_as_the_automation_run_that_started_it() {
-        use crate::automations::FiringState;
-        for (run, firing) in [
-            (State::Running, FiringState::Running),
-            (State::Waiting, FiringState::Waiting),
-            (State::Succeeded, FiringState::Succeeded),
-            (State::Failed, FiringState::Failed),
-            (State::Cancelled, FiringState::Cancelled),
-            (State::Interrupted, FiringState::Interrupted),
-        ] {
-            assert_eq!(run.label(), firing.label());
-        }
-    }
 
     #[test]
     fn one_key_from_any_session_shares_its_tail() {

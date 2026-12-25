@@ -1047,6 +1047,20 @@ pub fn account_label<'a>(
     }
 }
 
+fn run_state(state: crate::agent_execution::State) -> &'static str {
+    use crate::agent_execution::State;
+    match state {
+        State::Accepted => "Starting",
+        State::Running => "Running",
+        State::Waiting => "Waiting for input",
+        State::Succeeded => "Finished",
+        State::Failed => "Failed",
+        State::Cancelled => "Cancelled",
+        // Its effects may have happened: it was not simply cut short.
+        State::Interrupted => "Outcome unknown",
+    }
+}
+
 fn subject_label(subject: &crate::commands::Subject) -> String {
     let kind = match subject.kind {
         crate::commands::SubjectKind::PullRequest => "PR",
@@ -1565,7 +1579,7 @@ impl State {
                         let when =
                             at.map_or_else(|| "Unknown time".into(), |at| calendar.recent(at).text);
                         let ran_on = run_label(run);
-                        let mut facts = run.state.label().to_owned();
+                        let mut facts = run_state(run.state).to_owned();
                         if let Some(routing) = &run.routing {
                             facts = format!(
                                 "{facts} · {} · {}",

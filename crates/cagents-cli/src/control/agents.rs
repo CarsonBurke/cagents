@@ -235,12 +235,15 @@ fn inside_project(
     ))
 }
 
-/// [`State::label`], except that a run yet to start is queued: it can wait
-/// behind another run, or for its account's usage.
-pub(super) fn state_label(state: State) -> &'static str {
+pub(super) fn state_label(state: cagents::agent_execution::State) -> &'static str {
     match state {
-        State::Accepted => "Queued",
-        _ => state.label(),
+        cagents::agent_execution::State::Accepted => "Queued",
+        cagents::agent_execution::State::Running => "Running",
+        cagents::agent_execution::State::Waiting => "Waiting for input",
+        cagents::agent_execution::State::Succeeded => "Succeeded",
+        cagents::agent_execution::State::Failed => "Failed",
+        cagents::agent_execution::State::Cancelled => "Cancelled",
+        cagents::agent_execution::State::Interrupted => "Outcome unknown",
     }
 }
 
