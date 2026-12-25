@@ -17364,6 +17364,7 @@ fn repeated_completions_are_distinct_options() {
     let row = completion::Candidate {
         kind: completion::Kind::Command,
         name: "review",
+        also: &[],
         insertion: Cow::Borrowed("/review"),
         description: "",
     };
