@@ -701,10 +701,14 @@ fn tab_density_compacts_overflowing_rows_even_in_wide_workspaces() {
         drop(app.sync_chrome());
         let (available, width) = app.tab_strip_geometry();
         assert!(width < design::TAB_MIN_WIDTH, "{viewport}: compact tabs");
+        assert!(
+            width >= crate::tab_strip::SHRUNK_TAB_WIDTH,
+            "{viewport}: tabs stay wide enough for ~12 letters ({width})"
+        );
         let visible = ((available - 2.0 * crate::tab_strip::EDGE_INSET)
             / (width + crate::tab_strip::SPACING))
             .floor();
-        assert!(visible >= if viewport >= 1500.0 { 9.0 } else { 4.0 });
+        assert!(visible >= if viewport >= 1500.0 { 8.0 } else { 4.0 });
         app.open_pane_inspector_now(app.workspace.focused().unwrap());
         assert_eq!(app.tab_strip_geometry(), (available, width));
     }
@@ -3259,6 +3263,14 @@ fn channel_branch_caption_shows_once_when_inspector_is_closed_and_yields_at_narr
         !bounds_560.contains_key("chrome.channel-branch"),
         "560px header omits caption to keep room for complete tabs"
     );
+    assert!(
+        bounds_560.contains_key(TITLEBAR_OVERFLOW_CONTROL_ID),
+        "narrow header folds workflow buttons into the overflow control"
+    );
+    assert!(
+        !bounds_560.contains_key("worktrees.control"),
+        "folded buttons stay inside the overflow menu below 1000px"
+    );
     let visible_560 = narrow
         .workspace
         .order()
@@ -3268,7 +3280,10 @@ fn channel_branch_caption_shows_once_when_inspector_is_closed_and_yields_at_narr
                 && tab.x + tab.width <= viewport_560.x + viewport_560.width + 0.1
         })
         .count();
-    assert!(visible_560 >= 4, "only {visible_560} tabs fit at 560px");
+    assert!(
+        visible_560 >= 2,
+        "only {visible_560} readable tabs fit at 560px"
+    );
 
     narrow.workspace.resize_viewport(640.0);
     let (bounds_640, viewport_640) = mounted_header(&narrow, 640.0);
@@ -3281,7 +3296,10 @@ fn channel_branch_caption_shows_once_when_inspector_is_closed_and_yields_at_narr
                 && tab.x + tab.width <= viewport_640.x + viewport_640.width + 0.1
         })
         .count();
-    assert!(visible_640 >= 4, "only {visible_640} tabs fit at 640px");
+    assert!(
+        visible_640 >= 3,
+        "only {visible_640} readable tabs fit at 640px"
+    );
 
     narrow.workspace.resize_viewport(848.0);
     let (bounds_848, viewport_848) = mounted_header(&narrow, 848.0);
@@ -3289,6 +3307,7 @@ fn channel_branch_caption_shows_once_when_inspector_is_closed_and_yields_at_narr
         bounds_848.contains_key("chrome.channel-branch"),
         "900px window (848px workspace) keeps the channel branch caption visible"
     );
+    assert!(bounds_848.contains_key(TITLEBAR_OVERFLOW_CONTROL_ID));
     let visible_848 = narrow
         .workspace
         .order()
@@ -3298,7 +3317,17 @@ fn channel_branch_caption_shows_once_when_inspector_is_closed_and_yields_at_narr
                 && tab.x + tab.width <= viewport_848.x + viewport_848.width + 0.1
         })
         .count();
-    assert!(visible_848 >= 4, "only {visible_848} tabs fit at 848px");
+    assert!(
+        visible_848 >= 4,
+        "only {visible_848} readable tabs fit at 848px"
+    );
+
+    // Above 1000px the title bar expands its workflow tools normally.
+    narrow.workspace.resize_viewport(1_100.0);
+    let (bounds_wide, _) = mounted_header(&narrow, 1_100.0);
+    assert!(!bounds_wide.contains_key(TITLEBAR_OVERFLOW_CONTROL_ID));
+    assert!(bounds_wide.contains_key("worktrees.control"));
+    assert!(bounds_wide.contains_key("commands.control"));
 }
 
 /// The tab's chat switch keeps its name when it can't be used and gives
