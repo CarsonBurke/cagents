@@ -371,6 +371,9 @@ impl Cagents {
                 | SidebarAction::CommitMessageChanged { key, .. }
                 | SidebarAction::AmendChanged { key, .. }
                 | SidebarAction::ChangeGroup { key, .. }
+                | SidebarAction::SelectChanges { key, .. }
+                | SidebarAction::ClearPickedChanges { key }
+                | SidebarAction::ChangePicked { key, .. }
                 if self.source_control_is_active(key)
         ) {
             self.device_source_activity(false);
@@ -408,11 +411,37 @@ impl Cagents {
         {
             return ControlFlow::Break(Task::none());
         }
-        let action = if let SidebarAction::ChangeGroup { key, .. } = &action {
+        if let SidebarAction::SelectChanges {
+            key,
+            area,
+            path,
+            gesture,
+            open,
+        } = &action
+        {
+            if let Some(picked) = self.source_control_model(key).and_then(|source| {
+                self.sidebar_state
+                    .select_changes(source, *area, path, *gesture, open.as_ref())
+            }) {
+                self.sidebar_state.pick_changes(picked);
+            }
+            let within = self
+                .inspector_action_card
+                .map(super::pane_inspector::card_sections_id);
+            return ControlFlow::Break(
+                sidebar::focus_picked_row(within, key, *area, path, *gesture)
+                    .map(cosmic::Action::App),
+            );
+        }
+        let action = if let SidebarAction::ChangeGroup { key, .. }
+        | SidebarAction::ChangePicked { key, .. } = &action
+        {
             let Some(source) = self.source_control_model(key) else {
                 return ControlFlow::Break(Task::none());
             };
-            let Some(resolved) = sidebar::resolve_group_command(source, &action) else {
+            let Some(resolved) =
+                sidebar::resolve_group_command(&self.sidebar_state, source, &action)
+            else {
                 return ControlFlow::Break(Task::none());
             };
             resolved
@@ -682,7 +711,7 @@ impl Cagents {
                 else {
                     self.status = Some(TransientNotice::warning(
                         Raised::Asked,
-                        "This project isn't connected to a GitHub repository you're signed in to.",
+                        self.github_missing(project_id),
                     ));
                     return ControlFlow::Break(Task::none());
                 };
@@ -828,6 +857,9 @@ impl Cagents {
             | SidebarAction::SetChangeListMode { .. }
             | SidebarAction::ChangePage { .. }
             | SidebarAction::ChangeGroup { .. }
+            | SidebarAction::SelectChanges { .. }
+            | SidebarAction::ClearPickedChanges { .. }
+            | SidebarAction::ChangePicked { .. }
             | SidebarAction::SetWorktreePanel { .. }
             | SidebarAction::ToggleDirectory { .. }
             | SidebarAction::ToggleChangeDirectory { .. }

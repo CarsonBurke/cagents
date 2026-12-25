@@ -580,8 +580,7 @@ impl ListedPullRequest {
         let checks_until = (matches!(
             state,
             WorktreePullRequestState::Open | WorktreePullRequestState::Draft
-        ) && CheckStatus::from_checks(&self.pull_request.check_summaries())
-            != CheckStatus::Unknown)
+        ) && CheckStatus::of(&self.pull_request) != CheckStatus::Unknown)
             .then(|| state.holds_until(Some(self.read_at)));
         [Some(state_until), checks_until]
             .into_iter()
@@ -755,14 +754,10 @@ impl BrowserFilter {
             Self::Drafts => pull_request.is_draft,
             Self::Ready => !pull_request.is_draft,
             Self::Passing => {
-                checks_confirmed
-                    && CheckStatus::from_checks(&pull_request.check_summaries())
-                        == CheckStatus::Passing
+                checks_confirmed && CheckStatus::of(pull_request) == CheckStatus::Passing
             }
             Self::Failing => {
-                checks_confirmed
-                    && CheckStatus::from_checks(&pull_request.check_summaries())
-                        == CheckStatus::Failing
+                checks_confirmed && CheckStatus::of(pull_request) == CheckStatus::Failing
             }
             Self::NeedsReview => request.is_some(),
             Self::ReRequested => request.is_some_and(|request| {
@@ -4790,7 +4785,7 @@ fn browser_row<'a>(
         .map(|state| state.label_in_sentence().to_owned())
         .or_else(|| last_state.map(|state| state_holds.lapsed_words_in_sentence(Some(state))));
     let checks = if open && checks_holds.shows(WorktreePullRequestState::Open) {
-        CheckStatus::from_checks(&pull_request.check_summaries())
+        CheckStatus::of(pull_request)
     } else {
         CheckStatus::Unknown
     };

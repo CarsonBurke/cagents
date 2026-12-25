@@ -2111,6 +2111,7 @@ fn unsent_feedback_and_command_text_survive_a_restart() {
             command,
             UnsentRun {
                 subject: Some((SubjectKind::Issue, "42".into())),
+                held: false,
                 input: "why is CI red".into(),
                 project: Some("/work/app".into()),
                 unconfirmed: Some(RunRequest {

@@ -1620,8 +1620,8 @@ impl Cagents {
                 let state = self.card_state(card);
                 match state.map(|card| &card.kind) {
                     Some(CardKind::Browser(_)) => self.sidebar_state.active_worktree().cloned(),
-                    _ => state
-                        .and_then(super::worktree_ui::card_directory)
+                    _ => self
+                        .inspected_directory(card)
                         .and_then(|path| self.sidebar_model.worktree_at(path))
                         .or_else(|| self.sidebar_state.active_worktree().cloned()),
                 }

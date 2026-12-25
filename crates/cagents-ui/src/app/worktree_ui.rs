@@ -688,6 +688,9 @@ pub(super) struct WorktreePathIndex {
     /// Every worktree row at each path: a path listed under two projects is a
     /// row of both.
     rows: HashMap<PathBuf, Vec<(ProjectId, WorktreeId)>>,
+    /// Paths whose worktree row went away, so a file left in one is never
+    /// taken for the repository's around it. One listed again is a row first.
+    former: HashSet<PathBuf>,
     /// Counts rebuilds, so what is derived from the maps can tell they moved.
     generation: u64,
 }
@@ -798,6 +801,11 @@ impl WorktreePathIndex {
                 }
             }
         }
+        for (source, path, _) in &previous {
+            if matches!(source, PathSource::Worktree(..)) && !self.rows.contains_key(path) {
+                self.former.insert(path.clone());
+            }
+        }
         changed
     }
 
@@ -838,6 +846,25 @@ impl WorktreePathIndex {
             self.first_row(ancestor)
                 .map(|(project, _)| (project, ancestor))
         })
+    }
+
+    /// The listed checkout holding `directory`, as [`Self::checkout_of`]
+    /// finds it, but none for a directory in a worktree nested there that is
+    /// gone: one no longer listed, or one `retired` knows.
+    pub(super) fn checkout_holding(
+        &self,
+        directory: &Path,
+        retired: impl Fn(&Path) -> bool,
+    ) -> Option<&Path> {
+        for ancestor in directory.ancestors() {
+            if let Some((checkout, _)) = self.first_row.get_key_value(ancestor) {
+                return Some(checkout);
+            }
+            if self.former.contains(ancestor) || retired(ancestor) {
+                return None;
+            }
+        }
+        None
     }
 
     /// Every worktree row at `path`.
@@ -2317,6 +2344,32 @@ impl Cagents {
         create_if_empty: bool,
     ) -> (bool, Task<Message>) {
         self.show_worktree(path, create_if_empty, DurableChange::Content)
+    }
+
+    /// Opens the worktree at `path` as its row in `project` does.
+    pub(super) fn open_project_worktree(
+        &mut self,
+        project: Option<ProjectId>,
+        path: PathBuf,
+    ) -> Task<Message> {
+        let row = project
+            .and_then(|id| self.sidebar_model.project(id))
+            .and_then(|project| {
+                let worktree = project
+                    .worktrees
+                    .iter()
+                    .find(|worktree| worktree.path == path)?;
+                Some(SidebarAction::OpenWorktree {
+                    project_id: project.id,
+                    worktree_id: worktree.id,
+                    path: worktree.path.clone(),
+                })
+            });
+        match row {
+            Some(action) => self.dispatch(Message::Sidebar(action)),
+            // A worktree the sidebar has not listed yet still opens.
+            None => self.navigate_to_worktree(path, false),
+        }
     }
 
     /// Shows the worktree at `path` when nothing but where this window is

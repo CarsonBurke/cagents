@@ -132,6 +132,9 @@ pub fn execute<Admitted>(
         Request::TranscriptMissing { path } => {
             Reply::TranscriptMissing(crate::transcript_missing(&path))
         }
+        Request::Messages { query } => {
+            Reply::Messages(crate::messages::installation(&query, store.as_deref())?)
+        }
         Request::Search(search) => Reply::Search(crate::search::installation(search, store)?),
     };
     serde_json::to_string(&reply).map_err(|error| {

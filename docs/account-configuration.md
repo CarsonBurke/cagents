@@ -432,7 +432,7 @@ silently creating an account with different tool configuration.
 New Codex homes share `config.toml` by default. This includes model and MCP
 configuration, but also `forced_login_method` and `cli_auth_credentials_store`.
 Editing a shared file affects every account linked to it. In **Add account**, select
-**Give new Codex accounts their own config copy** before starting either Codex
+**Keep a separate Codex configuration** before starting either Codex
 sign-in flow to create an independent copy instead. This does not alter existing
 accounts. A copied file initially retains the same login settings; it can then be
 edited independently.
