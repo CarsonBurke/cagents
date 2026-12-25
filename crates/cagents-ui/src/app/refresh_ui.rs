@@ -2079,6 +2079,69 @@ mod tests {
         )
     }
 
+    /// Answers the latest read of both folders with what `query` finds.
+    fn land_folders(
+        app: &mut Cagents,
+        bound: &ActiveWorktreeKey,
+        other: &ActiveWorktreeKey,
+        query: &str,
+    ) {
+        drop(app.update(Message::DirectoryFilesLoaded {
+            key: bound.clone(),
+            request: app.refresh_ui.source_generation,
+            result: folder_found(bound, query),
+        }));
+        drop(app.update(Message::SecondaryDirectoryFilesLoaded {
+            key: other.clone(),
+            request: app.inspector_sources.entries[other].generation,
+            result: folder_found(other, query),
+        }));
+    }
+
+    /// What a filter found stands though the device reports a change, in
+    /// every pane; a whole folder is read again.
+    #[test]
+    fn a_devices_changes_leave_what_a_filter_found() {
+        use crate::file_watch::{FileWatch, Reply, device::DeviceWatches};
+
+        if !in_a_device_window(
+            "app::refresh_ui::tests::a_devices_changes_leave_what_a_filter_found",
+        ) {
+            return;
+        }
+        let (mut app, card, bound, other) = showing_two_device_folders();
+        let watches = DeviceWatches::asking(|_, _| Ok(Reply { observed: vec![] }));
+        let watch = FileWatch::through(&watches);
+        app.refresh_ui.device_source_watch =
+            device_source_watch::DeviceSourceWatch::through(watch.clone());
+        let changed = || Message::RefreshUi(Action::DeviceSourceChanged(watch.id()));
+        drop(app.update(Message::InspectorSidebar(
+            card,
+            SidebarAction::FilesQueryChanged {
+                key: other.clone(),
+                query: "to".into(),
+            },
+        )));
+        land_folders(&mut app, &bound, &other, "to");
+        drop(app.update(changed()));
+        assert_eq!(app.refresh_ui.source_reload.due(), None);
+        assert!(app.refresh_ui.source_cancel.is_none());
+        assert_eq!(app.inspector_sources.read_due(), None);
+        assert!(app.inspector_sources.entries[&other].cancel.is_none());
+
+        drop(
+            app.update(Message::Sidebar(SidebarAction::ToggleFilesFilter {
+                key: other.clone(),
+            })),
+        );
+        land_folders(&mut app, &bound, &other, "");
+        assert!(app.inspector_sources.entries[&other].cancel.is_none());
+        drop(app.update(changed()));
+        assert!(app.inspector_sources.entries[&other].cancel.is_some());
+        let due = app.refresh_ui.source_reload.due().unwrap();
+        assert!(due <= Instant::now() + SOURCE_RELOAD_DELAY);
+    }
+
     /// Every pane shares one filter. Clearing it in one reads the folder of
     /// the other again, whose rows are only what the filter found.
     #[test]
@@ -2097,16 +2160,7 @@ mod tests {
                     query: "to".into(),
                 },
             )));
-            drop(app.update(Message::DirectoryFilesLoaded {
-                key: bound.clone(),
-                request: app.refresh_ui.source_generation,
-                result: folder_found(&bound, "to"),
-            }));
-            drop(app.update(Message::SecondaryDirectoryFilesLoaded {
-                key: other.clone(),
-                request: app.inspector_sources.entries[&other].generation,
-                result: folder_found(&other, "to"),
-            }));
+            land_folders(&mut app, &bound, &other, "to");
             assert_eq!(app.refresh_ui.source_reload.due(), None);
             assert_eq!(app.inspector_sources.read_due(), None, "results stand");
 
@@ -2121,6 +2175,8 @@ mod tests {
             if in_the_first {
                 let due = app.inspector_sources.read_due().expect("read again");
                 assert!(due <= soon);
+                let entry = &app.inspector_sources.entries[&other];
+                assert!(entry.model.is_reloading(), "the pane says it searches");
                 // Later updates don't keep putting it off.
                 drop(app.rebind_source_control());
                 assert_eq!(app.inspector_sources.read_due(), Some(due));
@@ -2407,6 +2463,64 @@ mod tests {
         lose(&mut app);
         let source = app.sidebar_model.source_control.as_ref().unwrap();
         assert_eq!(source.failure(), Some("Lost the connection to poll-test."));
+    }
+
+    /// A pane that works in another folder than its workspace's shows that
+    /// folder without the window being bound to it, focused or not. Its
+    /// filter searches the folder once typing pauses, as the bound one does.
+    #[test]
+    fn a_filter_typed_over_another_folder_than_the_workspaces_searches_it() {
+        if !in_a_device_window(
+            "app::refresh_ui::tests::a_filter_typed_over_another_folder_than_the_workspaces_searches_it",
+        ) {
+            return;
+        }
+        let (mut app, card, _, key) = showing_two_device_folders();
+        let first = app.inspector_sources.entries[&key].generation;
+
+        let mut due = Instant::now();
+        for query in ["t", "to"] {
+            drop(app.update(Message::InspectorSidebar(
+                card,
+                SidebarAction::FilesQueryChanged {
+                    key: key.clone(),
+                    query: query.into(),
+                },
+            )));
+            let entry = &app.inspector_sources.entries[&key];
+            assert!(entry.cancel.is_none(), "not searched at every key");
+            assert!(entry.model.is_reloading(), "the pane says it searches");
+            let next = entry.read_at.expect("the folder is searched");
+            assert!(next >= due && next < Instant::now() + Duration::from_secs(1));
+            due = next;
+        }
+        let land = |app: &mut Cagents, request, query: &str| {
+            drop(app.update(Message::SecondaryDirectoryFilesLoaded {
+                key: key.clone(),
+                request,
+                result: folder_found(&key, query),
+            }));
+        };
+        // The read that showing the folder began is for no filter.
+        land(&mut app, first, "");
+        let entry = &app.inspector_sources.entries[&key];
+        assert!(entry.model.folder_listing().is_none());
+        assert_eq!(entry.read_at, Some(due));
+
+        drop(app.update(Message::RefreshUi(Action::SecondarySourcesDue(due))));
+        let entry = &app.inspector_sources.entries[&key];
+        assert!(entry.cancel.is_some(), "typing paused");
+        let request = entry.generation;
+        land(&mut app, request, "to");
+        let entry = &app.inspector_sources.entries[&key];
+        assert_eq!(entry.model.folder_listing().unwrap().query, "to");
+        assert!(!entry.model.is_reloading());
+        assert_eq!(entry.read_at, None, "its results stand");
+
+        // Until the window is returned to.
+        app.device_source_activity(true);
+        let due = app.inspector_sources.read_due().expect("searched again");
+        assert!(due <= Instant::now());
     }
 
     /// Without rows to keep, a failure is what the pane shows, and it is

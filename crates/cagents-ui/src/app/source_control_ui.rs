@@ -64,6 +64,19 @@ impl SecondarySource {
         self.read_at = None;
     }
 
+    /// Its folder is searched at `at`, for a filter that no read begun until
+    /// now is for. `generation` leaves the answer to one of those unheard.
+    fn settle_search(&mut self, generation: u64, at: Instant) {
+        if let Some(previous) = self.cancel.take() {
+            previous.cancel();
+        }
+        self.generation = generation;
+        self.dirty = false;
+        self.model.set_reloading(true);
+        self.poll = DeviceSourcePoll::default();
+        self.read_at = Some(at);
+    }
+
     /// Whether its folder's rows are for another filter than `query`, and
     /// nothing reads it again by `at`.
     fn owes_filter(&self, query: &str, at: Instant) -> bool {
@@ -73,6 +86,13 @@ impl SecondarySource {
     }
 }
 
+/// Whether `source` shows what a folder project's filter found.
+pub(super) fn searched(source: &SourceControlModel) -> bool {
+    source
+        .folder_listing()
+        .is_some_and(|listing| !listing.query.is_empty())
+}
+
 impl InspectorSources {
     /// When the first of them is next read from the device.
     pub(super) fn read_due(&self) -> Option<Instant> {
@@ -80,6 +100,16 @@ impl InspectorSources {
             .values()
             .filter_map(|entry| entry.read_at)
             .min()
+    }
+
+    /// The device's files changed. The results of a folder's filter stand
+    /// all the same, as the bound folder's do.
+    pub(super) fn mark_changed(&mut self) {
+        for entry in self.entries.values_mut() {
+            if !searched(&entry.model) {
+                entry.dirty = true;
+            }
+        }
     }
 
     pub(super) fn next_generation(&mut self) -> u64 {
@@ -368,9 +398,7 @@ impl Cagents {
         // A folder project's filter searches all of it. Its results stand
         // until the filter changes or the window regains focus rather than
         // being searched for again each time.
-        let searched = source
-            .folder_listing()
-            .is_some_and(|listing| !listing.query.is_empty());
+        let searched = searched(source);
         let wait = if self.refresh_ui.source_failed {
             DEVICE_SOURCE_READ_FAILED
         } else if searched {
@@ -389,7 +417,14 @@ impl Cagents {
     /// it isn't kept searching for queries already replaced. The panel shows
     /// it is searching meanwhile.
     pub(super) fn settle_device_folder_search(&mut self, key: &ActiveWorktreeKey) {
+        let at = Instant::now() + DEVICE_FOLDER_SEARCH_SETTLE;
         if !self.source_control_is_bound(key) {
+            // A focused pane can show a folder other than its workspace's,
+            // which stays the one the window is bound to.
+            let generation = self.inspector_sources.next_generation();
+            if let Some(entry) = self.inspector_sources.entries.get_mut(key) {
+                entry.settle_search(generation, at);
+            }
             return;
         }
         self.cancel_source_read();
@@ -397,9 +432,7 @@ impl Cagents {
             source.set_reloading(true);
         }
         self.reset_device_source_poll();
-        self.refresh_ui
-            .source_reload
-            .settle(Instant::now() + DEVICE_FOLDER_SEARCH_SETTLE);
+        self.refresh_ui.source_reload.settle(at);
     }
 
     pub(super) fn reset_device_source_poll(&mut self) {
@@ -420,7 +453,10 @@ impl Cagents {
         let reports = self.refresh_ui.device_source_watch.reports();
         if regained_focus {
             for entry in self.inspector_sources.entries.values_mut() {
-                if entry.failed || !reports {
+                if searched(&entry.model) && entry.cancel.is_none() {
+                    // Nothing else reads a filter's results again.
+                    entry.read_at = Some(now);
+                } else if entry.failed || !reports {
                     entry.poll = DeviceSourcePoll::default();
                     entry.read_at = entry.read_at.map(|at| at.min(now));
                 }
@@ -434,8 +470,7 @@ impl Cagents {
                 .sidebar_model
                 .source_control
                 .as_ref()
-                .and_then(|source| source.folder_listing())
-                .is_some_and(|listing| !listing.query.is_empty())
+                .is_some_and(searched)
         {
             self.refresh_ui.source_reload.poll(now);
         } else if reports && !(regained_focus && self.refresh_ui.source_failed) {
@@ -798,10 +833,14 @@ impl Cagents {
                 // Every pane shares the filter, so another can have changed
                 // it, and a filter's results are not otherwise read again.
                 let at = Instant::now() + DEVICE_FOLDER_SEARCH_SETTLE;
-                if let Some(entry) = self.inspector_sources.entries.get_mut(&key)
-                    && entry.owes_filter(self.sidebar_state.files_query(), at)
+                let query = self.sidebar_state.files_query();
+                if self
+                    .inspector_sources
+                    .entries
+                    .get(&key)
+                    .is_some_and(|entry| entry.owes_filter(query, at))
                 {
-                    entry.read_at = Some(at);
+                    self.settle_device_folder_search(&key);
                 }
             }
         }
@@ -877,10 +916,7 @@ impl Cagents {
             return;
         }
         // The results of a folder's filter stand until it changes.
-        let searched = entry
-            .model
-            .folder_listing()
-            .is_some_and(|listing| !listing.query.is_empty());
+        let searched = searched(&entry.model);
         let wait = if failed {
             Some(DEVICE_SOURCE_READ_FAILED)
         } else if searched {
