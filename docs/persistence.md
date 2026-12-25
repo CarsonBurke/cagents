@@ -791,7 +791,8 @@ stores, so an old copy can never feed a later upgrade or seed.
   - A run or an agent that an older daemon would get wrong without the table has
     a row in `holds`: its ID, and the name of the feature it needs. A daemon that
     doesn't know that feature leaves the run in its agent's queue, where it can
-    be cancelled, and starts nothing behind it.
+    be cancelled, and starts nothing behind it. It doesn't start the provider of
+    an agent marked itself either, but one that already runs goes on.
   - `last_opened` names the build that opened the store last, so that one that
     finds another there can look again at what may have changed since.
   - `schema/published.txt` records every definition. A test refuses one that
