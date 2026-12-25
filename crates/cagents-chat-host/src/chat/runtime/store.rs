@@ -2823,7 +2823,7 @@ impl Store {
     }
     /// Whether pages are read on now. They wait for a reader who has just
     /// moved the window to be shown where it went.
-    fn reading_on(&self) -> bool {
+    pub(super) fn reading_on(&self) -> bool {
         let now = std::time::Instant::now();
         !self.seeking
             && self.settles_until.is_none_or(|until| until <= now)

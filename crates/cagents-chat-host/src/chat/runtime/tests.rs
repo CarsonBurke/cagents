@@ -5108,6 +5108,79 @@ fn a_failed_fill_is_not_shown_or_retried_but_the_readers_request_is() {
     handle.close().unwrap();
 }
 
+/// A page that takes far more reading than it holds is only read for someone
+/// who pages back to it.
+#[test]
+fn a_window_never_fills_itself_with_a_page_its_adapter_puts_off() {
+    struct Long(Arc<std::sync::atomic::AtomicUsize>);
+    impl Adapter for Long {
+        fn initialize(&mut self) -> Result<Step, String> {
+            Ok(Step {
+                events: vec![
+                    Event::Ready(true),
+                    Event::History {
+                        items: vec![text("newest", "newest")],
+                        has_earlier: true,
+                        unfetched: None,
+                    },
+                ],
+                ..Step::default()
+            })
+        }
+        fn fill_earlier(&mut self) -> Result<Option<Step>, String> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(None)
+        }
+        fn command(&mut self, command: Command) -> Result<Step, String> {
+            if !matches!(command, Command::LoadEarlier) {
+                return Err("unexpected fixture command".into());
+            }
+            Ok(Step {
+                events: vec![Event::History {
+                    items: vec![text("oldest", "oldest")],
+                    has_earlier: false,
+                    unfetched: None,
+                }],
+                ..Step::default()
+            })
+        }
+        fn receive(&mut self, _: Value) -> Result<Step, String> {
+            Err("unexpected fixture frame".into())
+        }
+    }
+    let spec = ProcessSpec {
+        stdout_noise: None,
+        execution: None,
+        messages: None,
+        unset_environment: Default::default(),
+        transport: TransportSpec::History,
+        program: "unused-history-reader".into(),
+        arguments: Vec::new(),
+        working_directory: std::env::temp_dir(),
+        environment: BTreeMap::new(),
+        followed: false,
+    };
+    let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut adapter: Box<dyn Adapter> = Box::new(Long(Arc::clone(&asked)));
+    let mut initial = adapter.initialize().unwrap();
+    let store = preflight(&spec, &mut initial).unwrap();
+    let handle = LocalHandle::start(spec, adapter, initial, store, None, |_| {}).unwrap();
+    handle.set_visible(true);
+    until(&handle, |_| asked.load(Ordering::SeqCst) == 1);
+    // Each acknowledged command follows a whole pass of the actor, and
+    // reading the window between them would start another fill.
+    for _ in 0..2 {
+        handle.check_update_readiness().unwrap();
+        let window = handle.snapshot(None).unwrap();
+        assert!(window.has_earlier && window.error.is_none());
+        assert_eq!(window.items.len(), 1);
+    }
+    assert_eq!(asked.load(Ordering::SeqCst), 1);
+    handle.command(Command::LoadEarlier).unwrap();
+    until(&handle, |snapshot| snapshot.items.len() == 2);
+    handle.close().unwrap();
+}
+
 #[test]
 fn at_edge_pagination_is_idempotent_without_asking_the_provider_or_failing() {
     struct EdgeFixture {
