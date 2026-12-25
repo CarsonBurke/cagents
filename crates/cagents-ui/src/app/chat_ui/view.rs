@@ -1841,7 +1841,7 @@ impl QueueTiming {
             ),
             Self::ForNewer => (
                 Some(Icon::Pending),
-                "It needs a newer version of cagents. Sent once you have updated",
+                "This, or a message ahead of it, needs a newer version of cagents. It's sent once you update.",
             ),
             Self::AfterReader => (
                 Some(Icon::Pending),
@@ -1885,7 +1885,7 @@ impl QueueTiming {
             Self::WithUsage => "Waiting for usage",
             Self::ForSlot => "Waiting for an agent slot",
             Self::ForAccess => "Waiting",
-            Self::ForNewer => "Waiting for a newer cagents",
+            Self::ForNewer => "Waiting for a cagents update",
             Self::AfterReader => "After your messages",
             Self::OnceRunning => "Once the agent runs again",
             Self::Held | Self::Check => "Waiting for you",

@@ -17616,7 +17616,7 @@ fn what_others_sent_names_its_sender_and_can_only_be_removed() {
         (For::Usage, "Waiting for usage"),
         (For::Access, "Waiting. The agent can't take work now"),
         (For::Slot, "Waiting for an agent slot"),
-        (For::Newer, "Waiting for a newer cagents"),
+        (For::Newer, "Waiting for a cagents update"),
     ] {
         runtime.waiting_work = waiting_work::Waiting::of(vec![crate::chat::waiting_work::Entry {
             waits,
