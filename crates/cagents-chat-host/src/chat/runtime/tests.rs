@@ -5112,6 +5112,29 @@ fn a_failed_fill_is_not_shown_or_retried_but_the_readers_request_is() {
 /// who pages back to it.
 #[test]
 fn a_window_never_fills_itself_with_a_page_its_adapter_puts_off() {
+    ask_for_a_page_put_off(|handle| {
+        handle.command(Command::LoadEarlier).unwrap();
+        until(handle, |snapshot| snapshot.items.len() == 2);
+    });
+}
+
+/// Someone waits for what a search asks for, however long it takes to read.
+#[test]
+fn a_search_has_a_page_read_that_its_adapter_puts_off() {
+    ask_for_a_page_put_off(|handle| {
+        // As a search does that came to the oldest row: a page put off is no
+        // failed one, so it needs no retry.
+        let store = || handle.0.store.lock().unwrap();
+        let earlier = store().earlier_for_find(true, false);
+        assert_eq!(earlier, crate::chat::find::Earlier::Loading);
+        handle.check_update_readiness().unwrap();
+        until(handle, |_| !store().has_provider_earlier());
+    });
+}
+
+/// Opens a conversation whose earlier page its adapter puts off, sees that
+/// the window doesn't ask for it, and has `ask` do so.
+fn ask_for_a_page_put_off(ask: impl FnOnce(&LocalHandle)) {
     struct Long(Arc<std::sync::atomic::AtomicUsize>);
     impl Adapter for Long {
         fn initialize(&mut self) -> Result<Step, String> {
@@ -5176,8 +5199,8 @@ fn a_window_never_fills_itself_with_a_page_its_adapter_puts_off() {
         assert_eq!(window.items.len(), 1);
     }
     assert_eq!(asked.load(Ordering::SeqCst), 1);
-    handle.command(Command::LoadEarlier).unwrap();
-    until(&handle, |snapshot| snapshot.items.len() == 2);
+    ask(&handle);
+    assert_eq!(asked.load(Ordering::SeqCst), 1);
     handle.close().unwrap();
 }
 
@@ -5504,10 +5527,22 @@ fn actor_publishes_completion_only_after_the_entire_frame_and_late_children() {
     handle.close().unwrap();
 }
 
-#[test]
-fn reading_the_newest_messages_leaves_readers_their_window_and_its_updates() {
-    use crate::chat::{Item, ItemContent, Role};
-    use crate::terminal_ipc::ServerResponse;
+fn numbered_message(n: usize) -> crate::chat::Item {
+    crate::chat::Item {
+        id: format!("message-{n}"),
+        role: crate::chat::Role::Assistant,
+        content: crate::chat::ItemContent::Text {
+            text: format!("Message {n}"),
+            thinking: false,
+            phase: Default::default(),
+        },
+        started_at: None,
+        at: None,
+    }
+}
+
+/// A chat of 300 messages whose provider does nothing.
+fn idle_chat_of_300_messages() -> LocalHandle {
     struct Idle;
     impl Adapter for Idle {
         fn initialize(&mut self) -> Result<Step, String> {
@@ -5520,17 +5555,6 @@ fn reading_the_newest_messages_leaves_readers_their_window_and_its_updates() {
             Ok(Step::default())
         }
     }
-    let message = |n: usize| Item {
-        id: format!("message-{n}"),
-        role: Role::Assistant,
-        content: ItemContent::Text {
-            text: format!("Message {n}"),
-            thinking: false,
-            phase: Default::default(),
-        },
-        started_at: None,
-        at: None,
-    };
     let spec = ProcessSpec {
         stdout_noise: None,
         followed: false,
@@ -5546,7 +5570,7 @@ fn reading_the_newest_messages_leaves_readers_their_window_and_its_updates() {
     let mut initial = Step {
         events: vec![
             Event::History {
-                items: (0..300).map(message).collect(),
+                items: (0..300).map(numbered_message).collect(),
                 has_earlier: false,
                 unfetched: None,
             },
@@ -5559,6 +5583,13 @@ fn reading_the_newest_messages_leaves_readers_their_window_and_its_updates() {
     until(&handle, |snapshot| {
         snapshot.ready && snapshot.items.len() == store::WINDOW_ITEMS
     });
+    handle
+}
+
+#[test]
+fn reading_the_newest_messages_leaves_readers_their_window_and_its_updates() {
+    use crate::terminal_ipc::ServerResponse;
+    let handle = idle_chat_of_300_messages();
     let chat = crate::model::TerminalId::new();
     handle.command(Command::Seek { index: 50 }).unwrap();
     let Some(ServerResponse::ChatSnapshot {
@@ -5585,7 +5616,7 @@ fn reading_the_newest_messages_leaves_readers_their_window_and_its_updates() {
         .store
         .lock()
         .unwrap()
-        .apply(Event::Item(message(300)))
+        .apply(Event::Item(numbered_message(300)))
         .unwrap();
     handle.0.state.lock().unwrap().generation += 1;
     let newest = handle.newest().unwrap();
@@ -5604,6 +5635,110 @@ fn reading_the_newest_messages_leaves_readers_their_window_and_its_updates() {
             .map(|item| item.id.clone())
             .collect::<Vec<_>>()
     );
+    handle.close().unwrap();
+}
+
+/// A phone reads the shared window while that follows the newest messages,
+/// and one of its own while a desktop has it elsewhere. What it is sent as a
+/// change is always based on what it was last sent of the shared window.
+#[test]
+fn a_reader_between_the_shared_window_and_its_own_is_never_sent_a_change_to_the_other() {
+    use crate::chat::{
+        find::Earlier,
+        own_window::{Ask, Scope},
+    };
+    use crate::terminal_ipc::ServerResponse;
+    let handle = idle_chat_of_300_messages();
+    let chat = crate::model::TerminalId::new();
+    let ask = |after, rows| Ask {
+        chat,
+        rows,
+        from: None,
+        before: None,
+        after,
+        more: false,
+        held: None,
+    };
+    let arrives = |n| {
+        handle
+            .0
+            .store
+            .lock()
+            .unwrap()
+            .apply(Event::Item(numbered_message(n)))
+            .unwrap();
+        handle.0.state.lock().unwrap().generation += 1;
+    };
+    let whole = |response| match response {
+        ServerResponse::ChatSnapshot {
+            snapshot: Some(snapshot),
+            ..
+        } => snapshot,
+        _ => panic!("a whole window"),
+    };
+    let last = |snapshot: &crate::chat::Snapshot| snapshot.items.last().unwrap().id.clone();
+    let own = |scope| {
+        matches!(
+            scope,
+            Scope::Own {
+                full: false,
+                earlier: Earlier::None,
+                ..
+            }
+        )
+    };
+
+    let (scope, response) = handle.own_window(&ask(None, 128)).unwrap();
+    assert_eq!(scope, Scope::Shared);
+    let held = whole(response);
+    assert_eq!(last(&held), "message-299");
+    arrives(300);
+    let (scope, response) = handle.own_window(&ask(Some(held.generation), 128)).unwrap();
+    assert_eq!(scope, Scope::Shared);
+    let ServerResponse::ChatUpdate { update, .. } = response else {
+        panic!("only what changed");
+    };
+    let held = update.apply(&held).unwrap();
+    assert_eq!(last(&held), "message-300");
+    let (scope, response) = handle.own_window(&ask(Some(held.generation), 128)).unwrap();
+    assert_eq!(scope, Scope::Shared);
+    assert!(matches!(
+        response,
+        ServerResponse::ChatSnapshot { snapshot: None, .. }
+    ));
+
+    // More rows than the shared window holds come from one of its own.
+    let (scope, response) = handle.own_window(&ask(Some(held.generation), 256)).unwrap();
+    assert!(own(scope));
+    assert_eq!(whole(response).items.len(), 256);
+
+    // A desktop goes elsewhere, and is sent changes to what it shows.
+    handle.command(Command::Seek { index: 50 }).unwrap();
+    let desktop = whole(handle.presentation(chat, None).unwrap());
+    assert!(desktop.has_later);
+    arrives(301);
+    let (scope, response) = handle
+        .own_window(&ask(Some(desktop.generation), 128))
+        .unwrap();
+    assert!(own(scope));
+    let mine = whole(response);
+    assert_eq!(last(&mine), "message-301");
+    assert_eq!(mine.items.len(), store::WINDOW_ITEMS);
+    let Some(ServerResponse::ChatUpdate { update, .. }) =
+        handle.presentation(chat, Some(desktop.generation))
+    else {
+        panic!("the desktop is still sent only what changed");
+    };
+    assert!(update.metadata.has_later);
+
+    // Back at the newest messages, the shared window is read whole first by
+    // a reader who holds one of its own.
+    handle.0.store.lock().unwrap().latest();
+    handle.0.state.lock().unwrap().generation += 1;
+    arrives(302);
+    let (scope, response) = handle.own_window(&ask(None, 128)).unwrap();
+    assert_eq!(scope, Scope::Shared);
+    assert_eq!(last(&whole(response)), "message-302");
     handle.close().unwrap();
 }
 
@@ -6711,6 +6846,115 @@ fn agent_addresses_publish_once_per_step_and_keep_the_first_observation() {
     );
     assert_eq!(handle.agent_addresses(), all);
     assert!(handle.snapshot(None).unwrap().subagents.is_empty());
+    handle.close().unwrap();
+}
+
+/// A saved conversation is read a page at a time, and a search reads on to its
+/// start.
+#[test]
+fn a_search_reads_the_whole_of_a_saved_conversation() {
+    use crate::chat::find::{Earlier, Request, Start};
+    struct Saved {
+        pages: Vec<Vec<Item>>,
+        put_off: Arc<std::sync::atomic::AtomicUsize>,
+    }
+    impl Saved {
+        fn page(&mut self) -> Event {
+            Event::History {
+                items: self.pages.pop().unwrap(),
+                has_earlier: !self.pages.is_empty(),
+                unfetched: None,
+            }
+        }
+    }
+    impl Adapter for Saved {
+        fn initialize(&mut self) -> Result<Step, String> {
+            Ok(Step {
+                events: vec![self.page()],
+                ..Step::default()
+            })
+        }
+        fn command(&mut self, command: Command) -> Result<Step, String> {
+            assert_eq!(command, Command::LoadEarlier);
+            self.initialize()
+        }
+        // It reads on only for someone who asks.
+        fn fill_earlier(&mut self) -> Result<Option<Step>, String> {
+            self.put_off.fetch_add(1, Ordering::SeqCst);
+            Ok(None)
+        }
+        fn receive(&mut self, _: Value) -> Result<Step, String> {
+            Err("A saved conversation has no provider".into())
+        }
+    }
+
+    let spec = ProcessSpec {
+        stdout_noise: None,
+        followed: false,
+        execution: None,
+        messages: None,
+        unset_environment: Default::default(),
+        transport: TransportSpec::History,
+        program: "unused-history-reader".into(),
+        arguments: Vec::new(),
+        working_directory: std::env::temp_dir(),
+        environment: Default::default(),
+    };
+    let page = |name: &str| {
+        (0..super::store::WINDOW_ITEMS * 2)
+            .map(|index| text(&format!("{name}-{index}"), "something else"))
+            .collect::<Vec<_>>()
+    };
+    let mut first = page("first");
+    first[0] = text("said", "the shed is tidy");
+    let put_off = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut adapter: Box<dyn Adapter> = Box::new(Saved {
+        pages: vec![
+            first,
+            page("second"),
+            vec![text("newest", "something else")],
+        ],
+        put_off: Arc::clone(&put_off),
+    });
+    let mut initial = adapter.initialize().unwrap();
+    let store = preflight(&spec, &mut initial).unwrap();
+    let handle = LocalHandle::start(spec, adapter, initial, store, None, |_| {}).unwrap();
+    handle.set_visible(true);
+    // The window has room, and that alone doesn't have the rest read.
+    until(&handle, |_| put_off.load(Ordering::SeqCst) == 1);
+
+    let mut from = Start::Newest;
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let found = loop {
+        let found = handle
+            .find(&Request {
+                chat: crate::model::TerminalId::new(),
+                query: "shed".into(),
+                from,
+                directory: String::new(),
+                home: None,
+                retry: false,
+                known: None,
+                words: false,
+                message: None,
+            })
+            .unwrap();
+        if !found.matches.is_empty() {
+            break found;
+        }
+        assert!(
+            !found.done || found.earlier == Earlier::Loading,
+            "the rest is still to come: {:?}",
+            found.earlier
+        );
+        assert!(Instant::now() < deadline, "the start was never read");
+        from = Start::Before(found.next);
+        // A search is a visible window's, which reads what arrives.
+        handle.snapshot(None);
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    assert_eq!(found.matches[0].item, "said");
+    assert_eq!(found.matches[0].index, 0);
     handle.close().unwrap();
 }
 

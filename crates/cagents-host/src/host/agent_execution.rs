@@ -5,6 +5,7 @@ use super::{
     control_gate::OwnedShared,
     model::{Forgone, Led, Registry, Sandbox, Selection},
     state::{ClientId, HostState, SharedHost},
+    torture_fault,
     unfinished::Who,
 };
 use crate::{
@@ -729,6 +730,17 @@ fn previous_spawn(
         .previous_agent_acceptance(origin, request)?)
 }
 
+/// Whether `request` already has its agent, which a repeated request finds
+/// whatever has become of this computer since.
+pub(super) fn already_spawned(
+    host: &SharedHost,
+    authority: &Authority,
+    request: &Submit,
+) -> Result<bool, AcceptanceError> {
+    let owner = origin(host, authority)?;
+    Ok(previous_spawn(&registry(host)?, &owner, request)?.is_some())
+}
+
 /// A new agent, and what it started with in place of the person's choices or
 /// may not run on although the request names it, as sentences to say. Nothing
 /// is said again for a repeated request.
@@ -924,6 +936,7 @@ pub(super) fn spawn<E: From<AcceptanceError>>(
     if accepted.created {
         reservation.bind(accepted.run.id);
         announce(host, &execution_registry);
+        torture_fault::hit(torture_fault::AGENT_RUN_AFTER_COMMIT_BEFORE_START);
         dispatch_accepted_in_directory(host, accepted.clone(), directory)
             .map_err(|error| invalid(unstarted(host, &accepted, error)))?;
     }
@@ -1141,6 +1154,10 @@ fn accept_with_acknowledgment(
         super::unfinished::wrote(host, session.id(), who, stops);
     }
     announce(host, &registry);
+    torture_fault::hit_if(
+        accepted.created,
+        torture_fault::AGENT_RUN_AFTER_COMMIT_BEFORE_START,
+    );
     let start = start_with_interrupt(host, &accepted, interrupt && accepted.created);
     let accepted = without_slot_taken(&registry, accepted);
     Ok((accepted, start))
@@ -1344,6 +1361,7 @@ fn start_with_interrupt(
         goes_on_in,
         resumes,
         cut_off,
+        waits_for_newer,
     ) = {
         let store = registry.lock().unwrap_or_else(|p| p.into_inner());
         let behind = store.run_ahead_of(id)?;
@@ -1362,6 +1380,7 @@ fn start_with_interrupt(
             store.held_run_goes_on_in(id)?,
             store.agent_run_resumes_after_update(id)?,
             store.agent_run_was_cut_off(id)?,
+            store.agent_run_waits_for_newer(id)?,
         )
     };
     let fail = |error: String| {
@@ -1429,6 +1448,10 @@ fn start_with_interrupt(
             },
             None,
         ));
+    }
+    // The version that marked it sends it, once that one is back.
+    if waits_for_newer {
+        return Ok((Start::Queued { behind: None }, None));
     }
     // Work ahead of it ended without proof of what it did, as at a restart
     // during that run, so nothing more goes until someone has looked.
@@ -1964,10 +1987,11 @@ fn usage_limit(
     else {
         return Ok(None);
     };
-    Ok(current_chat_limit(provider, &handle))
+    Ok(current_chat_limit(host, provider, &handle))
 }
 
 pub(super) fn current_chat_limit(
+    host: &SharedHost,
     provider: crate::agent::Provider,
     handle: &chat::runtime::Handle,
 ) -> Option<crate::agent_execution::directory::UsageLimit> {
@@ -1975,7 +1999,10 @@ pub(super) fn current_chat_limit(
     directory::chat_limit(
         provider,
         handle,
-        || account_info::Accounts::load(now).and_then(|accounts| accounts.of(provider, handle)),
+        || {
+            account_info::Accounts::load(host, now)
+                .and_then(|accounts| accounts.of(provider, handle))
+        },
         now,
     )
 }
@@ -2685,6 +2712,7 @@ fn dispatch(
             })?
             .handle()
             .clone();
+        torture_fault::hit(torture_fault::AGENT_DISPATCH_AFTER_SPAWN_BEFORE_BIND);
         let binding = registry
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -4581,12 +4609,7 @@ fn close_as(
                 };
                 if let Some(target) = hosted {
                     note_closer()?;
-                    // Its process can end long before this has closed it.
-                    super::unfinished::ask_agent_to_stop(host, session.id, true);
-                    super::chat::close_captured(host, target).map_err(|error| {
-                        super::unfinished::ask_agent_to_stop(host, session.id, false);
-                        error.message
-                    })?;
+                    super::chat::close_for_good(host, target).map_err(|error| error.message)?;
                 } else if super::chat::retained_actor::has_local_startup(host, session.id) {
                     note_closer()?;
                     super::chat::close_retained_native(host, session)?;
@@ -5159,7 +5182,7 @@ fn resolve_answer_field<'a>(
 fn ambiguous_field_error(request: &chat::Request, name: &str, matches: &[&chat::Field]) -> String {
     let keys: Vec<String> = matches
         .iter()
-        .map(|field| format!("{:?}", field.id))
+        .map(|field| crate::process::shell_quote(&field.id))
         .collect();
     format!(
         "Request {} has multiple fields labeled {name}; use the full field key: {}",
@@ -5176,10 +5199,8 @@ fn unknown_field_error(request: &chat::Request, name: &str) -> String {
         );
     }
     let accepted: Vec<String> = request
-        .fields
-        .iter()
-        .enumerate()
-        .map(|(index, field)| accepted_field_name(&request.fields, index, field))
+        .displayed_field_keys()
+        .map(|(_, key, _)| crate::process::shell_quote(key))
         .collect();
     let noun = if accepted.len() == 1 {
         "field"
@@ -5191,43 +5212,6 @@ fn unknown_field_error(request: &chat::Request, name: &str) -> String {
         request.id,
         accepted.join(", ")
     )
-}
-
-fn accepted_field_name(fields: &[chat::Field], index: usize, field: &chat::Field) -> String {
-    let is_simple = |text: &str| {
-        !text.is_empty()
-            && text
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || "-_./~:@%+=,".contains(c))
-    };
-    let label = field.label.trim();
-    let prefer_label =
-        field.id.contains('=') || (!is_simple(&field.id) && label.len() < field.id.len());
-    let unique_label =
-        !label.is_empty() && !label.contains('=') && !label.chars().any(char::is_control) && {
-            let mut matches = 0usize;
-            let mut collides = false;
-            for (other_index, other) in fields.iter().enumerate() {
-                if other_index != index && other.id.eq_ignore_ascii_case(label) {
-                    collides = true;
-                    break;
-                }
-                if other.label.trim().eq_ignore_ascii_case(label) {
-                    matches += 1;
-                }
-            }
-            !collides && matches == 1
-        };
-    let chosen = if prefer_label && unique_label {
-        label
-    } else {
-        field.id.as_str()
-    };
-    if is_simple(chosen) {
-        chosen.to_owned()
-    } else {
-        format!("{chosen:?}")
-    }
 }
 
 /// Whether answering `request` with `choice` lasts past that request, which
@@ -5664,9 +5648,9 @@ fn control(
                 .find(|request| request.id == request_id)
                 .ok_or(chat::PROMPT_GONE)?;
             let choice = offered(request, &action)?;
-            let answers = resolve_answer_fields(request, answers)?;
             let provider = target.provider();
             let caller = caller_ceiling(host, authority)?;
+            let answers = resolve_answer_fields(request, answers)?;
             // An agent that runs with nothing asking gives any answer the
             // request offers: it may do what each of them allows by itself.
             // What the child's provider marks for a person, no agent allows.
@@ -5750,6 +5734,7 @@ fn control(
                 handle.command(command)?;
             }
             if let Some(synchronization) = synchronization {
+                torture_fault::hit(torture_fault::APPROVAL_AFTER_PROVIDER_BEFORE_SYNC);
                 synchronization.complete(host).map_err(|error| format!(
                     "The answer was accepted, but its durable run state is unconfirmed: {error}. Do not repeat the answer."
                 ))?;
@@ -6199,6 +6184,10 @@ fn operate_console(
                 Operator::Typist(_) | Operator::Caller(_) => Who::Owner,
             };
             super::unfinished::wrote(host, terminal.id, who, stops);
+            torture_fault::hit_if(
+                accepted.created,
+                torture_fault::AGENT_RUN_AFTER_COMMIT_BEFORE_START,
+            );
             dispatch_accepted(host, accepted.clone())?;
             Ok(Reply::Accepted(accepted))
         }
@@ -6632,6 +6621,7 @@ fn console_line(item: &chat::Item, now: u64) -> Option<String> {
 /// Whether a usage limit stops `handle`'s conversation now, as the courier
 /// judges it for a message: a scheduled run waits for the limit to reset.
 pub(super) fn usage_limited(
+    host: &SharedHost,
     provider: crate::agent::Provider,
     handle: &chat::runtime::Handle,
     now: u64,
@@ -6639,7 +6629,10 @@ pub(super) fn usage_limited(
     directory::chat_limit(
         provider,
         handle,
-        || account_info::Accounts::load(now).and_then(|accounts| accounts.of(provider, handle)),
+        || {
+            account_info::Accounts::load(host, now)
+                .and_then(|accounts| accounts.of(provider, handle))
+        },
         now,
     )
     .is_some()

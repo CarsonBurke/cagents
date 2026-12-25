@@ -8,12 +8,14 @@ pub(super) trait Carrier: Send + Sync {
     /// Diagnostic context before a session has been opened.
     fn diagnostics(&self) -> CarrierDiagnostics;
 
-    /// Whether a session may start now, and how. `waiting_since` is when
-    /// this transport was first told to wait, while it still is.
+    /// Whether a session may start now, and how. `unattended` is true when no
+    /// explicit connection is asking for a dial (such as a `no_start` bridge
+    /// or a probe for a silent session). `waiting_since` is when this
+    /// transport was first told to wait, while it still is.
     fn admit(
         &self,
         _device: &Device,
-        _no_start: bool,
+        _unattended: bool,
         _waiting_since: Option<std::time::SystemTime>,
     ) -> Admission {
         Admission::Start(Plan::default())

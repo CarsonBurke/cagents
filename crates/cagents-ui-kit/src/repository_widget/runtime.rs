@@ -171,6 +171,7 @@ impl RepositoryRuntime {
             diff_viewport: ListViewport::default(),
             pending_diff_anchor: None,
             pending_diff_source: None,
+            pending_reviewed_line: None,
             opens_at: None,
             pending_start: None,
             diff_layout_revision: 0,
@@ -199,6 +200,7 @@ impl RepositoryRuntime {
             restored_navigation: None,
             pending_editor_navigation: None,
             pending_line: None,
+            pending_conflict_open: None,
             pending_match: None,
             trail: trail::Trail::default(),
             pending_editor_focus: None,
@@ -4776,6 +4778,7 @@ impl RepositoryRuntime {
     /// drains, and leak that session.
     pub(super) fn push_lsp_close(&mut self) {
         self.pending_diff_source = None;
+        self.pending_reviewed_line = None;
         self.push_lsp_close_notification();
         // The buffer the strip was searching is going away, and a strip left
         // mounted over the next one would hold it in search mode while

@@ -409,3 +409,17 @@ own. Moving and deleting by word are unchanged.
 
 `a_double_click_in_a_field_takes_only_the_word_under_it` in
 `crates/cagents-ui-kit/src/ui_controls/editable.rs` covers it.
+
+# Window shortcuts act only without other modifiers
+
+`keyboard_nav` moved the focus on Tab with Alt or Super held, and toggled the
+window's maximized state on F11 with any modifier, so Alt+Tab switched
+workspace and moved the focus too, and a shortcut bound to Shift+F11 or
+Ctrl+F11 also maximized the window. `keyboard_nav::action` now decides each
+press: Tab, Shift+Tab, Escape and F11 act only on their own, and Ctrl+F only
+with Ctrl alone. Ctrl+Tab is left to the application, as before. Caps Lock is
+ignored.
+
+`tab_moves_the_focus_alone_or_with_shift_and_ctrl_tab_only_switches_tabs` and
+`libcosmic_shortcuts_ignore_chords_with_other_modifiers` in
+`crates/cagents-ui-kit/src/tab_history.rs` cover every combination.

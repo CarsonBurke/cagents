@@ -176,6 +176,79 @@ fn a_refused_request_is_answered_in_the_daemons_words() {
     }
 }
 
+#[test]
+fn protocol_error_classifies_reply_timeouts_and_unwraps_unsent_errors() {
+    use cagents::terminal_ipc::FrameError;
+
+    let reply_timeout = || ControlError::ReplyTimeout {
+        timeout: Duration::from_secs(5),
+        error: FrameError::Io(io::ErrorKind::TimedOut.into()),
+    };
+
+    let timed_out = protocol_error(reply_timeout());
+    assert_eq!(timed_out.kind, "timeout");
+    assert_eq!(error_exit_code(&timed_out), ExitCode::from(3));
+    assert_eq!(timed_out.details, None);
+
+    let unsent_closed = protocol_error(ControlError::NotSent(Box::new(
+        ControlError::ConnectionClosed,
+    )));
+    assert_eq!(unsent_closed.kind, "connection");
+    assert_eq!(error_exit_code(&unsent_closed), ExitCode::FAILURE);
+    assert_eq!(unsent_closed.details, Some(json!({ "sent": false })));
+
+    let unsent_timeout = protocol_error(ControlError::NotSent(Box::new(reply_timeout())));
+    assert_eq!(unsent_timeout.kind, "timeout");
+    assert_eq!(error_exit_code(&unsent_timeout), ExitCode::from(3));
+    assert_eq!(unsent_timeout.details, Some(json!({ "sent": false })));
+
+    let nested_unsent = protocol_error(ControlError::NotSent(Box::new(ControlError::NotSent(
+        Box::new(ControlError::ConnectionClosed),
+    ))));
+    assert_eq!(nested_unsent.kind, "connection");
+    assert_eq!(nested_unsent.details, Some(json!({ "sent": false })));
+
+    let unsent_rejected = protocol_error(ControlError::NotSent(Box::new(
+        ControlError::ConnectionRejected {
+            code: ProtocolErrorCode::DaemonBusy,
+            message: "busy".into(),
+            retryable: true,
+        },
+    )));
+    assert_eq!(unsent_rejected.kind, "connection");
+    assert_eq!(
+        unsent_rejected.details,
+        Some(json!({ "code": ProtocolErrorCode::DaemonBusy, "retryable": true, "sent": false }))
+    );
+
+    let timed_out_frame = protocol_error(ControlError::Frame(FrameError::Io(
+        io::ErrorKind::TimedOut.into(),
+    )));
+    assert_eq!(timed_out_frame.kind, "timeout");
+    assert_eq!(error_exit_code(&timed_out_frame), ExitCode::from(3));
+    assert_eq!(timed_out_frame.details, None);
+}
+
+#[test]
+fn error_exit_code_maps_timeouts_and_shutdown_timeouts_to_three() {
+    assert_eq!(
+        error_exit_code(&AppError::new("timeout", "timed out")),
+        ExitCode::from(3)
+    );
+    assert_eq!(
+        error_exit_code(&AppError::new("shutdown_timeout", "still draining")),
+        ExitCode::from(3)
+    );
+    assert_eq!(
+        error_exit_code(&AppError::new("protocol", "bad request")),
+        ExitCode::FAILURE
+    );
+    assert_eq!(
+        error_exit_code(&AppError::new("connection", "closed")),
+        ExitCode::FAILURE
+    );
+}
+
 /// Every caller that formats a refusal (CLI, tray, stop dialog, update)
 /// shows a busy daemon as busy, not as a rejected request with an
 /// internal-error code. Any other failure reads in the daemon's own words too.
@@ -260,6 +333,10 @@ fn upgrade_is_never_handed_to_an_older_owner_cli() {
         "--interrupt"
     ]));
     assert!(routed(&["cagents", "daemon", "prepare-upgrade", "--yes"]));
+    // A bridge that only passes bytes fits every owner, and has to see the
+    // next update. One that speaks to the daemon itself is the owner's.
+    assert!(!routed(&["cagents", "daemon", "bridge", "--multiplex"]));
+    assert!(routed(&["cagents", "daemon", "bridge", "--mobile"]));
     // An older one would neither look for running agents nor know the option.
     for options in [&[][..], &[cagents::upgrade::IGNORE_RUNNING_AGENTS]] {
         let abandon = [
@@ -1529,10 +1606,12 @@ fn a_rebuild_stop_timeout_reports_an_unfinished_stop() {
     let message = "the daemon (process 7) did not exit within 30 seconds of SIGTERM";
     let timeout = rebuild_stop_error(io::Error::new(io::ErrorKind::TimedOut, message).into());
     assert_eq!(timeout.kind, "shutdown_timeout");
+    assert_eq!(error_exit_code(&timeout), ExitCode::from(3));
     assert_eq!(timeout.message, message, "no runtime-preparation prefix");
     assert_eq!(timeout.details.unwrap()["stopped"], json!(false));
     let other = rebuild_stop_error(io::Error::other("refused").into());
     assert_eq!(other.kind, "daemon_process");
+    assert_eq!(error_exit_code(&other), ExitCode::FAILURE);
     assert_eq!(other.message, "refused");
 }
 
@@ -3296,7 +3375,8 @@ fn terminal_write_types_its_text_and_presses_enter_where_asked() {
     };
     assert_eq!(typed(&["npm test"]), "npm test");
     assert_eq!(typed(&["npm test", "--enter"]), "npm test\r");
-    assert_eq!(typed(&["--enter", "-y"]), "-y\r");
+    assert_eq!(typed(&["--enter", "--", "-y"]), "-y\r");
+    assert_eq!(typed(&["--", "--newline"]), "--newline");
     assert_eq!(typed(&["--enter"]), "\r");
     let file = tempfile::NamedTempFile::new().unwrap();
     std::fs::write(file.path(), "one\ntwo\n").unwrap();
@@ -3305,9 +3385,21 @@ fn terminal_write_types_its_text_and_presses_enter_where_asked() {
     assert_eq!(typed(&["--file", path, "--enter"]), "one\ntwo\r");
     std::fs::write(file.path(), "one\r\n").unwrap();
     assert_eq!(typed(&["--file", path, "--enter"]), "one\r");
+    std::fs::write(file.path(), "--leading-dash\n").unwrap();
+    assert_eq!(typed(&["--file", path]), "--leading-dash\n");
 
     let id = cagents::model::TerminalId::new().to_string();
-    assert!(super::Cli::try_parse_from(["cagents", "terminal", "write", &id]).is_err());
+    for refused in [&[][..], &["--newline"], &["--enter", "-y"], &["-z"]] {
+        assert!(
+            super::Cli::try_parse_from(
+                ["cagents", "terminal", "write", &id]
+                    .into_iter()
+                    .chain(refused.iter().copied()),
+            )
+            .is_err(),
+            "{refused:?}"
+        );
+    }
 }
 
 #[test]

@@ -1,22 +1,26 @@
 //! Admission for the published registry format. This module owns no runtime
-//! authority. Each published format is admitted before its migrations run.
+//! authority. Each published format is admitted before its migrations run, and
+//! what a later release keeps beside it is [left alone](additions).
 //!
 //! Admission serializes cooperating SQLite connections to the existing file.
 //! The read transaction is not a physical identity proof for a separately
 //! opened connection if an external actor replaces the database pathname.
 
-use super::{BUSY_TIMEOUT, FILE_MODE, SCHEMA_VERSION};
+mod additions;
+
+use super::{ADDITIONS_SCHEMA, BUSY_TIMEOUT, FILE_MODE, SCHEMA_VERSION};
 use rusqlite::{Connection, OpenFlags, Transaction, TransactionBehavior, config::DbConfig};
 use std::{
+    collections::BTreeSet,
     fs::OpenOptions,
     os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::Path,
     sync::{Mutex, OnceLock},
 };
 
-// Schemas 71 and 72 have 154 named objects, the most yet. Keep room to diagnose a small
-// layout mismatch and read one extra row to detect oversized input.
-const MAX_SCHEMA_OBJECTS: usize = 156;
+// Schema 73 has 154 named objects, and later releases keep theirs beside them.
+// Read one extra row to detect oversized input.
+const MAX_SCHEMA_OBJECTS: usize = 1024;
 
 /// The oldest schema whose layout is held to its published one before a writer
 /// opens the store.
@@ -35,8 +39,9 @@ struct Inspection {
     objects: Layout,
 }
 
-/// Each schema object's type, name, table and definition.
-type Layout = Vec<(String, String, String, Sql)>;
+/// A schema object's type, name, table and definition.
+type Object = (String, String, String, Sql);
+type Layout = Vec<Object>;
 
 /// A definition, equal to another with the same [`tokens`]. Identical text has
 /// identical tokens, so only text that differs is tokenized. One that has no
@@ -207,15 +212,20 @@ fn open_existing(path: &Path) -> Result<(Connection, i64), String> {
         inspected.cookie
     } else {
         super::migrate_through(&tx, inspected.version, SCHEMA_VERSION)?;
+        additions::add(&tx)?;
         super::command_rollback::restore(&tx, path)?;
         let current = inspect(&tx)?;
         require_layout(&current.objects)?;
-        // Also forces the rollback-mode EXCLUSIVE write before commit for an
-        // already-current store. No future writer can enter the conversion gap.
-        tx.pragma_update(None, "user_version", SCHEMA_VERSION)
-            .map_err(|e| e.to_string())?;
+        // An already-current store takes the write only to force the rollback-mode
+        // EXCLUSIVE lock before commit. No future writer can enter the conversion
+        // gap.
+        if convert || inspected.version != SCHEMA_VERSION {
+            tx.pragma_update(None, "user_version", SCHEMA_VERSION)
+                .map_err(|e| e.to_string())?;
+        }
         current.cookie
     };
+    let other = additions::note_opening(&tx)?;
     // Path-based chmod does not open/close an additional database descriptor.
     // External namespace replacement is outside this same-file admission scope.
     if std::fs::symlink_metadata(path)
@@ -229,6 +239,9 @@ fn open_existing(path: &Path) -> Result<(Connection, i64), String> {
             .map_err(|e| e.to_string())?;
     }
     tx.commit().map_err(|e| e.to_string())?;
+    if let Some(build) = other {
+        tracing::info!(%build, "another build of cagents had the workspace registry last");
+    }
     checkpoint("committed")?;
     if convert {
         // Keep the actual rollback-mode EXCLUSIVE lock acquired above, but
@@ -305,12 +318,14 @@ pub(super) fn downgrade(path: &Path, target: u32) -> Result<Option<u32>, String>
     let tx = db
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|e| e.to_string())?;
-    let inspected = inspect(&tx)?;
-    require_tokens(&inspected.objects)?;
-    let version = inspected.version;
+    let version: u32 = tx
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .map_err(|e| e.to_string())?;
+    // Also one that only a newer release than this one can convert.
     if version <= target {
         return Ok(None);
     }
+    let inspected = inspect(&tx)?;
     if target < OLDEST_DOWNGRADE {
         return Err(format!(
             "workspace registry schema {version} can be converted back only as far as schema \
@@ -322,6 +337,14 @@ pub(super) fn downgrade(path: &Path, target: u32) -> Result<Option<u32>, String>
     checkpoint("commands_preserved")?;
     for step in (target + 1..=version).rev() {
         match step {
+            // An older daemon opens a store only with exactly the tables it
+            // knows, and would start what waits for a later version. A store
+            // that no daemon of this schema opened yet lacks its tables.
+            73 => {
+                additions::add(&tx)?;
+                super::execution::holds::downgrade(&tx)?;
+                additions::remove(&tx)?;
+            }
             // An older daemon keeps no sandbox setting with an agent, nor what
             // started it.
             72 => super::execution::sandbox::downgrade(&tx)?,
@@ -692,7 +715,7 @@ fn published_legacy_kind_layout(version: u32) -> Result<&'static Layout, String>
 
 fn require_layout(objects: &Layout) -> Result<(), String> {
     let complete = published_complete_layout(SCHEMA_VERSION)?;
-    if *complete == *objects {
+    if layout_matches(complete, objects, SCHEMA_VERSION, true)? {
         return Ok(());
     }
     require_tokens(objects)?;
@@ -703,11 +726,16 @@ fn require_layout(objects: &Layout) -> Result<(), String> {
 
 fn require_open_layout(actual: &Inspection) -> Result<AdmittedLayout, String> {
     let complete = published_complete_layout(actual.version)?;
-    if *complete == actual.objects {
+    if layout_matches(complete, &actual.objects, actual.version, true)? {
         return Ok(AdmittedLayout::Complete);
     }
+    if actual.version >= ADDITIONS_SCHEMA
+        && layout_matches(complete, &actual.objects, actual.version, false)?
+    {
+        return Ok(AdmittedLayout::Legacy);
+    }
     let legacy_kind = published_legacy_kind_layout(actual.version)?;
-    if *legacy_kind == actual.objects {
+    if layout_matches(legacy_kind, &actual.objects, actual.version, false)? {
         return Ok(AdmittedLayout::Legacy);
     }
     require_tokens(&actual.objects)?;
@@ -727,6 +755,49 @@ fn require_openable(actual: &Inspection) -> Result<AdmittedLayout, String> {
     require_open_layout(actual)
 }
 
+/// `added` is whether the store must have every one of this release's
+/// [`additions`], as it does once this release has opened it.
+fn layout_matches(
+    published: &Layout,
+    actual: &Layout,
+    version: u32,
+    added: bool,
+) -> Result<bool, String> {
+    if version < ADDITIONS_SCHEMA {
+        Ok(*published == *actual)
+    } else {
+        let additions = additions::layout()?;
+        Ok(has_layout(published, &additions, actual, added))
+    }
+}
+
+/// Whether `actual` has all of `published`, and of `additions` all or, unless
+/// they are `added`, those it has, and nothing else on the tables of either.
+/// What it has on other tables is a later release's.
+fn has_layout(published: &Layout, additions: &Layout, actual: &Layout, added: bool) -> bool {
+    let order = |object: &&Object| (object.0.clone(), object.1.clone());
+    let mut expected = published
+        .iter()
+        .chain(additions.iter().filter(|addition| {
+            added
+                || actual
+                    .iter()
+                    .any(|object| object.0 == addition.0 && object.1 == addition.1)
+        }))
+        .collect::<Vec<_>>();
+    expected.sort_by_cached_key(order);
+    // SQLite keeps the name of a trigger's table as it was written.
+    let table = |object: &Object| object.2.to_ascii_lowercase();
+    let known = published
+        .iter()
+        .chain(additions)
+        .map(table)
+        .collect::<BTreeSet<_>>();
+    actual
+        .iter()
+        .filter(|object| known.contains(&table(object)))
+        .eq(expected)
+}
 /// SQLite keeps definitions that [`tokens`] cannot read, such as one whose
 /// comment holds an apostrophe. Matching a published layout rules them out;
 /// wherever a store isn't matched to one, this must.
@@ -906,6 +977,15 @@ fn tokens(sql: &str) -> Result<Vec<String>, String> {
         out.pop();
     }
     Ok(out)
+}
+
+/// The store this release leaves, for a test that keeps it in memory.
+#[cfg(test)]
+pub(super) fn create(tx: &Transaction<'_>) -> Result<(), String> {
+    super::migrate_through(tx, 0, SCHEMA_VERSION)?;
+    additions::add(tx)?;
+    tx.pragma_update(None, "user_version", SCHEMA_VERSION)
+        .map_err(|error| error.to_string())
 }
 
 fn reference_migration(tx: &Transaction<'_>, target: u32) -> Result<(), String> {

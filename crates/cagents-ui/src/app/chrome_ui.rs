@@ -322,6 +322,15 @@ impl Popup {
         matches!(self, Self::Phone | Self::Accounts)
     }
 
+    /// Whether plain Up and Down arrows step through the popup's controls
+    /// alongside Tab.
+    fn steps_with_arrows(self) -> bool {
+        matches!(
+            self,
+            Self::NewTab | Self::Device | Self::Accounts | Self::Phone | Self::Notices
+        )
+    }
+
     /// How the popup closes: see [`crate::ui_controls::Close`]. An account
     /// popover's Escape first withdraws a question it asks.
     pub(super) fn close(self) -> crate::ui_controls::Close<Message> {
@@ -568,8 +577,10 @@ impl widget::menu::Action for PaneMenu {
 }
 
 const NOTICES_CONTROL_ID: &str = "chrome.notices";
-/// The rename's field, and how wide the rename is drawn.
+/// The rename's controls, and how wide the rename is drawn.
 pub(super) const RENAME_INPUT: &str = "chrome.rename.input";
+const RENAME_CANCEL: &str = "chrome.rename.cancel";
+const RENAME_SUBMIT: &str = "chrome.rename.submit";
 pub(super) const RENAME_WIDTH: f32 = 400.0;
 const RETIRING_NOTICES_ID: &str = "chrome.notices.retiring";
 /// What Notices keeps free around its notices, beside the scrollbar's rail.
@@ -692,6 +703,12 @@ fn directory_label(path: &Path) -> Cow<'_, str> {
         .map_or_else(|| path.to_string_lossy(), std::ffi::OsStr::to_string_lossy)
 }
 
+/// Narrowest tab width that still shows a close control on hover for an
+/// unfocused tab: enough for the leading mark, a readable title prefix, and
+/// the compact close target without crowding out clicks to select the tab.
+/// The focused tab keeps its close control at every width.
+const COMPACT_HOVER_CLOSE_MIN_WIDTH: f32 = 84.0;
+
 fn command<'a>(
     icon: impl Into<widget::icon::Handle>,
     label: impl Into<crate::interaction::TipBody<'a>>,
@@ -720,13 +737,26 @@ impl Cagents {
         self.leave_window_overlay()
     }
 
-    /// Keep Tab traversal and global shortcuts inside the open popup.
-    /// Answers a key a rename or an open popup owns, with the projection
-    /// the answer needs: typing into the rename and moving focus within a
-    /// popup project nothing. `None` when neither owns the key.
+    /// Answers a key a rename or an open popup owns, when no control inside
+    /// captured it first.
+    #[cfg(test)]
     pub(super) fn chrome_key_event(
         &mut self,
         event: &keyboard::Event,
+    ) -> Option<(Task<Message>, Projection)> {
+        self.chrome_key_event_captured(event, false)
+    }
+
+    /// Keep Tab traversal and global shortcuts inside the open popup.
+    /// Answers a key a rename or an open popup owns, with the projection
+    /// the answer needs: typing into the rename and moving focus within a
+    /// popup project nothing. `None` when neither owns the key. `captured` is
+    /// whether a control inside the popup already answered the key, such as a
+    /// nested keyboard list stepping on Up or Down.
+    pub(super) fn chrome_key_event_captured(
+        &mut self,
+        event: &keyboard::Event,
+        captured: bool,
     ) -> Option<(Task<Message>, Projection)> {
         if self.chrome_ui.rename.is_some() {
             if is_escape_press(event) {
@@ -751,7 +781,7 @@ impl Cagents {
                 key: keyboard::Key::Named(key),
                 modifiers,
                 ..
-            } if popup == Popup::NewTab && modifiers.is_empty() => match key {
+            } if !captured && popup.steps_with_arrows() && modifiers.is_empty() => match key {
                 keyboard::key::Named::ArrowUp => Some(true),
                 keyboard::key::Named::ArrowDown => Some(false),
                 _ => None,
@@ -1001,6 +1031,7 @@ impl Cagents {
                     && !self.adopt_automation_approval_keyboard_nav(restore)
                     && !self.adopt_session_recovery_keyboard_nav(restore)
                     && !self.adopt_resume_keyboard_nav(restore)
+                    && !self.adopt_settings_reset_keyboard_nav(restore)
                 {
                     self.core.set_keyboard_nav(restore);
                 }
@@ -3071,7 +3102,9 @@ impl Cagents {
         let hold = self.workspace_write_hold_reason();
         let caption = hold.unwrap_or(caption);
         let submit = submit.filter(|_| hold.is_none());
-        Some(
+        // Tab stays within the rename overlay while shell traversal is off,
+        // while arrows and typing remain the text field's own.
+        Some(crate::interaction::form_focus_scope(
             widget::container(
                 widget::column::with_children(vec![
                     design::heading(match target {
@@ -3087,8 +3120,10 @@ impl Cagents {
                     design::caption(caption).into(),
                     dialog_ui::confirmation_actions(
                         crate::ui_controls::button::secondary("Cancel")
+                            .id(widget::Id::new(RENAME_CANCEL))
                             .on_press(Message::ChromeUi(Action::RenameCancel)),
                         crate::ui_controls::button::primary(submit.unwrap_or("Rename"))
+                            .id(widget::Id::new(RENAME_SUBMIT))
                             .on_press_maybe(
                                 submit.map(|_| Message::ChromeUi(Action::RenameSubmit)),
                             ),
@@ -3098,9 +3133,8 @@ impl Cagents {
             )
             .padding(space::M)
             .width(RENAME_WIDTH)
-            .class(super::palette_ui::overlay_card())
-            .into(),
-        )
+            .class(super::palette_ui::overlay_card()),
+        ))
     }
 
     /// The mark that names a card wherever the card itself is shown: its tab
@@ -3324,7 +3358,13 @@ impl Cagents {
             name
         })
         .class(crate::tab_strip::title_style())
-        .padding([0.0, space::XS])
+        // A compact tab relies on the outer container's horizontal inset so
+        // its title does not pay double padding beside the close target.
+        .padding(if compact {
+            [0.0, 0.0]
+        } else {
+            [0.0, space::XS]
+        })
         .width(Length::Fill)
         .height(Length::Fill)
         .on_press(Message::FocusCard(id));
@@ -3440,39 +3480,42 @@ impl Cagents {
                 None => switch.into(),
             });
         }
-        if (focused || self.chrome_ui.hovered_tab == Some(id))
-            && width >= crate::tab_strip::SHRUNK_TAB_WIDTH
+        if focused
+            || (self.chrome_ui.hovered_tab == Some(id) && width >= COMPACT_HOVER_CLOSE_MIN_WIDTH)
         {
-            children.push(command(
-                Icon::Close,
-                {
-                    let label = if self.is_workspace_slot(id) {
-                        Cow::Owned(format!("Remove {title} from workspace"))
-                    } else {
-                        chrome.map_or_else(
-                            || Cow::Owned(card_close_name(labels.type_label, title)),
-                            |chrome| Cow::Borrowed(chrome.close_name.as_str()),
+            let close_label: crate::interaction::TipBody<'_> = {
+                let label = if self.is_workspace_slot(id) {
+                    Cow::Owned(format!("Remove {title} from workspace"))
+                } else {
+                    chrome.map_or_else(
+                        || Cow::Owned(card_close_name(labels.type_label, title)),
+                        |chrome| Cow::Borrowed(chrome.close_name.as_str()),
+                    )
+                };
+                if focused {
+                    crate::interaction::RichTip::new(label.into_owned())
+                        .shortcut_maybe(
+                            self.shortcut_here(workspace_widget::GlobalShortcut::CloseFocusedCard),
                         )
-                    };
-                    if focused {
-                        crate::interaction::RichTip::new(label.into_owned())
-                            .shortcut_maybe(
-                                self.shortcut_here(
-                                    workspace_widget::GlobalShortcut::CloseFocusedCard,
-                                ),
-                            )
-                            .into()
-                    } else {
-                        crate::interaction::TipBody::from(label)
-                    }
-                },
-                chrome.map_or_else(
+                        .into()
+                } else {
+                    crate::interaction::TipBody::from(label)
+                }
+            };
+            let close = crate::ui_controls::icon_button(Icon::Close, close_label)
+                .on_press_maybe(
+                    self.close_control_enabled(id)
+                        .then(|| self.close_control_message(id)),
+                )
+                .id(chrome.map_or_else(
                     || card_control_id(id, "close"),
                     |chrome| chrome.close_id.clone(),
-                ),
-                self.close_control_enabled(id)
-                    .then(|| self.close_control_message(id)),
-            ));
+                ));
+            children.push(if compact {
+                close.compact().into()
+            } else {
+                close.into()
+            });
         }
         let tab = crate::tab_strip::middle_click_close(
             widget::container(

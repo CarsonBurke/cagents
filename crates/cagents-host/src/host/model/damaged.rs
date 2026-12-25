@@ -40,8 +40,9 @@ pub(super) fn repair(path: &Path) -> Result<bool, String> {
     let (mut db, _) = super::schema::open(&replacement)?;
     let now_ms = crate::chat::now_ms().unwrap_or(0);
     let loss = match &lost {
-        // Nobody has to know of an index made anew.
-        Some(lost) if lost.is_empty() => None,
+        // Nobody has to know of an index made anew, nor that it isn't known
+        // which build opened the registry last.
+        Some(lost) if lost.iter().all(|table| table == "last_opened") => None,
         Some(lost) => {
             tracing::error!(tables = ?lost, "rows of the workspace registry could not be read");
             Some(settle(&mut db, lost, now_ms)?)
@@ -83,7 +84,12 @@ fn settle(db: &mut Connection, lost: &[String], now_ms: u64) -> Result<Loss, Str
             || table.starts_with("mailbox")
             || matches!(
                 table,
-                "messages" | "chat_limit_waits" | "chat_owed_modes" | "chat_accounts_left"
+                "messages"
+                    | "chat_limit_waits"
+                    | "chat_owed_modes"
+                    | "chat_accounts_left"
+                    // A run that waited for a later version would start.
+                    | "holds"
             )
     });
     if work || automations {

@@ -175,7 +175,15 @@ pub(crate) fn seed_at(plan: &Plan, path: &Path) -> Result<Seeded, String> {
 /// schema check `seed_at` already made once.
 fn seed_commit(registry: &mut Registry, edit: &ModelEdit) -> Result<(), String> {
     registry
-        .commit_delta(edit, None, None, None, |_, _| Ok(((), false, None)), false)
+        .commit_delta(
+            edit,
+            None,
+            None,
+            None,
+            |_, _| Ok(((), false, None)),
+            false,
+            false,
+        )
         .map(drop)
 }
 

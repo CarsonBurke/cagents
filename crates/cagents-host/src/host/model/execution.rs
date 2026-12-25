@@ -1,6 +1,7 @@
 //! Durable records and transitions for hosted agent execution.
 
 mod admission;
+pub(super) mod holds;
 pub(super) mod limits;
 pub(super) mod sandbox;
 pub(super) mod saved_conversation;
@@ -1048,7 +1049,8 @@ impl Registry {
     /// a busy conversation under either policy, and a lead whose team keeps
     /// messaging it might never let the update start. Nor does an automation's
     /// run that is tried again, which its scheduler does after the update, or
-    /// a new agent's that waits for an agent slot, which the update defers.
+    /// a new agent's that waits for an agent slot, which the update defers, or
+    /// for the later version an update brings.
     pub(crate) fn agent_update_holds(
         &self,
         session: Option<TerminalId>,
@@ -1068,10 +1070,11 @@ impl Registry {
                  OR EXISTS(SELECT 1 FROM agent_runs r WHERE r.agent = a.id AND
                      ((r.state = 'accepted' AND (NOT ({UNSENT})
                          OR (a.session_id IS NULL AND NOT ({SCHEDULED})
-                             AND NOT ({awaits_slot}))))
+                             AND NOT ({awaits_slot}) AND NOT {newer})))
                       OR (a.session_id IS NULL AND r.state IN ('running', 'waiting'))))
              ) {target} ORDER BY a.id LIMIT ?1",
                 awaits_slot = admission::awaits_slot(),
+                newer = holds::WAITS_FOR_NEWER,
             ))
             .map_err(|error| error.to_string())?;
         let records = query
@@ -2339,6 +2342,7 @@ impl Registry {
         // has taken one, whoever accepted it.
         if already_claimed
             || limits::is_held(&tx, accepted.run.id)?
+            || holds::waits_for_newer(&tx, accepted.run.id)?
             || admission::run_waits_for_slot(&tx, accepted.run.id)?
         {
             return Ok(false);
@@ -2736,21 +2740,23 @@ impl Registry {
 
     /// Each open agent's next queued prompt that nothing waits ahead of: an
     /// unsent accepted run, the agent's earliest unfinished one, unless it
-    /// is held at a usage limit or its automation's scheduler starts it. What
-    /// the person started comes first, then the caller with the least
-    /// unfinished work, so that one that starts agents without end can't keep
-    /// a free slot from the others, and then the oldest.
+    /// is held at a usage limit, needs a later version of cagents, or its
+    /// automation's scheduler starts it. What the person started comes first,
+    /// then the caller with the least unfinished work, so that one that starts
+    /// agents without end can't keep a free slot from the others, and then the
+    /// oldest.
     pub(crate) fn queued_agent_runs(&self) -> Result<Vec<Accepted>, String> {
         let mut query = self
             .db
             .prepare(&format!(
                 "SELECT r.record, a.record FROM agent_runs r JOIN live_agents a ON a.id = r.agent
-                 WHERE {UNSENT} AND NOT ({SCHEDULED}) AND NOT ({held})
+                 WHERE {UNSENT} AND NOT ({SCHEDULED}) AND NOT ({held}) AND NOT {newer}
                    AND NOT EXISTS(SELECT 1 FROM agent_runs e WHERE e.agent = r.agent
                        AND e.rowid < r.rowid AND e.state IN ('accepted', 'running', 'waiting'))
                  ORDER BY r.origin <> ?1, (SELECT count(*) FROM agent_runs o WHERE o.origin = r.origin
                        AND o.state IN ('accepted', 'running', 'waiting')), r.rowid",
                 held = limits::HELD,
+                newer = holds::WAITS_FOR_NEWER,
             ))
             .map_err(|e| e.to_string())?;
         let rows = query

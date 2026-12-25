@@ -760,6 +760,8 @@ fn published_eighteen_adds_only_empty_attention_outbox_and_preserves_audit() {
         assert_eq!(inspect(&registry.db).unwrap().version, SCHEMA_VERSION);
         let mut inventory = token_layout(&registry.db);
         inventory.retain(|object| !normalized_views.contains(&object.2.as_str()));
+        let additions = additions::layout().unwrap();
+        inventory.retain(|object| additions.iter().all(|addition| addition.2 != object.2));
         let outbox = inventory
             .iter()
             .position(|object| object.1 == "automation_notifications")
@@ -1233,7 +1235,7 @@ fn legacy_view_conversion_preserves_consumed_rows_and_rejects_unknown_shapes() {
     legacy(&malformed, 7);
     Connection::open(&malformed)
         .unwrap()
-        .execute_batch("CREATE TABLE future_shape(secret TEXT) STRICT;")
+        .execute_batch("CREATE INDEX future_shape ON projects(name);")
         .unwrap();
     let before = bytes(&malformed);
     assert!(Registry::at(&malformed).is_err());
@@ -1660,6 +1662,7 @@ fn each_actual_migration_failure_rolls_back_all_prior_steps_and_header() {
         1, 2, 3, 4, 5, 6, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26,
         27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49,
         50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72,
+        73,
     ] {
         let dir = fixture_dir();
         let path = dir.path().join("rollback.sqlite3");
@@ -1700,6 +1703,10 @@ fn future_delete_and_wal_refusal_preserves_database_and_wal_bytes() {
         SCHEMA_VERSION + 1
     );
     assert_eq!(Registry::at(&delete).err().as_ref(), Some(&refusal));
+    assert_eq!(
+        Registry::newer_schema_at(&delete).unwrap(),
+        Some(SCHEMA_VERSION + 1)
+    );
     assert_eq!(bytes(&delete), before);
     assert_eq!(
         std::fs::metadata(&delete).unwrap().permissions().mode() & 0o777,
@@ -1707,6 +1714,7 @@ fn future_delete_and_wal_refusal_preserves_database_and_wal_bytes() {
     );
     let path = dir.path().join("future-wal.sqlite3");
     let registry = Registry::at(&path).unwrap();
+    assert_eq!(Registry::newer_schema_at(&path).unwrap(), None);
     let writer = connect(&path, false).unwrap();
     writer
         .execute_batch(&format!(
@@ -1743,7 +1751,7 @@ fn unjournaled_wal_refusal_preserves_absent_sidecars_and_literal_filename() {
             db.pragma_update(None, "user_version", SCHEMA_VERSION + 1)
                 .unwrap();
         } else {
-            db.execute_batch("CREATE TABLE unknown_refusal(value TEXT) STRICT;")
+            db.execute_batch("CREATE INDEX unknown_refusal ON projects(name);")
                 .unwrap();
         }
         // A normal last SQLite close checkpoints and removes the sidecars,
@@ -1805,7 +1813,7 @@ fn immutable_precheck_cannot_admit_a_later_writer_or_new_wal() {
                         .map_err(|error| error.to_string())?;
                 } else {
                     writer
-                        .execute_batch("CREATE TABLE concurrent_unknown(value TEXT) STRICT;")
+                        .execute_batch("CREATE INDEX concurrent_unknown ON projects(name);")
                         .map_err(|error| error.to_string())?;
                 }
                 drop(writer);
@@ -2439,6 +2447,7 @@ fn schema_64_records_channel_creator_lineage_and_downgrades_cleanly() {
                 },
                 None,
                 Some(creator),
+                false,
                 |_, _| Ok(((), None)),
             )
             .unwrap();
