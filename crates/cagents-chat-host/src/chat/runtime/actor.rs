@@ -321,8 +321,11 @@ impl Actor {
                 // it has yet to start, is closed as it is: no turn to stop.
                 let courier_only = self.adapter.busy_only_for_courier();
                 let busy = self.state.lock().unwrap_or_else(|p| p.into_inner()).busy;
-                if busy && !courier_only && !interrupt_sent && self.pending.is_empty() {
-                    match self.adapter.command(Command::Interrupt) {
+                // One read can bring the end of the interrupted turn together
+                // with the start of another, which needs its own interrupt.
+                let unstopped = !interrupt_sent || self.adapter.unstopped_turn_runs();
+                if busy && !courier_only && unstopped && self.pending.is_empty() {
+                    match self.adapter.interrupt_for_close() {
                         Ok(step) => {
                             // A provider that names a turn only once it has
                             // started holds the stop until then, and sends it
