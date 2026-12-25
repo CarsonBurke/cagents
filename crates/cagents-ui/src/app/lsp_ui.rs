@@ -26,6 +26,12 @@ pub(super) enum LspEffect {
     Definition(CardId, Vec<crate::lsp::LspLocation>),
     /// Send on the edits made to the card's buffer.
     Edited(CardId),
+    /// Make a rename's or a fix's edits, here and in other files.
+    WorkspaceEdit(
+        CardId,
+        crate::lsp::LspWorkspaceEdit,
+        repository_widget::RefactorPurpose,
+    ),
 }
 
 /// A caret jump waiting for its target file to be the card's open buffer.
@@ -290,6 +296,19 @@ impl Cagents {
                             .context
                             .attachment
                             .save_document(&mut self.lsp_ui.manager, &text);
+                    }
+                }
+                LspIntent::FilesChanged(paths) => self.lsp_ui.manager.files_changed(&paths),
+                LspIntent::ConfirmRefactor { purpose, files } => {
+                    if let Some(state) = self.lsp_ui.contexts.get_mut(&card)
+                        && let Some(CardRuntime::Repository(runtime)) = self.cards.get_mut(&card)
+                    {
+                        state.context.attachment.confirm_refactor(
+                            &mut self.lsp_ui.manager,
+                            runtime,
+                            purpose,
+                            &files,
+                        );
                     }
                 }
                 LspIntent::Close => self.close_lsp_document(card),
@@ -649,11 +668,15 @@ impl Cagents {
             RuntimeEventOutcome::DiagnosticsUpdated { .. }
             | RuntimeEventOutcome::CompletionsApplied
             | RuntimeEventOutcome::HoverApplied
+            | RuntimeEventOutcome::FixesListed
             | RuntimeEventOutcome::Ignored => None,
             RuntimeEventOutcome::Locations {
                 definition_jump, ..
             } => definition_jump.map(|items| LspEffect::Definition(card, items)),
             RuntimeEventOutcome::Formatted => Some(LspEffect::Edited(card)),
+            RuntimeEventOutcome::WorkspaceEdit { edit, purpose } => {
+                Some(LspEffect::WorkspaceEdit(card, edit, purpose))
+            }
             RuntimeEventOutcome::Status(status) => {
                 state.context.set_status(status);
                 None
@@ -943,6 +966,39 @@ impl Cagents {
         Task::none()
     }
 
+    /// The files editor panes other than `card` hold unsaved edits of.
+    fn unsaved_editor_files(&self, card: CardId) -> Vec<PathBuf> {
+        self.cards
+            .iter()
+            .filter(|(other, _)| **other != card)
+            .filter_map(|(_, runtime)| match runtime {
+                CardRuntime::Repository(runtime) => runtime.unsaved_file(),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Makes the edits a rename or a fix was answered with.
+    pub(super) fn apply_lsp_workspace_edit(
+        &mut self,
+        card: CardId,
+        edit: crate::lsp::LspWorkspaceEdit,
+        purpose: repository_widget::RefactorPurpose,
+    ) -> Task<Message> {
+        if !self.prepare_editor_save(card) {
+            if let Some(CardRuntime::Repository(runtime)) = self.cards.get_mut(&card) {
+                runtime.dismiss_editor_results();
+            }
+            return Task::none();
+        }
+        let unsaved = self.unsaved_editor_files(card);
+        let Some(CardRuntime::Repository(runtime)) = self.cards.get_mut(&card) else {
+            return Task::none();
+        };
+        let task = runtime.apply_workspace_edit(card, edit, purpose, unsaved);
+        Task::batch([repository_task(task), self.drain_lsp_intents(card)])
+    }
+
     pub(super) fn update_editor_lsp(
         &mut self,
         card: CardId,
@@ -1026,6 +1082,26 @@ impl Cagents {
                         .request_formatting_for(&mut self.lsp_ui.manager, runtime);
                 }
                 Task::none()
+            }
+            Action::Refactor(step) => {
+                if matches!(step, repository_widget::RefactorAction::Undo)
+                    && !self.prepare_editor_save(card)
+                {
+                    return Task::none();
+                }
+                let unsaved = self.unsaved_editor_files(card);
+                let Some(CardRuntime::Repository(runtime)) = self.cards.get_mut(&card) else {
+                    return Task::none();
+                };
+                let task = self
+                    .lsp_ui
+                    .contexts
+                    .entry(card)
+                    .or_default()
+                    .context
+                    .attachment
+                    .refactor(card, &mut self.lsp_ui.manager, runtime, step, unsaved);
+                Task::batch([repository_task(task), self.drain_lsp_intents(card)])
             }
             Action::Diagnostics => {
                 self.reveal_context_section(card, context_sections::Section::Problems)

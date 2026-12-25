@@ -752,12 +752,25 @@ impl Cagents {
         })
     }
 
+    /// Whether the focused pane is writing the files of a rename or a fix.
+    pub(super) fn focused_repository_writes_files(&self) -> bool {
+        self.workspace.focused().is_some_and(|card| {
+            matches!(self.cards.get(&card),
+                Some(CardRuntime::Repository(runtime)) if runtime.refactor_running())
+        })
+    }
+
     /// Says that a command was turned away because the focused file is being
-    /// written, which takes long enough to notice only on a slow disk.
+    /// written, which takes long enough to notice only on a slow disk, or
+    /// where a rename or a fix changes many files.
     pub(super) fn report_command_awaits_save(&mut self) {
         self.status = Some(TransientNotice::warning(
             Raised::Asked,
-            "Wait for the file to finish saving, then try again.",
+            if self.focused_repository_writes_files() {
+                "Wait for the files to be changed, then try again."
+            } else {
+                "Wait for the file to finish saving, then try again."
+            },
         ));
     }
 

@@ -183,6 +183,17 @@ pub(crate) fn write_protected(root: &Root, relative_path: &Path) -> bool {
         .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().readonly())
 }
 
+/// The hash of what is at `relative_path` now, unless it is no file the
+/// editor would open.
+pub(crate) fn content_hash(root: &Root, relative_path: &Path) -> Option<blake3::Hash> {
+    let mut file = fs_safety::open_beneath(root, relative_path).ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let bytes = fs_safety::read_bounded(&mut file, MAX_EDITABLE_FILE_BYTES).ok()?;
+    Some(blake3::hash(&bytes))
+}
+
 /// Creates the save target again after it was deleted, with the folders
 /// above it that went with it. `executable` holds the bits of the mode it
 /// had that let it run; the rest are a new file's.
