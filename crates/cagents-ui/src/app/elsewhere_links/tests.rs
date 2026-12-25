@@ -521,7 +521,7 @@ fn a_keyboard_command_on_another_computers_row_changes_nothing_here() {
             device: "studio".into(),
             channel,
         };
-        app.refuse_elsewhere(&row);
+        app.refuse_elsewhere_row(&row);
         assert_eq!(said(&app), expected);
     }
 }
