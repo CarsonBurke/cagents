@@ -7856,3 +7856,756 @@ fn omp_forgets_a_follow_up_queued_before_one_it_took_in() {
             .map(|(text, steered)| (text.to_owned(), steered))
     );
 }
+
+const SAVED_SESSION: &str = "00000000-0000-4000-8000-000000000001";
+
+/// Oh My Pi's session file in a folder laid out as its own, each entry
+/// following the last one added.
+struct SavedSession {
+    directory: tempfile::TempDir,
+    leaf: Option<String>,
+    entries: usize,
+    /// Where the launch keeps OMP's data, when it says.
+    data: Option<std::path::PathBuf>,
+}
+
+impl SavedSession {
+    fn new() -> Self {
+        let session = Self {
+            directory: tempfile::tempdir().unwrap(),
+            leaf: None,
+            entries: 0,
+            data: None,
+        };
+        std::fs::create_dir_all(session.path().parent().unwrap()).unwrap();
+        std::fs::create_dir(session.blobs()).unwrap();
+        session.write(&json!({"type":"title","title":"Made up"}));
+        session.write(&json!({"type":"session","id":SAVED_SESSION,"cwd":"/made/up"}));
+        session
+    }
+
+    fn path(&self) -> std::path::PathBuf {
+        self.directory
+            .path()
+            .join("agent/sessions/project/saved.jsonl")
+    }
+
+    fn blobs(&self) -> std::path::PathBuf {
+        self.directory.path().join("agent/blobs")
+    }
+
+    fn write(&self, line: &Value) {
+        use std::io::Write as _;
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(self.path())
+            .unwrap();
+        writeln!(file, "{line}").unwrap();
+    }
+
+    fn entry(&mut self, at: i64, mut entry: Value) {
+        self.entries += 1;
+        let id = format!("entry-{}", self.entries);
+        entry["parentId"] = self.leaf.clone().into();
+        entry["id"] = id.clone().into();
+        entry["timestamp"] = jiff::Timestamp::from_millisecond(at)
+            .unwrap()
+            .to_string()
+            .into();
+        self.write(&entry);
+        self.leaf = Some(id);
+    }
+
+    fn message(&mut self, message: &Value) {
+        let at = message["timestamp"].as_i64().unwrap();
+        self.entry(at, json!({"type":"message","message":message}));
+    }
+
+    fn compaction(&mut self, at: i64) -> Value {
+        self.compaction_with(at, json!({}))
+    }
+
+    /// A compaction that also says what is in `fields`.
+    fn compaction_with(&mut self, at: i64, mut fields: Value) -> Value {
+        let summary = format!("Summary at {at}");
+        fields["type"] = "compaction".into();
+        fields["summary"] = summary.clone().into();
+        self.entry(at, fields);
+        json!({"role":"compactionSummary","timestamp":at,"summary":summary})
+    }
+
+    /// The conversation reopened, with `messages` as all OMP pages of it.
+    fn reopen(&self, messages: &[Value]) -> Reopened {
+        let mut adapter = Omp {
+            session_id: Some(SAVED_SESSION.into()),
+            session_file: Some(self.path()),
+            data_root: self.data.clone(),
+            ..Default::default()
+        };
+        let request = adapter.history_page(None);
+        let step = adapter
+            .receive(
+                json!({"type":"response","id":request["id"],"command":"get_messages_page",
+                "success":true,"data":{"messages":messages,"nextCursor":null}}),
+            )
+            .unwrap();
+        let mut reopened = Reopened {
+            offered: step
+                .events
+                .iter()
+                .any(|event| matches!(event, Event::History { .. })),
+            adapter,
+            stored: Default::default(),
+        };
+        reopened.stored.apply_step(step);
+        reopened
+    }
+}
+
+struct Reopened {
+    adapter: Omp,
+    stored: crate::chat::runtime::history_test::HistoryHarness,
+    /// The reopened conversation said that more came before.
+    offered: bool,
+}
+
+impl Reopened {
+    /// Asks for an earlier page and reads until it is answered, with how many
+    /// reads that took.
+    fn answer(&mut self) -> (Step, usize) {
+        let asked = self.adapter.command(Command::LoadEarlier).unwrap();
+        assert_eq!(asked.events, [Event::HistoryLoading(true)]);
+        for reads in 1..=100 {
+            assert!(self.adapter.metadata_wake().unwrap().at <= Instant::now());
+            if let Some(step) = self.adapter.refresh_metadata() {
+                assert!(self.adapter.metadata_wake().is_none());
+                return (step, reads);
+            }
+        }
+        panic!("no answer after 100 reads");
+    }
+
+    /// The items of the next earlier page, and whether any come before it.
+    fn earlier(&mut self) -> (Vec<Item>, bool) {
+        let (step, _) = self.answer();
+        let [
+            Event::History {
+                items, has_earlier, ..
+            },
+            Event::HistoryLoading(false),
+        ] = step.events.as_slice()
+        else {
+            panic!("not a page: {:?}", step.events);
+        };
+        let page = (items.clone(), *has_earlier);
+        self.stored.apply_step(step);
+        page
+    }
+
+    fn earlier_error(&mut self) -> String {
+        let (step, _) = self.answer();
+        let [Event::HistoryLoading(false), Event::HistoryError(error)] = step.events.as_slice()
+        else {
+            panic!("not an error: {:?}", step.events);
+        };
+        error.clone()
+    }
+
+    fn shown(&mut self) -> Vec<String> {
+        self.stored.items().iter().map(said).collect()
+    }
+}
+
+fn said(item: &Item) -> String {
+    match &item.content {
+        ItemContent::Text { text, .. } => text.clone(),
+        ItemContent::Delivery { summary, body, .. } => format!("{summary}: {body}"),
+        other => panic!("not words: {other:?}"),
+    }
+}
+
+fn numbered(number: i64) -> Value {
+    let role = if number % 2 == 1 { "user" } else { "assistant" };
+    json!({"role":role,"timestamp":number,
+        "content":[{"type":"text","text":format!("Message {number}")}]})
+}
+
+fn words(numbers: impl IntoIterator<Item = i64>) -> Vec<String> {
+    numbers
+        .into_iter()
+        .map(|number| format!("Message {number}"))
+        .collect()
+}
+
+#[test]
+fn a_compacted_conversation_pages_back_to_its_first_message() {
+    let mut session = SavedSession::new();
+    for number in 1..=250 {
+        session.message(&numbered(number));
+    }
+    let mut context = vec![session.compaction_with(1000, json!({"firstKeptEntryId":"entry-241"}))];
+    session.message(&numbered(1001));
+    context.extend((241..=250).chain([1001]).map(numbered));
+
+    let mut reopened = session.reopen(&context);
+    assert!(reopened.offered);
+    assert!(reopened.stored.snapshot.has_earlier);
+    let mut pages = Vec::new();
+    loop {
+        let (items, has_earlier) = reopened.earlier();
+        pages.push(items.len());
+        if !has_earlier {
+            break;
+        }
+    }
+    assert_eq!(pages, [100, 100, 40]);
+
+    let mut expected = words(1..=240);
+    expected.push("Context compacted: Summary at 1000".into());
+    expected.extend(words((241..=250).chain([1001])));
+    assert_eq!(reopened.shown(), expected);
+    assert!(reopened.adapter.command(Command::LoadEarlier).is_err());
+}
+
+#[test]
+fn earlier_pages_follow_the_compactions_branch() {
+    let mut session = SavedSession::new();
+    session.message(&numbered(1));
+    let fork = session.leaf.clone();
+    session.message(&numbered(2));
+    session.leaf = fork;
+    session.message(&numbered(4));
+    session.entry(5, json!({"type":"model_change","model":"made/up"}));
+    session.entry(6, json!({"type":"reset_boundary"}));
+    session.entry(
+        7,
+        json!({"type":"custom_message","customType":"mine","display":true,
+            "content":"Message 7"}),
+    );
+    let summary = session.compaction(1000);
+
+    let mut reopened = session.reopen(&[summary]);
+    session.message(&numbered(1001));
+    let (_, has_earlier) = reopened.earlier();
+    assert!(!has_earlier);
+    assert_eq!(
+        reopened.shown(),
+        [
+            "Message 1",
+            "Message 4",
+            "Context cleared: ",
+            "Message 7",
+            "Context compacted: Summary at 1000"
+        ]
+    );
+}
+
+#[test]
+fn earlier_pages_pass_older_compactions_and_repeat_nothing_kept() {
+    let mut session = SavedSession::new();
+    for number in 1..=20 {
+        session.message(&numbered(number));
+    }
+    session.compaction(500);
+    for number in 21..=180 {
+        session.message(&numbered(number));
+    }
+    // OMP keeps the last messages, and repeats a prompt from before them.
+    let mut context = vec![session.compaction(1000)];
+    context.extend([29].into_iter().chain(61..=180).map(numbered));
+
+    let mut reopened = session.reopen(&context);
+    let kept: HashSet<String> = reopened
+        .stored
+        .items()
+        .into_iter()
+        .map(|item| item.id)
+        .collect();
+    let (items, has_earlier) = reopened.earlier();
+    assert!(!has_earlier);
+    let mut expected = words(1..=20);
+    expected.push("Context compacted: Summary at 500".into());
+    expected.extend(words((21..=60).filter(|number| *number != 29)));
+    assert_eq!(items.iter().map(said).collect::<Vec<_>>(), expected);
+    let ids: HashSet<_> = items.iter().map(|item| item.id.clone()).collect();
+    assert_eq!(ids.len(), items.len());
+    assert!(ids.is_disjoint(&kept));
+}
+
+#[test]
+fn an_earlier_page_leaves_running_calls_alone() {
+    let mut session = SavedSession::new();
+    let called = |at: i64, id: &str, command: &str| {
+        json!({"role":"assistant","timestamp":at,"content":[
+            {"type":"toolCall","id":id,"name":"bash","arguments":{"command":command}}]})
+    };
+    let result = |at: i64, id: &str| {
+        json!({"role":"toolResult","timestamp":at,"toolCallId":id,"toolName":"bash",
+            "content":[{"type":"text","text":format!("Output of {id}")}]})
+    };
+    session.message(&called(1, "abandoned", "make old"));
+    for number in 1..=140 {
+        let id = format!("old-{number}");
+        session.message(&called(number * 2, &id, &format!("make {number}")));
+        session.message(&result(number * 2 + 1, &id));
+    }
+    // A kept call's result is in the conversation already, as it is.
+    let kept = [called(900, "kept", "make kept"), result(901, "kept")];
+    for message in &kept {
+        session.message(message);
+    }
+    let mut context = vec![session.compaction(1000)];
+    context.extend(kept);
+
+    let mut reopened = session.reopen(&context);
+    let started = reopened
+        .adapter
+        .receive(
+            json!({"type":"tool_execution_start","toolCallId":"live","toolName":"bash",
+            "args":{"command":"make live"}}),
+        )
+        .unwrap();
+    reopened.stored.apply_step(started);
+    let mut old = Vec::new();
+    loop {
+        let (mut items, has_earlier) = reopened.earlier();
+        items.append(&mut old);
+        old = items;
+        if !has_earlier {
+            break;
+        }
+    }
+    assert_eq!(old.len(), 141, "one row for a call and its result");
+    for (number, item) in old.iter().enumerate() {
+        let ItemContent::Command {
+            command,
+            status,
+            output,
+            ..
+        } = &item.content
+        else {
+            panic!("not a command: {item:?}");
+        };
+        if number == 0 {
+            assert_eq!(command, "make old");
+            assert_eq!(*status, ToolStatus::Stopped);
+        } else {
+            assert_eq!(*command, format!("make {number}"));
+            assert_eq!(*output, format!("Output of old-{number}"));
+            assert_eq!(*status, ToolStatus::Succeeded);
+        }
+    }
+
+    let ended = reopened
+        .adapter
+        .receive(
+            json!({"type":"tool_execution_end","toolCallId":"live","toolName":"bash",
+            "result":{"content":[{"type":"text","text":"Built"}]}}),
+        )
+        .unwrap();
+    reopened.stored.apply_step(ended);
+    let items = reopened.stored.items();
+    assert_eq!(items.len(), 144);
+    let live = items.iter().find(|item| item.id == "tool:live").unwrap();
+    assert!(matches!(&live.content, ItemContent::Command {
+        command, output, status: ToolStatus::Succeeded, ..
+    } if command == "make live" && output == "Built"));
+}
+
+#[test]
+fn earlier_pictures_come_from_the_blob_store() {
+    let mut session = SavedSession::new();
+    let hashes = ["a", "b", "c"].map(|digit| digit.repeat(64));
+    let [present, missing, linked] = &hashes;
+    std::fs::write(session.blobs().join(present), b"made up pixels").unwrap();
+    std::os::unix::fs::symlink(session.blobs().join(present), session.blobs().join(linked))
+        .unwrap();
+    std::fs::write(session.blobs().join("../secret"), b"not a picture").unwrap();
+    let names = [
+        present.as_str(),
+        missing,
+        linked,
+        "../secret",
+        &"A".repeat(64),
+    ];
+    for (at, name) in (1..).zip(names) {
+        session.message(&json!({"role":"user","timestamp":at,"content":[
+            {"type":"text","text":"Look at this"},
+            {"type":"image","mimeType":"image/png","data":format!("blob:sha256:{name}")}]}));
+    }
+    let summary = session.compaction(1000);
+
+    let mut reopened = session.reopen(&[summary]);
+    let (items, _) = reopened.earlier();
+    let pictures: Vec<_> = items
+        .iter()
+        .filter_map(|item| match &item.content {
+            ItemContent::Image {
+                path, description, ..
+            } => Some((path.clone(), description.as_str())),
+            _ => None,
+        })
+        .collect();
+    let shown = format!(
+        "data:image/png;base64,{}",
+        STANDARD.encode(b"made up pixels")
+    );
+    let gone = (String::new(), "Picture not found");
+    assert_eq!(
+        pictures,
+        [(shown, ""), gone.clone(), gone.clone(), gone.clone(), gone]
+    );
+}
+
+#[test]
+fn a_broken_or_missing_session_file_says_so_or_offers_nothing() {
+    let summary = json!({"role":"compactionSummary","timestamp":1000,"summary":"Made up"});
+
+    let missing = SavedSession::new();
+    std::fs::remove_file(missing.path()).unwrap();
+    assert!(!missing.reopen(std::slice::from_ref(&summary)).offered);
+
+    let linked = SavedSession::new();
+    let elsewhere = linked.directory.path().join("elsewhere.jsonl");
+    std::fs::rename(linked.path(), &elsewhere).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, linked.path()).unwrap();
+    assert!(!linked.reopen(std::slice::from_ref(&summary)).offered);
+
+    let another = SavedSession::new();
+    std::fs::write(
+        another.path(),
+        "{\"type\":\"session\",\"id\":\"another\"}\n",
+    )
+    .unwrap();
+    assert!(!another.reopen(std::slice::from_ref(&summary)).offered);
+
+    // Nothing was compacted, so all of it is shown.
+    let mut whole = SavedSession::new();
+    whole.message(&numbered(1));
+    assert!(!whole.reopen(&[numbered(1)]).offered);
+
+    // The compaction isn't in the file.
+    let mut unknown = SavedSession::new();
+    unknown.message(&numbered(1));
+    let mut reopened = unknown.reopen(std::slice::from_ref(&summary));
+    assert!(reopened.offered);
+    let error = reopened.earlier_error();
+    assert!(!error.is_empty());
+    assert_eq!(
+        reopened.earlier_error(),
+        error,
+        "asking again says so again"
+    );
+
+    // The file stops short of the first message.
+    let mut broken = SavedSession::new();
+    broken.message(&numbered(1));
+    broken.leaf = Some("gone".into());
+    broken.message(&numbered(2));
+    let summary = broken.compaction(1000);
+    let mut reopened = broken.reopen(&[summary]);
+    let (items, has_earlier) = reopened.earlier();
+    assert_eq!(items.iter().map(said).collect::<Vec<_>>(), ["Message 2"]);
+    assert!(has_earlier);
+    assert_eq!(reopened.earlier_error(), error);
+}
+
+#[test]
+fn an_entry_longer_than_a_slice_is_read() {
+    let mut session = SavedSession::new();
+    let long = "long ".repeat(earlier::SLICE as usize / 5 + 1024);
+    session.message(&numbered(1));
+    session.message(&json!({"role":"assistant","timestamp":2,"content":long}));
+    session.message(&numbered(3));
+    let summary = session.compaction(1000);
+
+    let mut reopened = session.reopen(&[summary]);
+    let mut items = Vec::new();
+    let mut reads = 0;
+    loop {
+        let (step, took) = reopened.answer();
+        reads += took;
+        let Some(Event::History {
+            items: page,
+            has_earlier,
+            ..
+        }) = step.events.into_iter().next()
+        else {
+            panic!("not a page");
+        };
+        items.splice(0..0, page);
+        if !has_earlier {
+            break;
+        }
+    }
+    assert!(reads > 1, "a longer entry takes more than one read");
+    let [first, middle, last] = items.as_slice() else {
+        panic!("{} items", items.len());
+    };
+    assert_eq!(said(first), "Message 1");
+    assert_eq!(said(middle).len(), long.len());
+    assert_eq!(said(last), "Message 3");
+}
+
+/// OMP reopens a conversation without the kept messages that failed, so they
+/// are not what came before the ones it kept.
+#[test]
+fn what_omp_leaves_out_of_the_kept_messages_is_not_from_before_them() {
+    let kept_from = json!({"firstKeptEntryId":"entry-5"});
+    let kept_after = json!({"firstKeptEntryId":"","providerReplayThroughEntryId":"entry-4"});
+    // OMP finds nothing to keep here, or keeps it where it shows no messages.
+    let unknown = json!({"firstKeptEntryId":"gone"});
+    let replaced = json!({"firstKeptEntryId":"entry-5","preserveData":{
+        "openaiRemoteCompaction":{"provider":"made-up","replacementHistory":[]}}});
+    for (fields, keeps) in [
+        (kept_from, true),
+        (kept_after, true),
+        (unknown, false),
+        (replaced, false),
+    ] {
+        let mut session = SavedSession::new();
+        for number in 1..=5 {
+            session.message(&numbered(number));
+        }
+        session.message(
+            &json!({"role":"assistant","timestamp":6,"stopReason":"aborted",
+            "content":[{"type":"text","text":"Message 6"},
+                {"type":"toolCall","id":"cut","name":"bash","arguments":{"command":"make"}}]}),
+        );
+        session.message(
+            &json!({"role":"toolResult","timestamp":7,"toolCallId":"cut",
+            "toolName":"bash","content":[{"type":"text","text":"Aborted"}]}),
+        );
+        session.message(&numbered(9));
+        let mut context = vec![session.compaction_with(1000, fields.clone())];
+        if keeps {
+            context.extend([5, 9].map(numbered));
+        }
+
+        let mut reopened = session.reopen(&context);
+        let (items, has_earlier) = reopened.earlier();
+        assert!(!has_earlier, "{fields}");
+        let written: Vec<_> = items
+            .iter()
+            .filter(|item| matches!(item.content, ItemContent::Text { .. }))
+            .map(said)
+            .collect();
+        let expected = if keeps {
+            words(1..=4)
+        } else {
+            words([1, 2, 3, 4, 5, 6, 9])
+        };
+        assert_eq!(written, expected, "{fields}");
+        assert_eq!(
+            items.iter().any(|item| item.id == "tool:cut"),
+            !keeps,
+            "{fields}"
+        );
+    }
+}
+
+#[test]
+fn a_discarded_reply_leaves_no_branch_summary() {
+    let mut session = SavedSession::new();
+    session.message(&numbered(1));
+    session.entry(
+        2,
+        json!({"type":"branch_summary","fromId":"entry-1","summary":""}),
+    );
+    session.message(&numbered(3));
+    session.entry(
+        4,
+        json!({"type":"branch_summary","fromId":"entry-3","summary":"Another paint was tried"}),
+    );
+    session.message(&numbered(5));
+    let summary = session.compaction(1000);
+
+    let (items, _) = session.reopen(&[summary]).earlier();
+    assert_eq!(
+        items.iter().map(said).collect::<Vec<_>>(),
+        [
+            "Message 1",
+            "Message 3",
+            "Summary of the branch left behind: Another paint was tried",
+            "Message 5"
+        ]
+    );
+}
+
+/// OMP can write a compaction again right after it, in place of the first.
+#[test]
+fn a_compaction_written_again_is_shown_once() {
+    let snapped = |first_kept: &str, tokens: i64| json!({"method":"snapcompact","firstKeptEntryId":first_kept,"tokensBefore":tokens});
+    let mut session = SavedSession::new();
+    session.message(&numbered(1));
+    session.compaction_with(500, snapped("entry-1", 10));
+    session.compaction_with(510, snapped("entry-1", 10));
+    // This one had more to compact.
+    session.compaction_with(520, snapped("entry-1", 11));
+    session.message(&numbered(601));
+    session.compaction_with(990, snapped("", 20));
+    let summary = session.compaction_with(1000, snapped("", 20));
+
+    let mut reopened = session.reopen(&[summary]);
+    reopened.earlier();
+    assert_eq!(
+        reopened.shown(),
+        [
+            "Message 1",
+            "Context compacted: Summary at 510",
+            "Context compacted: Summary at 520",
+            "Message 601",
+            "Context compacted: Summary at 1000"
+        ]
+    );
+}
+
+#[test]
+fn a_reply_that_was_retried_is_shown_once() {
+    let mut session = SavedSession::new();
+    session.message(&numbered(1));
+    session.message(
+        &json!({"role":"assistant","timestamp":2,"stopReason":"error",
+        "retryRecovery":{"kind":"made-up"},"content":[{"type":"text","text":"Mess"}]}),
+    );
+    session.message(&numbered(4));
+    let summary = session.compaction(1000);
+
+    let (items, _) = session.reopen(&[summary]).earlier();
+    assert_eq!(items.iter().map(said).collect::<Vec<_>>(), words([1, 4]));
+}
+
+/// OMP goes on from the calls a broken off reply had made, and doesn't make
+/// them again.
+#[test]
+fn a_retried_replys_finished_calls_are_shown() {
+    let mut session = SavedSession::new();
+    session.message(&numbered(1));
+    session.message(
+        &json!({"role":"assistant","timestamp":2,"stopReason":"error",
+        "retryRecovery":{"kind":"made-up"},"content":[
+            {"type":"text","text":"Building"},
+            {"type":"toolCall","id":"made","name":"bash","arguments":{"command":"make"}}]}),
+    );
+    session.message(
+        &json!({"role":"toolResult","timestamp":3,"toolCallId":"made",
+        "toolName":"bash","content":[{"type":"text","text":"Built"}]}),
+    );
+    session.message(&numbered(4));
+    let summary = session.compaction(1000);
+
+    let (items, _) = session.reopen(&[summary]).earlier();
+    let [first, text, call, last] = items.as_slice() else {
+        panic!("not a reply with its call: {items:?}");
+    };
+    assert_eq!(
+        [first, text, last].map(said),
+        ["Message 1", "Building", "Message 4"]
+    );
+    let ItemContent::Command {
+        command, output, ..
+    } = &call.content
+    else {
+        panic!("not a command: {call:?}");
+    };
+    assert_eq!((command.as_str(), output.as_str()), ("make", "Built"));
+}
+
+/// The sessions can be kept elsewhere than the rest of OMP's data.
+#[test]
+fn earlier_pictures_come_from_where_the_launch_keeps_its_data() {
+    let mut session = SavedSession::new();
+    std::fs::remove_dir(session.blobs()).unwrap();
+    let data = session.directory.path().join("data");
+    std::fs::create_dir_all(data.join("blobs")).unwrap();
+    let hash = "a".repeat(64);
+    std::fs::write(data.join("blobs").join(&hash), b"made up pixels").unwrap();
+    session.data = Some(data);
+    session.message(&json!({"role":"user","timestamp":1,"content":[
+        {"type":"image","mimeType":"image/png","data":format!("blob:sha256:{hash}")}]}));
+    let summary = session.compaction(1000);
+
+    let (items, _) = session.reopen(&[summary]).earlier();
+    let [
+        Item {
+            content: ItemContent::Image { path, .. },
+            ..
+        },
+    ] = items.as_slice()
+    else {
+        panic!("not a picture: {items:?}");
+    };
+    assert_eq!(
+        *path,
+        format!(
+            "data:image/png;base64,{}",
+            STANDARD.encode(b"made up pixels")
+        )
+    );
+}
+
+/// Neither what was asked in the middle nor what is asked next opened it.
+#[test]
+fn a_compacted_conversation_is_named_by_its_first_message() {
+    use crate::chat::OpeningTitle;
+
+    let asked = |at: i64, words: &str| json!({"role":"user","timestamp":at,"content":words});
+    let first = "Fix the lighthouse door";
+    let mut session = SavedSession::new();
+    session.message(&asked(1, first));
+    for number in 2..=150 {
+        session.message(&asked(number, "Fix the harbour wall"));
+    }
+    session.message(&numbered(900));
+    let context = [
+        session.compaction_with(1000, json!({"firstKeptEntryId":"entry-151"})),
+        numbered(900),
+    ];
+
+    let mut reopened = session.reopen(&context);
+    reopened.stored.apply(vec![Event::Item(Item {
+        id: "next:0".into(),
+        role: Role::User,
+        content: ItemContent::Text {
+            text: "Fix the boat house".into(),
+            thinking: false,
+            phase: Phase::Final,
+        },
+        started_at: None,
+        at: None,
+    })]);
+    assert_eq!(reopened.stored.snapshot.opening_title, None);
+    assert!(reopened.earlier().1);
+    assert_eq!(reopened.stored.snapshot.opening_title, None);
+    assert!(!reopened.earlier().1);
+    let title = reopened.stored.snapshot.opening_title.clone();
+    assert!(title.is_some());
+    assert_eq!(title, OpeningTitle::from_text(first));
+}
+
+#[test]
+fn leaving_for_a_branch_ends_the_wait_for_an_earlier_page() {
+    let mut session = SavedSession::new();
+    session.message(&numbered(1));
+    let summary = session.compaction(1000);
+    for waits in [false, true] {
+        let mut adapter = session.reopen(std::slice::from_ref(&summary)).adapter;
+        if waits {
+            adapter.command(Command::LoadEarlier).unwrap();
+        }
+        let branch = adapter
+            .command(Command::Branch {
+                id: Some("entry-1".into()),
+            })
+            .unwrap();
+        let left = adapter
+            .receive(
+                json!({"type":"response","id":branch.writes[0]["id"],"command":"branch",
+                "success":true,"data":{"text":"Message 1"}}),
+            )
+            .unwrap();
+        assert_eq!(left.events.contains(&Event::HistoryLoading(false)), waits);
+        assert!(adapter.command(Command::LoadEarlier).is_err());
+    }
+}

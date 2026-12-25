@@ -154,9 +154,11 @@ impl Adapter for Omp {
             .saved_outcome
             .as_ref()
             .and_then(|saved| saved.retry_at());
+        let earlier = self.earlier.as_ref().and_then(|earlier| earlier.wanted);
         history
             .into_iter()
             .chain(outcome)
+            .chain(earlier)
             .min()
             .map(MetadataWake::retry)
     }
@@ -166,7 +168,7 @@ impl Adapter for Omp {
         if let Some(saved) = &mut self.saved_outcome {
             saved.retry(self.session_id.as_deref(), now);
         }
-        self.history_wake(now)
+        self.history_wake(now).or_else(|| self.earlier_page(now))
     }
 
     fn command(&mut self, command: Command) -> Result<Step, String> {
@@ -358,7 +360,11 @@ impl Adapter for Omp {
                 return Err("File changes are served by the transcript cache".into()),
             Command::LoadLater => return Err("Newer history is served by the transcript cache".into()),
             Command::Seek { .. } => return Err("History positions are served by the transcript cache".into()),
-            Command::LoadEarlier => return Err("OMP history is loaded completely during connection.".into()),
+            Command::LoadEarlier => {
+                let earlier = self.earlier.as_mut().ok_or("OMP history is loaded completely during connection.")?;
+                earlier.wanted = Some(Instant::now());
+                step.events.push(Event::HistoryLoading(true));
+            }
             Command::SideQuestion(_) => return Err(crate::chat::SideQuestion::unavailable(crate::agent::Provider::Omp)),
             Command::RevisePlan { .. } => return Err(crate::chat::NO_PLAN.into()),
             Command::StopScheduled(_)
@@ -705,7 +711,7 @@ impl Adapter for Omp {
                             self.reader_abort_accepted = false;
                             self.legacy_pause = false;
                             self.ready = false;
-                            self.clear_history();
+                            self.clear_history(&mut step);
                             if let Some(saved) = &mut self.saved_outcome {
                                 saved.switch_session();
                             }
@@ -729,6 +735,7 @@ impl Adapter for Omp {
                             step.events.push(Event::Ready(false));
                         }
                         self.session_id = Some(id.into());
+                        self.session_file = data["sessionFile"].as_str().map(Into::into);
                         let streaming = data["isStreaming"].as_bool();
                         let compacting = data["isCompacting"].as_bool();
                         let idle = streaming == Some(false) && compacting == Some(false);
@@ -973,7 +980,7 @@ impl Adapter for Omp {
                         if data["cancelled"] != true {
                             self.ready = false;
                             step.events.push(Event::Ready(false));
-                            self.clear_history();
+                            self.clear_history(&mut step);
                             self.branch_request = None;
                             self.clear_children();
                             step.writes.push(self.request("get_state"));
@@ -998,6 +1005,11 @@ impl Adapter for Omp {
                             {
                                 *error = assistant_error_reason(message).map(str::to_owned);
                             }
+                            if self.compacted_at.is_none()
+                                && text(message, "role") == "compactionSummary"
+                            {
+                                self.compacted_at = message["timestamp"].as_i64();
+                            }
                             let key = self.messages.saved(message, &mut self.history_messages);
                             if let Some(saved) = &mut self.saved_outcome {
                                 saved.history_item(message, &key);
@@ -1017,11 +1029,18 @@ impl Adapter for Omp {
                             if self.history_recovery_deadline.take().is_some() {
                                 step.events.push(Event::HistoryRecovered);
                             }
+                            self.offer_earlier(&mut step);
                             if let Some(opening) = self.history_opening.take() {
+                                // Unless what was kept names the conversation,
+                                // the first message does, once it is read.
+                                let complete = self.earlier.is_none()
+                                    || opening.as_ref().is_some_and(|title| !title.provisional());
                                 if let Some(title) = opening {
                                     step.events.push(Event::OpeningTitle(title));
                                 }
-                                step.events.push(Event::OpeningHistoryComplete);
+                                if complete {
+                                    step.events.push(Event::OpeningHistoryComplete);
+                                }
                             }
                             let error = self.history_error.take().flatten();
                             if let (Some(saved), Some(session)) =

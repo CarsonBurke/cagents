@@ -18,6 +18,7 @@ use std::{
 
 mod adapter;
 mod deliveries;
+mod earlier;
 mod parse;
 use parse::*;
 pub(super) mod saved_outcome;
@@ -172,6 +173,10 @@ fn create_reading(
             approval_mode,
             expected_session: launch.session_id.clone(),
             saved_outcome: saved_outcome::SavedOutcome::for_launch(launch),
+            data_root: launch.recipe.environment.get("HOME").and_then(|home| {
+                let home = launch.recipe.working_directory.join(home);
+                crate::agent::omp_data_root(&launch.recipe, &home)
+            }),
             ..Omp::default()
         }),
     ))
@@ -265,6 +270,15 @@ struct Omp {
     /// The opening found while replaying OMP's oldest-first history. A
     /// missing outer option means a page could not establish coverage.
     history_opening: Option<Option<chat::OpeningTitle>>,
+    /// Where the launch has OMP keep its data.
+    data_root: Option<std::path::PathBuf>,
+    /// Where OMP last said it keeps this conversation.
+    session_file: Option<std::path::PathBuf>,
+    /// When the compaction was made whose summary the history being loaded
+    /// starts from.
+    compacted_at: Option<i64>,
+    /// What came before that compaction, until all of it is read.
+    earlier: Option<earlier::Earlier>,
     requests: HashMap<String, Request>,
     chunks: chunks::Reader,
     calls: HashMap<String, Call>,
@@ -1608,6 +1622,8 @@ impl Omp {
             self.history_error = Some(None);
             self.history_opening = Some(None);
             self.history_messages = MessageOccurrences::default();
+            self.compacted_at = None;
+            self.earlier = None;
             if let Some(saved) = &mut self.saved_outcome {
                 saved.begin_history();
             }
@@ -1624,13 +1640,21 @@ impl Omp {
         request
     }
 
-    fn clear_history(&mut self) {
+    fn clear_history(&mut self, step: &mut Step) {
         self.history_request = None;
         self.history_retry = None;
         self.history_recovery_deadline = None;
         self.history_error = None;
         self.history_opening = None;
         self.history_messages = MessageOccurrences::default();
+        self.compacted_at = None;
+        if self
+            .earlier
+            .take()
+            .is_some_and(|earlier| earlier.wanted.is_some())
+        {
+            step.events.push(Event::HistoryLoading(false));
+        }
         if let Some(saved) = &mut self.saved_outcome {
             saved.clear_history();
         }
@@ -1688,6 +1712,83 @@ impl Omp {
         }
         Some(Step {
             writes: vec![self.request("get_state")],
+            ..Step::default()
+        })
+    }
+
+    /// Offers what came before the compaction the loaded history starts from,
+    /// when OMP's session file has it.
+    fn offer_earlier(&mut self, step: &mut Step) {
+        if let Some(compacted) = self.compacted_at.take()
+            && let Some(path) = &self.session_file
+            && let Some(session) = &self.session_id
+            && let Some(earlier) =
+                earlier::Earlier::open(path, session, compacted, self.data_root.as_deref())
+        {
+            self.earlier = Some(earlier);
+            step.events.push(Event::History {
+                items: Vec::new(),
+                has_earlier: true,
+                unfetched: None,
+            });
+        }
+    }
+
+    /// Reads on toward the page someone waits for.
+    fn earlier_page(&mut self, now: Instant) -> Option<Step> {
+        let earlier = self.earlier.as_mut()?;
+        earlier.wanted.take_if(|at| *at <= now)?;
+        let has_earlier = match earlier.read(&self.messages) {
+            Ok(Some(has_earlier)) => has_earlier,
+            Ok(None) => {
+                earlier.wanted = Some(now);
+                return None;
+            }
+            Err(message) => {
+                return Some(Step {
+                    events: vec![Event::HistoryLoading(false), Event::HistoryError(message)],
+                    ..Step::default()
+                });
+            }
+        };
+        let messages = earlier.take_page();
+        // An old page's calls must not push out those still running.
+        let calls = std::mem::take(&mut self.calls);
+        let call_order = std::mem::take(&mut self.call_order);
+        let mut items: Vec<Item> = Vec::new();
+        let mut rows = HashMap::new();
+        for (message, key) in &messages {
+            for item in self.message_items(message, key) {
+                // A call's result takes the place of the call.
+                let row = *rows.entry(item.id.clone()).or_insert(items.len());
+                if row == items.len() {
+                    items.push(item);
+                } else {
+                    items[row] = item;
+                }
+            }
+        }
+        self.calls = calls;
+        self.call_order = call_order;
+        items.iter_mut().for_each(earlier::settle);
+        if !has_earlier {
+            self.earlier = None;
+        } else if items.is_empty() {
+            // Nothing in it is for the reader, who still waits for a page.
+            if let Some(earlier) = &mut self.earlier {
+                earlier.wanted = Some(now);
+            }
+            return None;
+        }
+        Some(Step {
+            events: vec![
+                Event::History {
+                    items,
+                    has_earlier,
+                    unfetched: None,
+                },
+                Event::HistoryLoading(false),
+            ],
             ..Step::default()
         })
     }

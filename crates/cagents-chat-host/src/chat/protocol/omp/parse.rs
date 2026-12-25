@@ -742,6 +742,17 @@ impl MessageOccurrences {
         *occurrence
     }
 
+    /// The key of the next `message`, which tool results go without.
+    pub(super) fn next_key(&mut self, message: &Value) -> String {
+        let role = text(message, "role");
+        if role == "toolResult" {
+            return String::new();
+        }
+        let timestamp = message["timestamp"].as_u64();
+        let occurrence = self.advance(role, timestamp);
+        Self::key(role, timestamp, occurrence)
+    }
+
     fn key(role: &str, timestamp: Option<u64>, occurrence: usize) -> String {
         let timestamp = timestamp.map_or_else(|| "missing".into(), |value| value.to_string());
         if occurrence == 1 {
@@ -770,6 +781,14 @@ impl ActiveMessage {
 }
 
 impl MessageKeys {
+    /// Whether a message of `message`'s role and time has been given a key.
+    pub(super) fn holds(&self, message: &Value) -> bool {
+        self.occurrences
+            .0
+            .get(text(message, "role"))
+            .is_some_and(|times| times.contains_key(&message["timestamp"].as_u64()))
+    }
+
     pub(super) fn saved(&mut self, message: &Value, history: &mut MessageOccurrences) -> String {
         let role = text(message, "role");
         if role == "toolResult" {
