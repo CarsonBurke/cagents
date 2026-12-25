@@ -1664,7 +1664,7 @@ mod tests {
         #[derive(Clone, Debug)]
         enum Step {
             Press,
-            Edit(text_editor::Action),
+            Edit,
         }
 
         let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
@@ -1676,7 +1676,7 @@ mod tests {
         let build = |enabled: bool| -> Element<'_, Step> {
             let mut editor = TextEditor::new("Message", &content).id(editor_id.clone());
             if enabled {
-                editor = editor.on_action(Step::Edit);
+                editor = editor.on_action(|_| Step::Edit);
             } else {
                 editor = editor.read_only();
             }
