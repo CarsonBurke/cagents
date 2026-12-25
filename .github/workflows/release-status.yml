@@ -182,4 +182,13 @@ jobs:
       - name: Check it again and replace the published one
         env:
           GH_TOKEN: ${{ github.token }}
-        run: scripts/release-status publish "$RUNNER_TEMP/status/cagents-update-status.json" --yes
+          RESTORE: ${{ inputs.restore }}
+        run: |
+          arguments=()
+          [[ -z $RESTORE ]] || arguments+=("--restore=$RESTORE")
+          scripts/release-status publish "$RUNNER_TEMP/status/cagents-update-status.json" "${arguments[@]}" --yes
+      # It is better published for some than for none, but somebody has to see that.
+      - name: Require that every release accepts what is published
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: scripts/release-status check

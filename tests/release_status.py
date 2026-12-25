@@ -14,7 +14,7 @@ import sys
 import tempfile
 import textwrap
 import unittest
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -104,6 +104,12 @@ fields = dict(options[at + 1].split("=", 1) for at, option in enumerate(options)
 if (fixture / "fails").exists() and (fixture / "fails").read_text() in f"{method} {path}":
     refuse("HTTP 502: Bad Gateway")
 if path == "releases?per_page=100":
+    if (fixture / "answered").exists() and (fixture / "gh.log").read_text().count(path) > 1:
+        # Somebody else publishes this while a person reads what they are asked.
+        entry = next(entry for entry in state["releases"] if entry["tag_name"] == "update-status")
+        entry["assets"].clear()
+        add_asset(entry, "cagents-update-status.json", (fixture / "answered").read_bytes())
+        save()
     assert options == ["--paginate", "--slurp"], options
     # Two pages, to see that both are read.
     answer([state["releases"][:1], state["releases"][1:]])
@@ -486,6 +492,7 @@ class ReleaseStatus(unittest.TestCase):
     def test_a_lost_status_is_not_taken_for_none(self):
         self.publish("--withdraw", "0.2.20", "--reason", "It hangs.")
         stale = self.by_hand(self.text(OLD, 1))
+        earlier = self.by_hand(self.text(status.stamp(status.now() - timedelta(hours=2)), 1))
         self.load()
         entry = next(entry for entry in self.state["releases"] if entry["tag_name"] == "update-status")
         kept, releases = entry["assets"][:], self.state["releases"][:]
@@ -506,6 +513,7 @@ class ReleaseStatus(unittest.TestCase):
                 # Builds may know a newer one than anything that somebody still has.
                 self.refuses("so only the first status of a new turn", "publish", stale, "--yes")
                 self.refuses("so only the first status of a new turn", "publish", self.by_hand(self.text(self.turn(), 2)), "--yes")
+                self.refuses("so only the first status of a new turn", "publish", earlier, "--yes")
                 self.refuses("no published status to keep", "make", "--new-turn", "--keep", "0.2.20", "--output", refused)
                 self.state["releases"][:] = releases
         entry["assets"].clear()
@@ -605,7 +613,8 @@ class ReleaseStatus(unittest.TestCase):
                      "--output", refused)
         signed = self.signed(document, "recovery")
         self.assertIn("begins a turn", shown)
-        self.assertNotIn("stays in its turn", self.works("publish", signed, "--yes"))
+        self.refuses("which this would end", "publish", signed, "--yes")
+        self.assertNotIn("stays in its turn", self.works("publish", signed, "--restore", "0.2.22", "--yes"))
         # From now on nothing of the old turn counts, whatever its number.
         for number in (1, 2, status.MAX_NUMBER):
             self.refuses("does not follow the published", "publish",
@@ -620,9 +629,9 @@ class ReleaseStatus(unittest.TestCase):
         refused = self.root / "refused.json"
         document = json.loads(self.text(OLD, 50, "0.2.20"))
         for said, text, fields in (
-            ("the status has unknown fields: more", json.dumps(document | {"more": 1}), {}),
+            (r"the status has unknown fields: '\n::error::\x1b'", json.dumps(document | {"\n::error::\x1b": 1}), {}),
             ("the status lacks turn", json.dumps({name: document[name] for name in document if name != "turn"}), {}),
-            ("the file has unknown fields: more", json.dumps(document), {"more": 1}),
+            ("the file has unknown fields: 'more'", json.dumps(document), {"more": 1}),
             ("only a release key can ask computers to go back from a version (0.2.20)",
              json.dumps(document | {"withdrawn": [document["withdrawn"][0] | {"go_back": True}]}), {"key": known}),
         ):
@@ -636,6 +645,43 @@ class ReleaseStatus(unittest.TestCase):
                 self.make("--new-turn", "--restore", "0.2.20")
         self.works("publish", self.signed(self.make("--new-turn", "--withdraw", "0.2.20", "--reason", "It hangs.")), "--yes")
         self.assertEqual(self.document()["number"], 1)
+
+    def test_the_first_of_a_turn_ends_nothing_that_was_taken_back_since_it_was_made(self):
+        go_back = {"version": "0.2.20", "reason": "It hangs.", "go_back": True}
+        self.put(self.by_hand(self.text(OLD, 5, go_back)))
+        first = self.signed(self.make("--new-turn"))
+        turn = json.loads(json.loads(first.read_text())["signed"])["turn"]
+        for entry, said in (
+            ("0.2.22", f"takes back 0.2.22 on {LINUX} and {MAC}, which this would end"),
+            ({"version": "0.2.22", "reason": "It hangs.", "targets": [MAC]}, f"takes back 0.2.22 on {MAC}, which"),
+        ):
+            with self.subTest(entry=entry):
+                since = self.by_hand(self.text(OLD, 6, go_back, entry))
+                self.put(since)
+                done = self.refuses(f"the published status {OLD}.6 {said}", "publish", first, "--yes")
+                self.assertIn("or publish it with --restore 0.2.22\n", done.stderr)
+                self.assertEqual(self.served(), json.loads(since.read_text()))
+        # Fewer platforms, or no word to go back any more, are less too.
+        self.put(self.by_hand(self.text(OLD, 6, "0.2.22")))
+        partly = self.by_hand(self.text(turn, 1, {"version": "0.2.22", "reason": "It hangs.", "targets": [LINUX]}))
+        self.refuses(f"takes back 0.2.22 on {MAC}, which", "publish", partly, "--yes")
+        self.put(self.by_hand(self.text(OLD, 6, go_back)))
+        without = self.by_hand(self.text(turn, 1, "0.2.20"))
+        self.refuses("asks computers to go back from 0.2.20, which", "publish", without, "--restore", "0.2.22", "--yes")
+        self.works("publish", without, "--restore", "0.2.20", "--yes")
+
+    def test_what_is_published_is_what_the_person_was_shown(self):
+        self.put(self.by_hand(self.text(OLD, 5)))
+        first = self.signed(self.make("--new-turn"))
+        turn = json.loads(json.loads(first.read_text())["signed"])["turn"]
+        for since, said in ((self.text(OLD, 6, "0.2.22"), "takes back 0.2.22"),
+                            (self.text(OLD, 6, candidate="0.2.22"), "another status was published meanwhile")):
+            with self.subTest(said=said):
+                self.put(self.by_hand(self.text(OLD, 5)))
+                shutil.copy(self.by_hand(since), self.root / "answered")
+                (self.root / "gh.log").unlink()
+                self.refuses(said, "publish", first, stdin=f"{turn}.1\n")
+                self.assertEqual(self.served()["signed"], since)
 
     # The status key
 
@@ -711,7 +757,7 @@ class ReleaseStatus(unittest.TestCase):
             (f"{statement}a signature does not match", good | {"signed": good["signed"].replace(str(OLD), "202006010001")}),
             (f"{statement}its turn is not a whole number from 1", self.statement(0)),
             (f"{statement}it is not of cagents in schema 1", self.statement(OLD, schema=2)),
-            (f"{statement}it has unknown fields: until", self.statement(OLD, until="2021")),
+            (f"{statement}it has unknown fields: 'until'", self.statement(OLD, until="2021")),
             (f"{statement}its key is more than", self.statement(OLD, line=f"{self.public('status')} me")),
             (f"{statement}signed and signatures are not both strings", {}),
         ):
@@ -760,16 +806,35 @@ class ReleaseStatus(unittest.TestCase):
         # Nor would builds hear it any more from a status that carries it on.
         self.refuses(said, "make", "--status-key", "--candidate", "0.2.22", "--output", refused)
 
+    def test_a_release_key_does_not_take_over_a_status_keys_word_to_go_back(self):
+        known = self.delegated(OLD)
+        thief = self.text(OLD, 3, {"version": "0.2.20", "reason": "It hangs.", "go_back": True, "targets": [MAC]}, "0.2.22")
+        self.put(self.by_hand(thief, "status", key=known))
+        document = self.new(".json")
+        shown = self.works("make", "--new-turn", "--keep", "0.2.20", "--restore", "0.2.22", "--output", document)
+        self.assertIn('-      "go_back": true,', shown)
+        self.assertEqual(json.loads(document.read_text())["withdrawn"],
+                         [{"version": "0.2.20", "reason": "It hangs.", "targets": [MAC]}])
+        # Nobody has to say that it ends what never counted.
+        self.works("publish", self.signed(document), "--restore", "0.2.22", "--yes")
+        self.assertNotIn("go_back", self.served()["signed"])
+
     def test_a_new_status_key_takes_over_nothing_by_itself(self):
         old = self.delegated(OLDER)
         self.put(self.by_hand(self.text(OLDER, 3, "0.2.20"), "status", key=old))
         self.delegated(OLD, "another")
         refused = self.root / "refused.json"
-        self.refuses("with --keep or --restore: 0.2.20", "make", "--status-key", "--output", refused)
+        done = self.refuses("with --keep or --restore: 0.2.20", "make", "--status-key", "--output", refused)
+        self.assertIn("do that by hand: make --status-key --keep all, signed with a release key", done.stderr)
+        # A new turn would end that of the new key before it began.
+        done = self.refuses("--keep all", "make", "--new-turn", "--output", refused)
+        self.assertIn(f"This ends turn {OLD} of the status key too", done.stdout)
+        self.assertIn("compare this one with the summaries of earlier runs", done.stdout)
         self.refuses("it is signed by another key than its statement names", "sign",
                      self.make("--latest", "0.2.21"), "--key", self.keys / "status", "--output", refused)
-        self.works("publish", self.signed(self.make("--status-key", "--keep", "0.2.20"), "another"), "--yes")
-        self.assertEqual((self.document()["turn"], self.document()["number"]), (OLD, 1))
+        self.works("publish", self.signed(self.make("--status-key", "--keep", "all")), "--yes")
+        self.works("publish", self.signed(self.make("--status-key", "--candidate", "0.2.22"), "another"), "--yes")
+        self.assertEqual((self.document()["turn"], self.document()["number"]), (OLD, 2))
 
     def test_when_a_release_key_is_replaced_the_statement_is_signed_again(self):
         self.delegated(OLD, signer="actions")
@@ -827,8 +892,8 @@ class ReleaseStatus(unittest.TestCase):
         self.refuses("at most 4 signatures", "sign", document, "--output", output, *key * 5)
         good = json.loads(document.read_text())
         for said, changed in (
-            ("the status has unknown fields: withdraw", {"withdraw": []}),
-            ("a withdrawn version has unknown fields: goback",
+            ("the status has unknown fields: 'withdraw'", {"withdraw": []}),
+            ("a withdrawn version has unknown fields: 'goback'",
              {"withdrawn": [{"version": "0.2.20", "reason": "It hangs.", "goback": True}]}),
             ("reason", {"withdrawn": [{"version": "0.2.20"}]}),
             ("0.2.20 are not among", {"withdrawn": [{"version": "0.2.20", "reason": "It hangs.", "targets": []}]}),
@@ -868,7 +933,7 @@ class ReleaseStatus(unittest.TestCase):
             ("a signature is malformed", self.by_hand(text, signatures=f"{status.BEGIN}\nAAAA\n{status.END}")),
             ("there are more than 4 signatures",
              self.by_hand(text, signatures=self.signature(text.encode(), "actions").decode() * 5)),
-            ("the file has unknown fields: note", self.by_hand(text, note="")),
+            ("the file has unknown fields: 'note'", self.by_hand(text, note="")),
             ("it is larger than 262144 bytes", self.by_hand(text, signatures=" " * status.LIMIT)),
         ):
             with self.subTest(said=said):
@@ -1147,6 +1212,28 @@ class ReleaseStatus(unittest.TestCase):
         other, _, _ = run(**given | {"REASON": "It hangs."}, APPROVED=sha256)
         self.assertEqual(other.returncode, 1)
         self.assertIn(f"The approved document has SHA-256 {sha256}", other.stdout)
+
+    def test_the_workflow_ends_only_what_it_was_told_to_and_shows_who_misses_it(self):
+        known = self.delegated(OLD)
+        steps = workflow().split("- name: Check it again and replace the published one\n")[1]
+        self.assertIn("          RESTORE: ${{ inputs.restore }}\n", steps)
+        script, check = steps.split("        run: |\n")[1].split("      #")[0], steps.split("        run: ")[-1]
+        self.assertEqual(check, "scripts/release-status check\n")
+        (self.root / "status").mkdir()
+
+        def run(script, restore=""):
+            return subprocess.run(["bash", "-e", "-c", textwrap.dedent(script)], cwd=self.root / "repo", text=True, capture_output=True,
+                                  env={"PATH": f"{self.root / 'bin'}:/usr/bin:/bin", "HOME": str(self.root), "FIXTURE": str(self.root),
+                                       "RUNNER_TEMP": str(self.root), "RESTORE": restore})
+
+        self.put(self.by_hand(self.text(OLDER, 5, "0.2.20")))
+        shutil.copy(self.by_hand(self.text(OLD, 1), "status", key=known), self.root / "status" / status.STATUS)
+        self.assertIn("publish it with --restore 0.2.20", run(script).stderr)
+        done = run(script, "0.2.20")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(run(check).returncode, 0)
+        (self.root / "trusted.json").write_text(json.dumps({"0.2.21": self.public("actions")}))
+        self.assertIn("0.2.21 would not accept it", run(check).stderr)
 
 
 if __name__ == "__main__":

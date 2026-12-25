@@ -274,7 +274,7 @@ def require_fields(value: object, required: set[str], optional: set[str], where:
     if not isinstance(value, dict):
         raise Refused(f"{where} is not a JSON object")
     if unknown := sorted(value.keys() - required - optional):
-        raise Refused(f"{where} has unknown fields: {', '.join(unknown)}")
+        raise Refused(f"{where} has unknown fields: {', '.join(map(ascii, unknown))}")
     if missing := sorted(required - value.keys()):
         raise Refused(f"{where} lacks {', '.join(missing)}")
 
@@ -667,8 +667,13 @@ def carried_on(arguments: argparse.Namespace, before: Published, document: dict)
               f"{glimpse(before.raw) if before.strange else before.status.text}")
         raise Refused("say of each version that the published status takes back whether that still counts, with --keep or "
                       + (f"--restore: {' '.join(map(ascii, left))}" if before.strange else
-                         f"--restore: {' '.join(left)}. Or keep all it says: --keep all"))
-    document["withdrawn"] = [entries[version] for version in dict.fromkeys(keep)]
+                         f"--restore: {' '.join(left)}. Or keep all it says: --keep all")
+                      + ("" if before.strange or not arguments.status_key else
+                         ". The workflow has no --keep, so do that by hand: make --status-key --keep all, signed with a release "
+                         "key. The workflow goes on from there"))
+    # Builds pass over go_back from a status key, and a release key may be about to sign this.
+    document["withdrawn"] = [{name: value for name, value in entries[version].items()
+                              if name != "go_back" or before.status.statement is None} for version in dict.fromkeys(keep)]
     return document
 
 
@@ -693,6 +698,12 @@ def next_status(arguments: argparse.Namespace, before: Published | None, lost: U
     if before is None or turn > before.status.document["turn"]:
         document = {"product": PRODUCT, "schema": SCHEMA, "turn": turn, "number": 1, "withdrawn": []}
         print(f"Status {label(document)} begins a turn.")
+        if arguments.new_turn and turns:
+            print("If a status key leaked, the published status may lack what the thief left out: compare this one with the "
+                  "summaries of earlier runs of the workflow.")
+            if before is None or max(turns) >= before.status.document["turn"]:
+                print(f"This ends turn {max(turns)} of the status key too, and the workflow then needs a new key. If that key "
+                      "did not leak and a status is published, use --status-key instead of --new-turn.")
         if before is not None:
             return carried_on(arguments, before, document)
         if lost is not None:
@@ -935,10 +946,34 @@ def require_newer(document: dict, before: Published | None, lost: Unreadable | N
         if (document["turn"], document["number"]) != (published["turn"], published["number"] + 1) \
                 and not (document["turn"] > published["turn"] and document["number"] == 1):
             raise Refused(f"status {label(document)} does not follow the published {label(published)}; make it again")
-    elif document["number"] != 1 or lost is not None and document["turn"] < stamp(now() - timedelta(days=1)):
+    elif document["number"] != 1 or lost is not None and document["turn"] < stamp(now() - timedelta(hours=1)):
         # Installed builds may know a newer one of that turn, which nobody can see any more.
-        raise Refused(f"{lost or 'no status is published'}, so only the first status of a new turn can take its place; "
-                      "make one with --new-turn")
+        raise Refused(f"{lost or 'no status is published'}, so only the first status of a new turn can take its place, "
+                      "within an hour; make one with --new-turn")
+
+
+def require_kept(document: dict, before: Published | None, ended: list[str]) -> None:
+    """Refuse the first DOCUMENT of a turn if it takes back less than BEFORE, which may be newer than what it was made
+    from, except for the versions ENDED. Within a turn the number tells."""
+    if before is None or document["turn"] == before.status.document["turn"]:
+        return
+    kept = {entry["version"]: entry for entry in document["withdrawn"]}
+    less = {}
+    for entry in before.status.document["withdrawn"]:
+        version, new = entry["version"], kept.get(entry["version"])
+        if version in ended:
+            continue
+        name = ascii(version) if before.strange else version
+        old = entry["targets"] if isinstance(entry.get("targets"), list) else PLATFORMS
+        gone = [target for target in PLATFORMS if target in old and (new is None or target not in new.get("targets", PLATFORMS))]
+        if gone:
+            less[name] = f"takes back {name} on {' and '.join(gone)}"
+        # Builds pass over that word of a status key.
+        elif new is not None and entry.get("go_back") and not new.get("go_back") and before.status.statement is None:
+            less[name] = f"asks computers to go back from {name}"
+    if less:
+        raise Refused(f"the published status {label(before.status.document)} {', '.join(less.values())}, which this would end. "
+                      f"Make it again from that one, or publish it with {' '.join(f'--restore {name}' for name in less)}")
 
 
 def publish(arguments: argparse.Namespace) -> None:
@@ -956,6 +991,7 @@ def publish(arguments: argparse.Namespace) -> None:
             lost = error
         if before is None or before.raw != raw:
             require_newer(document, before, lost)
+            require_kept(document, before, arguments.restore)
             require_true(document, before, listing, latest)
         return latest, entry, before, lost, listing
 
@@ -983,7 +1019,10 @@ def publish(arguments: argparse.Namespace) -> None:
             if answer != label(document):
                 raise Refused("not published")
             # That may have taken a while.
+            shown = before
             latest, entry, before, _, _ = compare()
+            if (before and before.raw) != (shown and shown.raw):
+                raise Refused("another status was published meanwhile, so this changes something else than it said; run this again")
     if before is not None and before.asset["name"] == UPLOADING:
         # An earlier run stopped just before this.
         rename_asset(before.asset)
@@ -1049,6 +1088,7 @@ def main() -> int:
     check_parser.add_argument("status", type=Path, nargs="?")
     publish_parser = commands.add_parser("publish")
     publish_parser.add_argument("status", type=Path)
+    publish_parser.add_argument("--restore", metavar="VERSION", action="append", default=[])
     publish_parser.add_argument("--yes", action="store_true")
     arguments = parser.parse_args()
     if arguments.command == "make":
