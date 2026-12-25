@@ -2,6 +2,15 @@ use std::os::unix::fs::symlink;
 
 use tempfile::tempdir;
 
+/// Stands in for a running UI from before window leases, which held the
+/// application lock exclusively for as long as it ran.
+fn legacy_ui_lease(runtime: &Path) -> io::Result<OwnedLock> {
+    owned_lock(
+        &runtime.join(APPLICATION_LOCK_FILE),
+        libc::LOCK_EX | libc::LOCK_NB,
+    )
+}
+
 /// A process that holds a lease file's lock owns it; once it lets go of
 /// the lock it does not, though it keeps the file open, and a process
 /// that never opened the file never does. The processes are this test
@@ -1478,7 +1487,7 @@ fn a_starting_window_waits_out_a_peer_probe_for_legacy_owners() {
     share_application_lock_within(runtime.path(), Duration::from_secs(10)).unwrap();
     release.join().unwrap();
     // A legacy UI's exclusive lease outlasts that allowance.
-    let legacy = ApplicationLease::acquire_in(runtime.path()).unwrap();
+    let legacy = legacy_ui_lease(runtime.path()).unwrap();
     let Err(refused) = WindowLease::acquire_in(runtime.path(), false, None) else {
         panic!("a window opened beside a legacy UI");
     };
@@ -1496,7 +1505,7 @@ fn a_starting_window_waits_out_a_peer_probe_for_legacy_owners() {
 #[test]
 fn a_check_for_windows_refuses_a_legacy_ui_once_its_lock_outlasts_a_probe() {
     let runtime = tempfile::tempdir().unwrap();
-    let legacy = ApplicationLease::acquire_in(runtime.path()).unwrap();
+    let legacy = legacy_ui_lease(runtime.path()).unwrap();
     let started = std::time::Instant::now();
     let Err(refused) =
         verified_windows_within(runtime.path(), Path::new("/proc"), UNLEASED_OWNER_PATIENCE)
@@ -1565,7 +1574,7 @@ fn recovery_rejects_unknown_legacy_ownership_and_pending_handoff() {
         assert_eq!(refused.kind(), io::ErrorKind::WouldBlock);
         refused.to_string()
     };
-    let legacy = ApplicationLease::acquire_in(runtime.path()).unwrap();
+    let legacy = legacy_ui_lease(runtime.path()).unwrap();
     assert_eq!(
         refusal(),
         "an older cagents window is running; close it and try again"
@@ -1893,7 +1902,7 @@ fn window_leases_allow_multiple_slots_and_reuse_only_closed_slots() {
     assert!(WindowLease::acquire_in(runtime.path(), false, Some("window-2")).is_err());
     let (third, name) = WindowLease::acquire_in(runtime.path(), true, None).unwrap();
     assert_eq!(name, "window-3");
-    assert!(ApplicationLease::acquire_in(runtime.path()).is_err());
+    assert!(legacy_ui_lease(runtime.path()).is_err());
     // Duplicate descriptions model a child between fork and exec.
     let _inherited_slot = second._slot.try_clone().unwrap();
     let _inherited_legacy_fence = second._legacy_fence.try_clone().unwrap();
@@ -1903,7 +1912,7 @@ fn window_leases_allow_multiple_slots_and_reuse_only_closed_slots() {
     drop(primary);
     drop(third);
     drop(reopened);
-    assert!(ApplicationLease::acquire_in(runtime.path()).is_ok());
+    assert!(legacy_ui_lease(runtime.path()).is_ok());
 }
 
 #[test]
@@ -1931,7 +1940,7 @@ fn update_launch_fence_blocks_new_windows_and_retains_old_version_fence() {
     };
     assert!(WindowLease::acquire_in(runtime.path(), true, None).is_err());
     drop(guard);
-    let older = ApplicationLease::acquire_in(runtime.path()).unwrap();
+    let older = legacy_ui_lease(runtime.path()).unwrap();
     assert!(WindowLease::acquire_in(runtime.path(), true, None).is_err());
     drop(older);
     assert!(WindowLease::acquire_in(runtime.path(), true, None).is_ok());
@@ -2160,30 +2169,6 @@ fn relaunch_closed_windows_cancels_open_prepared_windows_and_preserves_their_lea
         "the cancelled update retained the launch fence"
     );
     drop(leases);
-}
-
-#[test]
-fn one_process_lease_guards_the_shared_session_store() {
-    let runtime = tempdir().unwrap();
-    let first = ApplicationLease::acquire_in(runtime.path()).unwrap();
-
-    assert!(matches!(
-        ApplicationLease::acquire_in(runtime.path()),
-        Err(ApplicationLeaseError::AlreadyRunning)
-    ));
-
-    drop(first);
-    ApplicationLease::acquire_in(runtime.path()).unwrap();
-}
-
-#[test]
-fn application_lease_rejects_a_symlinked_lock() {
-    let runtime = tempdir().unwrap();
-    let target = runtime.path().join("target");
-    File::create(&target).unwrap();
-    symlink(&target, runtime.path().join(APPLICATION_LOCK_FILE)).unwrap();
-
-    assert!(ApplicationLease::acquire_in(runtime.path()).is_err());
 }
 
 #[cfg(target_os = "linux")]
