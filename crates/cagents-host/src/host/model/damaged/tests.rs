@@ -219,7 +219,13 @@ fn a_service_starts_after_a_page_of_any_table_is_damaged() {
         let path = damaged_copy(&saved, page, directory.path());
         let bytes = std::fs::read(&path).unwrap();
         let mut registry = start(&path, &table);
-        let report = damaged_database::take_report(&path).unwrap();
+        let report = damaged_database::take_report(&path);
+        if table == "last_opened" {
+            // Nothing the person had is lost with it.
+            assert_eq!(report, None);
+            continue;
+        }
+        let report = report.unwrap_or_else(|| panic!("{table} was replaced unsaid"));
         assert_eq!(std::fs::read(&report.kept).unwrap(), bytes, "{table}");
         assert_ne!(identity(&path), before, "{table}");
 

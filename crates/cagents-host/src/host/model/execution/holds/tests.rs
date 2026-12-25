@@ -1,7 +1,7 @@
 use super::super::tests::{agent_in_a_turn, fixture};
 use super::*;
 use crate::{
-    agent_execution::{Accepted, Destination, Origin, State, Submit},
+    agent_execution::{AcceptanceError, Accepted, Destination, Origin, State, Submit},
     chat::waiting_work::For,
     host::model::{ADDITIONS_SCHEMA, Registry, SCHEMA_VERSION, schema},
 };
@@ -123,8 +123,16 @@ fn a_marked_run_under_way_still_takes_its_slot() {
     registry.use_concurrency(crate::agent_execution::concurrency::Setting::fixed(1));
     let (running, _session) = agent_in_a_turn(&mut registry, &request);
     hold(&registry, running.agent.id);
-    let next = accept(&mut registry, &request, request.destination.clone(), "next");
-    assert!(registry.agent_run_waits_for_slot(next.run.id).unwrap());
+    let next = Submit {
+        idempotency_key: "next".into(),
+        ..request
+    };
+    let AcceptanceError::LimitReached(refusal) =
+        registry.submit_agent(&Origin::User, &next, 1).unwrap_err()
+    else {
+        panic!("there is no room beside it");
+    };
+    assert_eq!(refusal.holders[0].agent, running.agent.id);
 }
 
 #[test]
