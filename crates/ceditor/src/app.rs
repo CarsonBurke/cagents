@@ -1713,6 +1713,7 @@ fn create_new_file(path: &Path, text: &str) -> Result<(), String> {
 fn review_panel<'a>(
     review: &'a pull_request_review::State,
     modal_open: bool,
+    room: cagents_ui_kit::repository_widget::CommentRoom,
     chords: &cagents_ui_kit::shortcut_hints::EditorChords,
 ) -> Element<'a, pull_request_review::Action> {
     if !review.is_open() {
@@ -1723,7 +1724,7 @@ fn review_panel<'a>(
         design::horizontal_rule(),
         review.summary(modal_open),
         review.notice(modal_open),
-        review.file_list(modal_open, chords),
+        review.file_list(modal_open, room, chords),
     ];
     widget::column::with_children(rows)
         .spacing(0)
