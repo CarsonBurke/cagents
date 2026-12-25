@@ -13,6 +13,7 @@
 //! For a chord it also records where the keyboard was, since the sidebar or an
 //! inspector can have it while the workspace still has a focused pane: a
 //! [`sidebar`] and an [`inspector`] are marked as such where they are drawn.
+//! A sidebar row of another computer is known by its id.
 
 use std::{cell::Cell, rc::Rc, sync::LazyLock};
 
@@ -138,6 +139,8 @@ struct FindKeyboard {
     /// itself as a control first.
     focused: bool,
     place: KeyboardPlace,
+    /// Whether that control is another computer's row.
+    elsewhere: bool,
 }
 
 impl FindKeyboard {
@@ -169,11 +172,14 @@ impl Operation for FindKeyboard {
 
     fn focusable(
         &mut self,
-        _id: Option<&Id>,
+        id: Option<&Id>,
         _bounds: Rectangle,
         state: &mut dyn operation::Focusable,
     ) {
         self.focused = state.is_focused();
+        if self.focused {
+            self.elsewhere = id.is_some_and(crate::sidebar::is_elsewhere_row);
+        }
         if self.focused && self.within == Some(KeyboardPlace::InspectorField) {
             self.place = KeyboardPlace::InspectorControl;
         }
@@ -245,6 +251,8 @@ struct Sample {
     composing: bool,
     /// Where the keyboard was at the latest press a shortcut may be on.
     keyboard: KeyboardPlace,
+    /// Whether another computer's row in the sidebar had it then.
+    elsewhere: bool,
     /// Where an overlay that let that press through had the keyboard, until
     /// the content beneath gets it.
     in_overlay: Option<KeyboardPlace>,
@@ -278,6 +286,7 @@ impl InputTrace {
                 sample.pressed = Some(Instant::now());
                 if may_be_shortcut(press) {
                     sample.keyboard = KeyboardPlace::Pane;
+                    sample.elsewhere = false;
                 }
             }
             // An input method may consume the keys it composes from, so its
@@ -326,10 +335,25 @@ impl InputTrace {
         }
     }
 
+    /// Whether another computer's row in the sidebar had the keyboard when
+    /// `event`, as in [`Self::keyboard`], arrived. What the row is about is
+    /// not this window's.
+    #[must_use]
+    pub fn on_elsewhere_row(&self, event: &keyboard::Event) -> bool {
+        may_be_shortcut(event) && self.0.get().elsewhere
+    }
+
     pub(crate) fn set_keyboard(&self, keyboard: KeyboardPlace) {
         self.0.set(Sample {
             keyboard,
             in_overlay: None,
+            ..self.0.get()
+        });
+    }
+
+    fn set_elsewhere(&self, elsewhere: bool) {
+        self.0.set(Sample {
+            elsewhere,
             ..self.0.get()
         });
     }
@@ -439,6 +463,8 @@ impl<Message> Widget<Message, Theme, Renderer> for Observed<'_, Message> {
             );
             let in_overlay = self.trace.0.get().in_overlay;
             self.trace.set_keyboard(in_overlay.unwrap_or(find.place));
+            self.trace
+                .set_elsewhere(in_overlay.is_none() && find.elsewhere);
         }
         self.content.as_widget_mut().update(
             &mut tree.children[0],
@@ -775,6 +801,66 @@ mod tests {
         // An overlay took this one.
         trace.record(&Event::Keyboard(chord.clone()));
         assert_eq!(trace.keyboard(&chord), KeyboardPlace::Pane);
+    }
+
+    /// A shortcut knows at once that another computer's row has the keyboard,
+    /// and the pane keeps the keys it had with any other row.
+    #[test]
+    fn a_chord_on_another_computers_row_is_known_with_the_press() {
+        use cosmic::iced::advanced::{clipboard, widget::operation::focusable::focus};
+        use cosmic::widget::{button, column};
+
+        let there =
+            crate::sidebar::elsewhere_channel_focus_id("studio", crate::model::ChannelId::new());
+        let own = Id::new("sidebar.channel");
+        let press = |id: &Id| button::text("Press").id(id.clone()).on_press(());
+        let trace = InputTrace::default();
+        let mut window = observe(
+            sidebar(column::with_children(vec![
+                press(&own).into(),
+                press(&there).into(),
+            ])),
+            &trace,
+        );
+        let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+        let viewport = Rectangle::with_size(Size::new(400.0, 400.0));
+        let mut tree = Tree::new(&window);
+        let node = window.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, viewport.size()),
+        );
+        let mut send = |id: &Id, event: &keyboard::Event| {
+            window.as_widget_mut().operate(
+                &mut tree,
+                Layout::new(&node),
+                &renderer,
+                &mut focus::<()>(id.clone()),
+            );
+            window.as_widget_mut().update(
+                &mut tree,
+                &Event::Keyboard(event.clone()),
+                Layout::new(&node),
+                mouse::Cursor::Unavailable,
+                &renderer,
+                &mut clipboard::Null,
+                &mut Shell::new(&mut Vec::new()),
+                &viewport,
+            );
+            (trace.on_elsewhere_row(event), trace.keyboard(event))
+        };
+        let chord = pressed("n", keyboard::Modifiers::CTRL);
+        let typed = pressed("n", keyboard::Modifiers::empty());
+        assert_eq!(send(&own, &chord), (false, KeyboardPlace::Pane));
+        assert_eq!(send(&there, &chord), (true, KeyboardPlace::Pane));
+        // What is typed next, wherever, leaves the chord where it was.
+        assert_eq!(send(&own, &typed), (false, KeyboardPlace::Pane));
+        assert!(trace.on_elsewhere_row(&chord));
+        assert_eq!(send(&own, &chord), (false, KeyboardPlace::Pane));
+        // An overlay took this one.
+        send(&there, &chord);
+        trace.record(&Event::Keyboard(chord.clone()));
+        assert!(!trace.on_elsewhere_row(&chord));
     }
 
     #[test]

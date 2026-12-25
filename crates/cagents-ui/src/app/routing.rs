@@ -359,7 +359,7 @@ pub(super) fn background_poll(message: &Message) -> bool {
             | Message::DeviceMirrorsListed(_)
             | Message::DeviceModelArrived(_)
             | Message::DeviceActivityArrived(_)
-    )
+    ) || matches!(message, Message::ElsewhereLinks(event) if event.is_background())
 }
 
 pub(super) fn user_message_blocked_during_update(message: &Message) -> bool {

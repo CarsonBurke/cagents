@@ -64,6 +64,9 @@ pub(in crate::app) fn sidebar_route(action: &SidebarAction) -> Option<SidebarRou
         | SidebarAction::RemoveUnavailableProject(_)
         | SidebarAction::OpenElsewhere { .. }
         | SidebarAction::ToggleElsewhere(_)
+        | SidebarAction::LinkElsewhere { .. }
+        | SidebarAction::SeparateElsewhere(_)
+        | SidebarAction::RefuseElsewhere(_)
         | SidebarAction::ToggleProjects
         | SidebarAction::SetProjectsCollapsed(_)
         | SidebarAction::ToggleProject(_)

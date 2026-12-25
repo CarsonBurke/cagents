@@ -473,6 +473,8 @@ pub(super) struct FilteredProject<'a> {
     /// Pane rows: the Attention list's, or every open pane's while the
     /// project's checkouts are hidden.
     pub(super) cards: Vec<&'a SidebarCard>,
+    /// Other computers' copies, listed under this one's rows.
+    pub(super) joined: Vec<elsewhere::ListedCopy<'a>>,
     pub(super) menus: ProjectMenus<'a>,
     pub(super) nav: &'a NavigationListState,
     pub(super) drawn_followed_card: Option<CardId>,
@@ -666,6 +668,7 @@ pub fn visible_selection_rows(
         nav,
         state.drawn_followed_card(),
         compact,
+        &elsewhere::Blocks::of(&model.elsewhere, &model.projects, nav, compact).kept(),
     ) {
         rows.push(SelectionRow::Project(project.project.id));
         if searching || !nav.collapsed_projects.contains(&project.project.id) {
@@ -728,12 +731,15 @@ pub(super) fn project_filter_query(nav: &NavigationListState, compact: bool) -> 
     }
 }
 
+/// The projects the search and the filter leave, and those in `kept`, whose
+/// header another computer's rows are under.
 pub(super) fn filtered_projects<'a>(
     projects: &'a [SidebarProject],
     menus: ProjectMenus<'a>,
     nav: &'a NavigationListState,
     drawn_followed_card: Option<CardId>,
     compact: bool,
+    kept: &BTreeSet<ProjectId>,
 ) -> Vec<FilteredProject<'a>> {
     let query = project_filter_query(nav, compact);
     let mut filtered: Vec<_> = projects
@@ -753,17 +759,21 @@ pub(super) fn filtered_projects<'a>(
             // cannot be read is exactly something needing attention, and
             // hiding it is the complaint this row exists to answer.
             if project.stand_in().is_some() {
-                return (project_matches || offers_request || !project.operations.is_empty())
-                    .then_some(FilteredProject {
-                        project,
-                        worktrees: Vec::new(),
-                        channels: Vec::new(),
-                        cards: Vec::new(),
-                        menus,
-                        nav,
-                        drawn_followed_card,
-                        name_edge: Default::default(),
-                    });
+                return (project_matches
+                    || offers_request
+                    || !project.operations.is_empty()
+                    || kept.contains(&project.id))
+                .then_some(FilteredProject {
+                    project,
+                    worktrees: Vec::new(),
+                    channels: Vec::new(),
+                    cards: Vec::new(),
+                    joined: Vec::new(),
+                    menus,
+                    nav,
+                    drawn_followed_card,
+                    name_edge: Default::default(),
+                });
             }
             let mut channels =
                 channels_in_display_order(project.channels.iter().filter(|channel| {
@@ -829,11 +839,13 @@ pub(super) fn filtered_projects<'a>(
                         || (project_matches && project.read_failure().is_some())
                 }
             };
-            (visible || !project.operations.is_empty()).then_some(FilteredProject {
+            let shown = visible || !project.operations.is_empty() || kept.contains(&project.id);
+            shown.then_some(FilteredProject {
                 project,
                 worktrees,
                 channels,
                 cards,
+                joined: Vec::new(),
                 menus,
                 nav,
                 drawn_followed_card,
@@ -1040,7 +1052,7 @@ pub(super) struct ListHold {
     /// The channel and worktree rows the compact rail drew.
     pub(super) rail: BTreeSet<SelectionRow>,
     /// The channels of other computers that the list showed.
-    pub(super) elsewhere: BTreeSet<ChannelId>,
+    pub(super) elsewhere: elsewhere::HeldChannels,
     /// Whether the list closed with its "Hide handled" control.
     pub(super) hide_read: bool,
 }
@@ -1055,6 +1067,7 @@ impl ListHold {
             nav,
             state.drawn_followed_card(),
             compact,
+            &BTreeSet::new(),
         );
         let mut hold = Self {
             in_progress: crate::interaction::hover_hold::Held::new(
@@ -1063,7 +1076,7 @@ impl ListHold {
                     .map(InProgressRow::row),
             ),
             hide_read: lists_kept_attention_rows(&projects),
-            elsewhere: elsewhere::listed_channels(&model.elsewhere, nav, compact).collect(),
+            elsewhere: elsewhere::listed_channels(&model.elsewhere, &model.projects, nav, compact),
             ..Self::default()
         };
         if compact {
@@ -1180,6 +1193,7 @@ pub fn pane_row_place(
         &state.nav,
         state.drawn_followed_card(),
         compact,
+        &BTreeSet::new(),
     )
     .iter()
     .find(|project| match row {
@@ -1483,8 +1497,11 @@ pub(super) fn toggle_membership<T: Ord>(set: &mut BTreeSet<T>, value: T) {
     }
 }
 
+/// What every [`stable_id`] begins with.
+pub(super) const ID_PREFIX: &str = "sidebar.";
+
 pub(super) fn stable_id(value: impl Into<String>) -> Id {
-    Id::new(format!("sidebar.{}", value.into()))
+    Id::new(format!("{ID_PREFIX}{}", value.into()))
 }
 
 /// The worktree's or folder's directory name, or its whole path when it has

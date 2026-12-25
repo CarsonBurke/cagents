@@ -57,8 +57,8 @@ fn a_row_is_its_computers_alone() {
         away: Some("Away.".into()),
         ..Shown::default()
     };
-    let studio = projects(&at("studio"), &model, &doing);
-    let local = projects(&at(LOCAL), &model, &away);
+    let studio = projects(&at("studio"), None, &model, &doing);
+    let local = projects(&at(LOCAL), None, &model, &away);
     let [studio] = studio.as_slice() else {
         panic!("one project")
     };
@@ -94,7 +94,7 @@ fn a_row_is_its_computers_alone() {
     // One its own window closed isn't listed here either.
     let mut closed = model;
     closed.closed_projects.push("/home/user/cagents".into());
-    assert!(projects(&at("studio"), &closed, &Shown::default()).is_empty());
+    assert!(projects(&at("studio"), None, &closed, &Shown::default()).is_empty());
 }
 
 /// While a computer's window opens, the row pressed last is where it goes,
@@ -217,7 +217,7 @@ fn a_request_that_arrives_under_the_pointer_keeps_its_row() {
         away: None,
     };
     let mut app = app();
-    let quiet = projects(&at("studio"), &model, &Shown::default());
+    let quiet = projects(&at("studio"), None, &model, &Shown::default());
     sidebar::SharedRevisioned::set(
         &mut app.sidebar_model.elsewhere,
         quiet.into_iter().map(Arc::new).collect(),

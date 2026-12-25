@@ -11,7 +11,7 @@ use std::{
 };
 
 use crate::{
-    device::DeviceEndpoint,
+    device::{DeviceEndpoint, DeviceId},
     instance::WindowAnswer,
     model::ChannelId,
     sidebar::{ElsewhereChannel, ElsewhereComputer, ElsewhereProject},
@@ -66,7 +66,7 @@ fn named(target: &str) -> &str {
 }
 
 /// [`named`], inside a sentence.
-fn mentioned(target: &str) -> &str {
+pub(super) fn mentioned(target: &str) -> &str {
     if target == LOCAL {
         "this computer"
     } else {
@@ -119,9 +119,11 @@ impl Shown {
     }
 }
 
-/// A device's projects in the order its own sidebar lists them.
+/// A device's projects in the order its own sidebar lists them. `link` is
+/// the ID they are linked by.
 fn projects(
     computer: &ElsewhereComputer,
+    link: Option<DeviceId>,
     model: &WorkspaceModel,
     shown: &Shown,
 ) -> Vec<ElsewhereProject> {
@@ -148,6 +150,8 @@ fn projects(
                 })
                 .collect(),
             away: shown.away.clone(),
+            link,
+            joined: None,
         })
         .collect()
 }
@@ -169,24 +173,34 @@ impl Cagents {
         let mut elsewhere = Vec::with_capacity(listed.len());
         if self.watches_devices() {
             for endpoint in self.device_mirrors.observed() {
-                let computer = computer(endpoint);
+                let (computer, link) = (computer(endpoint), self.link_id(endpoint));
                 let mut kept = listed
                     .iter()
                     .filter(|project| project.computer.target == computer.target)
                     .peekable();
                 let same = kept
                     .peek()
-                    .is_none_or(|project| project.computer == computer);
+                    .is_none_or(|project| project.computer == computer && project.link == link);
                 if !changed(endpoint) && same {
                     elsewhere.extend(kept.cloned());
                 } else if let Some(model) = self.device_registry(endpoint) {
                     let shown = self.shown_elsewhere(endpoint);
-                    elsewhere.extend(projects(&computer, model, &shown).into_iter().map(Arc::new));
+                    let mut projects = projects(&computer, link, model, &shown);
+                    // Each stays where it is listed until the links are looked
+                    // at again, which the pointer over the list puts off.
+                    for project in &mut projects {
+                        project.joined = listed
+                            .iter()
+                            .find(|before| before.link == link && before.key() == project.key())
+                            .and_then(|before| before.joined.clone());
+                    }
+                    elsewhere.extend(projects.into_iter().map(Arc::new));
                 }
             }
         }
         if **listed != elsewhere {
             sidebar::SharedRevisioned::set(&mut self.sidebar_model.elsewhere, elsewhere);
+            self.elsewhere_links.owed = true;
             self.follow_sidebar_list();
         }
     }
@@ -201,13 +215,15 @@ impl Cagents {
         let observed = self.device_mirrors.observed();
         // Learning whose daemon answered can show that two were one, or give
         // a computer the ID its rows go by.
-        let computers: Vec<_> = observed.iter().map(|&one| computer(one)).collect();
-        if self
-            .sidebar_model
-            .elsewhere
+        let computers: Vec<_> = observed
             .iter()
-            .any(|project| !computers.contains(&project.computer))
-        {
+            .map(|&one| (computer(one), self.link_id(one)))
+            .collect();
+        if self.sidebar_model.elsewhere.iter().any(|project| {
+            !computers
+                .iter()
+                .any(|(computer, link)| *computer == project.computer && *link == project.link)
+        }) {
             self.relist_elsewhere(|_| false);
         }
         let mut changed = Vec::new();
@@ -240,6 +256,12 @@ impl Cagents {
             elsewhere[index] = Arc::new(project);
         }
         self.follow_sidebar_list();
+    }
+
+    /// The ID `endpoint`'s projects are linked by, once this window's computer
+    /// has one too: a link names both.
+    fn link_id(&self, endpoint: DeviceEndpoint) -> Option<DeviceId> {
+        self.elsewhere_links.here.and_then(|_| endpoint.device_id())
     }
 
     fn shown_elsewhere(&self, endpoint: DeviceEndpoint) -> Shown {

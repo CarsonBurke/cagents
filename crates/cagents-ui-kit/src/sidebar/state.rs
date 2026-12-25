@@ -228,21 +228,30 @@ impl SidebarState {
         } else {
             Vec::new()
         };
-        let elsewhere: Vec<_> =
-            elsewhere::listed_channels(&model.elsewhere, &self.nav, compact).collect();
+        let elsewhere =
+            elsewhere::listed_channels(&model.elsewhere, &model.projects, &self.nav, compact);
         if let Some(hold) = self.nav.list_hold.get()
             && rows.iter().all(|row| hold.in_progress.contains(row))
             && rail.iter().all(|row| hold.rail.contains(row))
-            && elsewhere
-                .iter()
-                .all(|channel| hold.elsewhere.contains(channel))
+            && elsewhere.iter().all(|(target, channels)| {
+                hold.elsewhere
+                    .get(target)
+                    .is_some_and(|held| channels.iter().all(|channel| held.contains(channel)))
+            })
         {
             return;
         }
         if let Some(hold) = self.nav.list_hold.get_mut() {
             hold.in_progress.extend(rows);
             hold.rail.extend(rail);
-            hold.elsewhere.extend(elsewhere);
+            for (target, channels) in elsewhere {
+                let held = hold.elsewhere.entry(target).or_default();
+                for channel in channels {
+                    if !held.contains(&channel) {
+                        held.push(channel);
+                    }
+                }
+            }
         }
     }
 
@@ -252,7 +261,7 @@ impl SidebarState {
         self.nav
             .list_hold
             .get()
-            .is_some_and(|hold| hold.elsewhere.contains(&channel))
+            .is_some_and(|hold| hold.elsewhere.values().any(|held| held.contains(&channel)))
     }
 
     /// Whether the pointer holds the list still.
@@ -2849,6 +2858,10 @@ impl SidebarState {
             | SidebarAction::RetryUnavailableProject(_)
             | SidebarAction::RemoveUnavailableProject(_)
             | SidebarAction::OpenElsewhere { .. }
+            // The application lists the rows again once the link is saved.
+            | SidebarAction::LinkElsewhere { .. }
+            | SidebarAction::SeparateElsewhere(_)
+            | SidebarAction::RefuseElsewhere(_)
             | SidebarAction::RefreshWorktree { .. }
             | SidebarAction::CreatePullRequest { .. }
             | SidebarAction::OpenSettings
