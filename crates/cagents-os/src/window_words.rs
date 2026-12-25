@@ -262,6 +262,8 @@ pub enum Heard {
 pub struct Listener {
     socket: UnixStream,
     unread: Vec<u8>,
+    /// How much of `unread` is known to hold no end of a line.
+    searched: usize,
     descriptors: VecDeque<OwnedFd>,
     ended: bool,
 }
@@ -279,6 +281,7 @@ pub fn on(socket: UnixStream) -> io::Result<(Speaker, Listener)> {
         Listener {
             socket,
             unread: Vec::new(),
+            searched: 0,
             descriptors: VecDeque::new(),
             ended: false,
         },
@@ -309,8 +312,12 @@ impl Listener {
 
     /// The next whole word that has arrived.
     fn next_word(&mut self) -> Option<(Word, Vec<OwnedFd>)> {
-        while let Some(end) = self.unread.iter().position(|&byte| byte == b'\n') {
-            let line: Vec<u8> = self.unread.drain(..=end).collect();
+        while let Some(more) = self.unread[self.searched..]
+            .iter()
+            .position(|&byte| byte == b'\n')
+        {
+            let line: Vec<u8> = self.unread.drain(..=self.searched + more).collect();
+            self.searched = 0;
             // A field may have changed its shape in a way this end can't read.
             let line: Line = match serde_json::from_slice(&line) {
                 Ok(line) => line,
@@ -325,6 +332,7 @@ impl Listener {
                 return Some((word, descriptors));
             }
         }
+        self.searched = self.unread.len();
         None
     }
 
