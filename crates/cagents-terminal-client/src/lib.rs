@@ -8,6 +8,9 @@ mod projection;
 #[cfg(feature = "ui")]
 mod surface;
 
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub use hosted::QueuedCommandForTest;
 #[cfg(all(any(test, feature = "test-support"), feature = "host"))]
 #[doc(hidden)]
 pub use hosted::RetainedPresentationFixture;

@@ -1056,6 +1056,27 @@ fn scroll_to_match(handle: &TerminalSurface, found: crate::terminal::SearchMatch
     let _ = handle.scroll_to_row(found.start_row.saturating_sub(pruned));
 }
 
+/// The daemon refuses terminal search queries longer than this many bytes.
+pub(super) const MAX_CARRIED_QUERY_BYTES: usize = 4096;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RestoredSelection {
+    same_host: bool,
+    selected: Option<crate::terminal::SearchMatch>,
+    selected_from_end: Option<usize>,
+}
+
+fn hash_match(found: crate::terminal::SearchMatch, state: &mut impl std::hash::Hasher) {
+    use std::hash::Hash;
+    (
+        found.start_row,
+        found.start_column,
+        found.end_row,
+        found.end_column,
+    )
+        .hash(state);
+}
+
 #[derive(Default)]
 pub(super) struct Find {
     pub open: bool,
@@ -1083,6 +1104,9 @@ pub(super) struct Find {
     /// The terminal's width changed since the last search, which names every
     /// row anew.
     rewrapped: bool,
+    /// The carried match to re-select when the first search results arrive
+    /// after reopening, before `matches` has been populated.
+    restored_selected: Option<RestoredSelection>,
 }
 
 /// The row of a match the view was sent to. The view gets there a round trip
@@ -1176,13 +1200,110 @@ impl Find {
                         .partition_point(|found| found.start_row < previous.start_row)
                         .min(last)
                 }),
-            None => nearest_match(&matches, *self.origin.get_or_insert(view_end)),
+            None => match self.restored_selected.take() {
+                Some(RestoredSelection {
+                    same_host: true,
+                    selected: Some(previous),
+                    ..
+                }) => matches
+                    .iter()
+                    .position(|found| *found == previous)
+                    .unwrap_or_else(|| {
+                        matches
+                            .partition_point(|found| found.start_row < previous.start_row)
+                            .min(last)
+                    }),
+                Some(RestoredSelection {
+                    selected_from_end: Some(from_end),
+                    ..
+                }) => last.saturating_sub(from_end),
+                _ => nearest_match(&matches, *self.origin.get_or_insert(view_end)),
+            },
         };
         self.matches = matches.into();
         std::mem::take(&mut self.unanswered)
             .then(|| self.matches.get(self.selected).copied())
             .flatten()
             .inspect(|found| self.shown = Some(Shown::sent_to(*found)))
+    }
+
+    /// Changes whenever [`Self::carried`] may have. Returns `0` when Find is
+    /// closed so the hot path in `carry_changes` does no hashing.
+    pub(super) fn carry_stamp(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        if !self.open {
+            return 0;
+        }
+        let mut stamp = crate::fingerprint::hasher();
+        true.hash(&mut stamp);
+        self.query.hash(&mut stamp);
+        self.case_sensitive.hash(&mut stamp);
+        self.origin.hash(&mut stamp);
+        match self.matches.get(self.selected).copied() {
+            Some(found) => {
+                1_u8.hash(&mut stamp);
+                hash_match(found, &mut stamp);
+                self.matches
+                    .len()
+                    .saturating_sub(1)
+                    .saturating_sub(self.selected)
+                    .hash(&mut stamp);
+            }
+            None => match self.restored_selected {
+                Some(restored) => {
+                    2_u8.hash(&mut stamp);
+                    restored.same_host.hash(&mut stamp);
+                    restored.selected.is_some().hash(&mut stamp);
+                    if let Some(found) = restored.selected {
+                        hash_match(found, &mut stamp);
+                    }
+                    restored.selected_from_end.hash(&mut stamp);
+                }
+                None => 0_u8.hash(&mut stamp),
+            },
+        }
+        // Keep `0` reserved for closed Find so opening an empty bar always
+        // differs from closed.
+        stamp.finish().max(1)
+    }
+
+    /// What to carry for this terminal's Find bar, or `None` when closed.
+    pub(super) fn carried(&self) -> Option<carried_state::KeptTerminalFind> {
+        if !self.open {
+            return None;
+        }
+        let query = if self.query.len() <= MAX_CARRIED_QUERY_BYTES {
+            self.query.clone()
+        } else {
+            String::new()
+        };
+        let (selected, selected_from_end, origin) = if query.is_empty() {
+            (None, None, None)
+        } else {
+            let (selected, selected_from_end) = match self.matches.get(self.selected).copied() {
+                Some(found) => (
+                    Some(found),
+                    Some(
+                        self.matches
+                            .len()
+                            .saturating_sub(1)
+                            .saturating_sub(self.selected),
+                    ),
+                ),
+                None => match self.restored_selected {
+                    Some(restored) => (restored.selected, restored.selected_from_end),
+                    None => (None, None),
+                },
+            };
+            (selected, selected_from_end, self.origin)
+        };
+        Some(carried_state::KeptTerminalFind {
+            query,
+            case_sensitive: self.case_sensitive,
+            selected,
+            selected_from_end,
+            origin,
+        })
     }
 
     /// Forgets where the person was reading, with the rows it named.
@@ -1610,6 +1731,16 @@ impl Cagents {
             | Action::Refresh(card, _) => *card,
             Action::CloseContext(_) | Action::DismissContext(..) => unreachable!("handled above"),
         };
+        match &action {
+            Action::Open(_) | Action::Close(_) => {
+                self.yield_carried_terminal_find(card);
+            }
+            Action::Query(..) | Action::Case(_) | Action::Next(..) => {
+                self.yield_carried_terminal_find(card);
+                self.yield_carried_terminal_place(card);
+            }
+            _ => {}
+        }
         let Some(CardRuntime::Terminal(handle)) = self.cards.get(&card) else {
             // Recovery may have parked the card while this timer was asleep.
             // Consume it even then so the replacement handle can refresh find.
@@ -1700,8 +1831,9 @@ impl Cagents {
             }
             Action::Clear(_) => {
                 self.terminal_ui.context = None;
-                if let Err(error) = handle.clear_scrollback() {
-                    self.report_scrollback_clear_refusal(card, error);
+                match handle.clear_scrollback() {
+                    Ok(()) => self.yield_carried_terminal_place(card),
+                    Err(error) => self.report_scrollback_clear_refusal(card, error),
                 }
                 return Task::none();
             }
@@ -1716,6 +1848,7 @@ impl Cagents {
                 find.open = false;
                 find.focused = false;
                 find.forget_place();
+                find.restored_selected = None;
                 // A newer search stops one still reading a long history, which
                 // holds up the terminal's output and input until it ends.
                 find.request = find.request.wrapping_add(1);
@@ -1730,6 +1863,7 @@ impl Cagents {
             }
             Action::Next(_, backwards) => {
                 find.focused = true;
+                find.restored_selected = None;
                 if !find.matches.is_empty() {
                     find.selected = if backwards {
                         (find.selected + find.matches.len() - 1) % find.matches.len()
@@ -1747,6 +1881,7 @@ impl Cagents {
             Action::Case(_) => find.case_sensitive = !find.case_sensitive,
         }
         find.invalidate_refresh();
+        find.restored_selected = None;
         let snapshot = handle.snapshot();
         find.start_from(snapshot.scroll);
         find.searched_content = Some(SearchContent::of(&snapshot));
@@ -1789,7 +1924,60 @@ impl Cagents {
         self.report_notice(notice);
     }
 
+    /// Reopens a terminal's carried Find bar once its grid is present,
+    /// without stealing keyboard focus or scrolling away from the reader's
+    /// carried scrollback place.
+    pub(super) fn reopen_terminal_find(
+        &mut self,
+        card: CardId,
+        kept: carried_state::KeptTerminalFind,
+        same_host: bool,
+    ) {
+        let Some(CardRuntime::Terminal(handle)) = self.cards.get(&card) else {
+            return;
+        };
+        let query = if kept.query.len() <= MAX_CARRIED_QUERY_BYTES {
+            kept.query
+        } else {
+            String::new()
+        };
+        let find = self.terminal_ui.find.entry(card).or_default();
+        find.invalidate_refresh();
+        find.open = true;
+        find.focused = false;
+        find.query = query;
+        find.case_sensitive = kept.case_sensitive;
+        find.matches = Arc::default();
+        find.selected = 0;
+        find.truncated = false;
+        find.unanswered = false;
+        find.shown = None;
+        find.origin = if same_host && !find.query.is_empty() {
+            kept.origin
+        } else {
+            None
+        };
+        find.restored_selected = (!find.query.is_empty()
+            && (kept.selected.is_some() || kept.selected_from_end.is_some()))
+        .then_some(RestoredSelection {
+            same_host,
+            selected: kept.selected,
+            selected_from_end: kept.selected_from_end,
+        });
+        let snapshot = handle.snapshot();
+        find.searched_content = Some(SearchContent::of(&snapshot));
+        find.request = find.request.wrapping_add(1);
+        if !find.query.is_empty()
+            && handle
+                .search(find.request, find.query.clone(), find.case_sensitive)
+                .is_err()
+        {
+            find.searched_content = None;
+        }
+    }
+
     pub(super) fn terminal_scrollback_clear_accepted(&mut self, card: CardId) {
+        self.yield_carried_terminal_place(card);
         let Some(find) = self.terminal_ui.find.get_mut(&card) else {
             return;
         };
@@ -1800,6 +1988,7 @@ impl Cagents {
         find.selection_reset = find.selection_reset.wrapping_add(1);
         find.invalidate_refresh();
         find.forget_place();
+        find.restored_selected = None;
         find.unanswered = true;
         find.searched_content = None;
         find.request = find.request.wrapping_add(1);

@@ -1036,6 +1036,18 @@ impl HostedPublishedState {
     }
 }
 
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum QueuedCommandForTest {
+    Scroll(TerminalScroll),
+    Search {
+        request: u64,
+        query: String,
+        case_sensitive: bool,
+    },
+}
+
 #[derive(Clone, Debug)]
 enum ClientCommand {
     Input(Vec<u8>),
@@ -1803,6 +1815,54 @@ impl HostedTerminalHandle {
                 })
             },
         )
+    }
+
+    /// Queues commands without a worker to take them. The closure drains
+    /// every scroll and search command queued since its last call.
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn queued_commands_for_test(
+        terminal_id: TerminalId,
+    ) -> (Self, impl Fn() -> Vec<QueuedCommandForTest>) {
+        let (commands, queued) = crossbeam_channel::bounded(64);
+        (
+            Self::without_worker_for_test(terminal_id, commands),
+            move || {
+                queued
+                    .try_iter()
+                    .filter_map(|command| match command {
+                        ClientCommand::Scroll(scroll) => Some(QueuedCommandForTest::Scroll(scroll)),
+                        ClientCommand::Search {
+                            request,
+                            query,
+                            case_sensitive,
+                        } => Some(QueuedCommandForTest::Search {
+                            request,
+                            query,
+                            case_sensitive,
+                        }),
+                        _ => None,
+                    })
+                    .collect()
+            },
+        )
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn publish_snapshot_for_test(&self, snapshot: RenderSnapshot) {
+        self.inner.published.publish(snapshot);
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn set_proof_for_test(&self, proof: HostSessionProof) {
+        *self
+            .inner
+            .published
+            .proof
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(proof);
     }
 
     #[cfg(any(test, feature = "test-support"))]

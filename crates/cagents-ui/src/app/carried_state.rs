@@ -21,8 +21,11 @@ mod editors;
 mod looks;
 mod open;
 mod places;
+mod terminals;
 mod typed;
 mod window;
+
+pub(super) use terminals::KeptTerminalFind;
 
 /// Every facet this version keeps up to date. A facet that isn't listed is
 /// marked as missed when this version opens the window.
@@ -41,6 +44,7 @@ const FACETS: &[&str] = &[
     places::PLACES,
     looks::PLACES,
     looks::LOOK,
+    terminals::LOOK,
     open::CLONE,
     open::FILES,
     open::WORKTREE,
@@ -94,6 +98,7 @@ pub(super) struct State {
     /// Where the editors were when that was last handed over.
     editor_places: HashMap<CardId, crate::model::RepositoryNavigation>,
     looks: looks::Looks,
+    terminals: terminals::Terminals,
     /// What [`Cagents::window_view_stamp`] was when the window's view was last
     /// handed over.
     view: Option<u64>,
@@ -200,11 +205,14 @@ impl Cagents {
     pub(super) fn restore_carried(&mut self) {
         self.carried.restore_places();
         self.restore_looks();
+        self.restore_terminals();
     }
 
     /// Goes on with what waited for what this update brought: chats that are
-    /// shown now, the accounts and projects, or the daemon.
+    /// shown now, terminals whose grid has arrived, the accounts and projects,
+    /// or the daemon.
     pub(super) fn take_up_carried(&mut self) -> Option<Task<Message>> {
+        self.take_up_terminals();
         let tasks: Vec<_> = [
             self.take_up_looks(),
             self.relist_resume(),
@@ -229,6 +237,7 @@ impl Cagents {
         self.carry_editor_places();
         self.carry_view();
         self.carry_looks();
+        self.carry_terminals();
         self.carry_open();
         store.release();
     }
