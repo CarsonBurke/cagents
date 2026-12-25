@@ -392,7 +392,8 @@ impl RepositoryRuntime {
         }
     }
 
-    /// What Space and Delete do to the selected lines, as the menu says.
+    /// What Space and Delete do to the selected lines, and Enter to the line
+    /// the caret is on, as the menu says.
     pub(super) fn diff_text_key(
         &self,
         card: CardId,
@@ -401,6 +402,13 @@ impl RepositoryRuntime {
         let command = match key {
             keyboard::Key::Character(key) if key == " " => DiffTextCommand::StageLines,
             keyboard::Key::Named(keyboard::key::Named::Delete) => DiffTextCommand::RevertLines,
+            keyboard::Key::Named(keyboard::key::Named::Enter) => {
+                self.selection()?;
+                return Some(match self.editor_line_refusal() {
+                    Some(reason) => RepositoryAction::LinesRefused { card, reason },
+                    None => self.text_action(card, DiffTextCommand::OpenInEditor),
+                });
+            }
             _ => return None,
         };
         // A caret selects nothing.
@@ -488,9 +496,12 @@ impl RepositoryRuntime {
         self.diff_model()?.new_line_at_row(self.diff_mode, row)
     }
 
-    /// Why "Open in editor" can't be used.
-    fn editor_line_refusal(&self) -> &'static str {
-        if self.reviews_pull_request() {
+    /// Why "Open in editor" can't be used, if it can't.
+    fn editor_line_refusal(&self) -> Option<&'static str> {
+        if self.line_to_edit().is_some() {
+            return None;
+        }
+        Some(if self.reviews_pull_request() {
             "Check out the pull request to edit its files"
         } else if self.is_saving() {
             "The file is being saved"
@@ -498,7 +509,7 @@ impl RepositoryRuntime {
             "The file was deleted"
         } else {
             "This version isn’t the one in the worktree"
-        }
+        })
     }
 
     pub(super) fn diff_text_command(
@@ -580,11 +591,7 @@ impl RepositoryRuntime {
                     .then_some("Show whitespace to copy these lines as a patch")),
             nothing,
         );
-        let editor = nothing.or_else(|| {
-            self.line_to_edit()
-                .is_none()
-                .then(|| self.editor_line_refusal())
-        });
+        let editor = nothing.or_else(|| self.editor_line_refusal());
         let mut groups = vec![
             copies,
             vec![

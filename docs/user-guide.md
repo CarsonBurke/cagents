@@ -1958,7 +1958,8 @@ the moment an alert is sent can lose or repeat it.
   gives a patch of just those lines, which `git apply` takes on the old
   version. **Copy line reference** gives `path:12-18`, and says `(old)` for
   lines the new version doesn't have. **Copy without removed lines** appears
-  when a selection has both. **Open in editor** goes to the line in the file.
+  when a selection has both. **Open in editor**, or **Enter**, goes to the line
+  in the file.
   An entry that can't be used says why beneath its name.
 - **Stage 3 added and 1 removed line** in that menu, or **Space**, stages only
   the selected lines; in the staged comparison it unstages them. **Revert**, or

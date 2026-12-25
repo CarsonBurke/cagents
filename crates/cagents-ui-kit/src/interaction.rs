@@ -1264,6 +1264,9 @@ thread_local! {
     /// Whether the Space held down pressed a control, whose repeats then
     /// type nothing where the press took the keyboard.
     static SPACE_HELD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Whether the Enter held down opened a text to type in, whose repeats
+    /// then break no line there.
+    static ENTER_HELD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Whether a Space pressed a control since [`take_space_press`] last asked.
@@ -1307,6 +1310,29 @@ fn repeats_space_press(event: &Event) -> bool {
             Event::Keyboard(keyboard::Event::KeyPressed { key, repeat: true, .. })
                 if *key == keyboard::Key::Character(" ".into())
         )
+}
+
+/// Notes that the Enter now pressed may give the keyboard to a text: until it
+/// is let go it types nothing.
+pub(crate) fn note_enter_press() {
+    ENTER_HELD.set(true);
+}
+
+/// Whether `event` repeats an Enter that [`note_enter_press`] noted.
+fn repeats_enter_press(event: &Event) -> bool {
+    use cosmic::iced::keyboard::{self, key::Named};
+    let (key, repeat) = match event {
+        Event::Keyboard(keyboard::Event::KeyPressed { key, repeat, .. }) => (key, *repeat),
+        Event::Keyboard(keyboard::Event::KeyReleased { key, .. }) => (key, false),
+        _ => return false,
+    };
+    if *key != keyboard::Key::Named(Named::Enter) {
+        return false;
+    }
+    if !repeat {
+        ENTER_HELD.set(false);
+    }
+    ENTER_HELD.get()
 }
 
 /// `content`, noting whether the reader's last press there was a key or the
@@ -4021,7 +4047,7 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
                 }
                 _ => {}
             }
-            if repeats_space_press(event) {
+            if repeats_space_press(event) || repeats_enter_press(event) {
                 shell.capture_event();
                 return;
             }
