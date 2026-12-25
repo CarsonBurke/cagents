@@ -88,6 +88,7 @@ class RetryMacosQualifyWorkflowTests(unittest.TestCase):
         self.assertIn("branches:\n      - main", text)
         self.assertIn("github.event.workflow_run.event == 'workflow_dispatch'", text)
         self.assertIn("github.event.workflow_run.head_repository.id == github.repository_id", text)
+        self.assertIn("github.event.workflow_run.conclusion == 'failure'", text)
         self.assertIn("github.event.workflow_run.run_attempt < 3", text)
         non_comment = "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("#"))
         self.assertNotIn("actions/checkout", non_comment)
@@ -141,15 +142,27 @@ class RetryMacosQualifyWorkflowTests(unittest.TestCase):
             {"name": "Qualify the Linux bundle", "conclusion": "success", "steps": [{"name": "a"}]},
             {"name": "Qualify the Apple Silicon bundle", "conclusion": "cancelled", "steps": []},
             {"name": "Qualify the Apple Silicon bundle (fallback)", "conclusion": "cancelled", "steps": []},
+            {"name": "Compress the files updates fetch", "conclusion": "success", "steps": [{"name": "a"}]},
         ]
         for newer in (
             {"id": 101, "status": "in_progress", "conclusion": None},
+            {"id": 101, "status": "waiting", "conclusion": None},
+            {"id": 101, "status": "pending", "conclusion": None},
             {"id": 102, "status": "completed", "conclusion": "success"},
         ):
             with self.subTest(newer=newer):
                 res, calls = self._run_step(jobs, runs=[newer])
                 self.assertEqual(res.returncode, 0, res.stderr)
                 self.assertFalse(self._retried(calls))
+
+    def test_ignores_unexpected_display_title(self):
+        jobs = [
+            {"name": "Qualify the Linux bundle", "conclusion": "success", "steps": [{"name": "a"}]},
+            {"name": "Qualify the Apple Silicon bundle", "conclusion": "cancelled", "steps": []},
+        ]
+        res, calls = self._run_step(jobs, title="Release v0.2.20")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(calls, [])
 
 
 if __name__ == "__main__":
