@@ -32,7 +32,7 @@ impl Cagents {
     pub(in crate::app) fn kept_palette(&self) -> Option<KeptPalette> {
         let palette = &self.palette;
         let query = palette.query.as_ref()?;
-        let sent = (palette.command_run.as_ref()).is_some_and(|run| !run.asks());
+        let sent = (palette.command_run.as_ref()).is_some_and(|run| !run.is_asking());
         if palette.slot_pick.is_some() || sent {
             return None;
         }

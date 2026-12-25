@@ -104,7 +104,14 @@ impl Cagents {
     /// Has each chat that is shown for the first time look as the process
     /// before this one left it. Runs in the update that gives it its messages,
     /// so that no frame shows it otherwise.
-    pub(super) fn take_up_looks(&mut self) -> Option<Task<Message>> {
+    pub(in crate::app) fn take_up_looks(&mut self) -> Option<Task<Message>> {
+        for (card, owed) in &mut self.carried.looks.owed {
+            if let Some(CardRuntime::Chat(runtime)) = self.cards.get(card)
+                && !runtime.has_a_look()
+            {
+                owed.look_away(runtime);
+            }
+        }
         let ready: Vec<_> = (self.carried.looks.owed.keys())
             .filter_map(|card| match self.cards.get(card) {
                 Some(CardRuntime::Chat(runtime)) if runtime.has_a_look() => Some(runtime.target),

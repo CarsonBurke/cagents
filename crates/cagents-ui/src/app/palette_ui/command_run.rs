@@ -196,7 +196,7 @@ impl Flow {
 
     /// Whether it still asks what the command needs, so that nothing has been
     /// sent for it.
-    pub(super) fn asks(&self) -> bool {
+    pub(super) fn is_asking(&self) -> bool {
         matches!(self.stage, Stage::Asking(_))
     }
 
