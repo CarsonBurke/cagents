@@ -1353,7 +1353,7 @@ impl<E: ProcessExecutor> RepositoryService<E> {
             }
             if residual.branch_exists && journal.existing_branch_oid.is_none() {
                 journal.detail = format!(
-                    "The branch {} was left without a worktree. Create the worktree again, with no base, to use that branch.{}",
+                    "The branch {} was left without a worktree. Create the worktree again to use that branch.{}",
                     journal.request.branch.as_str(),
                     failure_reason(journal)
                 );

@@ -1748,6 +1748,42 @@ fn a_failed_checkout_says_what_it_left_and_can_be_repeated() {
     assert_eq!(fixture.git(&["rev-parse", "feature"]), kept);
 }
 
+/// The dialog comes back with everything that was typed, the base included.
+#[test]
+fn a_failed_creation_from_a_typed_base_can_be_repeated_as_it_was() {
+    let mut fixture = Fixture::new();
+    fixture.git(&["branch", "start"]);
+    fixture.git(&["commit", "--allow-empty", "-m", "later"]);
+    let start = fixture.git(&["rev-parse", "start"]);
+    let typed = |fixture: &Fixture, base: &str| {
+        let mut input = fixture.input("topic");
+        input.base = base.into();
+        input
+    };
+    fixture.resolve(typed(&fixture, "start"));
+    // As Git leaves it when the checkout fails or is cancelled.
+    fixture.git(&["branch", "topic", "start"]);
+
+    let refused = fixture
+        .service
+        .resolve_worktree_request(&typed(&fixture, "main"), &CancellationToken::new())
+        .unwrap_err();
+    assert!(
+        matches!(&refused, RepositoryError::Validation(ValidationError::InvalidBase(detail))
+            if detail.starts_with("The branch topic already exists. Clear the base")),
+        "{refused:?}"
+    );
+
+    fixture.resolve(typed(&fixture, "start"));
+    assert_eq!(
+        fixture.request.base,
+        BaseRevision::LocalBranch(ValidatedBranchName::parse("topic").unwrap())
+    );
+    let report = fixture.run(&CancellationToken::new());
+    assert_eq!(report.state, WorktreeOperationState::Created, "{report:?}");
+    assert_eq!(fixture.git(&["rev-parse", "topic"]), start);
+}
+
 /// What a creation left is only its own while nobody has used it.
 #[test]
 fn a_kept_branch_with_new_work_or_a_worktree_elsewhere_stays_unknown() {
