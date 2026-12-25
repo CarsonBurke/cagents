@@ -54,6 +54,17 @@ pub fn files_written(checkout: &Path) -> bool {
     git_directories(checkout).is_some_and(|directories| directories.private.join("index").is_file())
 }
 
+/// The common directory of the project at `project`, which is one of its
+/// checkouts or, as projects are saved, the common directory itself.
+pub fn common_directory(project: &Path) -> Option<PathBuf> {
+    git_directories(project)
+        .map(|directories| directories.common)
+        .or_else(|| {
+            let is_one = project.join("HEAD").is_file() && project.join("objects").is_dir();
+            is_one.then(|| fs::canonicalize(project).ok()).flatten()
+        })
+}
+
 fn git_marker_text(path: &Path) -> io::Result<String> {
     use std::os::unix::fs::OpenOptionsExt;
 

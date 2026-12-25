@@ -4643,7 +4643,10 @@ fn a_copy_ends_with_the_pane_that_asked_and_with_the_window() {
 
     drop(app.update(Message::CloseCard(first)));
     drop(app.update(Message::CommitClose(first)));
-    assert!(app.card_state(first).is_none());
+    assert!(
+        !app.card_state(first)
+            .is_some_and(|state| state.existence.is_open())
+    );
     assert!(closed_read.is_cancelled());
     assert!(
         !app.external_opens.device_file_opens.contains_key(&closed)

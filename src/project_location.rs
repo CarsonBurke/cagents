@@ -15,7 +15,9 @@ use crate::{
 
 use cagents_repository::git_read;
 pub(crate) use cagents_repository::project_location::GIT_REPOSITORY_ENVIRONMENT;
-pub use cagents_repository::project_location::{GitDirectories, files_written, git_directories};
+pub use cagents_repository::project_location::{
+    GitDirectories, common_directory, files_written, git_directories,
+};
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct ProjectLocation {

@@ -291,7 +291,7 @@ mod tests {
     /// arguments, so the program and its environment have to be enough.
     #[cfg(target_os = "linux")]
     #[test]
-    fn a_chat_server_that_names_no_conversation_is_found() {
+    fn a_chat_program_that_names_no_conversation_is_found() {
         use std::{fs, os::unix::fs::symlink};
 
         let root = tempfile::tempdir().unwrap();
@@ -316,14 +316,16 @@ mod tests {
         start(first, "/opt/muse", "muse\0acp\0", &chat);
         start(first + 1, "/opt/muse", "muse\0", "PATH=/bin\0");
         start(first + 2, "/usr/bin/tail", "tail\0-f\0log\0", &chat);
+        let npm = "/opt/node_modules/@anthropic-ai/claude-code/bin/claude.exe";
+        start(first + 3, npm, "claude\0", &chat);
+        // A person's own, in no chat of the service's.
+        start(first - 1, npm, "claude\0", "PATH=/bin\0");
         let left = left_running(running(root.path()).unwrap(), &[]);
-        assert_eq!(
-            left,
-            [Agent {
-                pid: first,
-                name: Some("muse".into()),
-                chat: Some(true),
-            }]
-        );
+        let agent = |pid, name: &str| Agent {
+            pid,
+            name: Some(name.into()),
+            chat: Some(true),
+        };
+        assert_eq!(left, [agent(first, "muse"), agent(first + 3, "claude")]);
     }
 }

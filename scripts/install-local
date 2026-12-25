@@ -184,7 +184,8 @@ build_commit() {
     local repository=$1 commit=$2 version=$3 output=$4 jobs=$5
     local checkout=$repository/.worktrees/.install-local
     if [[ ! -e $checkout ]]; then
-        git -C "$repository" worktree add --quiet --detach "$checkout" "$commit"
+        # Forced, in case it was deleted without telling Git.
+        git -C "$repository" worktree add --quiet --force --detach "$checkout" "$commit"
     elif git -C "$checkout" symbolic-ref --quiet HEAD >/dev/null; then
         echo "install-local: $checkout is on a branch; it is not this script's checkout" >&2
         return 1

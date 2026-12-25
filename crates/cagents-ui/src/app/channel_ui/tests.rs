@@ -2020,7 +2020,7 @@ fn deleting_a_channel_cancels_stuck_chat_starts_and_pending_admissions_immediate
 }
 
 /// The reader wrote in a pane whose saved conversation was still connecting
-/// when they deleted its channel.
+/// when they deleted its channel, beside a file its device hadn't received.
 #[test]
 fn deleting_a_channel_keeps_what_was_written_in_a_chat_still_connecting() {
     for closes in [true, false] {
@@ -2033,6 +2033,7 @@ fn deleting_a_channel_keeps_what_was_written_in_a_chat_still_connecting() {
         app.chat_ui = super::super::chat_ui::State::for_workspace(&app.durable);
         drop(app.attach_shared_chat(card, session));
         assert!(app.chat_start_in_flight(card));
+        app.leave_attachment_unsent(card);
 
         drop(app.delete_channel(doomed));
         assert!(!app.chat_start_in_flight(card));
@@ -2049,6 +2050,16 @@ fn deleting_a_channel_keeps_what_was_written_in_a_chat_still_connecting() {
             kept.map(|kept| kept.text.as_str()),
             closes.then_some("Compare both parsers")
         );
+        assert_eq!(kept.is_some_and(|kept| kept.unsent_attachments), closes);
+        assert_eq!(
+            app.notices
+                .recent()
+                .any(|entry| entry.notice.message.contains("until it closes")),
+            closes
+        );
+        // The window still waits for the start it gave up. Only an open pane's
+        // attachment holds it after that.
+        assert_eq!(app.parked_chat_restart_blocker().is_none(), closes);
         assert_eq!(
             app.persistent_workspace()
                 .chat_drafts

@@ -44,11 +44,15 @@ import argparse
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
 import time
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager, suppress
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
+from typing import TextIO
 
 DEFAULT_MIN_AGE_SECONDS = 3 * 3600
 
@@ -111,7 +115,7 @@ class WorktreeRecord:
 class WorktreeDecision:
     path: str
     branch: str | None
-    action: str  # "remove" | "keep"
+    action: str  # "remove" | "keep" | "partly removed"
     reason: str
     head: str | None = None
 
@@ -141,6 +145,8 @@ def run_git(
         errors="surrogateescape",
         stdin=subprocess.DEVNULL,
         env=env,
+        # Ctrl-C reaches this script alone, not a removal that Git is halfway through.
+        start_new_session=True,
     )
     if check and result.returncode != 0:
         detail = result.stderr.strip() or result.stdout.strip() or f"exit {result.returncode}"
@@ -715,6 +721,10 @@ def find_stray_shots_dirs(repo: Path) -> list[str]:
     return stray
 
 
+class PartlyRemoved(RuntimeError):
+    """Git gave up on a worktree's files after some were gone, and has dropped its record of it."""
+
+
 def remove_worktree(repo: Path, item: WorktreeDecision, disposable: frozenset[str]) -> None:
     # Re-check active processes, HEAD SHA, and unsaved files immediately
     # before removing each worktree so concurrent commits or processes
@@ -731,7 +741,13 @@ def remove_worktree(repo: Path, item: WorktreeDecision, disposable: frozenset[st
     lost = lost_with_worktree(path, disposable)
     if lost is not None:
         raise RuntimeError(f"changed after planning: {lost}")
-    run_git(repo, "worktree", "remove", str(path), check=True)
+    try:
+        run_git(repo, "worktree", "remove", str(path), check=True)
+    except RuntimeError as error:
+        # Once it starts on the files, Git drops its record whether they all go or not.
+        if path.exists() and all(record.path != path for record in parse_worktrees(repo)):
+            raise PartlyRemoved(str(error)) from error
+        raise
 
 
 def delete_branch(repo: Path, item: BranchDecision, base_ref: str | None) -> None:
@@ -772,24 +788,36 @@ def apply_prune(
     prunable_admin: list[str],
     stray_shots: list[str] | None = None,
     base_ref: str | None = None,
+    stopped: Sequence[int] = (),
 ) -> list[str]:
     """Carries the plan out and leaves in it only what was done: an item that
     can't go any more becomes one to keep, with the reason, and the rest go on.
+    Once `stopped` holds a signal, everything not reached yet stays.
     Returns what was refused, a line for each."""
     refused: list[str] = []
+    not_reached = "interrupted before its turn"
     disposable = disposable_directories(repo)
     branches_in_use = set()
     for index, item in enumerate(worktrees):
         if item.action != "remove":
             continue
+        if stopped:
+            worktrees[index] = replace(item, action="keep", reason=not_reached)
+            continue
         try:
             remove_worktree(repo, item, disposable)
+        except PartlyRemoved as error:
+            worktrees[index] = replace(item, action="partly removed", reason=str(error))
+            refused.append(f"partly removed worktree {item.path}, which Git no longer lists; "
+                           f"delete what is left of it yourself: {error}")
         except (OSError, RuntimeError) as error:
             worktrees[index] = replace(item, action="keep", reason=str(error))
             refused.append(f"kept worktree {item.path}: {error}")
             branches_in_use.add(item.branch)
 
-    if prunable_admin or any(item.action == "remove" for item in worktrees):
+    if stopped:
+        prunable_admin.clear()
+    elif prunable_admin or any(item.action == "remove" for item in worktrees):
         try:
             run_git(repo, "worktree", "prune", check=True)
         except RuntimeError as error:
@@ -798,6 +826,9 @@ def apply_prune(
 
     for index, item in enumerate(branches):
         if item.action != "delete":
+            continue
+        if stopped:
+            branches[index] = replace(item, action="keep", reason=not_reached)
             continue
         if item.branch in branches_in_use:
             branches[index] = replace(item, action="keep", reason="checked out")
@@ -809,12 +840,60 @@ def apply_prune(
             refused.append(f"kept branch {item.branch}: {error}")
 
     for stray_path in list(stray_shots or []):
+        if stopped:
+            stray_shots.remove(stray_path)
+            continue
         try:
             remove_stray_shots(Path(stray_path))
         except (OSError, RuntimeError) as error:
             stray_shots.remove(stray_path)
             refused.append(f"kept {stray_path}: {error}")
+    if stopped:
+        refused.append("interrupted; everything it had not reached stays")
     return refused
+
+
+@contextmanager
+def stopping_between_items() -> Iterator[list[int]]:
+    """Yields a list that an interrupting signal is added to instead of ending
+    the script, so that the item under way is finished and what went is reported."""
+    stopped: list[int] = []
+
+    def stop(number: int, _frame: object) -> None:
+        stopped.append(number)
+        if len(stopped) == 1:
+            # An error raised here would end the item under way.
+            with suppress(OSError):
+                os.write(2, b"prune-worktrees: stopping after the item under way\n")
+
+    previous = {
+        number: signal.signal(number, stop)
+        for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+        if signal.getsignal(number) != signal.SIG_IGN
+    }
+    try:
+        yield stopped
+    finally:
+        # A second signal, as a closing terminal and its shell send one each, doesn't cut the report short either.
+        if not stopped:
+            for number, handler in previous.items():
+                signal.signal(number, handler)
+
+
+@contextmanager
+def output_may_fail(stream: TextIO) -> Iterator[list[OSError]]:
+    """Yields a list that gets the error if nobody can be told on `stream` any
+    more, as once its terminal has closed. What is lost so is only the telling."""
+    failed: list[OSError] = []
+    try:
+        yield failed
+        stream.flush()
+    except OSError as error:
+        failed.append(error)
+        # Python flushes the stream again as it exits.
+        nowhere = os.open(os.devnull, os.O_WRONLY)
+        os.dup2(nowhere, stream.fileno())
+        os.close(nowhere)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -904,15 +983,32 @@ def main(argv: list[str] | None = None) -> int:
         )
         stray_shots = find_stray_shots_dirs(repo)
         refused: list[str] = []
+        stopped: list[int] = []
         if args.apply:
-            refused = apply_prune(repo, worktrees, branches, prunable_admin, stray_shots, base_ref=base_ref)
+            with stopping_between_items() as stopped:
+                refused = apply_prune(
+                    repo, worktrees, branches, prunable_admin, stray_shots, base_ref=base_ref, stopped=stopped
+                )
     except RuntimeError as error:
         print(f"prune-worktrees: {error}", file=sys.stderr)
         return 1
-    for line in refused:
-        print(f"prune-worktrees: {line}", file=sys.stderr)
-    status = 1 if refused else 0
+    with output_may_fail(sys.stderr):
+        for line in refused:
+            print(f"prune-worktrees: {line}", file=sys.stderr)
+    with output_may_fail(sys.stdout) as failed:
+        print_report(args, base_ref, worktrees, branches, prunable_admin, stray_shots, refused)
+    return 128 + stopped[0] if stopped else 1 if refused or failed else 0
 
+
+def print_report(
+    args: argparse.Namespace,
+    base_ref: str,
+    worktrees: list[WorktreeDecision],
+    branches: list[BranchDecision],
+    prunable_admin: list[str],
+    stray_shots: list[str],
+    refused: list[str],
+) -> None:
     if args.json:
         payload = {
             "applied": args.apply,
@@ -923,7 +1019,7 @@ def main(argv: list[str] | None = None) -> int:
             "stray_shots": stray_shots,
         }
         print(json.dumps(payload, indent=2))
-        return status
+        return
 
     verb = "Removed" if args.apply else "Would remove"
     branch_verb = "Deleted" if args.apply else "Would delete"
@@ -958,7 +1054,6 @@ def main(argv: list[str] | None = None) -> int:
             f"{len(prunable_admin)} stale record(s), {len(stray_shots)} stray shots dir(s). "
             "Re-run with --apply to remove."
         )
-    return status
 
 
 if __name__ == "__main__":
