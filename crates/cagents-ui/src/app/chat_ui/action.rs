@@ -629,7 +629,7 @@ pub enum Action {
     /// The first and last item on screen, where a search starts from.
     FindFrom(Target, Option<(String, String)>),
     /// Where the person's own message beyond the loaded window is, by the
-    /// reader's intent it was looked for with.
+    /// reader's trip it was looked for on.
     OwnMessage(
         Target,
         u64,

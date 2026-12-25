@@ -2161,8 +2161,8 @@ impl Cagents {
             }
             Action::SeekFiledTurn(ticket, answer) => return self.seek_filed_turn(ticket, answer),
             Action::FindFrom(target, seen) => return self.find_from(target, seen),
-            Action::OwnMessage(target, intent, side, found) => {
-                return self.own_message_found(target, intent, side, found);
+            Action::OwnMessage(target, trip, side, found) => {
+                return self.own_message_found(target, trip, side, found);
             }
             Action::FindAvailable => return self.find_available(),
             Action::FindGroups(target, epoch, query_epoch, run, result) => {

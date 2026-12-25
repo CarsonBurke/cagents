@@ -3990,7 +3990,12 @@ impl Runtime {
             self.find_matches.edit().clear();
             self.find_index = 0;
             self.switch_child_cache(selected.as_deref());
+            // A window held where they read is theirs to find unchanged.
+            if self.selected_subagent.is_none() && !self.window_held {
+                self.look_away();
+            }
             self.selected_subagent = selected;
+            self.look_back();
             self.row_owners.clear();
             self.dirty_transcript_items.borrow_mut().mark_all();
         }

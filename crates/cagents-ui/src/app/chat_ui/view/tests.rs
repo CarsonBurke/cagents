@@ -1746,6 +1746,70 @@ fn a_chat_shown_again_catches_up_with_what_it_missed() {
     }
 }
 
+/// Behind a subagent's transcript the conversation is as much out of sight as
+/// behind another chat, until the reader is back at it. A window held where
+/// they read is as they left it.
+#[test]
+fn one_back_from_a_subagent_catches_up_with_what_they_missed() {
+    use crate::app::chat_ui::tests::subagent;
+
+    let show = |reader: &mut NativeReader, id: Option<&str>| {
+        let runtime = reader.runtime_mut();
+        runtime.select_subagent(id.map(str::to_owned));
+        // One comes that says nothing new.
+        runtime.refresh();
+    };
+    let steps: [(&str, bool, &dyn Fn(&mut NativeReader)); 6] = [
+        ("at a subagent", true, &|_| {}),
+        ("at one from a held window", false, &|_| {}),
+        ("at another", true, &|reader| show(reader, Some("other"))),
+        ("at one in a chat shown again", true, &|reader| {
+            reader.runtime_mut().set_visible(false).unwrap();
+            reader.runtime_mut().set_visible(true).unwrap();
+            reader.handle.deliver_unchanged_for_test();
+            reader.runtime_mut().refresh();
+        }),
+        ("back before it", false, &|reader| show(reader, None)),
+        ("back as the subagent is gone", false, &|reader| {
+            reader.publish(|snapshot| snapshot.subagents.clear());
+        }),
+    ];
+    for (place, missed, step) in steps {
+        let long = "One line of a long answer.\n\n".repeat(80);
+        let mut reader = NativeReader::new(&[
+            said("prompt", chat::Role::User, "Why?"),
+            said("answer", chat::Role::Assistant, long),
+        ]);
+        reader.publish(|snapshot| {
+            snapshot.subagents = ["scout", "other"]
+                .map(|id| {
+                    let asked = Arc::new(said("asked", chat::Role::User, "Look into it"));
+                    subagent(id, chat::ToolStatus::Running, vec![asked])
+                })
+                .into();
+        });
+        reader.drain();
+        drop(reader.fresh_frame());
+        reader.lay_out();
+        let rest = reader.runtime().scroll_memory.resting();
+        assert_eq!(rest.expect("rests at its first line").message, "answer");
+
+        reader.runtime_mut().window_held = place == "at one from a held window";
+        show(&mut reader, Some("scout"));
+        step(&mut reader);
+        reader.publish(|snapshot| {
+            let reply = said("reply", chat::Role::User, "And then?");
+            snapshot.items.push(Arc::new(reply));
+        });
+        show(&mut reader, None);
+        assert_eq!(
+            reader.runtime().scroll_memory.catching_up(),
+            missed,
+            "{place}"
+        );
+    }
+}
+
 /// A reply or prompt shorter than its Copy and time keeps those on one line,
 /// as wide as they are drawn alone, rather than wrapping them into the
 /// message's own width over the message (#7686): a prompt's beneath it, at

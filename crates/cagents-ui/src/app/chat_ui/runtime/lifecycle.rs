@@ -132,6 +132,30 @@ impl Runtime {
         }
     }
 
+    /// The conversation's own transcript goes out of the reader's sight, with
+    /// the chat or behind a subagent's.
+    pub(super) fn look_away(&self) {
+        if let Some(last) = self.snapshot.items.last() {
+            self.scroll_memory.look_away(Some(scroll::Seen {
+                last: last.id.clone(),
+                token: ChangeToken::of(&last.content),
+                later: view::later_history(&self.snapshot),
+            }));
+        }
+    }
+
+    /// Where the reader sees all there is of that transcript, what comes next
+    /// comes in their sight.
+    pub(super) fn look_back(&self) {
+        if self.is_visible()
+            && self.selected_subagent.is_none()
+            && self.reader().is_some_and(|handle| !handle.is_behind())
+            && self.shows_publication()
+        {
+            self.scroll_memory.look_away(None);
+        }
+    }
+
     pub(in crate::app) fn set_visible(&mut self, visible: bool) -> Result<(), String> {
         if !visible {
             self.file_suggestions.hide();
@@ -145,16 +169,7 @@ impl Runtime {
         let changed = self.visible.swap(visible, Ordering::Relaxed) != visible;
         if changed && !visible {
             self.find_navigation.reader_moved();
-        }
-        if changed
-            && !visible
-            && let Some(last) = self.snapshot.items.last()
-        {
-            self.scroll_memory.look_away(Some(scroll::Seen {
-                last: last.id.clone(),
-                token: ChangeToken::of(&last.content),
-                later: view::later_history(&self.snapshot),
-            }));
+            self.look_away();
         }
         let rewarmed = visible && self.warm.take().is_some();
         if !visible && changed && self.warm.is_none() && self.keeps_warm() {

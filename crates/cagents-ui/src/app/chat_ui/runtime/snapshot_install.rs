@@ -7,13 +7,7 @@ impl Runtime {
         self.prepare_local_prompt();
         self.refresh_session();
         self.refresh_snapshot();
-        // They see all of it now, so what comes next comes in sight.
-        if self.is_visible()
-            && self.reader().is_some_and(|handle| !handle.is_behind())
-            && self.shows_publication()
-        {
-            self.scroll_memory.look_away(None);
-        }
+        self.look_back();
         self.release_refused_send();
         self.settle_draft_echo();
     }
