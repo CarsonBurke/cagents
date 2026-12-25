@@ -395,6 +395,93 @@ fn a_phone_is_told_when_a_stop_is_asked_and_when_the_stopped_turn_ends() {
     assert_eq!(chat.standing(), Standing::Working);
 }
 
+/// Whatever its provider does meanwhile, which is all that closing it could
+/// lose.
+#[test]
+fn an_agent_waits_for_the_person_until_its_saved_request_is_decided() {
+    use crate::{
+        agent_execution::{Authority, Lineage, permission::Ceiling},
+        commands::{Accepts, Accounts, Change, Definition, Request, Session, Variant},
+        host::{agent_execution, commands, notifications},
+        terminal_ipc::MobileWatch,
+    };
+    let chat = Helped::new();
+    let registry =
+        crate::host::model::Registry::at(&chat.directory.path().join("model.sqlite3")).unwrap();
+    let registry = Arc::new(Mutex::new(registry));
+    chat.host
+        .services()
+        .set_execution_registry(Some(registry.clone()));
+    let _phone = chat.host.lock().unwrap().register_client(1);
+    chat.host.watch_mobile(1, MobileWatch::Sessions).unwrap();
+    let read = || {
+        chat.host
+            .watchers()
+            .mobile_snapshot_started(1, MobileWatch::Sessions)
+    };
+    let told = || chat.host.watchers().mobile_pending(1);
+    for activity in [ActivityState::Idle, ActivityState::Working] {
+        chat.reports(|script| {
+            script.activity = Some(activity);
+            script.busy = activity == ActivityState::Working;
+        });
+        let before = chat.standing();
+        read();
+        assert!(!told());
+
+        let proposal = registry
+            .lock()
+            .unwrap()
+            .propose_command(
+                uuid::Uuid::new_v4(),
+                Lineage(chat.source.id),
+                "Agent".into(),
+                Change::Create,
+                Definition {
+                    name: "Release notes".into(),
+                    description: String::new(),
+                    accepts: Accepts::Nothing,
+                    prompt: "Write the release notes".into(),
+                    input_label: None,
+                    variants: vec![Variant {
+                        provider: Provider::Claude,
+                        model: None,
+                        reasoning_effort: None,
+                        permission_mode: None,
+                    }],
+                    accounts: Accounts::Auto,
+                    session: Session::Background,
+                },
+                &Ceiling::unknown(),
+                1,
+            )
+            .unwrap();
+        notifications::saved_request_waits(&chat.host, chat.source.id);
+        assert!(told());
+        assert_eq!(chat.standing(), Standing::Approval);
+        let live = agent_execution::live_sessions(&chat.host);
+        assert_eq!(
+            (live[0].state, live[0].holds_work()),
+            (activity, activity == ActivityState::Working)
+        );
+
+        read();
+        assert!(!told());
+        commands::manage(
+            &chat.host,
+            &Authority::default(),
+            Request::ResolveProposal {
+                id: proposal.id,
+                revision: proposal.revision,
+                approved: false,
+            },
+        )
+        .unwrap();
+        assert!(told());
+        assert_eq!(chat.standing(), before);
+    }
+}
+
 /// A confirmation to stop the daemon can name what would be lost.
 #[test]
 fn the_daemon_names_the_commands_its_chats_have_running() {
@@ -474,6 +561,10 @@ fn a_crashed_agent_is_called_so_once_nothing_of_it_runs() {
     assert_eq!(chat.standing(), Standing::Failed(Failure::Crashed));
     chat.host.lock().unwrap().remove_chat(chat.source.id);
     assert_eq!(chat.standing(), Standing::Failed(Failure::Crashed));
+    // Work lists the agents that run, and is told of no other.
+    let live = crate::host::agent_execution::live_sessions(&chat.host);
+    let judged = crate::host::agent_execution::standings_of(&chat.host, &live);
+    assert_eq!(judged, []);
     chat.unfinished.serve(
         &chat.host,
         chat::unfinished::Request::Settle(vec![chat.source.id]),

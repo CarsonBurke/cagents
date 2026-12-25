@@ -94,7 +94,7 @@ pub fn next_step(
     // One that moved on to another conversation says nothing of this work.
     let holder = holder.filter(|holder| !holder.moved_on);
     let holder_is = |standing| holder.is_some_and(|holder| holder.state == standing);
-    if agents().any(|session| session.state.waits_on_user()) || holder_is(Standing::Waiting) {
+    if agents().any(Session::waits_on_user) || holder_is(Standing::Waiting) {
         return Some(NextStep::NeedsYou(Need::Answer));
     }
     // Something an agent left running, such as a server, holds nothing up.
@@ -525,6 +525,15 @@ mod tests {
         assert_eq!(step(ActivityState::Background), at_work);
         assert_eq!(step(ActivityState::Question), answer);
         assert_eq!(step(ActivityState::Approval), answer);
+        // It asked to save a command and went on, or finished.
+        for state in [ActivityState::Idle, ActivityState::Working] {
+            let mut item = ready();
+            item.sessions = vec![Session {
+                standing: Some(crate::agent::standing::Standing::Approval),
+                ..agent(state)
+            }];
+            assert_eq!(alone(&item), answer, "{state:?}");
+        }
         // A server left running, or an agent that is done, holds nothing up.
         assert_eq!(step(ActivityState::LeftRunning), READY);
         assert_eq!(step(ActivityState::Idle), READY);

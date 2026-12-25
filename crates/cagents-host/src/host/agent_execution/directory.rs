@@ -229,22 +229,21 @@ fn channel_with_answerers(
         .chain(&listing.sessions)
         .any(|member| member.exited)
     {
-        let waiting = waiting_for_usage(host, super::now());
+        let out_of_usage = continuation::chats_out_of_usage(host, super::now());
+        let presentation = host.chat_presentation();
         for member in listing.caller.iter_mut().chain(&mut listing.sessions) {
+            let id = member.session.id;
             if member.exited
                 && let Some(provider) = member.session.provider
-                && let Some(until_ms) = waiting.get(&member.session.id)
+                && let Some(out) = out_of_usage.get(&id)
+                && presentation
+                    .handle(id)
+                    .is_none_or(|handle| out.stops(&handle))
             {
-                let mut limit = UsageLimit {
-                    summary: crate::chat::failure::summary(provider, "usage limit reached")
-                        .into_owned(),
-                    reset: None,
-                    resets_at: None,
-                };
-                if let Some(until_ms) = until_ms {
-                    until_it_goes_on(&mut limit, *until_ms);
+                let limit = member.limit.insert(out_of_usage_limit(provider));
+                if let Some(until) = out.until_ms {
+                    until_it_goes_on(limit, until);
                 }
-                member.limit = Some(limit);
             }
         }
     }
@@ -844,45 +843,38 @@ fn saved_chats(
     Ok(saved.into_values().collect())
 }
 
-/// The chats of each conversation that is out of usage and goes on by itself,
-/// with when it can, in Unix milliseconds, where that is known. The daemon
-/// keeps this whether or not a process is left.
-fn waiting_for_usage(host: &SharedHost, now: u64) -> HashMap<TerminalId, Option<u64>> {
-    let read = || {
-        let registry = registry(host)?;
-        let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
-        let mut waiting = HashMap::new();
-        for wait in registry.limit_waits()? {
-            // Without one it is about to go on under an account with room.
-            if wait.waits_for.is_none()
-                || super::continuation::waits_for_usage_until(&registry, wait.lineage, now)
-                    .is_none()
-            {
-                continue;
-            }
-            let chats = registry.lineage_succession(wait.lineage)?;
-            waiting.extend(
-                chats
-                    .into_iter()
-                    .chain([wait.session.id])
-                    .map(|chat| (chat, wait.until_ms())),
-            );
-        }
-        Ok::<_, String>(waiting)
-    };
-    read().unwrap_or_else(|error| {
-        tracing::warn!(%error, "cannot read which stopped conversations wait for usage");
-        HashMap::new()
-    })
-}
-
 /// What every agent is doing, by everything the daemon knows of it: each one
 /// hosted, and of the chats no process is left of, those that something
 /// stopped. A plain shell is no agent, and has no entry.
 pub(super) fn standings(host: &SharedHost) -> Vec<(TerminalId, Standing)> {
+    judged(evidence(host))
+}
+
+/// What each agent of `live` is doing, as [`standings`] says it.
+pub(in crate::host) fn standings_of(
+    host: &SharedHost,
+    live: &[Live],
+) -> Vec<(TerminalId, Standing)> {
+    judged(evidence_of(host, live, false))
+}
+
+fn judged(agents: Vec<(TerminalId, Evidence)>) -> Vec<(TerminalId, Standing)> {
+    agents
+        .into_iter()
+        .map(|(session, evidence)| (session, evidence.standing()))
+        .collect()
+}
+
+/// What [`standings`] judges each agent by.
+pub(super) fn evidence(host: &SharedHost) -> Vec<(TerminalId, Evidence)> {
+    evidence_of(host, &hosted_sessions(host, true), true)
+}
+
+/// What is known of each agent of `live`. With `others`, for a `live` that is
+/// everything hosted, also of the chats no process is left of that something
+/// stopped.
+fn evidence_of(host: &SharedHost, live: &[Live], others: bool) -> Vec<(TerminalId, Evidence)> {
     let now = super::now();
-    let waiting = waiting_for_usage(host, now);
-    let live = hosted_sessions(host, true);
     let recorded = host
         .services()
         .unfinished()
@@ -890,17 +882,18 @@ pub(super) fn standings(host: &SharedHost) -> Vec<(TerminalId, Standing)> {
     let out_of_usage = continuation::chats_out_of_usage(host, now);
     // Read only once a provider reports a limit.
     let accounts = std::cell::OnceCell::new();
-    let mut standings: Vec<_> = live
+    let requests = undecided_requests(host);
+    let mut agents: Vec<_> = live
         .iter()
         .filter_map(|entry| {
             let provider = entry.provider?;
             let evidence = match &entry.chat {
                 Some(handle) => {
-                    let limited = !entry.exited
-                        && (out_of_usage
-                            .get(&entry.id)
-                            .is_some_and(|out| out.stops(handle))
-                            || chat_limit(
+                    let limited = out_of_usage
+                        .get(&entry.id)
+                        .is_some_and(|out| out.stops(handle))
+                        || !entry.exited
+                            && chat_limit(
                                 provider,
                                 handle,
                                 || {
@@ -911,7 +904,7 @@ pub(super) fn standings(host: &SharedHost) -> Vec<(TerminalId, Standing)> {
                                 },
                                 now,
                             )
-                            .is_some());
+                            .is_some();
                     let known = recorded.as_ref().map_or_else(
                         // With no record kept, what its provider said is all
                         // that is known of a failure. Losing touch with it
@@ -923,37 +916,46 @@ pub(super) fn standings(host: &SharedHost) -> Vec<(TerminalId, Standing)> {
                         },
                         |recorded| recorded.get(&entry.id).copied().unwrap_or_default(),
                     );
-                    let waits = entry.exited && waiting.contains_key(&entry.id);
-                    chat_evidence(entry, handle, known, limited || waits)
+                    chat_evidence(entry, handle, known, limited)
                 }
                 None => Evidence {
                     activity: Some(entry.state),
                     ..Evidence::default()
                 },
             };
-            Some((entry.id, evidence.standing()))
+            // What it asked to save or schedule waits on, whatever its
+            // provider went on to do, for as long as it can hear the answer.
+            let ended = entry.exited || evidence.ended;
+            let evidence = Evidence {
+                requesting: !ended && requests.contains_key(&entry.id),
+                ..evidence
+            };
+            Some((entry.id, evidence))
         })
         .collect();
+    if !others {
+        return agents;
+    }
     let mut gone: BTreeMap<TerminalId, Evidence> = BTreeMap::new();
     for (chat, known) in recorded.into_iter().flatten() {
         if known.failure.is_some() {
             gone.entry(chat).or_default().failure = known.failure;
         }
     }
-    for chat in waiting.into_keys() {
+    for chat in out_of_usage.into_keys() {
         gone.entry(chat).or_default().limited = true;
     }
-    for entry in &live {
+    for entry in live {
         gone.remove(&entry.id);
     }
-    standings.extend(gone.into_iter().map(|(chat, evidence)| {
+    agents.extend(gone.into_iter().map(|(chat, evidence)| {
         let evidence = Evidence {
             ended: true,
             ..evidence
         };
-        (chat, evidence.standing())
+        (chat, evidence)
     }));
-    standings
+    agents
 }
 
 fn chat_evidence(
@@ -987,6 +989,22 @@ fn chat_evidence(
         out_of_reach,
         ended,
     }
+}
+
+/// What the conversation of each session asked to save or schedule that nobody
+/// has decided. A listing stands without it.
+pub(super) fn undecided_requests(host: &SharedHost) -> HashMap<TerminalId, String> {
+    registry(host)
+        .and_then(|registry| {
+            registry
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .undecided_requests()
+        })
+        .unwrap_or_else(|error| {
+            tracing::debug!(%error, "cannot read what agents asked to save");
+            HashMap::new()
+        })
 }
 
 /// The usage limit that stops a conversation now: the one its provider last

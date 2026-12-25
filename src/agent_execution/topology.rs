@@ -35,7 +35,7 @@ pub fn member_needs_attention(member: &Member) -> bool {
     !member.exited
         && (member.shown() == Some(Shown::Limited)
             || failed(member)
-            || member.session.state.waits_on_user()
+            || member.waits_on_user()
             || member
                 .session
                 .delegation
@@ -588,7 +588,7 @@ fn unique_members(sessions: &Sessions) -> Vec<Member> {
 }
 
 fn is_waiting(member: &Member) -> bool {
-    member.session.state.waits_on_user() || member.request.is_some()
+    member.waits_on_user() || member.request.is_some()
 }
 
 fn member_rank(member: &Member) -> (u8, u8, &str, TerminalId) {
@@ -937,6 +937,23 @@ mod tests {
             (totals.waiting_sessions, totals.rate_limited_sessions),
             (1, 0)
         );
+        // So is one whose provider knows nothing of what it asked to save,
+        // until its session ends.
+        for state in [ActivityState::Idle, ActivityState::Working] {
+            let mut saved = agent(state, Some(Standing::Approval));
+            assert!(member_needs_attention(&saved));
+            let mut totals = ScopeRollup::default();
+            totals.observe(&saved);
+            assert_eq!(
+                (
+                    totals.waiting_sessions,
+                    totals.idle_sessions + totals.active_sessions
+                ),
+                (1, 0)
+            );
+            saved.exited = true;
+            assert!(!member_needs_attention(&saved));
+        }
 
         let totals = build_rollup(&listed).totals;
         assert_eq!(

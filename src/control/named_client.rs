@@ -416,18 +416,27 @@ impl ControlClient {
         std::collections::BTreeMap<crate::model::TerminalId, crate::agent::standing::Standing>,
         ControlError,
     > {
-        use crate::{agent::standing::Standing, terminal_ipc::named::AgentStandings};
+        use crate::agent::standing::Standing;
+        Ok(self
+            .agents_doing(authority)?
+            .into_iter()
+            .filter_map(|agent| Some((agent.session, Standing::named(&agent.standing)?)))
+            .collect())
+    }
+
+    /// [`Self::agent_standings`] as the daemon sends it, with what each agent
+    /// asked to save or schedule that waits for the person.
+    pub fn agents_doing(
+        &mut self,
+        authority: crate::agent_execution::Authority,
+    ) -> Result<Vec<crate::terminal_ipc::named::AgentStanding>, ControlError> {
+        use crate::terminal_ipc::named::AgentStandings;
         if !self.supports(AgentStandings::CAPABILITY) {
             return Ok(Default::default());
         }
         let authority = self.device_authority(authority)?;
         let reply = self.request_named(AgentStandings { authority })?;
-        Ok(reply
-            .unwrap_or_default()
-            .0
-            .into_iter()
-            .filter_map(|agent| Some((agent.session, Standing::named(&agent.standing)?)))
-            .collect())
+        Ok(reply.unwrap_or_default().0)
     }
 
     /// Starts a new agent on the defaults the person set for new chats

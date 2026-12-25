@@ -641,6 +641,9 @@ fn a_listing_names_what_the_daemon_knows_an_agent_is_doing() {
         (ActivityState::Idle, Some(Standing::Starting), "starting"),
         (ActivityState::Working, Some(Standing::Stopping), "stopping"),
         (ActivityState::Idle, Some(Standing::NotConnected), "unknown"),
+        // It asked to save a command, which its provider knows nothing of.
+        (ActivityState::Idle, Some(Standing::Approval), "waiting"),
+        (ActivityState::Working, Some(Standing::Approval), "waiting"),
         // The two were read apart and can't both hold.
         (
             ActivityState::Working,
@@ -680,6 +683,8 @@ fn an_exited_agent_is_named_by_what_stopped_it() {
         (Some(Standing::Limited), "limited", true),
         // Its state says it already.
         (Some(Standing::NotRunning), "exited", false),
+        // Nothing is left to hear an answer.
+        (Some(Standing::Approval), "exited", false),
         (None, "exited", false),
     ] {
         member.standing = standing;
