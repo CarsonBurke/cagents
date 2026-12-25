@@ -478,8 +478,7 @@ fn every_current_client_update_source_preserves_the_frozen_lifecycle_and_inspect
 }
 
 /// What this build and one of `protocol` would misread of each other, over the
-/// whole wire: a newer daemon serves older clients in their own number, and a
-/// newer client speaks an older daemon's.
+/// whole wire: a daemon serves the clients before it in their own number.
 fn range_differences(older: &Shapes, current: &Shapes, protocol: u16) -> Vec<String> {
     decoding_lifecycle_differences(
         older,
@@ -515,7 +514,7 @@ fn every_protocol_in_the_range_is_read_in_both_directions() {
         ));
         assert!(
             differences.is_empty(),
-            "protocol {protocol} is in the range this build serves and speaks (OLDEST_PROTOCOL), \
+            "protocol {protocol} is in the range this build serves (OLDEST_PROTOCOL), \
              and would misread it. Add a request, reply or notification by name instead of as a \
              variant, and leave an added field out for older peers, in both directions (see \
              peer_encoding.rs). Only if no release speaks {OLDEST_PROTOCOL}, raise \
