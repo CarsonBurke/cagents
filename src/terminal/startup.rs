@@ -465,13 +465,13 @@ fn startable_daemons(current_exe: &Path) -> Result<Vec<PathBuf>, HostedTerminalS
 fn installed_daemons(current_exe: &Path) -> crate::install::Result<Vec<PathBuf>> {
     let (installation, asking) = crate::install::Install::of(current_exe)?;
     // The program that asks goes on to talk to the daemon it starts, so a
-    // version that doesn't answer its protocol is no use to it. An old window
-    // that is still open after such an update keeps to its own version, as it
-    // does while the selected one waits for it to close. A version from before
-    // they said what they answer counts as one that doesn't.
+    // version that speaks another protocol is no use to it. An old window that
+    // is still open after such an update keeps to its own version, as it does
+    // while the selected one waits for it to close. A version from before they
+    // said what they speak counts as one that speaks another.
     let shares_a_daemon = |version: &crate::install::Tree| {
         version.name() == asking.name()
-            || version.serves(crate::terminal_ipc::PROTOCOL_VERSION.into()) == Some(true)
+            || version.protocol() == Some(u32::from(crate::terminal_ipc::PROTOCOL_VERSION))
                 && !crate::install_guard::waits_for_older_windows(version.root())
     };
     let selected = installation.current();
