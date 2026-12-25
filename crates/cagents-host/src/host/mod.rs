@@ -581,8 +581,9 @@ impl DaemonAdmission {
     }
 }
 
-/// How long a daemon that was started again waits for the launch fence.
-const SUCCESSOR_PATIENCE: Duration = Duration::from_secs(2);
+/// How long a daemon that was started again waits for the launch fence. Another
+/// that is starting may hold it for as long as it waits for the lease.
+const SUCCESSOR_PATIENCE: Duration = Duration::from_secs(10);
 
 /// Authenticate startup authority before diagnostics or runtime threads exist.
 ///
@@ -612,7 +613,8 @@ pub unsafe fn prepare_daemon_admission(
         match acquire() {
             Err(error)
                 if error.kind() == io::ErrorKind::WouldBlock
-                    && deadline.is_some_and(|deadline| Instant::now() < deadline) =>
+                    && deadline.is_some_and(|deadline| Instant::now() < deadline)
+                    && !daemon::termination_requested() =>
             {
                 thread::sleep(Duration::from_millis(20));
             }
@@ -1808,9 +1810,8 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
     #[cfg(not(target_os = "macos"))]
     let reserved_listener = supervision
         .successor()
-        .map(|place| place.listener(&paths))
-        .transpose()?
-        .flatten();
+        .map(|place| place.listener(&paths, || reserve_serving_listener(&paths)))
+        .transpose()?;
     #[cfg(target_os = "macos")]
     let mut parked_installed = if let Some(ready) = &ready_admission
         && local_publication.is_some()

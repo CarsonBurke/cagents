@@ -4791,6 +4791,14 @@ impl HostState {
         !self.startup_custody.is_empty() || self.recovery_owns_work()
     }
 
+    /// Somebody asked for the stop that follows, so the daemon doesn't come
+    /// back by itself, whatever ends it from now on.
+    pub(crate) fn stay_away(&self) {
+        if !self.startup_blocks_shutdown() {
+            crate::daemon::supervision::SERVICE.leave();
+        }
+    }
+
     pub(crate) fn request_shutdown(&mut self) {
         if self.startup_blocks_shutdown() {
             // A signal or ordinary stop is not actor-specific permission to

@@ -5,8 +5,10 @@
 //! listening socket and its lease. If the daemon then crashes or is killed,
 //! both live on: clients that connect wait instead of being refused, nobody
 //! else can take the daemon's place, and the supervisor starts the same program
-//! again, which goes on with both. A daemon that is meant to stop says so
-//! first (see [`crate::daemon::supervision`]), and the supervisor lets go.
+//! again, which goes on with both. In between, the supervisor stands in for the
+//! daemon in the lease, so that stopping the daemon then stops it instead. A
+//! daemon that is meant to stop says so first (see
+//! [`crate::daemon::supervision`]), and the supervisor lets go.
 //!
 //! An update is the same thing on purpose. The daemon names the program that
 //! is to replace it, and goes on serving while the supervisor starts that one.
@@ -33,13 +35,13 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    ffi::CStr,
+    ffi::{CStr, OsStr},
     fs::{self, File},
     io,
     os::{
         fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd},
         unix::{
-            fs::{FileTypeExt, MetadataExt},
+            fs::MetadataExt,
             net::{UnixListener, UnixStream},
             process::CommandExt,
         },
@@ -93,7 +95,7 @@ const PAUSES: [Duration; 6] = [
 /// supervisor lets go. Whoever starts the next one is told why it fails.
 const UNSERVED_LIMIT: u32 = 3;
 /// After this many supervisors in a row that ended soon, a daemon goes on
-/// without one.
+/// without one. The pauses between them are shorter than [`LETTING_GO`].
 const SUPERVISOR_LIMIT: u32 = 3;
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -223,6 +225,15 @@ impl Kept {
         }
     }
 
+    /// Has the lease name this process until the next daemon has it.
+    fn stand_in(&self) {
+        // The last daemon may have ended while it wrote its record. Then this
+        // process can only be stopped by its own number.
+        if let Err(error) = daemon::stand_in_for_daemon(&self.lock) {
+            eprintln!("cagentsd supervisor: stand in for the daemon: {error}");
+        }
+    }
+
     /// Whether the lease is still the one that `path` names. A runtime
     /// directory that was removed has no daemon to come back.
     fn is_current(&self, path: &Path) -> io::Result<bool> {
@@ -233,6 +244,26 @@ impl Kept {
             Err(error) => Err(error),
         }
     }
+}
+
+/// What happens to a process when the one that started it ends.
+#[derive(Clone, Copy)]
+enum Ends {
+    /// It is told to stop.
+    WithThis,
+    ByItself,
+}
+
+/// Whether this thread's process is told to stop when its parent ends.
+fn end_with_parent(told: bool) -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    // SAFETY: prctl takes scalar arguments and is async-signal-safe.
+    if unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, if told { libc::SIGTERM } else { 0 }) } == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = told;
+    Ok(())
 }
 
 struct Channel(UnixStream);
@@ -255,8 +286,9 @@ impl Channel {
     /// Starts `program`, or a copy of this process, on a new channel.
     fn start(
         program: Option<&Path>,
-        name: &std::ffi::OsStr,
+        name: &OsStr,
         arguments: &[String],
+        ends: Ends,
     ) -> io::Result<(Self, Child)> {
         let (ours, theirs) = UnixStream::pair()?;
         let image = crate::process::own_image()?;
@@ -267,8 +299,18 @@ impl Channel {
             .args(arguments)
             .stdin(Stdio::from(OwnedFd::from(theirs)))
             .process_group(0);
-        // SAFETY: the hook only marks descriptors close-on-exec.
-        unsafe { command.pre_exec(daemon::seal_inherited_descriptors) };
+        // What an update gave the first daemon was for that one only.
+        crate::install_guard::sanitize_child_environment(&mut command);
+        // SAFETY: the hook only marks descriptors close-on-exec and sets which
+        // signal follows the parent's end.
+        unsafe {
+            command.pre_exec(move || {
+                if matches!(ends, Ends::WithThis) {
+                    end_with_parent(true)?;
+                }
+                daemon::seal_inherited_descriptors()
+            })
+        };
         let child = command.spawn()?;
         // The command's copy of the other end goes with it.
         drop(command);
@@ -381,6 +423,7 @@ fn supervise() -> io::Result<()> {
                     "{UNSERVED_LIMIT} daemons in a row ended before they served"
                 )));
             };
+            place.kept.stand_in();
             thread::sleep(pause);
             if !place.kept.is_current(&lock)? {
                 return Ok(());
@@ -405,11 +448,17 @@ struct Place {
 }
 
 impl Place {
-    fn serves(&mut self, serving: Serving, changed: Option<Kept>) {
-        self.arguments = serving.arguments;
+    /// Takes what a daemon said about it, and returns whether it serves. One
+    /// that had to listen anew says so before it serves.
+    fn hears(&mut self, serving: Option<Serving>, changed: Option<Kept>) -> bool {
         if let Some(changed) = changed {
             self.kept = changed;
         }
+        let Some(serving) = serving else {
+            return false;
+        };
+        self.arguments = serving.arguments;
+        true
     }
 }
 
@@ -547,7 +596,8 @@ impl Service {
             Ok(process) => Some(process),
             Err(error)
                 if error.kind() == io::ErrorKind::NotFound
-                    || error.raw_os_error() == Some(libc::ESRCH) =>
+                    // Which one says that it was reaped depends on the kernel.
+                    || matches!(error.raw_os_error(), Some(libc::ESRCH | libc::EINVAL)) =>
             {
                 None
             }
@@ -571,7 +621,9 @@ impl Service {
             None => crate::process::current_executable()?,
         };
         let arguments = [&[SUPERVISED.to_owned()], arguments].concat();
-        let (channel, child) = Channel::start(program, name.as_os_str(), &arguments)?;
+        // Until the lease names it, whoever stops the daemon stops this process.
+        let (channel, child) =
+            Channel::start(program, name.as_os_str(), &arguments, Ends::WithThis)?;
         // It is this process's own child, so the number stays its own.
         let process = PinnedProcess::open_unreaped(child.id())?;
         Ok(Self {
@@ -629,10 +681,7 @@ impl Service {
             match hear(&mut [&mut *self], None)? {
                 Some((_, Heard::Said(word, _))) if word.leaving => return Ok(Outcome::Settled),
                 Some((_, Heard::Said(word, changed))) => {
-                    if let Some(serving) = word.serving {
-                        self.served = true;
-                        place.serves(serving, changed);
-                    }
+                    self.served |= place.hears(word.serving, changed);
                     if let Some(Replace { program }) = word.replace
                         && let Some(outcome) = self.replace(&program, place)?
                     {
@@ -682,6 +731,7 @@ impl Service {
             new.kill()?;
             return Ok(Some(Outcome::Settled));
         };
+        place.kept.stand_in();
         new.go(
             Go {
                 replaces: Some(note),
@@ -716,9 +766,7 @@ impl Service {
                     return Ok(Warmed::Without(Outcome::Settled));
                 }
                 Some((0, Heard::Said(word, changed))) => {
-                    if let Some(serving) = word.serving {
-                        place.serves(serving, changed);
-                    }
+                    place.hears(word.serving, changed);
                     if word.replace.is_some() {
                         self.tell(&Word {
                             refused: Some("another version is starting".into()),
@@ -796,12 +844,9 @@ impl Service {
                         return Ok(Proved::Failed(why));
                     }
                     healthy |= word.healthy;
-                    if let Some(serving) = word.serving {
-                        if !self.served {
-                            deadline = Instant::now() + TRIAL;
-                        }
+                    if place.hears(word.serving, changed) && !self.served {
                         self.served = true;
-                        place.serves(serving, changed);
+                        deadline = Instant::now() + TRIAL;
                     }
                     if word.replace.is_some() {
                         // It asks its own supervisor again once it is kept.
@@ -900,6 +945,8 @@ impl Supervision {
         let (Some(go), Some(kept)) = (word.go, kept) else {
             return Err(invalid("the supervisor didn't say what to go on with"));
         };
+        // From here on, being told to stop also means that no other is started.
+        daemon::install_signal_handlers()?;
         // If this start fails, the next one goes on with the same.
         SERVICE.begin(channel.0.as_fd())?;
         Ok(Self::After(Successor { channel, kept, go }))
@@ -1000,12 +1047,47 @@ impl Successor {
                 "the daemon before this one ended unasked; this one takes its place"
             );
         }
-        HostLease::acquire_again(paths, proof, self.kept.lock.try_clone()?)
+        let lease = HostLease::acquire_again(paths, proof, self.kept.lock.try_clone()?)?;
+        // The lease names this daemon now. If the supervisor ends from here on,
+        // the daemon starts another.
+        end_with_parent(false)?;
+        if daemon::termination_requested() {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "the daemon was told to stop before it served",
+            )
+            .into());
+        }
+        Ok(lease)
     }
 
-    /// The listener clients may already be waiting at, or `None` if nobody can
-    /// find it any more. The caller holds the lease.
-    pub(crate) fn listener(&self, paths: &RuntimePaths) -> io::Result<Option<UnixListener>> {
+    /// The listener clients may already be waiting at, or what `bind` answers
+    /// if nobody can find that one any more. The caller holds the lease.
+    #[cfg(not(target_os = "macos"))]
+    pub(crate) fn listener(
+        &self,
+        paths: &RuntimePaths,
+        bind: impl FnOnce() -> io::Result<UnixListener>,
+    ) -> io::Result<UnixListener> {
+        if let Some(listener) = self.kept_listener(paths)? {
+            return Ok(listener);
+        }
+        let listener = bind()?;
+        // If this start fails, the next one goes on with the new listener.
+        let kept = Kept {
+            listener: listener.try_clone()?,
+            lock: self.kept.lock.try_clone()?,
+        };
+        if let Err(error) = self.channel.send(Word::default(), &kept) {
+            tracing::warn!(%error, "the supervisor doesn't have the new listener");
+        }
+        Ok(listener)
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn kept_listener(&self, paths: &RuntimePaths) -> io::Result<Option<UnixListener>> {
+        use std::os::unix::fs::FileTypeExt;
+
         match fs::symlink_metadata(&paths.socket) {
             Ok(named) if named.file_type().is_socket() => {}
             Ok(_) => return Ok(None),
@@ -1211,6 +1293,10 @@ fn keep_supervised(duties: &Duties, kept: &Kept, mut channel: Option<Channel>) {
             return;
         }
         tracing::warn!("the daemon's supervisor ended; starting another");
+        thread::sleep(PAUSES[ended_soon as usize]);
+        if SERVICE.leaving() {
+            return;
+        }
     }
 }
 
@@ -1226,8 +1312,12 @@ fn stay_supervised(duties: &Duties, kept: &Kept, channel: Option<Channel>) -> io
     let (channel, child) = match channel {
         Some(channel) => (channel, None),
         None => {
-            let (channel, child) =
-                Channel::start(None, "cagents-keeper".as_ref(), &[SUPERVISE.to_owned()])?;
+            let (channel, child) = Channel::start(
+                None,
+                "cagents-keeper".as_ref(),
+                &[SUPERVISE.to_owned()],
+                Ends::ByItself,
+            )?;
             (channel, Some(child))
         }
     };
