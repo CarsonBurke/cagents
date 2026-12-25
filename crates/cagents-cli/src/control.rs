@@ -511,7 +511,8 @@ where
     // When the local daemon confirms from kernel ancestry that this process
     // runs directly in an interactive shell the person opened (#7871), lift
     // user-only CLI refusals — while keeping daemon-lifecycle commands refused
-    // so a hosted shell cannot stop or upgrade the daemon hosting it.
+    // so a hosted shell cannot stop or upgrade the daemon hosting it. The saved
+    // Linear key is also open to an agent the daemon says has Full approvals.
     let hosted = std::env::var_os(cagents::agent_execution::AUTHORITY_ENV).is_some();
     let local = cli
         .global
@@ -526,6 +527,7 @@ where
             _ => None,
         }
         && !caller_is_person_in_shell()
+        && !(matches!(cli.command, TopCommand::Linear(_)) && caller_has_full_approvals())
     {
         emit_error(cli.global.json, &error);
         return ExitCode::FAILURE;
@@ -2807,23 +2809,39 @@ fn limit_reached(
 /// missing/malformed authority, absent daemon lease, or connection/handshake
 /// failure fails closed (`false`) without touching an unserved socket.
 fn caller_is_person_in_shell() -> bool {
+    local_daemon_for_hosted_caller().is_some_and(|client| {
+        client.supports(cagents::terminal_ipc::capabilities::Capability::PersonStanding)
+    })
+}
+
+/// Asks the local daemon, as [`caller_is_person_in_shell`] does, whether the
+/// agent this process belongs to has Full approvals on this computer. Only the
+/// daemon knows: it resolves the session's authority and reads its approvals.
+/// Any failure is a no.
+fn caller_has_full_approvals() -> bool {
+    local_daemon_for_hosted_caller()
+        .is_some_and(|client| has_full_approvals(client, Authority::from_environment()))
+}
+
+fn has_full_approvals(mut client: ControlClient, authority: Authority) -> bool {
+    client.authenticate(authority).is_ok() && confirm_shared_reach(&mut client).is_ok()
+}
+
+/// A connection to the local daemon that is already running, for a process
+/// that carries a session's authority.
+fn local_daemon_for_hosted_caller() -> Option<ControlClient> {
     let valid_authority = std::env::var_os(cagents::agent_execution::AUTHORITY_ENV)
         .and_then(|value| value.into_string().ok())
         .is_some_and(|value| !value.is_empty());
     if !valid_authority {
-        return false;
+        return None;
     }
-    let Ok(paths) = cagents::daemon::RuntimePaths::discover() else {
-        return false;
-    };
+    let paths = cagents::daemon::RuntimePaths::discover().ok()?;
     if !cagents::daemon::HostLease::is_held(&paths).unwrap_or(false) {
-        return false;
+        return None;
     }
     let deadline = Instant::now() + Duration::from_secs(2);
-    let Ok(client) = ControlClient::connect_before(&paths.socket, deadline) else {
-        return false;
-    };
-    client.supports(cagents::terminal_ipc::capabilities::Capability::PersonStanding)
+    ControlClient::connect_before(&paths.socket, deadline).ok()
 }
 
 /// Asks the daemon whether the caller `client` connected as may change more

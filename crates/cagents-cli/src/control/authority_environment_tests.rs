@@ -387,6 +387,67 @@ fn present_authority_never_downgrades_terminal_or_work_cli_to_user() {
     );
 }
 
+/// The saved Linear key opens to an agent on the daemon's word alone: one it
+/// refuses, whether by its authority or by its approvals, stays refused.
+#[test]
+fn only_the_daemon_says_an_agent_has_full_approvals() {
+    for (authenticates, permitted) in [(true, true), (true, false), (false, false)] {
+        let (stream, mut peer) = UnixStream::pair().unwrap();
+        let server = thread::spawn(move || {
+            peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let proof = HostSessionProof {
+                host_session_id: HostSessionId::new("fixture-host"),
+                boot_id: BootId::new("fixture-boot"),
+                host_incarnation: HostIncarnation::new("fixture-incarnation"),
+            };
+            let connect: ClientEnvelope = read_frame(&mut peer).unwrap().unwrap();
+            assert!(matches!(connect.request, ClientRequest::Connect { .. }));
+            respond(
+                &mut peer,
+                &proof,
+                connect.request_id,
+                ServerResponse::Connected {
+                    proof: proof.clone(),
+                    resumed: Vec::new(),
+                },
+            );
+            let mut next = connect.request_id + 1;
+            let request = receive(&mut peer, &proof, &mut next);
+            let ClientRequest::Authenticate { authority } = &request.request else {
+                panic!("the caller must name itself first");
+            };
+            assert_eq!(authority.token(), Some(FAKE_AUTHORITY));
+            if authenticates {
+                respond(
+                    &mut peer,
+                    &proof,
+                    request.request_id,
+                    ServerResponse::Accepted,
+                );
+                let request = receive(&mut peer, &proof, &mut next);
+                assert!(matches!(
+                    request.request,
+                    ClientRequest::ChatCapacityInspect
+                ));
+                if permitted {
+                    respond(&mut peer, &proof, request.request_id, capacity_fixture());
+                } else {
+                    refuse(&mut peer, &proof, request.request_id);
+                }
+            } else {
+                refuse(&mut peer, &proof, request.request_id);
+            }
+            assert!(read_frame::<ClientEnvelope>(&mut peer).unwrap().is_none());
+        });
+        let client = ControlClient::from_stream(stream).unwrap();
+        assert_eq!(
+            has_full_approvals(client, Authority::session(FAKE_AUTHORITY.into())),
+            permitted
+        );
+        server.join().unwrap();
+    }
+}
+
 /// Whether the fake peer lets `role` change the Work board, as the daemon
 /// lets the person and an agent with Full approvals.
 fn permits_work(role: &str) -> bool {

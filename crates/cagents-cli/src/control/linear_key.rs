@@ -87,12 +87,13 @@ pub(super) fn execute(
     })
 }
 
-/// Why an agent can't change the key every session uses, which is the person's.
+/// Why an agent can't change the key every session uses, unless the daemon says
+/// it has Full approvals.
 pub(in crate::control) fn hosted_refusal(command: &LinearCommand) -> Option<AppError> {
     matches!(command.command, Operation::Key { .. }).then(|| {
         AppError::new(
             "permission_denied",
-            "Only the person can change the saved Linear key, by running this in their own terminal. Don't ask for the key in a conversation",
+            "Only the person, in their own terminal, or an agent with Full approvals on this computer can change the saved Linear key. Don't ask for the key in a conversation",
         )
     })
 }

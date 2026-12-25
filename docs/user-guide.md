@@ -780,6 +780,10 @@ starts without your shell's environment. It needs `secret-tool`
 `LINEAR_API_KEY` is used before a saved one. Cagents keeps the key nowhere else
 and never puts it in command arguments.
 
+An agent with **Full approvals** on this computer can run both commands, for
+example to save a key from a file it pipes in. Other agents are refused. Don't
+paste the key in a conversation, where it would be kept with the transcript.
+
 For multiple workspaces, save each key under a name, with
 `cagents linear --workspace WORK key set` or in `CAGENTS_LINEAR_API_KEY_WORK`,
 and select it with `--workspace WORK`. Names contain ASCII letters, digits, and
