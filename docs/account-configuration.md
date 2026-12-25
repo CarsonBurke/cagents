@@ -11,6 +11,11 @@ each new chat.
    To add a login that already has its own folder, choose **Existing Claude
    home** or the one for your agent.
 
+If a new account's sign-in doesn't finish, its tab offers to try again; closing
+the tab cancels it. If cagents can't check who signed in, or can't save the
+account, its row in the list has **Try again**. You can also leave it: cagents
+checks again when it starts, once an hour has passed since the sign-in began.
+
 With more than one account for an agent, its new chats have an account menu under
 the message box.
 To sign in to an agent that **Add account** doesn't list, use its own command in a
@@ -184,7 +189,8 @@ signed in at the same time in separate homes.
 
 To refresh an existing login, choose **Sign in again** in its account menu.
 Local Codex accounts also offer **Sign in again with a code**, which keeps
-the same home and works without an available local browser callback port.
+the same home. **Sign in again** uses a code by itself, and says so, while
+Codex's browser sign-in is busy.
 Finish or close an account's current sign-in terminal before starting another.
 When it finishes, its tab closes and the pane you started it from comes back; if
 you have gone elsewhere meanwhile, the tab stays and says that you're signed in.
