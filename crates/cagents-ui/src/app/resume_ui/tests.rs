@@ -6451,3 +6451,122 @@ fn preview_heading_abbreviates_home_directory_paths() {
         );
     }
 }
+
+#[test]
+fn resume_footer_and_row_actions_match_open_closed_and_blocked_states() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    app.resume_ui.open = true;
+
+    let closed_entry = saved(Path::new("/fixture/closed"));
+    let closed_row = Row::saved(closed_entry, "Closed chat".into(), "closed".into());
+
+    let mut open_row = Row::saved(
+        saved(Path::new("/fixture/open")),
+        "Open chat".into(),
+        "open".into(),
+    );
+    open_row.open = true;
+
+    let mut elsewhere_row = Row::saved(
+        saved(Path::new("/fixture/elsewhere")),
+        "Elsewhere chat".into(),
+        "elsewhere".into(),
+    );
+    elsewhere_row.elsewhere = true;
+
+    let missing_dir = PathBuf::from("/fixture/missing");
+    app.resume_ui.missing.insert(missing_dir.clone());
+    let mut missing_claude = Row::saved(
+        saved(&missing_dir),
+        "Missing Claude".into(),
+        "missing".into(),
+    );
+    missing_claude.provider = Provider::Claude;
+
+    let mut missing_codex_entry = saved(&missing_dir);
+    missing_codex_entry.session = chat::fresh_session(
+        Provider::Codex,
+        TerminalId::new(),
+        missing_dir.clone(),
+        &crate::account::Account::system(Provider::Codex),
+    )
+    .unwrap();
+    let missing_codex = Row::saved(
+        missing_codex_entry,
+        "Missing Codex".into(),
+        "missing".into(),
+    );
+
+    app.resume_ui.rows = vec![
+        closed_row,
+        open_row,
+        elsewhere_row,
+        missing_claude,
+        missing_codex,
+    ];
+    app.resume_ui.visible = (0..app.resume_ui.rows.len()).collect();
+
+    assert_eq!(
+        app.resume_row_action(&app.resume_ui.rows[0]),
+        view::RowAction::Resume
+    );
+    assert_eq!(
+        app.resume_row_action(&app.resume_ui.rows[1]),
+        view::RowAction::Switch
+    );
+    assert_eq!(
+        app.resume_row_action(&app.resume_ui.rows[2]),
+        view::RowAction::Blocked
+    );
+    assert_eq!(
+        app.resume_row_action(&app.resume_ui.rows[3]),
+        view::RowAction::OpenReadOnly
+    );
+    assert_eq!(
+        app.resume_row_action(&app.resume_ui.rows[4]),
+        view::RowAction::Blocked
+    );
+
+    let footer_texts = |app: &Cagents| {
+        crate::app::chat_ui::tests::texts(app.resume_footer(), iced::Size::new(900.0, 60.0))
+    };
+    app.resume_ui.selected = Some(0);
+    let closed_footer = footer_texts(&app);
+    assert!(
+        closed_footer.iter().any(|t| t == "Resume"),
+        "{closed_footer:?}"
+    );
+    assert!(
+        closed_footer.iter().any(|t| t == "resume"),
+        "{closed_footer:?}"
+    );
+
+    app.resume_ui.selected = Some(1);
+    let open_footer = footer_texts(&app);
+    assert!(
+        open_footer.iter().any(|t| t == "Switch to chat"),
+        "{open_footer:?}"
+    );
+    assert!(open_footer.iter().any(|t| t == "switch"), "{open_footer:?}");
+
+    app.resume_ui.selected = Some(2);
+    let blocked_footer = footer_texts(&app);
+    assert!(
+        !blocked_footer.iter().any(|t| matches!(
+            t.as_str(),
+            "resume" | "switch" | "open" | "copy" | "open read-only" | "open in new chat"
+        )),
+        "blocked row must not advertise an Enter action: {blocked_footer:?}"
+    );
+
+    app.resume_ui.selected = Some(3);
+    let readonly_footer = footer_texts(&app);
+    assert!(
+        readonly_footer.iter().any(|t| t == "Open read-only"),
+        "{readonly_footer:?}"
+    );
+    assert!(
+        readonly_footer.iter().any(|t| t == "open read-only"),
+        "{readonly_footer:?}"
+    );
+}

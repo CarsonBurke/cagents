@@ -250,13 +250,13 @@ impl Cagents {
             }
         };
         let chosen = state.selected_row();
+        let chosen_action = chosen.map(|row| self.resume_row_action(row));
         let search =
             crate::ui_controls::field::search("Search titles, messages, branches…", &state.query)
                 .id(focus_id())
                 .on_input(|query| Message::ResumeConversation(Action::Query(query)))
                 .on_submit_maybe(
-                    chosen
-                        .is_some_and(|row| self.resume_row_admitted(row))
+                    (!state.loading && chosen_action.is_some_and(RowAction::is_enabled))
                         .then_some(|_| Message::ResumeConversation(Action::Submit)),
                 )
                 // Focus stays in the field while the keys move the selection, so
@@ -422,9 +422,10 @@ impl Cagents {
         search: Option<&Search<'_>>,
     ) -> Element<'a, Message> {
         let content = self.resume_row_content(row, now, search, selected);
+        let row_action = self.resume_row_action(row);
         let button = widget::button::custom(content)
             .id(row_id(row.card))
-            .name(choosing_name(row))
+            .name(row_action.accessible_name(row))
             .selected(selected)
             .class(sidebar::navigation_row_style(selected))
             .padding(0)
@@ -478,9 +479,10 @@ impl Cagents {
             .take(count)
             .filter_map(|&index| state.rows.get(index))
             .map(|row| {
+                let row_action = self.resume_row_action(row);
                 widget::button::custom(self.resume_row_content(row, now, None, false))
                     .id(widget::Id::new(format!("start.resume.{}", row.card)))
-                    .name(choosing_name(row))
+                    .name(row_action.accessible_name(row))
                     .class(sidebar::navigation_row_style(false))
                     .padding(0)
                     .width(Length::Fill)
@@ -636,9 +638,9 @@ impl Cagents {
         if row.open {
             return Some((
                 if row.unsent.is_some() {
-                    "Already open. Resuming brings this message to it."
+                    "Already open in this window. Brings this message to it."
                 } else {
-                    "Already open. Resuming switches to it."
+                    "Already open in this window."
                 }
                 .to_owned(),
                 design::accent_text,
@@ -996,8 +998,69 @@ impl Cagents {
             .into()
     }
 
-    fn resume_footer(&self) -> Element<'_, Message> {
+    /// What acting on `row` does right now, driving the primary footer button,
+    /// the Enter key hint, and the row's accessible name from one rule.
+    pub(super) fn resume_row_action(&self, row: &Row) -> RowAction {
+        if !self.resume_row_admitted(row) {
+            return RowAction::Blocked;
+        }
+        if row.elsewhere {
+            return if row.copies_unsent_words() {
+                RowAction::CopyMessage
+            } else {
+                RowAction::Blocked
+            };
+        }
+        if row.open {
+            return if row.unsent.is_some() {
+                RowAction::OpenWithMessage
+            } else {
+                RowAction::Switch
+            };
+        }
+        if self.resume_ui.missing.contains(&row.directory) {
+            let reads_history = self
+                .resume_row_entry(row)
+                .is_some_and(|entry| entry.session.launch.reads_history_once_gone());
+            if self.unsent_while_agent_runs(row).is_some() {
+                return if reads_history {
+                    RowAction::OpenReadOnly
+                } else {
+                    RowAction::Blocked
+                };
+            }
+            if row.unsent.is_some() {
+                return RowAction::OpenInNewChat;
+            }
+            return if reads_history {
+                RowAction::OpenReadOnly
+            } else {
+                RowAction::Blocked
+            };
+        }
+        RowAction::Resume
+    }
+
+    fn resume_row_blocked_reason(&self, row: &Row) -> &'static str {
+        if !self.resume_row_admitted(row) {
+            return "This workspace is read-only right now.";
+        }
+        if row.elsewhere {
+            return "This chat is already open in another window.";
+        }
+        if let Some(reason) = self.unsent_while_agent_runs(row) {
+            return reason;
+        }
+        if self.resume_ui.missing.contains(&row.directory) {
+            return "Its folder no longer exists.";
+        }
+        "This chat cannot be resumed here."
+    }
+
+    pub(super) fn resume_footer(&self) -> Element<'_, Message> {
         let state = &self.resume_ui;
+        let chosen = state.selected_row();
+        let chosen_action = chosen.map(|row| self.resume_row_action(row));
         let status: Element<'_, Message> = if let Some(reason) = self.workspace_write_hold_reason()
         {
             design::caption(reason).into()
@@ -1009,18 +1072,13 @@ impl Cagents {
             design::caption("Opening the chat…").into()
         } else {
             // Only the keys that do something now: nothing listed is
-            // nothing to choose or resume, and without places to look Tab
-            // has nowhere to go.
+            // nothing to choose or resume, blocked rows don't claim Enter
+            // works, and without places to look Tab has nowhere to go.
             let listed = !state.visible.is_empty();
-            let chosen = state.selected_row();
-            let copies = chosen.is_some_and(Row::copies_unsent_words);
+            let enter_hint = chosen_action.and_then(RowAction::enter_hint);
             let hints: [(&[&str], &str, bool); 5] = [
                 (&["Up", "Down"], "choose", listed),
-                (
-                    &["Enter"],
-                    if copies { "copy" } else { "resume" },
-                    chosen.is_some(),
-                ),
+                (&["Enter"], enter_hint.unwrap_or(""), enter_hint.is_some()),
                 (&["Delete"], "discard message", self.delete_discards()),
                 (&["Tab"], "where to look", state.scope.is_some()),
                 (&["Escape"], "close", true),
@@ -1052,27 +1110,179 @@ impl Cagents {
             .align_y(Alignment::Center)
             .into()
         };
-        workspace_switcher::panel_footer(
-            status,
-            Some(
-                crate::ui_controls::button::secondary("Cancel")
-                    .id(widget::Id::new("conversation-resume.cancel"))
-                    .on_press(Message::ResumeConversation(Action::Close))
-                    .into(),
-            ),
-        )
+        let primary_label = chosen_action.map_or("Resume", RowAction::button_label);
+        let primary_enabled = !state.loading && chosen_action.is_some_and(RowAction::is_enabled);
+        let mut primary = crate::ui_controls::button::primary(primary_label)
+            .id(widget::Id::new("conversation-resume.submit"))
+            .on_press_maybe(primary_enabled.then_some(Message::ResumeConversation(Action::Submit)));
+        if !state.loading && chosen_action == Some(RowAction::Blocked) {
+            primary = primary.disabled_reason(
+                chosen.map_or("This chat cannot be resumed here.", |row| {
+                    self.resume_row_blocked_reason(row)
+                }),
+            );
+        }
+        let trailing: Element<'_, Message> = widget::row::with_children(vec![
+            crate::ui_controls::button::secondary("Cancel")
+                .id(widget::Id::new("conversation-resume.cancel"))
+                .on_press(Message::ResumeConversation(Action::Close))
+                .into(),
+            primary.into(),
+        ])
+        .spacing(space::S)
+        .align_y(Alignment::Center)
+        .into();
+        workspace_switcher::panel_footer(status, Some(trailing))
     }
 }
 
-/// An excerpt as the preview shows it: one cut short ends on an ellipsis,
-/// which rendered Markdown cannot fade into.
+/// What pressing Enter or the primary button does for a chosen resume row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum RowAction {
+    Resume,
+    Switch,
+    OpenWithMessage,
+    CopyMessage,
+    OpenReadOnly,
+    OpenInNewChat,
+    Blocked,
+}
+
+impl RowAction {
+    fn is_enabled(self) -> bool {
+        self != Self::Blocked
+    }
+
+    fn button_label(self) -> &'static str {
+        match self {
+            Self::Resume | Self::Blocked => "Resume",
+            Self::Switch => "Switch to chat",
+            Self::OpenWithMessage => "Open chat",
+            Self::CopyMessage => "Copy message",
+            Self::OpenReadOnly => "Open read-only",
+            Self::OpenInNewChat => "Open in new chat",
+        }
+    }
+
+    fn enter_hint(self) -> Option<&'static str> {
+        Some(match self {
+            Self::Resume => "resume",
+            Self::Switch => "switch",
+            Self::OpenWithMessage => "open",
+            Self::CopyMessage => "copy",
+            Self::OpenReadOnly => "open read-only",
+            Self::OpenInNewChat => "open in new chat",
+            Self::Blocked => return None,
+        })
+    }
+
+    fn accessible_name(self, row: &Row) -> String {
+        match self {
+            Self::CopyMessage => format!("Copy the unsent message of {}", row.title),
+            Self::Switch => format!("Switch to {}", row.title),
+            Self::OpenWithMessage => format!("Open {} with unsent message", row.title),
+            Self::OpenReadOnly => format!("Open {} read-only", row.title),
+            Self::OpenInNewChat => format!("Open unsent message of {} in new chat", row.title),
+            Self::Resume => format!("Resume {}", row.title),
+            Self::Blocked => format!("{}, unavailable here", row.title),
+        }
+    }
+}
+
+/// An excerpt as the preview shows it: one cut short trims back to a word
+/// boundary, balances any open code fence or inline code span, and ends on an
+/// ellipsis, which rendered Markdown cannot fade into.
 fn shown(excerpt: &str) -> String {
     let (text, limit) = scan::shown_excerpt(excerpt);
-    let mut chars = text.char_indices();
-    match chars.nth(limit) {
-        Some((end, _)) => format!("{}…", text[..end].trim_end()),
-        None => text.to_owned(),
+    let Some((raw_end, _)) = text.char_indices().nth(limit) else {
+        return text.to_owned();
+    };
+    let mut prefix = &text[..raw_end];
+    if text[raw_end..]
+        .chars()
+        .next()
+        .is_some_and(|ch| !ch.is_whitespace())
+        && let Some(boundary) = prefix.rfind(char::is_whitespace)
+        && boundary > 0
+    {
+        prefix = &prefix[..boundary];
     }
+    let kept = prefix.trim_end();
+
+    let mut open_fence: Option<(char, usize)> = None;
+    let mut inline_ticks: usize = 0;
+    let mut fence_lines_after_open: usize = 0;
+    let mut last_fence_line_start: usize = 0;
+    let mut offset: usize = 0;
+    for line in kept.split('\n') {
+        let trimmed_line = line.trim_start();
+        if let Some((fence, count)) = open_fence {
+            let leading = trimmed_line.chars().take_while(|&ch| ch == fence).count();
+            if leading >= count && trimmed_line[leading * fence.len_utf8()..].trim().is_empty() {
+                open_fence = None;
+                fence_lines_after_open = 0;
+            } else {
+                fence_lines_after_open += 1;
+            }
+        } else if trimmed_line.is_empty() {
+            inline_ticks = 0;
+        } else if (trimmed_line.starts_with("```") || trimmed_line.starts_with("~~~")) && {
+            let fence = trimmed_line.chars().next().unwrap();
+            let count = trimmed_line.chars().take_while(|&ch| ch == fence).count();
+            fence != '`' || !trimmed_line[count..].contains('`')
+        } {
+            let fence = trimmed_line.chars().next().unwrap();
+            let count = trimmed_line.chars().take_while(|&ch| ch == fence).count();
+            open_fence = Some((fence, count));
+            inline_ticks = 0;
+            fence_lines_after_open = 0;
+            last_fence_line_start = offset;
+        } else {
+            let mut chars = line.chars().peekable();
+            while let Some(ch) = chars.next() {
+                if ch == '`' {
+                    let mut count = 1;
+                    while chars.peek() == Some(&'`') {
+                        chars.next();
+                        count += 1;
+                    }
+                    if inline_ticks == 0 {
+                        inline_ticks = count;
+                    } else if inline_ticks == count {
+                        inline_ticks = 0;
+                    }
+                }
+            }
+        }
+        offset += line.len() + 1;
+    }
+
+    if let Some((fence, count)) = open_fence {
+        if fence_lines_after_open == 0 {
+            let before = kept[..last_fence_line_start].trim_end();
+            if !before.is_empty() {
+                return format!("{before}…");
+            }
+        }
+        let close: String = std::iter::repeat_n(fence, count).collect();
+        return format!("{kept}\n{close}\n…");
+    }
+    if inline_ticks > 0 {
+        let without_ticks = kept.trim_end_matches('`');
+        if kept.len() - without_ticks.len() >= inline_ticks {
+            let before = without_ticks.trim_end();
+            if !before.is_empty() {
+                return format!("{before}…");
+            }
+        }
+        let close = "`".repeat(inline_ticks);
+        return format!("{kept}{close}…");
+    }
+    let stripped = kept
+        .trim_end_matches(['(', '[', '{', '"', '\'', ',', ';', ':', '.'])
+        .trim_end();
+    let prose = if stripped.is_empty() { kept } else { stripped };
+    format!("{prose}…")
 }
 
 /// What the picker is searched for.
@@ -1273,15 +1483,6 @@ fn bubble<'a>(text: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
     .align_x(Alignment::End)
     .width(Length::Fill)
     .into()
-}
-
-/// What pressing the row of a chat does, for a reader who hears it.
-fn choosing_name(row: &Row) -> String {
-    if row.copies_unsent_words() {
-        format!("Copy the unsent message of {}", row.title)
-    } else {
-        format!("Resume {}", row.title)
-    }
 }
 
 /// What a chat had not sent: its messages, then the names of its files.
@@ -1550,5 +1751,40 @@ mod tests {
         let cut = shown(&long);
         assert!(cut.ends_with("word…"), "{cut:?}");
         assert!(cut.chars().count() <= 601);
+
+        // Cutting mid-word trims back to the previous word boundary and avoids
+        // trailing sentence punctuation right before the ellipsis.
+        let sentence = format!(
+            "{}All 14 auth tests pass. Want me to open a pull request?",
+            "a ".repeat(288)
+        );
+        let cut = shown(&sentence);
+        assert!(
+            cut.ends_with("All 14 auth tests pass…"),
+            "expected clean word boundary, got {cut:?}"
+        );
+
+        // Cutting inside an inline code span closes it so Markdown stays balanced.
+        let inline = format!(
+            "{}See `cargo test --lib account_ui` for details",
+            "x ".repeat(290)
+        );
+        let cut = shown(&inline);
+        assert!(cut.ends_with("`…") || !cut.contains('`'), "{cut:?}");
+        assert_eq!(
+            cut.matches('`').count() % 2,
+            0,
+            "unbalanced backticks: {cut:?}"
+        );
+
+        // Cutting inside a fenced code block closes the fence cleanly without
+        // stripping code syntax like `{` from the last retained line.
+        let fenced = format!(
+            "{}\n```rust\nfn main() {{\n    println!(\"hi\");\n}}\n```",
+            "y ".repeat(288)
+        );
+        let cut = shown(&fenced);
+        assert!(cut.ends_with("\n```\n…"), "unclosed fence: {cut:?}");
+        assert!(cut.contains("fn main() {"), "code brace preserved: {cut:?}");
     }
 }
