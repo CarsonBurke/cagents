@@ -404,6 +404,7 @@ impl Server {
         let usage = state.usage.clone();
         let requests = state.open_requests().to_vec();
         let request_readings = state.request_readings.clone();
+        let request_declines = state.request_declines.clone();
         let active_model = state.active_model.clone();
         let active_model_revision = state.active_model_revision;
         let background = state.background();
@@ -426,6 +427,7 @@ impl Server {
         let interrupt_stops_background = state.capabilities.interrupt_stops_background;
         let queued_input = !state.queued_messages.is_empty();
         let steers_courier = self.actor.courier_steerable() && self.actor.can_admit_work();
+        let takes_courier_steers = self.actor.takes_courier_steers();
         let compact = state.capabilities.compact;
         let prompt_eligible =
             super::super::super::accepts_prompt(&state) && self.actor.can_admit_work();
@@ -447,6 +449,7 @@ impl Server {
         let ready = ready && close.ready;
         let idle = prompt_eligible && !completed && !close.closing;
         let steers_courier = steers_courier && !completed && !close.closing;
+        let takes_courier_steers = takes_courier_steers && !completed && !close.closing;
         let owns_work = close.owns_work;
         let completed = close.completed;
         let provider_process = self.actor.provider_process();
@@ -489,6 +492,7 @@ impl Server {
             usage,
             requests,
             request_readings,
+            request_declines,
             binds_requests: true,
             raw_requests: Default::default(),
             notification_content: Vec::new(),
@@ -506,6 +510,7 @@ impl Server {
             idle,
             queued_input,
             steers_courier,
+            takes_courier_steers,
             compact: Some(compact),
             failure,
             finished_at: self.actor.finished_at(),

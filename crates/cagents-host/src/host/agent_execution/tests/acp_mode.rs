@@ -983,7 +983,684 @@ fn stopped_antigravity_recovers_a_mode_confirmed_after_readiness() {
             .count(),
         1
     );
+
+    // Its launch still names Auto the next time.
+    let again = host.lock().unwrap().chats[&id].handle();
+    std::fs::write(provider.join("signed-out"), "").unwrap();
+    command(Command::Prompt {
+        text: "Another prompt refused for sign-in".into(),
+        attachments: Vec::new(),
+        mode: PromptMode::Send,
+    });
+    eventually(
+        || again.is_completed(),
+        "the reopened provider did not exit after the refusal",
+    );
+    std::fs::remove_file(provider.join("signed-out")).unwrap();
+    let source = host.lock().unwrap().chats[&id].current_session();
+    request(ClientRequest::ChatResumeDirect {
+        source,
+        execution_environment: Default::default(),
+    });
+    let last = host.lock().unwrap().chats[&id].handle();
+    eventually(
+        || last.permission_mode().as_deref() == Some("plan"),
+        "the second reopening lost Plan",
+    );
     request(ClientRequest::ChatClose { chat_id: id });
+}
+
+/// Muse takes its mode from its launch alone.
+#[test]
+fn a_muse_agent_keeps_a_narrower_mode_each_time_it_is_reopened() {
+    if isolated("host::agent_execution::tests::acp_mode::a_muse_agent_keeps_a_narrower_mode_each_time_it_is_reopened").is_some() {
+        return;
+    }
+    let (host, mut request, path) = fixture();
+    let root = path.parent().unwrap();
+    install_fixture_scripts(root);
+    install_muse_account();
+    install_fixture_provider(root, "muse", "muse");
+    let Destination::New(spec) = &mut request.destination else {
+        unreachable!()
+    };
+    spec.provider = Provider::Muse;
+    spec.permission_mode = Some("auto".into());
+    let person = Authority::default();
+    let accepted = submit(&host, &person, request).unwrap();
+    assert_eq!(settled(&host, accepted.run.id).state, State::Succeeded);
+    let handle = || {
+        let (agent, _) = status(&host, &person, accepted.agent.id).unwrap();
+        let Some(HostedSession::Chat(session)) = agent.session else {
+            panic!("Muse did not bind the conversation");
+        };
+        (session.id, live_chat(&host, &session).unwrap())
+    };
+    let is_manual = |handle: &chat::runtime::Handle| {
+        handle
+            .permission_mode()
+            .is_some_and(|mode| chat::permission_mode::meaning(Provider::Muse, &mode) == "manual")
+    };
+    let (id, first) = handle();
+    assert!(!is_manual(&first));
+    let choosing = continuation::choosing_mode(&host, id, "manual").unwrap();
+    first
+        .command(Command::SetPermissionMode {
+            mode: "manual".into(),
+        })
+        .unwrap();
+    drop(choosing);
+    eventually(|| is_manual(&first), "Muse did not confirm its new mode");
+    let mut running = first;
+    for key in ["first-reopening", "second-reopening"] {
+        running.close().unwrap();
+        let (next, _) = prompt(
+            &host,
+            &person,
+            Submit {
+                name: None,
+                destination: Destination::Existing(accepted.agent.id),
+                prompt: "Go on".into(),
+                idempotency_key: key.into(),
+            },
+            false,
+        )
+        .unwrap();
+        let run = settled(&host, next.run.id);
+        assert_eq!(run.state, State::Succeeded, "{run:?}");
+        running = handle().1;
+        assert!(is_manual(&running), "{key}");
+    }
+    crate::host::finish_chat_shutdown(&host).unwrap();
+}
+
+/// A parked chat has no process to be told, and wakes in the mode chosen last,
+/// also where that never reached the one it had.
+#[test]
+fn a_parked_chat_wakes_in_the_mode_chosen_before() {
+    if isolated(
+        "host::agent_execution::tests::acp_mode::a_parked_chat_wakes_in_the_mode_chosen_before",
+    )
+    .is_some()
+    {
+        return;
+    }
+    let (host, mut request, path) = fixture();
+    let root = path.parent().unwrap();
+    install_fixture_scripts(root);
+    let state = install_fixture_provider(root, "agy", "agy");
+    let Destination::New(spec) = &mut request.destination else {
+        unreachable!()
+    };
+    spec.provider = Provider::Antigravity;
+    spec.permission_mode = Some("auto".into());
+    let person = Authority::default();
+    let accepted = submit(&host, &person, request).unwrap();
+    assert_eq!(settled(&host, accepted.run.id).state, State::Succeeded);
+    let (agent, _) = status(&host, &person, accepted.agent.id).unwrap();
+    let Some(HostedSession::Chat(source)) = agent.session else {
+        panic!("Antigravity did not bind the conversation");
+    };
+    let parked = host.lock().unwrap().chats[&source.id].handle();
+    assert_eq!(parked.permission_mode().as_deref(), Some("auto"));
+    drop(continuation::choosing_mode(&host, source.id, "plan").unwrap());
+    retire_idle_provider(&parked);
+    assert!(parked.provider_parked());
+
+    let (next, receipt) = prompt(
+        &host,
+        &person,
+        Submit {
+            name: None,
+            destination: Destination::Existing(accepted.agent.id),
+            prompt: "Go on".into(),
+            idempotency_key: "after-parking".into(),
+        },
+        false,
+    )
+    .unwrap();
+    assert_eq!(receipt, Start::Sent { resumed: true });
+    assert_eq!(settled(&host, next.run.id).state, State::Succeeded);
+    let woken = host.lock().unwrap().chats[&source.id].handle();
+    assert_eq!(woken.permission_mode().as_deref(), Some("plan"));
+    // The process could act by itself before it is given another mode, so it
+    // opens in this one and never has the earlier one.
+    let frames = frames(&state);
+    let opened = frames
+        .iter()
+        .rposition(|frame| frame["method"] == "session/load")
+        .unwrap();
+    assert!(
+        frames[opened..]
+            .iter()
+            .filter(|frame| frame["params"]["configId"] == "mode")
+            .all(|frame| frame["params"]["value"] == "plan"),
+        "{:?}",
+        &frames[opened..]
+    );
+    crate::host::finish_chat_shutdown(&host).unwrap();
+}
+
+/// Ends `handle`'s provider as a crash does, and waits for the chat to know.
+fn crash(handle: &chat::runtime::Handle) {
+    let process = handle.provider_process().unwrap();
+    assert!(process.is_current());
+    unsafe { libc::kill(process.pid, libc::SIGKILL) };
+    eventually(
+        || handle.is_completed(),
+        "the chat did not notice its provider crash",
+    );
+    assert!(process.reaped());
+    assert!(handle.owns_work());
+}
+
+fn prompts_with(state: &Path, text: &str) -> usize {
+    frames(state)
+        .iter()
+        .filter(|frame| {
+            frame["method"] == "session/prompt" && frame["params"]["prompt"][0]["text"] == text
+        })
+        .count()
+}
+
+/// Where Muse keeps its login, which its account is known by.
+fn install_muse_account() {
+    let config = std::env::var_os("XDG_CONFIG_HOME").unwrap();
+    std::fs::create_dir_all(Path::new(&config).join("muse")).unwrap();
+}
+
+fn loads(state: &Path) -> usize {
+    frames(state)
+        .iter()
+        .filter(|frame| frame["method"] == "session/load")
+        .count()
+}
+
+#[test]
+fn a_crashed_acp_chat_resumes_in_place_without_repeating_its_message() {
+    if isolated("host::agent_execution::tests::acp_mode::a_crashed_acp_chat_resumes_in_place_without_repeating_its_message").is_some() {
+        return;
+    }
+    let (host, _, path) = fixture();
+    let root = path.parent().unwrap();
+    install_fixture_scripts(root);
+    std::fs::create_dir_all(root.join("home/.gemini/antigravity-cli")).unwrap();
+    install_muse_account();
+    for (provider, program, mode) in [
+        (Provider::Antigravity, "agy", "plan"),
+        (Provider::Muse, "muse", "auto"),
+    ] {
+        let state = install_fixture_provider(root, program, program);
+        let session = chat::fresh_session(
+            provider,
+            TerminalId::new(),
+            root.join("project"),
+            &crate::account::Account::system(provider),
+        )
+        .unwrap();
+        let id = session.id;
+        let request = |request| crate::host::chat::process(&host, 17, request);
+        let command = |command| {
+            request(ClientRequest::ChatCommand {
+                chat_id: id,
+                command,
+            })
+            .unwrap();
+        };
+        let say = |text: &str| {
+            command(Command::Prompt {
+                text: text.into(),
+                attachments: Vec::new(),
+                mode: PromptMode::Send,
+            });
+        };
+        request(ClientRequest::ChatStart {
+            session,
+            source: None,
+            terminate_source: false,
+            execution_environment: Default::default(),
+        })
+        .unwrap();
+        let old = host.lock().unwrap().chats[&id].handle();
+        eventually(|| old.is_ready(), "the provider did not open");
+        say("Record an opening turn");
+        eventually(
+            || old.is_idle() && old.finished_at().is_some(),
+            "the opening turn did not finish",
+        );
+        command(Command::SetPermissionMode { mode: mode.into() });
+        eventually(
+            || old.permission_mode().as_deref() == Some(mode),
+            "the provider did not confirm its mode",
+        );
+        let running = host.lock().unwrap().chats[&id].current_session();
+        assert_eq!(
+            crate::host::chat::crash_resume(&host, &running),
+            None,
+            "a running provider was offered a second one"
+        );
+        assert_eq!(
+            crate::host::agent_execution::resume::reopen(
+                &host,
+                &running,
+                crate::host::agent_execution::resume::Basis::Explicit(&Origin::User),
+            )
+            .err()
+            .as_deref(),
+            Some("This conversation is already running")
+        );
+        let other_window = |request| crate::host::chat::process(&host, 18, request);
+        other_window(ClientRequest::ChatAttach {
+            session: running.clone(),
+        })
+        .unwrap();
+        say("hold this thought");
+        eventually(
+            || prompts_with(&state, "hold this thought") == 1,
+            "the provider did not take the message",
+        );
+        crash(&old);
+        let loaded = loads(&state);
+
+        let source = host.lock().unwrap().chats[&id].current_session();
+        let resume = || {
+            request(ClientRequest::ChatResumeDirect {
+                source: source.clone(),
+                execution_environment: Default::default(),
+            })
+        };
+        // A mode an account move still owes it isn't the one it would get.
+        let conversation = source.launch.session_id.as_deref().unwrap();
+        let owe = |owed| super::super::owed_modes::owe(&host, conversation, owed).unwrap();
+        owe(Some("default"));
+        assert!(matches!(
+            crate::host::chat::crash_resume(&host, &source),
+            Some(crate::host::chat::CrashResume::Refused(_))
+        ));
+        assert!(resume().is_err());
+        assert_eq!(loads(&state), loaded);
+        owe(None);
+        assert_eq!(
+            crate::host::chat::crash_resume(&host, &source),
+            Some(crate::host::chat::CrashResume::Ready)
+        );
+        assert!(
+            request(ClientRequest::ChatStart {
+                session: source.clone(),
+                source: None,
+                terminate_source: false,
+                execution_environment: Default::default(),
+            })
+            .is_err(),
+            "an ordinary start replaced the crashed chat"
+        );
+        let ServerResponse::ChatAttached { session, snapshot } = resume().unwrap() else {
+            panic!("the crashed chat did not reopen");
+        };
+        assert_eq!(session, source);
+        assert!(snapshot.ready && !snapshot.exited);
+        assert_eq!(snapshot.permission_mode.as_deref(), Some(mode));
+        let reopened = host.lock().unwrap().chats[&id].handle();
+        assert!(!reopened.same_actor(&old));
+        assert_eq!(reopened.local_model_settings(), old.local_model_settings());
+        // Another window that showed the chat sends nothing it held until its
+        // reader connects it again.
+        let refused = other_window(ClientRequest::ChatCommand {
+            chat_id: id,
+            command: Command::Prompt {
+                text: "held in the other window".into(),
+                attachments: Vec::new(),
+                mode: PromptMode::Send,
+            },
+        })
+        .err()
+        .unwrap();
+        assert_eq!(
+            refused.code,
+            crate::terminal_ipc::ProtocolErrorCode::PermissionDenied
+        );
+        assert_eq!(refused.message, "Client is not attached to this chat");
+        assert_eq!(prompts_with(&state, "held in the other window"), 0);
+        // A second window, or a reply that got lost, joins the same provider.
+        resume().unwrap();
+        assert!(
+            host.lock().unwrap().chats[&id]
+                .handle()
+                .same_actor(&reopened)
+        );
+        assert_eq!(loads(&state), loaded + 1);
+        assert_eq!(prompts_with(&state, "hold this thought"), 1);
+        request(ClientRequest::ChatClose { chat_id: id }).unwrap();
+    }
+}
+
+/// A provider that dies before it takes up the mode the person chose last
+/// isn't started again in the wider one it had.
+#[test]
+fn a_crash_before_a_chosen_mode_is_confirmed_does_not_resume() {
+    use crate::host::agent_execution::resume;
+
+    if isolated("host::agent_execution::tests::acp_mode::a_crash_before_a_chosen_mode_is_confirmed_does_not_resume").is_some() {
+        return;
+    }
+    let (host, _, path) = fixture();
+    let root = path.parent().unwrap();
+    install_fixture_scripts(root);
+    std::fs::create_dir_all(root.join("home/.gemini/antigravity-cli")).unwrap();
+    install_muse_account();
+    for (provider, program, had, chosen, sent) in [
+        // Antigravity leaves this mode only in a new process, once its turn ends.
+        (
+            Provider::Antigravity,
+            "agy",
+            chat::ANTIGRAVITY_BYPASS,
+            "plan",
+            None,
+        ),
+        (Provider::Antigravity, "agy", "auto", "plan", Some("plan")),
+        (
+            Provider::Muse,
+            "muse",
+            "auto",
+            "manual",
+            Some("promptUnmatched"),
+        ),
+    ] {
+        let state = install_fixture_provider(root, program, program);
+        let held = state.join("hold-mode");
+        let _ = std::fs::remove_file(&held);
+        let session = chat::fresh_session(
+            provider,
+            TerminalId::new(),
+            root.join("project"),
+            &crate::account::Account::system(provider),
+        )
+        .unwrap();
+        let id = session.id;
+        let request = |request| crate::host::chat::process(&host, 17, request);
+        let command = |command| {
+            request(ClientRequest::ChatCommand {
+                chat_id: id,
+                command,
+            })
+            .unwrap();
+        };
+        let say = |text: &str| {
+            command(Command::Prompt {
+                text: text.into(),
+                attachments: Vec::new(),
+                mode: PromptMode::Send,
+            });
+        };
+        let choose = |mode: &str| command(Command::SetPermissionMode { mode: mode.into() });
+        request(ClientRequest::ChatStart {
+            session,
+            source: None,
+            terminate_source: false,
+            execution_environment: Default::default(),
+        })
+        .unwrap();
+        let handle = host.lock().unwrap().chats[&id].handle();
+        eventually(|| handle.is_ready(), "the provider did not open");
+        say("Record an opening turn");
+        eventually(
+            || handle.is_idle() && handle.finished_at().is_some(),
+            "the opening turn did not finish",
+        );
+        // Asked for the mode it starts in, it would show that before it answers,
+        // and hold that answer back below.
+        if handle.permission_mode().as_deref() != Some(had) {
+            choose(had);
+        }
+        eventually(
+            || handle.is_ready() && handle.permission_mode().as_deref() == Some(had),
+            "the provider did not take the wider mode",
+        );
+        let thought = format!("hold this {had} thought");
+        if sent.is_none() {
+            say(&thought);
+            eventually(
+                || prompts_with(&state, &thought) == 1,
+                "the provider did not take the message",
+            );
+        }
+        std::fs::write(&held, "").unwrap();
+        let asked = || {
+            frames(&state)
+                .iter()
+                .filter(|frame| {
+                    sent.is_some()
+                        && (frame["params"]["value"].as_str() == sent
+                            || frame["params"]["modeId"].as_str() == sent)
+                })
+                .count()
+        };
+        let before = asked();
+        choose(chosen);
+        if sent.is_some() {
+            eventually(|| asked() > before, "the provider was not asked");
+        }
+        assert_eq!(handle.permission_mode().as_deref(), Some(had));
+        crash(&handle);
+        std::fs::remove_file(&held).unwrap();
+
+        let loaded = loads(&state);
+        let source = host.lock().unwrap().chats[&id].current_session();
+        assert!(source.launch.session_id.is_some());
+        // A press, `cagents resume` and a message all name the way on.
+        let reason = format!(
+            "{} stopped, and this chat can't start it again. Close the chat, then reopen it with Resume chat in the new tab (+) menu",
+            provider.label()
+        );
+        let refused = request(ClientRequest::ChatResumeDirect {
+            source: source.clone(),
+            execution_environment: Default::default(),
+        })
+        .err()
+        .unwrap();
+        assert_eq!(refused.message, reason);
+        for basis in [
+            resume::Basis::Explicit(&Origin::User),
+            resume::Basis::Prompt,
+        ] {
+            assert_eq!(
+                resume::reopen(&host, &source, basis).err().as_ref(),
+                Some(&reason)
+            );
+        }
+        assert_eq!(loads(&state), loaded);
+        request(ClientRequest::ChatClose { chat_id: id }).unwrap();
+    }
+}
+
+/// Muse makes its account folder itself, so its first chat can start without.
+#[test]
+fn a_crashed_chat_from_before_its_account_folder_says_how_to_go_on() {
+    if isolated("host::agent_execution::tests::acp_mode::a_crashed_chat_from_before_its_account_folder_says_how_to_go_on").is_some() {
+        return;
+    }
+    let (host, _, path) = fixture();
+    let root = path.parent().unwrap();
+    install_fixture_scripts(root);
+    let state = install_fixture_provider(root, "muse", "muse");
+    let session = chat::fresh_session(
+        Provider::Muse,
+        TerminalId::new(),
+        root.join("project"),
+        &crate::account::Account::system(Provider::Muse),
+    )
+    .unwrap();
+    let id = session.id;
+    let request = |request| crate::host::chat::process(&host, 17, request);
+    request(ClientRequest::ChatStart {
+        session,
+        source: None,
+        terminate_source: false,
+        execution_environment: Default::default(),
+    })
+    .unwrap();
+    let handle = host.lock().unwrap().chats[&id].handle();
+    eventually(|| handle.is_ready(), "the provider did not open");
+    assert!(handle.launch_account_scope().is_err());
+    request(ClientRequest::ChatCommand {
+        chat_id: id,
+        command: Command::Prompt {
+            text: "Record an opening turn".into(),
+            attachments: Vec::new(),
+            mode: PromptMode::Send,
+        },
+    })
+    .unwrap();
+    eventually(
+        || handle.is_idle() && handle.finished_at().is_some(),
+        "the opening turn did not finish",
+    );
+    install_muse_account();
+    crash(&handle);
+
+    let loaded = loads(&state);
+    let source = host.lock().unwrap().chats[&id].current_session();
+    let refused = request(ClientRequest::ChatResumeDirect {
+        source,
+        execution_environment: Default::default(),
+    })
+    .err()
+    .unwrap();
+    assert_eq!(
+        refused.message,
+        "Muse stopped, and this chat can't start it again. Close the chat, then reopen it with Resume chat in the new tab (+) menu"
+    );
+    assert_eq!(loads(&state), loaded);
+    request(ClientRequest::ChatClose { chat_id: id }).unwrap();
+}
+
+#[test]
+fn a_message_reopens_a_crashed_agent_once_until_it_finishes_a_turn() {
+    if isolated("host::agent_execution::tests::acp_mode::a_message_reopens_a_crashed_agent_once_until_it_finishes_a_turn").is_some() {
+        return;
+    }
+    let (host, mut request, path) = fixture();
+    let root = path.parent().unwrap();
+    install_fixture_scripts(root);
+    let provider = install_fixture_provider(root, "agy", "agy");
+    let Destination::New(spec) = &mut request.destination else {
+        unreachable!()
+    };
+    spec.provider = Provider::Antigravity;
+    spec.permission_mode = Some("plan".into());
+    let person = Authority::default();
+    let accepted = submit(&host, &person, request).unwrap();
+    assert_eq!(settled(&host, accepted.run.id).state, State::Succeeded);
+    let agent = accepted.agent.id;
+    let Some(HostedSession::Chat(source)) = registry(&host)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .agent(agent)
+        .unwrap()
+        .session
+    else {
+        panic!("Antigravity did not bind the conversation");
+    };
+    let current = || host.lock().unwrap().chats[&source.id].handle();
+    let send = |text: &str| {
+        submit(
+            &host,
+            &person,
+            Submit {
+                name: None,
+                destination: Destination::Existing(agent),
+                prompt: text.into(),
+                idempotency_key: text.into(),
+            },
+        )
+        .unwrap()
+        .run
+        .id
+    };
+    let crash_during = |text: &str| {
+        let run = send(text);
+        eventually(
+            || prompts_with(&provider, text) == 1,
+            "the provider did not take the message",
+        );
+        crash(&current());
+        let ended = settled(&host, run);
+        assert_ne!(ended.state, State::Succeeded, "{ended:?}");
+        run
+    };
+
+    let first = crash_during("hold the first thought");
+    let loaded = loads(&provider);
+    // The next message starts it once, and is the only one delivered.
+    crash_during("hold the second thought");
+    assert_eq!(loads(&provider), loaded + 1);
+    assert_ne!(
+        settled(&host, first).state,
+        State::Succeeded,
+        "the crashed run was run again"
+    );
+    assert_eq!(prompts_with(&provider, "hold the first thought"), 1);
+
+    // It crashed again before finishing a turn, so no message starts it.
+    let refused = settled(&host, send("Carry on by yourself"));
+    assert_eq!(refused.state, State::Failed, "{refused:?}");
+    assert!(
+        refused
+            .result
+            .diagnostic
+            .as_deref()
+            .is_some_and(|reason| reason.contains(&format!(
+                "stopped again before it finished a turn, so it was not started once more. Run `cagents resume {}`, then send the message again",
+                source.id
+            ))),
+        "{refused:?}"
+    );
+    assert_eq!(loads(&provider), loaded + 1);
+    assert_eq!(prompts_with(&provider, "Carry on by yourself"), 0);
+
+    // Resuming it is asking for it, also for the session that owns the agent.
+    let stopped = host.lock().unwrap().chats[&source.id].current_session();
+    let owner = Origin::Child {
+        parent: Lineage(TerminalId::new()),
+    };
+    crate::host::agent_execution::resume::reopen(
+        &host,
+        &stopped,
+        crate::host::agent_execution::resume::Basis::Explicit(&owner),
+    )
+    .map(drop)
+    .unwrap();
+    assert_eq!(loads(&provider), loaded + 2);
+    assert_eq!(current().permission_mode().as_deref(), Some("plan"));
+    // The next crash still leaves it to be asked for.
+    crash_during("hold the thought once more");
+    let refused = settled(&host, send("Go on by yourself"));
+    assert_eq!(refused.state, State::Failed, "{refused:?}");
+    assert_eq!(loads(&provider), loaded + 2);
+
+    // An attempt that fails to open doesn't make up for the crash.
+    let resume =
+        || crate::host::agent_execution::resume::resume(&host, &person, &source.id.to_string());
+    std::fs::write(provider.join("signed-out"), "").unwrap();
+    assert!(resume().is_err());
+    std::fs::remove_file(provider.join("signed-out")).unwrap();
+    let refused = settled(&host, send("Still by yourself"));
+    assert_eq!(refused.state, State::Failed, "{refused:?}");
+    assert_eq!(prompts_with(&provider, "Still by yourself"), 0);
+
+    resume().unwrap();
+    assert_eq!(current().permission_mode().as_deref(), Some("plan"));
+    assert_eq!(
+        settled(&host, send("Now finish a turn")).state,
+        State::Succeeded
+    );
+    // A finished turn counts, even with another one running at the crash.
+    crash_during("hold the third thought");
+    let continued = settled(&host, send("Continue after the third"));
+    assert_eq!(continued.state, State::Succeeded, "{continued:?}");
+    assert_eq!(current().permission_mode().as_deref(), Some("plan"));
+    crate::host::finish_chat_shutdown(&host).unwrap();
 }
 
 /// A chat whose provider alone is killed mid-turn stops, and doesn't hold up
@@ -1165,6 +1842,129 @@ fn a_prompt_reopens_a_chat_once_the_killed_daemons_provider_has_ended() {
     assert!(ended());
     let answered = ask("once-it-ended");
     assert_eq!(answered.state, State::Succeeded, "{answered:?}");
+    crate::host::finish_chat_shutdown(&next).unwrap();
+}
+
+/// A version that ran these providers itself leaves its agents without a helper
+/// to take up again, whether an update kills it or it stops by itself. The next
+/// prompt starts each conversation in one, which the agent then belongs to.
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+)]
+fn a_helper_takes_over_the_agents_of_a_daemon_that_ran_them_itself() {
+    take_over_from_a_daemon_that_ran_them_itself(false);
+}
+
+/// A provider that can't open the conversation then costs the agent nothing but
+/// that prompt.
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+)]
+fn agents_stay_open_where_a_helper_cannot_open_their_conversations() {
+    take_over_from_a_daemon_that_ran_them_itself(true);
+}
+
+fn take_over_from_a_daemon_that_ran_them_itself(refused_first: bool) {
+    const HELPERS: &str = "CAGENTS_RETAINED_ACTOR_FIXTURE";
+    if isolated_retained() {
+        return;
+    }
+    // SAFETY: this test has its process to itself, and runs no daemon yet.
+    unsafe { std::env::remove_var(HELPERS) };
+    let (earlier, request, path) = fixture();
+    let root = path.parent().unwrap();
+    install_fixture_scripts(root);
+    std::fs::create_dir_all(root.join("home/.gemini")).unwrap();
+    install_muse_account();
+    let person = Authority::default();
+    let agents =
+        [(Provider::Antigravity, "agy"), (Provider::Muse, "muse")].map(|(provider, program)| {
+            let state = install_fixture_provider(root, program, program);
+            let mut request = request.clone();
+            request.idempotency_key = program.into();
+            let Destination::New(spec) = &mut request.destination else {
+                unreachable!()
+            };
+            spec.provider = provider;
+            let accepted = submit(&earlier, &person, request).unwrap();
+            let first = settled(&earlier, accepted.run.id);
+            assert_eq!(first.state, State::Succeeded, "{first:?}");
+            let agent = accepted.agent.id;
+            let held = || super::resume::session_of(&earlier, agent);
+            eventually(
+                || held().launch.session_id.is_some(),
+                "the conversation got no name",
+            );
+            super::resume::pane_in_a_new_channel(
+                &earlier,
+                &root.join("project"),
+                crate::model::CardId::from_uuid(agent.as_uuid()),
+                held(),
+            );
+            (agent, held(), state)
+        });
+    for (_, held, _) in &agents {
+        assert!(!held.native_continuity.retains_provider());
+        let provider = earlier.lock().unwrap().chats[&held.id].handle();
+        let process = provider.provider_process().unwrap();
+        assert_eq!(unsafe { libc::kill(process.pid, libc::SIGKILL) }, 0);
+        eventually(|| provider.is_completed(), "the provider never ended");
+    }
+
+    // SAFETY: as above. Nothing else here reads or writes the environment now.
+    unsafe { std::env::set_var(HELPERS, "1") };
+    let (next, _, _) = fixture_after_a_restart();
+    let _lease = lost_helper::leased(&next);
+    let _notifications = lost_helper::notified(&next);
+    let ask = |agent, prompt: &str| {
+        let submitted = submit(
+            &next,
+            &person,
+            Submit {
+                name: None,
+                destination: Destination::Existing(agent),
+                prompt: prompt.into(),
+                idempotency_key: format!("{agent}: {prompt}"),
+            },
+        )
+        .unwrap();
+        settled(&next, submitted.run.id)
+    };
+    for (agent, held, state) in &agents {
+        if refused_first {
+            let signed_out = state.join("signed-out");
+            std::fs::write(&signed_out, "").unwrap();
+            let refused = ask(*agent, "While signed out");
+            assert_eq!(refused.state, State::Failed, "{refused:?}");
+            std::fs::remove_file(signed_out).unwrap();
+            let kept = registry(&next)
+                .unwrap()
+                .lock()
+                .unwrap()
+                .agent(*agent)
+                .unwrap();
+            assert!(!kept.closed, "{refused:?}");
+            assert!(
+                super::resume::panes(&next).contains(&super::resume::session_of(&next, *agent))
+            );
+        }
+        for prompt in ["Carry on", "And once more"] {
+            let answered = ask(*agent, prompt);
+            assert_eq!(answered.state, State::Succeeded, "{answered:?}");
+            assert_eq!(prompts_with(state, prompt), 1);
+        }
+        // The same conversation goes on in the same pane, under this daemon.
+        let taken = super::resume::session_of(&next, *agent);
+        assert!(refused_first || taken.id == held.id);
+        assert_eq!(taken.launch.session_id, held.launch.session_id);
+        assert_eq!(taken.proof.as_ref(), Some(next.lock().unwrap().proof()));
+        assert!(taken.native_continuity.is_retained_actor(), "{taken:?}");
+        assert!(super::resume::panes(&next).contains(&taken));
+    }
     crate::host::finish_chat_shutdown(&next).unwrap();
 }
 
@@ -1793,5 +2593,115 @@ fn an_owner_changes_its_agent_s_model_and_effort_between_runs() {
     assert_eq!(taken_over.code, ProtocolErrorCode::InvalidRequest);
     assert!(!taken_over.retryable);
     assert_eq!(taken_over.message, super::super::settings::TAKEN_OVER);
+    crate::host::finish_chat_shutdown(&host).unwrap();
+}
+
+#[test]
+fn dispatch_accepts_confirmed_identity_learned_between_accept_and_send() {
+    if isolated(
+        "host::agent_execution::tests::acp_mode::dispatch_accepts_confirmed_identity_learned_between_accept_and_send",
+    )
+    .is_some()
+    {
+        return;
+    }
+    let (host, mut request, path) = fixture();
+    let root = path.parent().unwrap();
+    install_fixture_scripts(root);
+    let provider = install_fixture_provider(root, "agy", "agy");
+    std::fs::create_dir_all(root.join("home/.gemini")).unwrap();
+    let Destination::New(spec) = &mut request.destination else {
+        unreachable!()
+    };
+    spec.provider = Provider::Antigravity;
+    spec.permission_mode = Some("plan".into());
+    let person = Authority::default();
+    let initial = submit(&host, &person, request).unwrap();
+    let first = settled(&host, initial.run.id);
+    assert_eq!(first.state, State::Succeeded, "{first:?}");
+    let store = registry(&host).unwrap();
+    let named = {
+        let agent = store.lock().unwrap().agent(initial.agent.id).unwrap();
+        let Some(HostedSession::Chat(session)) = agent.session else {
+            panic!("expected the Antigravity chat session");
+        };
+        session
+    };
+    assert!(
+        named.launch.session_id.is_some(),
+        "first turn should persist the confirmed ACP conversation ID"
+    );
+    let handle = host.lock().unwrap().chats[&named.id].handle();
+    eventually(|| handle.is_idle(), "first turn stayed busy");
+
+    let follow_up = {
+        let mut store = store.lock().unwrap();
+        store
+            .submit_agent(
+                &Origin::User,
+                &Submit {
+                    name: None,
+                    destination: Destination::Existing(initial.agent.id),
+                    prompt: "Prompt accepted before identity commit".into(),
+                    idempotency_key: "confirmed-identity-dispatch-race".into(),
+                },
+                now(),
+            )
+            .unwrap()
+    };
+    let mut unnamed = named.clone();
+    unnamed.launch.session_id = None;
+    let mut accepted_before_identity = follow_up.clone();
+    accepted_before_identity.agent.session = Some(HostedSession::Chat(unnamed));
+
+    // A mismatch against a different already-bound conversation must still fail.
+    let mut different_conversation = follow_up.clone();
+    let mut other = named.clone();
+    other.launch.session_id = Some("different-acp-conversation".into());
+    different_conversation.agent.session = Some(HostedSession::Chat(other));
+    assert!(
+        store
+            .lock()
+            .unwrap()
+            .validate_agent_dispatch(&different_conversation)
+            .is_err()
+    );
+
+    // Validation accepts the learned identity and returns the current agent.
+    let validated = store
+        .lock()
+        .unwrap()
+        .validate_agent_dispatch(&accepted_before_identity)
+        .unwrap();
+    assert_eq!(validated.session, Some(HostedSession::Chat(named.clone())));
+
+    // Keep the presentation stream unnamed (as retained helpers do) while the
+    // agent row holds the confirmed identity, then claim and dispatch.
+    host.lock()
+        .unwrap()
+        .chats
+        .get_mut(&named.id)
+        .unwrap()
+        .set_launch_session_id(None);
+    let claim = store
+        .lock()
+        .unwrap()
+        .claim_agent_dispatch_staged(&accepted_before_identity, host.proof(), now())
+        .unwrap()
+        .expect("staged claim should accept confirmed identity learning");
+    let mut active_claim = Some(claim);
+    super::super::dispatch_with_claim(&host, &accepted_before_identity, None, &mut active_claim)
+        .unwrap();
+    let second = settled(&host, follow_up.run.id);
+    assert_eq!(second.state, State::Succeeded, "{second:?}");
+    let prompts: Vec<Value> = frames(&provider)
+        .into_iter()
+        .filter(|frame| frame["method"] == "session/prompt")
+        .collect();
+    assert_eq!(prompts.len(), 2, "{prompts:?}");
+    assert_eq!(
+        prompts[1]["params"]["prompt"][0]["text"],
+        "Prompt accepted before identity commit"
+    );
     crate::host::finish_chat_shutdown(&host).unwrap();
 }

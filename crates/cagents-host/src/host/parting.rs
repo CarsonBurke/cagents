@@ -4,10 +4,12 @@
 //! Terminals and conversations run in processes of their own, and saved data
 //! is as a crash would leave it at every moment, so there is nothing to take
 //! apart. What a crash would lose is what this daemon had only in its hands:
-//! requests it was carrying out, input on its way to a terminal, output
-//! between the terminal and its record. [`let_go`] finishes those, or tells
-//! the client that a request wasn't taken, so that it can ask the next daemon
-//! the same. Whatever doesn't finish in time is left as a crash leaves it.
+//! requests it was carrying out, and input on its way to a terminal.
+//! [`let_go`] finishes those, or tells the client that a request wasn't taken,
+//! so that it can ask the next daemon the same. Whatever doesn't finish in time
+//! is left as a crash leaves it. Output isn't waited for: on Linux a terminal's
+//! helper keeps the newest, and the next daemon records what of that this one
+//! didn't get to.
 
 use super::{
     delivery::{InHand, Outbound},
@@ -104,6 +106,15 @@ pub(super) fn owes_nothing() {
     drop(hand_over());
 }
 
+/// Whether this thread carries out a request, and nobody is let in any more, as
+/// another daemon takes this one's place. A request that still waits then ends
+/// at once, saying that it wasn't done: its answer has only [`ARRIVING`] to go
+/// out, and without one the client can't tell. Work that isn't a client's is
+/// the next daemon's to take up as it is.
+pub(super) fn is_last_moment(host: &SharedHost) -> bool {
+    REQUEST.with_borrow(Option::is_some) && host.control_gate().is_closed()
+}
+
 /// This thread was let past the control gate.
 pub(super) fn admitted() {
     REQUEST.with_borrow_mut(|request| {
@@ -153,20 +164,17 @@ pub(super) fn holds_launch_fence() -> bool {
     FENCE_IS_OURS.load(Ordering::Relaxed)
 }
 
-/// Keeps everybody else from starting a daemon, until the exit once this one
-/// has let go.
-struct OwnFence {
-    _held: AdmissionFence,
-}
+/// The launch fence is this daemon's own while this lives.
+struct FenceIsOurs;
 
-impl OwnFence {
-    fn new(fence: AdmissionFence) -> Self {
+impl FenceIsOurs {
+    fn new() -> Self {
         FENCE_IS_OURS.store(true, Ordering::Relaxed);
-        Self { _held: fence }
+        Self
     }
 }
 
-impl Drop for OwnFence {
+impl Drop for FenceIsOurs {
     fn drop(&mut self) {
         FENCE_IS_OURS.store(false, Ordering::Relaxed);
     }
@@ -178,11 +186,11 @@ pub(super) fn let_go(host: &SharedHost) -> LetGo {
     // The second is set before whoever stops it lets go of the gate.
     let stopping = || SERVICE.leaving() || host.shutting_down();
     // The next daemon needs the fence to start, so this one doesn't leave
-    // before it knows that nobody else has it.
+    // before it has it for that one.
     let patience = Instant::now() + FENCED;
-    let fence = loop {
+    let (fence, ours) = loop {
         match AdmissionFence::acquire() {
-            Ok(fence) => break OwnFence::new(fence),
+            Ok(fence) => break (fence, FenceIsOurs::new()),
             Err(_) if stopping() => return LetGo::Stopping,
             Err(error) if error.kind() != io::ErrorKind::WouldBlock => {
                 return LetGo::Cant(format!("the launch fence can't be held ({error})"));
@@ -271,10 +279,10 @@ pub(super) fn let_go(host: &SharedHost) -> LetGo {
         remembered,
         "let go for the daemon that takes this one's place"
     );
-    // The exit frees it, and not before: whoever had it in between would find
-    // nobody serving.
-    mem::forget(fence);
-    LetGo::Done(note)
+    // The next one goes on with it, and it is never free on the way: whoever
+    // had it in between would find nobody serving.
+    mem::forget(ours);
+    LetGo::Done(note, fence.pass_on())
 }
 
 /// The conversations and terminals that go on in processes of their own.

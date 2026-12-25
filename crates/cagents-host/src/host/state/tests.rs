@@ -4993,7 +4993,10 @@ fn a_terminal_relaunch_uses_its_predecessor_agents_project() {
     let project = registry_path.parent().unwrap().join("project");
     let recipe = crate::model::LaunchRecipe {
         program: "/bin/sh".into(),
-        arguments: vec!["-c".into(), "pwd > launched; read line".into()],
+        arguments: vec![
+            "-c".into(),
+            "pwd > starting && mv starting launched; read line".into(),
+        ],
         working_directory: project.clone(),
         environment: Default::default(),
         unset_environment: Default::default(),

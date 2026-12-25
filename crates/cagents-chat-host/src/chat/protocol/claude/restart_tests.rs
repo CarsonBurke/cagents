@@ -17,6 +17,7 @@ fn asking() -> Claude {
         session_id: SESSION.into(),
         resumed: true,
         settings: ResumeSettings::default(),
+        limits: serde_json::Map::new(),
     });
     adapter.reported_permission_mode = Some("manual".into());
     adapter
@@ -1045,6 +1046,7 @@ fn a_policy_or_root_refuses_the_mode_without_a_restart() {
     adapter.bypass_refused_as_root = true;
     let refused = choose_bypass(&mut adapter);
     assert!(errors(&refused)[0].contains("as root"));
+    assert!(chat::failure::permission::is_reported(errors(&refused)[0]));
     assert!(adapter.take_restart().is_none());
 }
 
@@ -1151,6 +1153,9 @@ fn a_chat_left_in_the_mode_reopens_in_it_and_other_launches_are_unchanged() {
     );
     for mode in ["manual", "acceptEdits", "plan", "auto"] {
         let (spec, _) = create_unread(&launch, Some(left_in(mode))).unwrap();
+        assert_eq!(spec.arguments, asking.arguments, "{mode}");
+        let narrowed = left_in(BYPASS).in_permission_mode(mode.into());
+        let (spec, _) = create_unread(&launch, Some(narrowed)).unwrap();
         assert_eq!(spec.arguments, asking.arguments, "{mode}");
     }
 

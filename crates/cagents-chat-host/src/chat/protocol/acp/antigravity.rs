@@ -11,7 +11,7 @@ use crate::agent::antigravity::{
     read_settings, selected_home, terminal_settings_options,
 };
 use crate::agent_execution::permission::Restriction;
-use crate::chat::{self, Launch};
+use crate::chat::{self, Launch, failure::permission};
 use crate::instance::{OwnedLock, owned_file_lock};
 use std::{
     fs::OpenOptions,
@@ -221,6 +221,12 @@ impl StartupPermissionPolicy {
     pub fn preserves_tool_rules(&self) -> bool {
         self.pinned.is_some()
     }
+
+    /// This policy with `mode` in place of its own. It keeps the tool rules it
+    /// had; one that asked for nothing has none, and takes the account's.
+    pub fn in_mode(self, mode: String) -> Self {
+        Self { mode, ..self }
+    }
 }
 
 /// What a conversation whose provider ended starts with again, however the
@@ -328,16 +334,12 @@ pub(super) fn permission_settings(
     let root = Provider::Antigravity
         .session_root(&launch.recipe)
         .filter(|path| path.is_absolute())
-        .ok_or(
-            "Antigravity needs an absolute account directory to keep the chosen permission mode.",
-        )?;
+        .ok_or(permission::NO_ACCOUNT_DIRECTORY)?;
     let settings = match previous {
         Some(previous) => previous.clone(),
         None => {
             let mut settings = read_settings(&root.join("settings.json"))
-                .map_err(|error| {
-                    format!("Antigravity's account settings could not be read safely: {error}. The conversation was not started.")
-                })?
+                .map_err(permission::account_settings_unread)?
                 .unwrap_or_default();
             let carries_strict = terminal_settings_options(&launch.recipe.arguments)
                 .last()
@@ -390,9 +392,7 @@ impl PermissionSettings {
                 .map_err(|_| std::io::Error::other("the private settings path is not text"))?;
             Ok((directory, name))
         };
-        let (directory, name) = write().map_err(|error| {
-            format!("Cannot preserve Antigravity's chosen permission mode: {error}. The conversation was not started.")
-        })?;
+        let (directory, name) = write().map_err(permission::mode_not_preserved)?;
         self.directory = Some(directory);
         Ok(vec!["--cli_dir_name".into(), name])
     }
@@ -632,7 +632,10 @@ mod tests {
             assert!(!local.exists());
         }
         std::fs::write(source, b"{").unwrap();
-        assert!(permission_settings(&launch, &["acp".into()], None).is_err());
+        assert!(
+            permission_settings(&launch, &["acp".into()], None)
+                .is_err_and(|error| permission::is_reported(&error))
+        );
         assert!(super::launch(&launch_of(&["--cli_dir_name", "other"], None)).is_err());
     }
 

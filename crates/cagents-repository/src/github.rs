@@ -380,6 +380,19 @@ pub struct PullRequest {
     pub checks_read_at: Option<u64>,
 }
 
+impl PullRequest {
+    /// `read`, which it came with, as it vouches for these checks: they can
+    /// be from an earlier one.
+    pub fn read_with_checks(&self, read: crate::work::Read) -> crate::work::Read {
+        crate::work::Read {
+            checks_at_unix_ms: self
+                .checks_read_at
+                .map_or(read.checks_at_unix_ms, |at| at.min(read.checks_at_unix_ms)),
+            ..read
+        }
+    }
+}
+
 /// An open pull request numbered `number`, for tests here and in the UI crate.
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
@@ -819,6 +832,8 @@ pub enum GhAuthState {
     Authenticated,
     Unauthenticated,
     Invalid,
+    /// gh has a token, and why it couldn't learn from GitHub whether it holds.
+    Unchecked(String),
     Unknown(String),
 }
 
@@ -1612,49 +1627,9 @@ pub enum GitHubError {
 const DEVICE_TRANSPORT_UNAVAILABLE: &str =
     "Lost the connection while reading GitHub. Check your connection and try again.";
 
-fn is_device_transport_failure_lower(reason: &str) -> bool {
-    const SAID: &[&str] = &[
-        "i/o error while transferring ipc frame",
-        "the daemon closed the connection before responding",
-        "the daemon did not answer within",
-        "timed out waiting for the daemon response",
-        "could not connect to the daemon",
-        "could not configure the daemon connection",
-        "the device did not answer before the read deadline",
-        "the device did not answer within",
-        "daemon disconnected",
-        "the background service closed the connection",
-        "the background service is stopping",
-        "the background service is still stopping",
-        "the daemon is already shutting down",
-        "daemon upgrade/shutdown is committed",
-        "the application update is still finishing",
-        "cagents is updating",
-        "cagents couldn't connect to its background service",
-        "device connection is closed",
-        "could not connect to device ",
-        "the selected device daemon is not running",
-        "could not be reached over ssh",
-        "can't be reached over ssh",
-        "was reached over ssh, but ",
-        "its cagents daemon did not answer within",
-        "nothing came back from cagents there within",
-        "cagents there did not answer within",
-        "check that the device is online",
-        "lost the connection to ",
-    ];
-    SAID.iter().any(|said| reason.contains(said))
-}
-
-/// Whether `reason` describes a lost connection to the daemon or remote
-/// device rather than anything GitHub or `gh` answered.
-pub fn is_device_transport_failure(reason: &str) -> bool {
-    is_device_transport_failure_lower(&reason.to_ascii_lowercase())
-}
-
-/// Whether what `gh`, `git`, or a device connection said about a read of
-/// GitHub, as [`GitHubError::reported_detail`] or a device transport error
-/// gives it, is that the connection failed before GitHub answered.
+/// Whether what `gh` or `git` said about a read of GitHub, as
+/// [`GitHubError::reported_detail`] gives it, is that this computer couldn't
+/// connect, rather than what GitHub answered.
 pub fn is_connection_failure(reason: &str) -> bool {
     const SAID: &[&str] = &[
         // gh, of a name it couldn't look up.
@@ -1669,7 +1644,33 @@ pub fn is_connection_failure(reason: &str) -> bool {
         "failed to connect to ",
     ];
     let reason = reason.to_ascii_lowercase();
-    is_device_transport_failure_lower(&reason) || SAID.iter().any(|said| reason.contains(said))
+    SAID.iter().any(|said| reason.contains(said))
+}
+
+/// Whether `reason` is that GitHub doesn't accept the token it was sent.
+fn is_token_rejection(reason: &str) -> bool {
+    let reason = reason.to_ascii_lowercase();
+    ["http 401", "error: 401", "bad credentials"]
+        .iter()
+        .any(|said| reason.contains(said))
+}
+
+/// Whether `reason` is that this account can't see or use the repository.
+fn is_access_refusal(reason: &str) -> bool {
+    let lower = reason.to_ascii_lowercase();
+    is_token_rejection(reason)
+        || [
+            "could not resolve to a repository",
+            "http 403",
+            "error: 403",
+            // GitHub's REST answer for a repository this account can't see.
+            // Only reads of a whole repository are asked about here.
+            "http 404",
+            "saml enforcement",
+            "required scopes",
+        ]
+        .iter()
+        .any(|said| lower.contains(said))
 }
 
 impl GitHubError {
@@ -1740,6 +1741,12 @@ pub enum GitHubAvailability {
     RateLimited {
         limit: polling::RateLimit,
     },
+    /// The connection to the daemon or remote device was lost, timed out, or
+    /// reached a daemon that is stopping or updating before GitHub could be
+    /// read.
+    DeviceDisconnected {
+        detail: String,
+    },
     Failed {
         detail: String,
     },
@@ -1747,13 +1754,20 @@ pub enum GitHubAvailability {
 
 impl GitHubAvailability {
     pub fn refresh_succeeded(&self) -> bool {
-        !matches!(self, Self::Failed { .. } | Self::RateLimited { .. })
+        !matches!(
+            self,
+            Self::Failed { .. } | Self::DeviceDisconnected { .. } | Self::RateLimited { .. }
+        )
     }
 
     /// Whether the read failed for want of a connection, before GitHub was
     /// asked anything.
     pub fn is_out_of_reach(&self) -> bool {
-        matches!(self, Self::Failed { detail } if is_connection_failure(detail))
+        match self {
+            Self::DeviceDisconnected { .. } => true,
+            Self::Failed { detail } => is_connection_failure(detail),
+            _ => false,
+        }
     }
 
     /// Whether nothing can be read from GitHub until gh is installed,
@@ -1781,14 +1795,15 @@ impl GitHubAvailability {
             }
             Self::Loading { .. } => "Connecting to GitHub…".into(),
             Self::RateLimited { limit } => limit.to_string(),
-            Self::Failed { detail } if is_device_transport_failure(detail) => {
-                DEVICE_TRANSPORT_UNAVAILABLE.into()
-            }
+            Self::DeviceDisconnected { .. } => DEVICE_TRANSPORT_UNAVAILABLE.into(),
             Self::Failed { detail } if is_connection_failure(detail) => {
                 format!("Could not connect to GitHub: {detail}. Check your connection and try again.")
             }
-            Self::Failed { detail } => {
+            Self::Failed { detail } if is_access_refusal(detail) => {
                 format!("GitHub CLI couldn't read this repository: {detail}. Check your access with gh auth status.")
+            }
+            Self::Failed { detail } => {
+                format!("GitHub couldn't be read: {detail}. cagents will try again.")
             }
             Self::Ready { .. } => self.label().into(),
         }
@@ -1813,15 +1828,14 @@ impl GitHubAvailability {
             }
             Self::Ready { .. } => "GitHub is up to date.",
             Self::RateLimited { .. } => "GitHub rate limit reached. Waiting until reset.",
-            Self::Failed { detail } if is_device_transport_failure(detail) => {
-                DEVICE_TRANSPORT_UNAVAILABLE
-            }
+            Self::DeviceDisconnected { .. } => DEVICE_TRANSPORT_UNAVAILABLE,
             Self::Failed { detail } if is_connection_failure(detail) => {
                 "Could not connect to GitHub. Check your connection and try again."
             }
-            Self::Failed { .. } => {
+            Self::Failed { detail } if is_access_refusal(detail) => {
                 "GitHub CLI couldn't read this repository. Check your access with gh auth status."
             }
+            Self::Failed { .. } => "GitHub couldn't be read. cagents will try again.",
         }
     }
 
@@ -1833,6 +1847,7 @@ impl GitHubAvailability {
             | Self::UnsupportedCli
             | Self::Unauthenticated
             | Self::RateLimited { .. }
+            | Self::DeviceDisconnected { .. }
             | Self::Failed { .. } => Some(self.label()),
             Self::NotAssociated | Self::Loading { .. } | Self::Ready { .. } => None,
         }
@@ -1922,17 +1937,10 @@ pub fn remote_for_repository(
 }
 
 fn preferred_remote<'a>(
-    mut matching: impl Iterator<Item = &'a crate::git::RemoteRecord>,
+    matching: impl Iterator<Item = &'a crate::git::RemoteRecord>,
 ) -> Option<String> {
-    let first = matching.next()?;
-    Some(
-        std::iter::once(first)
-            .chain(matching)
-            .find(|remote| remote.name == "origin")
-            .unwrap_or(first)
-            .name
-            .clone(),
-    )
+    crate::git::preferred_remote_name(matching.map(|remote| remote.name.as_str()))
+        .map(str::to_owned)
 }
 
 pub(crate) fn review_aliases<'a>(
@@ -1947,6 +1955,20 @@ pub(crate) fn review_aliases<'a>(
             && candidate.owner.eq_ignore_ascii_case(&key.owner)
             && candidate.name.eq_ignore_ascii_case(&key.name))
         .then_some((remote, url))
+    })
+}
+
+/// Whether `address` can be `key`'s repository under a host that SSH's own
+/// configuration names, as `git@work:owner/repo` is.
+pub fn is_ssh_alias(address: &str, key: &GitHubRepoKey) -> bool {
+    let Some(url) = remote_url(address).filter(|url| url.scheme() == "ssh") else {
+        return false;
+    };
+    repository_key_from_url(&url).is_some_and(|candidate| {
+        !candidate.host.eq_ignore_ascii_case(&key.host)
+            && !OTHER_FORGES.contains(&candidate.host.as_str())
+            && candidate.owner.eq_ignore_ascii_case(&key.owner)
+            && candidate.name.eq_ignore_ascii_case(&key.name)
     })
 }
 
@@ -2307,12 +2329,18 @@ impl<E: ProcessExecutor> GitHubService<E> {
         cancellation: &CancellationToken,
     ) -> Result<Vec<PullRequest>, GitHubError> {
         let command = self.list_command(request);
+        let started_at = polling::now();
         let output = self.run_checked(&command, &request.repository, cancellation)?;
         let pull_requests = attach_process(
             parse_pull_request_list(&output.stdout, &request.repository),
             &output,
         )?;
-        record_discovered_pull_requests(&request.repository, &pull_requests, cancellation);
+        record_discovered_pull_requests(
+            &request.repository,
+            &pull_requests,
+            started_at,
+            cancellation,
+        );
         Ok(pull_requests)
     }
 
@@ -2323,6 +2351,7 @@ impl<E: ProcessExecutor> GitHubService<E> {
     ) -> Result<PullRequest, GitHubError> {
         key.validate()?;
         let command = self.view_command(key);
+        let started_at = polling::now();
         let output = self.run_checked(&command, &key.repository, cancellation)?;
         let pull_request =
             attach_process(parse_pull_request(&output.stdout, &key.repository), &output)?;
@@ -2335,7 +2364,7 @@ impl<E: ProcessExecutor> GitHubService<E> {
                 process: output,
             });
         }
-        record_discovered_pull_requests(&key.repository, [&pull_request], cancellation);
+        record_discovered_pull_requests(&key.repository, [&pull_request], started_at, cancellation);
         Ok(pull_request)
     }
 
@@ -2654,6 +2683,7 @@ impl<E: ProcessExecutor> GitHubService<E> {
             // known successful result.
             let normalization_token = CancellationToken::new();
             let view = self.view_command(&key);
+            let started_at = polling::now();
             let (pull_request, normalization_warning) =
                 match self.execute(&view, &normalization_token) {
                     Ok(output) if output.success => {
@@ -2662,6 +2692,7 @@ impl<E: ProcessExecutor> GitHubService<E> {
                                 record_discovered_pull_requests(
                                     &request.repository,
                                     [&pull_request],
+                                    started_at,
                                     &normalization_token,
                                 );
                                 (Some(pull_request), None)
@@ -3101,6 +3132,7 @@ impl<E: ProcessExecutor + Send + Sync> GitHubReviewApi for GitHubService<E> {
         if let Some(cursor) = cursor {
             variables.push(("cursor", cursor.into()));
         }
+        let started_at = polling::now();
         let data = self.graphql(repository, &query, variables, cancellation)?;
         let connection: Connection<serde_json::Value> =
             decode_value(data.pointer("/repository/pullRequests").ok_or_else(|| {
@@ -3122,7 +3154,7 @@ impl<E: ProcessExecutor + Send + Sync> GitHubReviewApi for GitHubService<E> {
             BROWSING_CHECKS_WAIT,
             cancellation,
         );
-        record_discovered_pull_requests(repository, &pull_requests, cancellation);
+        record_discovered_pull_requests(repository, &pull_requests, started_at, cancellation);
         Ok(PullRequestPage {
             pull_requests,
             next_cursor: next,
@@ -3643,7 +3675,14 @@ pub fn parse_auth_status(output: &[u8], host: &str) -> Result<GhAuthStatus, GitH
     let state = match account.state.as_str() {
         "success" => GhAuthState::Authenticated,
         "none" | "unauthenticated" => GhAuthState::Unauthenticated,
-        "error" | "failed" => GhAuthState::Invalid,
+        // gh says "error" of a token GitHub rejected and of a GitHub it
+        // couldn't reach or that returned a server error alike.
+        "error" | "failed" => match &account.error {
+            Some(error) if !error.trim().is_empty() && !is_token_rejection(error) => {
+                GhAuthState::Unchecked(error.clone())
+            }
+            _ => GhAuthState::Invalid,
+        },
         value => GhAuthState::Unknown(value.into()),
     };
     Ok(GhAuthStatus {
@@ -3713,17 +3752,25 @@ pub(crate) fn decode_browser_pull_request(
     Ok(pull_request)
 }
 
+/// Shares `pull_requests`, asked for at `asked_at` in Unix seconds, with other
+/// readers. A change GitHub saw since may not be in them.
 fn record_discovered_pull_requests<'a>(
     repository: &GitHubRepoKey,
     pull_requests: impl IntoIterator<Item = &'a PullRequest>,
+    asked_at: u64,
     cancellation: &CancellationToken,
 ) {
     let items: Vec<&PullRequest> = pull_requests.into_iter().collect();
     if items.is_empty() {
         return;
     }
-    branch_heads::record_discovered_pull_requests(repository, items.iter().copied(), cancellation);
-    numbered::record_discovered_pull_requests(repository, items, cancellation);
+    branch_heads::record_discovered_pull_requests(
+        repository,
+        items.iter().copied(),
+        asked_at,
+        cancellation,
+    );
+    numbered::record_discovered_pull_requests(repository, items, asked_at, cancellation);
 }
 
 fn validate_pull_request(

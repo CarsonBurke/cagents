@@ -33,6 +33,7 @@
 use super::{Adapter, HeldPrompt, MetadataWake, ProcessSpec, QueuedInput, Step};
 use crate::agent::background::Tasks;
 use crate::chat::activity::{ParentActivity, RunActivity, TurnBoundary};
+use crate::chat::failure::{permission, setting};
 use crate::chat::json_size::encoded_len;
 use crate::chat::{
     self, Capabilities, Choice, Command, Event, Item, ItemContent, Launch, PlanState, PlanStep,
@@ -276,9 +277,7 @@ pub(crate) fn create_prepared(
         Provider::Antigravity => {
             let policy = policy
                 .filter(|policy| startup.bypass || policy.preserves_tool_rules())
-                .ok_or(
-                    "Antigravity's chosen permission rules are missing. The conversation was not started.",
-                )?;
+                .ok_or(permission::RULES_MISSING)?;
             let records = antigravity_records::Records::for_launch(&launch.recipe);
             create_antigravity(launch, startup, records, Some(&policy))
         }
@@ -485,7 +484,7 @@ impl Setting {
         match self {
             Self::Model { model, .. } => ("model", model),
             Self::Reasoning(level) => ("reasoning level", level),
-            Self::Mode(mode) => ("mode", mode),
+            Self::Mode(mode) => (setting::MODE, mode),
         }
     }
 }
@@ -791,6 +790,9 @@ struct Acp {
     /// A chosen mode across the bypass boundary, which takes a new process:
     /// it is started once the running one is idle.
     restart_to: Option<String>,
+    /// Whether this process was ever ready, and so took up the mode it was
+    /// started for.
+    was_ready: bool,
     /// This adapter took over a conversation from a process it replaced in
     /// place: the transcript already shows what `session/load` replays.
     resumed_in_place: bool,
@@ -890,6 +892,7 @@ impl Acp {
             permission_arguments: Vec::new(),
             chosen_mode: None,
             restart_to: None,
+            was_ready: false,
             resumed_in_place: false,
             asking_settings: None,
             calls: tools::Calls::default(),
@@ -1342,9 +1345,7 @@ impl Acp {
         };
         let saved = records
             .save_permission_mode(session, mode, true)
-            .map_err(|error| {
-                format!("Could not protect Antigravity's saved permission mode: {error}. The mode change was not made.")
-            })?;
+            .map_err(permission::mode_unprotected)?;
         self.last_saved_antigravity_mode = saved.then(|| mode.to_owned());
         self.last_saved_chosen = saved;
         Ok(())
@@ -1407,15 +1408,12 @@ impl Acp {
             } else if records.invalidate_permission_mode(session).is_ok() && fallback == "default" {
                 self.last_saved_antigravity_mode = None;
             } else {
-                self.fail_settings(
-                    format!("Antigravity stopped because its saved permission mode could not be updated safely: {error}. Repair access to cagents' local data before reopening the conversation."),
-                    step,
-                );
+                self.fail_settings(permission::mode_unsafe(error), step);
                 return;
             }
         }
         step.events.push(Event::Error {
-            message: format!("Antigravity could not save its current permission mode: {error}. The conversation will reopen in a safer mode."),
+            message: permission::mode_not_saved(error),
             fatal: false,
         });
     }
@@ -1495,10 +1493,7 @@ impl Acp {
                 Setting::Mode(mode) => (self.config.mode_setter(), self.config.offers_mode(mode)),
             };
             let Some(setter) = setter.filter(|_| offered) else {
-                let message = format!(
-                    "{} does not offer the {what} {value:?} in this conversation.",
-                    self.profile.label
-                );
+                let message = setting::not_offered(self.profile.label, what, value);
                 if let Setting::Reasoning(level) = &setting {
                     // The initial catalog can omit a requested level. It
                     // becomes required if the provider offers it before send.
@@ -1519,11 +1514,7 @@ impl Acp {
                 && (self.stage == Stage::Ready || self.resume.is_some())
                 && let Err(error) = self.guard_antigravity_mode_change(requested)
             {
-                self.setting_failed(
-                    &setting,
-                    format!("Could not protect Antigravity's saved permission mode: {error}. The mode change was not sent."),
-                    step,
-                );
+                self.setting_failed(&setting, permission::mode_unprotected(error), step);
                 continue;
             }
             let session = self.session_id().to_owned();
@@ -1659,7 +1650,7 @@ impl Acp {
     }
 
     fn unconfirmed_setting(&self, what: &str, value: &str) -> String {
-        format!("{} did not confirm {what} {value:?}.", self.profile.label)
+        setting::not_confirmed(self.profile.label, what, value)
     }
 
     fn setting_applied(
@@ -1743,7 +1734,9 @@ impl Acp {
                 }
                 if confirmed
                     && !self.bypass
+                    // One set since the launch's takes its place.
                     && (self.stage == Stage::Configuring
+                        || self.first_run_mode.is_some()
                         || (std::ptr::eq(self.profile, &antigravity::PROFILE)
                             && !self.first_prompt_started))
                 {
@@ -1759,7 +1752,7 @@ impl Acp {
         if !confirmed {
             let (what, value) = setting.choice();
             let what = if matches!(setting, Setting::Mode(_)) {
-                "permission mode"
+                setting::PERMISSION_MODE
             } else {
                 what
             };
@@ -1777,6 +1770,7 @@ impl Acp {
         if self.stage == Stage::Failed {
             return;
         }
+        self.was_ready = true;
         self.antigravity_authorized_mode = self
             .antigravity_startup_policy
             .as_ref()

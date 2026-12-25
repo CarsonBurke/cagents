@@ -19,7 +19,7 @@ use std::{
 use cagents::path_watch::PathWatcher;
 use crossbeam_channel::{Receiver, Sender, after, bounded, never, select_biased};
 use notify::{EventKindMask, RecursiveMode, Watcher};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use ureq::{
     Timeout,
     config::Config,
@@ -31,7 +31,7 @@ use ureq::{
 };
 use url::{Origin, Url};
 
-use super::journal::{Journal, Reader};
+use super::journal::{Journal, Reader, lineage_changed};
 use crate::{
     mobile::{
         notify::{Detail, Settings, public_address},
@@ -192,7 +192,7 @@ fn run(
     // How far the last daemon got, until its settings are known, and what the
     // file says, as far as this one knows.
     let mut left = load_covered(&covered_path);
-    let mut saved = left;
+    let mut saved = left.clone();
     let (wake, changed) = bounded(1);
     let watch_failed = Arc::new(AtomicBool::new(false));
     let watch = || {
@@ -219,23 +219,33 @@ fn run(
         }
         left = None;
         if let Some(settings) = &settings {
-            let polled = journal.at(journal_path).is_ok_and(|reader| {
+            let polled = journal.at(journal_path).is_ok_and(|opened| {
+                if opened.replaced {
+                    tracing::info!(
+                        lineage_changed = opened.lineage_changed,
+                        "Attention journal was replaced; checking mobile relay state"
+                    );
+                    delivery.journal_replaced(opened.lineage_changed);
+                }
                 delivery
-                    .poll(Instant::now, reader, settings, |alert| {
+                    .poll(Instant::now, opened.journal, settings, |alert| {
                         send(settings, alert)
                     })
                     .is_ok()
             });
             if !polled {
                 // A read failure cannot authorize a send. Reopen on the next
-                // pass. Keep the original expiry and attempt budget.
-                journal = Reader::default();
+                // pass, keeping the last observed file identity so a live
+                // replacement is still detected. Keep the original expiry and
+                // attempt budget.
+                journal.reset();
             }
         }
         // Until the first pass, the file is still what the last daemon left.
-        if delivery.resume.is_none() && delivery.through != saved {
-            save_covered(&covered_path, delivery.through);
-            saved = delivery.through;
+        let covered = delivery.covered();
+        if delivery.resume.is_none() && covered != saved {
+            save_covered(&covered_path, covered.as_ref());
+            saved = covered;
         }
         // A healthy, disabled relay parks until a settings change, test, or
         // shutdown. Poll only for active attention or to recover a lost watch.
@@ -288,12 +298,37 @@ fn run(
     }
 }
 
+/// How far the last daemon's alerts got, and which journal lineage those
+/// ordinals belonged to.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Covered {
+    through: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    lineage: Option<String>,
+}
+
 /// The notices the last daemon's alerts covered. `None` where it sent none, or
 /// where that can't be read, which leaves all there are as covered.
-fn load_covered(path: &Path) -> Option<i64> {
+fn load_covered(path: &Path) -> Option<Covered> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Stored {
+        /// Format written before journal lineage was recorded.
+        Ordinal(i64),
+        Record(Covered),
+    }
+
     let read = read_private(path).and_then(|bytes| {
         bytes
-            .map(|bytes| serde_json::from_slice(&bytes))
+            .map(|bytes| {
+                serde_json::from_slice::<Stored>(&bytes).map(|stored| match stored {
+                    Stored::Ordinal(through) => Covered {
+                        through,
+                        lineage: None,
+                    },
+                    Stored::Record(covered) => covered,
+                })
+            })
             .transpose()
             .map_err(io::Error::from)
     });
@@ -303,9 +338,11 @@ fn load_covered(path: &Path) -> Option<i64> {
     })
 }
 
-fn save_covered(path: &Path, through: Option<i64>) {
-    let saved = match through {
-        Some(through) => write_private(path, through.to_string().as_bytes()),
+fn save_covered(path: &Path, covered: Option<&Covered>) {
+    let saved = match covered {
+        Some(covered) => serde_json::to_vec(covered)
+            .map_err(io::Error::from)
+            .and_then(|bytes| write_private(path, &bytes)),
         None => match fs::remove_file(path) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
             removed => removed,
@@ -320,12 +357,49 @@ fn save_covered(path: &Path, through: Option<i64>) {
 struct Delivery {
     /// Notices already covered, including the startup and opt-in backlog.
     through: Option<i64>,
+    /// The journal lineage `through` and `batch` ordinals belong to.
+    lineage: Option<String>,
     /// Those the last daemon covered, until the first pass takes it. What came
     /// after and is still news is alerted for.
-    resume: Option<i64>,
+    resume: Option<Covered>,
+    /// Whether the journal file was replaced since the previous pass.
+    journal_replaced: bool,
+    /// Whether the reader observed a lineage change since the previous pass.
+    lineage_reset: bool,
     batch: Option<Batch>,
     minimum_until: Option<Instant>,
     relay_until: HashMap<Origin, Instant>,
+}
+
+/// What the relay reads of the attention journal.
+trait Attention {
+    fn lineage(&mut self) -> rusqlite::Result<Option<String>>;
+    fn latest_ordinal(&mut self) -> rusqlite::Result<i64>;
+    fn sequence_watermark(&mut self) -> rusqlite::Result<i64>;
+    fn old_through(&mut self, after: i64) -> rusqlite::Result<i64>;
+    fn unread_events_since(&mut self, after: i64, through: i64) -> rusqlite::Result<Vec<String>>;
+}
+
+impl Attention for Journal {
+    fn lineage(&mut self) -> rusqlite::Result<Option<String>> {
+        Journal::lineage(self)
+    }
+
+    fn latest_ordinal(&mut self) -> rusqlite::Result<i64> {
+        Journal::latest_ordinal(self)
+    }
+
+    fn sequence_watermark(&mut self) -> rusqlite::Result<i64> {
+        Journal::sequence_watermark(self)
+    }
+
+    fn old_through(&mut self, after: i64) -> rusqlite::Result<i64> {
+        Journal::old_through(self, after)
+    }
+
+    fn unread_events_since(&mut self, after: i64, through: i64) -> rusqlite::Result<Vec<String>> {
+        Journal::unread_events_since(self, after, through)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -341,8 +415,23 @@ struct Batch {
 impl Delivery {
     fn reset(&mut self) {
         self.through = None;
+        self.lineage = None;
         self.resume = None;
+        self.journal_replaced = false;
+        self.lineage_reset = false;
         self.batch = None;
+    }
+
+    fn journal_replaced(&mut self, lineage_changed: bool) {
+        self.journal_replaced = true;
+        self.lineage_reset |= lineage_changed;
+    }
+
+    fn covered(&self) -> Option<Covered> {
+        Some(Covered {
+            through: self.through?,
+            lineage: self.lineage.clone(),
+        })
     }
 
     fn ready_at(&self, now: Instant, server: &Url) -> Instant {
@@ -367,32 +456,84 @@ impl Delivery {
     fn poll(
         &mut self,
         clock: impl Fn() -> Instant,
-        journal: &mut Journal,
+        journal: &mut impl Attention,
         settings: &Settings,
         send: impl FnOnce(Alert) -> Result<(), Failure>,
     ) -> rusqlite::Result<()> {
         let now = clock();
+        let current_lineage = journal.lineage()?;
         let latest = journal.latest_ordinal()?;
-        let Some(mut through) = self.through else {
-            self.through = Some(match self.resume {
-                Some(covered) => journal.old_through(covered.min(latest))?,
-                None => latest,
-            });
+        let watermark = journal.sequence_watermark()?;
+        let Some(through) = self.through else {
+            let replaced_lineage = self.lineage_reset
+                || self.resume.as_ref().is_some_and(|covered| {
+                    lineage_changed(covered.lineage.as_deref(), current_lineage.as_deref())
+                        || (covered.lineage.is_none() && watermark < covered.through)
+                });
+            let initial = if replaced_lineage {
+                journal.old_through(0)?
+            } else {
+                match &self.resume {
+                    Some(covered) => {
+                        journal.old_through(covered.through.min(watermark).min(latest))?
+                    }
+                    None => latest,
+                }
+            };
+            if replaced_lineage {
+                tracing::info!(
+                    "Attention journal lineage changed on startup; resetting mobile relay state"
+                );
+            }
+            self.journal_replaced = false;
+            self.lineage_reset = false;
+            self.lineage = current_lineage;
+            self.through = Some(initial);
             self.resume = None;
             return Ok(());
         };
-        if let Some(batch) = self.batch
+        let reset = self.lineage_reset
+            || lineage_changed(self.lineage.as_deref(), current_lineage.as_deref())
+            || (self.journal_replaced && self.lineage.is_none() && watermark < through);
+        let clamped_through = if reset { 0 } else { through.min(watermark) };
+        let clamped = !reset && clamped_through < through;
+        let mut effective_through = clamped_through;
+        let mut active_batch = if reset { None } else { self.batch };
+        if (clamped || self.journal_replaced)
+            && let Some(batch) = &mut active_batch
+            && batch.through > watermark
+        {
+            batch.through = watermark;
+        }
+        let mut expired = false;
+        if let Some(batch) = active_batch
             && now >= batch.expires
         {
-            through = batch.through;
-            self.through = Some(through);
-            self.batch = None;
+            effective_through = batch.through;
+            active_batch = None;
+            expired = true;
         }
-        if latest <= through {
+        if latest <= effective_through {
+            self.journal_replaced = false;
+            self.lineage_reset = false;
+            self.lineage = current_lineage;
+            if reset {
+                tracing::info!("Attention journal lineage changed; resetting mobile relay state");
+                self.through = Some(0);
+            } else if expired {
+                self.through = Some(effective_through);
+            } else if clamped {
+                tracing::info!(
+                    from = through,
+                    to = clamped_through,
+                    "Attention journal sequence dropped after salvage; clamping mobile relay state"
+                );
+                self.through = Some(clamped_through);
+            }
             self.batch = None;
             return Ok(());
         }
-        let mut batch = self.batch.unwrap_or(Batch {
+        let mut batch = active_batch.unwrap_or(Batch {
             through: latest,
             due: now + COALESCE,
             expires: now + MAX_AGE,
@@ -407,10 +548,30 @@ impl Delivery {
             batch.attempts = 0;
         }
         let alert = journal
-            .unread_events_since(through, batch.through)?
+            .unread_events_since(effective_through, batch.through)?
             .into_iter()
             .filter_map(|serialized| Event::from_journal(&serialized).ok())
             .find_map(|event| Alert::from_event(event, settings));
+        // All journal reads succeeded; commit any replacement, clamp, or expiry now.
+        self.journal_replaced = false;
+        self.lineage_reset = false;
+        self.lineage = current_lineage;
+        if reset {
+            tracing::info!("Attention journal lineage changed; resetting mobile relay state");
+            self.through = Some(0);
+            self.batch = None;
+        } else if expired {
+            self.through = Some(effective_through);
+            self.batch = None;
+        } else if clamped {
+            tracing::info!(
+                from = through,
+                to = clamped_through,
+                "Attention journal sequence dropped after salvage; clamping mobile relay state"
+            );
+            self.through = Some(clamped_through);
+            self.batch = None;
+        }
         let Some(alert) = alert else {
             self.through = Some(batch.through);
             self.batch = None;

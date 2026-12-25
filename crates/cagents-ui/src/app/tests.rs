@@ -2302,6 +2302,15 @@ impl KeyPress {
     }
 }
 
+/// What the default chords for a pane's own commands, such as showing its
+/// inspector or going to the next change, are held with.
+pub(in crate::app) fn pane_command_modifiers() -> keyboard::Modifiers {
+    match settings::ShortcutPlatform::CURRENT {
+        settings::ShortcutPlatform::Linux => keyboard::Modifiers::ALT,
+        settings::ShortcutPlatform::MacOs => keyboard::Modifiers::LOGO | keyboard::Modifiers::ALT,
+    }
+}
+
 /// A headless `cosmic::Renderer`. With no graphics device it falls back
 /// to tiny-skia, which needs neither a device nor a surface.
 pub(super) fn headless_renderer() -> cosmic::Renderer {
@@ -6078,6 +6087,16 @@ fn submitted_pull_request(app: &mut Cagents) -> PullRequestDialog {
     dialog
 }
 
+/// The submission last made whose answer is still awaited.
+pub(super) fn awaited_pull_request(app: &Cagents) -> Option<uuid::Uuid> {
+    app.notices
+        .recent()
+        .find_map(|entry| match &entry.notice.key {
+            Some(NoticeKey::PullRequestCreation(submission)) => Some(*submission),
+            _ => None,
+        })
+}
+
 /// The current submission of `dialog` completing with `result`.
 pub(super) fn pull_request_completion(
     app: &Cagents,
@@ -6086,8 +6105,9 @@ pub(super) fn pull_request_completion(
 ) -> Message {
     Message::PullRequestCreated {
         dialog: Box::new(dialog.clone()),
-        submission: uuid::Uuid::new_v4(),
+        submission: awaited_pull_request(app).unwrap_or_default(),
         generation: app.dialogs.pull_request_generation,
+        published: false,
         result,
     }
 }
@@ -6106,6 +6126,7 @@ pub(super) fn pull_request_test_dialog() -> PullRequestDialog {
         retry_confirmation: None,
         candidate: None,
         edited: false,
+        reading: None,
     }
 }
 
@@ -6120,7 +6141,7 @@ pub(super) fn authorize_pull_request_test(app: &mut Cagents, dialog: &PullReques
     );
 }
 
-fn pull_request_test_failure(exit_code: i32) -> crate::repository::ProcessFailure {
+pub(super) fn pull_request_test_failure(exit_code: i32) -> crate::repository::ProcessFailure {
     crate::repository::ProcessFailure {
         kind: crate::repository::ProcessFailureKind::Exit,
         program: "gh".into(),
@@ -7440,6 +7461,7 @@ fn creating_a_pull_request_shows_until_its_own_answer() {
                 dialog: Box::new(dialog),
                 submission,
                 generation,
+                published: false,
                 result: outcome(),
             });
             assert_eq!(running(&app), left);
@@ -7479,6 +7501,7 @@ fn pull_request_stale_failure_does_not_replace_a_newer_draft() {
         dialog: Box::new(dialog),
         submission: uuid::Uuid::new_v4(),
         generation,
+        published: false,
         result: not_created(),
     };
 
@@ -7679,6 +7702,7 @@ fn content_stays_out_of_the_resize_border_of_a_free_right_edge() {
             fullscreen: false,
         },
         asked_at: None,
+        generation: 0,
     };
     // An answer the state has overtaken.
     let _ = app.update(filled(main, false));
@@ -7709,17 +7733,23 @@ fn resizes_query_the_window_state_only_until_wayland_reports_it() {
         })
         .units()
     };
-    // A popup's size asks nothing of the main window.
+    let state_change =
+        |app: &mut Cagents, window| app.update(Message::WindowStateChanged(window)).units();
+    // A popup's size or state change asks nothing of the main window.
     let without_query = resize(&mut app, window::Id::unique());
-    // X11 sends no window states, so every resize asks the backend.
+    let without_state_query = state_change(&mut app, window::Id::unique());
+    // X11 sends no Wayland window states, so resizes and `_NET_WM_STATE`
+    // changes ask the backend.
     assert!(resize(&mut app, main) > without_query);
     assert!(resize(&mut app, main) > without_query);
+    assert!(state_change(&mut app, main) > without_state_query);
 
     let state = iced::Event::PlatformSpecific(PlatformSpecific::Wayland(wayland::Event::Window(
         wayland::WindowEvent::WindowState(WindowState::ACTIVATED),
     )));
     let _ = app.update(window_edge_message(&state, main).expect("window state event"));
     assert_eq!(resize(&mut app, main), without_query);
+    assert_eq!(state_change(&mut app, main), without_state_query);
 }
 
 #[test]
@@ -8816,6 +8846,7 @@ fn dirty_close_restores_the_actual_underlying_modal_focus_target() {
         retry_confirmation: None,
         candidate: None,
         edited: false,
+        reading: None,
     });
     assert_eq!(
         app.nested_modal_focus_target().unwrap().to_string(),
@@ -8914,10 +8945,7 @@ fn the_inspector_shortcut_toggles_the_focused_pane_and_honors_bindings_and_modal
             .repeat(repeat)
             .event()
     };
-    let default = match settings::ShortcutPlatform::CURRENT {
-        settings::ShortcutPlatform::Linux => keyboard::Modifiers::ALT,
-        settings::ShortcutPlatform::MacOs => keyboard::Modifiers::LOGO | keyboard::Modifiers::ALT,
-    };
+    let default = pane_command_modifiers();
     for captured in [false, true] {
         for custom in [false, true] {
             let mut app = context_inspector_test_app(true);
@@ -11211,7 +11239,6 @@ fn one_unreadable_project_keeps_every_other_project_listed() {
         github: GitHubAvailability::NotAssociated,
         review_binding: None,
         head_repositories: HashMap::new(),
-        default_remote: None,
     };
 
     // The failure lands last on purpose. A failure followed by a success
@@ -12147,7 +12174,7 @@ mod repository_clone_navigation {
 
         let press = |character: &str, repeat: bool| {
             KeyPress::character(character)
-                .modifiers(keyboard::Modifiers::ALT)
+                .modifiers(pane_command_modifiers())
                 .repeat(repeat)
                 .message(false)
         };
@@ -12857,7 +12884,7 @@ mod repository_clone_navigation {
         std::fs::write(fixture.root.join("new.txt"), "new\n").unwrap();
         read(&mut app);
         let mut chord = KeyPress::character("S")
-            .modifiers(keyboard::Modifiers::CTRL | keyboard::Modifiers::SHIFT);
+            .modifiers(keyboard::Modifiers::COMMAND | keyboard::Modifiers::SHIFT);
         chord.repeat = true;
         let task = app.update(chord.message(false));
         finish(&mut app, task).await;
@@ -13656,6 +13683,16 @@ mod repository_clone_navigation {
         // A compiler's line names the file, and no other file's does.
         assert!(app.palette_line_result("./current.txt:7:2:").is_some());
         assert!(app.palette_line_result("other.txt:7").is_none());
+        // Go to line opens on ":", which some type again.
+        for action in [
+            palette_ui::Action::OpenGoToLine,
+            palette_ui::Action::Query("::9".into()),
+            palette_ui::Action::Submit,
+        ] {
+            let task = app.update(Message::Palette(action));
+            settle(&mut app, task).await;
+        }
+        assert_eq!(caret(&app), "Ln 9, Col 1");
     }
 
     /// Four panes, none of them a repository browser, with the first focused
@@ -23645,7 +23682,7 @@ fn repository_discovery_failures_keep_raw_causes_out_of_inline_reasons() {
     assert!(!notice.message.contains("fatal:"));
 
     // InspectPath errors keep internal Git probe paths (HEAD/objects/refs) out
-    // of the inline summary and strip a trailing `.git` segment.
+    // of the inline summary, which names the folder they are in.
     let inspect = repository_load::discover_checkout_error(
         Path::new("/tmp/broken/.git"),
         crate::project_location::DiscoverError::InspectPath {
@@ -23655,7 +23692,7 @@ fn repository_discovery_failures_keep_raw_causes_out_of_inline_reasons() {
     );
     assert_eq!(
         inspect.summary,
-        "Your account isn't allowed to read all of /tmp/broken. Change its permissions, then try again."
+        "Your account isn't allowed to read all of /tmp/parent. Change its permissions, then try again."
     );
     assert!(!inspect.summary.contains("HEAD"));
     assert!(!inspect.summary.contains(".git"));
@@ -23665,6 +23702,152 @@ fn repository_discovery_failures_keep_raw_causes_out_of_inline_reasons() {
             .as_deref()
             .is_some_and(|cause| cause.contains("/tmp/parent/HEAD"))
     );
+}
+
+/// Git fails to start in a folder the account may not enter, and takes a
+/// repository it may not read for none. Neither is Git's to explain.
+#[test]
+fn a_closed_project_names_its_permissions_instead_of_git() {
+    use std::os::unix::fs::PermissionsExt;
+
+    if crate::daemon::current_uid() == 0 {
+        // Root reads everything.
+        return;
+    }
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().canonicalize().unwrap();
+    let (locked, project) = (root.join("locked"), root.join("project"));
+    let metadata = project.join(".git");
+    let inside = project.join("source");
+    for folder in [&locked, &inside] {
+        std::fs::create_dir_all(folder).unwrap();
+    }
+    for directory in ["objects", "refs"] {
+        std::fs::create_dir_all(metadata.join(directory)).unwrap();
+    }
+    std::fs::write(metadata.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+    let picked = |path: &Path| {
+        let error = crate::project_location::discover_checkout(path).unwrap_err();
+        repository_load::discover_checkout_error(path, error).summary
+    };
+    let reloaded = |path: &Path| {
+        repository_load::load_repository_checkout(
+            path,
+            None,
+            &crate::repository::CancellationToken::new(),
+        )
+        .err()
+        .unwrap()
+    };
+
+    for closed in [&locked, &metadata] {
+        std::fs::set_permissions(closed, std::fs::Permissions::from_mode(0o000)).unwrap();
+    }
+    let folder = picked(&locked);
+    // A project is saved by its Git directory.
+    let repository = [
+        picked(&project),
+        picked(&inside),
+        reloaded(&metadata),
+        reloaded(&project),
+    ];
+    for closed in [&locked, &metadata] {
+        std::fs::set_permissions(closed, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    assert_eq!(
+        folder,
+        format!(
+            "Your account isn't allowed to read {}. Change its permissions, then try again.",
+            display_path(&locked)
+        )
+    );
+    for summary in repository {
+        assert_eq!(
+            summary,
+            format!(
+                "Your account isn't allowed to read all of {}. Change its permissions, then try again.",
+                display_path(&project)
+            )
+        );
+    }
+}
+
+/// The worktree is open, so its own permissions are not the ones to change.
+#[test]
+fn a_closed_bare_repository_is_named_instead_of_its_worktree() {
+    use std::os::unix::fs::PermissionsExt;
+
+    if crate::daemon::current_uid() == 0 {
+        // Root reads everything.
+        return;
+    }
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().canonicalize().unwrap();
+    let (bare, worktree) = (root.join("b.git"), root.join("worktree"));
+    let private = bare.join("worktrees/worktree");
+    for directory in [
+        &worktree,
+        &private,
+        &bare.join("objects"),
+        &bare.join("refs"),
+    ] {
+        std::fs::create_dir_all(directory).unwrap();
+    }
+    for (file, content) in [
+        (bare.join("HEAD"), "ref: refs/heads/main\n".to_owned()),
+        (bare.join("config"), "[core]\n\tbare = true\n".to_owned()),
+        (private.join("HEAD"), "ref: refs/heads/topic\n".to_owned()),
+        (private.join("commondir"), "../..\n".to_owned()),
+        (
+            private.join("gitdir"),
+            format!("{}\n", worktree.join(".git").display()),
+        ),
+        (
+            worktree.join(".git"),
+            format!("gitdir: {}\n", private.display()),
+        ),
+    ] {
+        std::fs::write(file, content).unwrap();
+    }
+    let expected = format!(
+        "Your account isn't allowed to read all of {}. Change its permissions, then try again.",
+        display_path(&bare)
+    );
+    for closed in [
+        bare.join("objects"),
+        bare.join("config"),
+        private.join("HEAD"),
+        private.join("commondir"),
+    ] {
+        let open = std::fs::metadata(&closed).unwrap().permissions();
+        std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let found = crate::project_location::discover_checkout(&worktree);
+        std::fs::set_permissions(&closed, open).unwrap();
+        let error = repository_load::discover_checkout_error(&worktree, found.unwrap_err());
+        assert_eq!(error.summary, expected, "{}", closed.display());
+        let cause = error.cause.unwrap();
+        assert!(cause.contains(&*closed.to_string_lossy()), "{cause}");
+    }
+}
+
+/// macOS answers this for a folder its privacy settings protect, where the
+/// folder's own permissions already allow it.
+#[test]
+fn a_protected_mac_folder_is_not_blamed_on_its_permissions() {
+    let error = repository_load::discover_checkout_error(
+        Path::new("/srv/app"),
+        crate::project_location::DiscoverError::InspectPath {
+            path: PathBuf::from("/srv/app/.git"),
+            error: std::io::Error::from_raw_os_error(libc::EPERM),
+        },
+    );
+    let expected = if cfg!(target_os = "macos") {
+        "Your Mac may be keeping cagents out of /srv/app. Allow it in System Settings, under Privacy & Security, Files and Folders, then try again."
+    } else {
+        "Your account isn't allowed to read all of /srv/app. Change its permissions, then try again."
+    };
+    assert_eq!(error.summary, expected);
 }
 
 #[test]

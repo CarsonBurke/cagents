@@ -438,6 +438,46 @@ fn a_mode_update_before_dispatch_cannot_change_the_first_correlated_prompt() {
     }
 }
 
+/// A chat that is opened again can be given another mode than its launch names
+/// before its first prompt, which then goes in that one.
+#[test]
+fn a_mode_set_before_the_first_correlated_prompt_takes_the_place_of_the_launchs() {
+    let mut acp = adapter(&["--mode", "onRequest"], None);
+    let initialize = acp.initialize().unwrap();
+    let opened = acp
+        .receive(reply(only_write(&initialize), muse_initialize()))
+        .unwrap();
+    let options = |mode: &str| {
+        let mut options = muse_new()["configOptions"].clone();
+        options[0]["currentValue"] = json!(mode);
+        json!({"configOptions": options})
+    };
+    let mut new = muse_new();
+    new["configOptions"] = options("allowAll")["configOptions"].clone();
+    let step = acp.receive(reply(only_write(&opened), new)).unwrap();
+    let setting = only_write(&step).clone();
+    assert_eq!(setting["params"]["value"], "onRequest");
+    acp.receive(reply(&setting, options("onRequest"))).unwrap();
+    assert!(acp.stage == Stage::Ready);
+
+    let change = Command::SetPermissionMode {
+        mode: "allowAll".into(),
+    };
+    let setting = only_write(&acp.command(change).unwrap()).clone();
+    let run = crate::model::RunId::new();
+    let refused = acp.command_for_run(run, send("go", PromptMode::Send));
+    assert!(refused.is_err(), "the mode isn't confirmed yet");
+    acp.receive(reply(&setting, options("allowAll"))).unwrap();
+    let step = acp
+        .command_for_run(run, send("go", PromptMode::Send))
+        .unwrap();
+    let prompted = step
+        .writes
+        .iter()
+        .any(|frame| frame["method"] == "session/prompt");
+    assert!(prompted);
+}
+
 #[test]
 fn startup_can_use_the_legacy_mode_acknowledgment() {
     let mut acp = adapter(&["--mode", "plan"], None);
@@ -5665,8 +5705,8 @@ fn a_stopped_correlated_run_gives_steering_back() {
 }
 
 /// The courier steers another session's message into a turn only while the
-/// agent is at work on it as a conversation: not before the agent takes the
-/// turn up, while it is stopped, answers a run, or runs a slash command.
+/// agent is at work on it: not before the agent takes the turn up, while it
+/// is stopped, or runs a slash command.
 #[test]
 fn the_courier_steers_only_a_turn_the_agent_has_taken_up() {
     let mut acp = adapter(&[], None);
@@ -5702,7 +5742,50 @@ fn the_courier_steers_only_a_turn_the_agent_has_taken_up() {
     )
     .unwrap();
     acp.receive(update(&session, working)).unwrap();
-    assert!(!acp.courier_steers(), "a run's turn takes no message");
+    assert!(acp.courier_steers(), "a run's turn takes a message");
+}
+
+/// Another session's message joins the turn that answers a run, which stays
+/// that run's: it ends once, with the turn. A person's own message still
+/// waits for the next turn.
+#[test]
+fn a_courier_message_joins_a_runs_turn_and_leaves_the_run_to_it() {
+    use crate::agent_execution::ProviderEvent;
+    let mut acp = adapter(&[], None);
+    let session = ready(&mut acp);
+    let run = crate::model::RunId::new();
+    let started = acp
+        .command_for_run(run, send("the run's", PromptMode::Send))
+        .unwrap();
+    let asked = only_write(&started).clone();
+    let says = |text: &str| {
+        update(
+            &session,
+            json!({"sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": text}}),
+        )
+    };
+    acp.receive(says("Working. ")).unwrap();
+    let message = courier_steer(&mut acp, "From the lead: stop early.");
+    let steered = only_write(&message).clone();
+    assert_eq!(prompt_texts(&steered), ["From the lead: stop early."]);
+    assert!(steer(&mut acp, "mine").writes.is_empty());
+    assert_eq!(acp.queued.len(), 1, "the person's waits for the run");
+    acp.receive(says("Stopping early.")).unwrap();
+    let ends = |step: &Step| {
+        step.events
+            .iter()
+            .filter(|event| {
+                matches!(event, Event::Execution { run: ended, event: ProviderEvent::Finished { .. } }
+                    if *ended == run)
+            })
+            .count()
+    };
+    let end = json!({"stopReason": "end_turn"});
+    let first = acp.receive(reply(&asked, end.clone())).unwrap();
+    let last = acp.receive(reply(&steered, end)).unwrap();
+    assert_eq!(ends(&first) + ends(&last), 1);
+    assert_eq!(acp.take_courier_steer(), Some(Ok(())));
 }
 
 #[test]
@@ -9640,6 +9723,41 @@ fn mode_choices(acp: &Acp) -> Vec<String> {
 }
 
 #[test]
+fn a_mode_choice_is_unsettled_until_it_is_answered() {
+    for profile in [&TEST_PROFILE, &antigravity::PROFILE] {
+        let mut acp = adapter(&[], None);
+        acp.profile = profile;
+        // The mode it was started for isn't confirmed either.
+        assert!(!acp.permission_mode_settled());
+        ready(&mut acp);
+        assert!(acp.permission_mode_settled());
+
+        let plan = acp
+            .command(Command::SetPermissionMode {
+                mode: "plan".into(),
+            })
+            .unwrap();
+        let plan = only_write(&plan).clone();
+        assert!(!acp.permission_mode_settled());
+        // Chosen while the first waits for its answer, so not sent yet.
+        let auto = acp
+            .command(Command::SetPermissionMode {
+                mode: "auto".into(),
+            })
+            .unwrap();
+        assert!(auto.writes.is_empty());
+        let refused = acp.receive(refusal(&plan, -32603, "No")).unwrap();
+        let auto = only_write(&refused).clone();
+        assert!(!acp.permission_mode_settled());
+        let mut options = agy_new()["configOptions"].clone();
+        options[2]["currentValue"] = json!("auto");
+        acp.receive(reply(&auto, json!({"configOptions": options})))
+            .unwrap();
+        assert!(acp.permission_mode_settled());
+    }
+}
+
+#[test]
 fn stopped_antigravity_ignores_early_mode_reports_and_refuses_unconfirmed_live_changes() {
     let mut acp = Acp::new(&antigravity::PROFILE);
     acp.antigravity_startup_policy = Some(antigravity::StartupPermissionPolicy {
@@ -10164,6 +10282,7 @@ fn an_open_antigravity_chat_restarts_across_always_proceed() {
         ]
     );
     assert!(acp.take_restart().is_none());
+    assert!(acp.permission_mode_settled());
 
     // A running turn holds the change, and its working status says so.
     let running = prompt(&mut acp, "Keep going");
@@ -10176,9 +10295,11 @@ fn an_open_antigravity_chat_restarts_across_always_proceed() {
     assert!(waiting.events.iter().any(|event| matches!(event,
         Event::Status { busy: true, detail } if detail.contains("Always proceed when this turn ends"))));
     assert!(acp.take_restart().is_none());
+    assert!(!acp.permission_mode_settled());
     acp.receive(reply(&running, json!({"stopReason":"end_turn"})))
         .unwrap();
     let restart = acp.take_restart().unwrap().unwrap();
+    assert!(!restart.adapter.permission_mode_settled());
     assert!(acp.take_restart().is_none());
     let mut arguments = spec.arguments.clone();
     restart.apply(&mut arguments).unwrap();
@@ -10420,6 +10541,24 @@ fn a_prompt_left_unanswered_by_a_stop_does_not_hold_a_restart() {
     assert!(acp.take_restart().unwrap().is_ok());
 }
 
+/// A mode that needs a new process and doesn't get one is reported as one of
+/// permissions, whichever step failed.
+#[test]
+fn a_failed_restart_for_a_mode_is_reported_as_one_of_permissions() {
+    let (_directories, mut acp) = restartable();
+    ready(&mut acp);
+    acp.command(Command::SetPermissionMode {
+        mode: BYPASS.into(),
+    })
+    .unwrap();
+    acp.antigravity_launch = None;
+    let Some(Err(why)) = acp.take_restart() else {
+        panic!("the restart has nothing to start from");
+    };
+    assert!(chat::failure::permission::is_reported(&why), "{why}");
+    assert!(why.contains("cannot be restarted"), "{why}");
+}
+
 /// The process a permission mode needs starts what was queued behind the turn
 /// the change waited on, but not what a stop left to the reader, who may have
 /// chosen the mode that approves everything.
@@ -10513,7 +10652,9 @@ fn a_failed_antigravity_mode_write_cannot_revive_the_broader_receipt() {
     acp.receive(mode_update("auto")).unwrap();
     assert_eq!(saved().as_deref(), Some("default"));
     let rejected = refusal(only_write(&change), -32602, "Fixture refused the change");
-    acp.receive(rejected).unwrap();
+    let rejected = acp.receive(rejected).unwrap();
+    let told = Event::PermissionModeRefused("acceptEdits".into());
+    assert!(rejected.events.contains(&told));
     assert_eq!(saved().as_deref(), Some("auto"));
 
     let change = acp.command(set_mode("acceptEdits")).unwrap();
@@ -10554,6 +10695,185 @@ fn a_failed_antigravity_mode_write_cannot_revive_the_broader_receipt() {
     let explicit =
         antigravity::startup_following_choice(&named, Some(&records), false, false).unwrap();
     assert_eq!(explicit.settings.mode.as_deref(), Some("auto"));
+}
+
+/// Whichever way a change of mode fails, its report is told from a failed
+/// turn's, by a window that didn't ask for the change too.
+#[test]
+fn every_failure_of_a_permission_mode_is_reported_as_one() {
+    let data = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let launch = antigravity_launch(home.path(), &[]);
+    let records = antigravity_records(data.path(), home.path());
+    let startup =
+        antigravity::startup_following_choice(&launch, Some(&records), false, false).unwrap();
+    let (_, mut acp) =
+        prepare_startup(&antigravity::PROFILE, &launch, startup, Some(records)).unwrap();
+    let session = ready(&mut acp);
+    let fail_writes = |acp: &Acp, writes| {
+        acp.antigravity_records
+            .as_ref()
+            .unwrap()
+            .fail_permission_writes
+            .set(writes);
+    };
+    let mode_update = |mode| {
+        update(
+            &session,
+            json!({"sessionUpdate":"current_mode_update","currentModeId":mode}),
+        )
+    };
+    let set_mode = |mode: &str| Command::SetPermissionMode { mode: mode.into() };
+    let reports = |step: &Step, says: &str, ends: bool| {
+        let error = step.events.iter().find_map(|event| match event {
+            Event::Error { message, fatal } => Some((message, *fatal)),
+            _ => None,
+        });
+        let Some((message, fatal)) = error else {
+            panic!("no error that {says}: {:?}", step.events);
+        };
+        assert!(message.contains(says), "{message}");
+        assert_eq!(fatal, ends, "{message}");
+        assert!(chat::failure::permission::is_reported(message), "{message}");
+    };
+    acp.receive(mode_update("auto")).unwrap();
+
+    fail_writes(&acp, 1);
+    let unprotected = acp.command(set_mode("acceptEdits")).unwrap();
+    reports(&unprotected, "Could not protect", false);
+
+    let change = acp.command(set_mode("acceptEdits")).unwrap();
+    let refused = acp
+        .receive(refusal(only_write(&change), -32602, "Not now"))
+        .unwrap();
+    reports(&refused, "did not change its mode", false);
+
+    let change = acp.command(set_mode("acceptEdits")).unwrap();
+    let ignored = acp
+        .receive(reply(
+            only_write(&change),
+            json!({"configOptions": agy_new()["configOptions"].clone()}),
+        ))
+        .unwrap();
+    reports(&ignored, "did not confirm permission mode", false);
+
+    let missing = acp.command(set_mode("invented")).unwrap_err();
+    assert!(
+        chat::failure::permission::is_reported(&missing),
+        "{missing}"
+    );
+
+    acp.receive(mode_update("auto")).unwrap();
+    fail_writes(&acp, 1);
+    let unsaved = acp.receive(mode_update("accept-edits")).unwrap();
+    reports(&unsaved, "could not save its current", false);
+
+    // Plan can't be saved over the broader mode, so the chat can't go on.
+    acp.receive(mode_update("auto")).unwrap();
+    fail_writes(&acp, 2);
+    let unsafe_receipt = acp.receive(mode_update("plan")).unwrap();
+    reports(&unsafe_receipt, "could not be updated safely", true);
+}
+
+/// An agent's report of a mode it didn't take, and of a model, differ in
+/// little more than that word, and only the first is of permissions.
+#[test]
+fn a_model_an_agent_did_not_take_is_not_reported_as_a_permission_mode() {
+    let mut muse = muse_new();
+    muse["configOptions"][0]["options"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"name": "Ask when unmatched", "value": "promptUnmatched"}));
+    for (profile, initialized, opened, mode, model) in [
+        (
+            &antigravity::PROFILE,
+            agy_initialize(),
+            agy_new(),
+            "accept-edits",
+            "gemini-3.8-flash",
+        ),
+        (
+            &muse::PROFILE,
+            muse_initialize(),
+            muse,
+            "promptUnmatched",
+            "muse-spark-1.2",
+        ),
+    ] {
+        let mut acp = Acp {
+            cwd: "/work/project".into(),
+            ..Acp::new(profile)
+        };
+        let initialize = acp.initialize().unwrap();
+        let open = acp
+            .receive(reply(only_write(&initialize), initialized))
+            .unwrap();
+        let unchanged = json!({"configOptions": opened["configOptions"]});
+        let mut step = acp.receive(reply(only_write(&open), opened)).unwrap();
+        while let Some(setting) = step.writes.first().cloned() {
+            step = acp.receive(reply(&setting, unchanged.clone())).unwrap();
+        }
+        assert_eq!(acp.stage, Stage::Ready);
+        // What the agent doesn't take then leaves the chat going.
+        acp.first_prompt_started = true;
+
+        let set_mode = |mode: &str| Command::SetPermissionMode { mode: mode.into() };
+        let set_model = |model: &str| Command::SetModel {
+            model: model.into(),
+            reasoning: None,
+        };
+        let mode = profile.mode_meaning(mode);
+        for (command, unlisted, of_permissions, refused, ignored) in [
+            (
+                set_mode(mode),
+                set_mode("invented"),
+                true,
+                "did not change its mode to",
+                "did not confirm permission mode",
+            ),
+            (
+                set_model(model),
+                set_model("invented"),
+                false,
+                "did not change its model to",
+                "did not confirm model",
+            ),
+        ] {
+            let asked = acp.command(command.clone()).unwrap();
+            let refusal = acp
+                .receive(refusal(only_write(&asked), -32602, "Not now"))
+                .unwrap();
+            let asked = acp.command(command).unwrap();
+            let unconfirmed = acp
+                .receive(reply(only_write(&asked), unchanged.clone()))
+                .unwrap();
+            let unlisted = acp.command(unlisted).unwrap_err();
+            let error = |step: &Step| {
+                step.events
+                    .iter()
+                    .find_map(|event| match event {
+                        Event::Error {
+                            message,
+                            fatal: false,
+                        } => Some(message.clone()),
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| panic!("{:?}", step.events))
+            };
+            for (message, says) in [
+                (error(&refusal), refused),
+                (error(&unconfirmed), ignored),
+                (unlisted, "does not offer the mod"),
+            ] {
+                assert!(message.contains(says), "{message}");
+                assert_eq!(
+                    chat::failure::permission::is_reported(&message),
+                    of_permissions,
+                    "{message}"
+                );
+            }
+        }
+    }
 }
 
 #[test]

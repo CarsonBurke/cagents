@@ -1922,7 +1922,93 @@ fn an_unanswered_permission_settings_read_is_retired_after_its_grace() {
         retried.events.as_slice(),
         [Event::Error { message, fatal: false }]
             if message.starts_with("Claude didn't confirm the permission settings change")
+                && chat::failure::permission::is_reported(message)
     ));
+}
+
+/// A change that waited for the settings to be read, and can't be made to what
+/// they turn out to be, says that it is the change that failed.
+#[test]
+fn a_deferred_permission_change_that_cannot_be_made_is_reported_as_one() {
+    let mut adapter = Claude::default();
+    let read = adapter.command(Command::RefreshPermissions).unwrap();
+    let deferred = adapter
+        .command(Command::UpdatePermissionSettings {
+            update: chat::PermissionSettingsUpdate::RemoveRule {
+                behavior: chat::PermissionBehavior::Allow,
+                rule: "Read(./docs/**)".into(),
+            },
+        })
+        .unwrap();
+    assert!(deferred.writes.is_empty() && deferred.events.is_empty());
+    let reported = adapter
+        .receive(json!({"type":"control_response","response":{
+            "subtype":"success","request_id":read.writes[0]["request_id"],
+            "response":{"effective":{},"sources":[]}
+        }}))
+        .unwrap();
+    assert!(reported.writes.is_empty());
+    let [
+        Event::PermissionSettings(_),
+        Event::Error {
+            message,
+            fatal: false,
+        },
+    ] = reported.events.as_slice()
+    else {
+        panic!("{:?}", reported.events);
+    };
+    assert_eq!(
+        message,
+        "Claude couldn't change its permission settings: \
+         Only this conversation's permission entries can be removed"
+    );
+    assert!(chat::failure::permission::is_reported(message));
+}
+
+/// A permission mode Claude refused is told from another setting it refused.
+#[test]
+fn only_a_refused_permission_mode_is_reported_as_one_of_permissions() {
+    for (command, of_permissions) in [
+        (
+            Command::SetPermissionMode {
+                mode: "acceptEdits".into(),
+            },
+            true,
+        ),
+        (Command::SetFastMode { enabled: true }, false),
+    ] {
+        let mut adapter = Claude {
+            ready: true,
+            fast_mode: Some(chat::FastMode::default()),
+            ..Claude::default()
+        };
+        let asked = adapter.command(command).unwrap();
+        let refused = adapter
+            .receive(json!({"type":"control_response","response":{
+                "subtype":"error","request_id":asked.writes[0]["request_id"],
+                "error":"unavailable"
+            }}))
+            .unwrap();
+        // The refused mode is told first, for the choice to go back.
+        let [
+            ..,
+            Event::Error {
+                message,
+                fatal: false,
+            },
+        ] = refused.events.as_slice()
+        else {
+            panic!("{:?}", refused.events);
+        };
+        assert_eq!(errors(&refused.events).len(), 1);
+        assert!(message.ends_with(": unavailable"), "{message}");
+        assert_eq!(
+            chat::failure::permission::is_reported(message),
+            of_permissions,
+            "{message}"
+        );
+    }
 }
 
 /// A read that fails says so plainly and leaves the settings last reported
@@ -2211,6 +2297,7 @@ fn a_permission_change_claude_took_but_could_not_confirm_is_not_called_refused()
         failed.events.as_slice(),
         [Event::Error { message, fatal: false }]
             if message == "Claude took the permission settings change but couldn't confirm it: settings file is busy"
+                && chat::failure::permission::is_reported(message)
     ));
 
     let next = adapter.command(allow_rule("Read(./src/**)")).unwrap();
@@ -2621,6 +2708,7 @@ fn silently_ignored_permission_edits_report_actual_metadata_and_actionable_error
             "did not apply"
         }));
         assert!(message.contains("actual settings"));
+        assert!(chat::failure::permission::is_reported(message), "{message}");
         assert!(adapter.permissions.is_some());
     }
 }
@@ -4160,15 +4248,15 @@ fn a_courier_steer_joins_the_running_turn_outside_the_persons_queue() {
         .unwrap();
     assert!(matches!(adapter.take_courier_steer(), Some(Err(_))));
 
-    // A turn being stopped or answering a correlated run takes none, and
-    // only a prompt is steered.
+    // A turn being stopped takes none, one answering a correlated run does,
+    // and only a prompt is steered.
     next_turn(&mut adapter);
     assert!(adapter.courier_steers());
     adapter.interruption = Some(StopProgress::Pending);
     assert!(!adapter.courier_steers());
     adapter.interruption = None;
     adapter.execution = Some(crate::model::RunId::new());
-    assert!(!adapter.courier_steers());
+    assert!(adapter.courier_steers());
     adapter.execution = None;
     assert!(adapter.courier_steer(Command::SendQueuedNow).is_err());
     // The person's own steer still joins their queue.
@@ -4176,6 +4264,87 @@ fn a_courier_steer_joins_the_running_turn_outside_the_persons_queue() {
         .send_prompt("mine".into(), Vec::new(), PromptMode::Steer)
         .unwrap();
     assert_eq!(adapter.queued.len(), 1);
+}
+
+/// Another session's message joins the turn that answers a run, or starts the
+/// next where that ends first: either way the run ends with its own turn.
+#[test]
+fn a_courier_message_leaves_a_run_to_its_own_turn() {
+    use crate::{agent_execution::ProviderEvent, notifications::Kind};
+    let lifecycle = |id: &Value, state: &str| json!({"type":"command_lifecycle","command_uuid":id,"state":state});
+    let finished = |step: &Step| {
+        step.events
+            .iter()
+            .filter_map(|event| match event {
+                Event::Execution {
+                    run,
+                    event: ProviderEvent::Finished { outcome },
+                } => Some((*run, *outcome)),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    for taken_in_turn in [true, false] {
+        let mut adapter = Claude {
+            ready: true,
+            async_input: true,
+            ..Default::default()
+        };
+        let run = crate::model::RunId::new();
+        let started = adapter
+            .command_for_run(
+                run,
+                Command::Prompt {
+                    text: "the run's".into(),
+                    attachments: Vec::new(),
+                    mode: PromptMode::Send,
+                },
+            )
+            .unwrap();
+        let prompt = started
+            .writes
+            .iter()
+            .find(|frame| frame["type"] == "user")
+            .unwrap()["uuid"]
+            .clone();
+        assert!(!adapter.courier_steers(), "Claude has yet to start it");
+        assert!(adapter.takes_courier_steers());
+        adapter.receive(lifecycle(&prompt, "started")).unwrap();
+        adapter
+            .receive(stream(json!({"type":"message_start","message":{"id":"m"}})))
+            .unwrap();
+        let message = adapter
+            .courier_steer(Command::Prompt {
+                text: "[Message from Release notes]".into(),
+                attachments: Vec::new(),
+                mode: PromptMode::Steer,
+            })
+            .unwrap()
+            .writes[0]["uuid"]
+            .clone();
+        adapter.receive(lifecycle(&message, "queued")).unwrap();
+        if taken_in_turn {
+            let taken = adapter.receive(lifecycle(&message, "started")).unwrap();
+            assert!(finished(&taken).is_empty());
+            assert_eq!(adapter.take_courier_steer(), Some(Ok(())));
+        }
+        assert_eq!(adapter.execution, Some(run));
+        let ended = adapter
+            .receive(json!({"type":"result","uuid":"r","subtype":"success","is_error":false}))
+            .unwrap();
+        assert_eq!(finished(&ended), [(run, Kind::Succeeded)]);
+        assert_eq!(adapter.execution, None);
+        assert_eq!(adapter.activity.is_busy(), !taken_in_turn);
+        if !taken_in_turn {
+            adapter.receive(lifecycle(&message, "started")).unwrap();
+            assert_eq!(adapter.take_courier_steer(), Some(Ok(())));
+            let own = adapter
+                .receive(json!({"type":"result","uuid":"r2","subtype":"success","is_error":false}))
+                .unwrap();
+            assert!(finished(&own).is_empty(), "that turn answers no run");
+            assert!(!adapter.activity.is_busy());
+        }
+    }
 }
 
 #[test]
@@ -14900,6 +15069,7 @@ fn a_refused_model_restore_uses_the_launch_model_and_delivers_the_prompt() {
         session_id: uuid::Uuid::new_v4().to_string(),
         resumed: true,
         settings: saved.clone(),
+        limits: serde_json::Map::new(),
     };
     let session_id = identity.session_id.clone();
     let mut adapter = Claude {
@@ -15005,6 +15175,7 @@ fn restored_settings_keep_what_a_project_that_is_off_forbids() {
             session_id: uuid::Uuid::new_v4().to_string(),
             resumed: true,
             settings: saved,
+            limits: serde_json::Map::new(),
         }),
         ..Claude::default()
     };
@@ -15920,6 +16091,38 @@ fn converted_chat_applies_configured_auto_before_its_first_prompt() {
 }
 
 #[test]
+fn a_chat_is_ready_once_it_shows_its_mode_and_models() {
+    let mut adapter = Claude::default();
+    let initialized = adapter.initialize().unwrap();
+    let step = adapter
+        .receive(reply(
+            initialized.writes[0]["request_id"].as_str().unwrap(),
+            json!({
+                "current_permission_mode": "plan",
+                "models": [{"value": "opus", "displayName": "Opus"}],
+            }),
+        ))
+        .unwrap();
+    let ready = step
+        .events
+        .iter()
+        .position(|event| *event == Event::Ready(true));
+    let (shown, later) = step.events.split_at(ready.unwrap());
+    assert!(shown.contains(&Event::PermissionMode(Some("plan".into()))));
+    assert!(
+        shown
+            .iter()
+            .any(|event| matches!(event, Event::Models { models, .. } if models.len() == 1))
+    );
+    assert!(!later.iter().any(|event| {
+        matches!(
+            event,
+            Event::PermissionMode(_) | Event::Models { .. } | Event::ActiveModel(_)
+        )
+    }));
+}
+
+#[test]
 fn auto_and_yolo_modes_are_advertised_and_sent_to_claude() {
     let mut adapter = Claude::default();
     let initialized = adapter.initialize().unwrap();
@@ -15960,6 +16163,29 @@ fn auto_and_yolo_modes_are_advertised_and_sent_to_claude() {
                 .contains(&Event::PermissionMode(Some(mode.into())))
         );
     }
+    let ask = |adapter: &mut Claude, mode: &str| {
+        let step = adapter
+            .command(Command::SetPermissionMode { mode: mode.into() })
+            .unwrap();
+        let id = step.writes[0]["request_id"].clone();
+        move |adapter: &mut Claude| {
+            adapter
+                .receive(json!({"type":"control_response", "response":{
+                    "subtype":"error", "request_id":id, "error":"no"
+                }}))
+                .unwrap()
+                .events
+        }
+    };
+    let first = ask(&mut adapter, "plan");
+    let last = ask(&mut adapter, "manual");
+    let refused = |mode: &str| Event::PermissionModeRefused(mode.into());
+    assert!(!first(&mut adapter).contains(&refused("plan")));
+    assert!(last(&mut adapter).contains(&refused("manual")));
+
+    let during = ask(&mut adapter, "plan");
+    adapter.activity.start_turn();
+    assert!(!during(&mut adapter).contains(&refused("plan")));
 }
 
 #[test]
@@ -22063,6 +22289,49 @@ fn attribution_launch_scans_exact_native_option_values() {
         },
     );
     assert_eq!(argv, expected);
+}
+
+/// Settings go in a file only the person can read, whatever is in them and
+/// however long they are, and don't show where the process is written down.
+#[test]
+fn settings_are_handed_over_in_a_private_file() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let directory = tempfile::tempdir().unwrap();
+    let start = |arguments: Vec<String>| {
+        let mut spec = ProcessSpec::from(&crate::model::LaunchRecipe {
+            program: "claude".into(),
+            arguments,
+            working_directory: directory.path().to_path_buf(),
+            environment: Default::default(),
+            unset_environment: Default::default(),
+        });
+        let shown = format!("{spec:?}");
+        hide_settings(&mut spec, || Ok(directory.path().to_path_buf())).unwrap();
+        (spec.arguments, shown)
+    };
+    for settings in [
+        json!({"env": {"ANTHROPIC_API_KEY": "made-up"}}),
+        // One that says nothing of who pays.
+        json!({"env": {"SOME_TOOLS_TOKEN": "made-up"}}),
+        json!({"env": {"ANTHROPIC_API_KEY": ""}, "theme": "dark"}),
+        // More than one option can hold.
+        json!({"env": {"SOME_TOOLS_TOKEN": "made-up".repeat(30_000)}}),
+    ] {
+        let settings = settings.to_string();
+        let given = ["--settings", &settings, "--verbose", "--settings", "{}"];
+        let (arguments, shown) = start(given.map(str::to_owned).to_vec());
+        assert!(!shown.contains("made-up"));
+        assert!(arguments.iter().all(|argument| !argument.contains('{')));
+        assert_eq!(std::fs::read_to_string(&arguments[1]).unwrap(), settings);
+        assert_eq!(std::fs::read_to_string(&arguments[4]).unwrap(), "{}");
+        let mode = std::fs::metadata(&arguments[1])
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o077, 0);
+    }
+    let named = ["--settings", "private.json"].map(str::to_owned).to_vec();
+    assert_eq!(start(named.clone()).0, named);
 }
 
 #[test]

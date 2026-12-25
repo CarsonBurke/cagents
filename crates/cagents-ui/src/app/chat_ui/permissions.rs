@@ -39,6 +39,9 @@ fn source_label(source: &str) -> &str {
     }
 }
 
+/// Ends the turn that a mode chosen meanwhile waits for.
+pub(super) const STOP_TURN_CONTROL: &str = "chat-permission-stop";
+
 pub(super) fn retry_draft(denial: &chat::PermissionDenial) -> Option<String> {
     let input = denial.tool_input.as_ref()?;
     Some(chat::quotation::retry(&denial.tool_name, input))
@@ -113,17 +116,29 @@ impl Runtime {
                 }
                 controls.push(denial_control_id(card, &denial.tool_use_id, false));
             }
-            if !self.permission_change_waits_for_turn() {
-                controls.extend(
-                    self.snapshot
-                        .capabilities
-                        .permission_modes
-                        .iter()
-                        .map(|mode| mode_control_id(card, mode)),
-                );
+            if self.permission_mode_from_next_turn().is_some() && !self.commands.stopping() {
+                controls.push(card_control_id(card, STOP_TURN_CONTROL));
             }
+            controls.extend(
+                self.snapshot
+                    .capabilities
+                    .permission_modes
+                    .iter()
+                    .filter(|mode| self.permission_mode_refusal(mode).is_none())
+                    .map(|mode| mode_control_id(card, mode)),
+            );
         }
         controls
+    }
+
+    /// What went wrong with this conversation's permissions, of the errors it
+    /// reports. The others, such as a turn that failed, the chat itself says.
+    fn permission_error(&self) -> Option<&str> {
+        let known = self.commands.permission_error();
+        self.reported_errors().find(|error| {
+            chat::failure::permission::is_reported(error)
+                || known.is_some() && known == chat::failure::without_mode_notice(error)
+        })
     }
 
     /// Where the keyboard lands in `ring` when no permission mode in `ring`
@@ -213,7 +228,7 @@ impl Runtime {
             })
             .into(),
         ];
-        if let Some(error) = self.reported_errors().next() {
+        if let Some(error) = self.permission_error() {
             content.push(
                 widget::container(
                     design::caption(error)
@@ -404,34 +419,63 @@ impl Runtime {
                         .into(),
                 );
             }
-            let waits_for_turn = self.permission_change_waits_for_turn();
-            if waits_for_turn {
+            let provider = self.session.launch.provider;
+            let next = self.permission_mode_from_next_turn();
+            if let Some(next) = next {
+                // A draft puts Send in the place of the composer's Stop.
+                let stop = crate::ui_controls::button::quiet("Stop this turn")
+                    .id(card_control_id(target.card, STOP_TURN_CONTROL))
+                    .on_press_maybe(
+                        (enabled && !self.commands.stopping())
+                            .then(|| action(Action::Interrupt(target))),
+                    );
                 content.push(
                     widget::container(
-                        design::caption(self.permission_change_turn_refusal()).width(Length::Fill),
+                        widget::row::with_children(vec![
+                            design::caption(chat::permission_mode::from_the_next_turn(
+                                provider,
+                                snapshot.permission_mode.as_deref(),
+                                next,
+                            ))
+                            .width(Length::Fill)
+                            .into(),
+                            stop.into(),
+                        ])
+                        .spacing(space::S)
+                        .align_y(Alignment::Center),
                     )
                     .padding([0.0, design::POPOVER_ROW_INSET_X])
                     .into(),
                 );
             }
+            let limits = self
+                .turn_under_way()
+                .then(|| chat::permission_mode::turn_limits(provider, snapshot))
+                .flatten();
+            if let Some(limits) = limits {
+                content.push(
+                    widget::container(design::caption(limits).width(Length::Fill))
+                        .padding([0.0, design::POPOVER_ROW_INSET_X])
+                        .into(),
+                );
+            }
             let chosen = self.chosen_permission_mode();
             let modes = snapshot.capabilities.permission_modes.iter().map(|mode| {
                 let current = chosen == Some(mode.as_str());
-                crate::ui_controls::option_row(chat::permission_mode::label(
-                    self.session.launch.provider,
-                    mode,
-                ))
-                .description(chat::permission_mode::description(
-                    self.session.launch.provider,
-                    mode,
-                ))
-                .id(mode_control_id(target.card, mode))
-                .selected(current)
-                .on_press_maybe(
-                    (enabled && !waits_for_turn)
-                        .then(|| action(Action::PermissionMode(target, mode.clone()))),
-                )
-                .into()
+                let ends = next.is_some() && snapshot.permission_mode.as_ref() == Some(mode);
+                crate::ui_controls::option_row(chat::permission_mode::label(provider, mode))
+                    .description(if ends {
+                        chat::permission_mode::UNTIL_TURN_ENDS
+                    } else {
+                        chat::permission_mode::description(provider, mode)
+                    })
+                    .id(mode_control_id(target.card, mode))
+                    .selected(current)
+                    .on_press_maybe(
+                        (enabled && self.permission_mode_refusal(mode).is_none())
+                            .then(|| action(Action::PermissionMode(target, mode.clone()))),
+                    )
+                    .into()
             });
             content.push(crate::ui_controls::pointer_moves_focus(
                 widget::column::with_children(modes.collect::<Vec<_>>())
@@ -781,6 +825,105 @@ mod tests {
             reason: "Denied by Auto".into(),
             reason_type: Some("classifier".into()),
             agent_id: None,
+        }
+    }
+
+    /// The panel says what went wrong with the permissions, whichever way it
+    /// was reported, and leaves a turn's failure to the chat.
+    #[test]
+    fn the_panel_shows_only_errors_of_permissions() {
+        use super::super::tests::{chat_runtime, live_app_for, publish, settle};
+        use chat::failure::{permission, setting};
+        let (mut app, card, target) = live_app_for(Provider::Claude, Some("permissions"));
+        let handle = chat_runtime(&app, card).handle().unwrap().clone();
+        app.chat_runtime_mut(target)
+            .unwrap()
+            .set_visible(true)
+            .unwrap();
+        let shows = |app: &Cagents, error: &str| {
+            let runtime = chat_runtime(app, card);
+            assert!(runtime.reported_errors().any(|reported| reported == error));
+            let mut panel = runtime.permissions_view(true, 520.0, None, None);
+            super::super::test_support::texts(&mut panel, iced::Size::new(520.0, 1600.0))
+                .iter()
+                .any(|text| text == error)
+        };
+
+        let overloaded = "API Error: 529 overloaded_error";
+        publish(&mut app, target, &handle, |snapshot| {
+            snapshot.ready = true;
+            snapshot.error = Some(overloaded.into());
+        });
+        assert!(!shows(&app, overloaded));
+
+        // What the chat host reports of permissions, though this window
+        // asked for no change, as when the chat is open in another one.
+        for reported in [
+            permission::change_failed("no such rule"),
+            permission::read_failed("no reply"),
+            permission::change_unconfirmed(),
+            permission::change_unread("settings file is busy"),
+            permission::not_applied("permission rule"),
+            permission::not_removed("permission rule"),
+            permission::mode_refused("unavailable"),
+            permission::mode_not_entered("YOLO", "not as root"),
+            permission::mode_not_saved("disk full"),
+            permission::mode_unprotected("disk full"),
+            setting::not_changed("Muse", setting::MODE, "onRequest", "unavailable"),
+        ] {
+            publish(&mut app, target, &handle, |snapshot| {
+                snapshot.error = Some(reported.clone());
+            });
+            assert!(shows(&app, &reported), "{reported}");
+        }
+        let model = setting::not_changed("Muse", "model", "spark", "unavailable");
+        publish(&mut app, target, &handle, |snapshot| {
+            snapshot.error = Some(model.clone());
+        });
+        assert!(!shows(&app, &model));
+
+        // A mode refused in the provider's own words alone.
+        publish(&mut app, target, &handle, |snapshot| snapshot.error = None);
+        let mode = Command::SetPermissionMode {
+            mode: "acceptEdits".into(),
+        };
+        drop(app.chat_send(target, mode, false));
+        settle(&mut app, card, Ok(()));
+        let refused = "Your organization manages the permission mode";
+        publish(&mut app, target, &handle, |snapshot| {
+            snapshot.error = Some(refused.into());
+        });
+        assert!(shows(&app, refused));
+        // The daemon can add that the chat still waits for its mode, which
+        // doesn't make a turn's failure one of permissions.
+        let waits = format!(
+            "This chat's permission mode should be Plan, and isn't yet. {}",
+            chat::failure::MODE_UNTAKEN
+        );
+        for (reported, shown) in [(refused, true), (overloaded, false)] {
+            let both = format!("{reported}\n{waits}");
+            publish(&mut app, target, &handle, |snapshot| {
+                snapshot.error = Some(both.clone());
+            });
+            assert_eq!(shows(&app, &both), shown, "{both}");
+        }
+
+        // A change nobody answered, or a press of Load settings, until
+        // something else fails the same way.
+        let unanswered = chat::failure::COMMAND_UNACKNOWLEDGED;
+        let rule = Command::UpdatePermissionSettings {
+            update: chat::PermissionSettingsUpdate::AddRule {
+                behavior: chat::PermissionBehavior::Allow,
+                rule: "Bash(ls)".into(),
+            },
+        };
+        for command in [rule, Command::RefreshPermissions] {
+            drop(app.chat_send(target, command.clone(), false));
+            settle(&mut app, card, Err(unanswered.into()));
+            assert!(shows(&app, unanswered), "{command:?}");
+            drop(app.chat_send(target, Command::Compact, false));
+            settle(&mut app, card, Err(unanswered.into()));
+            assert!(!shows(&app, unanswered), "{command:?}");
         }
     }
 

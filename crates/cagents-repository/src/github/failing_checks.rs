@@ -6,6 +6,7 @@
 //! GitHub calls failing have theirs listed in a short read of their own.
 use super::repo_cache::{CachedNumbered, CachedNumberedValue, MissedRead};
 use super::*;
+use crate::work::Read;
 use std::thread;
 
 /// How long a page or search someone is waiting to see waits for these
@@ -49,11 +50,21 @@ impl<E: ProcessExecutor> GitHubService<E> {
         wait: Duration,
         cancellation: &CancellationToken,
     ) {
-        let rows = pull_requests
+        let failing = pull_requests
             .into_iter()
-            .filter(|row| only_called_failing(row))
-            .take(ROWS)
-            .collect::<Vec<_>>();
+            .filter(|row| only_called_failing(row));
+        self.list_checks(repository, failing, wait, cancellation);
+    }
+
+    /// As [`Self::list_failing_checks`], for whichever rows these are.
+    fn list_checks<'a>(
+        &self,
+        repository: &GitHubRepoKey,
+        rows: impl Iterator<Item = &'a mut PullRequest>,
+        wait: Duration,
+        cancellation: &CancellationToken,
+    ) {
+        let rows = rows.take(ROWS).collect::<Vec<_>>();
         if rows.is_empty() {
             return;
         }
@@ -158,6 +169,46 @@ impl<E: ProcessExecutor> GitHubService<E> {
             }
         }
     }
+
+    /// As [`Self::list_failing_checks`], those from the `checked_out` branches
+    /// first: only so many are read, and their worktrees show them too.
+    pub(super) fn list_failing_checks_first(
+        &self,
+        repository: &GitHubRepoKey,
+        pull_requests: &mut [PullRequest],
+        checked_out: &[&str],
+        wait: Duration,
+        cancellation: &CancellationToken,
+    ) {
+        self.list_failing_checks(
+            repository,
+            checked_out_first(pull_requests, checked_out),
+            wait,
+            cancellation,
+        );
+    }
+
+    /// Brings the checks of a listing kept because GitHub says nothing changed
+    /// up to date, `checked_out` branches first: they are run again, and stop
+    /// or start holding up a merge, without a change it would show. Those
+    /// listed here or by another reader lately are only taken over, and
+    /// without a cache to share them the listing stays as it was.
+    pub(super) fn refresh_listed_checks(
+        &self,
+        repository: &GitHubRepoKey,
+        pull_requests: &mut [PullRequest],
+        checked_out: &[&str],
+        wait: Duration,
+        cancellation: &CancellationToken,
+    ) {
+        if polling::shared_root().is_none() {
+            return;
+        }
+        let failing = checked_out_first(pull_requests, checked_out).filter(|row| {
+            only_called_failing(row) || row.state.0 == "OPEN" && row.checks_read_at.is_some()
+        });
+        self.list_checks(repository, failing, wait, cancellation);
+    }
 }
 
 impl PullRequest {
@@ -166,7 +217,59 @@ impl PullRequest {
     /// the same commit's and explain that verdict. `known_at` is when `known`
     /// was read, in Unix milliseconds.
     pub fn keep_listed_checks(&mut self, known: &Self, known_at: Option<u64>) {
-        if only_called_failing(self)
+        if self.failure_is_explained_by(known) {
+            self.take_checks(known, known.checks_read_at.or(known_at));
+        }
+    }
+
+    /// Shows the checks of `known` as [`Self::take_newer_checks`] does, and
+    /// otherwise as [`Self::keep_listed_checks`] does.
+    pub fn keep_newer_checks(
+        &mut self,
+        read: Option<Read>,
+        known: &Self,
+        known_read: Option<Read>,
+    ) {
+        if !self.take_newer_checks(read, known, known_read) {
+            self.keep_listed_checks(known, known_read.map(|read| read.checks_at_unix_ms));
+        }
+    }
+
+    /// Shows the checks of `known` where they are the same commit's and were
+    /// read after these, and says whether it does. This came with `read` and
+    /// `known` with `known_read`: GitHub can confirm that a list hasn't
+    /// changed long after its checks were read.
+    pub fn take_newer_checks(
+        &mut self,
+        read: Option<Read>,
+        known: &Self,
+        known_read: Option<Read>,
+    ) -> bool {
+        let read_at = |row: &Self, read: Option<Read>| {
+            row.checks_read_at
+                .or(read.map(|read| read.checks_at_unix_ms))
+        };
+        let known_at = read_at(known, known_read);
+        let newer = known.number == self.number
+            && known.head_ref_oid == self.head_ref_oid
+            && known.status_check_rollup.is_some()
+            && read
+                .zip(known_read)
+                .is_some_and(|(read, known_read)| read.reader == known_read.reader)
+            && known_at > read_at(self, read)
+            // A later read that only calls them failing says no more than
+            // checks that show the failure was replaced.
+            && !known.failure_is_explained_by(self);
+        if newer {
+            self.take_checks(known, known_at);
+        }
+        newer
+    }
+
+    /// Whether all this says is that GitHub calls its checks failing, and
+    /// `known` lists the same commit's and why.
+    fn failure_is_explained_by(&self, known: &Self) -> bool {
+        only_called_failing(self)
             && known.number == self.number
             && known.head_ref_oid == self.head_ref_oid
             && matches!(
@@ -177,9 +280,6 @@ impl PullRequest {
                 Some("FAILURE" | "ERROR")
             )
             && accounts_for_its_state(known)
-        {
-            self.take_checks(known, known.checks_read_at.or(known_at));
-        }
     }
 
     /// Shows the checks of `listed`, read at `read_at` in Unix milliseconds.
@@ -271,6 +371,17 @@ fn missed(
             count: count.saturating_add(1),
         }),
     }
+}
+
+/// The rows, those from `checked_out` branches before the others.
+fn checked_out_first<'a>(
+    pull_requests: &'a mut [PullRequest],
+    checked_out: &[&str],
+) -> impl Iterator<Item = &'a mut PullRequest> + use<'a> {
+    let (first, rest) = pull_requests
+        .iter_mut()
+        .partition::<Vec<_>, _>(|row| checked_out.contains(&row.head_ref_name.as_str()));
+    first.into_iter().chain(rest)
 }
 
 /// Whether all a row says of its checks is that GitHub calls them failing.
@@ -566,6 +677,42 @@ mod tests {
         assert_eq!(passing, 20);
     }
 
+    #[test]
+    fn a_checked_out_branch_has_its_checks_read_among_many_failing() {
+        let repository = repository("checked-out-failing");
+        let head = "a".repeat(40);
+        let mut rows = (1..=25)
+            .map(|number| row(&repository, number, "FAILURE"))
+            .collect::<Vec<_>>();
+        rows[24].head_ref_name = "mine".into();
+        let forge = Arc::new(Forge {
+            asked: Mutex::default(),
+            head: String::new(),
+            answer: |number| {
+                Some(listed(
+                    &repository,
+                    number,
+                    &head,
+                    &[("CANCELLED", 1), ("SUCCESS", 5)],
+                ))
+            },
+        });
+        GitHubService::new("gh", forge.clone()).list_failing_checks_first(
+            &repository,
+            &mut rows,
+            &["mine", "unlisted"],
+            REFRESH_CHECKS_WAIT,
+            &CancellationToken::new(),
+        );
+        assert_eq!(
+            forge.asked.lock().unwrap().concat(),
+            std::iter::once(25).chain(1..=19).collect::<Vec<_>>()
+        );
+        assert_eq!(rows[24].check_outcome(), Some(CheckOutcome::Passing));
+        // The listing keeps its order.
+        assert!(rows.iter().map(|row| row.number).eq(1..=25));
+    }
+
     /// A cache shared by the reads of one test, each as another window's.
     struct SharedCache {
         directory: tempfile::TempDir,
@@ -791,6 +938,39 @@ mod tests {
         // What a listing says otherwise is its own.
         let pending = row(&repository, 7, "PENDING");
         assert_eq!(kept(&pending, &known), (CheckOutcome::Pending, None));
+    }
+
+    #[test]
+    fn the_later_read_of_the_same_checks_is_shown() {
+        let repository = repository("later-checks");
+        let passing = row(&repository, 7, "SUCCESS");
+        let failing = row(&repository, 7, "FAILURE");
+        let listed = Read::new("me", 5);
+        let shown = |read: Read, known: &PullRequest, known_read: Read| {
+            let mut row = passing.clone();
+            row.keep_newer_checks(Some(read), known, Some(known_read));
+            (row.check_outcome().unwrap(), row.checks_read_at)
+        };
+        let own = (CheckOutcome::Passing, None);
+        assert_eq!(shown(listed, &failing, Read::new("me", 4)), own);
+        assert_eq!(shown(listed, &failing, listed), own);
+        let later = Read::new("me", 6);
+        let newer = (CheckOutcome::Failing, Some(6));
+        assert_eq!(shown(listed, &failing, later), newer);
+        // GitHub confirming the list doesn't make its checks any newer.
+        let confirmed = Read {
+            at_unix_ms: 9,
+            ..listed
+        };
+        assert_eq!(shown(confirmed, &failing, later), newer);
+        // Another account's, another commit's, or none say nothing of these.
+        assert_eq!(shown(listed, &failing, Read::new("other", 6)), own);
+        let mut pushed = failing.clone();
+        pushed.head_ref_oid = "b".repeat(40);
+        assert_eq!(shown(listed, &pushed, later), own);
+        let mut unread = failing.clone();
+        unread.status_check_rollup = None;
+        assert_eq!(shown(listed, &unread, later), own);
     }
 
     /// Whether a refresh that gets no answer asked about `rows`.

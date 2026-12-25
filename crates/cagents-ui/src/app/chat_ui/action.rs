@@ -216,6 +216,11 @@ pub enum Action {
     ProjectTrustListed(u64, Option<Vec<cagents_ui_settings::ProjectAnswer>>),
     /// The person chose whether to trust the project a draft asks about.
     AnswerProjectTrust(Target, bool),
+    /// The person has chats and automations in this project use this key or
+    /// gateway of its settings; see [`cagents::project_trust::payer`].
+    UseProjectPayer(String, String),
+    /// That answer was kept, or why not.
+    ProjectPayerKept(Result<(), String>),
     /// Explicitly continue a settled saved-history reader in this same pane.
     /// Restoring a pane never acquires this launch permission.
     ResumeSaved(Target),
@@ -496,6 +501,9 @@ pub enum Action {
     ImageWritten(text_copy::Intent, WriteResult),
     /// The clipboard took text copied from the named control, or didn't.
     TextWritten(text_copy::Intent, Target, text_copy::CopyKey, WriteResult),
+    /// The clipboard took text copied with [`text_copy::copy_saying`], which
+    /// the notice then says in these words, or didn't.
+    CopySaid(text_copy::Intent, String, WriteResult),
     CopyLiteral(String),
     CopySharedCode(Target, Arc<str>),
     CopyQueued(Target, QueueCopy),
@@ -546,6 +554,8 @@ pub enum Action {
     SideQuestionExpired(Target, String),
     DismissSideQuestion(Target),
     CopySideAnswer(Target),
+    ToggleSideQuestionHistory(Target),
+    RetrySideQuestion(Target),
     /// Moves a draft just opened on a provider Accounts finds missing, if it
     /// is still untouched.
     MoveDraftOffMissingProvider(Target),
@@ -633,6 +643,11 @@ pub enum Action {
         Result<file_suggestions::ReadResult, file_suggestions::ReadError>,
     ),
     Find(Target, String),
+    /// Keystrokes typed into the chat Find bar, debounced before starting a
+    /// search so rapid typing echoes without rebuilding transcript highlights.
+    FindInput(Target, String),
+    /// Fires when the Find debounce window elapses for a given typing epoch.
+    FindDebounced(Target, u64),
     /// Back to the match before where it says so, or on to the next: through
     /// those in one message, then to the next newer or older one.
     FindNext(Target, bool),
@@ -958,6 +973,8 @@ impl Action {
             | Self::OwnMessage(target, ..)
             | Self::FindRoomChanged(target, ..)
             | Self::FindRoomSettled(target)
+            | Self::FindInput(target, ..)
+            | Self::FindDebounced(target, ..)
             | Self::FindHighlight(target, ..)
             | Self::FindHighlighted(target, ..)
             | Self::SelectionRequested(target, ..)
@@ -1088,6 +1105,8 @@ impl Action {
             Self::ProjectTrustChecked(..) => "ProjectTrustChecked",
             Self::ProjectTrustListed(..) => "ProjectTrustListed",
             Self::AnswerProjectTrust(..) => "AnswerProjectTrust",
+            Self::UseProjectPayer(..) => "UseProjectPayer",
+            Self::ProjectPayerKept(..) => "ProjectPayerKept",
             Self::ResumeSaved(..) => "ResumeSaved",
             Self::HistoryResumeCheckpointed(..) => "HistoryResumeCheckpointed",
             Self::CopyClosedDraft(..) => "CopyClosedDraft",
@@ -1216,6 +1235,7 @@ impl Action {
             Self::ImageCopied(..) => "ImageCopied",
             Self::ImageWritten(..) => "ImageWritten",
             Self::TextWritten(..) => "TextWritten",
+            Self::CopySaid(..) => "CopySaid",
             Self::CopyLiteral(..) => "CopyLiteral",
             Self::CopySharedCode(..) => "CopySharedCode",
             Self::CopyQueued(..) => "CopyQueued",
@@ -1239,6 +1259,8 @@ impl Action {
             Self::SideQuestionExpired(..) => "SideQuestionExpired",
             Self::DismissSideQuestion(..) => "DismissSideQuestion",
             Self::CopySideAnswer(..) => "CopySideAnswer",
+            Self::ToggleSideQuestionHistory(..) => "ToggleSideQuestionHistory",
+            Self::RetrySideQuestion(..) => "RetrySideQuestion",
             Self::MoveDraftOffMissingProvider(..) => "MoveDraftOffMissingProvider",
             Self::ComposerActions(..) => "ComposerActions",
             Self::ComposerActionsQuery(..) => "ComposerActionsQuery",
@@ -1265,6 +1287,8 @@ impl Action {
             Self::ChangesRecoloured(..) => "ChangesRecoloured",
             Self::Files(..) => "Files",
             Self::Find(..) => "Find",
+            Self::FindInput(..) => "FindInput",
+            Self::FindDebounced(..) => "FindDebounced",
             Self::FindNext(..) => "FindNext",
             Self::FindArrow(..) => "FindArrow",
             Self::FindEnter(..) => "FindEnter",
@@ -1425,6 +1449,7 @@ impl Action {
             | Self::Switch(..)
             | Self::Reconnect(..)
             | Self::AnswerProjectTrust(..)
+            | Self::UseProjectPayer(..)
             | Self::ResumeSaved(..)
             | Self::CopyClosedDraft(..)
             | Self::DiscardClosedDraft(..)
@@ -1506,6 +1531,8 @@ impl Action {
             | Self::ChangeLimitWait(..)
             | Self::DismissSideQuestion(..)
             | Self::CopySideAnswer(..)
+            | Self::ToggleSideQuestionHistory(..)
+            | Self::RetrySideQuestion(..)
             | Self::Dictate(..)
             | Self::DictationStop(..)
             | Self::DictationDiscard(..)
@@ -1534,6 +1561,7 @@ impl Action {
             | Self::UnfoldEdits(..)
             | Self::ChangePatchView(..)
             | Self::Find(..)
+            | Self::FindInput(..)
             | Self::FindNext(..)
             | Self::FindArrow(..)
             | Self::FindEnter(..)
@@ -1657,6 +1685,7 @@ impl Action {
             | Self::LocalDraftStartPermissionChecked(..)
             | Self::ProjectTrustChecked(..)
             | Self::ProjectTrustListed(..)
+            | Self::ProjectPayerKept(..)
             | Self::HistoryResumeCheckpointed(..)
             | Self::PastedImage(..)
             | Self::PastedText(..)
@@ -1709,6 +1738,7 @@ impl Action {
             | Self::ImageCopied(..)
             | Self::ImageWritten(..)
             | Self::TextWritten(..)
+            | Self::CopySaid(..)
             | Self::LimitWaitRead(..)
             | Self::LimitAnswerLate(..)
             | Self::WaitingWorkRead(..)
@@ -1726,6 +1756,7 @@ impl Action {
             | Self::Files(..)
             | Self::FindRoomChanged(..)
             | Self::FindRoomSettled(..)
+            | Self::FindDebounced(..)
             | Self::FindAvailable
             | Self::FindGroups(..)
             | Self::FindWhole(..)
@@ -1948,20 +1979,20 @@ impl Action {
     }
 
     /// Whether this only writes in the pane, or moves through it. Nothing of
-    /// it goes to the agent, and nothing it reads comes back later, as what is
-    /// on the clipboard does, for a pane that has moved on by then.
+    /// it goes to the agent. What comes back later, as a file chooser, drop or
+    /// clipboard read does, holds a reconnecting chat's start until it lands
+    /// (see [`Cagents::page_waits_for_attachments`]).
     pub(super) fn only_writes(&self) -> bool {
-        matches!(
-            self,
-            Self::Composer(..)
-                | Self::ComposerUndo(..)
-                | Self::Complete(..)
-                | Self::Field(..)
-                | Self::Choice(..)
-                | Self::DenialNote(..)
-                | Self::CloseDenialNote(..)
-                | Self::Scrolled(..)
-        )
+        self.writes_draft()
+            || matches!(
+                self,
+                Self::Composer(..)
+                    | Self::Field(..)
+                    | Self::Choice(..)
+                    | Self::DenialNote(..)
+                    | Self::CloseDenialNote(..)
+                    | Self::Scrolled(..)
+            )
     }
 
     /// The chat whose draft the person changes with this, or whose request

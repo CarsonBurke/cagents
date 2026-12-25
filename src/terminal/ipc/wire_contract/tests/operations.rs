@@ -98,6 +98,7 @@ fn operations() -> Vec<(Capability, fn() -> Traced)> {
         crate::device_service::file_replace::Request,
         crate::device_service::file_upload::TerminalFilePart,
         crate::device_service::project_trust::Request,
+        crate::device_service::project_trust::v1::Request,
         crate::device_service::stored_image::Request,
         crate::device_service::worktree_removal::Request,
         crate::device_trust::Relay,
