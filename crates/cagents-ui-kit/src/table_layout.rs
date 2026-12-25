@@ -67,7 +67,7 @@ impl Face {
             _ => match cells {
                 0 => 0,
                 1 if character.is_uppercase() => 80,
-                1 if character.is_alphabetic() => 70,
+                1 if character.is_alphabetic() => 63,
                 1 => 100,
                 _ => 120,
             },
