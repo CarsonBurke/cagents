@@ -3926,13 +3926,23 @@ impl Runtime {
         // Where a pane shown in another project works, at every
         // width: it says which files the conversation edits.
         if let Some(works_in) = &place.works_in {
+            // The tightest footer has room for the place alone, which the
+            // folder's icon and the tooltip introduce.
+            let shown = match works_in.strip_prefix("Works in ") {
+                Some(place) if fit == FooterFit::Tight => place,
+                _ => works_in.as_str(),
+            };
+            let label = crate::ui_controls::FadeText::caption(shown.to_owned()).limit(FOOTER_LABEL);
+            let label: Element<'_, Message> = if fit == FooterFit::Tight {
+                crate::ui_controls::labelled(label, works_in.clone())
+            } else {
+                label.into()
+            };
             status.push(crate::interaction::tooltip_above(
                 footer_cell(
                     widget::row::with_children(vec![
                         crate::ui_controls::passive_icon(Icon::Folder.handle(), 12),
-                        crate::ui_controls::FadeText::caption(works_in.clone())
-                            .limit(FOOTER_LABEL)
-                            .into(),
+                        label,
                     ])
                     .spacing(step::GAP_XS)
                     .align_y(Alignment::Center),
@@ -4089,15 +4099,20 @@ impl Runtime {
                     token_count(usage.input_tokens),
                     token_count(usage.output_tokens)
                 );
-                let caption = |text: String| {
-                    design::caption(text).wrapping(iced::widget::text::Wrapping::None)
-                };
                 spend.push(if fit == FooterFit::Tight {
                     // Their sum, which leaves the model's name its room.
                     let sum = token_count(usage.input_tokens + usage.output_tokens);
-                    crate::interaction::tooltip_above(caption(format!("{sum} tokens")), counts)
+                    crate::interaction::tooltip_above(
+                        crate::ui_controls::labelled(
+                            crate::ui_controls::FadeText::caption(format!("{sum} tokens")),
+                            counts.clone(),
+                        ),
+                        counts,
+                    )
                 } else {
-                    caption(counts).into()
+                    design::caption(counts)
+                        .wrapping(iced::widget::text::Wrapping::None)
+                        .into()
                 });
             }
         }

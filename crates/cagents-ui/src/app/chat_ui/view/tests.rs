@@ -8145,8 +8145,8 @@ fn a_projects_name_never_takes_the_accounts_room() {
     };
     for width in [439.0_f32, 380.0, 320.0, 280.0] {
         let alone = lay(width, None).controls["chat-account-picker"];
-        for project in ["web-dashboard", "a-project-with-quite-a-long-name"] {
-            let laid = lay(width, Some(project));
+        for project in ["api · main", "a-project-with-a-long-name · dev"] {
+            let laid = lay(width, Some(&format!("Works in {project}")));
             let [account, model, permissions] = roles.map(|role| laid.controls[role]);
             assert!(
                 (account.width - alone.width).abs() <= 0.5,
@@ -8164,6 +8164,15 @@ fn a_projects_name_never_takes_the_accounts_room() {
                 .find(|(bounds, text)| text == project && laid.footer.contains(bounds.center()))
                 .map(|(bounds, _)| *bounds)
                 .expect("the footer names the project");
+            // A short place can be read down to here.
+            if project == "api · main" && width >= 380.0 {
+                assert!(place.width >= 40.0, "{place:?} at {width}");
+            }
+            assert!(
+                laid.footer_names.contains(&format!("Works in {project}")),
+                "{:?}",
+                laid.footer_names
+            );
             assert!(place.x + place.width <= account.x + 0.5, "{place:?}");
         }
     }

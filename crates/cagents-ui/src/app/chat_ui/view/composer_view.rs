@@ -1057,8 +1057,8 @@ impl Runtime {
                 default_effort,
             );
             controls.model = Some(if transitioning {
-                // Drawn as the picker draws it, so nothing is renamed or
-                // moves for the moment this takes.
+                // Named as the picker names it, so it doesn't change for the
+                // moment this takes.
                 if fit == FooterFit::Tight {
                     let tip = format!("Model: {label}");
                     crate::interaction::tooltip_above(
