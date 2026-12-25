@@ -251,6 +251,7 @@ impl Cagents {
                         self.chat_ui
                             .phases
                             .insert(target.card, Phase::Starting(attempt));
+                        self.chat_ui.rebinding.insert(target);
                         let ready = Ready(Arc::new(Mutex::new(Some(Ok(handle)))));
                         return cosmic::task::future(async move {
                             let result = rebind_receipt(receipt)
@@ -293,6 +294,7 @@ impl Cagents {
                         self.chat_ui
                             .phases
                             .insert(target.card, Phase::Starting(attempt));
+                        self.chat_ui.rebinding.insert(target);
                         let ready = Ready(Arc::new(Mutex::new(Some(Ok(handle)))));
                         return cosmic::task::future(async move {
                             let result = rebind_receipt(receipt)
