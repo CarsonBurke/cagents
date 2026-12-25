@@ -114,6 +114,14 @@ impl PrWorktreeCreationConsent {
     }
 }
 
+fn branch_holds_other_commits(branch: &ValidatedBranchName) -> RepositoryError {
+    ValidationError::InvalidBranch(format!(
+        "The existing local branch {} has commits that this pull request doesn't, so it was left as it is. Check out the pull request again to get it on a separate local branch",
+        branch.as_str()
+    ))
+    .into()
+}
+
 impl WorktreeJournal {
     pub(super) fn valid_pr_checkout_evidence(&self) -> bool {
         self.pr_checkout.as_ref().is_none_or(|consent| {
@@ -155,14 +163,13 @@ impl<E: ProcessExecutor> RepositoryService<E> {
                 &request.branch.full_ref(),
                 cancellation,
             )?;
-            if let Some(existing) = existing {
-                if existing != consent.expected_head {
-                    return Err(ValidationError::InvalidBranch("The existing local branch differs from the reviewed PR commit; explicitly open local work or choose another branch".into()).into());
-                }
-                request.base = BaseRevision::LocalBranch(request.branch.clone());
+            request.base = if existing.as_ref() == Some(&consent.expected_head) {
+                BaseRevision::LocalBranch(request.branch.clone())
             } else {
-                request.base = BaseRevision::object_id(consent.expected_head.as_str())?;
-            }
+                // A branch that is behind this commit is moved forward to it
+                // once it has been fetched, and any other is refused then.
+                BaseRevision::object_id(consent.expected_head.as_str())?
+            };
         }
         consent.validate_request(&request)?;
         Ok(request)
@@ -368,6 +375,96 @@ impl<E: ProcessExecutor> RepositoryService<E> {
                 "The fetched PR branch differs from the reviewed commit; wait for the review to update and try again. No worktree was created".into(),
             ).into());
         }
+        Ok(())
+    }
+
+    /// Refuses a local branch, at `existing`, that holds the reviewed commit
+    /// and more, which can be seen before anything is fetched.
+    pub(super) fn refuse_branch_past_reviewed_head(
+        &self,
+        request: &CreateWorktreeRequest,
+        consent: &PrWorktreeCreationConsent,
+        existing: &str,
+        cancellation: &CancellationToken,
+    ) -> Result<(), RepositoryError> {
+        let head = consent.expected_head.as_str();
+        if existing == head {
+            return Ok(());
+        }
+        let past = self.git_read(
+            &request.repository,
+            ["merge-base", "--is-ancestor", head, existing],
+        );
+        // Git also fails when the reviewed commit isn't here yet.
+        if self.run(&past, cancellation)?.success {
+            return Err(branch_holds_other_commits(&request.branch));
+        }
+        Ok(())
+    }
+
+    /// Moves a local branch that nothing has checked out forward from
+    /// `existing` to the reviewed commit, which has been fetched.
+    pub(super) fn advance_branch_to_reviewed_head(
+        &self,
+        request: &CreateWorktreeRequest,
+        consent: &PrWorktreeCreationConsent,
+        existing: &str,
+        lease: &fs::File,
+        cancellation: &CancellationToken,
+    ) -> Result<(), RepositoryError> {
+        let head = consent.expected_head.as_str();
+        let behind = self.git_read(
+            &request.repository,
+            ["merge-base", "--is-ancestor", existing, head],
+        );
+        let output = self.run(&behind, cancellation)?;
+        if output.exit_code == Some(1) {
+            return Err(branch_holds_other_commits(&request.branch));
+        }
+        if !output.success {
+            return Err(git_failure(&behind, output).into());
+        }
+        // The fetch may have taken long enough for somebody to check it out.
+        for worktree in self.list_worktrees(&request.repository, cancellation)? {
+            let missing = !worktree.path.exists();
+            if request.replaces_missing && missing_registration(&worktree, &request.destination) {
+                continue;
+            }
+            // A rebase detaches HEAD and moves its branch when it finishes,
+            // which it can't once the branch has moved.
+            let holds = worktree.branch.as_deref() == Some(request.branch.full_ref().as_str())
+                || (worktree.detached
+                    && !missing
+                    && self
+                        .operation_state(&worktree.path, false, cancellation)?
+                        .is_some_and(|operation| {
+                            operation.kind == OperationKind::Rebase
+                                && operation.subject.as_deref() == Some(request.branch.as_str())
+                        }));
+            if holds {
+                return Err(ValidationError::BranchCheckedOut {
+                    branch: request.branch.as_str().to_owned(),
+                    path: worktree.path,
+                    missing,
+                }
+                .into());
+            }
+        }
+        let reference = request.branch.full_ref();
+        let mut advance = self.git_mutation(
+            &request.repository,
+            [
+                "update-ref",
+                "--no-deref",
+                "-m",
+                "cagents: fast-forward to the pull request",
+                reference.as_str(),
+                head,
+                existing,
+            ],
+        );
+        advance.inherited_lease = Some(inherited_worktree_lease(lease)?);
+        self.run_checked(&advance, cancellation)?;
         Ok(())
     }
 

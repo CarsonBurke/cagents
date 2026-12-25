@@ -3102,6 +3102,18 @@ fn creation_request(
 }
 
 #[cfg(feature = "ui")]
+fn reviewed_head(head: &Oid, track: bool) -> PrWorktreeCreationConsent {
+    PrWorktreeCreationConsent::new(
+        GitHubRepoKey::new("fixture.invalid", None, "owner", "repo").unwrap(),
+        ValidatedBranchName::parse("feature").unwrap(),
+        head.clone(),
+        "origin".into(),
+        track,
+    )
+    .unwrap()
+}
+
+#[cfg(feature = "ui")]
 fn create_reviewed(
     fixture: &Fixture,
     request: &CreateWorktreeRequest,
@@ -3362,6 +3374,167 @@ fn new_pr_creation_refuses_unmounted_local_ahead_without_implicit_preserve() {
         git_text(&fixture.root, &["rev-parse", "refs/heads/reviewed"]),
         local
     );
+}
+
+/// The branch an earlier checkout left behind, once more was pushed.
+#[test]
+#[cfg(feature = "ui")]
+fn new_pr_creation_moves_an_unmounted_branch_that_is_behind_forward() {
+    if isolated_fixture_case(concat!(
+        module_path!(),
+        "::new_pr_creation_moves_an_unmounted_branch_that_is_behind_forward"
+    )) {
+        return;
+    }
+    for track in [true, false] {
+        let fixture = Fixture::new(false);
+        let (mut request, _, store) = creation_request(&fixture, track);
+        run_git(
+            &fixture.root,
+            &["branch", "reviewed", fixture.original.as_str()],
+        );
+        let head =
+            fixture.advance(|producer| fs::write(producer.join("file"), "pushed\n").unwrap());
+        let consent = reviewed_head(&head, track);
+        if !track {
+            let input = WorktreeInput {
+                repository: fixture.root.clone(),
+                input: "reviewed".into(),
+                base: head.as_str().into(),
+                managed_directory: request.managed_root.to_str().unwrap().into(),
+                destination: request.destination.to_str().unwrap().into(),
+                operation_id: request.operation_id,
+            };
+            request.base = fixture
+                .service
+                .resolve_worktree_request_for_pr(&input, &consent, &CancellationToken::new())
+                .unwrap()
+                .base;
+            assert_eq!(
+                request.base,
+                BaseRevision::object_id(head.as_str()).unwrap()
+            );
+        }
+        let report = create_reviewed(&fixture, &request, &consent, &store);
+        assert_eq!(report.state, WorktreeOperationState::Created, "{report:?}");
+        for (directory, revision) in [
+            (&request.destination, "HEAD"),
+            (&fixture.root, "refs/heads/reviewed"),
+        ] {
+            assert_eq!(git_text(directory, &["rev-parse", revision]), head.as_str());
+        }
+        assert_eq!(
+            fs::read(request.destination.join("file")).unwrap(),
+            b"pushed\n"
+        );
+        assert_eq!(
+            git_text(&request.destination, &["status", "--porcelain"]),
+            ""
+        );
+        assert_eq!(
+            git_text(&fixture.root, &["rev-parse", "HEAD"]),
+            fixture.original.as_str()
+        );
+    }
+}
+
+/// Each branch stays where whoever is using it has it.
+#[test]
+#[cfg(feature = "ui")]
+fn new_pr_creation_never_moves_a_branch_that_diverged_or_is_in_use() {
+    if isolated_fixture_case(concat!(
+        module_path!(),
+        "::new_pr_creation_never_moves_a_branch_that_diverged_or_is_in_use"
+    )) {
+        return;
+    }
+    for case in ["diverged", "committed", "checked out", "rebased"] {
+        let fixture = Fixture::new(false);
+        let (request, _, store) = creation_request(&fixture, true);
+        let root = fixture.root.clone();
+        run_git(&root, &["branch", "reviewed", fixture.original.as_str()]);
+        if matches!(case, "diverged" | "rebased") {
+            run_git(&root, &["switch", "reviewed"]);
+            fs::write(root.join("file"), "local work\n").unwrap();
+            run_git(&root, &["commit", "-qam", "local"]);
+            run_git(&root, &["switch", "feature"]);
+        }
+        let mut head =
+            fixture.advance(|producer| fs::write(producer.join("file"), "pushed\n").unwrap());
+        let elsewhere = fixture.temporary.path().join("elsewhere");
+        if case == "rebased" {
+            // The pull request holds what is being rebased, and more.
+            let producer = fixture.temporary.path().join("producer");
+            run_git(&producer, &["fetch", root.to_str().unwrap(), "reviewed"]);
+            run_git(&producer, &["reset", "--hard", "FETCH_HEAD"]);
+            run_git(
+                &producer,
+                &["commit", "--allow-empty", "-qm", "pushed later"],
+            );
+            run_git(&producer, &["push", "--force"]);
+            head = Oid::parse_object(git_text(&producer, &["rev-parse", "HEAD"])).unwrap();
+            run_git(
+                &root,
+                &["worktree", "add", elsewhere.to_str().unwrap(), "reviewed"],
+            );
+            run_git(
+                &elsewhere,
+                &[
+                    "-c",
+                    "sequence.editor=echo break >",
+                    "rebase",
+                    "-i",
+                    "HEAD~1",
+                ],
+            );
+        }
+        let local = git_text(&root, &["rev-parse", "refs/heads/reviewed"]);
+        let commit = git_text(
+            &root,
+            &[
+                "commit-tree",
+                "-p",
+                &local,
+                "-m",
+                "meanwhile",
+                "HEAD^{tree}",
+            ],
+        );
+        let (scope, meanwhile, mut changed) = (root.clone(), commit.clone(), false);
+        fixture.intercept(move |command| {
+            let gate = match case {
+                "committed" => "update-ref",
+                "checked out" => "fetch",
+                _ => return,
+            };
+            if changed || !command.arguments.iter().any(|argument| argument == gate) {
+                return;
+            }
+            changed = true;
+            if case == "committed" {
+                run_git(&scope, &["update-ref", "refs/heads/reviewed", &meanwhile]);
+            } else {
+                run_git(
+                    &scope,
+                    &["worktree", "add", elsewhere.to_str().unwrap(), "reviewed"],
+                );
+            }
+        });
+        let report = create_reviewed(&fixture, &request, &reviewed_head(&head, true), &store);
+        assert!(
+            !matches!(
+                report.outcome,
+                Some(WorktreeCreationOutcome::Created { .. })
+            ),
+            "{case}: {report:?}"
+        );
+        assert!(!request.destination.exists(), "{case}");
+        assert_eq!(
+            git_text(&root, &["rev-parse", "refs/heads/reviewed"]),
+            if case == "committed" { commit } else { local },
+            "{case}"
+        );
+    }
 }
 
 #[test]

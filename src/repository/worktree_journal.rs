@@ -780,14 +780,14 @@ impl<E: ProcessExecutor> RepositoryService<E> {
                 .into());
             }
             if let Some(consent) = &journal.pr_checkout
-                && journal
-                    .existing_branch_oid
-                    .as_deref()
-                    .is_some_and(|oid| oid != consent.expected_head().as_str())
+                && let Some(existing) = &journal.existing_branch_oid
             {
-                return Err(ValidationError::InvalidBranch(
-                        "The existing local branch is not at the reviewed PR commit. Its history was preserved; choose another branch or explicitly open the local work instead".into(),
-                    ).into());
+                self.refuse_branch_past_reviewed_head(
+                    &journal.request,
+                    consent,
+                    existing,
+                    cancellation,
+                )?;
             }
             // The durable identity lease must win over changed repository state:
             // a replay is still a conflict after an earlier attempt made a branch.
@@ -797,7 +797,6 @@ impl<E: ProcessExecutor> RepositoryService<E> {
                         && matches!(&journal.request.base, BaseRevision::RemoteRef(_)))
                     || journal.pr_checkout.as_ref().is_some_and(|consent| {
                         !consent.tracks_remote()
-                            && journal.existing_branch_oid.as_deref() == Some(consent.expected_head().as_str())
                             && matches!(&journal.request.base, BaseRevision::ObjectId(oid) if oid == consent.expected_head().as_str())
                     }))
             {
@@ -833,6 +832,19 @@ impl<E: ProcessExecutor> RepositoryService<E> {
                 })?;
             if let Some(consent) = &journal.pr_checkout {
                 self.fetch_reviewed_pr_creation_head(&journal.request, consent, cancellation)?;
+                if let Some(existing) = &journal.existing_branch_oid
+                    && existing != consent.expected_head().as_str()
+                {
+                    self.advance_branch_to_reviewed_head(
+                        &journal.request,
+                        consent,
+                        existing,
+                        &lease,
+                        cancellation,
+                    )?;
+                    // Settling compares the branch with where this left it.
+                    journal.existing_branch_oid = Some(consent.expected_head().to_string());
+                }
             } else if let BaseRevision::RemoteRef(reference) = &journal.request.base {
                 let base = base_refresh::RemoteBase {
                     reference,

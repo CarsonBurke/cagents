@@ -240,6 +240,8 @@ pub trait CheckoutGit {
     fn local_refs(&self) -> Result<Vec<LocalRefRecord>, String>;
     fn worktrees(&self) -> Result<Vec<WorktreeRecord>, String>;
     fn add_remote(&self, name: &str, url: &str) -> Result<(), String>;
+    /// Whether `commit` is known to have history that `head` doesn't.
+    fn holds_other_commits(&self, commit: &Oid, head: &Oid) -> Result<bool, String>;
 }
 
 struct LocalGit<'a> {
@@ -284,6 +286,24 @@ impl CheckoutGit for LocalGit<'_> {
         output
             .require_success(Path::new("git"))
             .map(|_| ())
+            .map_err(|error| error.to_string())
+    }
+    fn holds_other_commits(&self, commit: &Oid, head: &Oid) -> Result<bool, String> {
+        let service = RepositoryService::system("git");
+        let command = service.git_read(
+            self.repository,
+            [
+                "merge-base",
+                "--is-ancestor",
+                commit.as_str(),
+                head.as_str(),
+            ],
+        );
+        // Any other failure is a head that isn't here yet. Creating the
+        // worktree fetches it and asks again.
+        service
+            .run(&command, self.cancellation)
+            .map(|output| output.exit_code == Some(1))
             .map_err(|error| error.to_string())
     }
 }
@@ -394,20 +414,23 @@ pub fn plan(
             }
             name
         });
-    let upstreams = remotes
-        .iter()
-        .filter(|remote| matches_remote(remote))
-        .map(|remote| format!("refs/remotes/{}/{}", remote.name, head.branch))
-        .collect::<Vec<_>>();
+    // The remote through which a local branch tracks the pull request's own.
+    let tracked_remote = |local: &LocalRefRecord| {
+        let upstream = local.upstream.as_ref()?;
+        remotes
+            .iter()
+            .filter(|remote| matches_remote(remote))
+            .find(|remote| {
+                upstream.as_str() == format!("refs/remotes/{}/{}", remote.name, head.branch)
+            })
+            .map(|remote| remote.name.clone())
+    };
     let existing = refs
         .iter()
         .filter(|local| {
-            local.upstream.as_ref().is_some_and(|reference| {
-                upstreams
-                    .iter()
-                    .any(|upstream| reference.as_str() == upstream.as_str())
-            }) || (local.name.as_str() == format!("refs/heads/{}", head.branch)
-                && local.upstream.is_none())
+            tracked_remote(local).is_some()
+                || (local.name.as_str() == format!("refs/heads/{}", head.branch)
+                    && local.upstream.is_none())
         })
         .find_map(|local| {
             worktrees
@@ -427,20 +450,7 @@ pub fn plan(
     };
     if let Some((local, worktree)) = existing {
         ensure_remote()?;
-        let tracking_remote = local
-            .upstream
-            .as_ref()
-            .and_then(|upstream| {
-                remotes
-                    .iter()
-                    .filter(|candidate| matches_remote(candidate))
-                    .find(|candidate| {
-                        upstream.as_str()
-                            == format!("refs/remotes/{}/{}", candidate.name, head.branch)
-                    })
-            })
-            .map(|remote| remote.name.clone())
-            .unwrap_or_else(|| remote.clone());
+        let tracking_remote = tracked_remote(local).unwrap_or_else(|| remote.clone());
         let branch = local
             .name
             .as_str()
@@ -481,13 +491,48 @@ pub fn plan(
             ),
         });
     }
-    if head.branch_deleted || !head.can_push {
-        let branch = format!("pr/{}", target.number);
-        let local = ValidatedBranchName::parse(&branch).map_err(|e| e.to_string())?;
-        let head_branch = ValidatedBranchName::parse(&head.branch).map_err(|e| e.to_string())?;
-        let worktree = worktrees
+    let pushable = head.can_push && !head.branch_deleted;
+    let named = refs
+        .iter()
+        .find(|local| local.name.as_str() == format!("refs/heads/{}", head.branch));
+    let checked_out = |reference: &str| {
+        worktrees
             .iter()
-            .find(|worktree| worktree.branch.as_deref() == Some(local.full_ref().as_str()));
+            .find(|worktree| worktree.branch.as_deref() == Some(reference))
+    };
+    // Why commits can't be pushed from a branch of the pull request's name.
+    let set_aside = match named {
+        Some(local)
+            if pushable
+                && checked_out(local.name.as_str()).is_none()
+                && git.holds_other_commits(&local.oid, &target.head)? =>
+        {
+            Some("has commits that this pull request doesn't")
+        }
+        _ => None,
+    };
+    if !pushable || set_aside.is_some() {
+        let mut branch = format!("pr/{}", target.number);
+        let mut suffix = 2;
+        let (local, worktree) = loop {
+            let local = ValidatedBranchName::parse(&branch).map_err(|e| e.to_string())?;
+            let reference = local.full_ref();
+            let worktree = checked_out(&reference);
+            // A branch left from an earlier checkout is used again if it can
+            // move forward.
+            let taken = match refs.iter().find(|saved| saved.name.as_str() == reference) {
+                Some(saved) if worktree.is_none() => {
+                    saved.upstream.is_some() || git.holds_other_commits(&saved.oid, &target.head)?
+                }
+                _ => false,
+            };
+            if !taken {
+                break (local, worktree);
+            }
+            branch = format!("pr/{}-{suffix}", target.number);
+            suffix += 1;
+        };
+        let head_branch = ValidatedBranchName::parse(&head.branch).map_err(|e| e.to_string())?;
         ensure_remote()?;
         let (repository, commit) = (head.repository.clone(), target.head.clone());
         let creation_consent = match worktree {
@@ -525,7 +570,12 @@ pub fn plan(
                 remote: remote.clone(),
                 tracking: PrCheckoutTracking::ReadOnly,
             }),
-            notice: if head.branch_deleted {
+            notice: if let Some(reason) = set_aside {
+                format!(
+                    "Your local branch {} {reason}, so it stays as it is. This checks out the reviewed commit on a separate local branch, {branch}; commits there cannot be pushed to the PR.",
+                    head.branch
+                )
+            } else if head.branch_deleted {
                 format!(
                     "The branch {} no longer exists on GitHub. This checks out the reviewed commit on a local branch, {branch}, that tracks nothing.",
                     head.branch
@@ -537,6 +587,9 @@ pub fn plan(
         });
     }
     ensure_remote()?;
+    let remote = named
+        .and_then(tracked_remote)
+        .unwrap_or_else(|| remote.clone());
     Ok(PreparedCheckout {
         repository: target.repository.clone(),
         branch_input: format!("{remote}/{}", head.branch),
@@ -571,6 +624,8 @@ mod tests {
         refs: Vec<LocalRefRecord>,
         worktrees: Vec<WorktreeRecord>,
         added: RefCell<Vec<(String, String)>>,
+        /// Commits with history the pull request lacks.
+        others: Vec<Oid>,
     }
     impl CheckoutGit for FakeGit {
         fn remotes(&self) -> Result<Vec<RemoteRecord>, String> {
@@ -585,6 +640,9 @@ mod tests {
         fn add_remote(&self, name: &str, url: &str) -> Result<(), String> {
             self.added.borrow_mut().push((name.into(), url.into()));
             Ok(())
+        }
+        fn holds_other_commits(&self, commit: &Oid, _: &Oid) -> Result<bool, String> {
+            Ok(self.others.contains(commit))
         }
     }
     fn fixture() -> (CheckoutTarget, CheckoutHead, FakeGit) {
@@ -613,8 +671,17 @@ mod tests {
             refs: Vec::new(),
             worktrees: Vec::new(),
             added: RefCell::new(Vec::new()),
+            others: Vec::new(),
         };
         (target, head, git)
+    }
+    fn local_branch(name: &str, commit: char, upstream: Option<&str>) -> LocalRefRecord {
+        LocalRefRecord {
+            name: ValidatedRefName::parse(format!("refs/heads/{name}")).unwrap(),
+            oid: Oid::parse(commit.to_string().repeat(40)).unwrap(),
+            upstream: upstream.map(|name| ValidatedRefName::parse(name).unwrap()),
+            head: false,
+        }
     }
     #[test]
     fn same_oid_branch_or_source_change_requires_a_fresh_review_before_planning() {
@@ -697,8 +764,44 @@ mod tests {
         git.worktrees.clear();
         assert_eq!(
             plan(&target, &head, &git).unwrap().branch_input,
-            "origin/feature/x"
+            "same-repository/feature/x",
+            "a branch left without a worktree keeps its upstream"
         );
+    }
+
+    /// As every rewritten pull request is to who has checked it out before.
+    #[test]
+    fn a_branch_with_other_commits_is_left_for_a_separate_one() {
+        let (target, head, mut git) = fixture();
+        let upstream = Some("refs/remotes/origin/feature/x");
+        git.refs.push(local_branch("feature/x", 'b', upstream));
+        assert_eq!(
+            plan(&target, &head, &git).unwrap().branch_input,
+            "origin/feature/x",
+            "one that is only behind moves forward"
+        );
+
+        git.others.push(Oid::parse("b".repeat(40)).unwrap());
+        for (saved, expected) in [
+            (vec![], "pr/7"),
+            (vec![("pr/7", 'c')], "pr/7"),
+            (vec![("pr/7", 'b')], "pr/7-2"),
+            (vec![("pr/7", 'b'), ("pr/7-2", 'b')], "pr/7-3"),
+        ] {
+            git.refs.truncate(1);
+            git.refs.extend(
+                saved
+                    .into_iter()
+                    .map(|(name, commit)| local_branch(name, commit, None)),
+            );
+            let prepared = plan(&target, &head, &git).unwrap();
+            assert_eq!(prepared.branch_input, expected);
+            assert_eq!(prepared.base, target.head.as_str());
+            assert!(prepared.notice.contains("Your local branch feature/x"));
+            let consent = prepared.creation_consent.unwrap();
+            assert!(!consent.tracks_remote());
+            assert_eq!(consent.expected_head(), &target.head);
+        }
     }
     #[test]
     fn missing_push_permission_uses_a_stable_read_only_branch_and_explains_it() {
