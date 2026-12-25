@@ -93,6 +93,7 @@ pub enum Capability {
     AgentStandings,
     WatchFiles,
     SearchFiles,
+    SearchText,
 }
 
 impl Capability {
@@ -177,6 +178,7 @@ impl Capability {
         Self::AgentStandings,
         Self::WatchFiles,
         Self::SearchFiles,
+        Self::SearchText,
     ];
 
     pub(crate) fn name(self) -> &'static str {
@@ -263,6 +265,7 @@ impl Capability {
             Self::AgentStandings => "agent.standing.v1",
             Self::WatchFiles => "device.files.watch.v1",
             Self::SearchFiles => "device.files.search.v1",
+            Self::SearchText => "device.files.text.v1",
         }
     }
 
