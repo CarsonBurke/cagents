@@ -596,7 +596,12 @@ impl Runtime {
             && self.composer.text().trim().is_empty()
             && let Some(text) = &snapshot.composer
         {
-            self.replace_draft(text_editor::Content::with_text(text));
+            // What is still loading into the empty draft follows it.
+            self.insert_in_draft(
+                text_editor::Content::with_text(text),
+                0,
+                attachment_draft::Side::After,
+            );
         }
         if snapshot.session_id.is_some() || self.snapshot.session_id.is_some() {
             self.session.launch.session_id = snapshot.session_id.clone();

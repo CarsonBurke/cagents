@@ -3975,14 +3975,19 @@ fn a_picture_still_loading_stays_where_a_name_or_a_question_joins_the_draft() {
     });
 }
 
-/// Nor does what the provider suggests, or asking again for what was refused,
-/// stop a picture that is still loading.
+/// Nor does what the provider writes or suggests, or asking again for what was
+/// refused, stop a picture that is still loading.
 #[test]
 fn a_picture_still_loading_stays_where_the_provider_adds_to_the_draft() {
     let _admission = attachment_draft::test_admission();
     chat::attachment_assets::with_test_image(|image| {
         let token = image.reference.as_ref().unwrap().token();
-        for way in ["provider draft", "permission retry", "suggestion"] {
+        for way in [
+            "provider draft",
+            "permission retry",
+            "suggestion",
+            "provider writes",
+        ] {
             let (mut app, card, target) = live_app(Some("session"));
             let suggestion = chat::PromptSuggestion {
                 session_id: "session".into(),
@@ -3996,7 +4001,7 @@ fn a_picture_still_loading_stays_where_the_provider_adds_to_the_draft() {
             state.turn_generation = 3;
             state.busy = false;
             state.ready = true;
-            state.composer = Some("from the provider".into());
+            state.composer = (way != "provider writes").then(|| "from the provider".into());
             state.prompt_suggestion = Some(suggestion.clone());
             state.permission_denials.push(chat::PermissionDenial {
                 tool_use_id: "blocked".into(),
@@ -4006,7 +4011,7 @@ fn a_picture_still_loading_stays_where_the_provider_adds_to_the_draft() {
                 reason_type: None,
                 agent_id: None,
             });
-            if way != "suggestion" {
+            if !matches!(way, "suggestion" | "provider writes") {
                 write(&mut app, card, "look at ");
             }
             let ticket = app
@@ -4015,19 +4020,27 @@ fn a_picture_still_loading_stays_where_the_provider_adds_to_the_draft() {
                 .begin_attachment_insert();
             let (action, expected) = match way {
                 "provider draft" => (
-                    Action::AppendProviderDraft(target),
+                    Some(Action::AppendProviderDraft(target)),
                     format!("look at {token} \nfrom the provider"),
                 ),
                 "permission retry" => (
-                    Action::PermissionRetry(target, "blocked".into()),
+                    Some(Action::PermissionRetry(target, "blocked".into())),
                     format!("look at {token} \n\nI authorize"),
                 ),
-                _ => (
-                    Action::AcceptSuggestion(target, suggestion),
+                "suggestion" => (
+                    Some(Action::AcceptSuggestion(target, suggestion)),
                     format!("Run the tests {token}"),
                 ),
+                _ => (None, format!("from the provider {token}")),
             };
-            drop(app.handle_chat_ui(action));
+            if let Some(action) = action {
+                drop(app.handle_chat_ui(action));
+            } else {
+                let mut snapshot = (*chat_runtime(&app, card).snapshot).clone();
+                snapshot.generation += 1;
+                snapshot.composer = Some("from the provider".into());
+                show_chat_snapshot_for_test(&mut app, card, snapshot);
+            }
             let runtime = app.chat_runtime_mut(target).unwrap();
             assert!(ticket.active(), "{way}: the picture goes on loading");
             assert!(
