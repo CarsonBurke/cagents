@@ -555,6 +555,7 @@ pub(super) const ADAPTER: ProviderAdapter = ProviderAdapter {
     provider: Provider::Antigravity,
     executable: "agy",
     aliases: &[],
+    packaged_program: |_| false,
     label: "Antigravity",
     // A native executable, never a script an interpreter runs.
     recognizes_script: |_| false,

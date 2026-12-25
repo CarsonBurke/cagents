@@ -440,7 +440,13 @@ mod tests {
     fn a_pull_request_being_looked_up_has_the_descriptions_place() {
         let list = |state: &State| {
             press_named(
-                || state.file_list(false, &EditorChords::default()),
+                || {
+                    state.file_list(
+                        false,
+                        crate::repository_widget::CommentRoom::Shown,
+                        &EditorChords::default(),
+                    )
+                },
                 "Description",
             )
         };
@@ -652,7 +658,13 @@ mod tests {
             assert_eq!(state.selected, selected.map(path));
         }
         let pressed = press_named(
-            || state.file_list(false, &EditorChords::default()),
+            || {
+                state.file_list(
+                    false,
+                    crate::repository_widget::CommentRoom::Shown,
+                    &EditorChords::default(),
+                )
+            },
             "Description",
         );
         assert!(matches!(
@@ -666,7 +678,13 @@ mod tests {
         finish_load(&mut state, changes(&files));
         drop(state.update(Action::PreviousFile));
         assert_eq!(state.selected, Some(path("b.rs")), "the last one");
-        let list = || state.file_list(false, &EditorChords::default());
+        let list = || {
+            state.file_list(
+                false,
+                crate::repository_widget::CommentRoom::Shown,
+                &EditorChords::default(),
+            )
+        };
         assert!(press_named(list, "Description").is_none());
     }
 }

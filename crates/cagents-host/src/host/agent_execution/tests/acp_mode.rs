@@ -592,11 +592,32 @@ fn parked_antigravity_reopens_the_confirmed_model_and_permission_mode() {
         },
         "Antigravity did not confirm its new model",
     );
+    // A window shows the conversation, and asks for nothing from here on.
+    let window = host.lock().unwrap().register_client(17);
+    let chat = |request| crate::host::chat::process(&host, 17, request).unwrap();
+    chat(ClientRequest::ChatAttach {
+        session: source.clone(),
+    });
+    chat(ClientRequest::ChatVisibility {
+        chat_id: source.id,
+        visible: true,
+    });
+    let read = |after_generation| match chat(ClientRequest::ChatRead {
+        chat_id: source.id,
+        after_generation,
+    }) {
+        ServerResponse::ChatSnapshot {
+            snapshot: Some(snapshot),
+            ..
+        } => snapshot,
+        other => panic!("the window was not given the whole conversation: {other:?}"),
+    };
     let process = handle.provider_process().unwrap();
     assert!(handle.supports_provider_retirement());
     retire_idle_provider(&handle);
     assert!(process.reaped());
     assert!(handle.provider_parked());
+    let paused = read(None);
 
     let (next, receipt) = prompt(
         &host,
@@ -612,6 +633,21 @@ fn parked_antigravity_reopens_the_confirmed_model_and_permission_mode() {
     .unwrap();
     assert_eq!(receipt, Start::Sent { resumed: true });
     assert_eq!(settled(&host, next.run.id).state, State::Succeeded);
+    // The window follows the provider that the prompt woke, whose work is
+    // newer than what the window holds of the paused one.
+    let followed = read(Some(paused.generation));
+    assert!(!followed.exited);
+    assert!(followed.generation > paused.generation);
+    window.close_after_drain();
+    let mut told = false;
+    while let Some(outbound) = window.pop() {
+        if let crate::terminal_ipc::ServerMessage::ChatActivity { generation, .. } =
+            outbound.into_message()
+        {
+            told |= generation > paused.generation;
+        }
+    }
+    assert!(told, "the window did not hear that the agent works");
     let reopened = host.lock().unwrap().chats[&source.id].handle();
     assert_eq!(
         reopened.confirmed_session_id(),
@@ -872,6 +908,104 @@ fn stopped_antigravity_recovers_a_mode_confirmed_after_readiness() {
         1
     );
     request(ClientRequest::ChatClose { chat_id: id });
+}
+
+/// A chat whose provider alone is killed mid-turn stops, and doesn't hold up
+/// an update. No helper stands between these providers and the daemon.
+#[test]
+fn a_killed_provider_does_not_hold_up_an_update() {
+    use crate::update::impact::{Disposition, Policy, SessionCause};
+    if isolated(
+        "host::agent_execution::tests::acp_mode::a_killed_provider_does_not_hold_up_an_update",
+    )
+    .is_some()
+    {
+        return;
+    }
+    let (host, _, path) = fixture();
+    let root = path.parent().unwrap();
+    install_fixture_scripts(root);
+    install_fixture_provider(root, "agy", "agy");
+    install_fixture_provider(root, "muse", "muse");
+    std::fs::create_dir_all(root.join("home/.gemini/antigravity-cli")).unwrap();
+    // Starts a turn for any prompt, and never ends it.
+    let omp = root.join("bin/omp");
+    std::fs::write(
+        &omp,
+        r#"#!/bin/sh
+set -eu
+printf '{"type":"ready"}\n'
+while IFS= read -r frame; do
+  id=${frame#*'"id":"'}; id=${id%%'"'*}
+  kind=${frame#*'"type":"'}; kind=${kind%%'"'*}
+  data='{}'
+  case "$kind" in
+    get_state) data='{"sessionId":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","isStreaming":false}' ;;
+    get_available_models) data='{"models":[]}' ;;
+    get_available_commands) data='{"commands":[]}' ;;
+    get_subagents) data='{"subagents":[]}' ;;
+    set_subagent_subscription) data='{"level":"events"}' ;;
+    get_messages_page) data='{"messages":[],"nextCursor":null}' ;;
+    get_session_stats) data='{"tokens":{"input":1,"output":1},"cost":0}' ;;
+    prompt) printf '{"type":"agent_start"}\n' ;;
+  esac
+  printf '{"type":"response","id":"%s","command":"%s","success":true,"data":%s}\n' "$id" "$kind" "$data"
+done
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&omp, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let request = |request| crate::host::chat::process(&host, 17, request).unwrap();
+    for provider in [Provider::Antigravity, Provider::Muse, Provider::Omp] {
+        let session = chat::fresh_session(
+            provider,
+            TerminalId::new(),
+            root.join("project"),
+            &crate::account::Account::system(provider),
+        )
+        .unwrap();
+        let id = session.id;
+        request(ClientRequest::ChatStart {
+            session,
+            source: None,
+            terminate_source: false,
+            execution_environment: Default::default(),
+        });
+        let handle = host.lock().unwrap().chats[&id].handle();
+        eventually(|| handle.is_ready(), "the fixture did not open");
+        request(ClientRequest::ChatCommand {
+            chat_id: id,
+            command: Command::Prompt {
+                text: "hold this turn open".into(),
+                attachments: Vec::new(),
+                mode: PromptMode::Send,
+            },
+        });
+        eventually(|| !handle.is_idle(), "the provider started no turn");
+        let process = handle.provider_process().unwrap();
+        assert_eq!(unsafe { libc::kill(process.pid, libc::SIGKILL) }, 0);
+        eventually(
+            || handle.is_completed(),
+            "the provider's death never reached its chat",
+        );
+        assert!(handle.attachment_snapshot().exited);
+        let impact = host
+            .lock()
+            .unwrap()
+            .upgrade_impact(Policy::WhenIdle)
+            .unwrap();
+        let session = impact
+            .sessions
+            .iter()
+            .find(|session| session.id == id)
+            .unwrap();
+        assert_eq!(
+            (session.disposition, session.reason.clone()),
+            (Disposition::Resumes, SessionCause::ProviderEnded),
+            "{provider:?}"
+        );
+        request(ClientRequest::ChatClose { chat_id: id });
+    }
 }
 
 #[test]

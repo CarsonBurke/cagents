@@ -614,6 +614,11 @@ fn a_running_server_draws_nothing_but_its_empty_state() {
         }),
         ..ready.clone()
     }));
+    // What failed may be the check itself.
+    assert!(!says_no_problems(&LspInspectorContext {
+        notice: Some(LspNotice::Failure("Failed to discover workspace.".into())),
+        ..ready
+    }));
     // An unconfigured file type has no restart, line or empty state.
     let disabled = with_status(LspStatus::Disabled);
     assert_eq!(restart_action(card, &disabled), None);
