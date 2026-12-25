@@ -1061,9 +1061,12 @@ impl Session {
 
     /// Asks at once whether the link outlived this computer's sleep, in
     /// place of any question from before, whose time ran out unseen. One
-    /// already given up, or yet to reach the device, has its own limits.
+    /// that takes no new streams still carries those it has, so it is asked
+    /// too, but not once it has been silent for too long: asking again would
+    /// only give it longer. One yet to reach the device has its own limit.
     fn woke(&mut self, now: Instant, token: u64) {
-        if self.greeting == Greeting::Accepted && !self.retiring {
+        let given_up = self.retiring && self.silent(now);
+        if self.greeting == Greeting::Accepted && !given_up {
             self.ask(now, token, WAKE_DEADLINE);
         }
     }
@@ -1128,10 +1131,14 @@ impl Session {
             .map(|ping| ping.sent.max(self.heard) + self.patience(ping))
     }
 
+    fn silent(&self, now: Instant) -> bool {
+        self.silent_at().is_some_and(|at| now >= at)
+    }
+
     /// Whether this retired session has connections that the device no
     /// longer answers.
     fn strands(&self, now: Instant) -> bool {
-        self.retiring && !self.connected.is_empty() && self.silent_at().is_some_and(|at| now >= at)
+        self.retiring && !self.connected.is_empty() && self.silent(now)
     }
 
     /// Notes whether the device answers on one of the `newer` sessions since
@@ -1378,8 +1385,9 @@ fn run_noticing(
     // session that stopped answering.
     let mut replace_after: Option<Instant> = None;
     let mut wake_timer = WakeTimer::new();
-    // The next attempt to replace a session is the first since a wake.
-    let mut woken = false;
+    // When this computer woke, until an attempt to replace a session or word
+    // from the device: the next such attempt is the first since the wake.
+    let mut woken: Option<Instant> = None;
 
     let forward_legacy = |legacy: &mut Vec<thread::JoinHandle<()>>, stream: UnixStream| {
         let owned = transport.clone();
@@ -1412,7 +1420,11 @@ fn run_noticing(
             }
             // An attempt from before says nothing of the network now.
             replace_after = None;
-            woken = true;
+            woken = Some(now);
+        }
+        // The link outlived the sleep, so one that fails later did not end in it.
+        if woken.is_some_and(|woke| sessions.iter().any(|session| session.heard > woke)) {
+            woken = None;
         }
         legacy.retain(|worker| !worker.is_finished());
         if unsupported_until.is_some_and(|until| now >= until) {
@@ -1526,7 +1538,7 @@ fn run_noticing(
                     }
                 };
                 replace = false;
-                let retry = if std::mem::take(&mut woken) {
+                let retry = if woken.take().is_some() {
                     WAKE_RETRY
                 } else {
                     REPLACE_RETRY

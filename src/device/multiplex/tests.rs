@@ -1473,7 +1473,7 @@ fn a_wake_asks_at_once_and_gives_up_sooner_only_on_silence() {
     assert!(session.retiring);
     // Nobody uses it, so no other is dialled for its sake.
     assert!(!session.strands(now + PING_DEADLINE));
-    // One already given up isn't asked again by the next wake.
+    // One already silent for too long isn't given longer by the next wake.
     session.woke(now + WAKE_DEADLINE, 6);
     assert_eq!(session.ping.map(|ping| ping.token), Some(2));
 }
@@ -1503,6 +1503,22 @@ fn a_wake_replaces_a_dead_link_without_waiting_for_the_next_check() {
     assert_eq!(open.read(&mut [0; 1]).unwrap(), 0);
     assert_eq!(bridge.sessions.load(Ordering::SeqCst), 2);
     held.store(false, Ordering::SeqCst);
+}
+
+/// The device was updated before the sleep, so its session takes no new
+/// connections. Those it has are asked after on waking like any other.
+#[test]
+fn a_wake_asks_a_session_that_takes_no_new_connections() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut session = greeted(directory.path());
+    session.retiring = true;
+    let now = Instant::now();
+    session.ask(now, 1, PING_DEADLINE);
+    // A question under way when the computer slept is asked again.
+    session.woke(now, 2);
+    assert_eq!(session.ping.map(|ping| ping.token), Some(2));
+    session.heard = now;
+    assert_eq!(session.silent_at(), Some(now + WAKE_DEADLINE));
 }
 
 /// The link outlived the sleep: it is asked once, no other is tried, and
@@ -1580,8 +1596,10 @@ fn a_network_that_returns_after_a_wake_is_tried_again_soon() {
     let attempts = attempts.lock().unwrap();
     assert_eq!(attempts.len(), 5);
     let after = |index: usize| attempts[index].duration_since(attempts[index - 1]);
-    assert!(after(2) >= WAKE_RETRY && after(2) < REPLACE_RETRY);
-    assert!(after(3) >= REPLACE_RETRY && after(4) >= REPLACE_RETRY);
+    // Each wait runs from a little before the attempt is noted here.
+    let noted = Duration::from_millis(20);
+    assert!(after(2) + noted >= WAKE_RETRY && after(2) < REPLACE_RETRY);
+    assert!(after(3) + noted >= REPLACE_RETRY && after(4) + noted >= REPLACE_RETRY);
     held.store(false, Ordering::SeqCst);
 }
 
