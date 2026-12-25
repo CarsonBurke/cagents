@@ -1621,7 +1621,7 @@ impl Cagents {
                         self.notices.resolve(NoticeKey::UpdateWaiting);
                         if response.try_send("ok".into()).is_err() {
                             self.window_exit.update_prepared = false;
-                            self.status = Some(TransientNotice::warning(
+                            self.report_notice(TransientNotice::warning(
                                 Raised::Background,
                                 "The update stopped waiting for this window, so nothing was updated. You can keep working.",
                             ));
