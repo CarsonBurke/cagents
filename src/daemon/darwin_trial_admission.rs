@@ -7,7 +7,7 @@ use std::{
     env,
     fs::{self, File},
     os::unix::{
-        fs::symlink,
+        fs::{PermissionsExt, symlink},
         io::{AsRawFd, FromRawFd},
         process::CommandExt,
     },
@@ -39,10 +39,19 @@ impl InstalledFixture {
         fs::create_dir_all(&home).unwrap();
 
         let self_exe = env::current_exe().unwrap();
-        let old_bin = prefix.join("versions/0.2.20/bin");
-        let trial_bin = prefix.join("versions/0.2.21/bin");
+        let versions = prefix.join("versions");
+        let old_bin = versions.join("0.2.20/bin");
+        let trial_bin = versions.join("0.2.21/bin");
         fs::create_dir_all(&old_bin).unwrap();
         fs::create_dir_all(&trial_bin).unwrap();
+        fs::set_permissions(&runtime, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(&prefix, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(&versions, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(
+            prefix.join(".cagents-install-root"),
+            "cagents install root\n",
+        )
+        .unwrap();
 
         for name in ["cagents", "cagentsd", "cagents-ui"] {
             fs::write(old_bin.join(name), b"placeholder").unwrap();
