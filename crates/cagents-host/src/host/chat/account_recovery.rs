@@ -528,6 +528,7 @@ pub(in crate::host) fn recover_account(
         require_recoverable(host, &source, &replacement, false)?;
         check_launch_account(&replacement.launch)?;
         let successor = replacement.id;
+        let replacement_launch = replacement.launch.clone();
         let response = start_successor(
             host,
             client,
@@ -539,6 +540,13 @@ pub(in crate::host) fn recover_account(
         )?;
         super::super::agent_execution::continuation::switched(host, source.id, successor);
         let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(session_id) = replacement_launch.session_id.as_deref() {
+            state.forget_terminal_conversation_origin(
+                replacement_launch.provider,
+                session_id,
+                &replacement_launch.recipe,
+            );
+        }
         if state
             .direct_chat_resumes
             .get(&source.id)
@@ -576,6 +584,7 @@ pub(in crate::host) fn recover_account(
     #[cfg(test)]
     reached(Reached::Closed);
     let successor = replacement.id;
+    let replacement_launch = replacement.launch.clone();
     let response = start_successor(
         host,
         client,
@@ -586,6 +595,15 @@ pub(in crate::host) fn recover_account(
         execution_environment,
     )?;
     super::super::agent_execution::continuation::switched(host, source.id, successor);
+    if let Some(session_id) = replacement_launch.session_id.as_deref() {
+        host.lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .forget_terminal_conversation_origin(
+                replacement_launch.provider,
+                session_id,
+                &replacement_launch.recipe,
+            );
+    }
     Ok(response)
 }
 

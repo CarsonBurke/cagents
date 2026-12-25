@@ -1207,6 +1207,9 @@ pub(super) struct State {
     /// Transient user intent, never an execution proof. Automatic restoration
     /// cannot acquire this permission; an exact failed History start can retry.
     explicit_starts: HashMap<CardId, (chat::Session, chat::Intent)>,
+    /// Chat cards taking over a terminal's conversation, which start with the
+    /// terminal/daemon environment rather than this window's overrides.
+    pub(in crate::app) terminal_origin_cards: HashSet<CardId>,
     /// Starts and restart closes still in flight for a card that has since
     /// been closed, with the conversation each one concerns.
     ///
@@ -1413,6 +1416,7 @@ impl Default for State {
             admission_holds: HashSet::new(),
             view_refusals: HashSet::new(),
             explicit_starts: HashMap::new(),
+            terminal_origin_cards: HashSet::new(),
             abandoned: HashMap::new(),
             rebinding: HashSet::new(),
             retiring: HashSet::new(),
@@ -1559,6 +1563,7 @@ impl State {
             choosing_continue,
             pull_request_chats,
             agent_attach_fallbacks,
+            terminal_origin_cards,
             // Handled by `chat_forget`, `forget_saved_chat_draft`, and the
             // phase/abandonment transition in `chat_discard`:
             phases: _,
@@ -1655,6 +1660,7 @@ impl State {
         choosing_continue.remove(&card);
         pull_request_chats.retain(|_, remembered| *remembered != card);
         agent_attach_fallbacks.retain(|target, _| target.card != card);
+        terminal_origin_cards.remove(&card);
     }
 
     #[cfg(test)]

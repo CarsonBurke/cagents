@@ -90,6 +90,7 @@ use super::{
 pub(super) mod update;
 
 const EVENT_REPLAY_CAPACITY: usize = 256;
+const MAX_TERMINAL_CONVERSATION_ORIGINS: usize = 256;
 pub(super) const MAX_TERMINALS: usize = 1024;
 const SHUTDOWN_CONFIRMATION_TTL: Duration = Duration::from_secs(60);
 const MAX_SHUTDOWN_CAPABILITIES: usize = 32;
@@ -2313,6 +2314,10 @@ pub(crate) struct HostState {
     /// Explicit conversation closure ends the need to retain its issued pane aliases.
     pub(super) unconfirmed_deliberate_closes: BTreeMap<TerminalId, (uuid::Uuid, u64)>,
     pub(super) upgrade_chats: BTreeMap<TerminalId, Vec<crate::upgrade::handoff::ChatSource>>,
+    /// Account/environment origins of conversations observed in or ended from
+    /// terminals, so a chat that takes one over keeps the terminal's settings
+    /// rather than adopting a different window's environment.
+    pub(super) terminal_conversation_origins: TerminalConversationOrigins,
     pub(super) chat_resolutions: BTreeMap<ClientId, super::chat::upgrade_resolution::Attempt>,
     pub(super) history_retirement: SharedHistoryRetirement,
     pub(super) exited_queue_transfers: super::chat::queue_transfer::SharedTransfers,
@@ -2321,6 +2326,114 @@ pub(crate) struct HostState {
     /// Where this daemon's upgrade handoff keeps durable evidence, including
     /// retained conversations a restore could not reattach.
     pub(super) upgrade_evidence: SharedUpgradeEvidence,
+}
+
+/// Identifies a provider conversation in a specific account home for tracking
+/// terminal-originated account settings.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct TerminalConversationKey {
+    provider: crate::agent::Provider,
+    session_id: String,
+    session_root: Option<PathBuf>,
+}
+
+/// Account/environment provenance of a conversation that ran in a terminal.
+#[derive(Clone)]
+pub(in crate::host) enum TerminalConversationOrigin {
+    /// Exact verified environment captured from a live process (for example
+    /// before `end_codex` stopped it) or from a terminal launched with an
+    /// explicit execution environment.
+    Exact(crate::terminal_ipc::ChatExecutionEnvironment),
+    /// A daemon-spawned terminal whose shell inherited the daemon's
+    /// environment plus its launch recipe, never a window's environment.
+    Daemon {
+        environment: BTreeMap<String, String>,
+        unset_environment: BTreeSet<String>,
+    },
+}
+
+impl std::fmt::Debug for TerminalConversationOrigin {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Exact(environment) => formatter.debug_tuple("Exact").field(environment).finish(),
+            Self::Daemon {
+                environment,
+                unset_environment,
+            } => formatter
+                .debug_struct("Daemon")
+                .field("environment_keys", &environment.len())
+                .field("unset_environment", unset_environment)
+                .finish(),
+        }
+    }
+}
+
+#[derive(Default)]
+pub(in crate::host) struct TerminalConversationOrigins {
+    entries: BTreeMap<TerminalConversationKey, TerminalConversationOrigin>,
+    order: VecDeque<TerminalConversationKey>,
+}
+
+impl TerminalConversationOrigins {
+    fn insert(&mut self, key: TerminalConversationKey, origin: TerminalConversationOrigin) {
+        if matches!(
+            self.entries.get(&key),
+            Some(TerminalConversationOrigin::Exact(_))
+        ) && matches!(origin, TerminalConversationOrigin::Daemon { .. })
+        {
+            return;
+        }
+        if self.entries.contains_key(&key) {
+            self.order.retain(|existing| existing != &key);
+        }
+        self.entries.insert(key.clone(), origin);
+        self.order.push_back(key);
+        while self.entries.len() > MAX_TERMINAL_CONVERSATION_ORIGINS {
+            if let Some(oldest) = self.order.pop_front() {
+                self.entries.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn remove(&mut self, key: &TerminalConversationKey) {
+        if self.entries.remove(key).is_some() {
+            self.order.retain(|existing| existing != key);
+        }
+    }
+
+    fn get(&self, key: &TerminalConversationKey) -> Option<&TerminalConversationOrigin> {
+        self.entries.get(key)
+    }
+}
+
+fn terminal_conversation_root(
+    provider: crate::agent::Provider,
+    recipe: &crate::model::LaunchRecipe,
+) -> Option<PathBuf> {
+    let root = provider.session_root(recipe).or_else(|| {
+        if recipe.environment.contains_key("HOME") || recipe.unset_environment.contains("HOME") {
+            return None;
+        }
+        let home = std::env::var("HOME").ok()?;
+        let mut with_home = recipe.clone();
+        with_home.environment.insert("HOME".into(), home);
+        provider.session_root(&with_home)
+    })?;
+    Some(std::fs::canonicalize(&root).unwrap_or(root))
+}
+
+fn terminal_conversation_key(
+    provider: crate::agent::Provider,
+    session_id: &str,
+    recipe: &crate::model::LaunchRecipe,
+) -> TerminalConversationKey {
+    TerminalConversationKey {
+        provider,
+        session_id: session_id.to_owned(),
+        session_root: terminal_conversation_root(provider, recipe),
+    }
 }
 
 /// A checkpoint saved and awaiting this daemon's exit.
@@ -2635,6 +2748,7 @@ impl HostState {
             upgrade: None,
             unconfirmed_deliberate_closes: BTreeMap::new(),
             upgrade_chats: BTreeMap::new(),
+            terminal_conversation_origins: Default::default(),
             chat_resolutions: BTreeMap::new(),
             history_retirement: SharedHistoryRetirement::new(Arc::clone(&leaf_watch)),
             exited_queue_transfers: Default::default(),
@@ -2656,6 +2770,89 @@ impl HostState {
     /// The shared proof, for a broadcast that must not clone it per subscriber.
     pub(crate) fn proof_handle(&self) -> Arc<HostSessionProof> {
         Arc::clone(&self.proof)
+    }
+
+    pub(in crate::host) fn record_terminal_conversation_origin(
+        &mut self,
+        provider: crate::agent::Provider,
+        session_id: &str,
+        recipe: &crate::model::LaunchRecipe,
+        origin: TerminalConversationOrigin,
+    ) {
+        let key = terminal_conversation_key(provider, session_id, recipe);
+        self.terminal_conversation_origins.insert(key, origin);
+    }
+
+    pub(in crate::host) fn record_terminal_recipe_origin(
+        &mut self,
+        recipe: &crate::model::LaunchRecipe,
+        execution_environment: Option<&crate::terminal_ipc::ChatExecutionEnvironment>,
+    ) {
+        let Some(provider) = crate::agent::Provider::from_program(&recipe.program) else {
+            return;
+        };
+        let Some(session_id) = provider.resume_id(&recipe.arguments) else {
+            return;
+        };
+        let origin = match execution_environment {
+            Some(environment) => TerminalConversationOrigin::Exact(environment.clone()),
+            None => TerminalConversationOrigin::Daemon {
+                environment: recipe.environment.clone(),
+                unset_environment: recipe.unset_environment.clone(),
+            },
+        };
+        self.record_terminal_conversation_origin(provider, session_id, recipe, origin);
+    }
+
+    pub(in crate::host) fn record_terminal_record_origin(&mut self, record: &TerminalRecord) {
+        if let Some(recipe) = record.session.agent_resume_recipe() {
+            self.record_terminal_recipe_origin(&recipe, record.execution_environment.as_ref());
+        }
+    }
+
+    pub(in crate::host) fn forget_terminal_conversation_origin(
+        &mut self,
+        provider: crate::agent::Provider,
+        session_id: &str,
+        recipe: &crate::model::LaunchRecipe,
+    ) {
+        let key = terminal_conversation_key(provider, session_id, recipe);
+        self.terminal_conversation_origins.remove(&key);
+    }
+
+    pub(in crate::host) fn terminal_conversation_origin(
+        &self,
+        provider: crate::agent::Provider,
+        session_id: &str,
+        recipe: &crate::model::LaunchRecipe,
+    ) -> Option<TerminalConversationOrigin> {
+        let key = terminal_conversation_key(provider, session_id, recipe);
+        let mut found = self.terminal_conversation_origins.get(&key).cloned();
+        if matches!(found, Some(TerminalConversationOrigin::Exact(_))) {
+            return found;
+        }
+        for (id, record) in &self.terminals {
+            if self.chats.contains_key(id) {
+                continue;
+            }
+            let Some(terminal_recipe) = record.session.agent_resume_recipe() else {
+                continue;
+            };
+            if crate::agent::Provider::from_program(&terminal_recipe.program) != Some(provider)
+                || provider.resume_id(&terminal_recipe.arguments) != Some(session_id)
+                || terminal_conversation_key(provider, session_id, &terminal_recipe) != key
+            {
+                continue;
+            }
+            if let Some(environment) = &record.execution_environment {
+                return Some(TerminalConversationOrigin::Exact(environment.clone()));
+            }
+            found.get_or_insert_with(|| TerminalConversationOrigin::Daemon {
+                environment: terminal_recipe.environment,
+                unset_environment: terminal_recipe.unset_environment,
+            });
+        }
+        found
     }
 
     pub(crate) fn register_client(&mut self, client_id: ClientId) -> Arc<DeliveryQueue> {
@@ -3648,6 +3845,9 @@ impl HostState {
         let handle = self.terminals.get(&terminal_id)?.handle.clone();
         self.startup_closed(terminal_id, &handle);
         let record = self.remove_terminal_record(terminal_id)?;
+        if !self.chats.contains_key(&terminal_id) {
+            self.record_terminal_record_origin(&record);
+        }
         self.startup_custody.retire(&terminal_id);
         self.execution.remove_console_run_read(terminal_id);
         // A long-lived resident can outlast the bounded publication history.

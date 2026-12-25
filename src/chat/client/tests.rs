@@ -4737,6 +4737,76 @@ fn a_restarted_daemon_still_resumes_the_conversation_a_card_was_showing() {
     );
 }
 
+/// #9751: a chat that took over an ended terminal clears `session.terminal`
+/// when placed, yet must still withhold this window's environment rather than
+/// sending the window's provider credentials over the daemon's.
+#[test]
+fn restore_with_withheld_window_environment_sends_empty_execution_environment() {
+    let live = host_proof("live");
+    let stale = host_proof("before-the-update");
+    let card = omp_card(Some(CONVERSATION), Some(stale));
+    assert!(card.terminal.is_none());
+
+    let (mut client, mut server) = UnixStream::pair().unwrap();
+    let live_reply = live.clone();
+    let peer = thread::spawn(move || {
+        let mut codec = FrameCodec::new(ipc::MAX_FRAME_BYTES);
+        let request: ClientEnvelope = codec.read(&mut server).unwrap().unwrap();
+        assert!(matches!(
+            request.request,
+            ClientRequest::ResolveUpgradeChat { .. }
+        ));
+        codec
+            .write(
+                &mut server,
+                &ServerEnvelope {
+                    version: PROTOCOL_VERSION,
+                    request_id: Some(request.request_id),
+                    proof: live_reply,
+                    message: ServerMessage::Error(crate::terminal_ipc::ProtocolError::new(
+                        crate::terminal_ipc::ProtocolErrorCode::TerminalUnavailable,
+                        "No durable upgrade replacement exists for this native chat",
+                        false,
+                    )),
+                },
+            )
+            .unwrap();
+    });
+    let mut codec = FrameCodec::new(ipc::MAX_FRAME_BYTES);
+    let mut request_id = 2;
+    let outcome = restore_with_environment(
+        &mut client,
+        &mut codec,
+        &mut request_id,
+        &live,
+        card.clone(),
+        &mut None,
+        &mut None,
+        Intent::Restore,
+        Capabilities::default(),
+        None,
+        &|_| {},
+        false,
+    );
+    peer.join().unwrap();
+    let ClientRequest::ChatStart {
+        execution_environment,
+        ..
+    } = outcome.expect("terminal-originated card resumes without window overrides")
+    else {
+        panic!("expected ChatStart");
+    };
+    assert!(
+        execution_environment.0.is_empty(),
+        "withholding window environment must send an empty execution environment"
+    );
+    assert!(
+        native_environment(&card, false, Capabilities::default())
+            .0
+            .is_empty()
+    );
+}
+
 /// A daemon that did upgrade itself can still map the saved descriptor onto
 /// the conversation it restarted under, and that attachment wins over
 /// starting a second provider on the same conversation.

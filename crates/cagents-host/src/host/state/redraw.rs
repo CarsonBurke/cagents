@@ -679,6 +679,7 @@ pub(super) fn record_event_from(
         if worker.is_some_and(|worker| !record.handle.same_worker(worker)) {
             return;
         }
+        let mut terminal_origin = None;
         let mut ownership_changed = match &wire_event {
             WireTerminalEvent::ResumeHintChanged { hint } => {
                 if record.set_resume_hint(hint.as_deref()) {
@@ -687,6 +688,10 @@ pub(super) fn record_event_from(
                     if let Some(updates) = host.services().terminal_metadata() {
                         updates.offer(terminal_id);
                     }
+                    terminal_origin = Some((
+                        record.session.agent_resume_recipe(),
+                        record.execution_environment.clone(),
+                    ));
                     true
                 } else {
                     false
@@ -808,6 +813,11 @@ pub(super) fn record_event_from(
         }
         while record.events.len() > EVENT_REPLAY_CAPACITY {
             record.events.pop_front();
+        }
+        if let Some((Some(recipe), execution)) = terminal_origin
+            && !state.chats.contains_key(&terminal_id)
+        {
+            state.record_terminal_recipe_origin(&recipe, execution.as_ref());
         }
         if ownership_changed {
             state.inventory_generation += 1;

@@ -1887,6 +1887,87 @@ fn a_resumed_conversations_ended_terminal_closes_in_its_turn() {
     assert_eq!(app.terminal_close_state.completed_release, Some(terminal));
 }
 
+/// #9751: opening an ended terminal's conversation from Resume chat adopts the
+/// terminal's recipe instead of window-seeded overrides and marks the chat to
+/// withhold the window's environment.
+#[test]
+fn resuming_an_ended_terminals_conversation_keeps_its_recipe_and_withholds_window_env() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let thread = "f0e49307-af96-4edd-b23f-60b185fe4fea";
+    let terminal_recipe = crate::model::LaunchRecipe {
+        program: "codex".into(),
+        arguments: vec!["resume".into(), thread.into()],
+        working_directory: directory.path().to_path_buf(),
+        environment: std::collections::BTreeMap::from([(
+            "HOME".into(),
+            directory.path().to_string_lossy().into_owned(),
+        )]),
+        unset_environment: Default::default(),
+    };
+    let mut source =
+        crate::app::terminal_session_with_id(terminal_recipe.clone(), TerminalId::new());
+    source.resume_hint = crate::model::agent_recovery::hint_from_launch(&terminal_recipe);
+    source.continuity = TerminalContinuity::Exited {
+        last_exit: crate::model::TerminalExit {
+            code: Some(0),
+            signal: None,
+            occurred_at_unix_ms: 1,
+        },
+    };
+    drop(app.insert_terminal_card(source, None));
+    let terminal = app.workspace.focused().unwrap();
+    app.cards.insert(terminal, CardRuntime::Completed);
+    app.set_presence(terminal, Exposure::Visible, Residency::Hibernated);
+
+    // Simulate a Resume chat row discovered on disk (`Source::Found`), whose
+    // seed picked up a window-only `OPENAI_BASE_URL`.
+    let mut seeded_recipe = terminal_recipe.clone();
+    seeded_recipe
+        .environment
+        .insert("OPENAI_BASE_URL".into(), "https://window.example".into());
+    let found_entry = SavedConversation {
+        card: CardId::new(),
+        title: "Codex from terminal".into(),
+        session: chat::Session {
+            id: TerminalId::new(),
+            launch: chat::Launch {
+                provider: Provider::Codex,
+                recipe: seeded_recipe,
+                session_id: Some(thread.into()),
+                draft_model: None,
+            },
+            proof: None,
+            terminal: None,
+            owned_codex_listener: None,
+            native_continuity: chat::NativeContinuity::ReconnectOnly,
+        },
+        open: false,
+        updated_at_unix_ms: 1,
+    };
+
+    drop(app.resume_saved_conversation(found_entry));
+    let chat = app.workspace.focused().expect("resumed chat is focused");
+    assert_ne!(chat, terminal);
+    let CardKind::Chat(session) = &app.card_state(chat).unwrap().kind else {
+        panic!("expected a chat card");
+    };
+    assert_eq!(session.launch.provider, Provider::Codex);
+    assert_eq!(session.launch.session_id.as_deref(), Some(thread));
+    assert!(
+        !session
+            .launch
+            .recipe
+            .environment
+            .contains_key("OPENAI_BASE_URL"),
+        "ended terminal's recipe must replace window-seeded overrides"
+    );
+    assert!(
+        app.chat_ui.terminal_origin_cards.contains(&chat),
+        "chat taking over an ended terminal must withhold window environment"
+    );
+}
+
 #[test]
 fn missing_history_restores_its_indexed_worktree_without_its_terminal() {
     let instance = tempfile::tempdir().unwrap();
