@@ -71,7 +71,7 @@ fn on_board(host: &SharedHost, items: Vec<ItemRef>) -> Result<Vec<ItemRef>, Stri
     let work = host
         .services()
         .work()
-        .ok_or("The Work board is unavailable")?;
+        .ok_or("The list of branches and pull requests is unavailable")?;
     let mut boards: BTreeMap<PathBuf, Board> = BTreeMap::new();
     let mut found = Vec::with_capacity(items.len());
     for item in items {

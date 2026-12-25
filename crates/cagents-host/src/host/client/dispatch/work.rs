@@ -35,7 +35,7 @@ pub(super) fn process(
     let work = host.services().work().ok_or_else(|| {
         ProtocolError::new(
             ProtocolErrorCode::InvalidRequest,
-            "The Work board is unavailable",
+            "The list of branches and pull requests is unavailable",
             false,
         )
     })?;
@@ -59,7 +59,8 @@ pub(super) fn watch(
         .map(|delivery| Arc::downgrade(&delivery));
     let unavailable =
         |message: &str| ProtocolError::new(ProtocolErrorCode::InvalidRequest, message, false);
-    let work = work.ok_or_else(|| unavailable("The Work board is unavailable"))?;
+    let work =
+        work.ok_or_else(|| unavailable("The list of branches and pull requests is unavailable"))?;
     let delivery = delivery.ok_or_else(|| unavailable("This connection cannot be sent updates"))?;
     let (revision, board) = work
         .watch(host, client_id, delivery)
@@ -88,7 +89,8 @@ pub(super) fn watch_conversation_pull_requests(
         .map(|delivery| Arc::downgrade(&delivery));
     let unavailable =
         |message: &str| ProtocolError::new(ProtocolErrorCode::InvalidRequest, message, false);
-    let work = work.ok_or_else(|| unavailable("The Work board is unavailable"))?;
+    let work =
+        work.ok_or_else(|| unavailable("The list of branches and pull requests is unavailable"))?;
     let delivery = delivery.ok_or_else(|| unavailable("This connection cannot be sent updates"))?;
     let (revision, pull_requests) =
         work.watch_conversation(host, client_id, conversation, delivery)?;

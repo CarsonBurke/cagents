@@ -2115,7 +2115,7 @@ impl Handle {
             .iter()
             .find(|item| item.project == repository && item.key == *key)
             .cloned()
-            .ok_or_else(|| "This card is no longer on the Work board".into())
+            .ok_or_else(|| "This branch or pull request is no longer listed".into())
     }
 
     fn save_pin(
@@ -2129,7 +2129,7 @@ impl Handle {
         let mut publication = self.publication();
         let key = item.key.storage_key();
         self.store(|store| store.set_pin(&item.project, &key, column))
-            .ok_or("The Work board store is unavailable, so pins cannot be saved")?;
+            .ok_or("Pins cannot be saved: their store is unavailable")?;
         {
             let mut shared = self.shared();
             let entry = (item.project.clone(), key);

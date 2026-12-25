@@ -485,7 +485,7 @@ from taking the person's decision or voice. They are:
   notification presence and acknowledgement, which decides whether a request
   for their decision reaches them, and sending them test notifications;
 - reviewing a candidate and giving the go-ahead to land it;
-- accepting what removing a worktree from the Work board would lose.
+- accepting what deleting a worktree in Candidates would lose.
 
 Each refusal says which, and what to do instead. Browser panes keep their own
 rules: an agent moves or closes one, directly or by closing its channel or

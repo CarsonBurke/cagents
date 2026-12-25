@@ -100,7 +100,7 @@ pub(in crate::host) enum Guardrail {
     CandidateReview,
     /// Merging a pull request, or asking what a merge would do.
     Merging,
-    /// Accepting what removing a worktree from the Work board would lose.
+    /// Accepting what deleting a worktree in Candidates would lose.
     WorkRemoval,
     /// Operating a cagents agent from its conversation, which takes it over
     /// from the session that started it and records the person as having
@@ -158,7 +158,7 @@ impl Guardrail {
             ),
             Self::WorkRemoval => (
                 "Only the person accepts what removing a worktree would lose",
-                "Ask the person to remove it from the Work board.",
+                "Ask the person to delete it in Candidates.",
             ),
             Self::AgentTakeover => (
                 "Operating a cagents agent from its conversation takes it over from the session that started it, as the person",
