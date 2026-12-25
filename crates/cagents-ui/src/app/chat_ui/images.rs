@@ -652,6 +652,14 @@ impl Unreadable {
             _ => None,
         }
     }
+    /// Whether reading it again may find it: its store or the device failed
+    /// to answer, rather than refusing the image.
+    pub(super) fn passing(&self) -> bool {
+        matches!(
+            self.cause,
+            Cause::Store(ReadErrorKind::Storage, _) | Cause::Device(_)
+        )
+    }
     /// What the store or device said, for a notice's details, when it says
     /// more than [`Self::reason`] and [`Self::recovery`]: the store's own
     /// words for its other refusals only restate them.
@@ -686,6 +694,15 @@ impl Unreadable {
             detail: format!("{label} has changed or is missing. Attach the image again."),
         }
     }
+    /// The answer of a device that couldn't be reached.
+    #[cfg(test)]
+    pub(super) fn unsent(label: &str) -> Self {
+        Self {
+            label: label.into(),
+            cause: Cause::Device(Some("studio".into())),
+            detail: "The connection was lost.".into(),
+        }
+    }
     /// Why, and what to do about it, as sentences that don't name the image.
     fn explanation(&self) -> String {
         let mut explanation = self.reason();
@@ -702,7 +719,7 @@ impl Unreadable {
         explanation
     }
     /// The caption in place of a picture that couldn't be shown at all.
-    fn preview(&self) -> String {
+    pub(super) fn preview(&self) -> String {
         format!("Can't show {}. {}", self.label, self.explanation())
     }
     /// The caption beside a smaller preview drawn in place of the picture,
@@ -741,14 +758,15 @@ pub(super) fn attachment_preview(attachment: &chat::Attachment) -> Loaded {
         )
     })
 }
-pub(super) fn managed_thumbnail(reference: &chat::ImageReference, bound: (u32, u32)) -> Loaded {
-    managed_with_request(
+pub(super) fn managed_thumbnail(reference: &chat::ImageReference, bound: (u32, u32)) -> Viewed {
+    managed_read(
         reference,
         crate::device::is_remote(),
         Some(bound),
         DecodeAdmission::Defer,
         crate::device_service::stored_image::read,
     )
+    .map_or_else(Viewed::Unreadable, Viewed::Loaded)
 }
 
 #[derive(Clone)]
@@ -1177,9 +1195,13 @@ pub(super) fn complete(
     attempt: u64,
     loaded: impl Into<Viewed>,
 ) -> Option<usize> {
-    let (loaded, unreadable) = match loaded.into() {
-        Viewed::Loaded(loaded) => (loaded, false),
-        Viewed::Unreadable(unreadable) => (Loaded::Failed(unreadable.preview()), true),
+    let (loaded, unreadable, passing) = match loaded.into() {
+        Viewed::Loaded(loaded) => (loaded, false, false),
+        Viewed::Unreadable(unreadable) => (
+            Loaded::Failed(unreadable.preview()),
+            true,
+            unreadable.passing(),
+        ),
     };
     let interested = interest(runtime);
     if !interested
@@ -1275,6 +1297,7 @@ pub(super) fn complete(
     cached.image_wait = None;
     cached.image_unavailable = matches!(loaded, Loaded::Unavailable | Loaded::Failed(_));
     cached.image_unreadable = unreadable;
+    cached.image_passing = passing;
     cached.image_error = match &loaded {
         Loaded::Failed(error) => Some(error.clone()),
         _ => None,
@@ -1361,6 +1384,9 @@ struct Entry {
     /// The item the whole picture is read from; a device file is opened
     /// whole already.
     source: Option<Arc<chat::Item>>,
+    /// Where an attachment or an answer's picture, which has no item of its
+    /// own, is read from.
+    reload: Option<ViewerSource>,
 }
 impl Entry {
     /// The viewer's entry for `item`, the picture at `position` of its
@@ -1404,7 +1430,47 @@ impl Entry {
             error: None,
             unreadable: None,
             source: Some(item.clone()),
+            reload: None,
         })
+    }
+    /// The file at `path`, on `device` or this computer, without its pixels.
+    fn file(path: &Path, device: Option<&str>) -> Self {
+        Self {
+            id: "file".into(),
+            row: None,
+            stored: None,
+            // Keep non-UTF8 filenames and literal URL characters exact.
+            path: Url::from_file_path(path)
+                .map(|url| url.to_string())
+                .unwrap_or_default(),
+            label: format!("{} · {}", device.unwrap_or("This computer"), path.display()),
+            preview: None,
+            full: None,
+            full_tiled: None,
+            error: None,
+            unreadable: None,
+            source: None,
+            reload: None,
+        }
+    }
+    /// A picture an answer shows from the file at `path`, without its pixels.
+    fn figure(path: PathBuf, origin: Origin) -> Self {
+        let mut entry = Self::file(&path, origin.device.as_deref());
+        entry.reload = Some(ViewerSource::File(path, origin));
+        entry
+    }
+    /// A picture an answer shows from the conversation's repository at a
+    /// commit, without its pixels. Its source is its address, `url`.
+    fn committed(
+        url: &str,
+        picture: crate::chat_pictures::CommittedPicture,
+        origin: Origin,
+    ) -> Self {
+        let mut entry = Self::file(Path::new(""), None);
+        entry.path = url.to_owned();
+        entry.label = picture.name().to_owned();
+        entry.reload = Some(ViewerSource::Committed(picture, origin));
+        entry
     }
     /// The entry's literal file path, for Copy image path. Managed snapshot
     /// paths are non-authority hints and inline data has no path.
@@ -1510,7 +1576,7 @@ pub(in crate::app) struct Gallery {
     /// closes when the pane shows another ([`sync`]).
     transcript: Option<String>,
     /// Whether the images are the transcript's own, which [`Self::refresh`]
-    /// keeps up with, rather than one file a figure or device opened.
+    /// keeps up with, rather than a draft's, an answer's or a device's.
     from_transcript: bool,
     /// Where the conversation's pictures are read from.
     origin: Option<Origin>,
@@ -1518,7 +1584,9 @@ pub(in crate::app) struct Gallery {
     serial: u64,
     /// The read of the shown entry's whole picture, stopped with the gallery.
     reading: Option<iced::task::Handle>,
-    reload: Option<ViewerSource>,
+    /// The previews the transcript draws an answer's pictures from. One
+    /// browsed to is taken from there when it is, rather than read again.
+    figures: Option<figure::Figures>,
     suspended: bool,
     /// What in a pane's viewer has the keyboard, as it was last heard to.
     keyboard: Option<ViewerFocus>,
@@ -1532,23 +1600,10 @@ impl Gallery {
         device: Option<&str>,
         handle: iced::widget::image::Handle,
     ) -> Self {
+        let mut entry = Entry::file(&path, device);
+        entry.set_full(Some(handle));
         Self {
-            entries: vec![Entry {
-                id: "file".into(),
-                row: None,
-                stored: None,
-                // Keep non-UTF8 filenames and literal URL characters exact.
-                path: Url::from_file_path(&path)
-                    .map(|url| url.to_string())
-                    .unwrap_or_default(),
-                label: format!("{} · {}", device.unwrap_or("This computer"), path.display()),
-                preview: None,
-                full_tiled: tiled_if_large(&handle),
-                full: Some(handle),
-                error: None,
-                unreadable: None,
-                source: None,
-            }],
+            entries: vec![entry],
             selected: 0,
             remote: device.is_some(),
             reset: 0,
@@ -1558,45 +1613,40 @@ impl Gallery {
             origin: None,
             serial: 0,
             reading: None,
-            reload: None,
+            figures: None,
             suspended: false,
             keyboard: None,
             opener: None,
         }
     }
-    /// A decoded figure opened from this transcript, with its resolved read
-    /// source kept for a reveal after the pane releases its pixels.
-    fn figure(
+    /// The pictures of one answer in this transcript, opened at the one at
+    /// `selected`, which `handle` holds. The others hold no pixels until they
+    /// are shown.
+    fn answer(
         transcript: Option<String>,
-        path: PathBuf,
-        origin: Origin,
+        figures: figure::Figures,
+        origin: &Origin,
+        mut entries: Vec<Entry>,
+        selected: usize,
         handle: iced::widget::image::Handle,
     ) -> Self {
-        let mut gallery = Self::file(path.clone(), origin.device.as_deref(), handle);
-        gallery.transcript = transcript;
-        gallery.reload = Some(ViewerSource::File(path, origin));
-        gallery
-    }
-
-    /// A figure the conversation's repository holds at a commit, opened as
-    /// [`Self::figure`] opens a file. Its source is its address, `url`.
-    fn committed(
-        transcript: Option<String>,
-        url: &str,
-        origin: Origin,
-        handle: iced::widget::image::Handle,
-    ) -> Self {
-        let mut gallery = Self::file(PathBuf::new(), None, handle);
-        let entry = &mut gallery.entries[0];
-        entry.path = url.to_owned();
-        let picture = crate::chat_pictures::committed(url);
-        entry.label = picture
-            .as_ref()
-            .map_or(url, |picture| picture.name())
-            .to_owned();
-        gallery.transcript = transcript;
-        gallery.reload = picture.map(|picture| ViewerSource::Committed(picture, origin));
-        gallery
+        entries[selected].set_full(Some(handle));
+        Self {
+            entries,
+            selected,
+            remote: origin.device.is_some(),
+            reset: 0,
+            geometry: Default::default(),
+            transcript,
+            from_transcript: false,
+            origin: None,
+            serial: 0,
+            reading: None,
+            figures: Some(figures),
+            suspended: false,
+            keyboard: None,
+            opener: None,
+        }
     }
 
     /// An image the draft holds, opened from the composer's tray over the
@@ -1620,6 +1670,7 @@ impl Gallery {
                 error: None,
                 unreadable: None,
                 source: None,
+                reload: Some(ViewerSource::Attachment(attachment)),
             }],
             selected: 0,
             remote: crate::device::is_remote(),
@@ -1630,7 +1681,7 @@ impl Gallery {
             origin: None,
             serial: 0,
             reading: None,
-            reload: Some(ViewerSource::Attachment(attachment)),
+            figures: None,
             suspended: false,
             keyboard: None,
             opener: None,
@@ -1671,7 +1722,7 @@ impl Gallery {
             origin: Some(Origin::of(runtime)),
             serial: 0,
             reading: None,
-            reload: None,
+            figures: None,
             suspended: false,
             keyboard: None,
             opener: None,
@@ -1884,7 +1935,7 @@ impl Gallery {
     /// Where the shown picture's whole pixels are read from, if anywhere.
     fn source(&self) -> Option<ViewerSource> {
         let entry = &self.entries[self.selected];
-        if let Some(source) = &self.reload {
+        if let Some(source) = &entry.reload {
             Some(source.clone())
         } else if let (Some(item), Some(origin)) = (&entry.source, &self.origin) {
             Some(ViewerSource::Transcript(item.clone(), origin.clone()))
@@ -1964,7 +2015,7 @@ impl Gallery {
         }
         // Only the shown picture is held whole, unless it is all there is.
         let entry = &mut self.entries[self.selected];
-        if entry.source.is_some() {
+        if entry.source.is_some() || entry.reload.is_some() {
             entry.set_full(None);
         }
         self.reading = None;
@@ -1975,8 +2026,16 @@ impl Gallery {
             (self.selected + self.entries.len() - 1) % self.entries.len()
         };
         self.reset_view();
+        let entry = &mut self.entries[self.selected];
         // A picture that could not be read is tried again on return.
-        self.entries[self.selected].error = None;
+        entry.error = None;
+        // One the transcript is drawing shows at once, and its pixels are
+        // shared rather than held twice.
+        if let (Some(figures), Some(source)) = (&self.figures, &entry.reload)
+            && let Some(handle) = figures.drawn(source)
+        {
+            entry.set_full(Some(handle));
+        }
         self.read(host)
     }
     fn reset_view(&mut self) {
@@ -2561,6 +2620,7 @@ impl Cagents {
                     && !cached.image_unreadable
                 {
                     cached.image_unreadable = true;
+                    cached.image_passing = unreadable.passing();
                     cached.image_error = Some(unreadable.preview());
                 }
             }
@@ -2617,20 +2677,14 @@ impl Cagents {
                             .filter(|gallery| gallery.keyboard.is_some())
                             .and_then(|gallery| gallery.opener.clone())
                             .filter(|_| !crate::interaction::pointer_pressed_last());
-                        // The key that closed it, pressed twice, is no
-                        // message to send from the composer below.
-                        let on_viewer = runtime
-                            .image_viewer
-                            .as_ref()
-                            .is_some_and(|gallery| gallery.keyboard.is_some());
                         runtime.dismiss_image_viewer();
-                        if on_viewer {
-                            runtime.rest_composer_keys();
-                        }
                         // Its controls go with it, so the keyboard returns
                         // to what a key opened it from, or to the pane's own
                         // control: the composer, usually.
                         if self.card_holds_keyboard(target.card) {
+                            // The key that closed it, pressed twice, is no
+                            // message to send from the composer below.
+                            self.rest_pane_keys(target.card);
                             let pane = self.card_keyboard_focus(target.card);
                             let focus = match opener {
                                 // It may have been scrolled out of view
@@ -2906,21 +2960,24 @@ impl Runtime {
                         .clone()
                         .unwrap_or_else(|| format!("{label} · Preview unavailable")),
                 );
-                if !openable(item, cached) {
+                let row = self.row_target(item);
+                let (offer, press) = if openable(item, cached) {
+                    // Its stored copy was read; only drawing it here failed,
+                    // so another app may still show it.
+                    (
+                        "Open in another app",
+                        Action::OpenImageExternally(self.target, row),
+                    )
+                } else if cached.image_passing {
+                    ("Try again", Action::LoadImage(self.target, row))
+                } else {
                     return caption.into();
-                }
-                // Its stored copy was read; only drawing it here failed, so
-                // another app may still show it.
+                };
                 widget::column::with_children(vec![
                     caption.into(),
                     crate::ui_controls::owned(
                         self.row_target(item),
-                        crate::ui_controls::button::secondary("Open in another app").on_press(
-                            action(Action::OpenImageExternally(
-                                self.target,
-                                self.row_target(item),
-                            )),
-                        ),
+                        crate::ui_controls::button::secondary(offer).on_press(action(press)),
                     ),
                 ])
                 .spacing(step::GAP_XS)

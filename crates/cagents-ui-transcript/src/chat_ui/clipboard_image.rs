@@ -2,6 +2,7 @@
 
 use std::{
     borrow::Cow,
+    cell::{Cell, RefCell},
     fs,
     path::{Path, PathBuf},
     sync::{Mutex, OnceLock},
@@ -19,6 +20,11 @@ pub struct Image {
 }
 
 impl Image {
+    /// How much memory it takes.
+    pub fn byte_len(&self) -> usize {
+        self.bytes.len()
+    }
+
     /// Past what the image store keeps: such an image is kept as a file
     /// and attached by its path, which the agent reads with its own tools.
     fn oversized(&self) -> bool {
@@ -57,7 +63,8 @@ impl TryFrom<(Vec<u8>, String)> for Image {
 /// path.
 const MAX_CLIPBOARD_IMAGE_BYTES: u64 = crate::chat::attachment_assets::MAX_IMAGE_BYTES;
 
-/// Rejected input is a composer notice; a failed read or save is still an error.
+/// Why an attachment didn't reach the draft, which the composer says: the input
+/// was rejected, took too long, or couldn't be read or saved.
 #[derive(Debug, Clone)]
 pub enum StagingError {
     Refused(String),
@@ -412,17 +419,34 @@ fn send_file(
     active: &dyn Fn() -> Result<(), String>,
     transfer: &crate::device_service::file_upload::Cancellation,
 ) -> Result<crate::chat::Attachment, StagingError> {
+    const READING_REPORTS: Duration = Duration::from_secs(1);
     active().map_err(StagingError::Refused)?;
     let total = fs::metadata(path).map_or(0, |metadata| metadata.len());
     progress(0, total);
+    let progress = RefCell::new(progress);
+    let held = Cell::new(0);
+    let reported = Cell::new(Instant::now());
+    let report = || {
+        reported.set(Instant::now());
+        (*progress.borrow_mut())(held.get(), total);
+    };
     crate::device_service::file_upload::send(
         path,
         provider,
         |received| {
-            progress(received, total);
+            held.set(received);
+            report();
             active()
         },
-        active,
+        // Reading a large file from a slow disk before its first part goes
+        // is no stall either.
+        &|| {
+            active()?;
+            if reported.get().elapsed() >= READING_REPORTS {
+                report();
+            }
+            Ok(())
+        },
         transfer,
     )
     .map_err(|error| match error {

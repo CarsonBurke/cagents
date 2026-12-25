@@ -72,6 +72,11 @@ fn run_git(directory: &Path, args: &[&str]) -> Output {
             "init.templateDir=",
             "-c",
             "commit.gpgsign=false",
+            // Its background run would prune a worktree a test is adding.
+            "-c",
+            "maintenance.auto=false",
+            "-c",
+            "gc.auto=0",
         ])
         .arg("-C")
         .arg(directory)
@@ -1793,6 +1798,12 @@ fn ignored_collision_refuses_and_preserves_original_secret() {
         .apply(&fixture.prepare(&fixture.request(new)))
         .unwrap_err();
     assert_eq!(failure.kind, PrCheckoutFailureKind::Refused);
+    assert!(
+        failure
+            .detail
+            .starts_with("What is at secret here is in the way of a file the PR adds."),
+        "{failure:?}"
+    );
     assert_eq!(
         fs::read(fixture.root.join("secret")).unwrap(),
         b"local ignored secret\n"
@@ -2084,7 +2095,12 @@ fn original_policy_is_chained_with_its_hook_configuration_and_aborted_effects_ar
                 );
             }
             "prepared" => {
-                assert_eq!(outcome.unwrap_err().kind, PrCheckoutFailureKind::Refused);
+                let failure = outcome.unwrap_err();
+                assert_eq!(failure.kind, PrCheckoutFailureKind::Refused);
+                assert!(
+                    failure.detail.starts_with("fixture policy refusal."),
+                    "{failure:?}"
+                );
                 assert_eq!(fs::read(fixture.root.join("file")).unwrap(), b"old\n");
             }
             "committed" => {
@@ -3185,6 +3201,18 @@ fn creation_request(
 }
 
 #[cfg(feature = "ui")]
+fn reviewed_head(head: &Oid, track: bool) -> PrWorktreeCreationConsent {
+    PrWorktreeCreationConsent::new(
+        GitHubRepoKey::new("fixture.invalid", None, "owner", "repo").unwrap(),
+        ValidatedBranchName::parse("feature").unwrap(),
+        head.clone(),
+        "origin".into(),
+        track,
+    )
+    .unwrap()
+}
+
+#[cfg(feature = "ui")]
 fn create_reviewed(
     fixture: &Fixture,
     request: &CreateWorktreeRequest,
@@ -3497,6 +3525,612 @@ fn new_pr_creation_refuses_unmounted_local_ahead_without_implicit_preserve() {
         git_text(&fixture.root, &["rev-parse", "refs/heads/reviewed"]),
         local
     );
+}
+
+/// The branch an earlier checkout left behind, once more was pushed.
+#[test]
+#[cfg(feature = "ui")]
+fn new_pr_creation_moves_an_unmounted_branch_that_is_behind_forward() {
+    if isolated_fixture_case(concat!(
+        module_path!(),
+        "::new_pr_creation_moves_an_unmounted_branch_that_is_behind_forward"
+    )) {
+        return;
+    }
+    for track in [true, false] {
+        let fixture = Fixture::new(false);
+        let (mut request, _, store) = creation_request(&fixture, track);
+        run_git(
+            &fixture.root,
+            &["branch", "reviewed", fixture.original.as_str()],
+        );
+        let head =
+            fixture.advance(|producer| fs::write(producer.join("file"), "pushed\n").unwrap());
+        let consent = reviewed_head(&head, track);
+        if !track {
+            let input = WorktreeInput {
+                repository: fixture.root.clone(),
+                input: "reviewed".into(),
+                base: head.as_str().into(),
+                managed_directory: request.managed_root.to_str().unwrap().into(),
+                destination: request.destination.to_str().unwrap().into(),
+                operation_id: request.operation_id,
+            };
+            request.base = fixture
+                .service
+                .resolve_worktree_request_for_pr(&input, &consent, &CancellationToken::new())
+                .unwrap()
+                .base;
+            assert_eq!(
+                request.base,
+                BaseRevision::object_id(head.as_str()).unwrap()
+            );
+        }
+        let report = create_reviewed(&fixture, &request, &consent, &store);
+        assert_eq!(report.state, WorktreeOperationState::Created, "{report:?}");
+        for (directory, revision) in [
+            (&request.destination, "HEAD"),
+            (&fixture.root, "refs/heads/reviewed"),
+        ] {
+            assert_eq!(git_text(directory, &["rev-parse", revision]), head.as_str());
+        }
+        assert_eq!(
+            fs::read(request.destination.join("file")).unwrap(),
+            b"pushed\n"
+        );
+        assert_eq!(
+            git_text(&request.destination, &["status", "--porcelain"]),
+            ""
+        );
+        assert_eq!(
+            git_text(&fixture.root, &["rev-parse", "HEAD"]),
+            fixture.original.as_str()
+        );
+    }
+}
+
+/// Each branch stays where whoever is using it has it.
+#[test]
+#[cfg(feature = "ui")]
+fn new_pr_creation_never_moves_a_branch_that_diverged_or_is_in_use() {
+    if isolated_fixture_case(concat!(
+        module_path!(),
+        "::new_pr_creation_never_moves_a_branch_that_diverged_or_is_in_use"
+    )) {
+        return;
+    }
+    for case in [
+        "diverged",
+        "committed",
+        "checked out",
+        "checked out late",
+        "rebased",
+        "stacked",
+    ] {
+        let fixture = Fixture::new(false);
+        let (request, _, store) = creation_request(&fixture, true);
+        let root = fixture.root.clone();
+        run_git(&root, &["branch", "reviewed", fixture.original.as_str()]);
+        if matches!(case, "diverged" | "rebased" | "stacked") {
+            run_git(&root, &["switch", "reviewed"]);
+            fs::write(root.join("file"), "local work\n").unwrap();
+            run_git(&root, &["commit", "-qam", "local"]);
+            if case == "stacked" {
+                run_git(&root, &["switch", "-c", "on-top"]);
+                run_git(&root, &["commit", "--allow-empty", "-qm", "on top"]);
+            }
+            run_git(&root, &["switch", "feature"]);
+        }
+        let mut head =
+            fixture.advance(|producer| fs::write(producer.join("file"), "pushed\n").unwrap());
+        let elsewhere = fixture.temporary.path().join("elsewhere");
+        if matches!(case, "rebased" | "stacked") {
+            // The pull request holds what is being rebased, and more.
+            let producer = fixture.temporary.path().join("producer");
+            run_git(&producer, &["fetch", root.to_str().unwrap(), "reviewed"]);
+            run_git(&producer, &["reset", "--hard", "FETCH_HEAD"]);
+            run_git(
+                &producer,
+                &["commit", "--allow-empty", "-qm", "pushed later"],
+            );
+            run_git(&producer, &["push", "--force"]);
+            head = Oid::parse_object(git_text(&producer, &["rev-parse", "HEAD"])).unwrap();
+            // The whole list stays, as Git forgets a branch that isn't in it.
+            let (branch, upstream) = if case == "stacked" {
+                ("on-top", "HEAD~2")
+            } else {
+                ("reviewed", "HEAD~1")
+            };
+            run_git(
+                &root,
+                &["worktree", "add", elsewhere.to_str().unwrap(), branch],
+            );
+            run_git(
+                &elsewhere,
+                &[
+                    "-c",
+                    r#"sequence.editor=f() { { echo break; cat "$1"; } >"$1.new" && mv "$1.new" "$1"; }; f"#,
+                    "rebase",
+                    "-i",
+                    "--update-refs",
+                    upstream,
+                ],
+            );
+        }
+        let local = git_text(&root, &["rev-parse", "refs/heads/reviewed"]);
+        let commit = git_text(
+            &root,
+            &[
+                "commit-tree",
+                "-p",
+                &local,
+                "-m",
+                "meanwhile",
+                "HEAD^{tree}",
+            ],
+        );
+        let (scope, meanwhile, mut changed) = (root.clone(), commit.clone(), false);
+        fixture.intercept(move |command| {
+            let gate = match case {
+                "checked out" => "fetch",
+                "committed" | "checked out late" => "add",
+                _ => return,
+            };
+            if changed || !command.arguments.iter().any(|argument| argument == gate) {
+                return;
+            }
+            changed = true;
+            if case == "committed" {
+                run_git(&scope, &["update-ref", "refs/heads/reviewed", &meanwhile]);
+            } else {
+                run_git(
+                    &scope,
+                    &["worktree", "add", elsewhere.to_str().unwrap(), "reviewed"],
+                );
+            }
+        });
+        let report = create_reviewed(&fixture, &request, &reviewed_head(&head, true), &store);
+        assert!(
+            !matches!(
+                report.outcome,
+                Some(WorktreeCreationOutcome::Created { .. })
+            ),
+            "{case}: {report:?}"
+        );
+        // Git had made the worktree when it refused to move the commit.
+        assert_eq!(request.destination.exists(), case == "committed", "{case}");
+        assert_eq!(
+            git_text(&root, &["rev-parse", "refs/heads/reviewed"]),
+            if case == "committed" { commit } else { local },
+            "{case}"
+        );
+    }
+}
+
+/// Git accepts a branch that is checked out when it replaces a missing
+/// worktree, and moving it would change what the other one shows.
+#[test]
+#[cfg(feature = "ui")]
+fn replacing_a_missing_worktree_never_moves_a_branch_checked_out_meanwhile() {
+    if isolated_fixture_case(concat!(
+        module_path!(),
+        "::replacing_a_missing_worktree_never_moves_a_branch_checked_out_meanwhile"
+    )) {
+        return;
+    }
+    let fixture = Fixture::new(false);
+    let (mut request, _, store) = creation_request(&fixture, true);
+    let root = fixture.root.clone();
+    run_git(&root, &["branch", "reviewed", fixture.original.as_str()]);
+    let destination = request.destination.to_str().unwrap().to_owned();
+    run_git(&root, &["worktree", "add", &destination, "reviewed"]);
+    fs::remove_dir_all(&request.destination).unwrap();
+    request.replaces_missing = true;
+    let head = fixture.advance(|producer| fs::write(producer.join("file"), "pushed\n").unwrap());
+    let elsewhere = fixture.temporary.path().join("elsewhere");
+    let (scope, theirs, mut changed) = (root.clone(), elsewhere.clone(), false);
+    fixture.intercept(move |command| {
+        if !changed && command.arguments.iter().any(|argument| argument == "add") {
+            changed = true;
+            run_git(&scope, &["worktree", "prune"]);
+            run_git(
+                &scope,
+                &["worktree", "add", theirs.to_str().unwrap(), "reviewed"],
+            );
+        }
+    });
+    let report = create_reviewed(&fixture, &request, &reviewed_head(&head, true), &store);
+    assert_eq!(
+        report.state,
+        WorktreeOperationState::NotCreated,
+        "{report:?}"
+    );
+    assert!(
+        report.detail.contains(elsewhere.to_str().unwrap()),
+        "{}",
+        report.detail
+    );
+    assert!(!request.destination.exists());
+    assert_eq!(
+        git_text(&root, &["rev-parse", "refs/heads/reviewed"]),
+        fixture.original.as_str()
+    );
+    assert_eq!(git_text(&elsewhere, &["status", "--porcelain"]), "");
+}
+
+/// A checkout whose app is gone when it comes to run Git's `gate`, and what
+/// the next one starts from.
+#[cfg(feature = "ui")]
+fn interrupted_checkout(gate: &'static str) -> (Fixture, CreateWorktreeRequest, Oid, StateStore) {
+    interrupted_update(gate, |producer| {
+        fs::write(producer.join("added"), "pushed too\n").unwrap();
+    })
+}
+
+/// The same for a pull request that also makes the changes of `update`.
+#[cfg(feature = "ui")]
+fn interrupted_update(
+    gate: &'static str,
+    update: impl FnOnce(&Path),
+) -> (Fixture, CreateWorktreeRequest, Oid, StateStore) {
+    let mut fixture = Fixture::new(false);
+    fs::create_dir(fixture.root.join("folder")).unwrap();
+    fs::write(fixture.root.join("folder/old"), "old\n").unwrap();
+    run_git(&fixture.root, &["add", "folder"]);
+    run_git(&fixture.root, &["commit", "-qm", "folder"]);
+    run_git(&fixture.root, &["push", "origin", "feature"]);
+    fixture.original = Oid::parse_object(git_text(&fixture.root, &["rev-parse", "HEAD"])).unwrap();
+    let (request, _, store) = creation_request(&fixture, true);
+    run_git(
+        &fixture.root,
+        &["branch", "reviewed", fixture.original.as_str()],
+    );
+    let head = fixture.advance(|producer| {
+        fs::write(producer.join("file"), "pushed\n").unwrap();
+        update(producer);
+    });
+    fixture.intercept(move |command| {
+        assert!(
+            !command.arguments.iter().any(|argument| argument == gate),
+            "the app is gone"
+        );
+    });
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        create_reviewed(&fixture, &request, &reviewed_head(&head, true), &store)
+    }))
+    .unwrap_err();
+    fixture.executor = Arc::new(NativeExecutor::default());
+    fixture.service = RepositoryService::new("git", fixture.executor.clone());
+    (fixture, request, head, store)
+}
+
+/// Makes the creation look as it does once the computer has restarted, on a
+/// filesystem that then gets another device number.
+#[cfg(feature = "ui")]
+fn restart(fixture: &Fixture, request: &CreateWorktreeRequest, store: &StateStore) {
+    let lease = fixture.root.join(format!(
+        ".git/cagents-operation-{}.lease",
+        request.operation_id
+    ));
+    let boot = crate::model::current_boot_id().unwrap();
+    assert_eq!(fs::read_to_string(&lease).unwrap(), format!("{boot}\n"));
+    fs::write(&lease, "an earlier boot\n").unwrap();
+    let operation = store
+        .journaled_worktree_operation(request.operation_id)
+        .unwrap()
+        .unwrap();
+    let mut payload = operation.payload.clone();
+    let device = payload["lease_identity"][0].as_u64().unwrap();
+    payload["lease_identity"][0] = (device + 1).into();
+    store
+        .update_operation(operation.id, &operation.payload, &payload, operation.status)
+        .unwrap();
+}
+
+#[cfg(feature = "ui")]
+fn release_interrupted(fixture: &Fixture, store: &StateStore) -> Option<String> {
+    fixture
+        .service
+        .release_interrupted_pr_creations(
+            store,
+            &fixture.root,
+            &GitHubRepoKey::new("fixture.invalid", None, "owner", "repo").unwrap(),
+            "feature",
+            &CancellationToken::new(),
+        )
+        .unwrap()
+}
+
+#[test]
+#[cfg(feature = "ui")]
+fn a_pr_checkout_interrupted_before_its_worktree_can_be_repeated() {
+    if isolated_fixture_case(concat!(
+        module_path!(),
+        "::a_pr_checkout_interrupted_before_its_worktree_can_be_repeated"
+    )) {
+        return;
+    }
+    for (gate, restarted) in [("fetch", true), ("add", false), ("add", true)] {
+        let (fixture, mut request, head, store) = interrupted_checkout(gate);
+        if restarted {
+            restart(&fixture, &request, &store);
+        }
+        request.operation_id = OperationId::new();
+        let consent = reviewed_head(&head, true);
+        let report = create_reviewed(&fixture, &request, &consent, &store);
+        assert_eq!(report.state, WorktreeOperationState::LeaseConflict);
+
+        assert_eq!(release_interrupted(&fixture, &store), None);
+        let report = create_reviewed(&fixture, &request, &consent, &store);
+        assert_eq!(report.state, WorktreeOperationState::Created, "{report:?}");
+        assert_eq!(
+            git_text(&request.destination, &["rev-parse", "HEAD"]),
+            head.as_str()
+        );
+    }
+}
+
+#[test]
+#[cfg(feature = "ui")]
+fn a_folder_that_an_interrupted_pr_checkout_never_made_is_not_in_its_way() {
+    if isolated_fixture_case(concat!(
+        module_path!(),
+        "::a_folder_that_an_interrupted_pr_checkout_never_made_is_not_in_its_way"
+    )) {
+        return;
+    }
+    let (fixture, request, _, store) = interrupted_checkout("fetch");
+    fs::create_dir_all(&request.destination).unwrap();
+    fs::write(request.destination.join("notes"), "theirs\n").unwrap();
+    assert_eq!(release_interrupted(&fixture, &store), None);
+    let operation = store
+        .journaled_worktree_operation(request.operation_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(operation.status, PendingOperationStatus::RolledBack);
+    assert!(request.destination.join("notes").exists());
+}
+
+#[test]
+#[cfg(feature = "ui")]
+fn a_pr_checkout_interrupted_before_its_branch_moved_can_be_opened() {
+    if isolated_fixture_case(concat!(
+        module_path!(),
+        "::a_pr_checkout_interrupted_before_its_branch_moved_can_be_opened"
+    )) {
+        return;
+    }
+    let (fixture, request, head, store) = interrupted_checkout("merge");
+    restart(&fixture, &request, &store);
+    let existing = ExistingPrCheckoutRequest {
+        worktree: request.destination.clone(),
+        branch: request.branch.clone(),
+        ..fixture.request(head.clone())
+    };
+    let refused = fixture
+        .service
+        .prepare_existing_pr_checkout(&existing, &CancellationToken::new())
+        .unwrap_err()
+        .to_string();
+    assert!(refused.contains("is locked"), "{refused}");
+
+    assert_eq!(release_interrupted(&fixture, &store), None);
+    fixture.apply(&fixture.prepare(&existing)).unwrap();
+    assert_eq!(
+        git_text(&request.destination, &["rev-parse", "HEAD"]),
+        head.as_str()
+    );
+    assert_eq!(
+        fs::read(request.destination.join("file")).unwrap(),
+        b"pushed\n"
+    );
+
+    // The branch and folder are free for another creation once it is deleted.
+    let destination = request.destination.to_str().unwrap();
+    run_git(&fixture.root, &["worktree", "remove", destination]);
+    let mut again = request.clone();
+    again.operation_id = OperationId::new();
+    let report = create_reviewed(&fixture, &again, &reviewed_head(&head, true), &store);
+    assert_eq!(report.state, WorktreeOperationState::Created, "{report:?}");
+}
+
+/// Git that is told to stop removes its lock on the index, but not the files
+/// it has already written.
+#[test]
+#[cfg(feature = "ui")]
+fn a_pr_checkout_interrupted_while_its_branch_moved_is_finished() {
+    if isolated_fixture_case(concat!(
+        module_path!(),
+        "::a_pr_checkout_interrupted_while_its_branch_moved_is_finished"
+    )) {
+        return;
+    }
+    for cut_short in [false, true] {
+        let (fixture, request, head, store) = interrupted_checkout("merge");
+        let destination = &request.destination;
+        let written = if cut_short { "pus" } else { "pushed\n" };
+        fs::write(destination.join("file"), written).unwrap();
+        fs::write(destination.join("notes"), "theirs\n").unwrap();
+        if cut_short {
+            let kept = release_interrupted(&fixture, &store).unwrap();
+            assert!(kept.contains(destination.to_str().unwrap()), "{kept}");
+            assert!(kept.contains(": file."), "{kept}");
+            assert_eq!(fs::read(destination.join("file")).unwrap(), b"pus");
+            assert_eq!(
+                git_text(destination, &["rev-parse", "HEAD"]),
+                fixture.original.as_str()
+            );
+            let elsewhere = fixture.temporary.path().join("moved");
+            fs::rename(destination.join("file"), elsewhere).unwrap();
+        }
+        // Another window looks at the creation while Git runs.
+        let store = Arc::new(store);
+        let (theirs, id) = (Arc::clone(&store), request.operation_id);
+        fixture.intercept(move |command| {
+            if command.arguments.iter().any(|argument| argument == "merge") {
+                let operation = theirs.journaled_worktree_operation(id).unwrap().unwrap();
+                let mut payload = operation.payload.clone();
+                payload["detail"] = "It still runs".into();
+                theirs
+                    .update_operation(
+                        id,
+                        &operation.payload,
+                        &payload,
+                        PendingOperationStatus::NeedsReconciliation,
+                    )
+                    .unwrap();
+            }
+        });
+        assert_eq!(release_interrupted(&fixture, &store), None);
+        assert_eq!(
+            store
+                .journaled_worktree_operation(id)
+                .unwrap()
+                .unwrap()
+                .status,
+            PendingOperationStatus::RolledBack
+        );
+        assert_eq!(
+            git_text(destination, &["rev-parse", "reviewed"]),
+            head.as_str()
+        );
+        assert_eq!(fs::read(destination.join("file")).unwrap(), b"pushed\n");
+        assert_eq!(
+            fs::read(destination.join("added")).unwrap(),
+            b"pushed too\n"
+        );
+        assert_eq!(
+            git_text(destination, &["status", "--porcelain"]),
+            "?? notes"
+        );
+    }
+}
+
+/// Git replaces ignored files without a word unless it is told not to.
+#[test]
+#[cfg(feature = "ui")]
+fn finishing_a_pr_checkout_never_replaces_ignored_files() {
+    if isolated_fixture_case(concat!(
+        module_path!(),
+        "::finishing_a_pr_checkout_never_replaces_ignored_files"
+    )) {
+        return;
+    }
+    for (theirs, blocked, folder_replaced) in [
+        ("secret", "secret", false),
+        ("folder/secret", "folder", true),
+    ] {
+        let (fixture, request, head, store) = interrupted_update("merge", |producer| {
+            if folder_replaced {
+                fs::remove_dir_all(producer.join("folder")).unwrap();
+                fs::write(producer.join("folder"), "a file now\n").unwrap();
+            } else {
+                fs::create_dir(producer.join("secret")).unwrap();
+                fs::write(producer.join("secret/added"), "pushed too\n").unwrap();
+                run_git(producer, &["add", "--force", "secret/added"]);
+            }
+        });
+        let destination = &request.destination;
+        fs::write(destination.join("file"), "pushed\n").unwrap();
+        fs::write(destination.join(theirs), "theirs\n").unwrap();
+
+        let kept = release_interrupted(&fixture, &store).unwrap();
+        assert!(kept.contains(&format!("in: {blocked}.")), "{kept}");
+        assert_eq!(fs::read(destination.join(theirs)).unwrap(), b"theirs\n");
+        assert_eq!(
+            git_text(destination, &["rev-parse", "HEAD"]),
+            fixture.original.as_str()
+        );
+
+        let elsewhere = fixture.temporary.path().join("moved");
+        fs::rename(destination.join(theirs), elsewhere).unwrap();
+        assert_eq!(release_interrupted(&fixture, &store), None);
+        assert_eq!(git_text(destination, &["rev-parse", "HEAD"]), head.as_str());
+        assert_eq!(git_text(destination, &["status", "--porcelain"]), "");
+    }
+}
+
+#[test]
+#[cfg(feature = "ui")]
+fn an_interrupted_pr_checkout_whose_folder_is_gone_says_so() {
+    if isolated_fixture_case(concat!(
+        module_path!(),
+        "::an_interrupted_pr_checkout_whose_folder_is_gone_says_so"
+    )) {
+        return;
+    }
+    let (fixture, request, _, store) = interrupted_checkout("merge");
+    fs::remove_dir_all(&request.destination).unwrap();
+    let kept = release_interrupted(&fixture, &store).unwrap();
+    assert!(kept.contains("is gone"), "{kept}");
+}
+
+/// What a person, a hook or a stopped Git left stays, and so does the lock
+/// while any of it could be half of the update.
+#[test]
+#[cfg(feature = "ui")]
+fn an_interrupted_pr_checkout_keeps_everything_in_its_folder() {
+    if isolated_fixture_case(concat!(
+        module_path!(),
+        "::an_interrupted_pr_checkout_keeps_everything_in_its_folder"
+    )) {
+        return;
+    }
+    for case in [
+        "their work",
+        "running",
+        "unfinished",
+        "somebody else's lock",
+    ] {
+        let (fixture, request, _, store) = interrupted_checkout("merge");
+        let destination = &request.destination;
+        fs::write(destination.join("file"), "their edit\n").unwrap();
+        fs::write(destination.join("notes"), "theirs\n").unwrap();
+        let admin = PathBuf::from(git_text(
+            destination,
+            &["rev-parse", "--path-format=absolute", "--git-dir"],
+        ));
+        let mut running = None;
+        match case {
+            "running" => {
+                let lease = fixture.root.join(format!(
+                    ".git/cagents-operation-{}.lease",
+                    request.operation_id
+                ));
+                let lease = open_worktree_lease(&lease, false).unwrap();
+                running = Some(lock_worktree_lease(lease, Duration::ZERO).unwrap());
+            }
+            "unfinished" => fs::rename(admin.join("index"), admin.join("index.lock")).unwrap(),
+            "somebody else's lock" => fs::write(admin.join("locked"), "mine\n").unwrap(),
+            _ => {}
+        }
+        let kept = release_interrupted(&fixture, &store);
+        drop(running);
+        let place = destination.to_str().unwrap();
+        match case {
+            "their work" | "running" | "unfinished" => {
+                let kept = kept.unwrap();
+                assert!(kept.contains(place), "{case}: {kept}");
+            }
+            _ => assert_eq!(kept, None, "{case}"),
+        }
+        assert!(admin.join("locked").exists(), "{case}");
+        assert_eq!(
+            fs::read(destination.join("file")).unwrap(),
+            b"their edit\n",
+            "{case}"
+        );
+        assert_eq!(
+            fs::read(destination.join("notes")).unwrap(),
+            b"theirs\n",
+            "{case}"
+        );
+        assert_eq!(
+            git_text(&fixture.root, &["rev-parse", "refs/heads/reviewed"]),
+            fixture.original.as_str(),
+            "{case}"
+        );
+    }
 }
 
 #[test]
