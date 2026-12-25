@@ -1003,7 +1003,7 @@ fn a_row_says_that_its_agent_stopped_or_has_no_usage_left() {
 #[test]
 fn a_row_says_what_became_of_the_problems_sent_back_to_its_agent() {
     use crate::{
-        candidates::steward::{ItemRef, Queue, State as Stage},
+        candidates::steward::{Queue, State as Stage},
         steward_ui::test_support::entry,
         work::holders::{SendBack, SentBack},
     };
