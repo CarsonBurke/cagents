@@ -37,6 +37,102 @@ async fn discussion_load_reports_the_redacted_github_error_detail() {
     );
 }
 
+/// GitHub says nothing changed since the discussion that couldn't be read, so
+/// only what is owed brings it.
+#[test]
+fn a_discussion_that_was_not_read_is_read_with_the_next_refresh() {
+    let mut state = ready();
+    let refresh = |state: &mut State| {
+        let mut next = loaded(vec![entry("file.rs", ChangeKind::Modified)], vec![]);
+        next.discussion_stamp = Some("same".into());
+        drop(state.update_inner(super::super::Action::Loaded {
+            generation: state.generation,
+            load: state.load_generation,
+            result: Ok(Arc::new(next)),
+        }));
+        std::mem::take(&mut state.discussion.loading)
+    };
+    assert!(refresh(&mut state));
+    read_discussion(&mut state, pending_comment());
+    assert!(!refresh(&mut state), "nothing changed");
+
+    state.force_conversation = true;
+    assert!(refresh(&mut state));
+    drop(state.update_discussion(Action::Loaded {
+        generation: state.generation,
+        load: state.load_generation,
+        result: Err("The connection was lost.".into()),
+    }));
+    assert!(state.notice.is_some());
+    assert!(refresh(&mut state), "it is owed");
+    read_discussion(&mut state, pending_comment());
+    assert!(!refresh(&mut state));
+}
+
+/// A comment just added isn't among the pending ones until they are read
+/// again, so a review waits for them rather than being refused.
+#[test]
+fn submitting_waits_for_the_pending_comments_to_be_read() {
+    let says = |state: &State, text: &str| {
+        crate::pull_request_review::tests::element_texts(state.review_popup_for_test())
+            .iter()
+            .any(|shown| shown == text)
+    };
+    const READING: &str = "Reading your pending comments…";
+    let mut state = ready();
+    drop(state.update_discussion(Action::ToggleReview));
+    drop(state.update_discussion(Action::Event(ReviewEvent::Approve)));
+    state.refreshing = true;
+    assert!(
+        !says(&state, READING),
+        "an ordinary refresh holds nothing up"
+    );
+    state.refreshing = false;
+
+    drop(state.update_discussion(Action::Begin(anchor())));
+    write_draft(&mut state, "Rename this");
+    drop(state.update_discussion(Action::Save));
+    drop(state.update_discussion(Action::Finished {
+        generation: state.generation,
+        outcome: Outcome::Applied,
+    }));
+    assert!(state.refreshing);
+    assert!(says(&state, READING));
+    drop(state.update_discussion(Action::PrepareSubmit));
+    assert!(state.discussion.confirmation.is_none());
+
+    let mut next = loaded(vec![entry("file.rs", ChangeKind::Modified)], vec![]);
+    next.context.pending = Some(crate::github::PendingReview {
+        id: "REVIEW".into(),
+        comment_count: 1,
+        commit_oid: Some(next.context.head_oid.clone()),
+    });
+    drop(state.update_inner(super::super::Action::Loaded {
+        generation: state.generation,
+        load: state.load_generation,
+        result: Ok(Arc::new(next)),
+    }));
+    assert!(state.discussion.loading);
+    assert!(says(&state, READING));
+
+    // One that can't be read says so where the review is submitted.
+    drop(state.update_discussion(Action::Loaded {
+        generation: state.generation,
+        load: state.load_generation,
+        result: Err("The connection was lost.".into()),
+    }));
+    state.notice = None;
+    drop(state.update_discussion(Action::PrepareSubmit));
+    assert!(state.discussion.submit_error.is_some());
+    assert_eq!(state.notice, None);
+    assert!(says(&state, READING), "it is read again");
+
+    read_discussion(&mut state, pending_comment());
+    assert!(!says(&state, READING));
+    drop(state.update_discussion(Action::PrepareSubmit));
+    assert!(state.discussion.confirmation.is_some());
+}
+
 fn anchor() -> Anchor {
     Anchor {
         path: "file.rs".into(),
@@ -606,7 +702,7 @@ fn successful_latest_cache_write_allows_saved_drafts_to_survive_restart() {
         generation: state.generation,
         order: 4,
         draft_version: None,
-        result: Ok(()),
+        result: Ok(true),
     }));
     assert!(state.restart_blocker().is_none());
 }
@@ -636,7 +732,7 @@ fn failed_or_conflicted_cache_write_keeps_the_local_draft_and_restart_fence() {
     // reason stays in view and a refused press points at it.
     let blocked = state.restart_blocker().unwrap();
     assert!(blocked.contains("The reason"), "{blocked}");
-    assert!(blocked.contains("press Show review files"), "{blocked}");
+    assert!(blocked.contains("Retry saving draft"), "{blocked}");
     let said = |state: &State| {
         super::super::tests::element_texts(state.notice(false))
             .into_iter()
@@ -646,6 +742,11 @@ fn failed_or_conflicted_cache_write_keeps_the_local_draft_and_restart_fence() {
     assert_eq!(
         said(&state),
         ["Your review draft couldn't be saved. Draft changed in another window"]
+    );
+    assert!(
+        super::super::tests::element_texts(state.notice(false))
+            .iter()
+            .any(|text| text == "Retry saving draft")
     );
     drop(state.update(super::super::Action::Open(target(2))));
     assert_eq!(state.refused(2), Some(blocked));
@@ -677,7 +778,7 @@ fn failed_or_conflicted_cache_write_keeps_the_local_draft_and_restart_fence() {
         generation: state.generation,
         order: 5,
         draft_version: Some("newer-version".into()),
-        result: Ok(()),
+        result: Ok(true),
     }));
     assert_eq!(state.refused(2), None);
     assert!(said(&state).is_empty());
@@ -1174,11 +1275,6 @@ fn the_composer_opens_the_discard_confirmation_in_the_review_popover() {
         &state.discussion.discard_confirmation,
         Some((_, review)) if review == "REVIEW_old"
     ));
-    drop(state.update_discussion(Action::PrepareSubmit));
-    assert!(
-        state.discussion.confirmation.is_none() && state.discussion.submit_error.is_some(),
-        "an old-head review is discarded, not submitted"
-    );
     drop(state.update_discussion(Action::ConfirmDiscard));
     assert!(state.discussion.busy);
     drop(state.update_discussion(Action::Finished {
@@ -1187,6 +1283,40 @@ fn the_composer_opens_the_discard_confirmation_in_the_review_popover() {
     }));
     assert_eq!(state.notice.as_deref(), Some("Pending review discarded."));
     assert!(!state.discussion.review_open, "back to the composer");
+}
+
+/// A push leaves a pending review on the commit it was written on, where it
+/// can still be submitted, and the question says what it covers.
+#[test]
+fn a_review_of_an_older_head_can_be_submitted() {
+    let mut state = ready();
+    with_old_head_review(&mut state);
+    let mut conversation = pending_comment();
+    conversation.threads[0].outdated = true;
+    read_discussion(&mut state, conversation);
+    drop(state.update_discussion(Action::ToggleReview));
+    let says = |state: &State, words: &str| {
+        crate::pull_request_review::tests::element_texts(state.review_popup_for_test())
+            .iter()
+            .any(|text| text.contains(words) && text.contains("doesn’t cover the commits"))
+    };
+    assert!(says(&state, "1 comment on commit 0000000."));
+    drop(state.update_discussion(Action::PrepareSubmit));
+    let (_, request, comments) = state.discussion.confirmation.as_ref().unwrap();
+    assert_eq!(request.commit_oid, "0".repeat(40));
+    assert_eq!(comments.len(), 1);
+    assert!(says(&state, "at commit 0000000 with 1 pending comment."));
+
+    drop(state.update_discussion(Action::ConfirmSubmit));
+    drop(state.update_discussion(Action::Finished {
+        generation: state.generation,
+        outcome: Outcome::Declined("Review is outdated.".into()),
+    }));
+    assert_eq!(
+        state.discussion.submit_error.as_deref(),
+        Some("GitHub didn’t accept the review. Review is outdated.")
+    );
+    assert_eq!(state.pending_count(), 1);
 }
 
 /// Escape or Cancel closes the review popover back on Review, the
@@ -1280,14 +1410,9 @@ fn submission_requires_the_open_draft_to_be_saved_or_cancelled() {
     assert!(state.notice.as_deref().unwrap().contains("Save or cancel"));
 }
 
-/// A draft comment's Edit and Delete are icons in its card that say,
-/// while disabled, why: GitHub's own refusal, or the review write that
-/// has to finish first.
-#[test]
-fn a_draft_comments_disabled_actions_say_why() {
+/// One pending comment of the viewer's, "Rename this", on line 7 of `file.rs`.
+fn pending_comment() -> PullRequestConversation {
     use crate::github::{PullRequestComment, RemoteValue};
-    use cosmic::iced::advanced::{Layout, layout, mouse, widget::Tree};
-    let mut state = ready();
     let comment = PullRequestComment {
         id: Some("comment".into()),
         author: None,
@@ -1301,7 +1426,7 @@ fn a_draft_comments_disabled_actions_say_why() {
         viewer_can_delete: true,
         comment_state: Some(RemoteValue("PENDING".into())),
     };
-    let conversation = PullRequestConversation {
+    PullRequestConversation {
         threads: vec![PullRequestReviewThread {
             id: "thread".into(),
             path: "file.rs".into(),
@@ -1318,12 +1443,436 @@ fn a_draft_comments_disabled_actions_say_why() {
             truncated: false,
         }],
         ..Default::default()
-    };
+    }
+}
+
+fn read_discussion(state: &mut State, conversation: PullRequestConversation) {
     drop(state.update_discussion(Action::Loaded {
         generation: state.generation,
         load: state.load_generation,
         result: Ok(Arc::new(conversation)),
     }));
+}
+
+fn write_draft(state: &mut State, text: &str) {
+    drop(
+        state.update_discussion(Action::Composer(text_editor::Action::Edit(
+            text_editor::Edit::Paste(Arc::new(text.into())),
+        ))),
+    );
+}
+
+fn draft(state: &State) -> Option<(Destination, String)> {
+    (state.discussion.composer.as_ref())
+        .map(|composer| (composer.destination.clone(), composer.content.text()))
+}
+
+fn offers_undo(state: &State) -> bool {
+    crate::pull_request_review::tests::element_texts(state.notice(false))
+        .iter()
+        .any(|text| text == "Undo")
+}
+
+/// Only words the reader can still send or cancel hold them at a file. Those
+/// GitHub has, or may have, stay with the file while the reader goes on.
+#[test]
+fn a_comment_being_sent_does_not_hold_the_reader() {
+    let mut state = ready();
+    let path = Path::new("file.rs");
+    drop(state.update_discussion(Action::Begin(anchor())));
+    assert_eq!(state.written_on(Some(path)), None, "nothing is written");
+    write_draft(&mut state, "Rename this");
+    assert_eq!(state.written_on(Some(path)), Some("file.rs"));
+    assert_eq!(state.written_on(Some(Path::new("other.rs"))), None);
+
+    state.discussion.busy = true;
+    assert_eq!(
+        state.written_on(Some(path)),
+        Some("file.rs"),
+        "something else is being sent"
+    );
+    state.discussion.sent = Some(cache::Sent::Composer);
+    assert_eq!(state.written_on(Some(path)), None);
+    state.discussion.busy = false;
+    state.discussion.unknown = Some("The connection was lost.".into());
+    assert_eq!(state.written_on(Some(path)), None);
+    state.close_unwritten_comment();
+    assert_eq!(state.draft_path(), Some("file.rs"));
+
+    state.discussion.unknown = None;
+    assert_eq!(
+        state.written_on(Some(path)),
+        Some("file.rs"),
+        "GitHub refused it"
+    );
+}
+
+#[test]
+fn a_cancelled_comment_can_be_taken_up_again() {
+    let mut state = ready();
+    drop(state.update_discussion(Action::Begin(anchor())));
+    drop(state.update_discussion(Action::Cancel));
+    assert!(!offers_undo(&state), "nothing was written");
+
+    drop(state.update_discussion(Action::Begin(anchor())));
+    write_draft(&mut state, "Why twice?");
+    drop(state.update_discussion(Action::Cancel));
+    assert_eq!(draft(&state), None);
+    assert!(offers_undo(&state));
+
+    // What is being written isn't replaced, and an empty one loses nothing.
+    drop(state.update_discussion(Action::BeginFile("file.rs".into())));
+    write_draft(&mut state, "Another");
+    drop(state.update_discussion(Action::Undo));
+    assert_eq!(draft(&state).unwrap().1, "Another");
+    drop(state.update_discussion(Action::Composer(text_editor::Action::SelectAll)));
+    drop(
+        state.update_discussion(Action::Composer(text_editor::Action::Edit(
+            text_editor::Edit::Delete,
+        ))),
+    );
+    drop(state.update_discussion(Action::Cancel));
+    state.discussion.drafts_saved = true;
+    drop(state.update_discussion(Action::Undo));
+    assert_eq!(
+        draft(&state),
+        Some((Destination::Line(anchor()), "Why twice?".into()))
+    );
+    assert!(state.drafts_need_save());
+    assert!(!offers_undo(&state));
+
+    drop(state.update_discussion(Action::Cancel));
+    drop(state.update_discussion(Action::Forget));
+    assert!(!offers_undo(&state));
+}
+
+/// Cancelling or deleting one comment leaves those before it to be taken up
+/// again, and none takes the place of one GitHub hasn't answered for.
+#[test]
+fn every_cancelled_comment_can_be_taken_up_again() {
+    let mut state = ready();
+    for text in ["First", "Second"] {
+        drop(state.update_discussion(Action::Begin(anchor())));
+        write_draft(&mut state, text);
+        drop(state.update_discussion(Action::Cancel));
+    }
+    state.discussion.unknown = Some("The connection was lost.".into());
+    drop(state.update_discussion(Action::Undo));
+    assert_eq!(draft(&state), None);
+    state.discussion.unknown = None;
+    drop(state.update_discussion(Action::Undo));
+    assert_eq!(draft(&state).unwrap().1, "Second");
+    state.discussion.composer = None;
+    drop(state.update_discussion(Action::Undo));
+    assert_eq!(draft(&state).unwrap().1, "First");
+}
+
+/// The offer says what it brings back, and letting go of it leads to the one
+/// before.
+#[test]
+fn undo_says_what_it_brings_back() {
+    let mut state = ready();
+    read_discussion(&mut state, pending_comment());
+    let offer = |state: &State| {
+        crate::pull_request_review::tests::element_texts(state.notice(false))
+            .into_iter()
+            .find(|text| text.contains('“'))
+    };
+    for (action, text) in [
+        (Action::Begin(anchor()), "Why  twice?"),
+        (Action::Reply("thread".into()), "Agreed"),
+        (Action::Edit("comment".into()), "!".repeat(60).as_str()),
+    ] {
+        drop(state.update_discussion(action));
+        write_draft(&mut state, text);
+        drop(state.update_discussion(Action::Cancel));
+    }
+    let edited = format!("Edit discarded: “Rename this{}…”", "!".repeat(29));
+    for said in [
+        edited.as_str(),
+        "Reply discarded: “Agreed”",
+        "Comment discarded: “Why twice?”",
+    ] {
+        assert_eq!(offer(&state).as_deref(), Some(said));
+        drop(state.update_discussion(Action::Forget));
+    }
+    assert_eq!(offer(&state), None);
+
+    drop(state.update_discussion(Action::Delete("comment".into())));
+    drop(state.update_discussion(Action::Finished {
+        generation: state.generation,
+        outcome: Outcome::Applied,
+    }));
+    assert_eq!(
+        offer(&state).as_deref(),
+        Some("Comment deleted: “Rename this”")
+    );
+}
+
+/// A reply or an edit whose thread is gone comes back as a comment on its
+/// line, which the diff goes to.
+#[test]
+fn a_cancelled_reply_to_a_thread_that_is_gone_comes_back_on_its_line() {
+    for action in [
+        Action::Reply("thread".into()),
+        Action::Edit("comment".into()),
+    ] {
+        for gone in [false, true] {
+            let mut state = ready();
+            read_discussion(&mut state, pending_comment());
+            drop(state.update_discussion(action.clone()));
+            write_draft(&mut state, "Agreed");
+            let open = draft(&state).unwrap();
+            drop(state.update_discussion(Action::Cancel));
+            if gone {
+                read_discussion(&mut state, PullRequestConversation::default());
+            }
+            drop(state.take_effects());
+            drop(state.update_discussion(Action::Undo));
+            let (destination, text) = draft(&state).unwrap();
+            assert_eq!(text, open.1);
+            if gone {
+                let line = Anchor {
+                    start_line: 7,
+                    ..anchor()
+                };
+                assert_eq!(destination, Destination::Line(line));
+            } else {
+                assert_eq!(destination, open.0);
+            }
+            assert_eq!(state.take_effects(), [Effect::RevealLineDiscussion(7)]);
+        }
+    }
+}
+
+/// What another window saved over may have been sent from there.
+#[tokio::test]
+async fn a_cancelled_copy_of_another_windows_draft_is_not_offered_back() {
+    let directory = tempfile::tempdir().unwrap();
+    let store: Arc<dyn cache::Store> =
+        Arc::new(cache::JsonStore::new(directory.path().join("cache")));
+    let save = async |state: &mut State| {
+        state.cache_dirty = true;
+        let task = state.persist_cache();
+        for action in reanchor_receipt_tests::outputs(task).await {
+            drop(state.update_inner(action));
+        }
+    };
+    for (elsewhere, answered, rewritten) in [
+        (false, true, false),
+        (true, true, false),
+        (true, false, false),
+        (true, true, true),
+    ] {
+        let mut state = ready();
+        state.cache = Some(store.clone());
+        drop(state.update_discussion(Action::Begin(anchor())));
+        write_draft(&mut state, "Why twice?");
+        state.cache_dirty = true;
+        let task = state.persist_cache();
+        let mut answers = reanchor_receipt_tests::outputs(task).await;
+        let Some(super::super::Action::CacheSaved { draft_version, .. }) = answers.last() else {
+            panic!("a save's answer: {answers:?}");
+        };
+        let version = draft_version.clone();
+        if answered {
+            drop(state.update_inner(answers.remove(0)));
+        }
+        let mut other = ready();
+        other.cache = Some(store.clone());
+        if elsewhere {
+            other.discussion.cache_version = version;
+            other.discussion.drafts_saved = false;
+            save(&mut other).await;
+        }
+        if rewritten {
+            write_draft(&mut state, " Once will do.");
+        }
+        drop(state.update_discussion(Action::Cancel));
+        assert!(offers_undo(&state));
+        save(&mut state).await;
+        assert_eq!(offers_undo(&state), !elsewhere || rewritten);
+    }
+}
+
+/// Once its removal is saved, what was cancelled here is only here, whatever
+/// another window posts of its own.
+#[tokio::test]
+async fn a_cancelled_comment_can_be_taken_up_after_another_window_posted_its_own() {
+    let directory = tempfile::tempdir().unwrap();
+    let store: Arc<dyn cache::Store> =
+        Arc::new(cache::JsonStore::new(directory.path().join("cache")));
+    let save = async |state: &mut State| {
+        state.cache_dirty = true;
+        let task = state.persist_cache();
+        for action in reanchor_receipt_tests::outputs(task).await {
+            drop(state.update_inner(action));
+        }
+        assert_eq!(state.cache_save_error, None);
+    };
+    let mut state = ready();
+    state.cache = Some(store.clone());
+    drop(state.update_discussion(Action::Begin(anchor())));
+    write_draft(&mut state, "Why twice?");
+    save(&mut state).await;
+    drop(state.update_discussion(Action::Cancel));
+    save(&mut state).await;
+
+    // Saved, then cleared as it is once it is posted.
+    let mut other = ready();
+    other.cache = Some(store);
+    other.discussion.comment = text_editor::Content::with_text("Reads well.");
+    other.discussion.drafts_saved = false;
+    save(&mut other).await;
+    other.discussion.comment = text_editor::Content::new();
+    other.discussion.drafts_saved = false;
+    save(&mut other).await;
+
+    drop(state.update_discussion(Action::Undo));
+    save(&mut state).await;
+    assert!(!state.drafts_need_save());
+    drop(state.update_discussion(Action::Cancel));
+    save(&mut state).await;
+    assert!(offers_undo(&state));
+}
+
+/// What a kept save left out is only here, even when that save held other
+/// text that another window went on to send.
+#[tokio::test]
+async fn a_cancelled_comment_outlives_the_text_saved_after_it() {
+    let directory = tempfile::tempdir().unwrap();
+    let store: Arc<dyn cache::Store> =
+        Arc::new(cache::JsonStore::new(directory.path().join("cache")));
+    let save = async |state: &mut State| {
+        state.cache_dirty = true;
+        state.discussion.drafts_saved = false;
+        let task = state.persist_cache();
+        for action in reanchor_receipt_tests::outputs(task).await {
+            drop(state.update_inner(action));
+        }
+        assert_eq!(state.cache_save_error, None);
+    };
+    let mut state = ready();
+    state.cache = Some(store.clone());
+    state.discussion.comment = text_editor::Content::with_text("Reads well.");
+    drop(state.update_discussion(Action::Begin(anchor())));
+    write_draft(&mut state, "Why twice?");
+    save(&mut state).await;
+    drop(state.update_discussion(Action::Cancel));
+    save(&mut state).await;
+
+    let mut other = ready();
+    other.cache = Some(store);
+    other.discussion.cache_version = state.discussion.cache_version.clone();
+    save(&mut other).await;
+
+    state.discussion.comment = text_editor::Content::new();
+    save(&mut state).await;
+    assert!(offers_undo(&state));
+}
+
+/// The answer to an earlier save says nothing about what was cancelled since,
+/// and still tells which version another window may have taken it from.
+#[test]
+fn a_late_answer_leaves_what_was_cancelled_since() {
+    let mut state = ready();
+    drop(state.update_discussion(Action::Begin(anchor())));
+    write_draft(&mut state, "Why twice?");
+    state.drafts_saving("first".into());
+    state.drafts_saving("second".into());
+    state.draft_version_saved("first", true);
+    state.drafts_not_saved("second");
+    drop(state.update_discussion(Action::Cancel));
+    let basis = |state: &State| state.discussion.cancelled[0].basis.clone();
+    assert_eq!(basis(&state).as_deref(), Some("first"));
+
+    state.drafts_saving("third".into());
+    state.draft_version_saved("first", true);
+    assert_eq!(basis(&state).as_deref(), Some("first"));
+    state.draft_version_saved("third", true);
+    assert_eq!(basis(&state), None);
+}
+
+#[test]
+fn a_cancelled_edit_is_kept_only_when_it_changed_something() {
+    let mut state = ready();
+    read_discussion(&mut state, pending_comment());
+    drop(state.update_discussion(Action::Edit("comment".into())));
+    drop(state.update_discussion(Action::Cancel));
+    assert!(!offers_undo(&state));
+    drop(state.update_discussion(Action::Edit("comment".into())));
+    write_draft(&mut state, " too");
+    drop(state.update_discussion(Action::Cancel));
+    drop(state.update_discussion(Action::Undo));
+    assert_eq!(
+        draft(&state),
+        Some((
+            Destination::Edit("comment".into()),
+            "Rename this too".into()
+        ))
+    );
+}
+
+#[test]
+fn a_deleted_comment_comes_back_as_a_new_draft() {
+    let mut on_file = pending_comment();
+    on_file.threads[0].line = None;
+    let mut replied = pending_comment();
+    let first = replied.threads[0].comments[0].clone();
+    replied.threads[0].comments.insert(
+        0,
+        crate::github::PullRequestComment {
+            id: Some("first".into()),
+            ..first
+        },
+    );
+    let line = Anchor {
+        start_line: 7,
+        ..anchor()
+    };
+    for (conversation, destination) in [
+        (pending_comment(), Destination::Line(line)),
+        (on_file, Destination::File("file.rs".into())),
+        (replied, Destination::Reply("thread".into())),
+    ] {
+        let delete = |state: &mut State, outcome| {
+            read_discussion(state, conversation.clone());
+            drop(state.update_discussion(Action::Delete("comment".into())));
+            drop(state.update_discussion(Action::Finished {
+                generation: state.generation,
+                outcome,
+            }));
+        };
+        let mut state = ready();
+        delete(&mut state, Outcome::Refused("No.".into()));
+        assert!(!offers_undo(&state), "it is still there");
+
+        let mut state = ready();
+        delete(
+            &mut state,
+            Outcome::Unknown("The connection was lost.".into()),
+        );
+        assert!(!offers_undo(&state), "nobody knows yet");
+        read_discussion(&mut state, PullRequestConversation::default());
+        assert!(offers_undo(&state), "GitHub no longer has it");
+
+        let mut state = ready();
+        delete(&mut state, Outcome::Applied);
+        assert_eq!(state.notice, None);
+        assert!(offers_undo(&state));
+        drop(state.update_discussion(Action::Undo));
+        assert_eq!(draft(&state), Some((destination, "Rename this".into())));
+    }
+}
+
+/// A draft comment's Edit and Delete are icons in its card that say,
+/// while disabled, why: GitHub's own refusal, or the review write that
+/// has to finish first.
+#[test]
+fn a_draft_comments_disabled_actions_say_why() {
+    use cosmic::iced::advanced::{Layout, layout, mouse, widget::Tree};
+    let mut state = ready();
+    read_discussion(&mut state, pending_comment());
     let described = |state: &State, name: &str| {
         let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
         let mut element = state.annotation_at("file.rs", None, Some(7), false, None);
@@ -1474,25 +2023,33 @@ fn a_submitted_review_closes_its_popover_and_resets_the_draft() {
 
 #[test]
 fn a_refused_submission_keeps_the_popover_and_its_draft() {
-    let mut state = ready();
-    drop(state.update_discussion(Action::ToggleReview));
-    state.discussion.summary = text_editor::Content::with_text("Needs work");
-    state.discussion.busy = true;
-    state.discussion.submitting = true;
-    drop(state.update_discussion(Action::Finished {
-        generation: state.generation,
-        outcome: Outcome::Refused("changed".into()),
-    }));
-    assert!(state.discussion.review_open);
-    assert_eq!(state.discussion.summary.text().trim(), "Needs work");
-    assert_eq!(
-        state.discussion.submit_error.as_deref(),
-        Some("GitHub didn’t accept the review. changed")
-    );
-    assert!(
-        state.notice.is_none(),
-        "the refusal belongs in the popover, not under it"
-    );
+    for (outcome, said) in [
+        (
+            Outcome::Declined("No.".into()),
+            "GitHub didn’t accept the review. No.",
+        ),
+        (
+            Outcome::Refused("New commits were pushed.".into()),
+            "Not sent. New commits were pushed.",
+        ),
+    ] {
+        let mut state = ready();
+        drop(state.update_discussion(Action::ToggleReview));
+        state.discussion.summary = text_editor::Content::with_text("Needs work");
+        state.discussion.busy = true;
+        state.discussion.submitting = true;
+        drop(state.update_discussion(Action::Finished {
+            generation: state.generation,
+            outcome,
+        }));
+        assert!(state.discussion.review_open);
+        assert_eq!(state.discussion.summary.text().trim(), "Needs work");
+        assert_eq!(state.discussion.submit_error.as_deref(), Some(said));
+        assert!(
+            state.notice.is_none(),
+            "the refusal belongs in the popover, not under it"
+        );
+    }
 }
 
 #[test]
@@ -2194,11 +2751,24 @@ async fn a_comment_shown_in_two_windows_goes_out_once() {
     assert_eq!(second.discussion.comment.text(), "Reads well.");
     assert_eq!(api.comments.lock().unwrap().len(), 1);
 
+    // One that never had it can post its own.
+    let mut third = ready_unselected();
+    third.api = api.clone();
+    third.git = Arc::new(RemoteOnly);
+    third.cache = Some(store.clone());
+    third.restore_drafts(saved().drafts, saved().drafts_version);
+    write_comment(&mut third, "So do I.");
+    let posted = post(&mut third).await;
+    drop(third.update_discussion(posted));
+    assert_eq!(third.discussion.comment.text(), "");
+    assert_eq!(api.comments.lock().unwrap().len(), 2);
+    keep(&mut third).await;
+
     // The first can go on to another.
     first.load = LoadState::Ready;
     write_comment(&mut first, "One more thing.");
     let posted = post(&mut first).await;
     drop(first.update_discussion(posted));
     assert_eq!(first.discussion.comment.text(), "");
-    assert_eq!(api.comments.lock().unwrap().len(), 2);
+    assert_eq!(api.comments.lock().unwrap().len(), 3);
 }

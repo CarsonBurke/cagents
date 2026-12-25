@@ -205,9 +205,32 @@ fn the_fixture_forge_answers_with_a_seeded_pull_request() {
         {"__typename":"StatusContext","context":"ci","state":"FAILURE"}
     ]);
     std::fs::write(&forge.seed, seeded_checks.to_string()).unwrap();
-    let (failing, history) = service.sidebar_pages(&key, 50, &cancellation).unwrap();
+    let (mut failing, history) = service.sidebar_pages(&key, 50, &cancellation).unwrap();
+    service.list_failing_checks(&key, &mut failing, REFRESH_CHECKS_WAIT, &cancellation);
     assert_eq!(failing[0].check_summaries()[0].state.0, "FAILURE");
     assert!(history[0].check_summaries().is_empty());
+    // A failing row lists its checks, less one a later run of it replaced.
+    assert_eq!(failing[0].check_summaries()[0].name, "ci");
+    let mut replaced = seed.clone();
+    let run = |conclusion: &str, minute: u8| {
+        let at = format!("2026-11-02T00:{minute:02}:00Z");
+        serde_json::json!({"__typename": "CheckRun", "name": "test", "status": "COMPLETED",
+            "conclusion": conclusion, "startedAt": at, "completedAt": at,
+            "workflowName": "CI", "event": "pull_request"})
+    };
+    replaced[0]["statusCheckRollup"] = serde_json::json!([run("CANCELLED", 1), run("SUCCESS", 5)]);
+    std::fs::write(&forge.seed, replaced.to_string()).unwrap();
+    let (mut passing, _) = service.sidebar_pages(&key, 50, &cancellation).unwrap();
+    service.list_failing_checks(&key, &mut passing, REFRESH_CHECKS_WAIT, &cancellation);
+    assert_eq!(
+        passing[0].check_outcome(),
+        Some(crate::work::CheckOutcome::Passing)
+    );
+    assert!(matches!(
+        &passing[0].status_check_rollup.as_deref().unwrap()[0],
+        PullRequestCheckRollup::CheckRun { event, .. } if event == "pull_request"
+    ));
+    std::fs::write(&forge.seed, seeded_checks.to_string()).unwrap();
     let authored = service
         .authored_pull_requests(&key, 50, 100, &cancellation)
         .unwrap();

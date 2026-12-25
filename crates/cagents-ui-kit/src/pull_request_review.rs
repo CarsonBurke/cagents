@@ -274,7 +274,8 @@ pub enum Action {
         generation: u64,
         order: u64,
         draft_version: Option<String>,
-        result: Result<(), String>,
+        /// Whether the change to the drafts was kept.
+        result: Result<bool, String>,
     },
     RetryCacheSave,
     /// A shell without its own list asks it to (re)load.
@@ -440,6 +441,9 @@ pub enum Effect {
     /// A discussion of the whole file opened above the first diff row, so
     /// the diff scrolls back to it.
     RevealFileDiscussion,
+    /// A discussion of this line of the new version opened, so the diff
+    /// scrolls to it, once there is one.
+    RevealLineDiscussion(u32),
     /// Descriptions are to be shown with every section open, or folded, from
     /// now on.
     DescriptionsOpen(bool),
@@ -449,9 +453,9 @@ pub enum Effect {
     Steward(crate::steward_ui::Command),
     /// Put what the person wrote about it in an agent's chat.
     AskAgent(AgentAsk),
-    /// Say that viewed marks on a pull request the person has left were
-    /// refused.
-    MarksRefused(String),
+    /// Say that something the person asked for was refused, where nothing in
+    /// the review may show it.
+    Refused(String),
 }
 
 /// What a person has to say to an agent about a pull request.
@@ -932,6 +936,8 @@ pub struct State {
     refreshing: bool,
     context: Option<ReviewContext>,
     loaded_snapshot: Option<Arc<Loaded>>,
+    /// The next read brings the discussion too, whether or not GitHub says it
+    /// changed.
     force_conversation: bool,
     authority_revision: u64,
     range: Option<PullRequestRange>,
@@ -1135,6 +1141,9 @@ impl State {
             .then(|| uuid::Uuid::new_v4().to_string());
         snapshot.drafts_changed = draft_version.is_some();
         snapshot.drafts_version = draft_version.clone();
+        if let Some(version) = &draft_version {
+            self.drafts_saving(version.clone());
+        }
         let order = self.next_cache_order();
         let generation = self.generation;
         ActionTask::perform(
@@ -1427,11 +1436,6 @@ impl State {
         self.notice = Some(format!("Could not prepare PR checkout. {error}"));
     }
 
-    /// The pane's notice, as text.
-    pub fn notice_text(&self) -> Option<&str> {
-        self.notice.as_deref()
-    }
-
     pub fn target(&self) -> Option<&ReviewTarget> {
         self.target.as_ref()
     }
@@ -1552,15 +1556,14 @@ pub struct AppliedRepositoryEffects {
     pub steward: Option<crate::steward_ui::Command>,
     /// What the person wants to ask an agent, if anything (last wins).
     pub ask_agent: Option<AgentAsk>,
-    /// Which viewed marks were refused after the person left, if any (last
-    /// wins).
-    pub marks_refused: Option<String>,
+    /// What was refused that the review may not show, if anything (last wins).
+    pub refused: Option<String>,
 }
 
 impl State {
     /// Drains all accumulated [`Effect`]s, applies the repository-runtime
     /// effects (`OpenFile`, `NextChange`, `PreviousChange`, `CloseFile`,
-    /// `RevealFileDiscussion`) directly to `runtime`, and returns the
+    /// `RevealFileDiscussion`, `RevealLineDiscussion`) directly to `runtime`, and returns the
     /// remaining shell-level actions (URLs, checkout, selection persistence).
     ///
     /// Shared by both `cagents-ui` and `ceditor` so review-to-diff routing stays
@@ -1582,7 +1585,7 @@ impl State {
             merge: None,
             steward: None,
             ask_agent: None,
-            marks_refused: None,
+            refused: None,
         };
         // Before the file an effect opens is shown, or not, for them.
         runtime.set_discussed_files(self.discussed_files());
@@ -1612,6 +1615,9 @@ impl State {
                 Effect::RevealFileDiscussion => applied
                     .repository_tasks
                     .push(runtime.update(RepositoryAction::RevealDiffTop { card })),
+                Effect::RevealLineDiscussion(line) => applied
+                    .repository_tasks
+                    .push(runtime.update(RepositoryAction::RevealDiffLine { card, line })),
                 Effect::OpenUrl(url) => applied.open_urls.push(url),
                 Effect::Checkout(target) => applied.checkout = Some(target),
                 Effect::OpenCheckout(path) => applied.open_checkout = Some(path),
@@ -1620,7 +1626,7 @@ impl State {
                 Effect::Merge(asked) => applied.merge = Some(asked),
                 Effect::Steward(command) => applied.steward = Some(command),
                 Effect::AskAgent(ask) => applied.ask_agent = Some(ask),
-                Effect::MarksRefused(said) => applied.marks_refused = Some(said),
+                Effect::Refused(said) => applied.refused = Some(said),
             }
         }
         applied
@@ -1661,10 +1667,81 @@ impl State {
             );
             ActionTask::none()
         } else {
-            self.update(action)
+            match self.step_past_changes(action, runtime) {
+                Some(action) => self.update(action),
+                None => ActionTask::none(),
+            }
         };
         let applied = self.apply_repository_effects(card, runtime);
         (task, applied)
+    }
+
+    /// Turns a step past the changes of the file `runtime` shows into opening
+    /// the file beside it, at the change nearest to the one left. Any other
+    /// action stays as it is. `None` while a comment on the file is half
+    /// written, which going on would leave out of sight.
+    fn step_past_changes(
+        &mut self,
+        action: Action,
+        runtime: &mut crate::repository_widget::RepositoryRuntime,
+    ) -> Option<Action> {
+        use crate::repository_widget::DiffStart;
+
+        let (forward, start) = match action {
+            Action::NextChange => (true, DiffStart::FirstChange),
+            Action::PreviousChange => (false, DiffStart::LastChange),
+            action => return Some(action),
+        };
+        let Some(next) = self.file_past_changes(runtime, forward) else {
+            return Some(action);
+        };
+        if let Some(path) = self.written_on(runtime.selected_path()) {
+            let said = format!(
+                "You’re writing a comment on {path}. Send or cancel it before going on to another file."
+            );
+            self.effects.push(Effect::Refused(said));
+            return None;
+        }
+        self.close_unwritten_comment();
+        let path = self.files[next].entry.path.clone();
+        runtime.open_at(path.as_path().to_owned(), start);
+        Some(Action::SelectFile(path))
+    }
+
+    /// Whether the next change, or with `forward` false the one before, is in
+    /// another file than the one `runtime` shows.
+    pub fn goes_past_changes(
+        &self,
+        runtime: &crate::repository_widget::RepositoryRuntime,
+        forward: bool,
+    ) -> bool {
+        self.file_past_changes(runtime, forward).is_some()
+    }
+
+    /// The file the next change is in, or with `forward` false the one
+    /// before, once the file `runtime` shows has none left that way. `None` at
+    /// the list's ends, and while the selected file is still to be opened.
+    fn file_past_changes(
+        &self,
+        runtime: &crate::repository_widget::RepositoryRuntime,
+        forward: bool,
+    ) -> Option<usize> {
+        // A shell can show a file of its own beside an open review.
+        if self.selected.is_none()
+            || self.opening_waits
+            || !runtime.reviews_pull_request()
+            || !runtime.ends_changes(forward)
+            || runtime.blocks_navigation()
+        {
+            return None;
+        }
+        // Back may have gone to another file than the selected one.
+        let path = runtime.selected_path()?;
+        let shown = self
+            .files
+            .iter()
+            .position(|file| file.entry.path.as_path() == path)?;
+        self.file_beside(Some(shown), forward)
     }
 
     /// Whether `runtime` shows another file or version than the selected one,
@@ -1744,11 +1821,19 @@ impl State {
                 draft_version,
                 result,
             } => {
+                if generation == self.generation
+                    && let Some(version) = &draft_version
+                {
+                    match &result {
+                        Ok(kept) => self.draft_version_saved(version, *kept),
+                        Err(_) => self.drafts_not_saved(version),
+                    }
+                }
                 if generation == self.generation && order == self.cache_order {
                     match result {
-                        Ok(()) => {
+                        Ok(_) => {
                             self.cache_save_error = None;
-                            self.drafts_cache_saved(draft_version);
+                            self.drafts_cache_saved();
                         }
                         Err(error) => {
                             self.cache_save_error = Some(error);
@@ -1954,7 +2039,6 @@ impl State {
                                     && loaded.discussion_stamp == previous.discussion_stamp
                                     && same_diff_authority(&loaded.context, &previous.context)
                             });
-                        self.force_conversation = false;
                         self.loaded_snapshot = Some(loaded.clone());
                         self.adopt(&loaded);
                         self.look_for_pictures_again();
@@ -2907,6 +2991,7 @@ impl State {
         self.review_catch_up_due = None;
         self.load_generation = self.load_generation.wrapping_add(1);
         self.pages.hidden_reread = true;
+        self.discussion.loading = false;
         self.viewed_after_load.clear();
         self.pages.loading = false;
         let generation = self.generation;
@@ -3245,17 +3330,33 @@ impl State {
         if direction < 0 && self.shows_description() {
             return;
         }
-        let files: Vec<usize> = self.rows.iter().filter_map(|row| row.file).collect();
-        if files.is_empty() {
+        if self.files.is_empty() {
             return;
         }
         let current = self
             .selected
             .as_ref()
-            .and_then(|path| self.file_index(path))
-            .and_then(|index| files.iter().position(|file| *file == index));
+            .and_then(|path| self.file_index(path));
+        let Some(index) = self.file_beside(current, direction > 0) else {
+            if direction < 0 && self.description.is_some() {
+                self.leave_file();
+            }
+            return;
+        };
+        if self.selected.as_ref() == Some(&self.files[index].entry.path) {
+            return;
+        }
+        self.select_file(self.files[index].entry.path.clone());
+    }
+
+    /// The file after `current` in the tree, or with `forward` false the one
+    /// before, past the viewed ones while those are hidden. With no `current`,
+    /// the first or the last.
+    fn file_beside(&self, current: Option<usize>, forward: bool) -> Option<usize> {
+        let files: Vec<usize> = self.rows.iter().filter_map(|row| row.file).collect();
+        let current = current.and_then(|current| files.iter().position(|index| *index == current));
         let visible = |index: &&usize| !self.hide_viewed || !self.files[**index].viewed;
-        let next = if direction > 0 {
+        let next = if forward {
             files
                 .iter()
                 .skip(current.map_or(0, |position| position + 1))
@@ -3266,16 +3367,7 @@ impl State {
                 .rev()
                 .find(visible)
         };
-        let Some(&index) = next else {
-            if direction < 0 && self.description.is_some() {
-                self.leave_file();
-            }
-            return;
-        };
-        if self.selected.as_ref() == Some(&self.files[index].entry.path) {
-            return;
-        }
-        self.select_file(self.files[index].entry.path.clone());
+        next.copied()
     }
 
     /// The header row: which pull request is under review and the controls
@@ -3371,14 +3463,6 @@ impl State {
                 .on_press_maybe((!modal_open).then_some(Action::Close))
                 .into(),
         ]);
-        if self.unsaved_draft_reason().is_some() {
-            controls.insert(
-                0,
-                crate::ui_controls::button::secondary("Retry saving draft")
-                    .on_press_maybe((!modal_open).then(|| self.fenced(Action::RetryCacheSave)))
-                    .into(),
-            );
-        }
         let controls = crate::ui_controls::toolbar_actions(controls);
         widget::row::with_children(vec![
             identity,
@@ -3494,8 +3578,9 @@ impl State {
     /// beneath it are named, and a notice that appeared as a new child would
     /// shift them by an index under a click already in flight.
     pub fn notice(&self, modal_open: bool) -> Element<'_, Action> {
-        widget::column::with_capacity(3)
+        widget::column::with_capacity(4)
             .push_maybe(self.discussion_notice(modal_open))
+            .push_maybe(self.cancelled_notice(modal_open))
             .push_maybe(self.unsaved_draft_reason().map(|reason| {
                 // This row says what a refused press would, with the reason.
                 let held = if self.held_by_unsaved_draft() {
@@ -3507,7 +3592,8 @@ impl State {
                     Cow::Owned(format!(
                         "Your review draft couldn't be saved{held}. {reason}"
                     )),
-                    widget::Space::new(),
+                    crate::ui_controls::button::quiet("Retry saving draft")
+                        .on_press_maybe((!modal_open).then(|| self.fenced(Action::RetryCacheSave))),
                 )
             }))
             .push(self.pane_notice(modal_open))
@@ -5105,10 +5191,11 @@ fn viewed_outcome(
         Ok(ReviewMutationOutcome::OutcomeUnknown { failure }) => {
             ViewedOutcome::Unknown(failure.message)
         }
-        // Validation and process failures never reached GitHub; anything else
-        // may have.
+        // Validation and process failures never reached GitHub, and a rate limit
+        // is its refusal; anything else may have been applied.
         Err(
             error @ (crate::github::GitHubError::Validation(_)
+            | crate::github::GitHubError::RateLimited { .. }
             | crate::github::GitHubError::Process(_)),
         ) => ViewedOutcome::NotApplied(error.to_string()),
         Err(error) => ViewedOutcome::Unknown(error.to_string()),
