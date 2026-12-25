@@ -777,9 +777,10 @@ trait WaitAgents {
 impl WaitAgents for ControlClient {
     /// Polls the targets until all of them, or with `any` the first, settle or ask
     /// for input, or `timeout` passes. With `messages`, a message left for the
-    /// caller also ends the wait, and is read: a session waiting here is busy,
-    /// so no message would otherwise reach it until its runs finish. The wait
-    /// goes on with the daemon that takes over when this one is replaced.
+    /// caller also ends the wait, and is read: a session waiting here is in the
+    /// middle of a step, so no message would otherwise reach it until the wait
+    /// is over. The wait goes on with the daemon that takes over when this one
+    /// is replaced.
     fn wait_agents(
         &mut self,
         authority: Authority,
@@ -1750,9 +1751,7 @@ impl Session {
         };
         match sent {
             Ok(reply) => Ok((reply, tries > 1)),
-            Err(
-                ControlError::Frame(_) | ControlError::ConnectionClosed | ControlError::Connect(_),
-            ) => {
+            Err(error) if error.is_daemon_changing() || matches!(error, ControlError::Frame(_)) => {
                 // A new connection, to the daemon that is running now.
                 self.connection = None;
                 let reply = send(self.client()?, authority).map_err(protocol_error)?;
@@ -3478,13 +3477,15 @@ fn with_standing_once(
             "\nStopped by a usage limit: {}",
             super::sessions::limit_phrase(limit, now)
         ));
-        // Its daemon holds such a run rather than end it.
-        if member
-            .session
-            .delegation
-            .as_ref()
-            .and_then(|delegation| delegation.run_state)
-            .is_some_and(|state| !state.wait_ready())
+        // Its daemon holds such a run rather than end it, and says so of one
+        // that usage alone doesn't bring back.
+        if !lines.contains(cagents::agent_execution::WAITS_FOR_NEWER)
+            && member
+                .session
+                .delegation
+                .as_ref()
+                .and_then(|delegation| delegation.run_state)
+                .is_some_and(|state| !state.wait_ready())
         {
             standing.push_str("\nThe run goes on by itself once there is usage again");
         }

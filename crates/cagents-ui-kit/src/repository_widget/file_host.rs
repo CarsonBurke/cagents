@@ -9,7 +9,10 @@
 //! checkout it holds open and keeps recovery copies. A device's save goes to
 //! the device through [`DeviceFiles::save`].
 
-use std::{path::Path, sync::Arc};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use super::device_host;
 pub use super::device_host::DeviceFiles;
@@ -21,7 +24,7 @@ use super::{
 use crate::{
     device_folders::DeviceSession,
     diff_view::read_repository_diff,
-    editor::{FileIoError, FileRead, PdfTone},
+    editor::{FileIoError, FileRead, PdfTone, unsaved::Place},
     file_watch::FileWatch,
     repository::{
         CancellationToken, CommitSummary, DiffBasis, DiffContent, FileInventoryDigest,
@@ -63,6 +66,15 @@ impl FileHost {
         matches!(self, Self::Local)
     }
 
+    /// Which file `path` is, for the copy of its unsaved text. None for a
+    /// device that isn't known, whose files can't be told from another's.
+    pub(super) fn place(&self, path: PathBuf) -> Option<Place> {
+        match self {
+            Self::Local => Some(Place::new(None, path)),
+            Self::Device(device) => Some(Place::new(Some(device.name()?), path)),
+        }
+    }
+
     /// Reports changes to the pane's files, unless this host can't.
     pub(super) fn watch(&self) -> Option<FileWatch> {
         match self {
@@ -99,7 +111,16 @@ impl FileHost {
                 if let Err(lost @ FileIoError::DeviceLost(_)) = result {
                     return Err(lost);
                 }
-                Ok(FileRead::from_device(worktree, result))
+                let unsaved = device.name().and_then(|name| {
+                    crate::editor::left_unsaved(
+                        path,
+                        result.as_ref().map(|(file, _)| file),
+                        |path| Place::new(Some(name.clone()), worktree.join(path)),
+                        // The device's clock may differ from this one's.
+                        |_| None,
+                    )
+                });
+                Ok(FileRead::from_device(worktree, result, unsaved))
             }
         }
     }

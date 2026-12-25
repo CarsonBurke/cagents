@@ -485,14 +485,22 @@ pub(super) fn start_terminal_view_owned_reserved(
         // A terminal admitted as independent of recovery's originals starts
         // beside them, as a fresh conversation does. An original is adopted
         // beside the others too, but not once recovery failed as a whole.
-        let recovery = if adoption.is_some() {
-            state.failed_recovery()
-        } else {
-            state.startup_recovery()
-        };
-        recovery
-            .filter(|_| !state.recovery_independence.contains(session.id))
-            .map(str::to_owned)
+        let independent = state.recovery_independence.contains(session.id);
+        let failed = state.failed_recovery();
+        if failed.is_none()
+            && adoption.is_none()
+            && !independent
+            && state.startup_recovery().is_some()
+        {
+            // Not in the words that promise that nothing was done, as whoever
+            // asked may have stopped something for this terminal.
+            return Err(ProtocolError::new(
+                ProtocolErrorCode::TerminalUnavailable,
+                "Another session is still connecting. Try again in a moment.",
+                true,
+            ));
+        }
+        failed.filter(|_| !independent).map(str::to_owned)
     };
     if let Some(message) = recovery {
         return Err(ProtocolError::new(
@@ -571,6 +579,14 @@ pub(super) fn start_terminal_view_owned_reserved(
         )?;
     }
     if adoption.is_none() {
+        // A paired view shows a provider that already runs.
+        if !paired {
+            super::super::agent_execution::holds::admit_terminal(
+                shared,
+                &session,
+                execution_recipe.as_ref().unwrap_or(&session.launch),
+            )?;
+        }
         // Its descriptor stays as it is: what it runs alone names the switch.
         execution_recipe = super::super::agent_execution::sandbox::terminal_recipe(
             shared,

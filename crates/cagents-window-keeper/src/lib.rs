@@ -17,19 +17,20 @@
 #![cfg(target_os = "linux")]
 
 use std::{
+    borrow::Cow,
     cell::Cell,
     collections::{BTreeMap, VecDeque},
     env,
     ffi::OsString,
     io,
     os::{fd::OwnedFd, unix::net::UnixStream},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::Mutex,
     thread,
     time::{Duration, Instant},
 };
 
-use cagents_os::window_words::TRIED;
+use cagents_os::window_words::{AFTER_CRASH, TRIED};
 use serde_json::{Value, json};
 
 mod clipboard;
@@ -65,12 +66,19 @@ const TO_RECONNECT: Duration = Duration::from_secs(5);
 /// when there never was a window; the program can then run without a keeper.
 ///
 /// `once` names variables that tell of this one start, so only the first program gets them,
-/// as it does the descriptors this process was started with.
+/// as it does the descriptors this process was started with. `instead` knows what to start in
+/// place of a program that isn't there any more: a window can be older than its version's
+/// folder.
 ///
 /// # Safety
 ///
 /// This process has no other thread.
-pub unsafe fn run(program: OsString, arguments: Vec<OsString>, once: &[&str]) -> io::Result<i32> {
+pub unsafe fn run(
+    program: OsString,
+    arguments: Vec<OsString>,
+    once: &[&str],
+    instead: fn(&Path) -> Option<PathBuf>,
+) -> io::Result<i32> {
     let start = first(program, arguments);
     let inherited = process::inherited();
     let display = connect()?;
@@ -81,6 +89,7 @@ pub unsafe fn run(program: OsString, arguments: Vec<OsString>, once: &[&str]) ->
         course: Course::default(),
         programs: BTreeMap::new(),
         signals,
+        instead,
         left: Vec::new(),
         started: 0,
         asked_to_end: false,
@@ -100,7 +109,7 @@ pub unsafe fn run(program: OsString, arguments: Vec<OsString>, once: &[&str]) ->
     Ok(match end {
         Some(End::Status(status)) => status,
         Some(End::StepAside(start)) => {
-            let error = process::become_program(&start);
+            let error = process::become_program(&there(&start, instead));
             log(format_args!("the program can't be started: {error}"));
             1
         }
@@ -118,6 +127,21 @@ fn first(program: OsString, arguments: Vec<OsString>) -> Start {
         program,
         arguments,
         tried: env::var(TRIED).ok(),
+        crashed: env::var(AFTER_CRASH).ok(),
+    }
+}
+
+/// The same, or with the program that takes the place of one that is gone.
+fn there(start: &Start, instead: fn(&Path) -> Option<PathBuf>) -> Cow<'_, Start> {
+    let program = Path::new(&start.program);
+    // One without a folder is looked for by whoever starts it.
+    let gone = program.is_absolute() && matches!(program.try_exists(), Ok(false));
+    match gone.then(|| instead(program)).flatten() {
+        Some(program) => Cow::Owned(Start {
+            program: program.into(),
+            ..start.clone()
+        }),
+        None => Cow::Borrowed(start),
     }
 }
 
@@ -210,6 +234,8 @@ struct Keeper {
     course: Course,
     programs: BTreeMap<Id, Running>,
     signals: Signals,
+    /// See [`run`].
+    instead: fn(&Path) -> Option<PathBuf>,
     /// Descriptors the old program left for the new one.
     left: Vec<OwnedFd>,
     started: Id,
@@ -433,7 +459,7 @@ impl Keeper {
     }
 
     fn start(&mut self, start: &Start) -> io::Result<Id> {
-        let (program, display) = Program::start(start)?;
+        let (program, display) = Program::start(&there(start, self.instead))?;
         self.started += 1;
         if let Ok(mut pids) = LAST_RESORT.pids.try_lock() {
             pids.push(program.pid());

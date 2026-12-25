@@ -54,10 +54,26 @@ impl Fixture {
     }
 
     fn remove(&self, left: impl FnOnce(&Path) -> Result<(), String>) -> Result<(), String> {
+        self.remove_with(left, || Ok(()))
+    }
+
+    fn remove_with(
+        &self,
+        left: impl FnOnce(&Path) -> Result<(), String>,
+        before_decide: impl FnOnce() -> Result<(), String>,
+    ) -> Result<(), String> {
         let target =
             FencedTarget::capture(&self.repository, &self.worktree, Some("feature".into()))?;
         let service = crate::repository::RepositoryService::system("git");
-        remove_fenced_checkout(target, || survey(&self.worktree), left, true, &service).map(drop)
+        remove_fenced_checkout(
+            target,
+            || survey(&self.worktree),
+            left,
+            before_decide,
+            true,
+            &service,
+        )
+        .map(drop)
     }
 
     /// Stops as a killed daemon does, holding Git's locks, `after` some steps.
@@ -222,6 +238,115 @@ fn a_write_after_the_check_puts_the_worktree_back() {
         Err("in use".into())
     );
     fixture.assert_whole();
+}
+
+#[test]
+fn before_decide_runs_only_after_checks_and_before_deciding() {
+    isolated!("before_decide_runs_only_after_checks_and_before_deciding");
+    let fixture = Fixture::new();
+    let called = std::cell::Cell::new(false);
+
+    // Dirty worktree rejected before `set_aside`.
+    let target = FencedTarget::capture(
+        &fixture.repository,
+        &fixture.worktree,
+        Some("feature".into()),
+    )
+    .unwrap();
+    let service = crate::repository::RepositoryService::system("git");
+    let error = remove_fenced_checkout(
+        target,
+        || survey(&fixture.worktree),
+        |_| Ok(()),
+        || {
+            called.set(true);
+            Ok(())
+        },
+        false,
+        &service,
+    )
+    .unwrap_err();
+    assert!(error.contains("changed or untracked"), "{error}");
+    assert!(!called.get());
+    fixture.assert_whole();
+
+    // `left` refusal after `set_aside`.
+    let error = fixture
+        .remove_with(
+            |_| Err("in use".into()),
+            || {
+                called.set(true);
+                Ok(())
+            },
+        )
+        .unwrap_err();
+    assert_eq!(error, "in use");
+    assert!(!called.get());
+    fixture.assert_whole();
+
+    // `survey` detects a write after `set_aside` and `left`.
+    let error = fixture
+        .remove_with(
+            |aside| {
+                fs::write(aside.join("kept/ignored.txt"), "longer").unwrap();
+                Ok(())
+            },
+            || {
+                called.set(true);
+                Ok(())
+            },
+        )
+        .unwrap_err();
+    assert_eq!(error, WRITTEN_MEANWHILE);
+    assert!(!called.get());
+    fs::write(fixture.worktree.join("kept/ignored.txt"), "mine").unwrap();
+    fixture.assert_whole();
+
+    let has_undecided_record = || {
+        let mut entries = fs::read_dir(records(&fixture.common))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect::<Vec<_>>();
+        assert_eq!(entries.len(), 1);
+        let bytes = fs::read(entries.pop().unwrap()).unwrap();
+        assert!(bytes.ends_with(b"\n"));
+        assert!(!bytes.ends_with(DECIDED));
+    };
+
+    // Refusing inside `before_decide` puts the worktree back without deciding.
+    let error = fixture
+        .remove_with(
+            |_| Ok(()),
+            || {
+                called.set(true);
+                assert!(!fixture.worktree.exists());
+                has_undecided_record();
+                Err("cannot record".into())
+            },
+        )
+        .unwrap_err();
+    assert_eq!(error, "cannot record");
+    assert!(called.get());
+    fixture.assert_whole();
+
+    // Successful removal runs `before_decide` after `left` and before deciding.
+    let order = std::cell::RefCell::new(Vec::new());
+    fixture
+        .remove_with(
+            |_| {
+                order.borrow_mut().push("left");
+                Ok(())
+            },
+            || {
+                order.borrow_mut().push("before_decide");
+                assert!(!fixture.worktree.exists());
+                has_undecided_record();
+                Ok(())
+            },
+        )
+        .unwrap();
+    assert_eq!(*order.borrow(), ["left", "before_decide"]);
+    fixture.assert_gone();
 }
 
 #[test]

@@ -63,20 +63,23 @@ pub mod state_claim;
 #[doc(hidden)]
 pub mod ui_options;
 #[cfg(any(feature = "host", test))]
-pub(crate) use daemon_admission::AdmissionFence;
+pub use daemon_admission::AdmissionFence;
 pub use daemon_admission::DAEMON_FENCE_ENV;
 #[cfg(feature = "host")]
 pub use daemon_admission::DaemonAdmissionGuard;
 pub use daemon_admission::DaemonStillStarting;
+#[cfg(feature = "host")]
+#[doc(hidden)]
+pub use daemon_admission::admission_may_wait_for_fence;
 pub(crate) use daemon_admission::has_inherited_fence;
 #[doc(hidden)]
 pub use daemon_admission::inherit_daemon_fence;
 pub(crate) use daemon_admission::{LaunchFence, daemon_launch_is_updating};
 
 pub use crate::instance_identity::{
-    APPLICATION_NAME, DEVELOPMENT_INSTANCE_ENV, IS_DEVELOPMENT, NAME, RUNTIME_SUBDIRECTORY,
-    STORAGE_NAME, daemon_lock_in, development_instance, project_dirs, runtime_subdirectory,
-    settings_path, storage_name,
+    APPLICATION_NAME, COPIED_DATA, DEVELOPMENT_INSTANCE_ENV, IS_DEVELOPMENT, NAME,
+    RUNTIME_SUBDIRECTORY, STORAGE_NAME, daemon_lock_in, development_instance, keep_to,
+    project_dirs, runtime_subdirectory, settings_path, storage_name,
 };
 #[cfg(target_os = "macos")]
 pub(crate) use crate::user_runtime::darwin_runtime_base;
@@ -123,8 +126,11 @@ pub const RENDER_PAGE_MODE: &str = "--internal-render-page";
 pub const RENDER_DIAGRAM_MODE: &str = "--internal-render-diagram";
 /// A device window that could not reopen explains why and tries again.
 pub const DEVICE_RECONNECT_MODE: &str = "--device-reconnect";
+/// Sees to the first moments of a window's next program, and starts the
+/// window again with the arguments behind it if that one crashes.
+pub const WATCH_WINDOW_MODE: &str = "--watch-window";
 #[cfg(target_os = "linux")]
-const HELPER_MODES: [&str; 7] = [
+const HELPER_MODES: [&str; 8] = [
     CONFIRM_DAEMON_STOP_MODE,
     STARTUP_ERROR_MODE,
     STARTUP_UPDATE_MODE,
@@ -132,6 +138,7 @@ const HELPER_MODES: [&str; 7] = [
     RENDER_PAGE_MODE,
     RENDER_DIAGRAM_MODE,
     DEVICE_RECONNECT_MODE,
+    WATCH_WINDOW_MODE,
 ];
 const LEASE_MARKER_FILE: &str = ".cagents-ui-lease-v1";
 #[cfg(feature = "full")]
@@ -662,9 +669,10 @@ impl WindowLease {
             }
         }
         crate::worktree_cleanup::register_display_protection();
-        WINDOW_SLOT
-            .set(slot)
-            .map_err(|_| io::Error::other("window slot already initialized"))?;
+        // A window that let go of its slot may take the same one back.
+        if WINDOW_SLOT.get_or_init(|| slot.clone()) != &slot {
+            return Err(io::Error::other("window slot already initialized"));
+        }
         Ok(lease)
     }
 
@@ -1263,6 +1271,12 @@ pub(crate) fn mark_window_opening_at(database: &Path) -> io::Result<()> {
 
 pub fn window_database_paths() -> io::Result<Vec<PathBuf>> {
     window_database_paths_at(window_database_path(PRIMARY_WINDOW)?, true)
+}
+
+/// The databases of the windows whose data directory is `data`.
+#[cfg(feature = "host")]
+pub fn window_database_paths_in(data: &Path) -> io::Result<Vec<PathBuf>> {
+    window_database_paths_at(data.join("sessions.sqlite3"), true)
 }
 
 /// The databases whose terminals and chats belong to this computer's daemon.
@@ -2190,6 +2204,15 @@ impl Drop for ApplicationLease {
         // SAFETY: the lease owns the live locked descriptor throughout Drop.
         let _ = unsafe { libc::flock(self._lock.as_raw_fd(), libc::LOCK_UN) };
     }
+}
+
+/// Whether a window's lease can't be had because another program has it.
+#[cfg(feature = "ui")]
+pub fn is_already_running(error: &io::Error) -> bool {
+    error
+        .get_ref()
+        .and_then(|error| error.downcast_ref::<ApplicationLeaseError>())
+        .is_some_and(|error| matches!(error, ApplicationLeaseError::AlreadyRunning))
 }
 
 impl ApplicationLease {

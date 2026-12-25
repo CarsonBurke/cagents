@@ -2,6 +2,7 @@ mod device_identity_tests;
 mod explicit_authority_tests;
 mod input_rejection_tests;
 mod leaving_tests;
+mod typing_tests;
 
 mod reconnect_publication {
     use super::*;
@@ -78,7 +79,7 @@ use std::os::unix::net::UnixListener;
 
 use cagents::{
     model::LaunchRecipe,
-    terminal::ipc::{TerminalDescriptor, read_frame},
+    terminal::ipc::{TerminalDescriptor, read_frame, write_frame},
     test_fixture::terminal::{accept_connection, proof},
 };
 
@@ -89,20 +90,22 @@ fn a_terminal_keeps_its_worker_until_another_daemon_takes_over() {
     let unsaid = || state.worker_unsaid.load(Ordering::Acquire);
     let original = uuid::Uuid::new_v4();
     let other = uuid::Uuid::new_v4();
-    state.follow_turn(Some(DaemonTurn::FIRST));
+    assert!(state.follow(&run("daemon", 1)));
     assert!(!unsaid(), "there is no earlier program to mistake it for");
     assert_eq!(state.observe_worker(uuid::Uuid::nil()), SeenWorker::Invalid);
     assert_eq!(state.observe_worker(original), SeenWorker::Same);
     assert_eq!(state.observe_worker(original), SeenWorker::Same);
     state.mark_detached();
-    state.follow_turn(Some(DaemonTurn::FIRST));
+    assert!(state.follow(&run("daemon", 1)));
     assert_eq!(state.observe_worker(other), SeenWorker::Invalid);
     assert_eq!(*state.execution_instance.lock().unwrap(), Some(original));
 
-    let mut turn = DaemonTurn::FIRST;
-    for (worker, seen) in [(original, SeenWorker::Same), (other, SeenWorker::Replaced)] {
-        turn = turn.next();
-        state.follow_turn(Some(turn));
+    for (next, worker, seen) in [
+        (run("daemon", 2), original, SeenWorker::Same),
+        (run("another", 3), original, SeenWorker::Same),
+        (run("a third", 4), other, SeenWorker::Replaced),
+    ] {
+        assert!(state.follow(&next));
         assert!(unsaid());
         assert_eq!(state.observe_worker(worker), seen);
         assert!(!unsaid());
@@ -110,6 +113,58 @@ fn a_terminal_keeps_its_worker_until_another_daemon_takes_over() {
     }
     assert_eq!(state.observe_worker(original), SeenWorker::Invalid);
 }
+
+fn run(incarnation: &str, turn: u64) -> DaemonRun {
+    DaemonRun {
+        proof: proof(incarnation),
+        turn: Some(turn.to_string().parse().unwrap()),
+    }
+}
+
+/// The view asks for a certain daemon until it knows what runs in the terminal,
+/// and only then can it tell whether another daemon has the same one.
+#[test]
+fn a_terminal_is_followed_to_the_daemon_that_took_it_over() {
+    let worker = uuid::Uuid::new_v4();
+    let known = |first: &DaemonRun| {
+        let state = HostedPublishedState::new(None, true, Arc::new(|_| {}));
+        assert!(state.follow(first));
+        assert_eq!(state.expected_host().as_ref(), Some(&first.proof));
+        assert!(
+            !state.follow(&run("another", 7)),
+            "nothing tells them apart"
+        );
+        assert_eq!(state.observe_worker(worker), SeenWorker::Same);
+        state.confirm_attachment(&first.proof);
+        assert_eq!(state.expected_host(), None);
+        state
+    };
+    let state = known(&run("daemon", 1));
+    state.event_sequence.store(9, Ordering::Release);
+    state.generation.store(12, Ordering::Release);
+    // One that ended before it attached the terminal isn't the one it is with.
+    assert!(state.follow(&run("ended early", 2)));
+    assert_eq!(state.proof(), Some(proof("daemon")));
+    assert!(state.follow(&run("next", 3)));
+    assert_eq!(state.event_sequence.load(Ordering::Acquire), 0);
+    state.confirm_attachment(&proof("next"));
+    assert_eq!(state.proof(), Some(proof("next")));
+    // The next daemon's pictures count on from the last this view has.
+    assert_eq!(state.acknowledged_generation.load(Ordering::Acquire), 12);
+    // A daemon can also keep the proof of the one it takes over from.
+    state.event_sequence.store(9, Ordering::Release);
+    assert!(state.follow(&run("next", 4)));
+    assert_eq!(state.event_sequence.load(Ordering::Acquire), 0);
+
+    let unnamed = DaemonRun::from(proof("next"));
+    let mut rebooted = run("next", 3);
+    rebooted.proof.boot_id = cagents::model::BootId::new("another boot");
+    // Its first run could take a position in the other's events for its own.
+    for other in [run("next", 1), run("next", 2), unnamed, rebooted] {
+        assert!(!known(&run("daemon", 2)).follow(&other), "{other:?}");
+    }
+}
+
 #[test]
 fn stopping_an_attachment_interrupts_blocked_socket_io() {
     let stop = Arc::new(WorkerStop::default());
@@ -317,20 +372,19 @@ fn what_the_next_turn_of_the_daemon_says_is_news() {
         sequence,
         last_output_at_unix_ms: 1_000,
     };
-    published.follow_turn(Some(DaemonTurn::FIRST));
+    assert!(published.follow(&run("daemon", 1)));
     accept_server_event(&events, &published, 7, TerminalEvent::Bell).unwrap();
     published.observe_activity(Some(output(40)));
 
     // Reaching the same daemon again starts nothing over.
-    published.follow_turn(Some(DaemonTurn::FIRST));
+    assert!(published.follow(&run("daemon", 1)));
     accept_server_event(&events, &published, 1, TerminalEvent::Bell).unwrap();
     published.observe_activity(Some(output(2)));
     assert_eq!(received.try_iter().count(), 1);
     assert_eq!(published.activity(), Some(output(40)));
 
-    let next = DaemonTurn::FIRST.next();
-    published.follow_turn(Some(next));
-    assert_eq!(published.turn(), Some(next));
+    assert!(published.follow(&run("daemon", 2)));
+    assert_eq!(published.turn(), Some(DaemonTurn::FIRST.next()));
     accept_server_event(&events, &published, 1, TerminalEvent::Bell).unwrap();
     published.observe_activity(Some(output(2)));
     assert_eq!(received.try_iter().count(), 1);
@@ -1107,7 +1161,11 @@ fn recovered_terminal_does_not_send_input_without_the_exact_worker() {
         let capability = AttachCheckedTerminal::CAPABILITY;
         assert_eq!(
             hello.capabilities.unwrap(),
-            Some(Capabilities::only(capability).with(Capability::DaemonLeaving))
+            Some(
+                Capabilities::only(capability)
+                    .with(Capability::DaemonLeaving)
+                    .with(Capability::TerminalTyping)
+            )
         );
         assert!(matches!(hello.envelope.request, ClientRequest::Connect {
             expected_host: Some(ref expected), ref resume,

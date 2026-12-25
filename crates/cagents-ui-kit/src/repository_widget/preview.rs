@@ -208,6 +208,31 @@ impl<'a> markdown::Viewer<'a, markdown::Uri, cosmic::Theme, cosmic::Renderer> fo
     fn task(&self, settings: markdown::Settings, done: bool) -> Element<'a, markdown::Uri> {
         crate::text_selection::markdown_blocks::task(settings, done)
     }
+    fn list_item(
+        &self,
+        number: Option<u64>,
+        bullet: &'a markdown::Bullet,
+        contents: Element<'a, markdown::Uri>,
+    ) -> Element<'a, markdown::Uri> {
+        crate::text_selection::markdown_blocks::list_item(number, bullet, contents)
+    }
+    fn table_cell(
+        &self,
+        column: usize,
+        contents: Element<'a, markdown::Uri>,
+    ) -> Element<'a, markdown::Uri> {
+        crate::text_selection::markdown_blocks::table_cell(column, contents)
+    }
+    fn table(
+        &self,
+        settings: markdown::Settings,
+        columns: &'a [markdown::Column],
+        rows: &'a [markdown::Row],
+    ) -> Element<'a, markdown::Uri> {
+        crate::text_selection::markdown_blocks::table(markdown::table(
+            self, settings, columns, rows,
+        ))
+    }
     fn code_block(
         &self,
         settings: markdown::Settings,
@@ -265,6 +290,29 @@ pub fn diagram_view<'a, Message: Clone + 'static>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #7088: copied from the preview, a document lost its lists' markers,
+    /// its blank lines and its tables' rows.
+    #[test]
+    fn a_preview_is_copied_as_it_reads() {
+        let source = "# Plan\n\n1. Build\n2. Ship\n\n| Step | Who |\n|---|---|\n| Build | Ada |\n";
+        let items: Vec<_> = markdown::parse(source).collect();
+        let (diagrams, fences) = (HashMap::new(), crate::code_fence::Fences::default());
+        let id = iced::widget::Id::unique();
+        let viewer = Viewer {
+            diagrams: &diagrams,
+            loading: false,
+            fences: &fences,
+            find: None,
+            find_target: &id,
+            fence_scroll: &id,
+        };
+        let settings = crate::design::markdown_settings(&cosmic::Theme::dark(), 16.0);
+        assert_eq!(
+            crate::text_selection::copied_whole(markdown::view_with(&items, settings, &viewer)),
+            "Plan\n\n1. Build\n2. Ship\n\nStep\tWho\nBuild\tAda"
+        );
+    }
 
     #[tokio::test]
     async fn cancelled_diagram_job_never_parses_or_renders() {

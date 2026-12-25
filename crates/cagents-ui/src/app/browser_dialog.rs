@@ -339,6 +339,35 @@ impl Cagents {
                 asked.heard.follow(seen && window_focused && asked.focused);
             }
         }
+        // A pane passes in and out of the strip while an update runs others.
+        if self.dispatching == 0 {
+            self.mark_waiting_pages();
+        }
+    }
+
+    /// Marks the panes out of view whose page waits on its dialog, or on
+    /// whether it may read the clipboard, as a pane whose agent waits for an
+    /// answer is marked: nothing else tells of it there. A pane in view shows
+    /// the question itself, even under a menu or the palette, which soon
+    /// close.
+    fn mark_waiting_pages(&mut self) {
+        let waiting = self
+            .cards
+            .iter()
+            .filter(|(card, runtime)| {
+                let asks = match runtime {
+                    CardRuntime::Browser(browser) => {
+                        browser.dialog.is_some() || self.asks_for_clipboard(**card)
+                    }
+                    _ => false,
+                };
+                asks && !self.workspace.is_in_viewport(**card) && !self.closes_out_of_sight(**card)
+            })
+            .map(|(card, _)| *card)
+            .collect();
+        if self.sidebar_state.set_page_dialogs(waiting) {
+            self.refresh_sidebar_channels();
+        }
     }
 
     /// Lets go of the dialog browser pane `card` shows. Its controls' focus
@@ -734,6 +763,91 @@ mod tests {
         ask(&mut app, card, dialog(3, DialogKind::Alert));
         drop(app.browser_dialog_changed(card, None));
         assert!(page(&mut app, card).dialog.is_none());
+    }
+
+    /// The pane's tab and its channel's row say so while the pane that shows
+    /// the dialog is out of view, and it isn't counted as an agent.
+    #[test]
+    fn a_page_waiting_out_of_view_is_marked_until_it_is_seen_or_answered() {
+        let (mut app, card) = super::super::tests::app_showing_a_page();
+        ask(&mut app, card, dialog(1, DialogKind::Confirm));
+        super::super::tests::with_a_project(&mut app);
+        let project = app.sidebar_model.projects[0].id;
+        Arc::make_mut(&mut app.durable)
+            .channels
+            .push(crate::model::ProjectChannel {
+                title_source: Default::default(),
+                id: crate::model::ChannelId::new(),
+                project_id: project,
+                title: "Lists".into(),
+                ordinal: 0,
+                shared: false,
+                cards: vec![card],
+                focused: Some(card),
+                checkout: None,
+            });
+        app.refresh_sidebar_channels();
+        for index in 1..4 {
+            let beside =
+                WorkspaceCard::new(CardId::new(), "Beside", CardWidth::Fraction(1.0)).unwrap();
+            app.workspace.add_card(beside, index, false).unwrap();
+        }
+        let leave = |app: &mut Cagents| {
+            let _ = app.workspace.native_scroll(4000.0, 1600.0);
+            assert!(!app.workspace.is_in_viewport(card));
+            app.reconcile_browser_dialogs();
+        };
+        let back = |app: &mut Cagents| {
+            let _ = app.workspace.native_scroll(0.0, 1600.0);
+            assert!(app.workspace.is_in_viewport(card));
+            app.reconcile_browser_dialogs();
+        };
+        let marks = |app: &Cagents| {
+            let row = &app.sidebar_model.projects[0].channels[0];
+            (
+                app.sidebar_state.card_attention(card).state(),
+                row.attention.state(),
+            )
+        };
+        let waits = Some(sidebar::AttentionState::Question);
+
+        back(&mut app);
+        assert_eq!(marks(&app), (None, None), "the dialog itself is in view");
+        leave(&mut app);
+        assert_eq!(marks(&app), (waits, waits));
+        let queue = app.decision_queue();
+        assert!(queue.entries.is_empty() && queue.asking.is_empty());
+        back(&mut app);
+        assert_eq!(marks(&app), (None, None));
+
+        // The page went on without an answer.
+        leave(&mut app);
+        drop(app.browser_dialog_changed(card, None));
+        app.reconcile_browser_dialogs();
+        assert_eq!(marks(&app), (None, None));
+
+        // It asks while it is out of view already.
+        let asks = dialog(2, DialogKind::Alert);
+        drop(app.browser_dialog_changed(card, Some(asks)));
+        app.reconcile_browser_dialogs();
+        assert_eq!(marks(&app), (waits, waits));
+        back(&mut app);
+        act(&mut app, card, Action::Press(Answer::Silence));
+        leave(&mut app);
+        assert_eq!(marks(&app), (None, None));
+
+        // Whether it may read the clipboard is a question too.
+        drop(app.ask_browser_clipboard_read(
+            card,
+            crate::browser::DelegateRequestId::clipboard(),
+            "https://todo.example".into(),
+            None,
+        ));
+        app.reconcile_browser_dialogs();
+        assert_eq!(marks(&app), (waits, waits));
+        app.refuse_browser_clipboard_read(card);
+        app.reconcile_browser_dialogs();
+        assert_eq!(marks(&app), (None, None));
     }
 
     #[test]

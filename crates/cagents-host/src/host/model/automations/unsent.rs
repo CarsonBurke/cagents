@@ -5,9 +5,9 @@
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
 use super::{
-    Registry, automation_chat_detached, decode, encode, keep_channel, open_launch, read_automation,
-    read_definition, read_firing, settle_item, steward_queue, still_current, work_target,
-    write_automation, write_firing,
+    Registry, agent_over_stored, automation_chat_detached, decode, keep_channel, open_launch,
+    read_automation, read_definition, read_firing, settle_item, steward_queue, still_current,
+    work_target, write_automation, write_firing,
 };
 use crate::{
     agent_execution::{Accepted, Agent, Origin, Run, State},
@@ -27,11 +27,13 @@ impl Registry {
     /// Takes back the dispatch of a run that could not start for `why`,
     /// before its prompt was sent, for its scheduler to try again. False
     /// where the run is not an automation's to try again: it did start, its
-    /// agent was closed or taken over, or its automation changed.
+    /// agent was closed or taken over, its automation changed, or a newer
+    /// daemon already superseded the caller's expected revision/claim.
     pub(in crate::host) fn take_back_unsent_automation_run(
         &mut self,
         run: &Run,
         why: &str,
+        expected: Option<(u64, Option<uuid::Uuid>)>,
     ) -> Result<bool, String> {
         if run.state != State::Accepted
             || run.started_ms.is_some()
@@ -43,6 +45,20 @@ impl Registry {
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|error| error.to_string())?;
+        let current = super::super::execution::read_agent_run_in(&tx, run.id)?;
+        if current.state != State::Accepted || current.started_ms.is_some() {
+            return Ok(false);
+        }
+        if let Some((expected_rev, expected_claim)) = expected
+            && !super::super::execution::run_matches_expected_in(
+                &tx,
+                run.id,
+                expected_rev,
+                expected_claim,
+            )?
+        {
+            return Ok(false);
+        }
         let Some(mut firing) = firing_of(&tx, run.id)? else {
             return Ok(false);
         };
@@ -60,6 +76,11 @@ impl Registry {
         }
         tx.execute(
             "DELETE FROM agent_dispatches WHERE run=?1",
+            [run.id.to_string()],
+        )
+        .map_err(|error| error.to_string())?;
+        tx.execute(
+            "UPDATE agent_runs SET request=CASE WHEN json_valid(request) THEN json_remove(request,'$.pre_launch_claim') ELSE request END WHERE id=?1",
             [run.id.to_string()],
         )
         .map_err(|error| error.to_string())?;
@@ -191,7 +212,7 @@ impl Registry {
         agent.spec.account = Some(on.account.clone());
         tx.execute(
             "UPDATE agents SET record=?2 WHERE id=?1",
-            params![agent.id.to_string(), encode(&agent)?],
+            params![agent.id.to_string(), agent_over_stored(&tx, &agent)?],
         )
         .map_err(|error| error.to_string())?;
         firing.account = Some(on.clone());
@@ -225,7 +246,7 @@ impl Registry {
         agent.console = None;
         tx.execute(
             "UPDATE agents SET record=?2,session_id=NULL WHERE id=?1",
-            params![agent.id.to_string(), encode(&agent)?],
+            params![agent.id.to_string(), agent_over_stored(&tx, &agent)?],
         )
         .map_err(|error| error.to_string())?;
         tx.execute("UPDATE metadata SET sequence=sequence+1 WHERE key=0", [])

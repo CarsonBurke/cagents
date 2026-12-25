@@ -15,6 +15,13 @@ impl Cagents {
         if matches!(action, Action::ReopeningReady(..)) {
             return self.handle_chat_ui_inner(action);
         }
+        if let Action::Ready(target, ready) = &action
+            && ready.connects()
+            && self.page_waits_for_attachments(*target)
+        {
+            self.chat_ui.held_ready.push((*target, ready.clone()));
+            return Task::none();
+        }
         if self.workspace_write_held() {
             let completing = match &action {
                 Action::Ready(target, ready)
@@ -676,7 +683,10 @@ impl Cagents {
         }
         if let Some(target) = action.mutation_target()
             && (self.chat_awaiting_admission(target.card)
-                || self.chat_start_pending(target.card)
+                || (self.chat_start_pending(target.card)
+                    && !self.page_takes_while_connecting(target.card, &action)
+                    && !(action.only_writes() && self.chat_rejoins_quietly(target.card)))
+                || self.waits_for_chat_return(target.card)
                 || self
                     .card_state(target.card)
                     .is_none_or(|state| !state.existence.is_open()))
@@ -1468,6 +1478,7 @@ impl Cagents {
             }
             Action::Wake(target, wake) => return self.handle_chat_wake(target, wake),
             Action::SavedViewOpened(view, ready) => return self.saved_view_opened(view, &ready),
+            Action::PageWaited(start) => self.page_waited(start),
             Action::SignIn(target, account) => return self.sign_in_chat(target, account),
             Action::ResumeAfterSignIn(target) => {
                 return self.resume_after_sign_in(target);
@@ -2161,18 +2172,34 @@ impl Cagents {
                 }
             }
             Action::Find(target, query) => return self.find_typed(target, query),
+            Action::FindInput(target, query) => return self.find_input(target, query),
+            Action::FindDebounced(target, epoch) => return self.find_debounced(target, epoch),
             // Pressing the Previous or Next button blurs the search field;
             // the keyboard goes back to it, so Enter keeps stepping through
             // matches instead of reaching the composer and sending the draft.
             Action::FindNext(target, back) => {
-                return Task::batch([
-                    self.find_step(target, back),
+                let focus =
                     iced::widget::operation::focus(card_control_id(target.card, "chat-find"))
-                        .map(cosmic::Action::App),
-                ]);
+                        .map(cosmic::Action::App);
+                if let Some(flushed) = self.flush_find_debounce(target) {
+                    return if back {
+                        Task::batch([flushed, self.find_step(target, true), focus])
+                    } else {
+                        Task::batch([flushed, focus])
+                    };
+                }
+                return Task::batch([self.find_step(target, back), focus]);
             }
-            Action::FindArrow(target, forward) => return self.find_arrow(target, forward),
-            Action::FindEnter(target) => return self.find_enter(target),
+            Action::FindArrow(target, forward) => {
+                let flushed = self.flush_find_debounce(target).unwrap_or_else(Task::none);
+                return Task::batch([flushed, self.find_arrow(target, forward)]);
+            }
+            Action::FindEnter(target) => {
+                if let Some(flushed) = self.flush_find_for_enter(target) {
+                    return flushed;
+                }
+                return self.find_enter(target);
+            }
             // The list is pressed with the pointer, and the keyboard stays in
             // the field for the same reason.
             Action::FindChoose(target, item) => {
@@ -2183,7 +2210,9 @@ impl Cagents {
                 ]);
             }
             Action::FindSteps(target) => {
+                let flushed = self.flush_find_debounce(target).unwrap_or_else(Task::none);
                 return Task::batch([
+                    flushed,
                     self.find_steps(target),
                     iced::widget::operation::focus(card_control_id(target.card, "chat-find"))
                         .map(cosmic::Action::App),
@@ -2201,15 +2230,21 @@ impl Cagents {
             // The button goes while it searches again, and the keyboard goes
             // to the field, as from the other buttons beside it.
             Action::FindRetry(target) => {
+                let search = self
+                    .flush_find_debounce(target)
+                    .unwrap_or_else(|| self.retry_find(target));
                 return Task::batch([
-                    self.retry_find(target),
+                    search,
                     iced::widget::operation::focus(card_control_id(target.card, "chat-find"))
                         .map(cosmic::Action::App),
                 ]);
             }
             Action::FindTryAgain(target) => {
+                let search = self
+                    .flush_find_debounce(target)
+                    .unwrap_or_else(|| self.try_whole_find_again(target));
                 return Task::batch([
-                    self.try_whole_find_again(target),
+                    search,
                     iced::widget::operation::focus(card_control_id(target.card, "chat-find"))
                         .map(cosmic::Action::App),
                 ]);
@@ -3042,13 +3077,27 @@ impl Cagents {
                 let Some(runtime) = self.chat_runtime_mut(target) else {
                     return Task::none();
                 };
-                let changed = answers
-                    .iter()
-                    .any(|(_, became)| *became != chat::sent::Became::Pending);
-                let boot = runtime.session.proof.as_ref().map(|proof| &proof.boot_id);
+                let live = runtime.is_connected_live();
+                let current = if live {
+                    runtime.current_daemon_run()
+                } else {
+                    None
+                };
+                let retains_provider = runtime.session.native_continuity.retains_provider();
+                let mut changed = false;
                 let returned: Vec<_> = answers
                     .into_iter()
-                    .filter_map(|(key, became)| runtime.commands.became(key, became, boot))
+                    .filter_map(|(key, became)| {
+                        if live {
+                            changed |= became != chat::sent::Became::Pending;
+                            runtime
+                                .commands
+                                .became(key, became, current.as_ref(), retains_provider)
+                        } else {
+                            changed |= became == chat::sent::Became::NotSent;
+                            runtime.commands.defer_unconfirmed(key, became)
+                        }
+                    })
                     .collect();
                 let came_back = !returned.is_empty();
                 if came_back {
@@ -3067,7 +3116,7 @@ impl Cagents {
                     runtime.take_back_lined_up(returned);
                 }
                 runtime.prepare_local_prompt();
-                let again = runtime.commands.schedule_delivering();
+                let again = live && runtime.commands.schedule_delivering();
                 if changed {
                     self.persist();
                 }
@@ -4298,6 +4347,9 @@ impl Cagents {
                 let calendar = crate::ui_controls::Calendar::now();
                 if let Some(source) = self.sidebar_model.source_control.as_mut() {
                     source.relabel_history(&calendar);
+                }
+                for entry in self.inspector_sources.entries.values_mut() {
+                    entry.model.relabel_history(&calendar);
                 }
                 for card in self.cards.values_mut() {
                     if let CardRuntime::Chat(runtime) = card

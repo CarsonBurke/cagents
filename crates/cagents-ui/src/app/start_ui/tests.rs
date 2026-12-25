@@ -374,6 +374,34 @@ fn a_refused_address_opens_nothing_and_is_not_repeated() {
     assert!(!buttons.contains(&"Clone".to_owned()), "{buttons:?}");
 }
 
+/// What may be a password isn't kept for the window's next process, not even
+/// while it is typed, nor what is left of it as it is taken out.
+#[test]
+fn a_login_typed_into_an_address_is_not_kept() {
+    let mut app = app_with(&[]);
+    clone_action(&mut app, clone::Action::Open);
+    for (typed, kept) in [
+        ("https://", "https://"),
+        ("https://hunter2@host/o/r", ""),
+        ("https://hunter2host/o/r", ""),
+        ("", ""),
+        ("GIT_TOKEN", "GIT_TOKEN"),
+        ("GIT_TOKEN=", ""),
+        ("GIT_TOKEN=hunter2", ""),
+        ("GIT_TOKEN", ""),
+        ("", ""),
+        ("-chttp.extraHeader", "-chttp.extraHeader"),
+        ("-chttp.extraHeader=", ""),
+        ("-chttp.extraHeader=hunter2", ""),
+        ("", ""),
+        ("https://host/o/r", "https://host/o/r"),
+    ] {
+        clone_action(&mut app, clone::Action::Address(clone::Typed(typed.into())));
+        let form = serde_json::to_value(app.kept_clone()).unwrap();
+        assert_eq!(form["address"], kept, "{typed}");
+    }
+}
+
 #[test]
 fn a_clone_runs_in_its_own_terminal() {
     let mut app = app_with(&[(Provider::Codex, UsageStatus::Ok)]);

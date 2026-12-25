@@ -11,18 +11,49 @@
 //! the disk together.
 
 use super::*;
-use cagents_window_store::{Carried, CarriedKey, CarriedState, StateStore};
+use cagents_window_store::{Carried, CarriedBarrier, CarriedKey, CarriedState, StateStore};
 use serde::{Deserialize, Serialize, de::IgnoredAny};
 use std::{rc::Rc, sync::Weak};
 
+mod attachments;
+mod chats;
+mod editors;
+mod looks;
+mod open;
+mod places;
 mod typed;
+mod window;
 
 /// Every facet this version keeps up to date. A facet that isn't listed is
 /// marked as missed when this version opens the window.
-const FACETS: &[&str] = &[typed::UNSENT, typed::UNSENT_ASIDE];
+const FACETS: &[&str] = &[
+    attachments::ATTACHMENTS,
+    chats::DRAFT,
+    chats::DRAFT_ASIDE,
+    chats::PANE,
+    chats::KEPT,
+    chats::KEPT_ASIDE,
+    typed::UNSENT,
+    typed::UNSENT_ASIDE,
+    editors::PLACE,
+    window::VIEW,
+    window::STRIP,
+    places::PLACES,
+    looks::PLACES,
+    looks::LOOK,
+    open::CLONE,
+    open::FILES,
+    open::WORKTREE,
+    open::PULL_REQUEST,
+    open::RESUME,
+    open::QUICK_CHAT,
+    open::RENAME,
+    open::PALETTE,
+    open::AUTOMATIONS,
+];
 
 /// Those of them that hold what a person typed and hasn't sent.
-const UNSENT: &[&str] = &[typed::UNSENT];
+const UNSENT: &[&str] = &[chats::DRAFT, chats::KEPT, typed::UNSENT];
 
 /// How much of a text that gave way is kept.
 const ASIDE_BYTES: usize = 1 << 20;
@@ -42,6 +73,9 @@ struct Aside<T> {
 pub(super) struct State {
     /// `None` in a window that keeps no state, and where the file can't be
     /// used: the window's own store then has what it had before.
+    ///
+    /// What is drawn holds on to it weakly, to hand over what moves without a
+    /// message.
     store: Option<Rc<Carried>>,
     /// What each snapshot says instead where the file could be read and nothing
     /// more.
@@ -54,7 +88,20 @@ pub(super) struct State {
     aside: u64,
     /// The last snapshot of the window that says which changes it has.
     marked: Weak<WorkspaceState>,
+    attachments: attachments::Attachments,
+    chats: chats::Chats,
     typed: typed::Typed,
+    /// Where the editors were when that was last handed over.
+    editor_places: HashMap<CardId, crate::model::RepositoryNavigation>,
+    looks: looks::Looks,
+    /// What [`Cagents::window_view_stamp`] was when the window's view was last
+    /// handed over.
+    view: Option<u64>,
+    strip: Option<window::Strip>,
+    /// Where the lists and the keyboard were, until they are there again.
+    places: crate::interaction::OwedPlaces,
+    #[cfg(test)]
+    last_view: Option<serde_json::Value>,
 }
 
 impl State {
@@ -68,6 +115,7 @@ impl State {
             later: found.later().filter(|_| opened.is_err()),
             store: opened.ok().map(Rc::new),
             found,
+            attachments: attachments::Attachments::beside(store),
             ..Self::default()
         }
     }
@@ -133,13 +181,41 @@ impl State {
         }
     }
 
+    /// What a task waits with for what was handed over by then to be on disk.
+    /// A task that an update returns starts after its
+    /// [`Cagents::carry_changes`].
+    pub(super) fn barrier(&self) -> Option<CarriedBarrier> {
+        self.store.as_ref().map(|store| store.barrier())
+    }
+
     #[cfg(test)]
-    fn flush(&self) -> bool {
+    pub(super) fn flush(&self) -> bool {
         (self.store.as_ref()).is_some_and(|store| store.flush(Duration::from_secs(5)))
     }
 }
 
 impl Cagents {
+    /// Takes over what the process before this one left of how the window
+    /// looked, once the window's own store has been restored.
+    pub(super) fn restore_carried(&mut self) {
+        self.carried.restore_places();
+        self.restore_looks();
+    }
+
+    /// Goes on with what waited for what this update brought: chats that are
+    /// shown now, the accounts and projects, or the daemon.
+    pub(super) fn take_up_carried(&mut self) -> Option<Task<Message>> {
+        let tasks: Vec<_> = [
+            self.take_up_looks(),
+            self.relist_resume(),
+            self.return_to_automations(),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        (!tasks.is_empty()).then(|| Task::batch(tasks))
+    }
+
     /// Hands over what the update just made may have changed. Runs after every
     /// update, so it must cost nothing when nothing of it moved.
     pub(super) fn carry_changes(&mut self) {
@@ -147,7 +223,13 @@ impl Cagents {
             return;
         };
         store.hold();
+        self.carry_chats();
+        self.carry_attachments();
         self.carry_typed();
+        self.carry_editor_places();
+        self.carry_view();
+        self.carry_looks();
+        self.carry_open();
         store.release();
     }
 }

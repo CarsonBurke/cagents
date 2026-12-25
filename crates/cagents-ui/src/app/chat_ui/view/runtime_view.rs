@@ -531,7 +531,7 @@ impl Runtime {
                 .outgoing()
                 .any(|outgoing| outgoing.in_transcript())
             || self.choosing_attachments()
-            || self.disconnected
+            || (self.disconnected && !self.reconnects_quietly())
             || self.provider_stopped()
         {
             return None;
@@ -1234,6 +1234,9 @@ impl Runtime {
             None
         };
         match self.snapshot.send_now {
+            _ if self.holds_until_connected() => {
+                ("Queued", Some(format!("goes once {provider} connects")))
+            }
             _ if after_stop == Some(QueueTiming::HeldByStop) => {
                 queued("waits for you after the stop")
             }
@@ -2477,7 +2480,20 @@ impl Runtime {
         surface_scale: f32,
     ) -> Element<'a, Message> {
         let transition = transition.into();
-        let transitioning = !matches!(transition, ViewTransition::Idle);
+        let transitioning = transition.holds_pane();
+        let connecting_to_page = matches!(transition, ViewTransition::ConnectingToPage { .. });
+        // A page that only waits for its agent says so where the agent's
+        // model will be named, so that nothing moves when it connects.
+        let connecting = match transition {
+            ViewTransition::ConnectingToPage {
+                provider,
+                sends: false,
+                attaching: None,
+                long,
+                quiet,
+            } => Some((!quiet).then(|| connecting_words(provider, long))),
+            _ => None,
+        };
         if self.awaiting_admission() {
             return self.pending_admission_view(
                 transcript_clearance,
@@ -2856,7 +2872,10 @@ impl Runtime {
                                 || snapshot.history_loading
                                 || self.paging() == Some(Page::Latest)
                                 || self.deferred_page == Some(HistoryNavigation::Latest)))
-                        || {
+                        || (edge != scroll::Edge::Start
+                            && self.scroll_memory.unread(self.selected_subagent.as_deref())
+                            && self.opening_pending(selected, content_width))
+                        || self.preparation.error().is_none() && {
                             let items = selected
                                 .map_or(snapshot.items.as_slice(), |agent| agent.items.as_slice());
                             match edge {
@@ -3132,7 +3151,7 @@ impl Runtime {
         let transcript_layer = crate::ui_trace::region("transcript", transcript_layer);
         let transcript_layer = crate::interaction::layer(
             transcript_layer,
-            self.history_retry_view(transitioning)
+            self.history_retry_view(transitioning && !connecting_to_page)
                 .unwrap_or_else(|| widget::Space::new().into()),
         );
         // The jump to new activity floats over the transcript's foot rather
@@ -3181,7 +3200,8 @@ impl Runtime {
         // itself.
         // An explicit resume says so on its own stopped control, whereas a
         // silently parked conversation wakes with a subtle inline status.
-        if transitioning
+        if (transitioning || connecting_to_page)
+            && connecting.is_none()
             && self.queued.is_none()
             && (!matches!(transition, ViewTransition::Resuming) || self.silently_parked())
             && !(matches!(transition, ViewTransition::Connecting)
@@ -3195,10 +3215,7 @@ impl Runtime {
         if self.closed_elsewhere {
             content.push(self.closed_draft_controls(transitioning));
         } else if waiting_for_workspace
-            && (self.view_refused.is_some()
-                || self.capacity_refused()
-                || self.identity_refused()
-                || self.missing_cli_failed())
+            && (self.view_refused.is_some() || self.capacity_refused() || self.identity_refused())
         {
             content.push(design::caption(WAITING_FOR_WORKSPACE).into());
         } else if self.view_refused.is_some() {
@@ -3237,14 +3254,20 @@ impl Runtime {
                     .on_press_maybe(enabled.then(|| action(Action::MoveDraftToNewChat(target))))
                     .into(),
             );
-        } else if let Some(provider) = self
-            .missing_cli_provider()
-            .filter(|_| !waiting_for_account_home)
-        {
-            content.push(self.missing_cli_controls(provider, transitioning, missing_cli_action));
+        } else if let Some(provider) = self.missing_cli_provider() {
+            content.push(self.missing_cli_controls(
+                provider,
+                transitioning,
+                missing_cli_action,
+                waiting_for_account_home,
+                waiting_for_workspace,
+            ));
         } else if !waiting_for_account_home
+            // Its line above says that it is on its way.
+            && !connecting_to_page
             && (self.start_blocked.is_some()
-                || ((self.disconnected || (self.provider_stopped() && !self.silently_parked()))
+                || (((self.disconnected && !self.reconnects_quietly())
+                    || (self.provider_stopped() && !self.silently_parked()))
                     && self.auth_error().is_none()))
         {
             content.push(self.stopped_controls(
@@ -3698,6 +3721,7 @@ impl Runtime {
                 ViewTransition::CheckingAccountUsage
                     | ViewTransition::ChoosingAccount
                     | ViewTransition::PreparingAutomaticDraft
+                    | ViewTransition::ConnectingToPage { sends: true, .. }
                     | ViewTransition::MovingAccount {
                         send: Some(PendingSend::Waiting),
                         ..
@@ -4251,6 +4275,18 @@ impl Runtime {
             if fit != FooterFit::Tight {
                 status.extend(controls.account.take());
             }
+        }
+        if let Some(words) = connecting {
+            // The line is as tall with nothing to say yet.
+            status.push(footer_cell(
+                widget::container(words.map_or_else(
+                    || widget::Space::new().into(),
+                    |words| -> Element<'_, Message> {
+                        crate::ui_controls::FadeText::caption(words).into()
+                    },
+                ))
+                .height(design::LINE_CAPTION),
+            ));
         }
         let notice = permissions::notice(snapshot).map(|notice| {
             // A narrow footer shows the mark alone, so the tooltip says what

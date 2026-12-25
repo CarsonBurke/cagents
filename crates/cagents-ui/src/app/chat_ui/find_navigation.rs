@@ -55,6 +55,9 @@ impl Intent {
 /// How long the transcript keeps its size before the match is brought in view
 /// in it, so that a window being dragged asks for that once.
 const ROOM_SETTLES: Duration = Duration::from_millis(100);
+/// How long Find waits after a keystroke before starting a new search and
+/// rebuilding highlight state, keeping rapid typing in long chats responsive.
+const FIND_DEBOUNCE: Duration = Duration::from_millis(120);
 #[derive(Default)]
 pub(super) struct State {
     clock: Arc<AtomicU64>,
@@ -85,10 +88,13 @@ pub(super) struct State {
     /// How much of the transcript's height the list of matches took when it
     /// was last seen to it that the match the reader is at is clear of it.
     covers: f32,
-    /// Whether the reader moved on from the match they were last brought to.
+    /// Whether the reader has moved on by themselves since they last asked for
+    /// a match. Find brings them nowhere until they ask again.
     moved: Arc<AtomicBool>,
     /// See [`State::moves`].
     moves: Arc<AtomicU64>,
+    /// How many of those were only that the chat went out of sight.
+    leaves: u64,
     /// See [`State::trip`].
     trips: Arc<AtomicU64>,
     /// How large the transcript was when last drawn with Find open, and how
@@ -100,6 +106,14 @@ pub(super) struct State {
     wheel: f32,
     /// What was last said of the search.
     pub(super) spoken: std::cell::RefCell<Option<Spoken>>,
+    /// Keystrokes typed in the Find bar waiting for [`FIND_DEBOUNCE`] to
+    /// elapse before becoming the active search query.
+    pub(super) draft: Option<String>,
+    /// Incremented on every keystroke, flush, or close so stale debounce
+    /// timers cannot commit an older prefix.
+    typing_epoch: u64,
+    /// Pending debounce sleep, aborted automatically on the next keystroke.
+    typing: Option<iced::task::Handle>,
 }
 /// What a search came to, as it is said to someone who can't see the bar.
 pub(super) struct Spoken {
@@ -139,6 +153,10 @@ enum List {
     Taken,
 }
 impl State {
+    /// Whether Find is open with the list of its matches.
+    pub(super) fn lists_matches(&self) -> bool {
+        self.list == List::Open
+    }
     #[cfg(test)]
     pub(super) fn pending(&self) -> bool {
         self.pending.is_some()
@@ -201,6 +219,33 @@ impl State {
     /// Counts one more of [`Self::moves`].
     pub(super) fn reader_moved(&self) {
         self.moves.fetch_add(1, Ordering::AcqRel);
+    }
+    /// The reader asks for a match, from wherever they have moved to since.
+    fn asked(&mut self) {
+        if self.moved.swap(false, Ordering::AcqRel) {
+            self.forget_presses();
+            self.whole.stay();
+        }
+    }
+    /// The transcript is no longer drawn. A reader on the way to a match is
+    /// brought there once it is again.
+    pub(super) fn hide(&mut self) {
+        // One whose window was resized meanwhile is on the way all the same.
+        if self.pending.as_ref().is_some_and(|pending| !pending.counts)
+            && !self.moved.load(Ordering::Acquire)
+        {
+            self.whole.return_to_match();
+        }
+        self.cancel_all();
+    }
+    /// The chat goes out of the reader's sight.
+    pub(super) fn reader_left(&mut self) {
+        self.reader_moved();
+        self.leaves += 1;
+    }
+    /// How many of [`Self::moves`] they made with the chat before them.
+    pub(super) fn moves_in_sight(&self) -> u64 {
+        self.moves() - self.leaves
     }
     /// Nothing is looked for any more. A reader who was going to no match goes
     /// on to wherever else they are going.
@@ -871,7 +916,6 @@ impl Cagents {
         runtime.scroll_memory.cancel_history_wheel();
         runtime.find_navigation.cancel_navigation();
         runtime.find_navigation.reader_moved();
-        (runtime.find_navigation.moved).store(false, Ordering::Release);
         let anchor = runtime.find_plan_anchor(&key, &item);
         let (mut pending, deadline) = set_out(runtime, (key, item), false);
         pending.resume = Some(false);
@@ -1125,7 +1169,6 @@ impl Cagents {
         };
         Task::batch([navigation, whole])
     }
-
     /// Shows `selected`'s transcript, or the conversation's own with `None`,
     /// and searches it for what Find has open. The reader stays where they are.
     pub(super) fn show_subagent(
@@ -1173,6 +1216,25 @@ impl Cagents {
         runtime.search_for(last);
         runtime.find_navigation.whole.stay();
         self.find_wanted(target)
+    }
+    /// Opens Find with `query` as another process of the window left it, with
+    /// its list if that was `listed`. `None` where it is open already.
+    pub(super) fn reopen_find(
+        &mut self,
+        target: Target,
+        query: String,
+        listed: bool,
+    ) -> Option<Task<Message>> {
+        let runtime = self.chat_runtime_mut(target)?;
+        if runtime.find.is_some() {
+            return None;
+        }
+        runtime.find_navigation.last = query;
+        let opened = self.open_find(target);
+        if !listed && let Some(runtime) = self.chat_runtime_mut(target) {
+            runtime.find_navigation.list = List::Taken;
+        }
+        Some(opened)
     }
     /// Finds `query` and goes to its first match, as opening Find, typing it
     /// and pressing Enter does. The keyboard stays where it is.
@@ -1247,11 +1309,78 @@ impl Cagents {
         let Some(runtime) = self.chat_runtime_mut(target) else {
             return Task::none();
         };
+        runtime.find_navigation.draft = None;
+        runtime.find_navigation.typing = None;
+        runtime.find_navigation.typing_epoch = runtime.find_navigation.typing_epoch.wrapping_add(1);
         if runtime.find_navigation.list == List::Taken {
             runtime.find_navigation.list = List::Open;
         }
         runtime.search_for(query);
         self.find_wanted(target)
+    }
+    /// Records a keystroke in the Find bar and debounces the search so rapid
+    /// typing echoes immediately without re-indexing or rebuilding highlights.
+    /// Clearing the query commits at once.
+    pub(super) fn find_input(&mut self, target: Target, query: String) -> Task<Message> {
+        let Some(runtime) = self
+            .chat_runtime_mut(target)
+            .filter(|runtime| runtime.find.is_some())
+        else {
+            return Task::none();
+        };
+        if query.is_empty() {
+            return self.find_typed(target, query);
+        }
+        let navigation = &mut runtime.find_navigation;
+        navigation.draft = Some(query);
+        navigation.typing_epoch = navigation.typing_epoch.wrapping_add(1);
+        let epoch = navigation.typing_epoch;
+        let (wait, handle) = cosmic::task::future(async move {
+            tokio::time::sleep(FIND_DEBOUNCE).await;
+            action(Action::FindDebounced(target, epoch))
+        })
+        .abortable();
+        navigation.typing = Some(handle.abort_on_drop());
+        wait
+    }
+    /// Commits a debounced Find draft once the timer for `epoch` fires.
+    pub(super) fn find_debounced(&mut self, target: Target, epoch: u64) -> Task<Message> {
+        let Some(runtime) = self
+            .chat_runtime_mut(target)
+            .filter(|runtime| runtime.find.is_some())
+        else {
+            return Task::none();
+        };
+        let navigation = &mut runtime.find_navigation;
+        if navigation.typing_epoch != epoch {
+            return Task::none();
+        }
+        navigation.typing = None;
+        let Some(query) = navigation.draft.take() else {
+            return Task::none();
+        };
+        self.find_typed(target, query)
+    }
+    /// Immediately commits any pending debounced Find draft, returning the
+    /// started search task when a draft was waiting.
+    pub(super) fn flush_find_debounce(&mut self, target: Target) -> Option<Task<Message>> {
+        let runtime = self.chat_runtime_mut(target)?;
+        let navigation = &mut runtime.find_navigation;
+        let query = navigation.draft.take()?;
+        navigation.typing = None;
+        navigation.typing_epoch = navigation.typing_epoch.wrapping_add(1);
+        Some(self.find_typed(target, query))
+    }
+    /// Commits any pending debounced Find draft for Enter, closing an open
+    /// match list without skipping past the first match.
+    pub(super) fn flush_find_for_enter(&mut self, target: Target) -> Option<Task<Message>> {
+        let flushed = self.flush_find_debounce(target)?;
+        if let Some(runtime) = self.chat_runtime_mut(target)
+            && runtime.find_navigation.list == List::Open
+        {
+            runtime.find_navigation.list = List::Taken;
+        }
+        Some(flushed)
     }
     /// Goes on to the next match, down through those of the row the reader is
     /// at and then to the next older row, or, `back`, the other way.
@@ -1259,6 +1388,7 @@ impl Cagents {
         let Some(runtime) = self.chat_runtime_mut(target) else {
             return Task::none();
         };
+        runtime.find_navigation.asked();
         runtime.refresh_find();
         let past = runtime.find_navigation.press(back);
         if past == 0 {
@@ -1315,6 +1445,7 @@ impl Cagents {
         let Some(runtime) = self.chat_runtime_mut(target) else {
             return Task::none();
         };
+        runtime.find_navigation.asked();
         if runtime.find_navigation.list == List::Taken {
             runtime.find_navigation.list = List::Open;
         }
@@ -1332,6 +1463,7 @@ impl Cagents {
         let Some(runtime) = self.chat_runtime_mut(target) else {
             return Task::none();
         };
+        runtime.find_navigation.asked();
         // With no match listed, the last line is the only one there is.
         let whole = &runtime.find_navigation.whole;
         let listed = runtime.find_list_open() && whole.len() > 0;
@@ -1350,6 +1482,12 @@ impl Cagents {
         let Some(runtime) = self.chat_runtime_mut(target) else {
             return Task::none();
         };
+        // The clicked row belongs to the active query, so discard any newer
+        // debounced keystroke rather than yanking the reader away later.
+        runtime.find_navigation.draft = None;
+        runtime.find_navigation.typing = None;
+        runtime.find_navigation.typing_epoch = runtime.find_navigation.typing_epoch.wrapping_add(1);
+        runtime.find_navigation.asked();
         runtime.refresh_find();
         runtime.find_navigation.list = List::Taken;
         runtime.find_navigation.whole.choose(item);
@@ -1611,12 +1749,24 @@ impl Cagents {
             })
     }
     /// Goes to the match the reader wants, bringing the window to it first
-    /// where it is not loaded. What they see stays until it is.
+    /// where it is not loaded. What they see stays until it is. One whose
+    /// transcript isn't drawn goes once it is, and one who has moved on since
+    /// they asked stays where they are.
     fn go_to_match(&mut self, target: Target) -> Task<Message> {
-        let Some(runtime) = self.chat_runtime_mut(target) else {
+        let Some(runtime) = self
+            .chat_runtime_mut(target)
+            .filter(|runtime| runtime.is_visible() && !runtime.presentation_evicted)
+        else {
             return Task::none();
         };
         let navigation = &mut runtime.find_navigation;
+        if navigation.moved.load(Ordering::Acquire) {
+            navigation.forget_presses();
+            if navigation.whole.stay_put() {
+                navigation.arrive_at_row();
+            }
+            return Task::none();
+        }
         let awaited = navigation.whole.awaits();
         let row = navigation.whole.go();
         if row.is_some() {
@@ -2465,6 +2615,7 @@ impl Runtime {
     /// Has everything searched for `query` anew.
     fn search_for(&mut self, query: String) {
         self.find_navigation.reader_moved();
+        self.find_navigation.asked();
         self.find_navigation.cancel_all();
         self.restore_find_disclosures();
         if query.is_empty() {
@@ -2558,6 +2709,15 @@ impl Runtime {
             || whole.ticks(around),
         );
     }
+    /// Text currently displayed in the Find input: the latest debounced draft
+    /// while typing, or the active search query once settled.
+    pub(super) fn find_input_text(&self) -> Option<&str> {
+        self.find.as_ref()?;
+        self.find_navigation
+            .draft
+            .as_deref()
+            .or(self.find.as_deref())
+    }
     /// Ends the search, and keeps its text for when Find is opened again.
     pub(super) fn close_find(&mut self) {
         self.find_navigation.cancel_all();
@@ -2570,8 +2730,16 @@ impl Runtime {
         self.find_navigation.covers = 0.0;
         self.find_navigation.room = None;
         self.find_navigation.settling = None;
+        self.find_navigation.typing = None;
+        self.find_navigation.typing_epoch = self.find_navigation.typing_epoch.wrapping_add(1);
+        let drafted = self
+            .find_navigation
+            .draft
+            .take()
+            .filter(|query| !query.is_empty());
         self.restore_find_disclosures();
-        if let Some(query) = self.find.take().filter(|query| !query.is_empty()) {
+        let active = self.find.take().filter(|query| !query.is_empty());
+        if let Some(query) = drafted.or(active) {
             self.find_navigation.last = query;
         }
         self.refresh_failure_previews();
@@ -3511,7 +3679,12 @@ impl Cagents {
     /// Searches again for what a search left out.
     pub(super) fn try_whole_find_again(&mut self, target: Target) -> Task<Message> {
         if let Some(runtime) = self.chat_runtime_mut(target) {
-            runtime.find_navigation.whole.try_again();
+            let navigation = &mut runtime.find_navigation;
+            // They ask for the match they weren't brought to.
+            if navigation.whole.unreached() {
+                navigation.moved.store(false, Ordering::Release);
+            }
+            navigation.whole.try_again();
         }
         self.follow_whole_find(target)
     }

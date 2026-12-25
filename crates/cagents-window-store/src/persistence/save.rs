@@ -205,7 +205,7 @@ pub(super) fn save_workspace_transaction(
         .map(|(id, _)| *id)
         .collect::<BTreeSet<_>>();
     // Only an open chat can come back to show what its provider held.
-    let open_chats = open_chat_sessions(&state.cards);
+    let open_chats = state.cards.open_chats();
     let folded = held_queue::Folded::of(state, |id| open_chats.contains_key(id));
     set_chat_metadata(
         transaction,
@@ -638,18 +638,6 @@ fn savepoint(transaction: &Transaction<'_>, statement: &str) -> Result<()> {
     Ok(())
 }
 
-/// The conversation each open chat card holds, by card.
-pub(super) fn open_chat_sessions(cards: &Cards) -> HashMap<CardId, &crate::chat::Session> {
-    cards
-        .iter()
-        .filter(|card| card.existence.is_open())
-        .filter_map(|card| match &card.kind {
-            CardKind::Chat(session) => Some((card.id, session)),
-            _ => None,
-        })
-        .collect()
-}
-
 /// Writes a card the snapshot holds open.
 ///
 /// A card offered as this connection last settled it, over the row that
@@ -869,6 +857,12 @@ pub(super) fn save_card(
         write.content_hash,
         timestamp,
     ])?;
+    if let CardKind::Terminal(terminal) = &card.kind
+        && (is_own_console(card.id, &terminal.launch)
+            || restarts_stored_terminal(transaction, card.id, terminal)?)
+    {
+        release_prior_terminal(transaction, card.id, terminal.id)?;
+    }
     save_card_payload(transaction, &card_id, &write, card_generation, timestamp)?;
     Ok(SavedCard {
         generation: card_generation,
@@ -1084,8 +1078,61 @@ fn write_card_tombstone(
     Ok(generation)
 }
 
+/// Whether `launch` opens the console of the agent whose pane `card` is.
+///
+/// An agent's pane has the agent's ID for life, and the daemon alone says what
+/// it shows: the agent's chat, or the console opened for that chat. Both get
+/// another ID when the agent goes on in a new process, so neither can prove
+/// that it follows from what the card held before.
+fn is_own_console(card: CardId, launch: &crate::model::LaunchRecipe) -> bool {
+    crate::agent_execution::console_agent(launch)
+        .is_some_and(|agent| agent.as_uuid() == card.as_uuid())
+}
+
+/// Whether the terminal stored for `card` is the console of its own agent.
+fn holds_own_console(transaction: &Transaction<'_>, card: CardId) -> Result<bool> {
+    let recipe = transaction
+        .query_row(
+            "SELECT recipe_json FROM terminal_recipes WHERE card_id = ?1",
+            [card.to_string()],
+            |row| column_bytes(row, 0),
+        )
+        .optional()?;
+    Ok(recipe
+        .and_then(|recipe| serde_json::from_slice::<crate::model::LaunchRecipe>(&recipe).ok())
+        .is_some_and(|launch| is_own_console(card, &launch)))
+}
+
+/// Whether `terminal` was started in place of the one stored for `card`, by
+/// one restart or several.
+///
+/// The window where somebody restarts a terminal records that itself. Any
+/// other window only finds the new terminal in the pane, and that one names
+/// the first of them all and the one it replaced.
+fn restarts_stored_terminal(
+    transaction: &Transaction<'_>,
+    card: CardId,
+    terminal: &TerminalSession,
+) -> Result<bool> {
+    let Some(origin) = terminal.recovery_origin else {
+        return Ok(false);
+    };
+    Ok(transaction
+        .prepare_cached(
+            "SELECT 1 FROM terminal_recipes
+             WHERE card_id = ?1 AND coalesce(recovery_origin, terminal_id) = ?2
+               AND predecessor IS NOT ?3",
+        )?
+        .exists(params![
+            card.to_string(),
+            origin.to_string(),
+            terminal.id.to_string()
+        ])?)
+}
+
 /// Kind changes are restricted to an exact conversation handoff, within the
-/// same workspace/card CAS transaction as the following payload write.
+/// same workspace/card CAS transaction as the following payload write. Only an
+/// agent's own console and the agent's chat take each other's place freely.
 fn validate_card_conversion(
     transaction: &Transaction<'_>,
     card: &CardState,
@@ -1093,6 +1140,10 @@ fn validate_card_conversion(
 ) -> Result<()> {
     let invalid = || invalid_state!("card {} has an invalid chat/terminal conversion", card.id);
     match (previous.kind, &card.kind) {
+        (PersistedCardKind::Terminal, CardKind::Chat(_))
+            if holds_own_console(transaction, card.id)? => {}
+        (PersistedCardKind::Chat, CardKind::Terminal(terminal))
+            if is_own_console(card.id, &terminal.launch) => {}
         (PersistedCardKind::Terminal, CardKind::Chat(session)) => {
             let source = session.terminal.as_deref();
             if source.is_some_and(|source| {
@@ -1189,6 +1240,9 @@ fn validate_card_conversion(
             if terminal.id != session.id {
                 rekey_terminal_handoff(transaction, card.id, session.id, terminal.id)?;
             }
+            // Once the chat has gone on under another ID, the row the card
+            // still has is that of a terminal from before.
+            release_prior_terminal(transaction, card.id, terminal.id)?;
         }
         _ => return Err(invalid()),
     }
@@ -1306,6 +1360,47 @@ fn rekey_terminal_handoff(
             params![destination.to_string(), source.to_string()],
         )?;
     }
+    Ok(())
+}
+
+/// Frees the terminal row of `card` for `next`, unless it is already that
+/// terminal's. What the terminal before it wrote stays claimed.
+fn release_prior_terminal(
+    transaction: &Transaction<'_>,
+    card: CardId,
+    next: TerminalId,
+) -> Result<()> {
+    let Some((prior, output)) = transaction
+        .query_row(
+            "SELECT recipe.terminal_id, transcript.path_json
+             FROM terminal_recipes AS recipe
+             LEFT JOIN transcript_metadata AS transcript ON recipe.terminal_id = transcript.terminal_id
+             WHERE recipe.card_id = ?1 AND recipe.terminal_id != ?2",
+            params![card.to_string(), next.to_string()],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)),
+        )
+        .optional()?
+    else {
+        return Ok(());
+    };
+    let output: Option<PathBuf> = output
+        .as_deref()
+        .map(|path| from_json("transcript path", path))
+        .transpose()?;
+    save_prior_terminal_output(
+        transaction,
+        Some(card),
+        parse_id("terminal", &prior)?,
+        output.as_deref(),
+    )?;
+    transaction.execute(
+        "DELETE FROM transcript_metadata WHERE terminal_id = ?1",
+        [&prior],
+    )?;
+    transaction.execute(
+        "DELETE FROM terminal_recipes WHERE terminal_id = ?1",
+        [&prior],
+    )?;
     Ok(())
 }
 
@@ -1946,6 +2041,11 @@ pub(super) fn adopt_chat_identity_transaction(
         return Ok(());
     };
     if kind != PersistedCardKind::Chat.as_str() {
+        if holds_own_console(transaction, card_id)? {
+            // The chat this console gave way to was never saved. The snapshot
+            // that follows stores the one the agent went on in.
+            return Ok(());
+        }
         return Err(invalid_state!("card {card_id} is not a chat card"));
     }
     let content = content.ok_or_else(|| {
@@ -2243,14 +2343,11 @@ pub(super) fn replace_terminal_identity_transaction(
         return Err(invalid_state!("card {card_id} is not a terminal card"));
     }
 
-    let (actual_terminal_id, generation, saved_output) = transaction
+    let (actual_terminal_id, generation) = transaction
         .query_row(
-            "SELECT recipe.terminal_id, recipe.generation, transcript.path_json
-             FROM terminal_recipes AS recipe
-             LEFT JOIN transcript_metadata AS transcript ON recipe.terminal_id = transcript.terminal_id
-             WHERE recipe.card_id = ?1",
+            "SELECT terminal_id, generation FROM terminal_recipes WHERE card_id = ?1",
             [card_id.to_string()],
-            |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?, row.get::<_, Option<String>>(2)?)),
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
         )
         .optional()?
         .ok_or_else(|| {
@@ -2278,30 +2375,8 @@ pub(super) fn replace_terminal_identity_transaction(
             params![to_json(&archived)?, timestamp, owner.to_string()],
         )?;
     }
-    let saved_output: Option<PathBuf> = saved_output
-        .as_deref()
-        .map(|path| from_json("transcript path", path))
-        .transpose()?;
-    save_prior_terminal_output(
-        transaction,
-        Some(card_id),
-        expected_terminal_id,
-        saved_output.as_deref(),
-    )?;
+    release_prior_terminal(transaction, card_id, replacement.id)?;
     save_prior_terminal_outputs(transaction, card_id, previous_output)?;
-    transaction.execute(
-        "DELETE FROM transcript_metadata WHERE terminal_id = ?1",
-        [expected_terminal_id.to_string()],
-    )?;
-    let deleted = transaction.execute(
-        "DELETE FROM terminal_recipes WHERE terminal_id = ?1 AND card_id = ?2",
-        params![expected_terminal_id.to_string(), card_id.to_string()],
-    )?;
-    if deleted != 1 {
-        return Err(invalid_state!(
-            "terminal identity {expected_terminal_id} changed during relaunch"
-        ));
-    }
     // A closed historical owner has just been archived. Updating this same
     // terminal row transfers ownership without dropping its transcript metadata.
     transaction.execute(

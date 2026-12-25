@@ -164,7 +164,9 @@ signed; `SHA256SUMS` leaves both files out.
   SHA-256 of the compressed bytes. `part` says what an installation may leave
   out: `base` is everywhere, `desktop` is the window, the editor and dictation,
   and `browser` is Chromium with its credits. A file `release-files` doesn't know
-  is `base`.
+  is `base`. `protocol` and `oldest_protocol` say which protocols the release's
+  service answers; the second is `OLDEST_PROTOCOL` in the release's source, and
+  absent when that names none.
 
 `release-files check` then unpacks every piece and requires exactly the archive's
 files, modes and layout. `publish-release` runs it again before it uploads
@@ -235,7 +237,9 @@ cagents-VERSION/share/doc/cagents/{LICENSE,THIRD-PARTY-NOTICES}
 - `versions/VERSION/` is the tree, and `current` links to the version that
   serves. The installer switches it atomically, keeps the version it replaced
   for rollback (named in `.previous`), and removes older trees that no running
-  process uses, or none when `lsof` cannot tell.
+  process uses, or none when `lsof` cannot tell. A version that cagents prepared
+  itself lies in `versions/VERSION-HASH/`, where `.cagents-files.json` says which
+  version it is; the installer leaves those to the background service to remove.
 - `Cagents.app` is a stable launcher bundle. Its executable, a small C program
   (`packaging/macos/launcher.c`), runs the real path of `current/bin/cagents-ui`.
   Launch Services and the Dock keep one application across updates, because
@@ -781,6 +785,8 @@ see [Trust generations](#trust-generations).
 3. Build the website again, which links to the latest release it finds and
    notices neither step:
    `gh workflow run pages.yml -R CarsonBurke/cagents --ref main`
+4. From 0.2.20 on, publish an [update status](#the-update-status) that names it,
+   so that computers that try versions early let go of it too.
 
 Change nothing else about it, and never delete it: the computers that took it
 update from it, as after failed canaries. Its description says that it was
@@ -911,6 +917,9 @@ that release with a key that every build of the current generation trusts,
 such as the security key, then sign later releases with the remaining keys.
 Builds that have not yet installed it still trust the dropped key, and its
 holder can sign updates for them until they do.
+
+Before a key leaves `release-keys.pub`, the [statement about the status
+key](#the-status-key) may need a signature by another one.
 
 ### Signing in GitHub Actions
 
@@ -1138,6 +1147,9 @@ To recover from a leaked Actions key:
 
 Releases after it are signed in Actions again.
 
+The key for update statuses is another one, and [ends without a
+release](#the-status-key).
+
 A signature proves who made a release, not that it is the newest. Whoever can
 publish on GitHub can point `latest` at an older signed release: installed
 builds are then not offered anything newer, though never anything older than
@@ -1148,6 +1160,196 @@ Development builds, and rehearsal builds compiled with
 `CAGENTS_UPDATE_FEED` instead of GitHub: an `https://` URL or `file:///`
 directory with the same layout (`latest/download/…` and `download/vVERSION/…`).
 Published builds ignore that variable.
+
+### The update status
+
+From 0.2.20 on, installed builds also ask which versions were taken back, and
+which one is offered early to those who set `early_updates = true`. They read it
+from one address that never moves: the asset `cagents-update-status.json` of the
+release `update-status`, a prerelease that is never the latest and holds no
+version of cagents. It is signed for the namespace `cagents-status`, by a release
+key or by a [status key](#the-status-key).
+
+Only GitHub's latest release decides what everybody is offered, and installers
+and builds before 0.2.20 know nothing else. So a version is [taken
+back](#taking-a-release-back) there first, and only then does a status name it:
+`scripts/release-status` refuses to while GitHub's latest release still offers
+it on every platform. The status then takes it also from computers that try
+versions early, and says why. Taken back on one platform only, it stays GitHub's
+latest release, and the installer and builds before 0.2.20 still get it there;
+`make` says so.
+
+On a computer that has a release key, this works without any setting on GitHub:
+
+```bash
+scripts/release-status make --withdraw 0.2.21 --reason "Chats lose their drafts" --output status.json
+scripts/release-status sign status.json --key KEY --output cagents-update-status.json
+scripts/release-status check cagents-update-status.json
+scripts/release-status publish cagents-update-status.json
+```
+
+`make` starts from the published status, changes what you name, and prints the
+result and what is different: read it before you sign, for the reason is shown
+to people. `check` reads the signed file as an installed build does, and without
+a file the published one. It also tries the release keys that each release since
+0.2.20 trusts. `publish` checks everything again against GitHub and asks for the
+status's name. If it was cut off, run it again. If this status ends a withdrawal
+in a new [turn](#turns), `publish` wants the same `--restore V` as `make`, since
+the published status may be newer than the one you started from.
+
+| `make` option | What it says |
+|---|---|
+| `--withdraw V --reason TEXT` | V is taken back, on every platform unless `--target PLATFORM` after it names some. Can be given several times |
+| `--go-back` | after `--withdraw`: computers that run V should leave it (0.2.20 doesn't act on this yet). Only a release key can say this |
+| `--restore V` | V is no longer taken back |
+| `--candidate V` | V, published but newer than the latest release, is offered early; `none` ends that |
+| `--latest V` | a note of the latest release, which no build acts on; `none` drops it |
+| `--new-turn` | begins a new turn, see below |
+
+A status replaces the one before it as a whole, so `make` never drops anything
+unsaid. A `--withdraw` for a version that is taken back already must cover the
+same platforms and keep its `--go-back`, or come with `--restore`. A release that
+everybody was offered and that is a prerelease now was taken back, so every
+status has to name it, and it can't be a candidate again.
+
+Once everybody is offered a candidate, publish a status without it. Until then,
+computers with `early_updates` would keep to it even if it is taken off `latest`
+again. `make` without any option leaves it out by itself.
+
+#### Turns
+
+Every status has a turn, which is the time in UTC when the turn began, and a
+number within it: `202612250515.2` is the second of its turn. Installed builds
+ignore a status that isn't newer than the last one they read, and any status of a
+later turn is newer than all of an earlier one. `make` stays in the current turn.
+`--new-turn` begins the next, which only a release key can do. You need it:
+
+- when the published status is lost, damaged, or has something in it that the
+  script doesn't know. Nothing is carried on from one that no build can read, so
+  name every version that is still taken back. Publish the new one within an
+  hour of making it.
+- when a status key was stolen. Then the thief may have written the published
+  status, so `make` shows it and asks about each version in it: `--keep V` if it
+  is still taken back, `--restore V` if not. `--keep all` keeps everything it says.
+  The thief may also have left something out, which nothing can ask about: compare
+  the new status with the summaries of earlier runs of the workflow. `--keep`
+  takes over the reason and the platforms too, so check them, or state them anew
+  with `--withdraw`.
+
+A new turn ends that of the status key too, and the workflow then needs a [new
+key](#the-status-key).
+
+Never delete the release `update-status` and never make it the latest. Keep
+immutable releases off for the repository, because its one asset has to be
+replaced.
+
+#### The status key
+
+The Update status workflow (`.github/workflows/release-status.yml`) signs a
+status without a release key at hand. Run it twice: the first run shows the exact
+document and its SHA-256, and signs nothing. The second takes the same inputs and
+that SHA-256, and signs and publishes only that document. The published status
+must not have changed in between.
+
+```sh
+gh workflow run release-status.yml -R CarsonBurke/cagents --ref main -f withdraw=0.2.21 -f reason='Chats lose their drafts'
+gh workflow run release-status.yml -R CarsonBurke/cagents --ref main -f withdraw=0.2.21 -f reason='Chats lose their drafts' -f sha256=SHA256
+```
+
+If the second run fails in its last step, the status is published, but some
+releases don't accept it: see below about replacing a release key.
+
+It signs with a key of its own, kept in the environment `update-status`, which
+only `main` can use. No build knows that key. A release key says that it signs
+the statuses of one turn, in a statement signed for the namespace
+`cagents-status-key`, and the published file carries that statement beside the
+status. The statements are in `packaging/update-status-keys`, one file for each
+turn. The newest one counts, and nothing is built from them. While there is none,
+only release keys sign.
+
+The key is good for nothing but statuses. It can't sign a release, a bridge, a
+file list or a statement about another key.
+
+One-time setup, by the repository owner:
+
+```sh
+repo=CarsonBurke/cagents
+# The environment that holds the key, usable only from main.
+gh api -X PUT repos/$repo/environments/update-status --input - <<< \
+  '{"deployment_branch_policy":{"protected_branches":false,"custom_branch_policies":true}}'
+gh api -X POST repos/$repo/environments/update-status/deployment-branch-policies -f name=main -f type=branch
+# A new token for this one run, made as for the release signing key above.
+gh secret set RELEASE_KEYGEN_TOKEN --env release-keygen -R $repo   # paste the token
+# Make the key inside a workflow run, so nobody sees its private half.
+gh workflow run release-signing-key.yml -R $repo --ref main -f command=status-keygen
+```
+
+[Signing in GitHub Actions](#signing-in-github-actions) says how to make the
+token and the environment `release-keygen`. The run refuses if there is a status
+key already. It prints the public half and the command to run next where a
+release key is, such as the security key:
+
+```sh
+scripts/release-status delegate 'ssh-ed25519 AAAA…' --key KEY
+```
+
+That begins a turn and writes the statement. Commit it and merge it to `main`,
+and the workflow signs from then on. With a required reviewer on the environment,
+every signature also waits for that person.
+
+The workflow can't say `--go-back`, not even about a version that a published
+status already says it of. Make and sign such a status by hand.
+
+**To change the key when it hasn't leaked**, delete the secret
+`UPDATE_STATUS_SIGNING_KEY`, make a new key as above, and merge its statement. The
+workflow doesn't take over what the earlier key signed, so begin the new key's
+turn by hand, signed with a release key:
+
+```sh
+scripts/release-status make --status-key --keep all --output status.json
+```
+
+Sign, check and publish that as above, and the workflow goes on from there. Don't
+use `--new-turn` for this: it would end the new key's turn before its first use.
+
+**If the key leaks**, whoever has it can sign statuses, and publish them if they
+can also write to the repository's releases. They can take versions back,
+including ones that don't exist yet, with a reason that installed builds show.
+They can stop saying that a version was taken back, and offer any release that is
+signed and published to computers with `early_updates`. They can use up the
+numbers of the turn. They can't make anybody run what no release key signed, ask
+computers to go back, or begin a turn. To end it:
+
+1. Close their way to GitHub first: revoke the token or account they used, and
+   delete the key with
+   `gh secret delete UPDATE_STATUS_SIGNING_KEY --env update-status -R CarsonBurke/cagents`.
+2. On a computer with a release key, begin a new turn: `make --new-turn`, `sign`,
+   `publish`, as above. From then on nothing that the stolen key signs counts on a
+   computer that has read the new status. No release is needed.
+3. Make another key, as in the setup, when you want the workflow back. A key that
+   had a turn never gets another.
+
+This needs a release key in somebody's hand, for GitHub Actions uses its own only
+for `v*` tags: without the security key there is no way out. Computers that
+haven't read the new turn, such as new ones or those that lost their
+`state.json`, still believe the old file if somebody serves it to them. The next
+release then has to carry the lowest turn that counts, which isn't built yet.
+
+**When a release key is replaced**, builds that don't trust the one that signed
+the statement ignore every status the status key signs, and say so only in their
+log. So the new key has to sign the same statement too, before the old one goes:
+
+1. Add the new key to `release-keys.pub`, and leave the old one in.
+2. Run `scripts/release-status delegate --again --key NEW_KEY`, and merge both.
+3. Run the workflow without any input but the SHA-256 of its first run. That
+   publishes the same status with both signatures on the statement.
+4. Only then remove the old key from `release-keys.pub`. If it goes first, the
+   scripts on `main` can't read the published status any more and ask for a new
+   turn.
+
+A status signed by hand needs a signature for every build as well, up to four in
+one file: `sign --key OLD --key NEW`. `check` names the releases that wouldn't
+accept what is published.
 
 ## Local package builds
 

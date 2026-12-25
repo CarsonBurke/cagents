@@ -134,16 +134,21 @@ impl Runtime {
         .then_some(self.target)
     }
 
-    pub(in crate::app) fn set_disconnected(&mut self, disconnected: bool) {
+    pub(in crate::app) fn set_disconnected(&mut self, disconnected: bool) -> bool {
+        let was_disconnected = self.disconnected;
         self.disconnected = disconnected;
         if disconnected {
             self.deferred_hold = false;
             // Reconnecting comes before any other send.
             self.withdraw_send_answer();
+            if !was_disconnected {
+                return self.abandon_waiting_commands();
+            }
         } else {
             self.saved_view = None;
             self.connect = saved_view::Connect::default();
         }
+        false
     }
 
     /// The conversation's own transcript goes out of the reader's sight, with
@@ -179,7 +184,7 @@ impl Runtime {
             // Rows that are no longer drawn hear no pointer leave them, so
             // the hold the pointer took on them ends here instead.
             self.agents_hold = None;
-            self.find_navigation.cancel_all();
+            self.find_navigation.hide();
             self.preparation.clear_local();
             self.forget_local_presentations();
             // Whoever comes back is told of nothing that is there already.
@@ -194,7 +199,7 @@ impl Runtime {
             self.drop_kept_place();
         }
         if changed && !visible {
-            self.find_navigation.reader_moved();
+            self.find_navigation.reader_left();
             // Behind a subagent's transcript it was out of sight already.
             if self.selected_subagent.is_none() {
                 self.look_away();
@@ -299,20 +304,27 @@ impl Runtime {
             || self.send_under_way()
     }
 
-    /// Whether a message the person sent is still in the composer because it
-    /// waits to go: for an account, for a look at what its start would use,
-    /// for an attachment or the last dictated words, or for its chat's
-    /// provider. It goes by itself wherever the chat is, but not without
-    /// this window. One edited while its provider comes up no longer goes.
+    /// Whether a message the person sent has yet to leave this window because
+    /// it waits: for an account, for a look at what its start would use, for
+    /// an attachment or the last dictated words, or for its chat's provider.
+    /// It goes by itself wherever the chat is, but not without this window.
+    /// One edited while its provider comes up no longer goes.
     pub(in crate::app) fn send_under_way(&self) -> bool {
         self.send_waits
             || self.draft_permission.checking_start.is_some()
             || self.attachment_inserts.admission.has_pending_send()
             || self.has_deferred_dictation_send()
-            || matches!(
-                self.idle_resume,
-                Some((_, IdleResumeAction::Submit { revision, .. })) if revision == self.revision
-            )
+            || self.send_waits_for_provider()
+            || self.holds_until_connected()
+    }
+
+    /// Whether the message in the composer goes once the start under way has
+    /// brought its chat's provider up.
+    pub(in crate::app::chat_ui) fn send_waits_for_provider(&self) -> bool {
+        matches!(
+            self.idle_resume,
+            Some((_, IdleResumeAction::Submit { revision, .. })) if revision == self.revision
+        )
     }
 
     /// Takes what waits for the start `attempted` to have its provider up.
@@ -322,7 +334,7 @@ impl Runtime {
     ) -> Option<IdleResumeAction> {
         let (_, pending) = self
             .idle_resume
-            .take_if(|(waits_for, _)| *waits_for == attempted)?;
+            .take_if(|(waits_for, _)| *waits_for == Some(attempted))?;
         let _ = self.present();
         Some(pending)
     }
@@ -390,6 +402,7 @@ impl Runtime {
             // read subscriptions. A connected socket need not own its actor.
             self.release_transcript_caches();
             self.logical_prose.release();
+            self.saved_shown = None;
             self.history.release_if_idle();
             tracing::trace!(target: "cagents::memory", process_id = std::process::id(), owner = "chat_runtime", chat_id = %self.session.id,
                 resident_bytes = self.snapshot.transcript_bytes(), cache_entries = 0usize,
@@ -466,6 +479,7 @@ impl Runtime {
         self.release_transcript_caches();
         self.held_results = Default::default();
         self.logical_prose.release();
+        self.saved_shown = None;
         Snapshot::evict_shared_transcript(&mut self.snapshot);
         self.prose_layout = Arc::default();
         self.history.release_if_idle();
@@ -488,6 +502,7 @@ impl Runtime {
         // Raw parts, complete-read budgets and their subscriptions no longer
         // belong to an actor Resume can retire before its reply arrives.
         self.logical_prose.release();
+        self.saved_shown = None;
         self.history.release_if_idle();
         // Dropping the old client's interest also drops its resident body
         // synchronously. A concurrent disconnect is handled by Resume itself.
@@ -876,6 +891,17 @@ impl Runtime {
             self.attachment_inserts
                 .owes_device()
                 .then_some(UNSENT_ATTACHMENT_BLOCKER)
+        })
+    }
+    /// As [`Self::restart_blocker`], for an update after which the window has
+    /// what it `carries` of the attachments.
+    pub(in crate::app) fn update_blocker(
+        &self,
+        carries: impl Fn(&attachment_inserts::Owed<'_>) -> bool,
+    ) -> Option<&'static str> {
+        self.unfinished_blocker().or_else(|| {
+            let owed = self.owed_to_device()?;
+            (!carries(&owed)).then_some(UNSENT_ATTACHMENT_BLOCKER)
         })
     }
     /// What is under way here that a restart would cut off.

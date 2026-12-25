@@ -8368,7 +8368,7 @@ for line in sys.stdin:
     assert_eq!(outcomes, vec![crate::notifications::Kind::Cancelled]);
 }
 
-fn prepare_python_provider_fixture(root: &std::path::Path) {
+pub(super) fn prepare_python_provider_fixture(root: &std::path::Path) {
     std::fs::write(root.join(".cagents-fixture-root"), "").unwrap();
     std::fs::create_dir(root.join("scripts")).unwrap();
     std::fs::write(
@@ -14460,6 +14460,123 @@ fn idle_close_reports_unready_when_transient_work_is_in_flight() {
     handle.close().unwrap();
 }
 
+#[test]
+fn update_readiness_waits_for_codex_queue_list_reply() {
+    use tungstenite::Message;
+
+    let directory = crate::test_fixture::tempdir().unwrap();
+    let socket_path = directory.path().join("codex.sock");
+    let listener = crate::descriptor::bind(&socket_path).unwrap();
+    let launch = super::super::Launch {
+        provider: crate::agent::Provider::Codex,
+        session_id: None,
+        recipe: crate::model::LaunchRecipe {
+            program: "/nonexistent/codex".into(),
+            arguments: vec!["--sock".into(), socket_path.to_string_lossy().into_owned()],
+            working_directory: directory.path().into(),
+            environment: BTreeMap::from([(
+                "CODEX_HOME".into(),
+                directory.path().to_str().unwrap().into(),
+            )]),
+            unset_environment: Default::default(),
+        },
+        draft_model: None,
+    };
+    let (spec, mut adapter) = super::super::protocol::codex::create(&launch).unwrap();
+    let codex_home = directory.path().to_str().unwrap().to_owned();
+    let (asked_tx, asked_rx) = crossbeam_channel::bounded(1);
+    let (release_tx, release_rx) = crossbeam_channel::bounded(1);
+    let server = thread::spawn(move || {
+        let (stream, _) = crate::descriptor::accept(&listener).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        stream
+            .set_write_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut socket = tungstenite::accept(stream).unwrap();
+        while let Ok(message) = socket.read() {
+            if message.is_close() {
+                break;
+            }
+            let Message::Text(text) = message else {
+                continue;
+            };
+            let frame: Value = serde_json::from_str(&text).unwrap();
+            let Some(id) = frame.get("id") else {
+                continue;
+            };
+            let result = match frame["method"].as_str().unwrap() {
+                "initialize" => json!({
+                    "userAgent": "codex-readiness-fixture/0.159.3",
+                    "codexHome": codex_home,
+                }),
+                "thread/start" => json!({
+                    "thread": {
+                        "id": "thread-readiness",
+                        "canAcceptDirectInput": true,
+                        "status": { "type": "idle" },
+                    },
+                    "model": "fixture-model",
+                    "initialTurnsPage": { "data": [], "nextCursor": null },
+                }),
+                "thread/queue/list" => {
+                    asked_tx.send(()).unwrap();
+                    if release_rx.recv_timeout(Duration::from_secs(10)).is_err() {
+                        break;
+                    }
+                    json!({ "data": [], "nextCursor": null })
+                }
+                "config/read" => json!({ "config": {} }),
+                "model/list"
+                | "skills/list"
+                | "thread/list"
+                | "thread/turns/list"
+                | "thread/backgroundTerminals/list" => {
+                    json!({ "data": [], "nextCursor": null })
+                }
+                method => panic!("unexpected Codex request {method}"),
+            };
+            if socket
+                .send(Message::Text(
+                    json!({ "id": id, "result": result }).to_string().into(),
+                ))
+                .is_err()
+            {
+                break;
+            }
+        }
+    });
+
+    let mut initial = adapter.initialize().unwrap();
+    let store = preflight(&spec, &mut initial).unwrap();
+    let handle = LocalHandle::start(spec, adapter, initial, store, None, |_| {}).unwrap();
+    asked_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert!(handle.snapshot(None).unwrap().ready);
+    assert_eq!(
+        handle.check_update_readiness().unwrap(),
+        UpdateReadiness::Unready
+    );
+    let generation = handle.snapshot(None).unwrap().generation;
+    assert_eq!(
+        handle.try_close_if_idle(generation).unwrap(),
+        IdleCloseOutcome::Unready
+    );
+
+    release_tx.send(()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while handle.check_update_readiness().unwrap() != UpdateReadiness::Idle {
+        assert!(
+            Instant::now() < deadline,
+            "chat never became idle after thread/queue/list reply"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    handle.close().unwrap();
+    assert!(!handle.0.may_begin.load(Ordering::Acquire));
+    server.join().unwrap();
+}
+
 /// Answering a WebSocket prompt must wait for the serialized frame to flush to
 /// the socket before recording a review note or acknowledging the caller: a
 /// peer that stalls and disconnects before flush yields `Unacknowledged` with
@@ -14978,4 +15095,178 @@ fn staged_flush_target_prefers_last_non_expendable_write() {
     pending.push_back(write(b"metadata", true));
     let target = Actor::staged_flush_target(&mut pending, pending_before).unwrap();
     assert_eq!(target.bytes, b"second");
+}
+
+#[test]
+fn oversized_items_do_not_mark_the_chat_failed_or_needing_attention() {
+    use crate::{
+        agent::Provider,
+        agent_execution::{
+            Lineage,
+            directory::{Entry, Member, Relation, Surface},
+            topology::{SessionFilter, member_needs_attention},
+        },
+        chat::{CommandAction, DeliveryKind},
+        model::TerminalId,
+        notifications::Kind,
+    };
+
+    struct OversizedToolScript;
+    impl Adapter for OversizedToolScript {
+        fn initialize(&mut self) -> Result<Step, String> {
+            Ok(Step::default())
+        }
+        fn command(&mut self, _: Command) -> Result<Step, String> {
+            Err("fixture commands must not reach the decoder".into())
+        }
+        fn receive(&mut self, frame: serde_json::Value) -> Result<Step, String> {
+            let uncacheable_id = "u".repeat(70 * 1024);
+            let events = match frame.as_u64() {
+                Some(1) => vec![
+                    Event::Status {
+                        busy: true,
+                        detail: "Running command".into(),
+                    },
+                    Event::Item(Item {
+                        id: "toolu_01very_long".into(),
+                        role: Role::Assistant,
+                        content: ItemContent::Command {
+                            label: "Run script".into(),
+                            command: format!("echo {}", "a".repeat(80 * 1024)),
+                            working_directory: "/repo".into(),
+                            action: CommandAction::Run,
+                            status: ToolStatus::Succeeded,
+                            exit_code: Some(0),
+                            duration_ms: Some(12),
+                            output: "done\n".into(),
+                        },
+                        started_at: None,
+                        at: None,
+                    }),
+                    Event::Item(Item {
+                        id: uncacheable_id.clone(),
+                        role: Role::Assistant,
+                        content: ItemContent::Tool {
+                            name: "Bash".into(),
+                            input: "{}".into(),
+                            output: "start".into(),
+                            status: ToolStatus::Running,
+                        },
+                        started_at: None,
+                        at: None,
+                    }),
+                    Event::OutputDelta {
+                        id: uncacheable_id.clone(),
+                        offset: 5,
+                        delta: " more".into(),
+                    },
+                    Event::ToolInputDelta {
+                        id: uncacheable_id,
+                        offset: 0,
+                        delta: "{}".into(),
+                    },
+                ],
+                Some(2) => vec![
+                    Event::Item(Item {
+                        id: "reply".into(),
+                        role: Role::Assistant,
+                        content: ItemContent::Text {
+                            text: "All checks passed.".into(),
+                            thinking: false,
+                            phase: Phase::Final,
+                        },
+                        started_at: None,
+                        at: None,
+                    }),
+                    Event::Status {
+                        busy: false,
+                        detail: "Done".into(),
+                    },
+                    Event::TurnFinished {
+                        key: Some("turn-1".into()),
+                        outcome: Kind::Succeeded,
+                    },
+                ],
+                other => return Err(format!("unexpected fixture frame {other:?}")),
+            };
+            Ok(Step {
+                events,
+                ..Step::default()
+            })
+        }
+    }
+
+    let (receipts, snapshot) = notification_frames_with_snapshot_for_test(
+        Box::new(OversizedToolScript),
+        vec![serde_json::json!(1), serde_json::json!(2)],
+        false,
+    );
+    assert_eq!(snapshot.error, None, "oversized items must not fail a chat");
+    assert_eq!(receipts.len(), 1);
+    assert_eq!(receipts[0].1.preview, "All checks passed.");
+    assert_eq!(snapshot.items.len(), 3);
+    assert_eq!(snapshot.items[0].id, "toolu_01very_long");
+    assert!(matches!(
+        &snapshot.items[0].content,
+        ItemContent::Command { command, output, .. }
+            if command.ends_with("… (shortened)") && output == "done\n"
+    ));
+    assert_eq!(snapshot.items[1].role, Role::System);
+    assert!(matches!(
+        &snapshot.items[1].content,
+        ItemContent::Delivery {
+            kind: DeliveryKind::Notice,
+            from,
+            sender,
+            summary,
+            body,
+        } if from.is_empty()
+            && sender.is_empty()
+            && summary == "A tool call here was too large to show"
+            && body.is_empty()
+    ));
+    assert_eq!(snapshot.items[2].id, "reply");
+
+    let id = TerminalId::new();
+    let mut member = Member {
+        session: Entry {
+            id,
+            surface: Surface::Chat,
+            provider: Some(Provider::Claude),
+            title: Some("Oversized tool call".into()),
+            channel: None,
+            view_scope: None,
+            channel_repository: None,
+            lineage_channel: None,
+            state: ActivityState::Working,
+            directory: None,
+            worktree: None,
+            project: None,
+            project_name: None,
+            delegation: None,
+            relation: Relation::Peer,
+            lineage: Lineage(id),
+        },
+        exited: snapshot.exited,
+        failure: snapshot.error.clone(),
+        active_at: None,
+        limit: None,
+        account: None,
+        cache: None,
+        context: None,
+        request: None,
+        background: None,
+        standing: None,
+    };
+    let attention = SessionFilter {
+        provider: None,
+        attention: true,
+    };
+    assert!(!member_needs_attention(&member));
+    assert!(!attention.matches(&member));
+
+    // Contrast: an actual chat error still places the session under --attention.
+    member.failure = Some("Provider request failed".into());
+    assert!(member_needs_attention(&member));
+    assert!(attention.matches(&member));
 }

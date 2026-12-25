@@ -62,6 +62,10 @@ pub enum Action {
     ReviewUpdate,
     CheckForUpdates,
     OpenUpdateLog,
+    /// Go on to this version.
+    UpdateTo(String),
+    /// Go back to this one.
+    GoBack(String),
     #[cfg(target_os = "linux")]
     ImportBrowserLogins,
     CancelDictationDownload,
@@ -114,6 +118,23 @@ pub struct UpdateSummary {
     /// Why this window would refuse to apply `available` right now.
     pub apply_blocker: Option<Cow<'static, str>>,
     pub detail: String,
+    /// What the background service says, which takes the place of all this.
+    pub face: Option<UpdateFace>,
+}
+
+/// An update that the background service carries out by itself.
+pub struct UpdateFace {
+    pub stands: String,
+    /// The version to go on to.
+    pub offer: Option<String>,
+    /// The label of the button that looks for one, where nothing else does.
+    pub check: Option<&'static str>,
+    /// The version to go back to.
+    pub back: Option<String>,
+    /// The address of its release notes.
+    pub notes: Option<String>,
+    /// The linked computers there is something to say about, a line each.
+    pub computers: Vec<String>,
 }
 
 const CONTENT_MAX_WIDTH: f32 = 640.0;
@@ -955,10 +976,16 @@ fn settings_category_controls<'a>(
             } else {
                 version().to_owned()
             };
-            let status = design::body(updates.status.clone())
+            let stands = match &updates.face {
+                Some(face) => &face.stands,
+                None => &updates.status,
+            };
+            let failed = updates.failed && updates.face.is_none();
+            let noticed = updates.noticed && updates.face.is_none();
+            let status = design::body(stands.clone())
                 .wrapping(iced::widget::text::Wrapping::Word)
                 .width(Length::Fill);
-            let status: Element<'a, Action> = if updates.failed {
+            let status: Element<'a, Action> = if failed {
                 status
                     .class(cosmic::theme::Text::Custom(design::destructive_text))
                     .into()
@@ -969,14 +996,35 @@ fn settings_category_controls<'a>(
             // for updates, unless a notice says it.
             let said = interaction::said(
                 widget::Id::new("settings.updates.status"),
-                (!updates.noticed).then(|| updates.status.clone()),
+                (!noticed).then(|| stands.clone()),
             );
             let mut update_row: Vec<Element<'a, Action>> = vec![
                 widget::row::with_children(vec![status, said])
                     .width(Length::Fill)
                     .into(),
             ];
-            if let Some((url, _)) = &updates.installer {
+            let check_button = |label: &'static str| -> Element<'a, Action> {
+                ui_controls::button::secondary(label)
+                    .id(widget::Id::new("settings.updates.check"))
+                    .on_press_maybe(updates.can_check.then_some(Action::CheckForUpdates))
+                    .into()
+            };
+            let installer = updates
+                .installer
+                .as_ref()
+                .filter(|_| updates.face.is_none());
+            if let Some(face) = &updates.face {
+                update_row.extend(face.notes.as_deref().map(release_notes_button));
+                if let Some(version) = &face.offer {
+                    update_row.push(
+                        ui_controls::button::primary(format!("Update to {version}"))
+                            .id(widget::Id::new("settings.updates.update"))
+                            .on_press(Action::UpdateTo(version.clone()))
+                            .into(),
+                    );
+                }
+                update_row.extend(face.check.map(check_button));
+            } else if let Some((url, _)) = installer {
                 update_row.push(release_notes_button(url));
                 update_row.push(
                     ui_controls::button::primary("Copy installer command")
@@ -1007,20 +1055,25 @@ fn settings_category_controls<'a>(
                             .into(),
                     );
                 }
-                if let Some(label) = updates.check_label {
-                    update_row.push(
-                        ui_controls::button::secondary(label)
-                            .id(widget::Id::new("settings.updates.check"))
-                            .on_press_maybe(
-                                updates.can_check.then_some(Action::CheckForUpdates),
-                            )
-                            .into(),
-                    );
-                }
+                update_row.extend(updates.check_label.map(check_button));
             }
+            let version = design::body(version);
+            let version: Element<'a, Action> = match updates.face.as_ref().and_then(|face| face.back.as_ref()) {
+                Some(back) => widget::row::with_children(vec![
+                    version.width(Length::Fill).into(),
+                    ui_controls::button::secondary(format!("Back to {back}"))
+                        .id(widget::Id::new("settings.updates.back"))
+                        .on_press(Action::GoBack(back.clone()))
+                        .into(),
+                ])
+                .align_y(Alignment::Center)
+                .spacing(space::S)
+                .width(Length::Fill)
+                .into(),
+                None => version.into(),
+            };
             let mut fields = vec![
-                setting_field("Version", "", design::body(version).into())
-                    .keywords("window version build"),
+                setting_field("Version", "", version).keywords("window version build"),
             ];
             if let Some(browser_frames) = &context.browser_frames {
                 fields.push(
@@ -1038,9 +1091,10 @@ fn settings_category_controls<'a>(
             }
             fields.push(setting_field(
                 "Updates",
-                match &updates.apply_blocker {
-                    Some(reason) => format!("{} {reason}", updates.detail),
-                    None => updates.detail.clone(),
+                match (&updates.face, &updates.apply_blocker) {
+                    (Some(face), _) => face.computers.join("\n"),
+                    (None, Some(reason)) => format!("{} {reason}", updates.detail),
+                    (None, None) => updates.detail.clone(),
                 },
                 {
                     let row = widget::row::with_children(update_row)
@@ -1050,7 +1104,7 @@ fn settings_category_controls<'a>(
                     // The command is shown, across the whole field,
                     // as well as copied: the person sees what they
                     // will run.
-                    match &updates.installer {
+                    match installer {
                         Some((_, command)) => widget::column::with_children(vec![
                             row.into(),
                             design::body(command.clone())
@@ -3538,6 +3592,7 @@ mod keyboard_table_tests {
                 installer: None,
                 apply_blocker: None,
                 detail: String::new(),
+                face: None,
             },
             browser_frames: None,
             testing_notification: false,
@@ -5682,10 +5737,16 @@ mod keyboard_table_tests {
                     )
                     .expect("combobox menu opens on chevron click");
                 let menu_node = overlay.as_overlay_mut().layout(&renderer, viewport.size());
+                // The rows around the field pass its menu on in groups as large
+                // as the window.
+                let mut menu = &menu_node;
+                while let [inner] = menu.children() {
+                    menu = inner;
+                }
                 // Option 0 is unset, 1 is DejaVu Sans Mono, 2 is Fira Code.
                 let row2_center = Point::new(
-                    menu_node.bounds().center_x(),
-                    menu_node.bounds().y
+                    menu.bounds().center_x(),
+                    menu.bounds().y
                         + design::POPOVER_INSET
                         + 2.0 * (design::DENSE_ROW_HEIGHT + design::POPOVER_ROW_GAP)
                         + design::DENSE_ROW_HEIGHT / 2.0,

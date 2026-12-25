@@ -26,6 +26,9 @@ sentinel = script_loader.load_script("sentinel", SOURCE)
 
 
 class SentinelTests(unittest.TestCase):
+    # What the issue puts before the UI lane's command, to run it as it ran.
+    UI_TEST_SETTINGS = f"RUST_TEST_THREADS=8 RUST_MIN_STACK={sentinel.lane_manifest.WINDOW_STACK}"
+
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix="sentinel-")
         self.addCleanup(self.temp.cleanup)
@@ -54,6 +57,7 @@ if sys.argv[1] == 'test':
     with open(os.environ['SENTINEL_TESTS'], 'a') as out:
         out.write(json.dumps([sha, lane, os.environ.get('CAGENTS_BUILD_REMOTE'),
                               os.environ.get('RUST_TEST_THREADS'),
+                              os.environ.get('RUST_MIN_STACK'),
                               os.environ.get('CAGENTS_TEST_FIXTURE')]) + '\\n')
     if os.environ.get('CAGENTS_BUILD_YIELD') == '1' and os.environ.get('SENTINEL_YIELD_TEST') == lane:
         sys.exit(124)
@@ -1968,7 +1972,7 @@ if Path('warning-' + lane).exists():
         self.assertIn("error: 1 target failed:", body)
         self.assertNotIn("passing_number_", body)
         self.assertNotIn("later_number_", body)
-        self.assertIn(f"`RUST_TEST_THREADS={sentinel.TEST_THREADS['ui']} scripts/cargo-gate test --locked --all-targets --no-fail-fast "
+        self.assertIn(f"`{self.UI_TEST_SETTINGS} scripts/cargo-gate test --locked --all-targets --no-fail-fast "
                       + " ".join(sentinel.TEST_LANES["ui"]) + "`", body)
 
     def test_the_issue_keeps_child_stderr_after_a_nested_libtest_summary(self):
@@ -2015,13 +2019,15 @@ if Path('warning-' + lane).exists():
         self.assertNotIn("test neighbor ... ok", body)
         self.assertNotIn("test unrelated ... ok", body)
 
-    def test_lanes_get_their_thread_count_and_none_of_the_callers_test_variables(self):
-        with patch.dict(os.environ, RUST_TEST_THREADS="64", CAGENTS_TEST_FIXTURE="leaked"):
+    def test_lanes_get_their_settings_and_none_of_the_callers_test_variables(self):
+        with patch.dict(os.environ, RUST_TEST_THREADS="64", RUST_MIN_STACK="1", CAGENTS_TEST_FIXTURE="leaked"):
             self.tick()
-        threads = {lane: (remote, count, fixture) for _, lane, remote, count, fixture
-                   in (json.loads(line) for line in (self.root / "tests").read_text().splitlines())}
-        for lane, (remote, count, fixture) in threads.items():
-            self.assertEqual((remote, count, fixture), ("fw16", sentinel.TEST_THREADS.get(lane), None), lane)
+        lanes = {lane: given for _, lane, *given
+                 in (json.loads(line) for line in (self.root / "tests").read_text().splitlines())}
+        self.assertEqual(lanes.pop("ui"), ["fw16", "8", str(sentinel.lane_manifest.WINDOW_STACK), None])
+        self.assertTrue(lanes)
+        for lane, given in lanes.items():
+            self.assertEqual(given, ["fw16", None, None, None], lane)
 
     def test_a_ui_failure_reports_the_command_that_ran(self):
         command = ["scripts/cargo-gate", "test", "--locked", "--all-targets", "--no-fail-fast",
@@ -2033,7 +2039,7 @@ if Path('warning-' + lane).exists():
         with patch.object(sentinel, "github"):
             sentinel.report_tests(self.state, {"test_issue": 1}, verdict)
         body = (self.state / "test-issue.md").read_text()
-        self.assertIn(f"`RUST_TEST_THREADS={sentinel.TEST_THREADS['ui']} {' '.join(command)}`", body)
+        self.assertIn(f"`{self.UI_TEST_SETTINGS} {' '.join(command)}`", body)
 
     def test_a_lane_stopped_outside_the_code_keeps_no_verdict_and_is_tested_again_later(self):
         self.tick()
@@ -3449,7 +3455,7 @@ for name in BINS:
                "-c", "tag.gpgSign=false", "tag"]
         # The newest by version, not by name.
         subprocess.run([*tag, "-am", "v0.2.11", "v0.2.11", released], check=True)
-        for name in ("v0.2.9", "v0.3.0-rc1"):
+        for name in ("v0.2.9", "v0.3.0-rc1", "update-status"):
             subprocess.run([*tag, name, f"{released}~1"], check=True)
         self.tick()
         self.assertEqual(self.saved()["tests_last_good"], released)

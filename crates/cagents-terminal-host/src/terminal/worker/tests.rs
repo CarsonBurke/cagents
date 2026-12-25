@@ -1441,7 +1441,7 @@ fn completed_hidden_no_output_pty_uses_fresh_grid_metadata() {
     handle.shutdown().unwrap();
 }
 
-fn shell_session(script: &str) -> TerminalSession {
+pub(super) fn shell_session(script: &str) -> TerminalSession {
     let recipe = LaunchRecipe {
         unset_environment: Default::default(),
         program: "/bin/sh".into(),
@@ -1841,7 +1841,7 @@ fn fail_transcript_after_root_reap(detached_job: bool) {
 }
 
 /// The handle's screen as text, once it shows `needle`.
-fn wait_for_text(handle: &TerminalHandle, needle: &str) -> String {
+pub(super) fn wait_for_text(handle: &TerminalHandle, needle: &str) -> String {
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     loop {
         let snapshot = handle.snapshot();
@@ -2827,6 +2827,10 @@ fn closing_a_terminal_running_something_as_another_user_asks_then_names_what_is_
         [(job, true)]
     );
     assert!(worker.child.exited_within(Duration::ZERO).unwrap());
+    assert!(
+        worker.published.root_exited.load(Ordering::Acquire),
+        "Unconfirmed close must publish root_exited once the root has exited"
+    );
     assert!(!worker.checked_shutdown && !worker.checked_close_started);
     assert!(!worker.published.input_order.lock().unwrap().cleanup_sealed);
 
@@ -2834,6 +2838,32 @@ fn closing_a_terminal_running_something_as_another_user_asks_then_names_what_is_
     close_processes::refuse_signals_for_test(None);
     assert_eq!(close(&mut worker, true), TerminalCloseResult::Closed);
     assert!(worker.checked_shutdown);
+}
+
+#[test]
+fn begin_checked_close_publishes_root_exited_when_already_exited() {
+    let (mut worker, _events) = capture_worker_for(LaunchRecipe {
+        program: "/bin/sh".into(),
+        arguments: vec!["-c".into(), "exit 0".into()],
+        working_directory: "/".into(),
+        environment: Default::default(),
+        unset_environment: Default::default(),
+    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !worker.child.exited_within(Duration::ZERO).unwrap() {
+        assert!(Instant::now() < deadline, "root did not exit");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        !worker.published.root_exited.load(Ordering::Acquire),
+        "handle_child_exit has not run yet"
+    );
+    let result = worker.begin_checked_close(true, Instant::now() + Duration::from_secs(5), true);
+    assert!(matches!(result, CheckedClose::AwaitNaturalExit));
+    assert!(
+        worker.published.root_exited.load(Ordering::Acquire),
+        "begin_checked_close must publish root_exited immediately when already exited"
+    );
 }
 
 #[test]
