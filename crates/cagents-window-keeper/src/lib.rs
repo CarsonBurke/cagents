@@ -144,6 +144,8 @@ enum End {
 struct Running {
     program: Program,
     client: Option<u32>,
+    /// It has said something, so it listens too.
+    speaks: bool,
     /// It's killed if it's still there then.
     until: Option<Instant>,
 }
@@ -185,7 +187,14 @@ impl Keeper {
                 self.asked_to_end = true;
                 let until = Instant::now() + TO_END_ASKED;
                 for running in self.programs.values_mut() {
-                    running.program.signal(signal);
+                    // A session that ends signals everyone itself, and a second signal means
+                    // that saving takes too long. A word can't be mistaken for one.
+                    if running.speaks {
+                        let leave = json!({ "leave": true });
+                        running.program.words.say(&leave, Vec::new());
+                    } else {
+                        running.program.signal(signal);
+                    }
                     running.until.get_or_insert(until);
                 }
             }
@@ -212,6 +221,7 @@ impl Keeper {
                 let Some((word, fds)) = running.program.words.hear() else {
                     break;
                 };
+                running.speaks = true;
                 if word.contains_key("gone") {
                     self.left = fds;
                 }
@@ -338,6 +348,7 @@ impl Keeper {
             Running {
                 program,
                 client: Some(client),
+                speaks: false,
                 until: None,
             },
         );
