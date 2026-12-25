@@ -4158,12 +4158,18 @@ fn pull_choice<'a>(
         if !refused {
             return None;
         }
-        let command =
-            force_push_command(branch, target, source.upstream_oid.as_ref(), new > 0).ok()?;
+        let command = source
+            .upstream_oid
+            .as_ref()
+            .and_then(|seen| force_push_command(branch, target, seen).ok());
         let advice = if new > 0 {
             // Still counted once cherry-picked, as copies of them.
+            let replace = match command {
+                Some(command) => format!("run “{command}”"),
+                None => format!("replace {destination} with {}", branch.as_str()),
+            };
             format!(
-                "It also has {} from elsewhere. In a terminal, cherry-pick {} onto {} unless you have already, then run “{command}”.",
+                "It also has {} from elsewhere. In a terminal, cherry-pick {} onto {} unless you have already, then {replace}.",
                 digest::commits(new),
                 if new == 1 { "it" } else { "them" },
                 branch.as_str()
@@ -4171,8 +4177,12 @@ fn pull_choice<'a>(
         } else {
             // It doesn't tell whose commits they were: a pull that was reset
             // away counts too.
+            let replacing = match command {
+                Some(command) => format!("In a terminal, “{command}”"),
+                None => format!("Replacing {destination} in a terminal"),
+            };
             format!(
-                "In a terminal, “{command}” deletes {} there too, whoever made {}.",
+                "{replacing} deletes {} there too, whoever made {}.",
                 digest::commits(source.upstream_replaced),
                 if source.upstream_replaced == 1 {
                     "it"

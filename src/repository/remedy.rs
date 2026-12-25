@@ -201,9 +201,9 @@ fn unsigned(lines: &[String]) -> Option<String> {
     ))
 }
 
-/// The command, to paste into a terminal, that replaces what `target` has with
-/// `branch`. `seen` is the commit last read there, and `others` says someone
-/// else's commits are on it, which the branch takes up as copies first.
+/// The command, to paste into a terminal, that replaces `seen`, the commit
+/// `target` was shown to have, with `branch`. Git refuses it where the remote
+/// has another by then, whatever was fetched meanwhile.
 ///
 /// It names the remote and both branches: without them `push.default` or
 /// `remote.<name>.push` chooses, which can force every branch there is, and a
@@ -212,26 +212,12 @@ fn unsigned(lines: &[String]) -> Option<String> {
 pub fn force_push_command(
     branch: &ValidatedBranchName,
     target: &PushTarget,
-    seen: Option<&Oid>,
-    others: bool,
+    seen: &Oid,
 ) -> Result<String, ValidationError> {
     let there = target.remote_side_ref()?;
     let there = there.as_str();
     let to = there.strip_prefix("refs/heads/").unwrap_or(there);
-    // The lease alone is no protection once a fetch has read what someone else
-    // pushed. `--force-if-includes` is, but it refuses copies of commits, and
-    // looks for the remote's commit in the history of the local branch with
-    // the remote one's name. Under another name the commit itself is given.
-    let lease = if others {
-        "--force-with-lease".to_owned()
-    } else if there == branch.full_ref() {
-        "--force-with-lease --force-if-includes".to_owned()
-    } else if let Some(seen) = seen {
-        let seen = &seen.as_str()[..12];
-        shell_quote(&format!("--force-with-lease={to}:{seen}"))
-    } else {
-        "--force-with-lease".to_owned()
-    };
+    let seen = &seen.as_str()[..12];
     // Git reads a leading + as an unconditional force, not as part of a name.
     let from = if branch.as_str().starts_with('+') {
         branch.full_ref()
@@ -239,7 +225,8 @@ pub fn force_push_command(
         branch.as_str().to_owned()
     };
     Ok(format!(
-        "git push {lease} {} {}",
+        "git push {} {} {}",
+        shell_quote(&format!("--force-with-lease={to}:{seen}")),
         shell_quote(target.remote()),
         shell_quote(&format!("{from}:{to}"))
     ))
@@ -254,7 +241,7 @@ mod tests {
     fn a_force_push_names_the_one_branch_it_replaces() {
         use crate::repository::ValidatedRefName;
 
-        let command = |remote: &str, branch: &str, there: &str, others| {
+        let command = |remote: &str, branch: &str, there: &str| {
             let target = PushTarget::Upstream {
                 remote: remote.into(),
                 remote_ref: ValidatedRefName::parse(format!("refs/remotes/{remote}/{there}"))
@@ -263,39 +250,30 @@ mod tests {
             force_push_command(
                 &ValidatedBranchName::parse(branch).unwrap(),
                 &target,
-                Some(&Oid::parse("0123456789abcdef".repeat(4)).unwrap()),
-                others,
+                &Oid::parse("0123456789abcdef".repeat(4)).unwrap(),
             )
             .unwrap()
         };
         assert_eq!(
-            command("origin", "topic", "topic", false),
-            "git push --force-with-lease --force-if-includes origin topic:topic"
+            command("origin", "topic", "topic"),
+            "git push --force-with-lease=topic:0123456789ab origin topic:topic"
         );
         assert_eq!(
-            command("origin", "topic", "topic", true),
-            "git push --force-with-lease origin topic:topic"
-        );
-        assert_eq!(
-            command("te/am", "mine", "work/topic", false),
+            command("te/am", "mine", "work/topic"),
             "git push --force-with-lease=work/topic:0123456789ab te/am mine:work/topic"
-        );
-        assert_eq!(
-            command("origin", "mine", "topic", true),
-            "git push --force-with-lease origin mine:topic"
         );
         // Git accepts these names, and this is pasted into a shell.
         assert_eq!(
-            command("origin", "a;id", "a;id", false),
-            "git push --force-with-lease --force-if-includes origin 'a;id:a;id'"
+            command("origin", "a;id", "a;id"),
+            "git push '--force-with-lease=a;id:0123456789ab' origin 'a;id:a;id'"
         );
         assert_eq!(
-            command("o$r", "it's", "$(id)", false),
+            command("o$r", "it's", "$(id)"),
             r"git push '--force-with-lease=$(id):0123456789ab' 'o$r' 'it'\''s:$(id)'"
         );
         assert_eq!(
-            command("origin", "+p", "+p", true),
-            "git push --force-with-lease origin refs/heads/+p:+p"
+            command("origin", "+p", "+p"),
+            "git push --force-with-lease=+p:0123456789ab origin refs/heads/+p:+p"
         );
     }
 
