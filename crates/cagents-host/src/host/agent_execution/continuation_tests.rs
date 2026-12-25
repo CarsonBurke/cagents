@@ -327,6 +327,30 @@ impl Limited {
         waits.pop().map(|wait| wait.state)
     }
 
+    /// Another window shows the conversation. Returns when each limit it is
+    /// told of ends.
+    fn another_window(&self) -> std::sync::mpsc::Receiver<Option<i64>> {
+        let subscriber = 9_001;
+        let queue = {
+            let mut state = self.host.lock().unwrap();
+            let queue = state.register_client(subscriber);
+            let record = state.chats.get_mut(&self.chat.id).unwrap();
+            record.stream().subscribers.insert(subscriber, false);
+            queue
+        };
+        let (limits, heard) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            while let Some(outbound) = queue.pop() {
+                if let crate::terminal_ipc::ServerMessage::ChatLimit { limit, .. } =
+                    outbound.into_message()
+                {
+                    let _ = limits.send(limit.and_then(|limit| limit.resets_at));
+                }
+            }
+        });
+        heard
+    }
+
     /// The conversation waits for its own account, which someone chose.
     fn waiting() -> Self {
         let chat = Self::held("0", |_, _| {});
@@ -463,6 +487,16 @@ impl Limited {
             })
             .collect();
         std::fs::write(path, rows).unwrap();
+    }
+
+    /// Claude's history has an older message where the stopped one was.
+    fn lose_stopped_message(&self) {
+        let stopped = self.wait().unwrap().point.unwrap();
+        let path = self.history(&self.accounts.default);
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(saved.contains(stopped.turn()));
+        let older = uuid::Uuid::new_v4().to_string();
+        std::fs::write(&path, saved.replace(stopped.turn(), &older)).unwrap();
     }
 
     /// The daemon ends, and the next one starts after the computer has.
@@ -912,24 +946,7 @@ fn a_window_is_told_when_the_conversation_goes_on() {
     });
     chat.run_out();
     chat.settled();
-    let subscriber = 9_001;
-    let queue = {
-        let mut state = chat.host.lock().unwrap();
-        let queue = state.register_client(subscriber);
-        let record = state.chats.get_mut(&chat.chat.id).unwrap();
-        record.stream().subscribers.insert(subscriber, false);
-        queue
-    };
-    let (limits, heard) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        while let Some(outbound) = queue.pop() {
-            if let crate::terminal_ipc::ServerMessage::ChatLimit { limit, .. } =
-                outbound.into_message()
-            {
-                let _ = limits.send(limit.and_then(|limit| limit.resets_at));
-            }
-        }
-    });
+    let heard = chat.another_window();
     let mut last = None;
     let mut told = |wanted: &dyn Fn(Option<i64>) -> bool| {
         eventually("the window being told", || {
@@ -1240,17 +1257,50 @@ fn a_conversation_whose_stopped_message_was_never_saved_goes_on_when_told() {
         return;
     }
     let chat = Limited::waiting_over_a_reboot(&[]);
-    let stopped = chat.wait().unwrap().point.unwrap();
-    let path = chat.history(&chat.accounts.default);
-    let saved = std::fs::read_to_string(&path).unwrap();
-    assert!(saved.contains(stopped.turn()));
-    let older = uuid::Uuid::new_v4().to_string();
-    std::fs::write(&path, saved.replace(stopped.turn(), &older)).unwrap();
+    chat.lose_stopped_message();
     chat.account_is_back();
     chat.assert_rests();
     assert_eq!(chat.plan(None), Some(LimitWaitState::Unsure));
     chat.plan(Some(LimitWaitChange::Start));
     chat.assert_goes_on_where_it_is();
+}
+
+/// The person opens that conversation before its account is back. Its windows
+/// learn that it no longer goes on by itself.
+#[test]
+fn a_window_is_told_when_the_person_has_to_decide() {
+    if isolated("host::agent_execution::continuation::tests::a_window_is_told_when_the_person_has_to_decide").is_some() {
+        return;
+    }
+    let chat = Limited::waiting_over_a_reboot(&[]);
+    chat.lose_stopped_message();
+    let session = chat.wait().unwrap().session;
+    // Its history tells nothing until its provider is ready.
+    std::fs::write(chat.root.join("hold-initialize"), "").unwrap();
+    std::thread::scope(|scope| {
+        let opened =
+            scope.spawn(|| resume::reopen(&chat.host, &session, resume::Basis::Prompt).map(drop));
+        eventually("the conversation being opened", || {
+            let state = chat.host.lock().unwrap();
+            state.chats.contains_key(&chat.chat.id)
+        });
+        chat.scan();
+        let heard = chat.another_window();
+        // One that has just begun to show it is told once in any case.
+        eventually("the window knowing of no limit", || {
+            chat.scan();
+            heard.try_recv().is_ok()
+        });
+        assert_eq!(chat.plan(None), Some(LimitWaitState::Waiting));
+        chat.arrive();
+        opened.join().unwrap().unwrap();
+        eventually("the window being told again", || {
+            chat.scan();
+            heard.try_recv().is_ok()
+        });
+    });
+    assert_eq!(chat.plan(None), Some(LimitWaitState::Unsure));
+    assert_eq!(chat.prompts().len(), 1);
 }
 
 /// Nothing starts for a conversation whose worktree was deleted meanwhile.
