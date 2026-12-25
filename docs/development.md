@@ -126,7 +126,9 @@ cargo-lane: 27 tests ran: 27 passed, 0 failed (0 ignored, 4210 filtered out)
 ```
 
 It exits 1 when a test name matches nothing, or a `--test` target has no tests in
-that lane, though Cargo calls both a pass, and says which name it was:
+that lane, though Cargo calls both a pass, and says which name it was. Given
+several names, it catches one that matched nothing only while the output lists
+every test, so not under `--quiet`:
 `cargo-lane: FAILED, no test ran: wrong:: matches none; …`. `test:lib` refuses
 such a name before it runs anything. Quote the count when you report a test run;
 a pipe such as `| tail` hides the exit status.

@@ -383,6 +383,9 @@ class Lane(unittest.TestCase):
             (("-p", "cagents", "--features", "ui", "--test", "cli", "a::"), some),
             (("--lib", "--", "--skip", "b::", "--test-threads", "1", "a::two"), some),
             (("--lib", "--", "--quiet", "a::", "wrong::"), quiet),
+            # What a test prints first can follow its name, and look like a verdict.
+            (("--lib", "--", "--nocapture", "a::one"),
+             ["test a::one ... ignored the first try\n", *self.ran("a::one")[-1:]]),
             (("--no-run", "wrong::"), []),
             (("--lib", "--", "--list", "wrong::"), ["0 tests, 0 benchmarks\n"]),
         ):

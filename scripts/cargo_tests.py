@@ -76,8 +76,9 @@ class Count:
                 return (f"no test ran: {chosen or 'the selection'} matches only ignored tests, "
                         "which `-- --ignored` runs")
             return f"no test ran: {chosen} matches none" if names else "no test ran: what was chosen has no tests"
-        # Quiet programs, and tests printing over their own lines, name too few to tell.
-        if len(self.seen) < self.ran + self.ignored:
+        # One name matched what ran. Of several, quiet programs, and tests printing
+        # over their own lines, name too few to tell.
+        if len(names) < 2 or len(self.seen) < self.ran + self.ignored:
             return None
         idle = [name for name in names
                 if all(ignored for test, ignored in self.seen.items() if (test == name if exact else name in test))]
