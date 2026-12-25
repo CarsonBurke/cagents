@@ -458,6 +458,203 @@ fn tab_density_fits_four_compact_and_real_titles_when_comfortable() {
     );
 }
 
+fn measure_column_header_bounds(
+    app: &Cagents,
+    id: CardId,
+    focused: bool,
+    width: f32,
+    expected_title: &str,
+) -> (HashMap<String, iced::Rectangle>, Option<iced::Rectangle>) {
+    use iced::advanced::{
+        Layout, layout,
+        widget::{Operation, Tree, operation::Focusable},
+    };
+    struct HeaderBounds<'a> {
+        widgets: HashMap<String, iced::Rectangle>,
+        title: Option<iced::Rectangle>,
+        expected_title: &'a str,
+    }
+    impl Operation for HeaderBounds<'_> {
+        fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
+            visit(self);
+        }
+        fn container(&mut self, id: Option<&widget::Id>, bounds: iced::Rectangle) {
+            if let Some(id) = id {
+                self.widgets.insert(id.to_string(), bounds);
+            }
+        }
+        fn focusable(
+            &mut self,
+            id: Option<&widget::Id>,
+            bounds: iced::Rectangle,
+            _: &mut dyn Focusable,
+        ) {
+            if let Some(id) = id {
+                self.widgets.insert(id.to_string(), bounds);
+            }
+        }
+        fn text(&mut self, _: Option<&widget::Id>, bounds: iced::Rectangle, text: &str) {
+            if text == self.expected_title {
+                self.title = Some(bounds);
+            }
+        }
+    }
+    let renderer = super::super::tests::headless_renderer();
+    let mut header = app.column_header(id, focused, width);
+    let mut tree = Tree::new(header.as_widget());
+    let size = iced::Size::new(width, design::PRIMARY_CONTROL_SIZE);
+    let node =
+        header
+            .as_widget_mut()
+            .layout(&mut tree, &renderer, &layout::Limits::new(size, size));
+    let mut probe = HeaderBounds {
+        widgets: HashMap::new(),
+        title: None,
+        expected_title,
+    };
+    header
+        .as_widget_mut()
+        .operate(&mut tree, Layout::new(&node), &renderer, &mut probe);
+    (probe.widgets, probe.title)
+}
+
+#[test]
+fn focused_narrow_tab_keeps_compact_close_control_and_readable_title() {
+    let mut app = tab_fixture(2, 1_000.0);
+    let id = app.durable.cards[0].id;
+    let title = "Automations";
+    app.chrome_ui.user_titles.insert(id, title.into());
+    drop(app.sync_chrome());
+
+    let tab_id = card_control_id(id, "tab").to_string();
+    let title_id = app.card_header_widget_id(id).to_string();
+    let close_id = card_control_id(id, "close").to_string();
+
+    // Below SHRUNK_TAB_WIDTH (e.g. 96px at 150% UI scale), the focused tab
+    // keeps a centered compact close button with readable title room.
+    let width = 96.0;
+    assert!(width < crate::tab_strip::SHRUNK_TAB_WIDTH);
+    let (widgets, text) = measure_column_header_bounds(&app, id, true, width, title);
+    let tab = widgets[&tab_id];
+    let title_control = widgets[&title_id];
+    let close = widgets
+        .get(&close_id)
+        .copied()
+        .expect("focused narrow tab keeps its close control");
+    let text = text.expect("mounted tab title");
+
+    assert_eq!(close.width, design::COMPACT_CONTROL_SIZE);
+    assert_eq!(close.height, design::COMPACT_CONTROL_SIZE);
+    assert!(
+        (close.y - (design::PRIMARY_CONTROL_SIZE - design::COMPACT_CONTROL_SIZE) / 2.0).abs() < 0.1,
+        "compact close control centers vertically in the tab: {close:?}"
+    );
+    assert!(title_control.x + title_control.width <= close.x + 0.1);
+    assert!(close.x + close.width <= tab.x + tab.width + 0.1);
+    assert!(
+        (text.width - 46.0).abs() < 0.5,
+        "expected ~46px title room at 96px, got {}",
+        text.width
+    );
+
+    // Even at the narrowest width (56px), a focused tab keeps its close control
+    // cleanly inside the tab bounds without overlapping the title target.
+    let (narrow_widgets, _) = measure_column_header_bounds(&app, id, true, 56.0, title);
+    let narrow_tab = narrow_widgets[&tab_id];
+    let narrow_title = narrow_widgets[&title_id];
+    let narrow_close = narrow_widgets
+        .get(&close_id)
+        .copied()
+        .expect("focused tab keeps close control at 56px");
+    assert!(narrow_title.x + narrow_title.width <= narrow_close.x + 0.1);
+    assert!(narrow_close.x + narrow_close.width <= narrow_tab.x + narrow_tab.width + 0.1);
+
+    // Unfocused hovered tabs show the compact close control down to
+    // COMPACT_HOVER_CLOSE_MIN_WIDTH (84px), and omit it below that floor so
+    // narrow hover clicks select the tab instead of crowding it.
+    let unfocused = app.durable.cards[1].id;
+    let unfocused_title = "Workspace";
+    let unfocused_close_id = card_control_id(unfocused, "close").to_string();
+    app.chrome_ui
+        .user_titles
+        .insert(unfocused, unfocused_title.into());
+    drop(app.sync_chrome());
+    drop(app.update_chrome(Action::HoverTab(Some(unfocused))));
+
+    let (hover_at_floor, hover_text) = measure_column_header_bounds(
+        &app,
+        unfocused,
+        false,
+        COMPACT_HOVER_CLOSE_MIN_WIDTH,
+        unfocused_title,
+    );
+    let hover_close = hover_at_floor
+        .get(&unfocused_close_id)
+        .copied()
+        .expect("hovered unfocused tab shows close control at 84px");
+    assert_eq!(hover_close.width, design::COMPACT_CONTROL_SIZE);
+    assert!(
+        (hover_text.expect("mounted hovered title").width - 34.0).abs() < 0.5,
+        "expected ~34px title room at 84px"
+    );
+
+    let (hover_below_floor, _) = measure_column_header_bounds(
+        &app,
+        unfocused,
+        false,
+        COMPACT_HOVER_CLOSE_MIN_WIDTH - 1.0,
+        unfocused_title,
+    );
+    assert!(
+        !hover_below_floor.contains_key(&unfocused_close_id),
+        "hovered unfocused tab hides close control below 84px"
+    );
+}
+
+#[test]
+fn compact_focused_tab_reclaims_title_room_without_overlapping_close() {
+    let mut app = tab_fixture(2, 1_200.0);
+    let id = app.durable.cards[0].id;
+    let title = "Automations";
+    app.chrome_ui.user_titles.insert(id, title.into());
+    drop(app.sync_chrome());
+
+    let tab_id = card_control_id(id, "tab").to_string();
+    let title_id = app.card_header_widget_id(id).to_string();
+    let close_id = card_control_id(id, "close").to_string();
+
+    let (widgets, text) =
+        measure_column_header_bounds(&app, id, true, crate::tab_strip::SHRUNK_TAB_WIDTH, title);
+    let tab = widgets[&tab_id];
+    let title_control = widgets[&title_id];
+    let close = widgets[&close_id];
+    let text = text.expect("mounted compact title");
+
+    // Previously 112px spent 68px on chrome (leaving 44px for the title).
+    // Trimming duplicate horizontal padding and using the compact close target
+    // cuts chrome to 50px, leaving 62px for the title.
+    assert_eq!(close.width, design::COMPACT_CONTROL_SIZE);
+    assert_eq!(close.height, design::COMPACT_CONTROL_SIZE);
+    assert!(title_control.x + title_control.width <= close.x + 0.1);
+    assert!(close.x + close.width <= tab.x + tab.width + 0.1);
+    assert!(
+        (text.width - 62.0).abs() < 0.5,
+        "compact 112px tab should leave ~62px for title, got {}",
+        text.width
+    );
+
+    // Wide tabs (>= TAB_MIN_WIDTH) retain the regular primary close target.
+    let (wide_widgets, wide_text) =
+        measure_column_header_bounds(&app, id, true, design::TAB_MIN_WIDTH, title);
+    let wide_close = wide_widgets[&close_id];
+    assert_eq!(wide_close.width, design::PRIMARY_CONTROL_SIZE);
+    assert_eq!(wide_close.height, design::PRIMARY_CONTROL_SIZE);
+    assert!(
+        (wide_text.expect("mounted wide title").width - 88.0).abs() < 0.5,
+        "wide 160px tab should keep ~88px for title"
+    );
+}
+
 #[test]
 fn tab_density_compacts_overflowing_rows_even_in_wide_workspaces() {
     for viewport in [900.0, 1500.0, 1600.0] {
