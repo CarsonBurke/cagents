@@ -593,6 +593,10 @@ const PROBE_RETRY_MAX: Duration = Duration::from_secs(5 * 60);
 /// Consecutive failures that arm a timer of their own. Later retries wait for
 /// another full update, so an idle app with a lost transcript goes quiet.
 const PROBE_RETRY_TIMERS: u32 = 5;
+/// How long a device has to say whether it has a transcript, from connecting
+/// to its answer. The pane reads "Checking transcript…" meanwhile, and a link
+/// that hangs would keep it there for as long as any other request may take.
+const DEVICE_CHECK_LIMIT: Duration = Duration::from_secs(10);
 impl Probe {
     /// Records that the transcript is unavailable and schedules the next
     /// probe. Answers when to wake for it, if it warrants its own timer.
@@ -792,7 +796,8 @@ fn fresh_location(
         if endpoint != crate::device::registry().primary() {
             return Err(transcript_location::Unavailable::OnAnotherComputer);
         }
-        device_transcript_folder(endpoint, session, saved_socket)
+        let deadline = Instant::now() + DEVICE_CHECK_LIMIT;
+        device_transcript_folder(endpoint, session, saved_socket, deadline)
             .map(|(folder, name)| Located::Device { folder, name })
     } else {
         fresh_transcript(endpoint, session, saved_socket).map(Located::Here)
@@ -804,10 +809,12 @@ fn fresh_location(
 /// what Device files shows, and the transcript must be a plain file there.
 /// This computer can't check the device's file modes as it checks its own,
 /// and needn't: Device files shows the device user only what they can read.
+/// A device that hasn't answered by `deadline` can't be reached.
 fn device_transcript_folder(
     endpoint: crate::device::DeviceEndpoint,
     session: &TerminalSession,
     saved_socket: Option<&Path>,
+    deadline: Instant,
 ) -> Result<(PathBuf, String), transcript_location::Unavailable> {
     use crate::control::ControlError;
     use transcript_location::Unavailable;
@@ -825,9 +832,9 @@ fn device_transcript_folder(
             }
         })?,
     };
-    let listed = ControlClient::connect(&socket).and_then(|mut client| {
+    let listed = ControlClient::connect_before(&socket, deadline).and_then(|mut client| {
         let paged = client.protocol() >= crate::terminal_ipc::DIRECTORY_PAGE_PROTOCOL;
-        client.device_operation(transcript_listing(folder.clone(), &name, paged))
+        client.device_operation_until(transcript_listing(folder.clone(), &name, paged), deadline)
     });
     match &listed {
         Ok(_)
