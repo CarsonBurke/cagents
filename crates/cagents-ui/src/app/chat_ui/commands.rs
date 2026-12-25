@@ -387,6 +387,8 @@ pub(super) struct Outgoing {
     distinct: bool,
     /// See [`MessageSending::lost`].
     pub(super) lost: bool,
+    /// The provider it went to has ended since, and another took over.
+    provider_ended: bool,
     /// The earlier times this was sent, oldest first, where the reader sent
     /// it again from not confirmed. It goes back there, not to the composer,
     /// unless the copy is taken: any of them may still have arrived.
@@ -445,6 +447,7 @@ impl Outgoing {
             service: None,
             distinct: false,
             lost: false,
+            provider_ended: false,
             again: Vec::new(),
             sent: SentFrom::ThisConnection,
         };
@@ -499,6 +502,7 @@ impl Outgoing {
             service: saved.sending.service,
             distinct: saved.distinct,
             lost: saved.sending.lost,
+            provider_ended: false,
             again: saved.earlier,
             sent: SentFrom::EarlierRuntime,
         }
@@ -518,6 +522,7 @@ impl Outgoing {
         self.busy_seen = false;
         self.sent = SentFrom::ThisConnection;
         self.lost = false;
+        self.provider_ended = false;
         let text = self.prompt.text().trim();
         self.distinct = items
             && ends_there(snapshot)
@@ -548,13 +553,16 @@ impl Outgoing {
             && self.reads_as_one_in(snapshot)
     }
 
-    /// Whether the computer this was sent to has restarted since, now that it
-    /// runs as `boot`: whatever took it then is gone.
-    fn before_restart(&self, boot: Option<&BootId>) -> bool {
-        self.service
-            .as_ref()
-            .zip(boot)
-            .is_some_and(|(service, boot)| service.boot_id != *boot)
+    /// Whether what took this message is gone: its provider ended, or the
+    /// computer it was sent to has restarted since, now that it runs as
+    /// `boot`.
+    fn taker_gone(&self, boot: Option<&BootId>) -> bool {
+        self.provider_ended
+            || self
+                .service
+                .as_ref()
+                .zip(boot)
+                .is_some_and(|(service, boot)| service.boot_id != *boot)
     }
 
     /// Whether this message, not yet answered for, is saved as not confirmed:
@@ -1474,12 +1482,32 @@ impl Commands {
         settled
     }
 
+    /// Notes that the provider every message so far went to has ended, and
+    /// that the conversation goes on in another.
+    pub(super) fn provider_ended(&mut self) {
+        let settling = self
+            .settling
+            .iter_mut()
+            .filter_map(|settling| match &mut settling.effect {
+                Effect::Outgoing(outgoing) => Some(outgoing),
+                Effect::Choice(_) => None,
+            });
+        let unconfirmed = self
+            .unconfirmed
+            .iter_mut()
+            .map(|unconfirmed| &mut unconfirmed.outgoing);
+        for outgoing in settling.chain(unconfirmed) {
+            outgoing.provider_ended = true;
+        }
+    }
+
     /// Keeps the messages the provider took that the conversation has yet to
-    /// show, where the computer has restarted since and now runs as `boot`.
-    pub(super) fn keep_accepted_before_restart(&mut self, boot: Option<&BootId>) {
+    /// show, where that provider ended or the computer has restarted since and
+    /// now runs as `boot`.
+    pub(super) fn keep_accepted_by_a_gone_provider(&mut self, boot: Option<&BootId>) {
         for settling in std::mem::take(&mut self.settling) {
             match settling.effect {
-                Effect::Outgoing(outgoing) if outgoing.before_restart(boot) => {
+                Effect::Outgoing(outgoing) if outgoing.taker_gone(boot) => {
                     self.keep_lost(outgoing);
                 }
                 _ => self.settling.push(settling),
@@ -1577,8 +1605,8 @@ impl Commands {
     /// Takes the daemon's answer about the message sent under `key`. Returns
     /// it where it never arrived, and never can: it is the reader's again.
     /// A copy of one that may have arrived gives way to that one instead.
-    /// One sent before the computer restarted, which now runs as `boot`, went
-    /// down with what took it, unless the conversation shows it: the daemon
+    /// One whose provider ended, or that was sent before the computer
+    /// restarted, which now runs as `boot`, went down with what took it, unless the conversation shows it: the daemon
     /// knows no more, even where its own record was cut short.
     pub(super) fn became(
         &mut self,
@@ -1594,7 +1622,7 @@ impl Commands {
         match became {
             Became::Pending => self.unconfirmed[index].doubt = Doubt::Delivering,
             Became::Taken | Became::Unknown
-                if self.unconfirmed[index].outgoing.before_restart(boot) =>
+                if self.unconfirmed[index].outgoing.taker_gone(boot) =>
             {
                 self.unconfirmed[index].doubt = Doubt::Unknown;
                 self.unconfirmed[index].outgoing.lost = true;
@@ -1716,6 +1744,7 @@ impl Commands {
         let key = std::mem::replace(&mut outgoing.delivery, chat::DeliveryKey::new_v4());
         let service = outgoing.service.take();
         let lost = std::mem::take(&mut outgoing.lost);
+        outgoing.provider_ended = false;
         outgoing.again.push(MessageSending { key, service, lost });
         Some((outgoing, command))
     }
@@ -3499,7 +3528,7 @@ mod tests {
         let before = third_turn(&["Fix the tests"]);
         for (boot, doubted) in [("first", false), ("second", true)] {
             let mut commands = steered("Leave the docs alone", &before);
-            commands.keep_accepted_before_restart(Some(&BootId::from(boot)));
+            commands.keep_accepted_by_a_gone_provider(Some(&BootId::from(boot)));
             assert_eq!(commands.unconfirmed().len(), usize::from(doubted));
             assert_eq!(commands.accepted().count(), usize::from(!doubted));
             assert_eq!(commands.unconfirmed_to_save(Leaving::Window).len(), 1);
@@ -3511,6 +3540,35 @@ mod tests {
         let _ = commands.settle(&shown, true);
         assert!(commands.take_accepted_changed());
         assert!(commands.unconfirmed_to_save(Leaving::Window).is_empty());
+    }
+
+    /// The end of a login session takes the provider along, though the
+    /// computer goes on: what that one had taken is doubted, and what the
+    /// next one takes isn't.
+    #[test]
+    fn a_message_taken_by_a_provider_that_ended_is_not_confirmed() {
+        use chat::sent::Became;
+        let boot = BootId::from("first");
+        let before = third_turn(&["Fix the tests"]);
+        let mut commands = steered("Leave the docs alone", &before);
+        commands.provider_ended();
+        commands.keep_accepted_by_a_gone_provider(Some(&boot));
+        assert_eq!(commands.accepted().count(), 0);
+        assert_eq!(commands.unconfirmed().len(), 1);
+        assert!(commands.unconfirmed()[0].outgoing.lost);
+
+        // The window had yet to hear that it was taken.
+        let mut next = next_window(&steered("Leave the docs alone", &before));
+        next.provider_ended();
+        let asked = next.ask_unconfirmed();
+        assert!(
+            next.became(asked[0].key, Became::Taken, Some(&boot))
+                .is_none()
+        );
+        assert!(next.unconfirmed()[0].outgoing.lost);
+
+        let (copy, _) = next.take_unconfirmed(asked[0].key).unwrap();
+        assert!(!copy.taker_gone(Some(&boot)));
     }
 
     /// A message saved by an earlier window isn't taken for an older one that

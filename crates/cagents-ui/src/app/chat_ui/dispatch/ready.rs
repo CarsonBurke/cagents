@@ -448,7 +448,10 @@ impl Cagents {
                         runtime.let_go_as_unconfirmed(&mut pending);
                     }
                     let boot = runtime.session.proof.as_ref().map(|proof| &proof.boot_id);
-                    runtime.commands.keep_accepted_before_restart(boot);
+                    if resumed_source.is_some() {
+                        runtime.commands.provider_ended();
+                    }
+                    runtime.commands.keep_accepted_by_a_gone_provider(boot);
                     runtime.commands.ask_all_unconfirmed_again();
                     let after = runtime.commands.reconnecting_draft_position();
                     runtime.doubt_sent_answers();
