@@ -629,6 +629,8 @@ pub enum Message {
     /// The tab at this place in the strip; past the end, the last.
     GoToTab(usize),
     DocumentOpened(u64, Option<String>, Result<Opened, String>),
+    /// A document link has shown what it leads to, leaving this place.
+    LinkFollowed(navigation::Location),
     /// The saved tabs, then what the command line named.
     SessionOpened(u64, Vec<RestoredTab>, Launched),
     /// A later launch handed its paths to this editor.

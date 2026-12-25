@@ -691,9 +691,14 @@ fn checkout_journal_failure_remains_visible_in_the_dialog() {
 /// Whether the open dialog's control named `name` is announced as
 /// disabled, and its description.
 fn dialog_control(app: &Editor, name: &str) -> (bool, Option<String>) {
+    control_in(app.dialog().expect("a dialog is open"), name)
+}
+
+/// Whether the control named `name` in `view` is announced as disabled, and
+/// its description.
+fn control_in(mut view: Element<'_, Message>, name: &str) -> (bool, Option<String>) {
     use iced::advanced::{Layout, layout, mouse, widget::Tree};
     let renderer = cagents_ui_kit::ui_controls::accessibility_probe::headless_renderer();
-    let mut view = app.dialog().expect("a dialog is open");
     let mut tree = Tree::new(view.as_widget());
     let node = view.as_widget_mut().layout(
         &mut tree,
@@ -1996,6 +2001,128 @@ fn back_passes_over_a_preview_the_file_no_longer_has() {
     go_to(&mut app, 3);
     choose_language(&mut app, id, Some(DocumentLanguage::PlainText));
     assert_eq!(step(&mut app, Direction::Back), ("plan".into(), 1));
+}
+
+/// Whether the toolbar offers Back and Forward.
+fn offered(app: &Editor) -> (bool, bool) {
+    let enabled = |direction, name| !control_in(app.navigation_button(direction), name).0;
+    (
+        enabled(Direction::Back, "Go back"),
+        enabled(Direction::Forward, "Go forward"),
+    )
+}
+
+#[test]
+fn a_link_to_where_the_reader_is_leaves_the_history_alone() {
+    let (_directory, _root, mut app, id) = navigable("notes.md");
+    show_preview(&mut app, id, true);
+    follow(&mut app, id, "notes.md");
+    assert_eq!(offered(&app), (false, false));
+
+    go_to(&mut app, 3);
+    assert_eq!(offered(&app), (true, false));
+    drop(app.update(Message::Navigate(Direction::Back)));
+    assert_eq!(offered(&app), (false, true));
+    follow(&mut app, id, "notes.md");
+    assert_eq!(offered(&app), (false, true));
+    assert_eq!(step(&mut app, Direction::Forward), ("notes.md".into(), 3));
+}
+
+#[test]
+fn back_is_not_offered_for_the_place_on_screen() {
+    let (_directory, _root, mut app, id) = navigable("a.txt");
+    go_to(&mut app, 4);
+    assert_eq!(offered(&app), (true, false));
+    // Moved back by hand, there is nowhere left to go back to.
+    let runtime = &mut app.tab_mut(id).unwrap().runtime;
+    assert!(runtime.move_cursor_to(LspPosition::new(0, 0)));
+    assert_eq!(offered(&app), (false, false));
+}
+
+/// Where a heading is shows only once the window has scrolled to it.
+#[test]
+fn links_to_headings_count_as_jumps_only_when_they_move_the_reader() {
+    use cosmic::iced::advanced::widget::operation::Outcome;
+    use cosmic::iced::futures::StreamExt;
+    use cosmic::iced::runtime::{Action, UserInterface, user_interface::Cache};
+
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    let sections: String = (1..=80)
+        .map(|section| format!("## Section {section}\n\nparagraph {section}\n\n"))
+        .collect();
+    std::fs::write(root.join("notes.md"), sections).unwrap();
+    let mut app = editor();
+    let id = open_real_folder(&mut app, &root, Some("notes.md"));
+    show_preview(&mut app, id, true);
+
+    // Updates the editor as the window does, scrolling what it draws.
+    let mut renderer = cagents_ui_kit::ui_controls::accessibility_probe::headless_renderer();
+    let mut cache = Some(Cache::new());
+    let mut send = |app: &mut Editor, message: Message| -> f32 {
+        let executor = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        executor.block_on(async {
+            let mut pending = vec![app.update(message)];
+            while let Some(task) = pending.pop() {
+                let Some(mut stream) = iced::runtime::task::into_stream(task) else {
+                    continue;
+                };
+                while let Some(action) = stream.next().await {
+                    match action {
+                        Action::Output(cosmic::Action::App(message)) => {
+                            pending.push(app.update(message));
+                        }
+                        Action::Widget(operation) => {
+                            let mut ui = UserInterface::build(
+                                app.view(),
+                                iced::Size::new(1200.0, 800.0),
+                                cache.take().unwrap(),
+                                &mut renderer,
+                            );
+                            let mut next = Some(operation);
+                            while let Some(mut operation) = next.take() {
+                                ui.operate(&renderer, operation.as_mut());
+                                if let Outcome::Chain(chained) = operation.finish() {
+                                    next = Some(chained);
+                                }
+                            }
+                            cache = Some(ui.into_cache());
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        });
+        let runtime = &app.tab(id).unwrap().runtime;
+        assert!(runtime.preview_surface_visible());
+        runtime.preview_scroll().unwrap_or(0.0)
+    };
+    let link = |uri: &str| {
+        Message::Repository(RepositoryAction::MarkdownLink {
+            card: id,
+            uri: uri.into(),
+        })
+    };
+
+    let first = send(&mut app, link("#section-20"));
+    let second = send(&mut app, link("#section-40"));
+    assert!(0.0 < first && first < second, "{first} {second}");
+    assert_eq!(send(&mut app, Message::Navigate(Direction::Back)), first);
+    // Neither the heading already on top nor a missing one leads anywhere.
+    for uri in ["#section-20", "#nowhere"] {
+        assert_eq!(send(&mut app, link(uri)), first);
+        assert_eq!(offered(&app), (true, true), "{uri}");
+    }
+    assert_eq!(
+        send(&mut app, Message::Navigate(Direction::Forward)),
+        second
+    );
+    assert_eq!(send(&mut app, Message::Navigate(Direction::Back)), first);
+    assert_eq!(send(&mut app, Message::Navigate(Direction::Back)), 0.0);
+    assert_eq!(offered(&app), (false, true));
 }
 
 #[test]

@@ -9,8 +9,8 @@ pub enum Direction {
     Forward,
 }
 
-#[derive(Clone)]
-pub(super) struct Location {
+#[derive(Clone, Debug)]
+pub struct Location {
     card: CardId,
     path: Option<PathBuf>,
     editor: Option<EditorNavigation>,
@@ -283,6 +283,16 @@ impl Editor {
         }
     }
 
+    /// Whether there is a place to go that way other than the one on screen,
+    /// which [`Self::navigate`] passes over.
+    fn can_navigate(&self, direction: Direction) -> bool {
+        let here = self.here();
+        self.history
+            .stack(direction)
+            .iter()
+            .any(|place| !here.as_ref().is_some_and(|here| here.same_place(place)))
+    }
+
     pub(super) fn navigation_button(&self, direction: Direction) -> Element<'_, Message> {
         let (icon, title, shortcut) = match direction {
             Direction::Back => (Icon::ChevronLeft, "Go back", EditorShortcut::Back),
@@ -291,7 +301,7 @@ impl Editor {
         icon_button(icon, title)
             .chord(self.shortcuts.chord(shortcut))
             .on_press_maybe(
-                (!self.modal_open() && !self.history.stack(direction).is_empty())
+                (!self.modal_open() && self.can_navigate(direction))
                     .then_some(Message::Navigate(direction)),
             )
             .into()

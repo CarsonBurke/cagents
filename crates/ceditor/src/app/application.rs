@@ -610,12 +610,17 @@ impl Application for Editor {
                                     Task::none()
                                 }
                             });
-                    // A heading is reached only once the preview is drawn, so
-                    // the link counts as a jump wherever it leads.
-                    if visible && let Some(from) = from {
-                        self.history.depart(from, None);
-                    }
-                    Task::batch([task, navigation])
+                    // A heading's place is known only once the window has
+                    // scrolled to it, so whether the link went anywhere is
+                    // settled after that.
+                    let followed = from.map_or_else(Task::none, |from| {
+                        Task::done(cosmic::Action::App(Message::LinkFollowed(from)))
+                    });
+                    Task::batch([task, navigation.chain(followed)])
+                }
+                Message::LinkFollowed(from) => {
+                    self.left(Some(from));
+                    Task::none()
                 }
                 Message::Chosen(_, Ok(None)) => Task::none(),
                 Message::Chosen(_, Err(error)) | Message::Opened(_, Err(error)) => {
