@@ -36,6 +36,7 @@ use crate::editor::{
     PdfZoom, check_pdf_page_dimensions,
 };
 
+pub(crate) mod diagram;
 mod session;
 pub(crate) use session::DocumentRenderer;
 
@@ -58,9 +59,9 @@ const EXIT_DOCUMENT_REFUSED: u8 = 3;
 /// Generous next to the tens of milliseconds an ordinary page takes, because
 /// a figure-dense or scanned page on a loaded machine is legitimately slow
 /// and the reader would rather wait than be told no. This bounds the
-/// pathological case; it is not a performance target. It runs on a blocking
-/// worker, so the window keeps drawing throughout.
-const RENDER_TIMEOUT: Duration = Duration::from_secs(15);
+/// pathological case; it is not a performance target. Nothing that draws waits
+/// for it, so the window keeps drawing throughout.
+pub(crate) const RENDER_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// The helper's own CPU bound, deliberately under the wall-clock one.
 ///
@@ -154,7 +155,11 @@ pub struct DocumentPage {
 /// frame, and anything else that writes a line there corrupts the page.
 pub fn hook() -> Option<ExitCode> {
     let mut arguments = std::env::args_os().skip(1);
-    if arguments.next()? != RENDER_PAGE_FLAG {
+    let mode = arguments.next()?;
+    if mode == diagram::FLAG {
+        return Some(diagram::serve(arguments));
+    }
+    if mode != RENDER_PAGE_FLAG {
         return None;
     }
     let path = arguments.next().map(PathBuf::from);
@@ -278,10 +283,16 @@ fn render_with_helper(
 }
 
 fn helper_command(helper: &Path, path: &Path) -> Command {
+    let mut command = helper_mode(helper, RENDER_PAGE_FLAG);
+    command.arg(path);
+    command
+}
+
+/// `helper` started in one of its rendering modes.
+fn helper_mode(helper: &Path, mode: &str) -> Command {
     let mut command = Command::new(helper);
     command
-        .arg(RENDER_PAGE_FLAG)
-        .arg(path)
+        .arg(mode)
         // The helper's stdout is a binary stream, including during UI recovery.
         .env_remove(crate::instance::UI_LAUNCH_HANDSHAKE_ENV)
         .env_remove(crate::instance::UI_LAUNCH_RECOVERY_PROGRESS_ENV);

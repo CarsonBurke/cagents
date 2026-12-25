@@ -26,6 +26,8 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.relocation.BringIntoViewRequester
+import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.selection.selectable
@@ -75,6 +77,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.saveable.Saver
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.luminance
@@ -115,12 +118,14 @@ import dev.cagents.mobile.client.buttonRows
 import dev.cagents.mobile.client.choose
 import dev.cagents.mobile.client.initialAnswers
 import dev.cagents.mobile.client.type
+import dev.cagents.mobile.client.typedFor
 import dev.cagents.mobile.protocol.Choice
 import dev.cagents.mobile.protocol.Feature
 import dev.cagents.mobile.protocol.FieldAnswer
 import dev.cagents.mobile.protocol.PendingRequest
 import dev.cagents.mobile.protocol.RequestField
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.first
 import kotlin.math.ceil
 import kotlin.time.Duration.Companion.milliseconds
@@ -131,8 +136,20 @@ internal val ARM_DELAY = 500.milliseconds
 /** The widest a decision reads at, on a tablet or a phone on its side. */
 private val SHEET_MEASURE = 720.dp
 
-/** How a decision answers: the chosen action, the answers, a note, and whether the computer took it. */
-typealias DecisionAnswer = (request: String, action: String, answers: List<FieldAnswer>, note: String, done: (Boolean) -> Unit) -> Unit
+/** How sending an answer ended. */
+enum class AnswerEnd {
+    Taken,
+    NotTaken,
+
+    /** The connection went before the computer said, so it may have been taken. */
+    InDoubt,
+}
+
+/** How a decision answers: the chosen action, the answers, a note, and how sending it ended. */
+typealias DecisionAnswer = (request: String, action: String, answers: List<FieldAnswer>, note: String, done: (AnswerEnd) -> Unit) -> Unit
+
+/** The [text] typed towards a request that is gone, [inDoubt] when an answer to it was sent and may have been taken. */
+internal data class LeftAnswer(val text: String, val inDoubt: Boolean = false)
 
 /**
  * What the person has done towards the decisions of one conversation: which
@@ -143,6 +160,9 @@ typealias DecisionAnswer = (request: String, action: String, answers: List<Field
  */
 @Stable
 class DecisionSheetState internal constructor(selected: String?) {
+    /** Takes what was typed towards a request that is gone without it, answered elsewhere or withdrawn. */
+    internal var onLeft: (LeftAnswer) -> Unit = {}
+
     /** The request in front of the person, by ID; the first when it is gone. */
     var selected by mutableStateOf(selected)
 
@@ -162,6 +182,16 @@ class DecisionSheetState internal constructor(selected: String?) {
 
     /** The action being sent for a request, while it is on its way. */
     private val sending = mutableStateMapOf<String, String>()
+
+    /** The requests as they last waited, which says of one that is gone what its fields were. */
+    private val asked = LinkedHashMap<String, PendingRequest>()
+    private var waiting = emptySet<String>()
+
+    /** The requests this phone answered, whose words went with the answer. */
+    private val answered = HashSet<String>()
+
+    /** The requests an answer was sent to that may have been taken. */
+    private val inDoubt = HashSet<String>()
 
     /** Each request whose end was in view, as it was then. */
     private val read = mutableStateMapOf<String, PendingRequest>()
@@ -186,8 +216,17 @@ class DecisionSheetState internal constructor(selected: String?) {
     }
 
     internal fun sendingFor(request: String): String? = sending[request]
-    internal fun setSending(request: String, action: String?) {
-        if (action == null) sending -= request else sending[request] = action
+    internal fun sends(request: String, action: String) { sending[request] = action }
+
+    /** Sending the answer to [request] came to its [end]. */
+    internal fun sent(request: String, end: AnswerEnd) {
+        sending -= request
+        when (end) {
+            AnswerEnd.Taken -> answered += request
+            AnswerEnd.InDoubt -> inDoubt += request
+            AnswerEnd.NotTaken -> Unit
+        }
+        if (request !in waiting) letGo(request)
     }
 
     /** The request to show of [requests]: the one selected, else the first. */
@@ -226,16 +265,31 @@ class DecisionSheetState internal constructor(selected: String?) {
         replying = false
     }
 
-    /** Forgets what was answered of requests no longer pending. */
+    /**
+     * Forgets what was answered of requests no longer among [requests], the
+     * ones waiting now, and hands over what was typed for them. One whose
+     * answer is on its way stays until the computer has said whether it took it.
+     */
     internal fun keepOnly(requests: List<PendingRequest>) {
-        val ids = requests.mapTo(HashSet()) { it.id }
-        listOf(answers, notes, noting, sending, read).forEach { map -> map.keys.retainAll(ids) }
+        waiting = requests.mapTo(HashSet()) { it.id }
+        requests.forEach { asked[it.id] = it }
+        val held = asked.keys + answers.keys + notes.keys + noting.keys + read.keys + answered + inDoubt
+        held.filter { it !in waiting && it !in sending }.forEach(::letGo)
+    }
+
+    private fun letGo(request: String) {
+        val typed = asked.remove(request)?.takeIf { request !in answered }
+            ?.let { typedFor(it, answers[request].orEmpty(), notes[request].orEmpty().takeIf { request in noting }.orEmpty()) }
+        listOf(answers, notes, noting, read).forEach { map -> map.keys.remove(request) }
+        answered -= request
+        val doubted = inDoubt.remove(request)
+        typed?.let { onLeft(LeftAnswer(it, doubted)) }
     }
 }
 
 /** A [DecisionSheetState] kept for as long as its caller, starting at [request] when given. */
 @Composable
-fun rememberDecisionSheetState(key: Any, request: String? = null): DecisionSheetState =
+internal fun rememberDecisionSheetState(key: Any, request: String? = null): DecisionSheetState =
     rememberSaveable(key, saver = DecisionSheetState.Saver) { DecisionSheetState(request) }
 
 /** What the computer serves that a decision uses. */
@@ -277,7 +331,6 @@ fun DecisionSheet(
     leading: @Composable () -> Unit = {},
     trailing: @Composable () -> Unit = {},
 ) {
-    LaunchedEffect(requests) { state.keepOnly(requests) }
     val request = state.current(requests) ?: return
     val decision = remember(request, directory) { Decision(request, directory) }
 
@@ -532,10 +585,10 @@ private fun DecisionPanel(
     val live = enabled && armed && sending == null
     val answers = state.answersFor(request)
     val send: (Choice, List<FieldAnswer>, String) -> Unit = { action, sent, note ->
-        state.setSending(request.id, action.id)
-        onAnswer(request.id, action.id, sent, note) { taken ->
-            state.setSending(request.id, null)
-            if (taken) {
+        state.sends(request.id, action.id)
+        onAnswer(request.id, action.id, sent, note) { end ->
+            state.sent(request.id, end)
+            if (end == AnswerEnd.Taken) {
                 // The next waiting request, in the order they came.
                 state.selected = requests.getOrNull(position + 1)?.id ?: requests.getOrNull(position - 1)?.id
                 state.expandedFor = null
@@ -569,6 +622,18 @@ private fun DecisionPanel(
             state.noteEnd(request)
         }
     }
+    // The field being written in stays in view as the keyboard and the
+    // answer's own button take their room from the request. Room given back
+    // moves nothing: the person may have scrolled up to read.
+    val writing = remember { BringIntoViewRequester() }
+    LaunchedEffect(scroll, writing) {
+        var room = 0
+        snapshotFlow { scroll.viewportSize }.collectLatest { now ->
+            val less = now < room
+            room = now
+            if (less) writing.bringIntoView()
+        }
+    }
     val onExpand = { state.expandedFor = request.id }
     val inline: @Composable (Modifier) -> Unit = { modifier ->
         Column(modifier.padding(horizontal = 20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -584,7 +649,7 @@ private fun DecisionPanel(
                 }
             }
             Facts(decision)
-            Fields(decision, answers, features, live, state, request, send)
+            Fields(decision, answers, features, live, state, request, send, writing)
             Spacer(Modifier.size(0.dp))
         }
     }
@@ -609,7 +674,7 @@ private fun DecisionPanel(
                 state.noteEnd(request)
             }
             WholeRequest(decision, literal, patch, list, Modifier.weight(1f, fill = false)) {
-                Fields(decision, answers, features, live, state, request, send)
+                Fields(decision, answers, features, live, state, request, send, writing)
             }
             val more by remember(list) { derivedStateOf { list.canScrollForward } }
             if (decision.readFirst) BelowLine(if (more) "Scroll to read the rest." else "")
@@ -620,27 +685,15 @@ private fun DecisionPanel(
     }
 
     // A note takes the sheet's whole width, so there's room to write it.
-    if (fit == Fit.Beside && !noting) {
-        Row(Modifier.heightIn(max = room.limit).padding(top = 12.dp)) {
-            // Read through in turn: the whole request, then its answers.
-            Column(Modifier.weight(1f).semantics { isTraversalGroup = true }) {
-                Column(Modifier.weight(1f, fill = false).verticalScroll(scroll)) {
-                    header(null)
-                    inline(Modifier)
-                }
-                if (decision.readFirst) MoreBelow(scroll, held, decision.files.size)
-            }
-            VerticalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
-            actions(Modifier.width(room.answersWidth).semantics { isTraversalGroup = true })
-        }
-        return
-    }
-
+    val beside = fit == Fit.Beside && !noting
     // A note that takes the whole sheet says in a line what it refuses.
     val refusing = state.notingFor(request.id)
         ?.takeIf { room.keep(noting = true) == 0.dp }
         ?.let { id -> decision.refusals.firstOrNull { it.id == id } }
-    RequestOverAnswers(
+    // One layout for every fit: the keyboard coming up for a field in the
+    // request changes the fit, and a field composed anew would lose the focus.
+    RequestAndAnswers(
+        beside = beside,
         keep = room.keep(noting),
         modifier = Modifier
             .heightIn(max = room.limit)
@@ -659,17 +712,27 @@ private fun DecisionPanel(
         body = {
             if (refusing != null) {
                 // The note has all the room there is.
-            } else if (fit == Fit.Stacked) {
-                inline(Modifier.heightIn(max = room.preferred).verticalScroll(scroll))
             } else {
-                Column(Modifier.verticalScroll(scroll)) {
-                    header(null)
-                    inline(Modifier)
+                Column(if (beside) Modifier.semantics { isTraversalGroup = true } else Modifier) {
+                    Column(
+                        Modifier.weight(1f, fill = false)
+                            .then(if (fit == Fit.Stacked) Modifier.heightIn(max = room.preferred) else Modifier)
+                            .verticalScroll(scroll),
+                    ) {
+                        if (fit != Fit.Stacked) header(null)
+                        inline(Modifier)
+                    }
+                    if (beside && decision.readFirst) MoreBelow(scroll, held, decision.files.size)
                 }
             }
         },
         answers = {
-            Column {
+            if (beside) {
+                Row {
+                    VerticalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                    actions(Modifier.width(room.answersWidth).semantics { isTraversalGroup = true })
+                }
+            } else Column {
                 if (decision.readFirst && !noting) MoreBelow(scroll, held, decision.files.size)
                 if (refusing != null) {
                     Text(
@@ -694,9 +757,12 @@ private fun DecisionPanel(
  * request's [header], pinned above it up to a share of the height, and
  * at least [keep] of its [body] stay in view: the answers are measured within what's left after those,
  * and scroll if even that isn't enough; the body has the rest.
+ *
+ * With the answers [beside] it, the body has the width they leave.
  */
 @Composable
-private fun RequestOverAnswers(
+private fun RequestAndAnswers(
+    beside: Boolean,
     keep: Dp,
     modifier: Modifier,
     header: @Composable () -> Unit,
@@ -705,6 +771,15 @@ private fun RequestOverAnswers(
 ) {
     Layout(contents = listOf(header, body, answers), modifier = modifier) { (headerPart, bodyPart, answersPart), constraints ->
         val loose = constraints.copy(minHeight = 0)
+        if (beside) {
+            val end = answersPart.map { it.measure(loose.copy(minWidth = 0)) }
+            val width = (constraints.maxWidth - end.sumOf { it.width }).coerceAtLeast(0)
+            val start = bodyPart.map { it.measure(loose.copy(minWidth = width, maxWidth = width)) }
+            return@Layout layout(constraints.maxWidth, (start + end).maxOfOrNull { it.height } ?: 0) {
+                start.forEach { it.placeRelative(0, 0) }
+                end.forEach { it.placeRelative(width, 0) }
+            }
+        }
         if (!constraints.hasBoundedHeight) {
             val placed = (headerPart + bodyPart + answersPart).map { it.measure(loose) }
             return@Layout layout(
@@ -971,6 +1046,8 @@ private fun Fields(
     state: DecisionSheetState,
     request: PendingRequest,
     send: (Choice, List<FieldAnswer>, String) -> Unit,
+    /** Brings the field being written in into view. */
+    writing: BringIntoViewRequester,
 ) {
     decision.fields.forEachIndexed { index, field ->
         FieldView(
@@ -983,6 +1060,7 @@ private fun Fields(
             plan = decision.kind == DecisionKind.Plan,
             sendsOnTap = decision.answersOnTap,
             last = index == decision.fields.lastIndex,
+            writing = writing,
             onChange = { state.setAnswers(request.id, it) },
             onChose = { chosen ->
                 val primary = decision.primary
@@ -1129,6 +1207,7 @@ private fun FieldView(
     plan: Boolean,
     sendsOnTap: Boolean,
     last: Boolean,
+    writing: BringIntoViewRequester,
     onChange: (Answers) -> Unit,
     onChose: (Answers) -> Unit,
     onDone: () -> Unit,
@@ -1167,6 +1246,7 @@ private fun FieldView(
         }
         if (typed) {
             val text = value?.typed.orEmpty()
+            var focused by remember { mutableStateOf(false) }
             OutlinedTextField(
                 value = text,
                 onValueChange = { onChange(type(answers, field, it)) },
@@ -1195,7 +1275,10 @@ private fun FieldView(
                 maxLines = if (plan) 6 else 1,
                 enabled = enabled,
                 shape = RoundedCornerShape(12.dp),
-                modifier = Modifier.fillMaxWidth().escapeLeavesField(LocalFocusManager.current),
+                modifier = Modifier.fillMaxWidth()
+                    .then(if (focused) Modifier.bringIntoViewRequester(writing) else Modifier)
+                    .onFocusChanged { focused = it.isFocused }
+                    .escapeLeavesField(LocalFocusManager.current),
             )
         }
     }
