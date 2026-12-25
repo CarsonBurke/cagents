@@ -77,8 +77,6 @@ pub(in crate::host) enum Guardrail {
     /// Answering a conversation's request in its pane, which hands the
     /// provider the answer, and any words with it, as the person's.
     Permissions,
-    /// Signing in, choosing, changing or recovering with provider accounts.
-    Accounts,
     /// Linking another computer, which gives it authority here.
     DeviceLinks,
     /// Allowing a phone to act for the person here, and how much.
@@ -119,10 +117,6 @@ impl Guardrail {
             Self::Permissions => (
                 "Only the person answers a request in its conversation, which records the answer as theirs",
                 "Answer an agent's with `cagents agent answer`, which records this agent.",
-            ),
-            Self::Accounts => (
-                "Only the person signs in to, chooses or changes provider accounts",
-                "Ask the person to do it in cagents.",
             ),
             Self::DeviceLinks => (
                 "Only the person links other computers to this one",
@@ -288,7 +282,6 @@ fn access(request: &ClientRequest) -> Access<'_> {
         | R::ChatReadExitedQueue { .. }
         | R::ChatReadRetiredQueueAttestation { .. }
         | R::ChatCommitExitedQueue { .. } => Access::Person(G::WindowSessions),
-        R::ChatRecoverAccount { .. } => Access::Person(G::Accounts),
         R::DeviceTrust { .. } => Access::Person(G::DeviceLinks),
         R::WatchNotifications { .. }
         | R::SendTestNotification
@@ -326,6 +319,9 @@ fn access(request: &ClientRequest) -> Access<'_> {
         | R::ChatLostProcesses { .. }
         | R::ChatCapacityInspect
         | R::ChatCapacitySet { .. }
+        // Moves a conversation as it is, in its own lineage, whose settings
+        // and agent it keeps.
+        | R::ChatRecoverAccount { .. }
         | R::ChatReleaseInspect { .. }
         | R::ChatRelease { .. }
         | R::ChatList
@@ -438,6 +434,8 @@ fn device_operation(operation: &crate::device_service::Operation) -> Access<'_> 
     use crate::device_service::Operation as O;
     match operation {
         O::AccountReset { .. } => Access::AccountReset,
+        // What these answer names accounts, their homes and their usage, and
+        // never a credential. A sign-in they start is finished in a browser.
         O::AccountsRead
         | O::AccountLifecycle { .. }
         | O::AccountsCache { .. }
@@ -446,8 +444,8 @@ fn device_operation(operation: &crate::device_service::Operation) -> Access<'_> 
         | O::AccountProbe { .. }
         | O::AccountDefault { .. }
         | O::AccountProbeAfterLogin { .. }
-        | O::AccountsRefresh => Access::Person(Guardrail::Accounts),
-        O::Home
+        | O::AccountsRefresh
+        | O::Home
         | O::Discover { .. }
         | O::RemoveMergedWorktree { .. }
         | O::ProjectNavigation { .. }
@@ -491,8 +489,10 @@ fn chat_command(command: &crate::chat::Command) -> Access<'static> {
         | C::SendQueuedNow => Access::Person(Guardrail::Voice),
         // Only the daemon shows and runs a schedule; refused for any client.
         C::ShowSchedule(_) | C::RunScheduled { .. } => Access::Person(Guardrail::Voice),
-        C::ResumeAfterLogin { .. } => Access::Person(Guardrail::Accounts),
-        C::Interrupt
+        // Asks the provider whether the account is signed in again, and says
+        // nothing to it.
+        C::ResumeAfterLogin { .. }
+        | C::Interrupt
         | C::StopSubagent { .. }
         | C::StopScheduled(_)
         // What the agent scheduled for itself, run late at the word of the

@@ -60,7 +60,8 @@ use super::state::{HostLock, HostState, SharedHost};
 /// counts for more than what the agent that started the chat's does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Who {
-    /// The agent that started the chat's.
+    /// The agent that started the chat's, or another agent that acted on it
+    /// in its place.
     Owner,
     Person,
 }

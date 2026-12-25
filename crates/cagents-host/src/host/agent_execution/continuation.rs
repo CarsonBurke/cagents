@@ -2870,7 +2870,7 @@ pub(in crate::host) fn interrupted(host: &SharedHost, chat: TerminalId) {
 }
 
 /// [`interrupted`], by `who`.
-pub(super) fn interrupted_by(host: &SharedHost, chat: TerminalId, who: Who) {
+pub(in crate::host) fn interrupted_by(host: &SharedHost, chat: TerminalId, who: Who) {
     unfinished::interrupted(host, chat, who);
     mailbox::interrupted(host, chat);
     if let Some(courier) = host.services().mailbox() {

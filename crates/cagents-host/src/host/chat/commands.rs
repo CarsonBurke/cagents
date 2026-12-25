@@ -126,6 +126,13 @@ pub(super) fn begin_chat_command(
     // messages it hurries were given earlier: a Stop holds those back.
     let writes = gives_work && !matches!(command, chat::Command::Compact)
         || matches!(command, chat::Command::SendQueuedNow);
+    // An agent's connection acts as the agent it is: what it stops or gives to
+    // do weighs as an owner's would, and never lifts a Stop of the person's.
+    let who = if super::super::agent_execution::terminals::acting_for(host, client).is_some() {
+        unfinished::Who::Owner
+    } else {
+        unfinished::Who::Person
+    };
     let stops = unfinished::stops(host);
     let delivery = delivery.filter(|_| gives_work);
     if host.lifecycle().shutting_down() {
@@ -135,7 +142,7 @@ pub(super) fn begin_chat_command(
         host.chat_presentation()
             .command_target(client, chat_id, reads_cache)?;
     if matches!(command, chat::Command::Interrupt) {
-        super::super::agent_execution::continuation::interrupted(host, chat_id);
+        super::super::agent_execution::continuation::interrupted_by(host, chat_id, who);
     }
     if matches!(
         command,
@@ -290,7 +297,7 @@ pub(super) fn begin_chat_command(
             begin().map(|work| move |accepted| work.finish(accepted))
         }) {
             chat::runtime::Delivery::Unanswered(unanswered) if aside => {
-                unfinished::wrote(host, chat_id, unfinished::Who::Person, stops);
+                unfinished::wrote(host, chat_id, who, stops);
                 return Ok(Begun::Unanswered(Unanswered(unanswered)));
             }
             delivery => delivery.settle(),
@@ -321,7 +328,7 @@ pub(super) fn begin_chat_command(
         )
     })?;
     if writes {
-        unfinished::wrote(host, chat_id, unfinished::Who::Person, stops);
+        unfinished::wrote(host, chat_id, who, stops);
     }
     if let Some(mode) = set_mode {
         super::super::agent_execution::continuation::mode_chosen(host, chat_id, &handle, mode);

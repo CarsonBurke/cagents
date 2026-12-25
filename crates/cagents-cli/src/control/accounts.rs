@@ -19,23 +19,15 @@ mod removal;
 mod reset;
 mod restore;
 
+/// What a session in cagents is refused before the daemon is asked. Whether
+/// it may change accounts is the daemon's to say, from its approvals.
 pub(super) fn hosted_refusal(command: &AccountCommand) -> Option<AppError> {
-    match command {
-        AccountCommand::Reset { yes: false, .. } => Some(AppError::new(
+    matches!(command, AccountCommand::Reset { yes: false, .. }).then(|| {
+        AppError::new(
             "confirmation",
             "Using a reset from a chat or terminal in cagents requires --yes after the person asks you to spend it",
-        )),
-        AccountCommand::Link { .. }
-        | AccountCommand::Restore { .. }
-        | AccountCommand::Default { .. }
-        | AccountCommand::Remove { .. }
-        | AccountCommand::RemovalPlan { .. }
-        | AccountCommand::Archive { .. } => Some(AppError::new(
-            "permission_denied",
-            "Account changes require your own terminal. A terminal inside cagents doesn't count: a person must run this command from a system terminal outside cagents.",
-        )),
-        _ => None,
-    }
+        )
+    })
 }
 
 pub(super) fn execute(command: AccountCommand) -> Result<CommandOutput, AppError> {
@@ -631,27 +623,18 @@ mod hosted_tests {
     use super::*;
 
     #[test]
-    fn hosted_account_reset_requires_yes_without_allowing_lifecycle_changes() {
+    fn only_an_unconfirmed_account_reset_is_refused_before_the_daemon_is_asked() {
         use clap::Parser;
         for (args, expected) in [
             (vec!["reset", "claude/system", "--yes"], None),
             (vec!["reset", "claude/system"], Some("confirmation")),
-            (
-                vec!["link", "claude", "/fixture/home"],
-                Some("permission_denied"),
-            ),
+            (vec!["link", "claude", "/fixture/home"], None),
             (
                 vec!["restore", "claude", "e5302f95-86a0-4ee5-8eca-fb38bb7d8e33"],
-                Some("permission_denied"),
+                None,
             ),
-            (
-                vec!["default", "claude", "automatic"],
-                Some("permission_denied"),
-            ),
-            (
-                vec!["remove", "claude/system", "--yes"],
-                Some("permission_denied"),
-            ),
+            (vec!["default", "claude", "automatic"], None),
+            (vec!["remove", "claude/system", "--yes"], None),
         ] {
             let cli = Cli::try_parse_from(["cagents", "account"].into_iter().chain(args)).unwrap();
             let TopCommand::Account { command } = cli.command else {

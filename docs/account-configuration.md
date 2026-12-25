@@ -172,7 +172,7 @@ the client never supplies an account home or replaces the account registry.
 The daemon checks the current registry revision and refuses removed, archived,
 wrong-provider and known conflicting accounts. A concurrent edit requires a
 fresh explicit command; the CLI does not retry a failed preference write.
-Agent-authenticated callers cannot change defaults. Omp chooses its own accounts
+An agent session changes defaults only with Full approvals. Omp chooses its own accounts
 and accepts only `automatic`. Existing chats keep their recorded account.
 
 New installations use **Automatic** for each provider. Add each subscription
@@ -661,7 +661,7 @@ under `~/.local/share/cagents/accounts/`. The account list in
 replaced configuration directory can lose the list while every home is intact.
 
 To restore a managed home, use its provider and the UUID from its directory
-name. Run the command from a system terminal.
+name.
 
 ```sh
 cagents account restore claude ACCOUNT-UUID
@@ -694,7 +694,7 @@ your local shell does not expand it. The daemon validates that the directory
 belongs to its user and reserves it against conflicting live activity. This
 registers the existing home without copying files, modifying configuration,
 changing defaults or replacing another account. Omp manages its own logins.
-Hosted agent credentials cannot authorize account lifecycle changes.
+An agent session needs Full approvals to add, restore, remove or archive accounts.
 
 The result reports **registered**. Authentication and execution readiness are
 explicitly **not checked**, including for a credential-only home with no
@@ -727,8 +727,8 @@ cagents account remove claude/00000000-0000-4000-8000-000000000001 --yes
 ```
 
 The selected daemon authenticates the caller and applies its existing account
-lifecycle admission. Agent tokens and live home owners cannot remove
-accounts. System accounts cannot be removed. The CLI resolves a name to the
+lifecycle admission. A session with limited approvals can't remove accounts, and
+an account whose home is in use can't be removed. System accounts cannot be removed. The CLI resolves a name to the
 linked account's ID on the selected daemon, sends that ID and requires `--yes` before contacting it. If the response
 is uncertain, inspect the account list before retrying.
 
@@ -741,7 +741,7 @@ account of the same provider. The account then appears under **Archived**, where
 interrupted. From a terminal:
 
 Use `account removal-plan` to count saved transcripts on the selected device.
-Then use one of the `account archive` commands from your own system terminal.
+Then use one of the `account archive` commands.
 Replace the example IDs with names or IDs from `account list`; `--move-to` is
 looked up among the archived account's provider. Use the same
 `--device` on each command when the accounts are on another device.

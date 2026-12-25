@@ -23,8 +23,8 @@ pub(super) fn execute(
     called: Option<&str>,
 ) -> Result<CommandOutput, AppError> {
     let mut client = control_daemon_client()?;
-    // Bind the real caller before preferences reads/writes. Device operations
-    // remain user-only under the existing daemon token policy.
+    // Bind the real caller before preferences reads/writes: the daemon admits
+    // the person, and an agent session with Full approvals as itself.
     execute_with(&mut client, provider, selection, called)
 }
 

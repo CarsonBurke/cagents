@@ -418,7 +418,7 @@ fn wait_error(handle: &HostedTerminalHandle) -> String {
 }
 
 #[test]
-fn live_hosted_reset_has_an_exact_submitter_and_cannot_change_account_lifecycle() {
+fn live_hosted_reset_has_an_exact_submitter_and_only_a_full_agent_changes_accounts() {
     use crate::{
         account::resets::ConsumeRequest, agent_execution::Lineage, device_service::Operation,
     };
@@ -475,6 +475,26 @@ fn live_hosted_reset_has_an_exact_submitter_and_cannot_change_account_lifecycle(
         remove,
         Err(crate::control::ControlError::Remote {
             code: crate::terminal_ipc::ProtocolErrorCode::PermissionDenied,
+            ..
+        })
+    ));
+
+    // A session with Full approvals may; the registry lists no such account.
+    let full = full_caller(&root);
+    bootstrap.spawn(full.clone(), Default::default()).unwrap();
+    let mut client = ControlClient::connect(&server.socket).unwrap();
+    client
+        .authenticate(server.issued_authority(full.id))
+        .unwrap();
+    let remove = client.device_operation(Operation::AccountLifecycle {
+        operation: crate::account::remote::Operation::Remove {
+            id: format!("claude/{}", uuid::Uuid::new_v4()).parse().unwrap(),
+        },
+    });
+    assert!(matches!(
+        remove,
+        Err(crate::control::ControlError::Remote {
+            code: crate::terminal_ipc::ProtocolErrorCode::InvalidRequest,
             ..
         })
     ));

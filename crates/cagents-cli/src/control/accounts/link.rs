@@ -28,8 +28,8 @@ fn execute_with(
     provider: Provider,
     home: String,
 ) -> Result<CommandOutput, AppError> {
-    // Retain the caller's authority: hosted agent tokens must remain subject
-    // to the existing user-only lifecycle gate.
+    // Retain the caller's authority: the daemon refuses an agent session
+    // whose approvals are limited.
     client
         .authenticate(effective_authority())
         .map_err(protocol_error)?;

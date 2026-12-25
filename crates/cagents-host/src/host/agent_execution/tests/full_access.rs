@@ -258,8 +258,8 @@ fn a_full_agent_arranges_other_sessions_but_a_limited_one_and_consent_stay_bound
         terminal_id: worker.id,
         bytes: b"y\n".to_vec(),
     };
-    // Nor answers for the person, speaks in the person's name, uses their
-    // accounts, links a computer or says where the person is looking.
+    // Nor answers for the person, speaks in the person's name, links a
+    // computer or says where the person is looking.
     let chat = |command| ClientRequest::ChatCommand {
         chat_id: worker.id,
         command,
@@ -321,9 +321,6 @@ fn a_full_agent_arranges_other_sessions_but_a_limited_one_and_consent_stay_bound
             },
             delivery: uuid::Uuid::new_v4(),
         },
-        ClientRequest::DeviceOperation {
-            operation: crate::device_service::Operation::AccountsRead,
-        },
         ClientRequest::DeviceTrust {
             request: crate::device_trust::Request::Links,
         },
@@ -380,6 +377,40 @@ fn a_full_agent_arranges_other_sessions_but_a_limited_one_and_consent_stay_bound
                 "{message}"
             );
         }
+    }
+    // So are the provider accounts, and which one a conversation is on.
+    let account: crate::account::AccountId = "claude/system".parse().unwrap();
+    for request in [
+        ClientRequest::DeviceOperation {
+            operation: crate::device_service::Operation::AccountsRead,
+        },
+        ClientRequest::DeviceOperation {
+            operation: crate::device_service::Operation::AccountsRefresh,
+        },
+        ClientRequest::DeviceOperation {
+            operation: crate::device_service::Operation::AccountDefault {
+                expected_revision: 0,
+                provider: crate::agent::Provider::Claude,
+                selection: crate::account::preferences::DefaultSelection::Account(account.clone()),
+            },
+        },
+        ClientRequest::DeviceOperation {
+            operation: crate::device_service::Operation::AccountLifecycle {
+                operation: crate::account::remote::Operation::RemovalPlan { id: account },
+            },
+        },
+        chat(crate::chat::Command::ResumeAfterLogin {
+            failure: "Not signed in".into(),
+            expected: None,
+        }),
+    ] {
+        admit(FULL, &request).unwrap();
+        admit(USER, &request).unwrap();
+        let message = refusal(admit(LIMITED, &request));
+        assert!(
+            message.contains("because its approvals are limited"),
+            "{message}"
+        );
     }
     // Reading the person's notifications is open to it; acknowledging one,
     // which hides it from them, is not.
