@@ -443,7 +443,7 @@ fn close_owned(
                 continue;
             }
         };
-        match chat::close_captured(host, target) {
+        match chat::close_for_good(host, target) {
             Err(error)
                 if host
                     .lock()
