@@ -1781,13 +1781,14 @@ thing its agent said, or why the run failed.
 
 Answer a run's question in its chat, or with `cagents agent requests` and `cagents
 agent answer`; other items go on meanwhile, with at most 8 runs open. An item waits
-while another agent is working in its worktree or needs you there, and while
-subagents of the run before it are still at work. A row that waits for more than its
-turn says that it is held up, or that it waits for an automation to be on, and
-hovering over it says why. While an item waits you can move it or take it off the
-queue; while an agent works on it, choose **Stop its run** first. The queue is kept
-when cagents restarts. An item whose pull request merged or closed before its turn
-is marked finished without a run. Finished items stay listed for 30 days.
+while another agent is working in its worktree or needs you there, while one a usage
+limit stopped there is to go on by itself, and while subagents of the run before it
+are still at work. A row that waits for more than its turn says that it is held up, or
+that it waits for an automation to be on, and hovering over it says why. While an item
+waits you can move it or take it off the queue; while an agent works on it, choose
+**Stop its run** first. The queue is kept when cagents restarts. An item whose pull
+request merged or closed before its turn is marked finished without a run. Finished
+items stay listed for 30 days.
 
 Turning the automation off, or changing it, leaves what waits in the queue. Like
 others that something starts, it can't be run by hand, and only you can set one
