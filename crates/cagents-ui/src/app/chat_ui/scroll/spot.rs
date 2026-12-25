@@ -17,7 +17,8 @@ const AGENTS: usize = 4;
 pub(in crate::app) struct Spot {
     /// The subagent whose transcript it is, or none for the conversation's.
     agent: Option<String>,
-    /// They are at the end and follow it.
+    /// They are at the end and follow it. Of the rest only the size and the
+    /// last row are known then: all else moves with whatever arrives.
     at_end: bool,
     /// How far down the transcript they are.
     top: f32,
@@ -48,9 +49,26 @@ struct SpotRow {
 impl Spot {
     fn of(reading: &Reading) -> Self {
         let Size { width, height } = reading.geometry.viewport;
+        if reading.at_end {
+            let last = reading.rows.iter().rev().find(|row| row.names_item());
+            return Self {
+                agent: reading.subagent.clone(),
+                at_end: true,
+                width,
+                height,
+                rows: last
+                    .map(|row| SpotRow {
+                        id: row.id.clone(),
+                        ..SpotRow::default()
+                    })
+                    .into_iter()
+                    .collect(),
+                ..Self::default()
+            };
+        }
         Self {
             agent: reading.subagent.clone(),
-            at_end: reading.at_end,
+            at_end: false,
             top: reading.top,
             width,
             height,
@@ -74,18 +92,22 @@ impl Spot {
         self.agent.as_deref()
     }
 
-    /// The items whose rows they see.
-    pub(in crate::app::chat_ui) fn rows(&self) -> impl Iterator<Item = &str> {
-        self.rows.iter().map(|row| row.id.as_str())
+    pub(in crate::app::chat_ui) fn at_end(&self) -> bool {
+        self.at_end
     }
 
-    /// Whether this is where the transcript opens by itself: the
-    /// conversation's at its end, a subagent's at its start.
+    /// The items whose rows they see, those that were drawn first: another
+    /// one may have been folded away.
+    pub(in crate::app::chat_ui) fn rows(&self) -> impl Iterator<Item = &str> {
+        let of = |estimated| (self.rows.iter()).filter(move |row| row.estimated == estimated);
+        of(false).chain(of(true)).map(|row| row.id.as_str())
+    }
+
+    /// Whether this is where the transcript opens by itself, as a subagent's
+    /// does at its start. Where the conversation's opens depends on what the
+    /// agent said last.
     fn is_where_it_opens(&self) -> bool {
-        match self.agent {
-            None => self.at_end,
-            Some(_) => self.top <= 0.5,
-        }
+        self.agent.is_some() && !self.at_end && self.top <= 0.5
     }
 
     /// The same as this process measures it, unless what was read makes no
@@ -152,7 +174,7 @@ pub(super) struct Watch {
 
 impl Memory {
     /// Has `tell` take the reader's places now and whenever one is drawn that
-    /// has moved. There are none where every transcript is where it opens.
+    /// has moved.
     pub(in crate::app::chat_ui) fn watch(&self, tell: impl Fn(Vec<Spot>) + 'static) {
         *self.3.borrow_mut() = Some(Watch {
             tell: Box::new(tell),
@@ -172,7 +194,7 @@ impl Memory {
         }
     }
 
-    /// Where the reader is in each transcript that wouldn't open there.
+    /// Where the reader is in each transcript that may not open there.
     pub(in crate::app::chat_ui) fn spots(&self) -> Vec<Spot> {
         let mut agents: Vec<_> = (self.0.borrow().contexts.iter())
             .filter(|context| context.read)
@@ -198,7 +220,12 @@ impl Memory {
         let mut anchor = self.0.borrow_mut();
         anchor.revision = anchor.revision.wrapping_add(1);
         let index = anchor.context_index(reading.subagent());
-        // One on screen says itself where it is.
+        // One on screen says itself where it is, unless it was still empty.
+        // What it says from now on is no longer about this place.
+        let empty = !anchor.contexts[index].read;
+        if empty {
+            anchor.active.take_if(|active| *active == index);
+        }
         if anchor.active != Some(index) {
             anchor.clock += 1;
             anchor.contexts[index] = Context {
@@ -209,6 +236,7 @@ impl Memory {
                 spaced: reading.spaced,
                 covered: reading.covered,
                 follow_end: reading.at_end,
+                edge: reading.at_end.then_some(Edge::End),
                 used: anchor.clock,
                 read: true,
                 ..Context::default()
@@ -252,6 +280,14 @@ mod tests {
 
     /// A transcript of `heights`, each a row under its letter.
     fn transcript(memory: &Memory, heights: &[(&'static str, f32)]) -> Element<'static, Message> {
+        transcript_with(memory, heights, History::default())
+    }
+
+    fn transcript_with(
+        memory: &Memory,
+        heights: &[(&'static str, f32)],
+        history: History<'static>,
+    ) -> Element<'static, Message> {
         transcript_observed(
             widget::column::with_children(
                 heights
@@ -274,7 +310,7 @@ mod tests {
             false,
             HashSet::new(),
             None,
-            History::default(),
+            history,
         )
     }
 
@@ -287,8 +323,11 @@ mod tests {
 
     impl Shown {
         fn new(memory: &Memory, heights: &[(&'static str, f32)]) -> Self {
+            Self::of(transcript(memory, heights))
+        }
+
+        fn of(mut element: Element<'static, Message>) -> Self {
             let renderer = crate::app::tests::headless_renderer();
-            let mut element = transcript(memory, heights);
             let mut tree = Tree::new(&element);
             let limits = layout::Limits::new(Size::ZERO, VIEW);
             let node = element
@@ -363,7 +402,7 @@ mod tests {
         let (memory, told) = watched();
         let mut shown = Shown::new(&memory, &[("a", 600.0), ("b", 2000.0)]);
         shown.draw();
-        assert_eq!(told.borrow_mut().drain(..).collect::<Vec<_>>(), [vec![]]);
+        assert!(told.borrow_mut().drain(..).all(|spots| spots[0].at_end()));
         shown.wheel(900.0);
         shown.wheel(20.0);
         assert!(shown.wheel(10.0).is_empty(), "nothing else tells of it");
@@ -382,16 +421,65 @@ mod tests {
         assert_eq!(next.top(), 2200.0 - 930.0 + 100.0);
     }
 
+    /// A transcript whose last row is a long answer opens at its first line.
     #[test]
-    fn a_reader_at_the_end_is_nowhere_to_come_back_to() {
+    fn a_reader_at_the_end_of_a_long_answer_comes_back_to_the_end() {
+        const LONG: &[(&str, f32)] = &[("a", 600.0), ("b", 2000.0)];
+        let answered = |memory: &Memory| {
+            Shown::of(transcript_with(
+                memory,
+                LONG,
+                History {
+                    answer: Some("b".into()),
+                    ..History::default()
+                },
+            ))
+        };
         let (memory, told) = watched();
-        let mut shown = Shown::new(&memory, &[("a", 2000.0)]);
-        shown.wheel(300.0);
+        assert!(answered(&memory).top() < 2200.0);
+
+        let mut shown = answered(&memory);
+        shown.wheel(-2000.0);
         shown.draw();
-        shown.wheel(-300.0);
+        assert_eq!(shown.top(), 2200.0);
+        let spots = told.borrow().last().unwrap().clone();
+        assert_eq!(spots[0].rows().collect::<Vec<_>>(), ["b"]);
+
+        // Even in a process that showed the chat before its messages came.
+        for opened_empty in [false, true] {
+            let memory = Memory::default();
+            if opened_empty {
+                Shown::new(&memory, &[]).draw();
+            }
+            memory.take_up(read(&spots).remove(0), true);
+            assert_eq!(answered(&memory).top(), 2200.0);
+        }
+    }
+
+    #[test]
+    fn a_reader_at_the_end_stays_in_one_place_while_a_row_grows() {
+        let place = |height| {
+            let (memory, _) = watched();
+            Shown::new(&memory, &[("a", 600.0), ("b", height)]).draw();
+            memory.spots()
+        };
+        assert_eq!(place(900.0), place(1200.0));
+    }
+
+    /// As it is behind the transcript of a subagent.
+    #[test]
+    fn a_place_out_of_sight_is_kept_in_a_chat_that_was_shown_empty() {
+        const ROWS: &[(&str, f32)] = &[("a", 1000.0), ("b", 2000.0)];
+        let (memory, _) = watched();
+        let mut shown = Shown::new(&memory, ROWS);
+        shown.wheel(1500.0);
         shown.draw();
-        let told: Vec<_> = told.borrow().iter().map(Vec::len).collect();
-        assert_eq!(told, [1, 0]);
+        let spot = read(&memory.spots()).remove(0);
+
+        let memory = Memory::default();
+        Shown::new(&memory, &[]).draw();
+        memory.take_up(spot, false);
+        assert_eq!(Shown::new(&memory, ROWS).top(), 1100.0);
     }
 
     #[test]

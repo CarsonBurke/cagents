@@ -2373,7 +2373,13 @@ impl Registry {
         {
             return Ok(false);
         }
-        if !Self::automation_dispatch_allowed_in(&tx, accepted, &agent, now_ms)? {
+        if !Self::automation_dispatch_allowed_in(
+            &tx,
+            &self.validated_schema_cookie,
+            accepted,
+            &agent,
+            now_ms,
+        )? {
             tx.commit().map_err(|error| error.to_string())?;
             return Ok(false);
         }
@@ -2580,7 +2586,7 @@ impl Registry {
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|error| error.to_string())?;
-        super::schema::require_current(&tx)?;
+        super::schema::require_current_with_cache(&tx, &self.validated_schema_cookie)?;
         let mut ids = Vec::with_capacity(TERMINAL_ID_BATCH_SIZE);
         {
             let mut insert = tx

@@ -43,7 +43,7 @@ impl Conversation {
     }
 }
 
-/// Where the reader is, in the transcripts that wouldn't open there.
+/// Where the reader is, in the transcripts that may not open there.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub(in crate::app) struct Places {
@@ -127,7 +127,9 @@ pub(in crate::app) struct Look {
 pub(in crate::app) struct Owed {
     places: Places,
     look: Look,
-    begun: bool,
+    /// How often the reader had moved when the conversation was last given
+    /// some of it.
+    begun: Option<u64>,
 }
 
 impl Owed {
@@ -136,9 +138,26 @@ impl Owed {
         (places.is_some() || look.is_some()).then(|| Self {
             places: places.unwrap_or_default(),
             look: look.unwrap_or_default(),
-            begun: false,
+            begun: None,
         })
     }
+
+    /// Leaves the reader, who has gone on by themselves, where they are now.
+    fn let_them_stay(&mut self) {
+        self.places.spots.retain(|spot| spot.agent().is_some());
+        self.look.agent = None;
+        self.look.find = None;
+    }
+}
+
+/// The same for the same names, in whatever order they come.
+fn stamp_of<'a>(names: impl IntoIterator<Item = &'a String>) -> (usize, u64) {
+    use std::hash::{Hash, Hasher};
+    (names.into_iter()).fold((0, 0), |(count, all), name| {
+        let mut stamp = crate::fingerprint::hasher();
+        name.hash(&mut stamp);
+        (count + 1, all ^ stamp.finish())
+    })
 }
 
 fn sorted<'a>(ids: impl IntoIterator<Item = &'a String>) -> Vec<String> {
@@ -205,8 +224,10 @@ impl Runtime {
             });
             children.hash(&mut stamp);
         }
-        (self.settled_generation, self.settled_folds.len()).hash(&mut stamp);
-        (self.asked_after.len(), self.asked.len()).hash(&mut stamp);
+        self.settled_generation.hash(&mut stamp);
+        [&self.settled_folds, &self.asked_after, &self.asked]
+            .map(stamp_of)
+            .hash(&mut stamp);
         (
             self.finished_agents_shown,
             self.agents_limit,
@@ -303,8 +324,33 @@ impl Runtime {
             .any(|listed| listed.id == agent && !listed.items.is_empty())
     }
 
-    /// Unfolds the conversation's own transcript as it was, and brings the
-    /// reader back to their place in it if that is loaded.
+    /// Whether the agent has said something after the loaded item at `index`.
+    fn says_more_after(&self, index: usize) -> bool {
+        let mut later = self.snapshot.items.iter().skip(index);
+        let of = later.next().map(|item| canonical(&item.id));
+        later.any(|item| {
+            item.role == chat::Role::Assistant
+                && matches!(
+                    item.content,
+                    ItemContent::Text {
+                        thinking: false,
+                        ..
+                    }
+                )
+                && Some(canonical(&item.id)) != of
+        })
+    }
+
+    /// Whether something already takes the reader to another place than the
+    /// one they left.
+    fn goes_somewhere(&self) -> bool {
+        self.find.is_some()
+            || self.selected_subagent.is_some()
+            || self.scroll_memory.edge(None).is_some()
+            || self.scroll_memory.landing().is_some()
+    }
+
+    /// Unfolds the conversation's own transcript as it was.
     fn take_up_own_look(&mut self, owed: &mut Owed) {
         let look = &mut owed.look;
         let now = self.conversation();
@@ -343,20 +389,43 @@ impl Runtime {
         self.automations_unfolded |= look.automations;
         self.queue_collapsed |= look.queue_folded && !self.queue_is_empty();
 
-        let own = (owed.places.spots.iter()).position(|spot| spot.agent().is_none());
-        if let Some(spot) = own.map(|own| owed.places.spots.swap_remove(own)) {
-            let loaded: HashSet<&str> = (self.snapshot.items.iter())
-                .map(|item| canonical(&item.id))
-                .collect();
-            if spot.rows().any(|row| loaded.contains(canonical(row))) {
-                let behind = (owed.look.agent.as_deref()).is_some_and(|id| self.lists_agent(id));
-                self.scroll_memory.take_up(spot, !behind);
-                if !self.window_held {
-                    self.defer_history_hold();
-                }
+        self.prepare_again();
+    }
+
+    /// Brings the reader back to their place in the conversation's own
+    /// transcript, once that is loaded. Says whether it may still come.
+    fn take_up_own_place(&mut self, owed: &mut Owed) -> bool {
+        let spots = &mut owed.places.spots;
+        let Some(own) = spots.iter().position(|spot| spot.agent().is_none()) else {
+            return false;
+        };
+        let items = &self.snapshot.items;
+        let Some(index) = spots[own].rows().find_map(|row| {
+            let row = canonical(row);
+            items.iter().position(|item| canonical(&item.id) == row)
+        }) else {
+            let comes = self.snapshot.history_loading || !self.connected();
+            if !comes {
+                spots.swap_remove(own);
+            }
+            return comes;
+        };
+        let spot = spots.swap_remove(own);
+        // At the end they had read all there was, but what was said since
+        // opens as it always does.
+        if spot.at_end() && self.says_more_after(index) {
+            return false;
+        }
+        let behind = (owed.look.agent.as_deref()).is_some_and(|agent| self.lists_agent(agent));
+        if !spot.at_end() {
+            let row = items[index].id.clone();
+            self.open_fold_holding(&row);
+            if !self.window_held {
+                self.defer_history_hold();
             }
         }
-        self.prepare_again();
+        self.scroll_memory.take_up(spot, !behind);
+        false
     }
 
     /// The same for the subagents. Says whether some may still be listed.
@@ -440,30 +509,44 @@ impl Cagents {
         let Some(runtime) = self.chat_runtime_mut(target) else {
             return (true, Task::none());
         };
-        if !owed.begun {
-            owed.begun = true;
-            let now = runtime.conversation();
-            let provider = runtime.session.launch.provider;
-            if !owed.places.conversation.continues_as(&now, provider) {
-                owed.places = Places::default();
+        let moves = runtime.find_navigation.moves();
+        match owed.begun.replace(moves) {
+            None => {
+                let now = runtime.conversation();
+                let provider = runtime.session.launch.provider;
+                if !owed.places.conversation.continues_as(&now, provider) {
+                    owed.places = Places::default();
+                }
+                if !owed.look.conversation.continues_as(&now, provider) {
+                    owed.look = Look::default();
+                }
+                if runtime.goes_somewhere() {
+                    owed.let_them_stay();
+                }
+                runtime.take_up_own_look(owed);
             }
-            if !owed.look.conversation.continues_as(&now, provider) {
-                owed.look = Look::default();
-            }
-            runtime.take_up_own_look(owed);
+            Some(before) if before != moves => owed.let_them_stay(),
+            Some(_) => {}
         }
+        let place_comes = runtime.take_up_own_place(owed);
         if runtime.take_up_agents(owed) {
             return (false, Task::none());
         }
         let look = std::mem::take(&mut owed.look);
-        // What the reader has gone to meanwhile is theirs.
-        let agent = (look.agent)
-            .filter(|agent| runtime.selected_subagent.is_none() && runtime.lists_agent(agent));
         let mut tasks = Vec::new();
-        if let Some(agent) = agent {
+        if let Some(agent) = look.agent.filter(|agent| runtime.lists_agent(agent)) {
             let spot =
-                (owed.places.spots.drain(..)).find(|spot| spot.agent() == Some(agent.as_str()));
+                (owed.places.spots.iter()).position(|spot| spot.agent() == Some(agent.as_str()));
+            let spot = spot.map(|spot| owed.places.spots.swap_remove(spot));
+            // The window stays with their place in the conversation behind it
+            // only if asked for now: that waits for the place to be drawn.
+            let held = (runtime.live_window_end()).filter(|_| {
+                runtime.deferred_hold && runtime.connected() && !runtime.snapshot.has_later
+            });
             tasks.push(self.show_subagent(target, Some(agent)));
+            if let Some(index) = held {
+                tasks.push(self.chat_send(target, Command::Seek { index }, false));
+            }
             if let Some((runtime, spot)) = self.chat_runtime_mut(target).zip(spot) {
                 runtime.scroll_memory.take_up(spot, true);
             }
@@ -476,7 +559,9 @@ impl Cagents {
                 runtime.take_up_found(look.found, look.found_turns);
             }
         }
-        (true, Task::batch(tasks))
+        // What was just shown is no move of theirs.
+        owed.begun = (self.chat_runtime(target)).map(|runtime| runtime.find_navigation.moves());
+        (!place_comes, Task::batch(tasks))
     }
 }
 
@@ -736,6 +821,63 @@ mod tests {
                 .reading(None)
                 .is_none()
         );
+    }
+
+    #[test]
+    fn a_reader_at_the_end_is_brought_back_there_unless_more_was_said() {
+        for more in [false, true] {
+            let (_directory, database) = database();
+            let (mut app, card) = window(Provider::Codex, &database);
+            read_at(&app, card, None, &["turn/item-38", "turn/item-39"]);
+            let memory = &chat_runtime(&app, card).scroll_memory;
+            memory.request_edge(None, scroll::Edge::End);
+            memory.drawn();
+
+            let session = killed(&mut app, card, &database);
+            opened(&mut app, card, session, |snapshot| {
+                page(snapshot);
+                if more {
+                    snapshot.items.extend(items(40..41));
+                }
+            });
+            let runtime = chat_runtime(&app, card);
+            let edge = runtime.scroll_memory.edge(None);
+            assert_eq!(edge, (!more).then_some(scroll::Edge::End));
+            assert!(!runtime.deferred_hold, "the window follows the end");
+        }
+    }
+
+    #[test]
+    fn a_place_waits_for_its_messages_unless_the_reader_goes_on() {
+        for goes_on in [false, true] {
+            let (_directory, database) = database();
+            let (mut app, card) = window(Provider::Claude, &database);
+            read_at(&app, card, None, &["turn/item-5"]);
+            let left = place(&app, card, None);
+            let target = chat_runtime(&app, card).target;
+            drop(app.show_subagent(target, Some("worker".into())));
+
+            let session = killed(&mut app, card, &database);
+            let (target, handle) = opened(&mut app, card, session, |snapshot| {
+                page(snapshot);
+                snapshot.items.drain(..20);
+                snapshot.subagents.clear();
+                snapshot.history_loading = true;
+            });
+            assert!(place(&app, card, None).is_empty());
+            if goes_on {
+                chat_runtime(&app, card).find_navigation.reader_moved();
+            }
+            publish(&mut app, target, &handle, page);
+            settle(&mut app);
+            let (left, shown) = match goes_on {
+                false => (left, Some("worker")),
+                true => (Vec::new(), None),
+            };
+            assert_eq!(place(&app, card, None), left);
+            let runtime = chat_runtime(&app, card);
+            assert_eq!(runtime.selected_subagent.as_deref(), shown);
+        }
     }
 
     #[test]
