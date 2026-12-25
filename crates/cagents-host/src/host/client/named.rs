@@ -105,7 +105,7 @@ pub(super) fn serve(
     if let Err(error) = host
         .lifecycle()
         .taking_up()
-        .wait_for(needs(&frame, capability))
+        .wait_for(host, needs(&frame, capability))
     {
         return push_error(delivery, host, frame.request_id, error).is_ok();
     }

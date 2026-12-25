@@ -79,7 +79,10 @@ pub(super) fn serve<F: FnOnce() -> Peer>(
         // Which sessions there are, and which of them the peer runs in, is
         // known only once they are taken up.
         let admitted = match ask.ask.as_str() {
-            WORK | STOP => host.lifecycle().taking_up().wait_for(Needs::Everything),
+            WORK | STOP => host
+                .lifecycle()
+                .taking_up()
+                .wait_for(host, Needs::Everything),
             _ => Ok(()),
         };
         let answer = match ask.ask.as_str() {
