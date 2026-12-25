@@ -3,11 +3,14 @@
 
 use std::{collections::HashSet, hash::Hasher};
 
+use super::super::description::{HTML_LEFT_OUT, missing};
 use super::*;
 use crate::github::{PullRequestComment, PullRequestReview};
 
 /// How many of the latest remarks show before the older ones are asked for.
 const RECENT: usize = 5;
+/// How many of the older ones a press shows, since each is parsed for it.
+const PAGE: usize = 50;
 /// The length and the lines a bot's report may have and still show whole.
 const REPORT_LENGTH: usize = 280;
 const REPORT_LINES: usize = 4;
@@ -21,8 +24,8 @@ pub(super) struct Remarks {
     listed: Vec<Remark>,
     /// What was posted from here since the conversation was last read.
     posted: Vec<Remark>,
-    /// Whether the older ones show too.
-    earlier: bool,
+    /// How many of the older ones show too.
+    earlier: usize,
     /// The bots' reports that show whole.
     whole: HashSet<String>,
 }
@@ -33,6 +36,8 @@ struct Remark {
     row: u64,
     author: String,
     at: String,
+    /// Where it is on GitHub.
+    url: String,
     /// What a review was, unless this is a comment.
     verdict: Option<Verdict>,
     text: String,
@@ -40,6 +45,8 @@ struct Remark {
     start: Option<String>,
     /// `text`, once it shows.
     markdown: Option<Arc<[markdown::Item]>>,
+    /// Whether `markdown` lacks what `text` says in HTML.
+    leaves_out: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -82,7 +89,7 @@ impl Verdict {
 }
 
 impl Remark {
-    fn new(id: String, author: String, at: String, verdict: Option<Verdict>, text: String) -> Self {
+    fn new(id: String, author: String, at: String, url: String, text: String) -> Self {
         let mut row = std::hash::DefaultHasher::new();
         row.write(id.as_bytes());
         Self {
@@ -90,10 +97,12 @@ impl Remark {
             id,
             author,
             at,
-            verdict,
+            url,
+            verdict: None,
             text,
             start: None,
             markdown: None,
+            leaves_out: false,
         }
     }
 
@@ -103,15 +112,16 @@ impl Remark {
             (comment.id.clone()).unwrap_or_else(|| comment.url.to_string()),
             author.map_or_else(|| "Deleted account".into(), |author| author.login.clone()),
             comment.created_at.clone(),
-            None,
+            comment.url.to_string(),
             comment.body.clone(),
         );
         let long =
             comment.body.len() > REPORT_LENGTH || comment.body.lines().count() > REPORT_LINES;
         if long && author.is_some_and(|author| author.is_bot) {
-            remark.start = Some(
-                crate::work::first_sentence(&comment.body).unwrap_or_else(|| "A report".into()),
-            );
+            // One all in HTML has nothing to unfold.
+            remark.start = crate::work::first_sentence(&comment.body).or_else(|| {
+                (!crate::code_fence::parse(&comment.body).is_empty()).then(|| "A report".into())
+            });
         }
         remark
     }
@@ -149,8 +159,11 @@ impl Remarks {
             .into_iter()
             .map(|remark| (remark.id.clone(), remark))
             .collect();
-        let mut listed: Vec<Remark> = (conversation.comments.iter().map(Remark::comment))
-            .chain(conversation.reviews.iter().filter_map(Remark::review))
+        // What GitHub hides would take the place of what is said now.
+        let comments = (conversation.comments.iter()).filter(|comment| !comment.is_minimized);
+        let reviews = (conversation.reviews.iter()).filter(|review| !review.comment.is_minimized);
+        let mut listed: Vec<Remark> = (comments.map(Remark::comment))
+            .chain(reviews.filter_map(Remark::review))
             .collect();
         // GitHub writes every time alike, in UTC.
         listed.sort_by(|a, b| a.at.cmp(&b.at));
@@ -168,6 +181,7 @@ impl Remarks {
                 && before.text == remark.text
             {
                 remark.markdown = before.markdown;
+                remark.leaves_out = before.leaves_out;
             }
         }
         self.listed = listed;
@@ -189,13 +203,19 @@ impl Remarks {
             .unwrap_or(0)
     }
 
+    /// How many of the older ones don't show.
+    fn hidden(&self) -> usize {
+        self.older().saturating_sub(self.earlier)
+    }
+
     /// Parses what shows and wasn't parsed before.
     pub(super) fn parse(&mut self) {
-        let hidden = if self.earlier { 0 } else { self.older() };
+        let hidden = self.hidden();
         for remark in self.listed[hidden..].iter_mut().chain(&mut self.posted) {
             let folded = remark.start.is_some() && !self.whole.contains(&remark.id);
             if !folded && !remark.is_blank() && remark.markdown.is_none() {
                 remark.markdown = Some(crate::code_fence::parse(&remark.text));
+                remark.leaves_out = crate::github_markdown::says_html(&remark.text);
             }
         }
     }
@@ -204,8 +224,13 @@ impl Remarks {
         (self.listed.iter().chain(&self.posted)).filter_map(|remark| remark.markdown.as_ref())
     }
 
+    /// Shows more of the older ones, or once all show, none.
     pub(super) fn toggle_earlier(&mut self) {
-        self.earlier = !self.earlier;
+        self.earlier = if self.hidden() == 0 {
+            0
+        } else {
+            self.earlier + PAGE
+        };
         self.parse();
     }
 
@@ -220,8 +245,8 @@ impl Remarks {
 /// A row of the conversation.
 #[derive(Clone, Copy)]
 enum Row<'a> {
-    /// Shows or hides this many older ones.
-    Earlier(usize),
+    /// Shows or hides older ones.
+    Earlier,
     Remark(&'a Remark),
 }
 
@@ -243,13 +268,16 @@ impl State {
         } else {
             return;
         };
-        let Some(context) = &self.context else {
+        let (Some(context), Some(target)) = (&self.context, &self.target) else {
             return;
         };
+        let url = target.pull_request.url.to_string();
         let at = jiff::Timestamp::now().to_string();
         let remarks = &mut self.discussion.remarks;
         let id = format!("posted {} {at}", remarks.posted.len());
-        (remarks.posted).push(Remark::new(id, context.viewer.clone(), at, verdict, text));
+        let mut remark = Remark::new(id, context.viewer.clone(), at, url, text);
+        remark.verdict = verdict;
+        remarks.posted.push(remark);
         remarks.parse();
         self.discussion.style_fences(self.syntax_theme);
     }
@@ -261,12 +289,11 @@ impl State {
     ) -> Option<Element<'a, super::super::Action>> {
         let conversation = self.discussion.conversation.as_deref();
         let remarks = &self.discussion.remarks;
-        let older = remarks.older();
-        let hidden = if remarks.earlier { 0 } else { older };
-        let rows: Vec<Row<'a>> = (older > 0)
-            .then_some(Row::Earlier(older))
+        let shown = remarks.listed[remarks.hidden()..].iter();
+        let rows: Vec<Row<'a>> = (remarks.older() > 0)
+            .then_some(Row::Earlier)
             .into_iter()
-            .chain((remarks.listed[hidden..].iter().chain(&remarks.posted)).map(Row::Remark))
+            .chain(shown.chain(&remarks.posted).map(Row::Remark))
             .collect();
         let mut parts: Vec<Element<'a, super::super::Action>> = Vec::new();
         if let Some(conversation) = conversation {
@@ -291,19 +318,29 @@ impl State {
                     ),
                 );
             }
+        } else if self.is_reading() || self.discussion.loading {
+            parts.push(missing("Reading the comments…", None));
+        } else {
+            // When a rate limit lifts is said elsewhere.
+            let again = (!self.read_is_limited()).then(|| {
+                crate::ui_controls::button::quiet("Try again")
+                    .on_press(super::super::Action::Refresh)
+                    .into()
+            });
+            parts.push(missing("The comments couldn’t be read.", again));
         }
         if !rows.is_empty() {
             let keys = rows
                 .iter()
                 .map(|row| match row {
-                    Row::Earlier(_) => 0,
+                    Row::Earlier => 0,
                     Row::Remark(remark) => remark.row,
                 })
                 .collect();
             parts.push(
                 crate::ui_controls::culled_column(keys, move |index| {
                     let row = match rows[index] {
-                        Row::Earlier(count) => self.earlier_row(count),
+                        Row::Earlier => self.earlier_row(),
                         Row::Remark(remark) => self.remark(remark),
                     };
                     row.map(move |action| self.review_action(action))
@@ -320,13 +357,14 @@ impl State {
         })
     }
 
-    fn earlier_row(&self, count: usize) -> Element<'_, Action> {
-        let what = if self.discussion.remarks.earlier {
-            "Hide"
-        } else {
-            "Show"
+    fn earlier_row(&self) -> Element<'_, Action> {
+        let remarks = &self.discussion.remarks;
+        let what = match remarks.hidden() {
+            0 => format!("Hide {} earlier", remarks.older()),
+            hidden if hidden > PAGE => format!("Show {PAGE} of {hidden} earlier"),
+            hidden => format!("Show {hidden} earlier"),
         };
-        crate::ui_controls::button::quiet(format!("{what} {count} earlier"))
+        crate::ui_controls::button::quiet(what)
             .on_press(Action::ToggleEarlier)
             .into()
     }
@@ -346,8 +384,9 @@ impl State {
             );
         }
         let whole = self.discussion.remarks.whole.contains(&remark.id);
-        let body = match (&remark.start, &remark.markdown) {
-            (Some(start), _) if !whole => design::body(start.as_str())
+        let folded = remark.start.as_ref().filter(|_| !whole);
+        let mut body: Element<'a, Action> = match (folded, &remark.markdown) {
+            (Some(start), _) => design::body(start.as_str())
                 .wrapping(iced::widget::text::Wrapping::Word)
                 .into(),
             (_, Some(items)) => crate::code_fence::view(
@@ -358,6 +397,19 @@ impl State {
             .map(|uri| Action::OpenLink(uri.to_string())),
             _ => design::body(remark.text.as_str()).into(),
         };
+        if folded.is_none() && remark.leaves_out {
+            let way = crate::ui_controls::button::quiet("Open on GitHub")
+                .on_press(Action::OpenLink(remark.url.clone()));
+            let said = missing(HTML_LEFT_OUT, Some(way.into()));
+            let reads = (remark.markdown.as_ref()).is_some_and(|items| !items.is_empty());
+            body = if reads {
+                widget::column::with_children(vec![body, said])
+                    .spacing(space::S)
+                    .into()
+            } else {
+                said
+            };
+        }
         let mut beside = widget::row::with_capacity(3)
             .spacing(space::XS)
             .align_y(Alignment::Center);

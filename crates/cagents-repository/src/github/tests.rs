@@ -1215,6 +1215,7 @@ fn a_long_conversation_is_read_from_its_end() {
             .map(|number| {
                 serde_json::json!({
                     "id": format!("IC_{number}"), "body": number.to_string(), "createdAt": "now",
+                    "isMinimized": *number == 7,
                     "author": {"__typename": if *number == 8 { "Bot" } else { "User" }, "login": "a"},
                     "url": format!("https://github.com/owner/repo/pull/7#issuecomment-{number}"),
                 })
@@ -1244,6 +1245,13 @@ fn a_long_conversation_is_read_from_its_end() {
     assert_eq!(bodies, ["1", "2", "3", "4", "5", "6", "7", "8"]);
     let is_bot = |index: usize| conversation.comments[index].author.as_ref().unwrap().is_bot;
     assert!(!is_bot(0) && is_bot(7));
+    let hidden: Vec<_> = (conversation.comments.iter())
+        .map(|comment| comment.is_minimized)
+        .collect();
+    assert_eq!(
+        hidden,
+        [false, false, false, false, false, false, true, false]
+    );
     assert_eq!(
         conversation.reviews[0].submitted_at.as_deref(),
         Some("2026-12-03T00:00:00Z")
@@ -1256,6 +1264,13 @@ fn a_long_conversation_is_read_from_its_end() {
             .iter()
             .any(|argument| argument.contains("{comments(last:50,before:$cursor)"))
     );
+    for asked in [&commands[1], &commands[5]] {
+        assert!(
+            argument_strings(asked)
+                .iter()
+                .any(|argument| argument.contains("isMinimized"))
+        );
+    }
     assert!(argument_strings(&commands[2]).contains(&"cursor=c".to_owned()));
 }
 
@@ -1288,6 +1303,30 @@ fn a_part_of_a_conversation_that_cannot_be_read_leaves_the_others() {
     assert!(conversation.threads_truncated);
 
     assert!(read(vec![lost(), lost(), lost()]).is_err());
+}
+
+/// A network that hangs is waited for once, not again for each part left.
+#[test]
+fn a_conversation_that_times_out_is_not_waited_for_again() {
+    let read = |outputs| {
+        let fake = Arc::new(FakeExecutor::with_outputs(outputs));
+        let read = GitHubService::new("gh", fake.clone())
+            .conversation(&pull_request_key(), &CancellationToken::new());
+        (read, fake.commands.lock().unwrap().len())
+    };
+    let hung = || Err(started_failure(ProcessFailureKind::TimedOut, true));
+    let empty = |name: &str| section(name, serde_json::json!([]), None);
+
+    let (nothing, asked) = read(vec![hung(), empty("comments"), empty("reviews")]);
+    assert!(nothing.is_err());
+    assert_eq!(asked, 1);
+
+    let (rest, asked) = read(vec![empty("reviewThreads"), hung(), empty("reviews")]);
+    let rest = rest.unwrap();
+    assert_eq!(asked, 2);
+    assert_eq!(rest.unread(ConversationPart::Threads), None);
+    assert!(rest.unread(ConversationPart::Comments).is_some());
+    assert!(rest.unread(ConversationPart::Reviews).is_some());
 }
 
 fn section(

@@ -380,7 +380,7 @@ pub(super) fn plain(text: &Text) -> String {
 /// Whether `source` says something in HTML. Comments say nothing, and tags
 /// within a line only set the text between them, which is read, unless they
 /// are pictures.
-fn says_html(source: &str) -> bool {
+pub(crate) fn says_html(source: &str) -> bool {
     let mut blocks = String::new();
     for event in Parser::new_ext(source, markdown::OPTIONS) {
         match event {

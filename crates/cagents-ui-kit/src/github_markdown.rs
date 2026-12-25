@@ -11,6 +11,8 @@ mod links;
 mod read;
 mod view;
 
+pub(crate) use read::says_html;
+
 use crate::{
     code_fence::Fences, github::GitHubRepoKey, settings::SyntaxTheme, table_layout::Measure,
 };

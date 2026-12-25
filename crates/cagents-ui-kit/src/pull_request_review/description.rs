@@ -14,6 +14,23 @@ pub(super) enum Landing {
     Changes,
 }
 
+/// Said where a text has parts that aren't shown.
+pub(super) const HTML_LEFT_OUT: &str = "Parts written in HTML aren't shown.";
+
+/// Says `what` is missing beside the `way` to it.
+pub(super) fn missing<'a, Message: 'a>(
+    what: &'static str,
+    way: Option<Element<'a, Message>>,
+) -> Element<'a, Message> {
+    widget::row::with_capacity(2)
+        .push(design::transcript(what).class(cosmic::theme::Text::Custom(design::muted_text)))
+        .push_maybe(way)
+        .spacing(space::S)
+        .align_y(Alignment::Center)
+        .wrap()
+        .into()
+}
+
 pub(super) struct Description {
     article: Article,
     scroll: widget::Id,
@@ -219,8 +236,7 @@ impl State {
             .padding([space::M, space::XS]);
         if description.article.leaves_out() {
             text = text.push(
-                widget::container(self.leads_to_github("Parts written in HTML aren't shown."))
-                    .padding([0.0, space::S]),
+                widget::container(self.leads_to_github(HTML_LEFT_OUT)).padding([0.0, space::S]),
             );
         }
         let answer = self.comment_box(description.answer.clone()).map(|answer| {
@@ -262,17 +278,12 @@ impl State {
 
     /// Says `what` is not all here, and leads to where it is.
     pub(super) fn leads_to_github(&self, what: &'static str) -> Element<'_, Action> {
-        let mut said = widget::row::with_capacity(2)
-            .push(design::transcript(what).class(cosmic::theme::Text::Custom(design::muted_text)))
-            .spacing(space::S)
-            .align_y(Alignment::Center);
-        if let Some(target) = &self.target {
-            said = said.push(
-                crate::ui_controls::button::quiet("Open on GitHub")
-                    .on_press(Action::OpenUrl(target.pull_request.url.clone())),
-            );
-        }
-        said.wrap().into()
+        let way = self.target.as_ref().map(|target| {
+            crate::ui_controls::button::quiet("Open on GitHub")
+                .on_press(Action::OpenUrl(target.pull_request.url.clone()))
+                .into()
+        });
+        missing(what, way)
     }
 
     /// Opens or folds every section, where the description shown has any.

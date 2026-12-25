@@ -638,10 +638,11 @@ resolution controls remain reachable.
 
 Beneath the description, the pull request's comments and the summaries of its
 reviews are one conversation, oldest first. It shows the latest five; **Show
-earlier** opens the others that were read. A review without a summary is a
-single line, and a bot's long report shows its first line until you press **Show
-all**. The page says when a part couldn't be read, and links to GitHub when there
-is more than it shows. What you post appears at once.
+earlier** opens the others that were read, up to fifty at a time. A review
+without a summary is a single line, and a bot's long report shows its first line
+until you press **Show all**. Comments hidden on GitHub are left out. The page
+says when a part couldn't be read, and links to GitHub when there is more than it
+shows. What you post appears at once.
 
 **Review** opens a popover with an optional pull request comment and
 **Comment**, **Approve**, or **Request changes**; once you have pending

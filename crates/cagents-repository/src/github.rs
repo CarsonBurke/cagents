@@ -644,6 +644,9 @@ pub struct PullRequestComment {
     /// viewer's own pending comments are ever returned.
     #[serde(default)]
     pub comment_state: Option<RemoteValue>,
+    /// Whether GitHub hides it, as spam, outdated or resolved.
+    #[serde(default)]
+    pub is_minimized: bool,
 }
 
 impl PullRequestComment {
@@ -1643,6 +1646,11 @@ impl GitHubError {
         }
     }
 
+    /// Whether nothing was answered in the time given for it.
+    fn is_timeout(&self) -> bool {
+        matches!(self, Self::Process(failure) if failure.kind == ProcessFailureKind::TimedOut)
+    }
+
     pub fn rate_limit(&self) -> Option<polling::RateLimit> {
         match self {
             Self::RateLimited { limit } => Some(limit.clone()),
@@ -2473,16 +2481,23 @@ impl<E: ProcessExecutor> GitHubService<E> {
         // others along.
         let mut result = PullRequestConversation::default();
         let mut viewers = BTreeSet::new();
-        let mut failure = None;
+        // Why the part before couldn't be read, if it couldn't.
+        let mut failure: Option<GitHubError> = None;
         for part in [
             ConversationPart::Threads,
             ConversationPart::Comments,
             ConversationPart::Reviews,
         ] {
-            let Err(error) =
-                self.conversation_part(part, key, &mut result, &mut viewers, cancellation)
-            else {
-                continue;
+            let error = match failure.take() {
+                // Each of the others would be waited for as long.
+                Some(error) if error.is_timeout() => error,
+                _ => {
+                    match self.conversation_part(part, key, &mut result, &mut viewers, cancellation)
+                    {
+                        Ok(()) => continue,
+                        Err(error) => error,
+                    }
+                }
             };
             if cancellation.is_cancelled() {
                 return Err(error);
@@ -2492,7 +2507,7 @@ impl<E: ProcessExecutor> GitHubService<E> {
                 part,
                 reason: error.reported_detail(),
             });
-            failure = failure.or(Some(error));
+            failure = Some(error);
         }
         if viewers.len() > 1 {
             return Err(GitHubError::Inspection(
@@ -2537,7 +2552,7 @@ impl<E: ProcessExecutor> GitHubService<E> {
                 let (comments, more) = self.conversation_pages(
                     key,
                     "comments",
-                    "id author{__typename login} body createdAt url viewerDidAuthor",
+                    "id author{__typename login} body createdAt url viewerDidAuthor isMinimized",
                     Window::Newest,
                     viewers,
                     cancellation,
@@ -2549,7 +2564,7 @@ impl<E: ProcessExecutor> GitHubService<E> {
                 let (reviews, more) = self.conversation_pages(
                     key,
                     "reviews",
-                    "id author{__typename login} body createdAt submittedAt url state viewerDidAuthor",
+                    "id author{__typename login} body createdAt submittedAt url state viewerDidAuthor isMinimized",
                     Window::Newest,
                     viewers,
                     cancellation,

@@ -1476,6 +1476,7 @@ fn pending_comment() -> PullRequestConversation {
         viewer_can_update: false,
         viewer_can_delete: true,
         comment_state: Some(RemoteValue("PENDING".into())),
+        is_minimized: false,
     };
     PullRequestConversation {
         threads: vec![PullRequestReviewThread {
@@ -1577,6 +1578,7 @@ mod conversation {
             viewer_can_update: false,
             viewer_can_delete: false,
             comment_state: None,
+            is_minimized: false,
         }
     }
 
@@ -1698,6 +1700,135 @@ mod conversation {
             "Not sent yet",
         ];
         assert_eq!(shown(&state, &said), said[..6]);
+    }
+
+    /// The page says what stands in the way of the comments, rather than
+    /// looking as if nobody had commented.
+    #[test]
+    fn comments_not_read_yet_are_said_to_be_missing() {
+        let mut state = page();
+        let said = ["Reading the comments", "The comments couldn’t be read."];
+        drop(state.load_discussion());
+        assert_eq!(shown(&state, &said), said[..1]);
+        drop(state.update_discussion(Action::Loaded {
+            generation: state.generation,
+            load: state.load_generation,
+            result: Err("The connection was lost.".into()),
+        }));
+        assert_eq!(shown(&state, &said), said[1..]);
+        press(&mut state, "Try again");
+        assert!(state.refreshing);
+        assert_eq!(shown(&state, &said), said[..1]);
+        read_discussion(&mut state, PullRequestConversation::default());
+        assert!(shown(&state, &said).is_empty());
+
+        // Nothing else of the review could be read either.
+        let mut offline = page();
+        offline.load = LoadState::Failed("The connection was lost.".into());
+        assert_eq!(shown(&offline, &said), said[1..]);
+    }
+
+    /// A pasted screenshot is HTML, which isn't shown, so its card says so and
+    /// leads to it. So does a report with nothing else to unfold.
+    #[test]
+    fn a_comment_in_html_says_what_it_lacks_and_leads_to_it() {
+        let mut state = page();
+        let table = format!("<table><tr><td>{}</td></tr></table>", "ok ".repeat(200));
+        for (author, body, reads) in [
+            (
+                "ana",
+                "<img width=\"800\" src=\"https://example.com/a.png\">",
+                None,
+            ),
+            ("checker", table.as_str(), None),
+            (
+                "ana",
+                "It moved.\n\n<img src=\"https://example.com/a.png\">",
+                Some("It moved."),
+            ),
+        ] {
+            let mut said = comment(author, 1, body);
+            said.url = "https://github.com/owner/repo/pull/1#issuecomment-9"
+                .parse()
+                .unwrap();
+            let url = said.url.clone();
+            read_discussion(
+                &mut state,
+                PullRequestConversation {
+                    comments: vec![said],
+                    ..Default::default()
+                },
+            );
+            let words = ["It moved.", "Parts written in HTML", "Show all"];
+            let expected: Vec<_> = reads.into_iter().chain([words[1]]).collect();
+            assert_eq!(shown(&state, &words), expected, "{body}");
+            drop(state.take_effects());
+            press(&mut state, "Open on GitHub");
+            assert!(matches!(
+                state.take_effects().as_slice(),
+                [super::super::super::Effect::OpenUrl(opened)] if *opened == url
+            ));
+        }
+    }
+
+    /// What GitHub hides takes none of the room of what is said now.
+    #[test]
+    fn what_github_hides_is_left_out() {
+        let mut state = page();
+        let mut comments = vec![comment("ana", 0, "Why a new cache?")];
+        comments.extend((1..9).map(|minute| PullRequestComment {
+            is_minimized: true,
+            ..comment("ben", minute, "Buy this.")
+        }));
+        let mut outdated = review("ben", 9, "COMMENTED", "Buy that.");
+        outdated.comment.is_minimized = true;
+        read_discussion(
+            &mut state,
+            PullRequestConversation {
+                comments,
+                reviews: vec![outdated],
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            shown(&state, &["Why a new cache?", "Buy", "earlier"]),
+            ["Why a new cache?"]
+        );
+    }
+
+    /// A long one is unfolded in steps.
+    #[test]
+    fn many_older_comments_show_a_page_at_a_time() {
+        let mut state = page();
+        let comments = (0..80)
+            .map(|index| PullRequestComment {
+                id: Some(format!("comment {index}")),
+                created_at: format!("2026-01-01T{:02}:{:02}:00Z", index / 60, index % 60),
+                ..comment("ana", 0, "Said.")
+            })
+            .collect();
+        read_discussion(
+            &mut state,
+            PullRequestConversation {
+                comments,
+                ..Default::default()
+            },
+        );
+        let parsed = |state: &State| state.discussion.remarks.parsed().count();
+        assert_eq!(parsed(&state), 5);
+        press(&mut state, "Show 50 of 75 earlier");
+        assert_eq!(parsed(&state), 55);
+        press(&mut state, "Show 25 earlier");
+        assert_eq!(parsed(&state), 80);
+        press(&mut state, "Hide 75 earlier");
+        assert_eq!(shown(&state, &["earlier"]), ["earlier"]);
+        assert!(
+            press_named(
+                || state.description_page(None, 900.0),
+                "Show 50 of 75 earlier"
+            )
+            .is_some()
+        );
     }
 
     /// The latest are what people come for, so the older ones wait in one row.

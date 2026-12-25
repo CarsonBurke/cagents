@@ -317,6 +317,10 @@ pub fn change_counts<'a, Message: 'a>(counts: &str) -> Element<'a, Message> {
     }
 }
 
+/// The least a [`comment_card`]'s author keeps of its line, less for a shorter
+/// name. What is beside it goes beneath it before that.
+const MIN_AUTHOR_WIDTH: f32 = 200.0;
+
 pub fn comment_card<'a, Message: 'a>(
     author: &str,
     created_at: &str,
@@ -334,22 +338,26 @@ pub fn comment_card<'a, Message: 'a>(
     };
     widget::container(
         widget::column::with_children(vec![
-            widget::row::with_children(vec![
-                widget::container(heading(initial))
-                    .center_x(24)
-                    .center_y(24)
-                    .class(design::surface(
-                        Some(design::raised),
-                        [design::RADIUS_M; 4],
-                        false,
-                    ))
-                    .into(),
-                heading(author.to_owned()).width(Length::Fill).into(),
-                time,
-                actions,
-            ])
+            crate::ui_controls::labeled_controls(
+                widget::row::with_children(vec![
+                    widget::container(heading(initial))
+                        .center_x(24)
+                        .center_y(24)
+                        .class(design::surface(
+                            Some(design::raised),
+                            [design::RADIUS_M; 4],
+                            false,
+                        ))
+                        .into(),
+                    heading(author.to_owned()).into(),
+                ])
+                .spacing(space::S)
+                .align_y(Alignment::Center),
+                [time, actions],
+            )
+            .min_label(MIN_AUTHOR_WIDTH)
             .spacing(space::S)
-            .align_y(Alignment::Center)
+            .label_gap(space::S)
             .into(),
             body,
         ])

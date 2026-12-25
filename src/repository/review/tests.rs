@@ -677,6 +677,7 @@ fn a_review_reads_back_as_it_was_sent() {
         viewer_can_update: true,
         viewer_can_delete: false,
         comment_state: None,
+        is_minimized: true,
     };
     for reply in [
         RepositoryReply::Review(Ok(ReviewAnswer::Conversation(PullRequestConversation {
