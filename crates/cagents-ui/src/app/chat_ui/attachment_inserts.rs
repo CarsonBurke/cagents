@@ -1676,6 +1676,7 @@ impl Cagents {
         });
         !self.chat_ui.unsent_attachments.is_empty()
             || !self.chat_ui.kept_attachments.is_empty()
+            || self.quick_chat.has_unsent_attachments()
             || shown
                 .chain(self.chat_ui.parked.values())
                 .any(|runtime| runtime.attachment_inserts.owes_device())
@@ -1684,8 +1685,8 @@ impl Cagents {
     /// What each chat's device hasn't received: of those shown, parked, being
     /// replaced and closed, in this order where a pane has more than one. A
     /// chat that is a terminal now is parked and closed, and says it once. Not
-    /// that of the quick chat, whose message the window's next process opens
-    /// as another card.
+    /// that of the quick chat, which [`Self::quick_chat_owed_to_device`]
+    /// reports under its own window facet.
     pub(in crate::app) fn owed_to_devices(&self) -> impl Iterator<Item = (CardId, Owed<'_>)> {
         let shown = self
             .cards
@@ -1704,6 +1705,15 @@ impl Cagents {
             .map(|(card, unsent)| (*card, unsent.owed()));
         (shown.chain(parked).chain(without_runtime))
             .filter(|(card, _)| self.quick_chat.card(*card).is_none())
+    }
+
+    /// What the quick chat's device hasn't received, whether the box has
+    /// opened a card for it yet or not.
+    pub(in crate::app) fn quick_chat_owed_to_device(&self) -> Option<Owed<'_>> {
+        if let Some(target) = self.quick_chat_target() {
+            return self.chat_runtime(target)?.owed_to_device();
+        }
+        self.quick_chat.unsent_attachments_owed()
     }
 
     /// Whether `card` is a terminal and what its chat's device hasn't received
@@ -1725,10 +1735,7 @@ impl Cagents {
         runtime: &CardRuntime,
     ) -> Option<&'static str> {
         match runtime {
-            CardRuntime::Chat(chat) => chat.update_blocker(|owed| {
-                // See [`Self::owed_to_devices`].
-                self.quick_chat.card(chat.target.card).is_none() && self.carried.keeps(owed)
-            }),
+            CardRuntime::Chat(chat) => chat.update_blocker(|owed| self.carried.keeps(owed)),
             other => other.restart_blocker(),
         }
     }
@@ -1736,9 +1743,12 @@ impl Cagents {
     /// Puts back what an earlier process of this window left of what chats'
     /// devices hadn't received, before any chat opens to take it.
     pub(in crate::app) fn restore_owed_to_devices(&mut self) {
-        let (open, closed) = self.carried.found_attachments();
-        self.chat_ui.unsent_attachments.extend(open);
-        self.chat_ui.kept_attachments.extend(closed);
+        let found = self.carried.found_attachments();
+        self.chat_ui.unsent_attachments.extend(found.open);
+        self.chat_ui.kept_attachments.extend(found.closed);
+        if let Some(unsent) = found.quick_chat {
+            self.restore_quick_chat_owed(unsent);
+        }
     }
 
     fn handle_attachment_drop(
@@ -2678,6 +2688,9 @@ impl Cagents {
                 if let Some(runtime) = self.chat_runtime_mut(target) {
                     runtime.attachment_inserts.unsent = None;
                     runtime.aim_empty_draft();
+                }
+                if self.quick_chat.card(target.card).is_some() {
+                    return self.save_unsent_text_soon();
                 }
             }
             Action::AttachmentProgress(id, received, total) => {

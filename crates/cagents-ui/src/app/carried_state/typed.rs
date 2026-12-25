@@ -9,7 +9,7 @@ use crate::model::UnsentText;
 /// What is typed outside the chats.
 pub(super) const UNSENT: &str = "window.unsent";
 /// The last of [`UNSENT`] that gave way to something written later although
-/// nothing else had it. Nothing shows it, but it isn't gone.
+/// nothing else had it. Offered where it was typed until used or expired.
 pub(super) const UNSENT_ASIDE: &str = "window.unsent.aside";
 
 /// What was handed over last, to hand over only what changed.
@@ -22,6 +22,8 @@ pub(in crate::app) struct Typed {
     /// What is typed outside the chats as it was last looked at, if that was
     /// since it was handed over.
     looked_at: Option<UnsentText>,
+    /// Non-expired [`UNSENT_ASIDE`] entry, if any.
+    aside: Option<Aside<UnsentText>>,
 }
 
 #[derive(serde::Serialize)]
@@ -48,7 +50,7 @@ pub(super) fn digest(value: &impl serde::Serialize) -> String {
 impl State {
     /// Has `workspace`, as the window's store has it, say what was carried.
     pub(in crate::app) fn put_back_typed(&mut self, workspace: &mut WorkspaceState) {
-        self.forget_old_aside(CarriedKey::Window, UNSENT_ASIDE);
+        let mut aside = self.take_aside::<UnsentText>(CarriedKey::Window, UNSENT_ASIDE);
         let was_saved = self.found.was_saved(CarriedKey::Window, UNSENT);
         let stored = digest(&workspace.unsent_text);
         match self.found.take::<FoundOutside>(CarriedKey::Window, UNSENT) {
@@ -67,13 +69,111 @@ impl State {
                     || found.text == workspace.unsent_text
                     || found.saved == digest(&found.text) => {}
             Some((found, true)) => {
-                self.set_aside(CarriedKey::Window, UNSENT_ASIDE, &found.text);
+                if let Some(at) = self.set_aside(CarriedKey::Window, UNSENT_ASIDE, &found.text) {
+                    aside = Some(Aside {
+                        draft: true,
+                        gave_way_at_unix_ms: at,
+                        text: found.text,
+                    });
+                }
             }
             None => self.typed.unsent = Some(workspace.unsent_text.clone()),
         }
+        self.typed.aside = aside;
         self.typed.stored = Some(stored);
         if self.typed.unsent.is_none() {
             self.typed.looked_at = Some(workspace.unsent_text.clone());
+        }
+    }
+
+    pub(super) fn has_typed_aside(&self) -> bool {
+        self.typed.aside.is_some()
+    }
+
+    pub(super) fn unsent_aside(&self) -> Option<&UnsentText> {
+        self.typed.aside.as_ref().map(|aside| &aside.text)
+    }
+
+    pub(super) fn forget_consumed_quick_chat_aside(
+        &mut self,
+        prompt: &cagents_ui_composer::history::Prompt,
+    ) -> bool {
+        let matches = self
+            .typed
+            .aside
+            .as_ref()
+            .and_then(|aside| aside.text.chat.as_ref())
+            .and_then(chat_ui::composer_box::quick_chat_aside_prompt)
+            .is_some_and(|aside| {
+                aside.text.trim_end_matches('\n') == prompt.text.trim_end_matches('\n')
+                    && aside.attachments == prompt.attachments
+            });
+        if !matches {
+            return false;
+        }
+        if let Some(aside) = &mut self.typed.aside {
+            aside.text.chat = None;
+            aside.text.chat_picture = None;
+        }
+        self.persist_or_forget_unsent_aside();
+        true
+    }
+
+    pub(in crate::app) fn forget_unsent_aside_merge(
+        &mut self,
+        key: &crate::github::PullRequestKey,
+    ) {
+        let Some(aside) = &mut self.typed.aside else {
+            return;
+        };
+        let before = aside.text.merges.len();
+        aside.text.merges.retain(|unsent| {
+            !(unsent.pull_request.number == key.number
+                && unsent
+                    .pull_request
+                    .repository
+                    .same_repository(&key.repository))
+        });
+        if aside.text.merges.len() != before {
+            self.persist_or_forget_unsent_aside();
+        }
+    }
+
+    pub(in crate::app) fn forget_merged_unsent_asides(
+        &mut self,
+        seen: &crate::pull_request_observations::Observations,
+    ) {
+        let Some(aside) = &mut self.typed.aside else {
+            return;
+        };
+        let before = aside.text.merges.len();
+        aside
+            .text
+            .merges
+            .retain(|unsent| !seen.has_merged(&unsent.pull_request));
+        if aside.text.merges.len() != before {
+            self.persist_or_forget_unsent_aside();
+        }
+    }
+
+    fn persist_or_forget_unsent_aside(&mut self) {
+        let clear = self
+            .typed
+            .aside
+            .as_ref()
+            .is_none_or(|aside| aside.text.is_empty());
+        if clear {
+            self.typed.aside = None;
+            self.set::<()>(CarriedKey::Window, UNSENT_ASIDE, None);
+            return;
+        }
+        if let Some(aside) = &self.typed.aside {
+            self.rewrite_aside(
+                CarriedKey::Window,
+                UNSENT_ASIDE,
+                aside.gave_way_at_unix_ms,
+                &aside.text,
+            );
         }
     }
 

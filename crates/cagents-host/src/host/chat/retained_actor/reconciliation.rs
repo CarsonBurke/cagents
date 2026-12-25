@@ -46,7 +46,13 @@ pub(in crate::host) fn retained_runs(host: &SharedHost) -> crate::host::model::R
         Ok(None) => false,
         Err(_) => true,
     };
-    let (disk_occupied, holder_scan_ok) = scan_holder_directories();
+    let boot_id = host
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .proof()
+        .boot_id
+        .clone();
+    let (disk_occupied, holder_scan_ok) = scan_holder_directories(&boot_id);
     let (actors, adopted_candidates, current_proof, startup_blocked, mut occupied_sessions) = {
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
         let proof = state.proof().clone();
@@ -99,6 +105,16 @@ pub(in crate::host) fn retained_runs(host: &SharedHost) -> crate::host::model::R
     let current_proof = current_proof.is_complete().then_some(current_proof);
     let allow_claim_recovery =
         floor.is_ok() && !prepared_upgrade && !startup_blocked && current_proof.is_some();
+    let abandoned_pending_actors = match (
+        allow_claim_recovery,
+        current_proof.as_ref(),
+        registry.as_ref(),
+    ) {
+        (true, Some(proof), Some(registry)) => {
+            abandoned_pending_launch_actors(proof, registry, &occupied_sessions)
+        }
+        _ => BTreeSet::new(),
+    };
     let mut retained = crate::host::model::Retained {
         runs: Vec::new(),
         actors: Vec::new(),
@@ -108,6 +124,7 @@ pub(in crate::host) fn retained_runs(host: &SharedHost) -> crate::host::model::R
         adopted_chats: Vec::new(),
         occupied_sessions,
         holder_scan_ok,
+        abandoned_pending_actors,
         sending_verdicts: BTreeMap::new(),
     };
     let pending_sends = if allow_claim_recovery
@@ -288,7 +305,47 @@ pub(in crate::host) fn retained_runs(host: &SharedHost) -> crate::host::model::R
     retained
 }
 
-fn scan_holder_directories() -> (BTreeSet<TerminalId>, bool) {
+fn abandoned_pending_launch_actors(
+    proof: &HostSessionProof,
+    registry: &crate::host::agent_execution::SharedRegistry,
+    occupied_sessions: &BTreeSet<TerminalId>,
+) -> BTreeSet<uuid::Uuid> {
+    let pending = match registry
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .pending_launch_native_actor_ownerships()
+    {
+        Ok(pending) => pending,
+        Err(error) => {
+            tracing::warn!(%error, "pending launch actor census could not be read; leaving unstarted launches conservative");
+            return BTreeSet::new();
+        }
+    };
+    let mut abandoned = BTreeSet::new();
+    for ownership in pending {
+        if !ownership.is_pending() || occupied_sessions.contains(&ownership.source().id) {
+            continue;
+        }
+        let owner = ownership.owner();
+        let gone = if !owner.boot.as_str().is_empty() && owner.boot != proof.boot_id {
+            // An earlier kernel boot cannot still host this uninstalled helper.
+            true
+        } else if owner.boot == proof.boot_id {
+            matches!(
+                Handle::inspect_retained_retirement(owner, proof),
+                Ok(RetirementInspection::ExitedUnproved)
+            ) && Handle::inspect_abandoned_actor(owner, proof).unwrap_or(false)
+        } else {
+            false
+        };
+        if gone {
+            abandoned.insert(ownership.actor());
+        }
+    }
+    abandoned
+}
+
+fn scan_holder_directories(boot: &crate::model::BootId) -> (BTreeSet<TerminalId>, bool) {
     use crate::daemon::holder_registry::{self, Kind};
     let mut occupied = BTreeSet::new();
     let mut ok = true;
@@ -297,33 +354,149 @@ fn scan_holder_directories() -> (BTreeSet<TerminalId>, bool) {
             ok = false;
             continue;
         };
-        match std::fs::read_dir(&directory) {
-            Ok(entries) => {
-                for entry in entries {
-                    match entry {
-                        Ok(entry) => {
-                            let name = entry.file_name();
-                            let Some(name) = name.to_str() else {
-                                ok = false;
-                                continue;
-                            };
-                            if let Some(id) = parse_holder_entry_terminal_id(name) {
-                                occupied.insert(id);
-                            }
-                        }
-                        Err(_) => {
+        let (dir_occupied, dir_ok) = scan_holder_directory(&directory, kind, boot);
+        occupied.extend(dir_occupied);
+        ok &= dir_ok;
+    }
+    (occupied, ok)
+}
+
+fn scan_holder_directory(
+    directory: &std::path::Path,
+    kind: crate::daemon::holder_registry::Kind,
+    boot: &crate::model::BootId,
+) -> (BTreeSet<TerminalId>, bool) {
+    let mut entries_by_id: BTreeMap<TerminalId, Vec<String>> = BTreeMap::new();
+    let mut ok = true;
+    match std::fs::read_dir(directory) {
+        Ok(entries) => {
+            for entry in entries {
+                match entry {
+                    Ok(entry) => {
+                        let name = entry.file_name();
+                        let Some(name) = name.to_str() else {
                             ok = false;
+                            continue;
+                        };
+                        if let Some(id) = parse_holder_entry_terminal_id(name) {
+                            entries_by_id.entry(id).or_default().push(name.to_owned());
                         }
+                    }
+                    Err(_) => {
+                        ok = false;
                     }
                 }
             }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(_) => {
-                ok = false;
-            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => {
+            ok = false;
+        }
+    }
+    let mut occupied = BTreeSet::new();
+    for (id, names) in entries_by_id {
+        if !holder_entry_proven_dead(directory, kind, boot, id, &names) {
+            occupied.insert(id);
         }
     }
     (occupied, ok)
+}
+
+/// Whether every artifact for `id` in `directory` is proved to be a dead
+/// holder record (and optional stopped socket) left after a killed helper,
+/// with no surviving process or extra artifact. Any bare socket without a
+/// `<id>.json` record, any `<id>.*` artifact other than `<id>.json` (such as
+/// exit notes, typed ledgers, frozen journals, or unknown files), any live
+/// listener, surviving process, or unreadable evidence fails closed (`false`).
+/// (`.closed` receipts are named `<id>-<pid>-<start>.closed` and are not
+/// matched by `parse_holder_entry_terminal_id`.)
+fn holder_entry_proven_dead(
+    directory: &std::path::Path,
+    kind: crate::daemon::holder_registry::Kind,
+    boot: &crate::model::BootId,
+    id: TerminalId,
+    names: &[String],
+) -> bool {
+    use crate::daemon::holder_registry;
+    let socket_name = id.to_string();
+    let record_name = format!("{socket_name}.json");
+    let mut has_socket = false;
+    let mut has_record = false;
+    for name in names {
+        if *name == socket_name {
+            has_socket = true;
+        } else if *name == record_name {
+            has_record = true;
+        } else {
+            return false;
+        }
+    }
+    // Both native holders spawn their provider before writing `<id>.json`, so
+    // a bare socket without a record carries neither boot ID nor process
+    // identities and must fail closed.
+    if !has_record {
+        return false;
+    }
+    let socket = holder_registry::socket(directory, id);
+    let Ok(Some(record)) = holder_registry::execution_record(&socket) else {
+        return false;
+    };
+    if !record.supported_version() || record.kind != kind || record.terminal != id {
+        return false;
+    }
+    let current_boot = boot.as_str();
+    let recorded_boot = record.boot.as_str();
+    if current_boot.is_empty()
+        || current_boot.len() > 128
+        || current_boot != current_boot.trim()
+        || recorded_boot.is_empty()
+        || recorded_boot.len() > 128
+        || recorded_boot != recorded_boot.trim()
+    {
+        return false;
+    }
+    if has_socket && !holder_socket_is_stopped(&socket) {
+        return false;
+    }
+    if record.boot != *boot {
+        return true;
+    }
+    if record.application != crate::instance::APPLICATION_ID {
+        return false;
+    }
+    chat::runtime::retained_actor_abandoned(&record.holder, &record.root).unwrap_or(false)
+}
+
+/// Nonblocking, inode-checked probe proving a holder socket path is owned by
+/// this user and has no active listener.
+fn holder_socket_is_stopped(socket: &std::path::Path) -> bool {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    let meta = match std::fs::symlink_metadata(socket) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return true,
+        Err(_) => return false,
+    };
+    if !meta.file_type().is_socket() || meta.uid() != crate::daemon::current_uid() {
+        return false;
+    }
+    let dev = meta.dev();
+    let ino = meta.ino();
+    let stopped = crate::daemon::holder_registry::with_socket_address(socket, move |address| {
+        match crate::agent::observe::socket::connect(address, dev, ino) {
+            Ok(_) => Ok(false),
+            Err(error) if error.not_listening => Ok(true),
+            Err(error) => Err(std::io::Error::other(String::from(error))),
+        }
+    })
+    .unwrap_or(false);
+    if !stopped {
+        return false;
+    }
+    match std::fs::symlink_metadata(socket) {
+        Ok(after) => after.dev() == dev && after.ino() == ino,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+        Err(_) => false,
+    }
 }
 
 fn parse_holder_entry_terminal_id(name: &str) -> Option<TerminalId> {
@@ -1168,5 +1341,255 @@ pub(in crate::host) fn reconcile_retired_actors(host: &SharedHost) -> Result<(),
             // it this boot, not only after the next startup.
             crate::host::agent_execution::stopped(host, &receipt.source)?;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        agent_execution::{Destination, HostedSession, Origin, Spec, Submit, Surface, Target},
+        daemon::holder_registry::{self as holders, Kind, Process, Record},
+        model::{
+            BootId, HostIncarnation, HostSessionId, HostSessionProof, LaunchRecipe, ProjectKind,
+        },
+        workspace_model::ModelEdit,
+    };
+
+    #[test]
+    fn scan_holder_directory_distinguishes_dead_artifacts_from_live_and_unproved_holders() {
+        let dir = crate::fixture_tempdir().unwrap();
+        crate::secure_file::prepare_private_directory(dir.path()).unwrap();
+        let current_boot = BootId::new("boot-current");
+        let previous_boot = BootId::new("boot-previous");
+
+        let mut child = std::process::Command::new("/bin/cat")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let ended = Process::read(child.id() as i32).unwrap();
+        child.kill().unwrap();
+        child.wait().unwrap();
+        let alive = Process::read(std::process::id() as i32).unwrap();
+
+        let make_record = |terminal, boot: &BootId, process: &Process| Record {
+            version: 4,
+            build: None,
+            kind: Kind::Native,
+            application: crate::instance::APPLICATION_ID.into(),
+            boot: boot.clone(),
+            terminal,
+            holder: process.clone(),
+            root: process.clone(),
+        };
+
+        // 1. Dead bare socket without `<id>.json` -> fail closed (provider may
+        //    have been spawned before `<id>.json` was written).
+        let dead_bare_socket = TerminalId::new();
+        drop(holders::bind(&holders::socket(dir.path(), dead_bare_socket)).unwrap());
+
+        // 2. Live bare socket (listener still active) -> occupied.
+        let live_bare_socket = TerminalId::new();
+        let _live_listener = holders::bind(&holders::socket(dir.path(), live_bare_socket)).unwrap();
+
+        // 3. Regular file at socket name (not a Unix socket) -> fail closed (occupied).
+        let regular_file = TerminalId::new();
+        std::fs::write(holders::socket(dir.path(), regular_file), b"not-a-socket").unwrap();
+
+        // 4. Dead record accompanied by an extra artifact -> fail closed.
+        let with_extra_artifact = TerminalId::new();
+        drop(holders::bind(&holders::socket(dir.path(), with_extra_artifact)).unwrap());
+        make_record(with_extra_artifact, &previous_boot, &ended)
+            .create(dir.path())
+            .unwrap();
+        std::fs::write(
+            dir.path().join(format!("{with_extra_artifact}.exit")),
+            b"exit-note",
+        )
+        .unwrap();
+
+        // 5. Earlier-boot record + dead socket -> proven dead across reboot.
+        let earlier_boot = TerminalId::new();
+        drop(holders::bind(&holders::socket(dir.path(), earlier_boot)).unwrap());
+        make_record(earlier_boot, &previous_boot, &alive)
+            .create(dir.path())
+            .unwrap();
+
+        // 6. Live same-boot record + live socket -> occupied.
+        let live_record = TerminalId::new();
+        let _live_record_listener =
+            holders::bind(&holders::socket(dir.path(), live_record)).unwrap();
+        make_record(live_record, &current_boot, &alive)
+            .create(dir.path())
+            .unwrap();
+
+        // 7. Dead same-boot record + dead socket -> proven dead on Linux, fail-closed on macOS.
+        let dead_same_boot = TerminalId::new();
+        drop(holders::bind(&holders::socket(dir.path(), dead_same_boot)).unwrap());
+        make_record(dead_same_boot, &current_boot, &ended)
+            .create(dir.path())
+            .unwrap();
+
+        // 8. Corrupt JSON record -> fail closed (occupied).
+        let corrupt_record = TerminalId::new();
+        std::fs::write(
+            holders::socket(dir.path(), corrupt_record).with_extension("json"),
+            b"{",
+        )
+        .unwrap();
+
+        // 9. Unsupported record version -> fail closed (occupied).
+        let unsupported_version = TerminalId::new();
+        let mut future_record = make_record(unsupported_version, &previous_boot, &ended);
+        future_record.version = 99;
+        future_record.create(dir.path()).unwrap();
+
+        // 10. Malformed boot ID (untrimmed whitespace) -> fail closed (occupied).
+        let malformed_boot = TerminalId::new();
+        make_record(malformed_boot, &BootId::new(" boot-previous "), &ended)
+            .create(dir.path())
+            .unwrap();
+
+        let (occupied, ok) = scan_holder_directory(dir.path(), Kind::Native, &current_boot);
+        assert!(ok);
+        assert!(occupied.contains(&dead_bare_socket));
+        assert!(occupied.contains(&live_bare_socket));
+        assert!(occupied.contains(&regular_file));
+        assert!(occupied.contains(&with_extra_artifact));
+        assert!(!occupied.contains(&earlier_boot));
+        assert!(occupied.contains(&live_record));
+        assert!(occupied.contains(&corrupt_record));
+        assert!(occupied.contains(&unsupported_version));
+        assert!(occupied.contains(&malformed_boot));
+        #[cfg(target_os = "linux")]
+        assert!(!occupied.contains(&dead_same_boot));
+        #[cfg(target_os = "macos")]
+        assert!(occupied.contains(&dead_same_boot));
+    }
+
+    #[test]
+    fn abandoned_pending_launch_actors_marks_previous_boot_and_skips_occupied() {
+        let dir = crate::fixture_tempdir().unwrap();
+        let mut registry =
+            crate::host::model::Registry::at(&dir.path().join("model.sqlite3")).unwrap();
+        let repository = dir.path().to_path_buf();
+        registry
+            .apply(&ModelEdit::OpenProject {
+                repository: repository.clone(),
+                name: "Pending launch fixture".into(),
+                kind: ProjectKind::Folder,
+            })
+            .unwrap();
+
+        let old_proof = HostSessionProof {
+            host_session_id: HostSessionId::new("host"),
+            boot_id: BootId::new("boot-old"),
+            host_incarnation: HostIncarnation::new("old"),
+        };
+        let new_proof = HostSessionProof {
+            host_session_id: HostSessionId::new("host"),
+            boot_id: BootId::new("boot-new"),
+            host_incarnation: HostIncarnation::new("new"),
+        };
+
+        let mut register_launch = |key: &str, pending: bool| -> (TerminalId, uuid::Uuid) {
+            let accepted = registry
+                .submit_agent(
+                    &Origin::User,
+                    &Submit {
+                        name: None,
+                        destination: Destination::New(Spec {
+                            provider: Provider::Claude,
+                            account: None,
+                            target: Target {
+                                repository: repository.clone(),
+                                directory: repository.clone(),
+                                placement: None,
+                            },
+                            surface: Surface::Chat,
+                            model: None,
+                            permission_mode: None,
+                            reasoning_effort: None,
+                        }),
+                        prompt: "Fixture prompt".into(),
+                        idempotency_key: key.into(),
+                    },
+                    10,
+                )
+                .unwrap();
+            let mut claim = registry
+                .claim_agent_dispatch_staged(&accepted, &old_proof, 11)
+                .unwrap()
+                .unwrap();
+            let sid = TerminalId::new();
+            let session = Session {
+                id: sid,
+                launch: chat::Launch {
+                    provider: Provider::Claude,
+                    session_id: None,
+                    recipe: LaunchRecipe {
+                        program: "claude".into(),
+                        arguments: Vec::new(),
+                        working_directory: repository.clone(),
+                        environment: Default::default(),
+                        unset_environment: Default::default(),
+                    },
+                    draft_model: None,
+                },
+                proof: Some(old_proof.clone()),
+                terminal: None,
+                owned_codex_listener: None,
+                native_continuity: chat::NativeContinuity::RetainedClaudeActor {
+                    protocol: chat::NativeContinuity::RETAINED_ACTOR_PROTOCOL,
+                },
+            };
+            registry
+                .reserve_agent_launch_for_claim(
+                    accepted.agent.id,
+                    accepted.run.id,
+                    &mut claim,
+                    &HostedSession::Chat(session.clone()),
+                )
+                .unwrap();
+            let owner = Record {
+                version: 4,
+                build: None,
+                kind: Kind::Native,
+                application: crate::instance::APPLICATION_ID.into(),
+                boot: old_proof.boot_id.clone(),
+                terminal: sid,
+                holder: Process { pid: 50, start: 1 },
+                root: Process { pid: 51, start: 2 },
+            };
+            let actor = uuid::Uuid::new_v4();
+            if pending {
+                registry
+                    .register_pending_native_actor_ownership(
+                        actor,
+                        &owner,
+                        &session,
+                        Err("fixture"),
+                    )
+                    .unwrap();
+            } else {
+                registry
+                    .register_native_actor_ownership(actor, &owner, &session, Err("fixture"))
+                    .unwrap();
+            }
+            (sid, actor)
+        };
+
+        let (_dead_sid, dead_actor) = register_launch("pending-dead", true);
+        let (occupied_sid, occupied_actor) = register_launch("pending-occupied", true);
+        let (_installed_sid, installed_actor) = register_launch("installed", false);
+
+        let shared = Arc::new(Mutex::new(registry));
+        let occupied = BTreeSet::from([occupied_sid]);
+        let abandoned = abandoned_pending_launch_actors(&new_proof, &shared, &occupied);
+
+        assert!(abandoned.contains(&dead_actor));
+        assert!(!abandoned.contains(&occupied_actor));
+        assert!(!abandoned.contains(&installed_actor));
     }
 }

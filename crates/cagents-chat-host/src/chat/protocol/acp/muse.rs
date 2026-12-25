@@ -19,6 +19,7 @@ use crate::chat::Launch;
 use crate::model::LaunchRecipe;
 
 pub static PROFILE: Profile = Profile {
+    provider: crate::agent::Provider::Muse,
     label: "Muse",
     launch,
     max_image_bytes: crate::chat::ACP_MAX_IMAGE_BYTES,
