@@ -128,7 +128,7 @@ pub enum AutomationCommand {
     },
     /// Run an automation once, now.
     #[command(
-        after_help = "Runs the exact execution revision. Reuse --request-id to retry safely. Exits 4 if the run fails, is cancelled, or its outcome is unknown."
+        after_help = "Runs the exact execution revision. Reuse --request-id to retry safely. Returns once the run is accepted, without waiting for it to end; exits 4 only if it could not start, or a retry finds it already failed, cancelled or interrupted. `automation run FIRING_ID` shows how it ended."
     )]
     RunNow {
         #[arg(help = "The stable resource ID.")]

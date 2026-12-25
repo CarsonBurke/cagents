@@ -387,7 +387,16 @@ sealed class Call(val op: String) {
         override fun params(): JsonObject = buildJsonObject { put("session", session) }
     }
 
-    data class WatchConversation(override val session: String) : OnSession("conversation.watch")
+    /**
+     * Follows a conversation. [returning] says whether the person comes back
+     * to the one they had open, whose place the computer kept, or opens it.
+     */
+    data class WatchConversation(override val session: String, val returning: Boolean? = null) : OnSession("conversation.watch") {
+        override fun params() = buildJsonObject {
+            put("session", session)
+            returning?.let { put("returning", it) }
+        }
+    }
     data class UnwatchConversation(override val session: String) : OnSession("conversation.unwatch")
     data class WatchTerminal(override val session: String) : OnSession("terminal.watch")
     data class UnwatchTerminal(override val session: String) : OnSession("terminal.unwatch")
@@ -408,6 +417,18 @@ sealed class Call(val op: String) {
         }
     }
     data class LoadEarlier(override val session: String) : OnSession("conversation.load_earlier")
+
+    /**
+     * Shows the newest items again where [ConversationState.hasLater] says
+     * they are left out. [following] says the app asks by itself, which moves
+     * no window that others read.
+     */
+    data class ShowLatest(override val session: String, val following: Boolean = false) : OnSession("conversation.latest") {
+        override fun params() = buildJsonObject {
+            put("session", session)
+            if (following) put("following", true)
+        }
+    }
     data class Interrupt(override val session: String) : OnSession("conversation.interrupt")
     data class SendQueuedNow(override val session: String) : OnSession("conversation.send_queued_now")
     data class Compact(override val session: String) : OnSession("conversation.compact")

@@ -20,7 +20,7 @@ Scheduled callers can retain an approved directory descriptor. Provider startup 
 | `--permission-mode` | `--permission-mode` | New thread `approvalPolicy` (`--ask-for-approval`), and `sandbox` (`--sandbox`) after a `/` | Session mode (`--mode`) | Session mode (`--approval-mode`) | `--approval-mode` |
 | `--reasoning-effort` | `--effort` | New thread `model_reasoning_effort` override (`--config`) | Session `thought_level` (`--effort`) | Session reasoning (`--reasoning-effort`) | `--thinking` |
 
-Permission values are provider-specific, as `cagents agent spawn --help` lists them; another provider's value is refused, naming the valid ones. A Codex value is an approval policy, optionally followed by `/` and a sandbox, as in `on-request/read-only`. Muse also takes its terminal's `untrusted`, `on-request` and `never`. An automation saved with a value its provider lacks cannot be enabled, and its next run fails and pauses it until its permission mode is edited. An Antigravity model ID with a reasoning suffix, such as `gemini-4-neon-high`, sets both the model and its reasoning. A reasoning effort is the provider's own single-word level, such as `low` or `high`, and is passed as given; the automation editor offers only the levels the chosen model advertises. For a person's own command, an omitted model, reasoning effort or permission mode is the default they made for new chats, if they made one. Otherwise the selected provider configuration stays authoritative: neither what was last picked in a chat nor a default made there that skips approvals reaches a command. A model or effort you name goes to Claude or Codex as given: when the account's list, read within the last day, lacks it, the reply warns with the ones it lists, and the agent may stop or run on another. A full Claude ID, or a short name such as `sonnet`, needs no listing. Antigravity and Muse refuse a model they don't offer; Oh My Pi's isn't checked. A default model or effort the account doesn't list gives way to the provider's default, going only by a list read from that account within the last day, and a default permission mode policy now forbids gives way to the nearest stricter one; the reply says so as a `Warning:` line and in JSON as `data.warnings`. With nothing stricter left, nothing starts until `--permission-mode` names one. Follow-up prompts reuse the hosted conversation and preserve its current controls.
+Permission values are provider-specific, as `cagents agent spawn --help` lists them; another provider's value is refused, naming the valid ones. A Codex value is an approval policy, optionally followed by `/` and a sandbox, as in `on-request/read-only`. Muse also takes its terminal's `untrusted`, `on-request` and `never`. An automation saved with a value its provider lacks cannot be enabled, and its next run fails and pauses it until its permission mode is edited. An Antigravity model ID with a reasoning suffix, such as `gemini-4-neon-high`, sets both the model and its reasoning. A reasoning effort is the provider's own single-word level, such as `low` or `high`, and is passed as given; the automation editor offers only the levels the chosen model advertises. For a person's own command, an omitted model, reasoning effort or permission mode is the default they made for new chats, if they made one. Otherwise the selected provider configuration stays authoritative: neither what was last picked in a chat nor a default made there that skips approvals reaches a command. A model or effort you name goes to Claude or Codex as given: when the account's list, read within the last day, lacks it, the reply warns with the ones it lists, and the agent may stop or run on another. A full Claude ID, or a short name such as `sonnet`, needs no listing. Antigravity and Muse refuse a model they don't offer; Oh My Pi's isn't checked. A default model or effort the account doesn't list gives way to the provider's default, going only by a list read from that account within the last day, and a default permission mode policy now forbids gives way to the nearest stricter one; the reply says so as a `Warning:` line and in JSON as `data.warnings`. With nothing stricter left, nothing starts until `--permission-mode` names one. Where the provider's CLI isn't installed on the computer the agent would run on, the spawn is refused before there is an agent or a channel for it, and the error says how to install the CLI. Follow-up prompts reuse the hosted conversation and preserve its current controls.
 
 An agent never gives the agents it starts more permission than it has itself. The daemon compares the child's mode with the mode of the session that holds the authority, and refuses a looser one with both named. The refusal also names the mode the child would get if `--permission-mode` were omitted, and says that only a person can start the child in the requested mode, for example "This agent runs in default mode, so it can't start a child in bypassPermissions. Without --permission-mode it starts in default, and a person approves in cagents what it asks beyond that. Only a person can start it in that mode." It never lowers a requested mode in its place. Within one provider the comparison is exact: Claude orders `plan` < `dontAsk` < `default` (also `manual`) < `acceptEdits` < `auto` < `bypassPermissions`, and Codex orders its approval policy `untrusted` < `on-request` = `on-failure` < `never` and its sandbox `read-only` < `workspace-write` < `danger-full-access`, each on its own. Across providers, both modes are compared on what they let an agent do without asking anyone:
 
@@ -237,7 +237,7 @@ report the current activity alongside the saved run. Their JSON includes a
 
 Waiting commands outlast the background service. When an update, a crash or `cagents daemon restart` replaces it, `agent wait`, `agent spawn --wait`, `agent send --wait`, `ask`, `reply --wait`, `inbox --wait`, `command run --wait`, `automation propose --wait`, `automation proposal --wait`, `terminal wait` and `transcript --follow` go on with the one that takes over, still bounded by their timeout. They never start it on this computer, and give up once none has answered for five minutes, or at once when the new one no longer speaks their protocol. `send`, `ask` and `reply` also look for the service that takes over, for 90 seconds, and leave their message once even if the first had already kept it. Where that can't be told, as with an older service, the error says the message may or may not have been sent. `agent spawn`, `agent send` and `command run`, `create` and `edit` in a session look for it as long, and their key does the work once.
 
-Waiting commands use exit code **0** for success, **3** for timeout, **4** for failed, cancelled or interrupted work, and **5** for input, approval or an arrived message requiring attention. General errors remain **1** and usage errors **2**. This applies to `agent wait`, `agent spawn --wait`, `agent send --wait`, and `automation propose --wait` / `automation proposal --wait` (pending at the deadline is 3; declined is 4). `ask`, `reply --wait`, `inbox --wait`, `compact --wait` and `terminal wait` return 3 as well when their time runs out, and so do `ask` and `reply --wait` when nobody can answer yet. An uncompleted wait never returns success. With `--any`, the first ready run in polling order determines the outcome. With all handles, failure outranks input/approval, which outranks timeout, which outranks success. Results retain each run's individual outcome.
+Waiting commands use exit code **0** for success, **3** for timeout, **4** for failed, cancelled or interrupted work, and **5** for input, approval or an arrived message requiring attention. This applies to `agent wait`, `agent spawn --wait`, `agent send --wait`, and `automation propose --wait` / `automation proposal --wait` (pending at the deadline is 3; declined is 4). `automation run-now` exits 4 only when the run it answers with has already failed, been cancelled or been interrupted, since it doesn't wait for the run to end ([Automations](#automations)). Any command exits **3** when its time runs out, including when the daemon doesn't answer a request in time and when `daemon stop` sees the service still running at its deadline; other errors exit **1** and usage errors **2**. `ask`, `reply --wait`, `inbox --wait`, `compact --wait` and `terminal wait` return 3 as well when their time runs out, and so do `ask` and `reply --wait` when nobody can answer yet. An uncompleted wait never returns success. With `--any`, the first ready run in polling order determines the outcome. With all handles, failure outranks input/approval, which outranks timeout, which outranks success. Results retain each run's individual outcome.
 
 `requests` lists what an agent is waiting on: each request's ID, its actions, and its fields with their choices. `answer` sends one of the listed actions, with `--field FIELD=VALUE` repeated for several fields or values. A choice is given as `requests` lists it, usually by its label, which the daemon turns into the value the agent named it by; the daemon rejects a request, action, or field the agent did not ask for. Field values are command arguments, visible to other local processes, so do not pass secrets this way. `interrupt` stops the active run and withdraws, unsent, the prompts its owner left waiting behind it, naming them; messages other sessions sent stay, and the earliest runs next. With `--json` these are `data.withdrawn` and `data.next`, run IDs that a daemon older than the command leaves out. An owner's `answer` and `interrupt` work only while the agent's latest run is active, except that it may still decline a request that run left waiting. They don't count as a person taking the agent over, so it stays under its owner's control. An agent may refuse its child's tool request or consent request (Claude's `deny`, Codex's `decline`, `cancel` or `deny`), but approves one only when nothing asks the agent itself, as in `bypassPermissions`; otherwise a person answers it in the child's pane or console in cagents. Such an agent may give any answer the request offers, also one that lasts past it, such as **Allow in this chat** or **Always allow**. A request that Codex marks as one a person has to decide it may only refuse. A session of a linked computer gives none that is kept for later chats here. Any other agent may only refuse a tool request, for that request alone, and approves a plan only into a mode it could start its child in. A person's answer to such a request, including an Oh My Pi child's question, doesn't take the child over, so the agent keeps its controls. Questions are answered as before, except that an agent that is asked itself may only cancel an Oh My Pi child's, since Oh My Pi asks its tool approvals as questions. Once a person has taken the agent over in cagents or its console, an agent that owns it is refused both: its turns and the questions they raise are that person's. Secret field values the provider prefilled are never returned.
 
@@ -528,6 +528,28 @@ the log doesn't name that change. A linked computer's session keeps the
 lineage rule whatever its permission, since it does not run as this computer's
 user.
 
+It also reviews and settles candidates and changes the steward queue as the
+person may. What it does there is its own:
+
+- Its feedback is stored with its lineage and session. The author gets it as a
+  message from that agent, not as the person's prompt, and the timeline shows
+  it as that session's comment. Feedback for a new session starts an agent of
+  its own, within its permission mode. It can't send feedback to itself.
+- Its comments on Work items, and the items it queues, carry its session. What
+  leaves no record of its author is in the daemon log, by ID and with what came
+  of it: editing, promoting or discarding another's candidate, opening its
+  channel, rewording another's comment, removing or giving comments, and moving
+  or removing items in the queue. The log has none of their text.
+- A channel it opens for a candidate has an agent's name, which the person's
+  own replaces.
+- Nothing it does marks a candidate or an item as seen by the person. Only the
+  person's window and phone do that.
+- A run the queue starts has its automation's permissions, whoever queued the
+  item.
+
+A session with limited approvals comments on, updates or promotes only a
+candidate it wrote or whose channel it is in, and discards only its own.
+
 Some requests stay the person's even for a session with Full permission. They
 are consent guardrails, not security boundaries: an unsandboxed agent could
 reach the same effect another way, and the refusal keeps a well-behaved one
@@ -552,9 +574,9 @@ from taking the person's decision or voice. They are:
   resume` and `cagents terminal spawn` replace these; renaming, moving and
   closing panes stays open);
 - reporting where the person is watching or what they have seen, such as
-  notification presence and acknowledgement, which decides whether a request
-  for their decision reaches them, and sending them test notifications;
-- reviewing a candidate and giving the go-ahead to land it.
+  notification presence and acknowledgement or having viewed a candidate,
+  which decides whether a request for their decision reaches them, and
+  sending them test notifications.
 
 Each refusal says which, and what to do instead. Browser panes keep their own
 rules: an agent moves one only while its lineage controls it. It closes one,
@@ -1116,9 +1138,13 @@ an account to keep every run on it. `cagents automation show` prints both
 Editing one leaves it so while the definition names the same account; add
 `"account_chosen": true` to keep every run there.
 
-`cagents automation run-now` exits 0 when the firing is accepted, active,
-finished, or skipped, and exits 4 (with `data.outcome: "failed"` in `--json`)
-when the firing is `failed`, `interrupted`, or `cancelled`.
+`cagents automation run-now` answers once the firing is accepted and does not
+wait for it to end. It exits 0 when the firing is accepted, active, finished, or
+skipped, and exits 4 (with `data.outcome: "failed"` in `--json`) when the firing
+is already `failed`, `interrupted`, or `cancelled`: it could not start, or a retry
+with the same `--request-id` finds it ended so. A firing that fails later still
+exits 0; `cagents automation run FIRING_ID`, with `data.firing.id`, shows how it
+ended.
 
 A proposal's defaults are resolved when the request is prepared, and approval
 verifies the account, where one is named, the directory and the channel again.

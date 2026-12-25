@@ -1005,15 +1005,57 @@ fn with_requested_settings(mut output: CommandOutput) -> CommandOutput {
     output
 }
 
-/// Says, to the person who handed a new chat agent its task, that problems with
-/// its pull request go back to it, where that is `on`.
-fn with_problems_sent_back(mut output: CommandOutput, on: bool) -> CommandOutput {
+/// Whether the spawned agent's record is one cagents can send pull-request
+/// problems back to: a chat agent started directly by the person.
+fn problems_can_go_back_to_agent(output: &CommandOutput) -> bool {
     use cagents::agent_execution::Origin;
     let agent = &output.data["agent"];
     let is_theirs = serde_json::from_value::<Origin>(agent["origin"].clone())
         .is_ok_and(|origin| origin == Origin::User);
     let surface = serde_json::from_value::<Surface>(agent["spec"]["surface"].clone());
-    if !on || !is_theirs || !matches!(surface, Ok(Surface::Chat)) {
+    is_theirs && matches!(surface, Ok(Surface::Chat))
+}
+
+/// Whether `remotes` includes one that can host GitHub pull requests. Local
+/// paths and other public forges are ruled out without touching the network.
+fn has_pull_request_remote(remotes: &[cagents::repository::RemoteRecord]) -> bool {
+    const OTHER_FORGES: [&str; 5] = [
+        "gitlab.com",
+        "altssh.gitlab.com",
+        "bitbucket.org",
+        "altssh.bitbucket.org",
+        "codeberg.org",
+    ];
+    remotes
+        .iter()
+        .flat_map(|remote| {
+            [remote.fetch_url.as_deref(), remote.push_url.as_deref()]
+                .into_iter()
+                .flatten()
+        })
+        .filter_map(cagents::github::remote_repository_key)
+        .any(|key| !OTHER_FORGES.contains(&key.host.as_str()))
+}
+
+/// Whether `project` is a Git repository with a remote that can host GitHub
+/// pull requests. Plain folders and local-only repositories have no pull
+/// requests for cagents to send problems back from.
+fn project_may_have_pull_requests(project: &Path) -> bool {
+    let Some(common) = cagents::project_location::common_directory(project) else {
+        return false;
+    };
+    let Ok(remotes) = cagents::repository::RepositoryService::system("git")
+        .remotes(&common, &cagents::process::CancellationToken::new())
+    else {
+        return false;
+    };
+    has_pull_request_remote(&remotes)
+}
+
+/// Says, to the person who handed a new chat agent its task, that problems with
+/// its pull request go back to it, where that is `on`.
+fn with_problems_sent_back(mut output: CommandOutput, on: bool) -> CommandOutput {
+    if !on || !problems_can_go_back_to_agent(&output) {
         return output;
     }
     const LINE: &str =
@@ -1023,6 +1065,18 @@ fn with_problems_sent_back(mut output: CommandOutput, on: bool) -> CommandOutput
         None => format!("{}\n{LINE}", output.human),
     };
     output
+}
+
+/// Applies [`with_problems_sent_back`] only when the setting is on and the
+/// agent's target project is a Git repository with a pull-request remote.
+fn with_problems_sent_back_for_workspace(output: CommandOutput, setting_on: bool) -> CommandOutput {
+    let on = setting_on
+        && problems_can_go_back_to_agent(&output)
+        && output.data["agent"]["spec"]["target"]["repository"]
+            .as_str()
+            .map(Path::new)
+            .is_some_and(project_may_have_pull_requests);
+    with_problems_sent_back(output, on)
 }
 
 fn with_warnings(mut output: CommandOutput, warnings: &[String]) -> CommandOutput {
@@ -2019,7 +2073,7 @@ pub(super) fn execute_with_context(
                 .chain(replaced)
                 .collect();
             let placed = placed_in(&mut session, &output, caller_view.as_ref());
-            Ok(with_problems_sent_back(
+            Ok(with_problems_sent_back_for_workspace(
                 with_requested_settings(with_placed_in(with_warnings(output, &warnings), placed)),
                 cagents::device::selected().is_none()
                     && cagents::instance::settings_path().is_some_and(|path| {
