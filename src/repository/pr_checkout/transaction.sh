@@ -202,6 +202,9 @@ if [ "$1" = prepared ]; then
         # A submodule that turns into a file is no addition, but checkout deletes
         # its folder with the repository in it.
         check_incoming retypes T check-retyped-paths
+        # A cancel takes this directory first or not at all: from here on the
+        # checkout runs to its end, whatever becomes of whoever asked for it.
+        /bin/mkdir "$CAGENTS_PR_PRIVATE/decided"
         printf started > "$CAGENTS_PR_PRIVATE/checkout-started"
         # The outer native reference transaction retains HEAD.lock AND the
         # branch lease throughout this block. Check the lock's native refusal

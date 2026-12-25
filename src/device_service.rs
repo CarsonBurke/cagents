@@ -3000,6 +3000,9 @@ pub(crate) fn request_named<R: crate::terminal_ipc::named::Operation>(
         read_failure,
     )
     .map_err(|error| Unanswered::Unreached(error.to_string()))?;
+    // Preparing a checkout asks through here, so the pane knows whether it can
+    // offer to cancel one by the time it offers one.
+    repository_change::learn(&client);
     match client.request_named_unless(request, std::time::Instant::now() + within, cancel) {
         Ok(Some(reply)) => Ok(reply),
         Ok(None) => Err(Unanswered::Outdated(device_outdated(
