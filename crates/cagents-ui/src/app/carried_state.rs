@@ -15,6 +15,7 @@ use cagents_window_store::{Carried, CarriedKey, CarriedState, StateStore};
 use serde::{Deserialize, Serialize, de::IgnoredAny};
 use std::{rc::Rc, sync::Weak};
 
+mod editors;
 mod looks;
 mod open;
 mod places;
@@ -26,6 +27,7 @@ mod window;
 const FACETS: &[&str] = &[
     typed::UNSENT,
     typed::UNSENT_ASIDE,
+    editors::PLACE,
     window::VIEW,
     window::STRIP,
     places::PLACES,
@@ -86,6 +88,8 @@ pub(super) struct State {
     places: crate::interaction::OwedPlaces,
     #[cfg(test)]
     last_view: Option<serde_json::Value>,
+    /// Where the editors were when that was last handed over.
+    editor_places: HashMap<CardId, crate::model::RepositoryNavigation>,
 }
 
 impl State {
@@ -203,6 +207,7 @@ impl Cagents {
         self.carry_view();
         self.carry_looks();
         self.carry_open();
+        self.carry_editor_places();
         store.release();
     }
 }

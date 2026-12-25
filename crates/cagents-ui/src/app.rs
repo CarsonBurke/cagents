@@ -1080,6 +1080,7 @@ impl Cagents {
             let workspace = &mut bootstrap.workspace;
             carried = carried_state::State::open(&session.operation_store(), workspace.id);
             carried.put_back_typed(workspace);
+            carried.put_back_editor_places(workspace);
             // The same view as the saved one or a newer one: it is written as
             // it changes.
             carried_view = carried.take_view(workspace);
