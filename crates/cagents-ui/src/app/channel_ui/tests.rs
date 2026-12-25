@@ -2214,7 +2214,7 @@ fn deleting_a_channel_keeps_what_was_written_in_a_chat_still_connecting() {
         assert_eq!(
             app.notices
                 .recent()
-                .any(|entry| entry.notice.message.contains("until it closes")),
+                .any(|entry| entry.notice.message.contains("until this window closes")),
             closes
         );
         // The window still waits for the start it gave up. Only an open pane's
@@ -3245,4 +3245,95 @@ fn a_visiting_settings_pane_is_not_what_a_channel_holds() {
         app.cards.get(&settings),
         Some(CardRuntime::Settings)
     ));
+}
+
+#[test]
+fn agent_leads_recognizes_occupied_console_terminals() {
+    use crate::model::{AgentId, TerminalContinuity};
+
+    let mut app = super::super::tests::context_inspector_test_app(true);
+    let console = app.durable.cards[0].id;
+    let chat = CardId::new();
+    {
+        let durable = Arc::make_mut(&mut app.durable);
+        let CardKind::Terminal(session) = &mut durable.cards[0].kind else {
+            panic!("the fixture's first card is a terminal");
+        };
+        session.launch.program = "cagents".into();
+        session.launch.arguments =
+            vec!["agent".into(), "console".into(), AgentId::new().to_string()];
+        session.continuity = TerminalContinuity::RelaunchAvailable {
+            recipe: session.launch.clone(),
+            last_exit: None,
+        };
+        let mut chat_card = durable.cards[0].clone();
+        chat_card.id = chat;
+        chat_card.kind = CardKind::Chat(chat_session());
+        durable.cards.push(chat_card);
+    }
+
+    let mut channel = ProjectChannel {
+        id: ChannelId::new(),
+        project_id: ProjectId::new(),
+        title: "Console parser audit".into(),
+        title_source: crate::model::ChannelTitleSource::Provider,
+        ordinal: 0,
+        shared: true,
+        cards: vec![console, chat],
+        focused: Some(console),
+        checkout: None,
+    };
+
+    assert!(
+        app.agent_leads(&channel, chat),
+        "an occupied console terminal left of a chat leads even without PTY activity"
+    );
+
+    channel.cards = vec![chat, console];
+    assert!(
+        !app.agent_leads(&channel, chat),
+        "a console terminal right of the chat does not lead it"
+    );
+
+    channel.cards = vec![console, chat];
+    let set_continuity = |app: &mut Cagents, continuity: TerminalContinuity| {
+        let durable = Arc::make_mut(&mut app.durable);
+        let CardKind::Terminal(session) = &mut durable.cards[0].kind else {
+            unreachable!();
+        };
+        session.continuity = continuity;
+    };
+
+    set_continuity(
+        &mut app,
+        TerminalContinuity::Exited {
+            last_exit: super::super::terminal_exit(0, None),
+        },
+    );
+    assert!(!app.agent_leads(&channel, chat));
+
+    let recipe = match &app.durable.cards[0].kind {
+        CardKind::Terminal(session) => session.launch.clone(),
+        _ => unreachable!(),
+    };
+    set_continuity(
+        &mut app,
+        TerminalContinuity::RelaunchAvailable {
+            recipe,
+            last_exit: Some(super::super::terminal_exit(0, None)),
+        },
+    );
+    assert!(!app.agent_leads(&channel, chat));
+
+    set_continuity(
+        &mut app,
+        TerminalContinuity::Failed {
+            typed_error: crate::model::RuntimeError {
+                code: "spawn".into(),
+                message: "fixture".into(),
+            },
+            retryable: true,
+        },
+    );
+    assert!(!app.agent_leads(&channel, chat));
 }

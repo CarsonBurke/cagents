@@ -183,11 +183,6 @@ impl Context {
         )
     }
 
-    /// Notification reads observe the selected host and never start one.
-    pub(in crate::app) fn connect_existing(self) -> Result<Connection, String> {
-        self.connect_existing_for(Activity::ViewLifecycle)
-    }
-
     /// A background read for `activity`, from the selected host only.
     pub(in crate::app) fn connect_existing_for(
         mut self,

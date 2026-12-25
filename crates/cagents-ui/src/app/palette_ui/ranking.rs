@@ -16,7 +16,7 @@ pub(super) enum Quality {
     /// Every word typed begins a word of the result's.
     Words,
     /// As above, though some word typed only begins one of where the result
-    /// is, such as a pane's channel or project.
+    /// is, such as a pane's channel or project, or of a choice it leads to.
     Placed,
     /// Some word typed is only found inside one of the result's.
     Inside,
@@ -58,16 +58,16 @@ impl Kind {
 /// begins with it.
 pub(super) type Rating = (Quality, u8);
 
-/// A lowercased query, compiled once to rate many results.
-pub(super) struct Query<'a> {
+/// A lowercased query phrase, compiled once to rate many results.
+struct Terms<'a> {
     text: &'a str,
     whole: PreparedQuery<'a>,
     words: Vec<PreparedQuery<'a>>,
     letters: Vec<char>,
 }
 
-impl<'a> Query<'a> {
-    pub(super) fn new(text: &'a str) -> Self {
+impl<'a> Terms<'a> {
+    fn new(text: &'a str) -> Self {
         Self {
             text,
             whole: PreparedQuery::new(text),
@@ -76,18 +76,15 @@ impl<'a> Query<'a> {
         }
     }
 
-    /// How the result called `name`, or by any of `also`, answers the query,
-    /// if it does. All of them are lowercased; a pane's or channel's name
-    /// ends with where it is, after " · ".
-    pub(super) fn rate(&self, name: &str, also: &[&str]) -> Option<Rating> {
+    fn rate(&self, name: &str, also: &[&str], choices: &[&str]) -> Option<Rating> {
         if self.text.is_empty() {
             return Some((Quality::Named, 0));
         }
         let title = name.split_once(" · ").map_or(name, |(title, _place)| title);
-        if title == self.text {
+        if title == self.text || name == self.text {
             return Some((Quality::Named, 0));
         }
-        if also.contains(&self.text) {
+        if also.contains(&self.text) || choices.contains(&self.text) {
             return Some((Quality::Named, 1));
         }
         if title.starts_with(self.text) {
@@ -101,13 +98,18 @@ impl<'a> Query<'a> {
         if begins_word(&self.whole, title) == Some(true) {
             return Some((Quality::Words, 1));
         }
+        let begins_any = |word: &PreparedQuery<'_>, names: &[&str]| {
+            names
+                .iter()
+                .any(|name| begins_word(word, name) == Some(true))
+        };
         let mut quality = Quality::Words;
         let found = self.words.iter().all(|word| {
-            if begins_word(word, title) == Some(true)
-                || also
-                    .iter()
-                    .any(|also| begins_word(word, also) == Some(true))
-            {
+            if begins_word(word, title) == Some(true) || begins_any(word, also) {
+                return true;
+            }
+            if begins_any(word, choices) {
+                quality = quality.max(Quality::Placed);
                 return true;
             }
             // Of the whole name, where it is most likely to begin a word.
@@ -160,6 +162,85 @@ impl<'a> Query<'a> {
     }
 }
 
+/// How a query matches one of the palette's stripped kind prefixes.
+struct Prefixed<'a> {
+    prefix: &'static str,
+    /// What follows the prefix when the query includes its `:` or a space
+    /// after its words; `None` while the query is still a multi-word leading
+    /// slice of the prefix such as `"open ch"`.
+    rest: Option<Terms<'a>>,
+}
+
+impl<'a> Prefixed<'a> {
+    fn parse(text: &'a str) -> Option<Self> {
+        for (_, prefix) in LABEL_PREFIXES {
+            if let Some(rest) = strip_label_prefix_ascii(text, prefix) {
+                return Some(Self {
+                    prefix,
+                    rest: Some(Terms::new(rest)),
+                });
+            }
+        }
+        // Only once the query reaches the second word of a prefix such as
+        // "open ch" or "focus pane" does it begin narrowing to that kind,
+        // leaving single words like "open" or "focus" for commands and titles.
+        if text
+            .split_once(' ')
+            .is_some_and(|(_, after)| !after.trim_start().is_empty())
+        {
+            for (_, prefix) in LABEL_PREFIXES {
+                if prefix.starts_with(text) {
+                    return Some(Self { prefix, rest: None });
+                }
+            }
+        }
+        None
+    }
+}
+
+/// A lowercased query, compiled once to rate many results.
+pub(super) struct Query<'a> {
+    terms: Terms<'a>,
+    prefixed: Option<Prefixed<'a>>,
+}
+
+impl<'a> Query<'a> {
+    pub(super) fn new(text: &'a str) -> Self {
+        Self {
+            terms: Terms::new(text),
+            prefixed: Prefixed::parse(text),
+        }
+    }
+
+    /// How the result with stripped `prefix` and lowercased `name`, or any of
+    /// `also`, answers the query, if it does. The name of one of the `choices`
+    /// it leads to counts in full only when all of it is typed. All of them are
+    /// lowercased; a pane's or channel's name ends with where it is, after
+    /// " · ".
+    pub(super) fn rate(
+        &self,
+        prefix: &str,
+        name: &str,
+        also: &[&str],
+        choices: &[&str],
+    ) -> Option<Rating> {
+        let direct = self.terms.rate(name, also, choices);
+        let prefixed = self
+            .prefixed
+            .as_ref()
+            .filter(|matched| matched.prefix == prefix)
+            .and_then(|matched| match &matched.rest {
+                Some(rest) if rest.text.is_empty() => Some((Quality::Words, 0)),
+                Some(rest) => rest.rate(name, also, choices),
+                None => Some((Quality::Placed, 0)),
+            });
+        match (direct, prefixed) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+}
+
 /// Other words for what a result does, lowercased, besides its label's: what
 /// people call it who have not read the label.
 pub(super) fn other_names(message: &Message) -> &'static [&'static str] {
@@ -193,6 +274,16 @@ pub(super) fn other_names(message: &Message) -> &'static [&'static str] {
         _ => &[],
     }
 }
+
+/// The permission mode that allows only what is already allowed, by its name
+/// here and by Claude Code's, however that is typed.
+pub(super) const ALLOWED_ONLY_NAMES: &[&str] = &[
+    "allowed actions only",
+    "don't ask",
+    "don’t ask",
+    "dont ask",
+    "dontask",
+];
 
 fn command_names(command: Command) -> &'static [&'static str] {
     match command {
@@ -288,5 +379,143 @@ fn page_names(page: SettingsCategory) -> &'static [&'static str] {
             "release notes",
             "reset settings",
         ],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exact_prefixed_labels_match_with_or_without_space_after_colon() {
+        let keyboard = page_names(SettingsCategory::Keyboard);
+        for query in [
+            "settings: keyboard",
+            "settings:keyboard",
+            "settings keyboard",
+            "keyboard",
+        ] {
+            assert_eq!(
+                Query::new(query).rate("settings: ", "keyboard", keyboard, &[]),
+                Some((Quality::Named, 0)),
+                "{query}"
+            );
+        }
+        assert_eq!(
+            Query::new("settings: keyboard").rate(
+                "",
+                "open settings",
+                command_names(Command::OpenSettings),
+                &[],
+            ),
+            None
+        );
+        assert_eq!(
+            Query::new("settings: keyboard").rate("open channel: ", "keyboard · acme", &[], &[]),
+            None
+        );
+
+        for (query, prefix, name) in [
+            ("open project: acme", "open project: ", "acme"),
+            ("open project:acme", "open project: ", "acme"),
+            ("open project acme", "open project: ", "acme"),
+            ("open channel: main", "open channel: ", "main · acme"),
+            ("open channel: main · acme", "open channel: ", "main · acme"),
+            ("open worktree: feat", "open worktree: ", "feat · acme"),
+            (
+                "open worktree: feat · acme",
+                "open worktree: ",
+                "feat · acme",
+            ),
+            ("focus pane: notes", "focus pane: ", "notes · main · acme"),
+            (
+                "focus pane: notes · main · acme",
+                "focus pane: ",
+                "notes · main · acme",
+            ),
+        ] {
+            assert_eq!(
+                Query::new(query).rate(prefix, name, &[], &[]),
+                Some((Quality::Named, 0)),
+                "{query}"
+            );
+        }
+    }
+
+    #[test]
+    fn colon_prefix_and_incremental_typing_match_without_polluting_single_words() {
+        assert_eq!(
+            Query::new("settings:").rate(
+                "settings: ",
+                "keyboard",
+                page_names(SettingsCategory::Keyboard),
+                &[],
+            ),
+            Some((Quality::Words, 0))
+        );
+        assert_eq!(
+            Query::new("settings:").rate(
+                "",
+                "open settings",
+                command_names(Command::OpenSettings),
+                &[],
+            ),
+            None
+        );
+        for (query, prefix, name) in [
+            ("open ch", "open channel: ", "main · acme"),
+            ("open channel", "open channel: ", "main · acme"),
+            ("open project", "open project: ", "acme"),
+            ("open worktree", "open worktree: ", "feat · acme"),
+            ("focus pane", "focus pane: ", "notes · main · acme"),
+        ] {
+            assert_eq!(
+                Query::new(query).rate(prefix, name, &[], &[]),
+                Some((Quality::Placed, 0)),
+                "{query}"
+            );
+        }
+        // Single words like "open" or "focus" must not pull in unrelated entries
+        // solely from their stripped kind prefixes.
+        for (query, prefix, name) in [
+            ("open", "open channel: ", "main · acme"),
+            ("open", "open project: ", "acme"),
+            ("open", "open worktree: ", "feat · acme"),
+            ("channel", "open channel: ", "main · acme"),
+            ("focus", "focus pane: ", "notes · main · acme"),
+            ("pane", "focus pane: ", "notes · main · acme"),
+        ] {
+            assert_eq!(
+                Query::new(query).rate(prefix, name, &[], &[]),
+                None,
+                "{query}"
+            );
+        }
+    }
+
+    #[test]
+    fn literal_colons_in_names_remain_searchable() {
+        assert_eq!(
+            Query::new("localhost:3000").rate(
+                "focus pane: ",
+                "localhost:3000 · main · acme",
+                &[],
+                &[],
+            ),
+            Some((Quality::Named, 0))
+        );
+        assert_eq!(
+            Query::new("focus pane: localhost:3000").rate(
+                "focus pane: ",
+                "localhost:3000 · main · acme",
+                &[],
+                &[],
+            ),
+            Some((Quality::Named, 0))
+        );
+        assert_eq!(
+            Query::new("foo::bar").rate("open channel: ", "foo::bar · acme", &[], &[]),
+            Some((Quality::Named, 0))
+        );
     }
 }

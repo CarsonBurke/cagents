@@ -245,17 +245,35 @@ impl Cagents {
     /// Leaves `card`'s draft a file its device didn't receive, whether or not
     /// its chat has a runtime.
     pub(in crate::app) fn leave_attachment_unsent(&mut self, card: CardId) {
-        let unsent = Unsent {
-            sources: vec![Source::Files(vec![PathBuf::from("/fixture/first.txt")])],
-            reason: "Stopped.".into(),
-            send: None,
-            arrived: Vec::new(),
-        };
+        let unsent = Unsent::one_file_for_test();
         match self.cards.get_mut(&card) {
             Some(CardRuntime::Chat(runtime)) => runtime.attachment_inserts.unsent = Some(unsent),
             _ => {
                 self.chat_ui.unsent_attachments.insert(card, unsent);
             }
+        }
+    }
+
+    /// Keeps that file for the closed `card`, as closing its chat does.
+    pub(in crate::app) fn keep_undelivered_file(&mut self, card: CardId) {
+        let drafts = &mut Arc::make_mut(&mut self.durable).kept_chat_drafts;
+        let draft = drafts.entry(card).or_default();
+        draft.unsent_attachments = true;
+        draft.closed_at_unix_ms = unix_millis();
+        self.chat_ui
+            .kept_attachments
+            .insert(card, Unsent::one_file_for_test());
+    }
+}
+
+#[cfg(test)]
+impl Unsent {
+    fn one_file_for_test() -> Self {
+        Self {
+            sources: vec![Source::Files(vec![PathBuf::from("/fixture/first.txt")])],
+            reason: "Stopped.".into(),
+            send: None,
+            arrived: Vec::new(),
         }
     }
 }
@@ -305,6 +323,20 @@ impl Unsent {
                 Source::Files(_) => 0,
             })
             .sum()
+    }
+
+    /// What they are called, as a message lists its attachments.
+    pub(super) fn names(&self) -> Vec<String> {
+        self.sources
+            .iter()
+            .flat_map(|source| match source {
+                Source::Image(_) => vec!["Image".to_owned()],
+                Source::Files(paths) => paths
+                    .iter()
+                    .map(|path| Attachment::file(path).label())
+                    .collect(),
+            })
+            .collect()
     }
 
     /// Adds what a later draft of the same pane left. The two drafts are one
@@ -416,6 +448,22 @@ impl Pending {
         let all = sources.len() == cancelled.len();
         self.keep_unsent(sources, unsent::MOVED.into(), None);
         all
+    }
+
+    /// What to call each attachment a device hasn't received.
+    pub(super) fn left_unsent_labels(&self) -> Vec<String> {
+        let sources = self.left_unsent().map(|unsent| unsent.sources);
+        sources
+            .into_iter()
+            .flatten()
+            .flat_map(|source| match source {
+                Source::Image(_) => vec!["an image".to_owned()],
+                Source::Files(paths) => paths
+                    .iter()
+                    .map(|path| Attachment::file(path).label())
+                    .collect(),
+            })
+            .collect()
     }
 
     /// What a device hasn't received of a draft whose pane is being replaced,
@@ -2662,8 +2710,8 @@ pub(super) mod tests {
         }
     }
 
-    /// Text the provider offers is put in beside a picture still loading,
-    /// whether the person adds it to a draft or it fills an empty one.
+    /// Text from the provider is put in beside a picture still loading,
+    /// whether the person adds it to a draft or goes back to before it.
     #[test]
     fn a_picture_still_loading_stays_when_the_provider_offers_text() {
         let _admission = attachment_draft::test_admission();
@@ -2671,15 +2719,25 @@ pub(super) mod tests {
             let token = image.reference.as_ref().unwrap().token();
             for draft in ["", "Draft"] {
                 let mut app = crate::app::tests::context_inspector_test_app(false);
-                let card = live_chat_for_provider(&mut app, Provider::Claude, Some("offered"));
+                let card = live_chat_for_provider(&mut app, Provider::Omp, Some("offered"));
                 let target = chat_runtime(&app, card).target;
                 if !draft.is_empty() {
                     write(&mut app, card, draft);
                 }
                 let runtime = app.chat_runtime_mut(target).unwrap();
+                runtime.show(true);
                 let loading = runtime.begin_attachment_insert();
                 let mut snapshot = chat::Snapshot::clone(&runtime.snapshot);
                 snapshot.composer = Some("Suggested".into());
+                if draft.is_empty() {
+                    let points = &mut Arc::make_mut(&mut runtime.snapshot).branch_points;
+                    points.push(chat::BranchPoint {
+                        id: "point".into(),
+                        label: "Suggested".into(),
+                    });
+                    runtime.going_back = runtime.back_to_before("point");
+                    snapshot.session_id = Some("before".into());
+                }
                 show_chat_snapshot_for_test(&mut app, card, snapshot);
                 if !draft.is_empty() {
                     drop(app.update(Message::ChatUi(Action::AppendProviderDraft(target))));

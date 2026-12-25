@@ -458,16 +458,19 @@ fn when_human(when: &When) -> String {
     match when {
         When::Schedule(schedule) => {
             let zone = &schedule.timezone;
-            if let Some(phrase) = schedule.pattern.phrase() {
-                return format!("{phrase} ({zone})");
+            if matches!(
+                schedule.pattern,
+                cagents::automations::SchedulePattern::Cron { .. }
+            ) {
+                let Ok(cron) = schedule.pattern.expression() else {
+                    return "Invalid schedule".into();
+                };
+                return match cadence(&cron) {
+                    Some(words) => format!("{words} ({zone}), cron {cron}"),
+                    None => format!("Cron {cron} ({zone})"),
+                };
             }
-            let Ok(cron) = schedule.pattern.expression() else {
-                return "Invalid schedule".into();
-            };
-            match cadence::words(&cron) {
-                Some(words) => format!("{words} ({zone}), cron {cron}"),
-                None => format!("Cron {cron} ({zone})"),
-            }
+            format!("{} ({zone})", schedule.pattern.phrase())
         }
         event => {
             let summary = event.event_summary().unwrap_or_default();

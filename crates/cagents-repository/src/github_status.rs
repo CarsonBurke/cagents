@@ -146,6 +146,8 @@ impl<E: ProcessExecutor> StatusService<E> {
         lease: &Arc<fs::File>,
         cancellation: &CancellationToken,
     ) -> Result<(Snapshot, Option<RateLimit>), StatusError> {
+        key.validate_plain()
+            .map_err(|error| StatusError::Message(error.to_string()))?;
         let repository = format!("repos/{}/{}", key.repository.owner, key.repository.name);
         let get = |endpoint: String| {
             if cancellation.is_cancelled() {
@@ -558,6 +560,24 @@ pub fn read(key: &PullRequestKey, cancellation: &CancellationToken) -> Result<Re
     )
 }
 
+#[cfg(test)]
+pub(crate) fn read_with_gh(
+    root: &Path,
+    credentials: &str,
+    key: &PullRequestKey,
+    gh: &Path,
+    cancellation: &CancellationToken,
+) -> Result<Report, String> {
+    read_with(
+        root,
+        credentials,
+        key,
+        &StatusService::system(gh),
+        cancellation,
+        || Ok(()),
+    )
+}
+
 pub fn state_root() -> Result<PathBuf, String> {
     let base = std::env::var_os("XDG_STATE_HOME")
         .filter(|path| !path.is_empty())
@@ -849,7 +869,7 @@ fn read_with<E: ProcessExecutor>(
     cancellation: &CancellationToken,
     verify_credentials: impl FnOnce() -> Result<(), String>,
 ) -> Result<Report, String> {
-    key.validate().map_err(|error| error.to_string())?;
+    key.validate_plain().map_err(|error| error.to_string())?;
     i32::try_from(key.number).map_err(|_| "The pull request number exceeds GitHub's Int range")?;
     private_directory(root).map_err(|error| error.to_string())?;
     let name = target_name(credentials, key);
@@ -1672,6 +1692,57 @@ mod tests {
         let other = read_fixture(root.path(), "other", &key(), &service, &cancellation);
         assert_eq!(other.snapshot.unwrap().transport, Transport::Graphql);
         assert_eq!(fixture.endpoints().last().unwrap(), "graphql");
+    }
+
+    #[test]
+    fn non_plain_repository_components_are_rejected_before_any_request() {
+        let root = private_tempdir();
+        exhaust_graphql(root.path(), "account");
+        let fixture = Fixture::new(Vec::new());
+        let service = StatusService::new("gh", fixture.clone());
+        let cancellation = CancellationToken::new();
+        let lease = Arc::new(
+            crate::user_runtime::owned_lock(
+                &root.path().join("lease.lock"),
+                libc::LOCK_EX | libc::LOCK_NB,
+            )
+            .unwrap()
+            .try_clone()
+            .unwrap(),
+        );
+        for (owner, name) in [
+            ("Owner", "Repo?foo=bar"),
+            ("Owner", "Repo#frag"),
+            ("Owner", "Repo%2f.."),
+            ("Owner", "Repo name"),
+            ("Owner?x=1", "Repo"),
+            ("Owner#x", "Repo"),
+            ("Owner%20x", "Repo"),
+            ("Owner x", "Repo"),
+        ] {
+            let key = PullRequestKey::new(
+                GitHubRepoKey::new("status-test.invalid", None, owner, name).unwrap(),
+                42,
+            )
+            .unwrap();
+            assert!(
+                read_with(
+                    root.path(),
+                    "account",
+                    &key,
+                    &service,
+                    &cancellation,
+                    || Ok(())
+                )
+                .is_err(),
+                "{owner}/{name}"
+            );
+            assert!(
+                service.fetch_rest(&key, &lease, &cancellation).is_err(),
+                "fetch_rest {owner}/{name}"
+            );
+        }
+        assert_eq!(fixture.calls.load(Ordering::Relaxed), 0);
     }
 
     #[test]

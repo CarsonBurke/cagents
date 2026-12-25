@@ -10,19 +10,20 @@ use crate::terminal_ipc::named::{
     AutomationRunLookup, AutomationWithVisibility, AutomationWithVisibilityReply, CandidateItems,
     CandidateItemsReply, CandidateList, CandidateRevision, ChatAccountRoute, ChatAnswerPending,
     ChatAnswerPendingReply, ChatAutomations, ChatChildren, ChatContinueOn, ChatFind, ChatFindReply,
-    ChatLatest, ChatLatestReply, ChatOpenHistory, ChatOpenHistoryReply, ChatPendingRequests,
-    ChatPendingRequestsReply, ChatReopens, ChatRunningCommands, ChatRunningCommandsReply, ChatSent,
-    ChatSentReply, ChatSettle, ChatStop, ChatStopReply, ChatUnfinished, ChatUnfinishedReply,
-    CheckoutChannel, HostedChat, InterruptAgent, LimitWaits, MergePullRequest,
-    MergePullRequestReply, MobileSession, MobileSessions, MobileSessionsV2, NamedEnvelope,
-    Operation, PendingRequestLine, PhoneWatching, PhoneWatchingReply, PrepareTerminalTranscript,
-    PresentNotices, PresentNoticesReply, Recorded, RecoverTerminal, RemoveAgentName,
-    ReopenObservedProject, ReopenObservedProjectReply, ResolveExistingChat, RoutingUsage,
-    SearchFiles, SendOnce, SessionListing, SessionListingV2, ShowDeviceNotices,
-    ShowDeviceNoticesReply, StartAgent, StartAgentReply, StartAttached, StartAttachedReply,
-    StewardQueue, StewardQueueReply, TerminalHookActivity, UpdateInterruptionImpact, UsageReport,
-    UsageReportReply, WatchFiles, WorkHolders, WorkHoldersReply, WorkSentBack, WorkSentBackReply,
-    WorkShow, WorkShowReply, WorkspaceSequence, WorkspaceSequenceReply, WorktreeCreation,
+    ChatLatest, ChatLatestReply, ChatOpenHistory, ChatOpenHistoryReply, ChatOwnWindow,
+    ChatPendingRequests, ChatPendingRequestsReply, ChatReopens, ChatRunningCommands,
+    ChatRunningCommandsReply, ChatSent, ChatSentReply, ChatSettle, ChatStop, ChatStopReply,
+    ChatUnfinished, ChatUnfinishedReply, ChatWaitingWork, ChatWaitingWorkReply, CheckoutChannel,
+    HostedChat, InterruptAgent, LimitWaits, MergePullRequest, MergePullRequestReply, MobileSession,
+    MobileSessions, MobileSessionsV2, NamedEnvelope, Operation, PendingRequestLine, PhoneWatching,
+    PhoneWatchingReply, PrepareTerminalTranscript, PresentNotices, PresentNoticesReply, Recorded,
+    RecoverTerminal, RemoveAgentName, ReopenObservedProject, ReopenObservedProjectReply,
+    ResolveExistingChat, RoutingUsage, SearchFiles, SendOnce, SessionListing, SessionListingV2,
+    ShowDeviceNotices, ShowDeviceNoticesReply, StartAgent, StartAgentReply, StartAttached,
+    StartAttachedReply, StewardQueue, StewardQueueReply, TerminalHookActivity,
+    UpdateInterruptionImpact, UsageReport, UsageReportReply, WatchFiles, WorkHolders,
+    WorkHoldersReply, WorkSentBack, WorkSentBackReply, WorkShow, WorkShowReply, WorkspaceSequence,
+    WorkspaceSequenceReply, WorktreeCreation,
 };
 
 mod accounts;
@@ -31,6 +32,7 @@ mod automations;
 mod candidates;
 mod chats;
 mod device;
+mod project_trust;
 mod terminals;
 mod usage;
 mod work;
@@ -86,9 +88,7 @@ pub(super) fn serve(
         return false;
     }
     let capability = frame.capability().filter(|&name| negotiated.contains(name));
-    // A connection that relays a linked computer's mail may do nothing else.
-    if capability != Some(crate::device_trust::Relay::CAPABILITY) && host.peers().relays(client_id)
-    {
+    if host.peers().relays(client_id) && !relays(&frame, capability) {
         return push_error(
             delivery,
             host,
@@ -163,6 +163,24 @@ pub(super) fn serve(
     }
 }
 
+/// Whether a connection that relays a linked computer's mail may ask this: it
+/// may do nothing else but wait for that mail and for changes to the sessions
+/// here at once. The capability of that wait has a request for this computer's
+/// own sessions too, so it is told by its kind.
+fn relays(
+    frame: &NamedEnvelope,
+    capability: Option<crate::terminal_ipc::capabilities::Capability>,
+) -> bool {
+    use crate::device_trust::{Relay, Sessions};
+    match capability {
+        Some(Relay::CAPABILITY) => true,
+        Some(Sessions::CAPABILITY) => {
+            matches!(frame.decode_payload(), Ok(Sessions::Watch(_)))
+        }
+        _ => false,
+    }
+}
+
 fn dispatch(
     host: &SharedHost,
     client_id: ClientId,
@@ -177,6 +195,9 @@ fn dispatch(
     match frame.capability().filter(|&name| negotiated.contains(name)) {
         Some(crate::device_trust::RelayStatuses::CAPABILITY) => {
             device::relay_statuses(host, client_id, frame, proof)
+        }
+        Some(crate::device_trust::Sessions::CAPABILITY) => {
+            device::sessions(host, client_id, frame, proof)
         }
         Some(UpdateInterruptionImpact::CAPABILITY) => {
             device::update_interruption(host, client_id, frame, proof)
@@ -200,8 +221,10 @@ fn dispatch(
         Some(ChatRunningCommands::CAPABILITY) => {
             chats::running_commands(host, client_id, frame, proof)
         }
+        Some(ChatWaitingWork::CAPABILITY) => chats::waiting_work(host, client_id, frame, proof),
         Some(ChatSent::CAPABILITY) => chats::sent(host, client_id, frame, proof),
         Some(ChatFind::CAPABILITY) => chats::find(host, client_id, frame, proof),
+        Some(ChatOwnWindow::CAPABILITY) => chats::own_window(host, client_id, frame, proof),
         Some(HostedChat::CAPABILITY) => chats::hosted(host, client_id, frame, proof),
         Some(ChatStop::CAPABILITY) => chats::stop(host, client_id, frame, proof),
         Some(ChatAccountRoute::CAPABILITY) => {
@@ -321,6 +344,9 @@ fn dispatch(
         Some(ArtifactShow::CAPABILITY) => agents::show_artifact_page(host, frame, proof),
         Some(crate::mobile::access::Request::CAPABILITY) => {
             device::phone_access(host, client_id, frame, proof)
+        }
+        Some(crate::device_service::project_trust::Request::CAPABILITY) => {
+            project_trust::answer(host, client_id, frame, proof)
         }
         Some(PhoneWatching::CAPABILITY) => device::phone_watching(host, client_id, frame, proof),
         Some(PresentNotices::CAPABILITY) => {
@@ -495,19 +521,18 @@ fn candidate_writer(
     host: &SharedHost,
     client: ClientId,
     authority: &crate::agent_execution::Authority,
+    request: crate::candidates::Request,
 ) -> Result<super::super::candidates::Handle, ProtocolError> {
     let gate = control_gate(host);
     let _shared = gate.shared();
-    // These writes are admitted as the baseline's that are only the person's.
+    // Admitted as the baseline's write of the same kind. Its handler then goes
+    // by the authority the request carries.
     admit_shared_request(
         host,
         client,
         &ClientRequest::Candidates {
             authority: authority.clone(),
-            request: crate::candidates::Request::MarkViewed {
-                id: uuid::Uuid::nil(),
-                through_ms: 0,
-            },
+            request,
         },
     )?;
     host.services()

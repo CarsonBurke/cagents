@@ -137,6 +137,8 @@ impl Runtime {
         {
             // Queued, it is a message. From the composer it would be a command.
             Some("The first queued message is a command. Take it back to send it by itself.")
+        } else if self.holds_command_among_others() {
+            Some("One of the queued messages is a command. Take it back to send it by itself.")
         } else {
             None
         }
@@ -253,6 +255,17 @@ impl Cagents {
         }
     }
 
+    /// Whether the chat a command would act on offers the mode Claude Code
+    /// calls Don't ask.
+    pub(in crate::app) fn composing_chat_offers_allowed_only(&self) -> bool {
+        self.composing_card()
+            .and_then(|card| self.cards.get(&card))
+            .is_some_and(|card| {
+                matches!(card, CardRuntime::Chat(runtime)
+                    if super::completion::offers_allowed_only(&runtime.snapshot))
+            })
+    }
+
     /// Keyboard and palette commands use the same pickers as the composer.
     /// Respect the control's availability before capturing a selection gesture.
     pub(in crate::app) fn open_chat_control(
@@ -357,8 +370,9 @@ impl Cagents {
     }
 
     /// Puts the keyboard in the account or permission picker just opened: on
-    /// the account search, or the first account, or the permission mode in
-    /// use. The model picker's search takes it by itself.
+    /// the account search, or the first account, or the active permission mode
+    /// (falling back to the first enabled permission option rather than Close).
+    /// The model picker's search takes it by itself.
     pub(in crate::app) fn enter_chat_picker(&mut self, target: Target) -> Task<Message> {
         let card = target.card;
         let Some(runtime) = self.chat_runtime(target) else {
@@ -374,7 +388,10 @@ impl Cagents {
             (0, card_control_id(card, first))
         } else if runtime.permission_picker {
             let controls = self.permission_picker_controls(runtime);
-            let current = self.chat_picker_choice(runtime, &controls).unwrap_or(0);
+            let current = self
+                .chat_picker_choice(runtime, &controls)
+                .or_else(|| runtime.first_permission_choice(&controls))
+                .unwrap_or(0);
             let Some(control) = controls.into_iter().nth(current) else {
                 return Task::none();
             };
@@ -384,9 +401,9 @@ impl Cagents {
         };
         if let Some(runtime) = self.chat_runtime_mut(target) {
             runtime.picker_keyboard = true;
-            runtime.picker_focus = index;
         }
-        iced::widget::operation::focus(control).map(cosmic::Action::App)
+        self.focus_chat_picker(target, index, control)
+            .unwrap_or_else(Task::none)
     }
 
     /// What the keyboard walks through in `runtime`'s permission picker, as
@@ -522,8 +539,8 @@ impl Cagents {
             let index = accounts.choices.iter().position(|choice| choice.selected)?;
             card_control_id(card, &format!("chat-account-choice-{index}"))
         } else {
-            let mode = runtime.snapshot.permission_mode.as_ref()?;
-            card_control_id(card, &format!("chat-permission-mode-{mode}"))
+            let mode = runtime.chosen_permission_mode()?;
+            permissions::mode_control_id(card, mode)
         };
         ring.iter().position(|id| *id == control)
     }
@@ -595,13 +612,18 @@ impl Cagents {
             return runtime.other_menu_key(key);
         };
         let entered = runtime.picker_keyboard;
-        // Beside a search, the list starts beneath it.
-        let searches = runtime.account_query.is_some()
-            || runtime
-                .scope_picker
-                .as_ref()
-                .is_some_and(|picker| picker.query.is_some());
-        let first = usize::from(searches).min(last);
+        // Beside a search, the list starts beneath it; in permissions, it
+        // starts on the first actionable option rather than Close.
+        let first = if runtime.permission_picker {
+            runtime.first_permission_choice(&ring).unwrap_or(0)
+        } else {
+            let searches = runtime.account_query.is_some()
+                || runtime
+                    .scope_picker
+                    .as_ref()
+                    .is_some_and(|picker| picker.query.is_some());
+            usize::from(searches).min(last)
+        };
         let current = if entered {
             Some(runtime.picker_focus.min(last))
         } else {
@@ -1296,9 +1318,10 @@ impl Cagents {
         self.status = Some(
             TransientNotice::success(Raised::Asked, notice).with_key(NoticeKey::ChatAttach(card)),
         );
-        if self.workspace_holds_chat_start(card) {
+        if self.window_exit.update_prepared || self.workspace_holds_chat_start(card) {
             // Restoring account files is independent. A new provider needs a
-            // separate explicit Send or Retry once the writer returns.
+            // separate explicit Send or Retry once the writer returns, or the
+            // update doesn't go ahead.
             if let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&card)
                 && runtime.is_draft()
             {
@@ -2987,6 +3010,7 @@ impl Cagents {
                     })
                     .into(),
                     widget::selectable_text(self.account_ui.display_home_path(home))
+                        .focus_stop(true)
                         .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
                         .into(),
                     crate::ui_controls::button::primary(RELINK_HOME)

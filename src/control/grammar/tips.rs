@@ -318,7 +318,6 @@ mod tests {
     #[test]
     fn a_shortened_id_is_answered_with_what_prints_the_whole_one() {
         for (typed, listing) in [
-            ("candidates show 1a2b", "candidates list"),
             ("automation show 1a2b", "automation list"),
             ("automation run 1a2b", "automation history"),
             ("automation proposals 1a2b", "automation proposals"),

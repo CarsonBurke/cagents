@@ -31,11 +31,10 @@ impl ResumePreparation<'_> {
 }
 
 pub(super) fn lineage_recorded_in(db: &Connection, id: TerminalId) -> Result<bool, String> {
-    db.query_row(
+    db.prepare_cached(
         "SELECT EXISTS(SELECT 1 FROM session_lineages WHERE session_id = ?1 OR lineage = ?1)",
-        [id.to_string()],
-        |row| row.get(0),
     )
+    .and_then(|mut statement| statement.query_row([id.to_string()], |row| row.get(0)))
     .map_err(|error| error.to_string())
 }
 
@@ -863,6 +862,11 @@ fn lineage_members_in(db: &Connection, lineage: Lineage) -> Result<Vec<TerminalI
             .map_err(|_| "Stored session lineage is invalid".to_owned())
     })
     .collect()
+}
+
+/// The only open agent bound to a session of the lineage `session` is in.
+pub(super) fn open_agent_in(db: &Connection, session: TerminalId) -> Result<Option<Agent>, String> {
+    lineage_agent_in(db, lineage_in(db, session)?.unwrap_or(Lineage(session)))
 }
 
 fn lineage_agent_in(db: &Connection, lineage: Lineage) -> Result<Option<Agent>, String> {

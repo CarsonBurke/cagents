@@ -600,8 +600,7 @@ fn refusal(
             vec![("Try again".into(), Action::Submit), back()],
         ),
         RunError::Unsupported => (
-            "This background service can't run commands yet. Restart cagents after updating."
-                .into(),
+            crate::device_service::selected_outdated("can't run commands"),
             None,
             vec![back()],
         ),

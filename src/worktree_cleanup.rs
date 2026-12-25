@@ -11,7 +11,8 @@ pub use crate::worktree_protection::fixture_protection;
 pub use crate::worktree_protection::protect_root_operation;
 #[cfg(feature = "host")]
 pub use aside::{
-    Progress, Survey, make_whole, recover, recover_now, survey, survey_unless, underway,
+    Hold, Progress, Survey, make_whole, recover, recover_now, survey, survey_unless, survey_while,
+    underway,
 };
 #[cfg(any(feature = "host", feature = "ui", not(test)))]
 pub(crate) use cagents_repository::worktree_cleanup::protect_operation;
@@ -190,6 +191,20 @@ fn record_at<'a>(
     })
 }
 
+/// `command`, stopped at `deadline` if there is one.
+#[cfg(feature = "host")]
+fn until(
+    command: crate::process::CommandSpec,
+    deadline: Option<std::time::Instant>,
+) -> crate::process::CommandSpec {
+    match deadline {
+        Some(deadline) => {
+            command.timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+        }
+        None => command,
+    }
+}
+
 /// [`cleanup_retire_command`] for the worktree whose canonical path was
 /// `path`, unless Git has no such record any more.
 #[cfg(feature = "host")]
@@ -197,6 +212,8 @@ fn retire(
     service: &crate::repository::RepositoryService<impl crate::process::ProcessExecutor>,
     repository: &Path,
     path: &Path,
+    hold: &Hold,
+    deadline: Option<std::time::Instant>,
 ) -> Result<(), String> {
     let cancellation = crate::process::CancellationToken::new();
     let registered = || {
@@ -208,7 +225,7 @@ fn retire(
     let Some(known) = registered()? else {
         return Ok(());
     };
-    let command = cleanup_retire_command(repository, &known);
+    let command = hold.shared_with(until(cleanup_retire_command(repository, &known), deadline))?;
     let result = service
         .executor()
         .execute(&command, &cancellation)
@@ -352,6 +369,118 @@ pub fn running_windows() -> Result<Vec<crate::instance::VerifiedWindow>, String>
 pub const WRITTEN_MEANWHILE: &str =
     "Something wrote in the worktree while it was being deleted. Nothing was deleted.";
 
+/// Whether a submodule is checked out in the worktree whose files are in
+/// `folder`: one whose directory holds a `.git`. One never checked out there is
+/// removed like any directory. Only a gitlink can hold one: every other index
+/// entry is a file.
+#[cfg(feature = "host")]
+pub(crate) fn has_checked_out_submodule(
+    service: &crate::repository::RepositoryService<impl crate::process::ProcessExecutor>,
+    folder: &Path,
+) -> Result<bool, String> {
+    let index = service
+        .index_paths(folder, &crate::process::CancellationToken::new())
+        .map_err(|error| error.to_string())?;
+    Ok(index.gitlinks
+        && index.paths.iter().any(|path| {
+            // A tracked symlink is a file entry, even when it points at
+            // a directory holding a `.git`.
+            let entry = folder.join(path.as_os_str());
+            std::fs::symlink_metadata(&entry).is_ok_and(|metadata| metadata.is_dir())
+                && entry.join(".git").exists()
+        }))
+}
+
+/// Refuses a worktree, whose files are in `folder`, that `git worktree remove`
+/// would refuse. Git itself can't once the folder is set aside.
+#[cfg(feature = "host")]
+fn refuse_changed(
+    service: &crate::repository::RepositoryService<impl crate::process::ProcessExecutor>,
+    folder: &Path,
+    admin: &crate::fs_safety::Root,
+    deadline: Option<std::time::Instant>,
+) -> Result<(), String> {
+    let command = until(cleanup_status_command(folder), deadline);
+    let changes = service
+        .executor()
+        .execute(&command, &crate::process::CancellationToken::new())
+        .and_then(|output| output.require_success(&command.program))
+        .map_err(|error| error.reported_detail())?;
+    if !changes.stdout.is_empty() {
+        return Err("The worktree has changed or untracked files. Nothing was deleted.".into());
+    }
+    if std::fs::read_dir(admin.path().join("modules"))
+        .is_ok_and(|mut modules| modules.next().is_some())
+        || has_checked_out_submodule(service, folder)?
+    {
+        return Err("The worktree has submodules of its own. Nothing was deleted.".into());
+    }
+    Ok(())
+}
+
+/// Takes the worktree's folder away from `path`, where nobody can reach it any
+/// more, and has Git forget the worktree once `last` has found nothing against
+/// that in the folder. Its files go after this has returned. Whatever stops it,
+/// a kill of this process included, leaves the worktree as it was or gone.
+#[cfg(feature = "host")]
+fn take_away(
+    mut removal: aside::Removal,
+    service: &crate::repository::RepositoryService<impl crate::process::ProcessExecutor>,
+    repository: &Path,
+    path: &Path,
+    deadline: Option<std::time::Instant>,
+    last: impl FnOnce(&Path) -> Result<(), String>,
+) -> Result<(), String> {
+    removal.set_aside()?;
+    // What was in the folder already, or wrote since it was checked, shows now.
+    let settled = last(&removal.aside())
+        .and_then(|()| {
+            removal.decide().map_err(|error| {
+                format!("What the repository keeps of the worktree couldn't be written to disk: {error}. Nothing was deleted.")
+            })
+        })
+        .and_then(|()| {
+            removal.let_go().map_err(|error| {
+                format!("Git's lock on the worktree couldn't be removed: {error}. Nothing was deleted.")
+            })?;
+            retire(service, repository, path, &removal.to_share(), deadline)
+        });
+    if let Err(reason) = settled {
+        return Err(removal.put_back(&reason));
+    }
+    removal.delete_in_background();
+    Ok(())
+}
+
+/// Removes a worktree that the caller found clean and holds the lock `head`
+/// of, unless it was changed since. Git is given until `deadline`.
+#[cfg(feature = "host")]
+pub(crate) fn remove_clean_checkout(
+    service: &crate::repository::RepositoryService<impl crate::process::ProcessExecutor>,
+    repository: &Path,
+    common: &Path,
+    checkout: &crate::fs_safety::Root,
+    admin: &crate::fs_safety::Root,
+    head: &crate::repository::GitFileLock,
+    deadline: std::time::Instant,
+) -> Result<(), String> {
+    let removal = aside::Removal::begin(common, checkout, admin, &[head]).map_err(unrecorded)?;
+    let deadline = Some(deadline);
+    take_away(
+        removal,
+        service,
+        repository,
+        checkout.path(),
+        deadline,
+        |aside| refuse_changed(service, aside, admin, deadline),
+    )
+}
+
+#[cfg(feature = "host")]
+fn unrecorded(error: io::Error) -> String {
+    format!("The removal can't be recorded: {error}. Nothing was deleted.")
+}
+
 #[cfg(feature = "host")]
 fn remove_fenced_checkout(
     target: FencedTarget,
@@ -405,11 +534,9 @@ fn remove_fenced_checkout(
         return Err("Worktree administrative identity changed".into());
     }
     let locks = std::iter::once(&head).chain(&branch).collect::<Vec<_>>();
-    let mut removal =
+    let removal =
         aside::Removal::begin(&target.common_dir, &target.checkout, &target.admin, &locks)
-            .map_err(|error| {
-                format!("The removal can't be recorded: {error}. Nothing was deleted.")
-            })?;
+            .map_err(unrecorded)?;
     let checked = verify()?;
     // The repository-wide locks confirm that no ref packing or config write
     // is in flight as the removal commits, then go: the HEAD and branch locks
@@ -441,49 +568,17 @@ fn remove_fenced_checkout(
         });
     }
     if !force {
-        let command = cleanup_status_command(path);
-        let changes = service
-            .executor()
-            .execute(&command, &cancellation)
-            .and_then(|output| output.require_success(&command.program))
-            .map_err(|error| error.reported_detail())?;
-        if !changes.stdout.is_empty() {
-            return Err("The worktree has changed or untracked files. Nothing was deleted.".into());
-        }
-        if std::fs::read_dir(target.admin.path().join("modules"))
-            .is_ok_and(|mut modules| modules.next().is_some())
-        {
-            return Err("The worktree has submodules of its own. Nothing was deleted.".into());
-        }
+        refuse_changed(service, path, &target.admin, None)?;
     }
     target.ensure_directories_current()?;
-    removal.set_aside()?;
-    // Nobody can reach the folder by its path any more. What was in it
-    // already, or wrote since it was checked, shows now.
-    let aside = removal.aside();
-    let settled = left(&aside)
-        .and_then(|()| {
-            if aside::survey(&aside)? == checked {
-                Ok(())
-            } else {
-                Err(WRITTEN_MEANWHILE.into())
-            }
-        })
-        .and_then(|()| {
-            removal.decide().map_err(|error| {
-                format!("What the repository keeps of the worktree couldn't be written to disk: {error}. Nothing was deleted.")
-            })
-        })
-        .and_then(|()| {
-            removal.let_go().map_err(|error| {
-                format!("Git's lock on the worktree couldn't be removed: {error}. Nothing was deleted.")
-            })?;
-            retire(service, &target.repository, path)
-        });
-    if let Err(reason) = settled {
-        return Err(removal.put_back(&reason));
-    }
-    removal.delete_in_background();
+    take_away(removal, service, &target.repository, path, None, |aside| {
+        left(aside)?;
+        if aside::survey(aside)? == checked {
+            Ok(())
+        } else {
+            Err(WRITTEN_MEANWHILE.into())
+        }
+    })?;
     head.retired_with_directory();
     Ok(crate::repository::RemovedWorktree {
         common_dir: target.common_dir,

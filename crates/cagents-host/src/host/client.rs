@@ -19,7 +19,7 @@ use crate::{
         ServerEnvelope, ServerEnvelopeRef, ServerMessage, ServerResponse, ShutdownOperation,
         ShutdownOutcome, TerminalDescriptor, TerminalScroll, TerminalSnapshot, TerminalVisibility,
         WireTerminalEvent,
-        capabilities::{Capabilities, Capability, Hello, read_hello},
+        capabilities::{Capabilities, Capability, Hello, Trailer, read_hello},
         named::Frame as RequestFrame,
         validate_proof,
     },
@@ -410,7 +410,7 @@ fn serve_connection_inner<R: Into<Answer>>(
     #[cfg(feature = "development")]
     let mut fixture_peer = None;
     loop {
-        let (envelope, offer, expected_device) = if connected {
+        let (envelope, offer, expected_device, positions_from) = if connected {
             // An older CLI's requests are read as it encoded them; see
             // `REQUEST_FIELDS_DECODED_WITHOUT`.
             let frame =
@@ -418,7 +418,7 @@ fn serve_connection_inner<R: Into<Answer>>(
                     codec.read_decoding(&mut reader, RequestFrame::decode)
                 });
             match frame {
-                Ok(Some(RequestFrame::Baseline(envelope))) => (envelope, Ok(None), None),
+                Ok(Some(RequestFrame::Baseline(envelope))) => (envelope, Ok(None), None, None),
                 Ok(Some(RequestFrame::Named(frame))) => {
                     if !named::serve(
                         &host,
@@ -440,11 +440,12 @@ fn serve_connection_inner<R: Into<Answer>>(
                 envelope,
                 capabilities,
                 device_id,
+                turn,
             })) = read_handshake_frame(&mut reader, handshake_deadline)
             else {
                 break;
             };
-            (envelope, capabilities, device_id)
+            (envelope, capabilities, device_id, turn)
         };
         if protocol.is_none() {
             // After the first frame, Darwin's peer PID names the process that
@@ -460,6 +461,9 @@ fn serve_connection_inner<R: Into<Answer>>(
                 }
                 crate::daemon::peer_requires_session_authority(&reader, peer)
             });
+            let process = peer
+                .filter(|_| requires_session_authority)
+                .and_then(|peer| crate::daemon::peer_process(&reader, peer).ok());
             // A process in one of the daemon's terminals is the person's
             // when they typed it in a shell they opened, with no agent CLI
             // between: it acts for them, as in a terminal outside cagents.
@@ -491,6 +495,7 @@ fn serve_connection_inner<R: Into<Answer>>(
                 host.client_standing().record_peer(
                     client_id,
                     pid,
+                    process,
                     requires_session_authority,
                     unconfined,
                     presenter,
@@ -527,7 +532,7 @@ fn serve_connection_inner<R: Into<Answer>>(
         if !connected {
             let ClientRequest::Connect {
                 expected_host,
-                resume,
+                mut resume,
             } = envelope.request
             else {
                 let error = ProtocolError::new(
@@ -549,6 +554,12 @@ fn serve_connection_inner<R: Into<Answer>>(
                 let _ = push_error(&delivery, &host, envelope.request_id, error);
                 break;
             }
+            // An earlier turn counted these events, and this one's start over.
+            if positions_from.is_some_and(|turn| Some(turn) != host.turn()) {
+                for cursor in &mut resume {
+                    cursor.event_sequence = 0;
+                }
+            }
             // Resume continues to negotiate only identity, when explicitly offered.
             let identity = Capabilities::only(Capability::DeviceIdentity);
             let capabilities = if older.is_none() && resume.is_empty() {
@@ -567,13 +578,10 @@ fn serve_connection_inner<R: Into<Answer>>(
                 };
                 offer.map(|offer| Capabilities::supported().intersect(offer))
             } else if older.is_none() {
-                offer
-                    .ok()
-                    .flatten()
-                    .filter(|offer| offer.contains(Capability::DeviceIdentity))
-                    .map(|_| identity)
+                offer.ok().flatten().map(|offer| identity.intersect(offer))
             } else {
-                None
+                // An offer shows that the client reads what follows a reply.
+                offer.ok().flatten().map(|_| Capabilities::default())
             };
             let device_id = capabilities
                 .filter(|capabilities| capabilities.contains(Capability::DeviceIdentity))
@@ -600,7 +608,11 @@ fn serve_connection_inner<R: Into<Answer>>(
                 } else {
                     capabilities.without(Capability::PersonStanding)
                 };
-                (capabilities, device_id)
+                Trailer {
+                    capabilities,
+                    device_id,
+                    turn: host.turn(),
+                }
             });
             let proof = current_proof(&host);
             if let Some(expected) = expected_host.as_ref()
@@ -646,9 +658,7 @@ fn serve_connection_inner<R: Into<Answer>>(
             {
                 break;
             }
-            negotiated = answer
-                .map(|(capabilities, _)| capabilities)
-                .unwrap_or_default();
+            negotiated = answer.map(|answer| answer.capabilities).unwrap_or_default();
             for message in replay {
                 let message = ServerEnvelope {
                     version: PROTOCOL_VERSION,
@@ -1165,6 +1175,7 @@ struct TerminalCloseRetirement {
     proof: Arc<HostSessionProof>,
     generation: Result<Option<String>, String>,
     ticket: uuid::Uuid,
+    started: Instant,
     deadline: Instant,
     _interrupted: ExplicitCloseGuard,
     previous: Option<super::state::Retirement>,
@@ -1214,12 +1225,34 @@ impl Drop for ExplicitCloseGuard {
 /// The client allows TERMINAL_CLOSE_TIMEOUT, which also covers its teardown.
 const CLOSE_FENCE_BUDGET: Duration = Duration::from_secs(10);
 
-fn close_busy() -> ProtocolError {
-    ProtocolError::new(
-        ProtocolErrorCode::TerminalUnavailable,
-        "Cagents is busy; retry closing this terminal",
-        true,
-    )
+/// What a close has at least once its terminal ended, however much of
+/// CLOSE_FENCE_BUDGET that took: a slow end is no sign that anything is busy.
+const CLOSE_FINISH_BUDGET: Duration = Duration::from_secs(5);
+
+/// How long one fence of a close may wait, and what a refusal logs about it.
+#[derive(Clone, Copy)]
+struct CloseWait {
+    fence: &'static str,
+    /// When the close began to reserve its terminal.
+    started: Instant,
+    deadline: Instant,
+}
+
+impl CloseWait {
+    fn refuse(self, terminal: crate::model::TerminalId, held: &'static str) -> ProtocolError {
+        tracing::warn!(
+            %terminal,
+            fence = self.fence,
+            elapsed = ?self.started.elapsed(),
+            held,
+            "refused to close a terminal at its deadline"
+        );
+        ProtocolError::new(
+            ProtocolErrorCode::TerminalUnavailable,
+            "Cagents is busy; retry closing this terminal",
+            true,
+        )
+    }
 }
 
 /// Take the writer and read the saved pin under it. A close is routine, so it
@@ -1231,13 +1264,23 @@ fn close_fence<'gate>(
     host: &SharedHost,
     gate: &'gate ControlGate,
     terminal: crate::model::TerminalId,
-    deadline: Instant,
+    wait: CloseWait,
 ) -> Result<(Exclusive<'gate>, Result<Option<String>, String>), ProtocolError> {
     let registry = super::agent_execution::registry(host);
+    let mut registry_locked = false;
     loop {
         let admission = gate
-            .exclusive_when_free_until(deadline)
-            .ok_or_else(close_busy)?;
+            .exclusive_when_free_until(wait.deadline)
+            .ok_or_else(|| {
+                let held = if gate.try_exclusive().is_none() {
+                    "control gate"
+                } else if registry_locked {
+                    "registry"
+                } else {
+                    "nothing"
+                };
+                wait.refuse(terminal, held)
+            })?;
         let registry = match &registry {
             Ok(registry) => registry,
             Err(cause) => return Ok((admission, Err(cause.clone()))),
@@ -1253,8 +1296,9 @@ fn close_fence<'gate>(
             return Ok((admission, pin));
         }
         drop(admission);
-        if Instant::now() >= deadline {
-            return Err(close_busy());
+        registry_locked = true;
+        if Instant::now() >= wait.deadline {
+            return Err(wait.refuse(terminal, "registry"));
         }
         thread::sleep(Duration::from_millis(5));
     }
@@ -1272,7 +1316,13 @@ fn reserve_terminal_close(
     capture: Option<&crate::workspace_model::views::CapturedTerminalSource>,
 ) -> Result<TerminalCloseRetirement, ProtocolError> {
     let gate = control_gate(host);
-    let deadline = Instant::now() + CLOSE_FENCE_BUDGET;
+    let started = Instant::now();
+    let deadline = started + CLOSE_FENCE_BUDGET;
+    let wait = CloseWait {
+        fence: "reserve",
+        started,
+        deadline,
+    };
     let reserve = |current: Result<Option<String>, String>| -> Result<TerminalCloseRetirement, ProtocolError> {
     ensure_terminal_close_open(host)?;
     let unavailable =
@@ -1356,6 +1406,7 @@ fn reserve_terminal_close(
             proof: state.proof_handle(),
             generation,
             ticket: entry.ticket,
+            started,
             deadline,
             _interrupted: ExplicitCloseGuard {
                 host: Arc::downgrade(host),
@@ -1372,9 +1423,9 @@ fn reserve_terminal_close(
     Ok(reservation)
     };
     if let Some(capture) = capture {
-        with_source_close_fence(host, &gate, terminal, deadline, capture, reserve)
+        with_source_close_fence(host, &gate, terminal, wait, capture, reserve)
     } else {
-        let (_admission, current) = close_fence(host, &gate, terminal, deadline)?;
+        let (_admission, current) = close_fence(host, &gate, terminal, wait)?;
         reserve(current)
     }
 }
@@ -1393,7 +1444,7 @@ fn with_source_close_fence<T>(
     host: &SharedHost,
     gate: &ControlGate,
     terminal: crate::model::TerminalId,
-    deadline: Instant,
+    wait: CloseWait,
     capture: &crate::workspace_model::views::CapturedTerminalSource,
     reserve: impl FnOnce(Result<Option<String>, String>) -> Result<T, ProtocolError>,
 ) -> Result<T, ProtocolError> {
@@ -1403,6 +1454,11 @@ fn with_source_close_fence<T>(
             Ok(registry) => Some(registry),
             Err(TryLockError::Poisoned(p)) => Some(p.into_inner()),
             Err(TryLockError::WouldBlock) => None,
+        };
+        let held = if registry.is_some() {
+            "control gate"
+        } else {
+            "registry"
         };
         if let Some(mut registry) = registry {
             let sql = registry
@@ -1419,8 +1475,8 @@ fn with_source_close_fence<T>(
                 return reserve(current);
             }
         }
-        if Instant::now() >= deadline {
-            return Err(close_busy());
+        if Instant::now() >= wait.deadline {
+            return Err(wait.refuse(terminal, held));
         }
         thread::sleep(Duration::from_millis(5));
     }
@@ -1456,10 +1512,15 @@ fn finish_terminal_close(
     host: &SharedHost,
     close: TerminalCloseRetirement,
 ) -> Result<(), ProtocolError> {
+    let mut wait = CloseWait {
+        fence: "finish",
+        started: close.started,
+        deadline: close.deadline.max(Instant::now() + CLOSE_FINISH_BUDGET),
+    };
     let retirement =
         close
             .handle
-            .completed_retirement_until(&close.source, &close.proof, close.deadline);
+            .completed_retirement_until(&close.source, &close.proof, wait.deadline);
     let result = match retirement {
         crate::terminal::TerminalRetirement::Released => Ok(()),
         crate::terminal::TerminalRetirement::Pending => {
@@ -1490,7 +1551,7 @@ fn finish_terminal_close(
         return Err(error(message));
     }
     let gate = control_gate(host);
-    let (mut admission, current) = close_fence(host, &gate, close.terminal, close.deadline)?;
+    let (mut admission, current) = close_fence(host, &gate, close.terminal, wait)?;
     ensure_terminal_close_open(host)?;
     // None is a known unpinned local window, not an unavailable Registry.
     // The writer also drains publications that passed their initial check
@@ -1547,7 +1608,8 @@ fn finish_terminal_close(
             }
             return Err(error(message));
         }
-        let (fenced, current) = close_fence(host, &gate, close.terminal, close.deadline)?;
+        wait.fence = "finish after removing the pin";
+        let (fenced, current) = close_fence(host, &gate, close.terminal, wait)?;
         admission = fenced;
         ensure_terminal_close_open(host)?;
         let current = current.map_err(|cause| {
@@ -2445,7 +2507,7 @@ pub(super) fn prepare_resume(
     proof: &HostSessionProof,
     request_id: u64,
     version: u16,
-    hello: Option<(Capabilities, Option<crate::device::DeviceId>)>,
+    hello: Option<Trailer>,
 ) -> Result<
     (
         Vec<crate::terminal_ipc::TerminalDescriptor>,
@@ -2495,9 +2557,7 @@ pub(super) fn prepare_resume(
         },
     };
     let size = match hello {
-        Some((capabilities, id)) => {
-            postcard::experimental::serialized_size(&capabilities.with_device_id(envelope, id))
-        }
+        Some(hello) => postcard::experimental::serialized_size(&hello.with_frame(envelope)),
         None => postcard::experimental::serialized_size(&envelope),
     };
     let mut remaining = size

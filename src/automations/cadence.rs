@@ -3,6 +3,8 @@
 //! expression with no short wording has none, and its reader says so in its
 //! own way, keeping the expression itself for whoever asks for it.
 
+use croner::parser::{CronParser, Seconds};
+
 /// The values a field matches, one bit each, and whether it was written as
 /// `*`, which for the day fields means "unrestricted" rather than "every
 /// value": cron runs on either day field's matches when both are
@@ -315,26 +317,27 @@ fn join_and(items: &[String]) -> String {
     }
 }
 
-/// `expression` in five fields, where it is a nickname for some.
-pub(super) fn expanded(expression: &str) -> &str {
-    match expression.trim() {
+/// How often `expression` runs, in words, or `None` when it has no short
+/// wording, as an expression restricted to both day fields, to a day some of
+/// its months lack, to many scattered days or months, or to irregular minutes
+/// across a span of hours has not. Times are the expression's own, in 24-hour
+/// form.
+pub fn cadence(expression: &str) -> Option<String> {
+    let expression = match expression.trim() {
         "@hourly" => "0 * * * *",
         "@daily" | "@midnight" => "0 0 * * *",
         "@weekly" => "0 0 * * 0",
         "@monthly" => "0 0 1 * *",
         "@yearly" | "@annually" => "0 0 1 1 *",
         expression => expression,
-    }
-}
-
-/// How often `expression` runs, in words, or `None` when it has no short
-/// wording, as an expression restricted to both day fields, to a day some of
-/// its months lack, to many scattered days or months, or to irregular minutes
-/// across a span of hours has not. Times are the expression's own, in 24-hour
-/// form. It may have words for an expression the scheduler refuses, which
-/// `schedule::cadence` leaves out.
-pub fn words(expression: &str) -> Option<String> {
-    let [minute, hour, day, month, weekday] = expanded(expression)
+    };
+    // Say nothing for what the scheduler itself would refuse.
+    CronParser::builder()
+        .seconds(Seconds::Disallowed)
+        .build()
+        .parse(expression)
+        .ok()?;
+    let [minute, hour, day, month, weekday] = expression
         .split_whitespace()
         .collect::<Vec<_>>()
         .try_into()
@@ -395,9 +398,9 @@ pub fn words(expression: &str) -> Option<String> {
     ))
 }
 
-#[cfg(all(test, any(feature = "host", feature = "ui")))]
+#[cfg(test)]
 mod tests {
-    use crate::automations::schedule::cadence;
+    use super::cadence;
 
     #[test]
     fn common_schedules_read_as_words() {

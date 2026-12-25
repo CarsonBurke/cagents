@@ -3,20 +3,6 @@
 use super::*;
 use crate::chat::permission_mode;
 
-/// A schedule as a person reads it, in its own timezone.
-pub(super) fn schedule_phrase(pattern: &SchedulePattern) -> String {
-    // A cron in words where it has them; the expression is the editor's.
-    pattern.phrase().unwrap_or_else(|| {
-        pattern.expression().map_or_else(
-            |_| "Invalid schedule".into(),
-            |cron| {
-                crate::automations::schedule::cadence(&cron)
-                    .unwrap_or_else(|| format!("Cron {cron}"))
-            },
-        )
-    })
-}
-
 /// `checkout` is the main checkout of the project `automation` runs in.
 pub(super) fn launch_description<'a>(
     automation: &'a Automation,
@@ -565,7 +551,7 @@ pub fn schedule_description(
     zone: Option<&jiff::tz::TimeZone>,
     calendar: &Calendar,
 ) -> String {
-    let phrase = schedule_phrase(&schedule.pattern);
+    let phrase = schedule.pattern.phrase();
     if zone.is_some_and(|zone| !calendar.differs_now(zone)) {
         phrase
     } else {
