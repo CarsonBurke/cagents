@@ -45,6 +45,9 @@ cagents = { path = "../..", default-features = false, features = ["host"] }
 cagents-window-store = { path = "../cagents-window-store", features = ["host"] }
 cagents-chat-host = { path = "../cagents-chat-host", default-features = false }
 cagents-git-watch = { path = "../cagents-git-watch" }
+cagents-install = { path = "../cagents-install", features = ["host"] }
+cagents-os = { path = "../cagents-os", features = ["host"] }
+cagents-stage = { path = "../cagents-stage" }
 cagents-terminal-host = { path = "../cagents-terminal-host", default-features = false }
 clap = { workspace = true, features = ["derive"] }
 crossbeam-channel.workspace = true
