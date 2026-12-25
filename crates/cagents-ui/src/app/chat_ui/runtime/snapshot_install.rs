@@ -143,6 +143,7 @@ impl Runtime {
         }
         if !self.presents() {
             self.observe_plan(&snapshot);
+            self.keep_answers_of_gone_questions(&snapshot);
             self.release_transcript_presentation();
             self.settle_commands(&snapshot, false);
             Arc::make_mut(&mut snapshot).evict_transcript();

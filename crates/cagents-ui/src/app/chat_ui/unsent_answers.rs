@@ -419,6 +419,35 @@ mod tests {
         }
     }
 
+    /// The question can go while nobody sees the chat, which holds only what
+    /// it needs meanwhile.
+    #[test]
+    fn words_typed_outlive_a_question_that_goes_while_its_chat_is_hidden() {
+        let (mut app, card) = begun();
+        let target = chat_runtime(&app, card).target;
+        let mut snapshot = (*chat_runtime(&app, card).snapshot).clone();
+        snapshot.generation += 1;
+        snapshot.requests.clear();
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        runtime.show(false);
+        runtime.cool();
+        runtime
+            .handle()
+            .unwrap()
+            .replace_snapshot_for_test(snapshot.clone());
+        runtime.refresh();
+        assert!(runtime.snapshot.requests.is_empty());
+        assert_eq!(app.unsent_text().answers.len(), 2);
+
+        snapshot.generation += 1;
+        snapshot.busy = false;
+        show_chat_snapshot_for_test(&mut app, card, snapshot);
+        assert_eq!(
+            chat_runtime(&app, card).unsent_text().trim_end(),
+            "It has the trace\nThen tidy up"
+        );
+    }
+
     /// A chat that opens again in its pane has them, under the session that
     /// goes on with it, and they are saved once meanwhile.
     #[test]
