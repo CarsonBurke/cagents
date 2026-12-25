@@ -11,6 +11,7 @@ mod discard_recovery;
 mod files;
 mod history_mutations;
 mod index;
+mod replaced_folders;
 mod stash;
 pub mod upstream;
 
@@ -130,6 +131,9 @@ fn run<E: ProcessExecutor>(
         RepositoryRequest::DiscardUndoably(request) => {
             RepositoryReply::Discarded(index.discard_in(&request, checkout, cancellation)?)
         }
+        RepositoryRequest::ResolveConflict(request) => RepositoryReply::Discarded(
+            index.resolve_conflict_in(&request, checkout, cancellation)?,
+        ),
         RepositoryRequest::RestoreDiscarded { worktree, recovery } => RepositoryReply::Discarded(
             index.restore_discarded(&worktree, checkout, &recovery, cancellation)?,
         ),

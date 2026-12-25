@@ -1,5 +1,6 @@
 mod authority;
 mod control_connection;
+mod read_elsewhere;
 mod unfinished;
 
 use super::*;
@@ -1721,7 +1722,9 @@ fn a_finished_runs_notification_opens_the_session_its_agent_ran() {
         proof: agent.console.as_ref().unwrap().continuity.live_proof(),
         terminal: None,
         owned_codex_listener: None,
-        native_continuity: crate::chat::NativeContinuity::retained_actor_for(Provider::Claude),
+        native_continuity: crate::chat::NativeContinuity::RetainedClaudeActor {
+            protocol: crate::chat::NativeContinuity::RETAINED_ACTOR_PROTOCOL,
+        },
     };
     agent.session = Some(HostedSession::Chat(ran.clone()));
     let original = ran.clone();
@@ -1739,10 +1742,20 @@ fn a_finished_runs_notification_opens_the_session_its_agent_ran() {
         crate::model::HostIncarnation::new("later-daemon");
     assert_eq!(
         activation(&agent, &ran).owner(),
+        &HostedSession::Chat(original.clone())
+    );
+    // The daemon calls the agent of a run somebody opened theirs.
+    agent.origin = crate::agent_execution::Origin::User;
+    assert_eq!(
+        activation(&agent, &ran).owner(),
         &HostedSession::Chat(original)
     );
-    agent.origin = crate::agent_execution::Origin::User;
-    assert_eq!(activation(&agent, &ran).owner(), &HostedSession::Chat(ran));
+    let mut other = ran;
+    other.launch.session_id = Some(uuid::Uuid::new_v4().to_string());
+    assert_eq!(
+        activation(&agent, &other).owner(),
+        &HostedSession::Chat(other)
+    );
 }
 
 #[test]

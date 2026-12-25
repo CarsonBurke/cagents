@@ -170,43 +170,88 @@ pub fn split_frame(bytes: &[u8]) -> io::Result<Option<(Kind, &[u8], usize)>> {
         .map(|body| (kind, body, 5 + length)))
 }
 
+/// How much of a message too large to pass on is kept, to tell what it was.
+const HEAD: usize = 256;
+
+/// What [`PipeMessages`] read from the pipe.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PipeMessage<'a> {
+    Whole(&'a [u8]),
+    /// The start of a message larger than a frame carries. The rest is gone.
+    Oversized(&'a [u8]),
+}
+
 /// Splits what a DevTools pipe delivers into its NUL-terminated messages.
 #[derive(Default)]
 pub struct PipeMessages {
     pending: Vec<u8>,
-    /// The message being read outgrew [`MAX_FRAME`]: its bytes are dropped
-    /// up to its terminator.
+    /// The message being read outgrew [`MAX_FRAME`]: `pending` keeps its
+    /// first [`HEAD`] bytes, and the rest is dropped up to its terminator.
     skipping: bool,
 }
 
 impl PipeMessages {
     /// Takes `bytes` read from the pipe and calls `message` with each message
-    /// they complete, in order. A message larger than a frame carries is
-    /// dropped whole, and the next one starts clean.
-    pub fn push(&mut self, mut bytes: &[u8], mut message: impl FnMut(&[u8])) {
+    /// they complete, in order. Of a message larger than a frame carries only
+    /// the start is given, and the next one starts clean.
+    pub fn push(&mut self, mut bytes: &[u8], mut message: impl FnMut(PipeMessage<'_>)) {
         while let Some(end) = bytes.iter().position(|byte| *byte == 0) {
-            if !self.skipping {
-                if self.pending.is_empty() {
-                    message(&bytes[..end]);
+            if self.pending.is_empty() && end < MAX_FRAME {
+                message(PipeMessage::Whole(&bytes[..end]));
+            } else {
+                self.gather(&bytes[..end]);
+                message(if self.skipping {
+                    PipeMessage::Oversized(&self.pending)
                 } else {
-                    self.pending.extend_from_slice(&bytes[..end]);
-                    message(&self.pending);
-                }
+                    PipeMessage::Whole(&self.pending)
+                });
             }
             self.pending.clear();
             self.skipping = false;
             bytes = &bytes[end + 1..];
         }
+        self.gather(bytes);
+    }
+
+    /// Adds `bytes` to the message being read.
+    fn gather(&mut self, bytes: &[u8]) {
         if self.skipping {
             return;
         }
         if self.pending.len() + bytes.len() >= MAX_FRAME {
-            self.pending = Vec::new();
+            // A new buffer, so the large one is freed.
+            self.pending = self
+                .pending
+                .iter()
+                .chain(bytes)
+                .take(HEAD)
+                .copied()
+                .collect();
             self.skipping = true;
         } else {
             self.pending.extend_from_slice(bytes);
         }
     }
+}
+
+/// The error that stands in for an answer too large to pass on, from the
+/// `head` of it, so whoever asked doesn't wait for it forever. `None` if the
+/// message doesn't start with the number of the command it answers, as an
+/// event doesn't.
+pub fn oversized_answer(head: &[u8]) -> Option<String> {
+    let head = head.strip_prefix(br#"{"id":"#)?;
+    let digits = head.iter().position(|byte| !byte.is_ascii_digit())?;
+    let id: i64 = std::str::from_utf8(&head[..digits]).ok()?.parse().ok()?;
+    Some(
+        serde_json::json!({
+            "id": id,
+            "error": {
+                "code": -32000,
+                "message": "The browser's answer is larger than 64 MiB",
+            },
+        })
+        .to_string(),
+    )
 }
 
 #[cfg(test)]
@@ -286,7 +331,10 @@ mod tests {
         let mut messages = PipeMessages::default();
         let mut seen = Vec::new();
         for chunk in [&b"{\"a\""[..], b":1}\0{\"b\":2}\0{\"c", b"\":3}", b"\0"] {
-            messages.push(chunk, |message| seen.push(message.to_vec()));
+            messages.push(chunk, |message| match message {
+                PipeMessage::Whole(message) => seen.push(message.to_vec()),
+                PipeMessage::Oversized(_) => panic!("none is too large"),
+            });
         }
         assert_eq!(
             seen,
@@ -294,13 +342,52 @@ mod tests {
         );
     }
 
+    /// The browser's answer to command 7, whose length is `length`.
+    fn answer_of(length: usize) -> Vec<u8> {
+        let mut answer = br#"{"id":7,"result":{"data":""#.to_vec();
+        answer.resize(length, b'x');
+        answer
+    }
+
     #[test]
-    fn an_oversized_pipe_message_is_dropped_and_the_next_is_whole() {
-        let mut messages = PipeMessages::default();
-        let mut seen = Vec::new();
-        let huge = vec![b'x'; MAX_FRAME];
-        messages.push(&huge, |message| seen.push(message.len()));
-        messages.push(b"tail\0{}\0", |message| seen.push(message.len()));
-        assert_eq!(seen, [2]);
+    fn an_oversized_pipe_message_gives_its_start_and_the_next_is_whole() {
+        let largest = MAX_FRAME - 1;
+        assert!(header(Kind::Cdp, largest).is_ok());
+        // Its terminator arrives on its own, and with the bytes that make it
+        // too large.
+        for first in [MAX_FRAME, largest] {
+            let mut messages = PipeMessages::default();
+            let mut seen = Vec::new();
+            let mut take = |message: PipeMessage<'_>| {
+                seen.push(match message {
+                    PipeMessage::Whole(message) => (message.len(), None),
+                    PipeMessage::Oversized(head) => (head.len(), oversized_answer(head)),
+                });
+            };
+            messages.push(&answer_of(first), &mut take);
+            messages.push(b"tail\0{}\0", &mut take);
+            messages.push(&answer_of(largest), &mut take);
+            messages.push(b"\0", &mut take);
+            let [(HEAD, Some(error)), (2, None), (whole, None)] = seen.as_slice() else {
+                panic!("read {seen:?}");
+            };
+            assert_eq!(*whole, largest);
+            let error: serde_json::Value = serde_json::from_str(error).unwrap();
+            assert_eq!(error["id"], 7);
+            assert!(error["error"]["message"].is_string());
+        }
+    }
+
+    #[test]
+    fn only_an_oversized_answer_is_given_an_error() {
+        assert!(oversized_answer(br#"{"id":12,"result":{"#).is_some());
+        for other in [
+            &br#"{"method":"Network.dataReceived""#[..],
+            br#"{"id":"12""#,
+            br#"{"id":99999999999999999999,"#,
+            b"",
+        ] {
+            assert_eq!(oversized_answer(other), None);
+        }
     }
 }

@@ -243,6 +243,30 @@ fn history_reused_agent_ids_keep_outcomes_and_sidecars_with_their_occurrence() {
 }
 
 #[test]
+fn a_named_agents_transcript_and_stop_are_read_back() {
+    const AGENT: &str = "acritic-oracle-ea02dd179a17ceeb";
+    let mut history = correlation_history(vec![
+        json!({"type":"user","uuid":"root","message":{"content":"Root"}}),
+        json!({"type":"assistant","uuid":"call","parentUuid":"root","message":{"content":[{"type":"tool_use","id":"named-agent","name":"Agent","input":{"name":"critic-oracle","run_in_background":true}}]}}),
+        json!({"type":"user","toolUseResult":{"status":"async_launched","agentId":AGENT},"message":{"content":[{"type":"tool_result","tool_use_id":"named-agent","content":"Launched"}]}}),
+    ]);
+    let directory = tempfile::tempdir().unwrap();
+    std::fs::write(
+        directory.path().join(format!("agent-{AGENT}.meta.json")),
+        json!({"toolUseId":"named-agent","stoppedByUser":true}).to_string(),
+    )
+    .unwrap();
+    std::fs::write(directory.path().join(format!("agent-{AGENT}.jsonl")), format!("{}\n", json!({"type":"assistant","uuid":"answer","sessionId":history.session_id,"agentId":AGENT,"isSidechain":true,"message":{"content":"Child answer"}}))).unwrap();
+    history.subagent_dir = Some(directory.path().into());
+    let children = history.subagent_frames().unwrap();
+    assert_eq!(children.len(), 1);
+    let (parent, _, _, frames, _) = &children[0];
+    assert_eq!((parent.as_str(), frames.len()), ("named-agent", 1));
+    history.settle_stopped();
+    assert_eq!(history.agent_status["named-agent"], ToolStatus::Stopped);
+}
+
+#[test]
 fn history_ambiguous_raw_task_notice_does_not_settle_sibling_agents() {
     let mut history = correlation_history(vec![
         json!({"type":"user","uuid":"root","message":{"content":"Root"}}),

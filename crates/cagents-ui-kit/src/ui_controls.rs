@@ -83,8 +83,9 @@ pub use icon::{
 };
 pub use icon_button::{
     FOCUS_RING_REACH, IconButton, activity_button, control_style, counted, floating_control_style,
-    focus_ring, focus_ring_within, hover_fill, icon_button, pressed_fill, ring_clip,
-    segmented_controls, selected_fill, sunken_control_style, toolbar_actions,
+    focus_ring, focus_ring_within, hover_fill, icon_button, inline_segmented_controls,
+    pressed_fill, ring_clip, segmented_controls, selected_fill, sunken_control_style,
+    toolbar_actions,
 };
 pub use labeled_controls::labeled_controls;
 pub use labelled::labelled;
@@ -103,8 +104,8 @@ pub use popover::{
     Close, FocusStep, InWindow, MenuItem, SCROLLING_FRAME, Steer, choice_mark, dialog_in_window,
     enter_popover, escape_dismisses, focus_and_reveal, focus_from, focus_within, focused_control,
     keep_keyboard, menu_anchor, menu_choice, menu_divider, menu_frame, menu_frame_size, menu_item,
-    menu_rows, overlay_surface, popover, popover_choice, popover_item, popover_menu,
-    popover_scroll, popover_surface, return_focus, reveal_at_top, reveal_near_top,
+    menu_rows, overlay_surface, popover, popover_choice, popover_item, popover_item_unavailable,
+    popover_menu, popover_scroll, popover_surface, return_focus, reveal_at_top, reveal_near_top,
     scrolling_popover, scrolling_popover_surface, scrolling_width, surface_overlay_anchor,
     surface_popover, take_left,
 };
@@ -115,7 +116,7 @@ pub use pull_request_state::{
     reference_state_glyph, reference_state_words, review_label, review_look, uncommitted_glyph,
     uncommitted_label,
 };
-pub use reserved::{reserved, reserving};
+pub use reserved::{reserved, reserving, reserving_width};
 pub use responsive::responsive;
 pub use segmented::{
     Segment, segment_button_style, segmented_compact, segmented_full_width, segmented_tabs,

@@ -30,7 +30,8 @@ const ROW_HEIGHT: f32 = 48.0;
 /// How many rows the strip shows before it scrolls.
 const VISIBLE_ROWS: f32 = 3.0;
 
-/// The most rows of downloads that ended the window keeps; older ones go.
+/// The most rows of downloads that ended the window keeps; older ones go,
+/// except those with a file still to be saved.
 const ENDED_ROWS: usize = 8;
 
 /// The width of a download's progress bar.
@@ -111,6 +112,12 @@ impl Stage {
             Self::Asking { .. } | Self::Reserving { .. } | Self::Receiving { .. } | Self::Saving
         )
     }
+
+    /// Whether its row may go by itself. An unsaved file's row holds the
+    /// only copy, which stays until it is saved or dismissed.
+    fn forgettable(&self) -> bool {
+        !self.under_way() && !matches!(self, Self::Unsaved(..))
+    }
 }
 
 /// Why a finished download isn't in Downloads, with the file when it is
@@ -156,11 +163,11 @@ impl Downloads {
         let ended = self
             .0
             .iter()
-            .filter(|download| !download.stage.under_way())
+            .filter(|download| download.stage.forgettable())
             .count();
         let mut excess = ended.saturating_sub(ENDED_ROWS);
         self.0.retain(|download| {
-            let forget = excess > 0 && !download.stage.under_way();
+            let forget = excess > 0 && download.stage.forgettable();
             excess -= usize::from(forget);
             !forget
         });
@@ -1057,6 +1064,49 @@ mod tests {
         assert_eq!(rows.len(), ENDED_ROWS + 1);
         assert_eq!(rows[0].id, DownloadId::fixture(103), "the oldest went");
         assert!(rows.iter().any(|row| row.id == waiting));
+    }
+
+    #[tokio::test]
+    async fn a_file_not_saved_yet_outlasts_later_downloads() {
+        let root = tempfile::tempdir().unwrap();
+        let (mut app, _card) = app_with_browser();
+        let unsaved = DownloadId::fixture(1);
+        drop(started(&mut app, unsaved, false));
+        let path = accepted(&mut app, unsaved, root.path());
+        std::fs::write(&path, b"zip").unwrap();
+        let Stage::Receiving {
+            reserved: Some(reserved),
+            ..
+        } = stage(&mut app, unsaved)
+        else {
+            panic!("receiving");
+        };
+        let file = reserved.clone().received(&path, 3).unwrap();
+        drop(app.browser_download_updated(
+            unsaved,
+            DownloadUpdate::Finished {
+                path: path.clone(),
+                bytes: 3,
+            },
+        ));
+        drop(app.update_browser_download(Action::Saved(
+            unsaved,
+            Err((Some(file), "The disk is full.".into())),
+        )));
+
+        for number in 0..ENDED_ROWS as u64 + 1 {
+            let id = DownloadId::fixture(100 + number);
+            drop(started(&mut app, id, false));
+            drop(app.browser_download_updated(
+                id,
+                DownloadUpdate::Failed {
+                    reason: "The connection failed.".into(),
+                },
+            ));
+        }
+        assert!(matches!(stage(&mut app, unsaved), Stage::Unsaved(..)));
+        assert_eq!(std::fs::read(&path).unwrap(), b"zip");
+        assert_eq!(downloads(&mut app).0.len(), ENDED_ROWS + 1);
     }
 
     #[tokio::test]

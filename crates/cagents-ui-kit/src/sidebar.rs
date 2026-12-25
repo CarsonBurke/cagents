@@ -121,14 +121,14 @@ pub use worktree_panel::{
     resolve_group_command, summarized_git_inspector_panel_for, worktree_sidebar,
     worktree_sidebar_with_body, worktree_sidebar_with_footer,
 };
+use worktree_panel::{
+    PanelView, compose_commit_message, fill_commit_draft_entry, grouped_count, tab_count_label,
+};
 #[cfg(test)]
 use worktree_panel::{
-    PanelView, change_row_mark, change_row_page, file_row_page, group_commands, history_notice,
+    change_row_mark, change_row_page, file_row_page, group_commands, history_notice,
     history_section, push_label, row_commands, source_control_header, source_control_header_parts,
     tree_git_mark, upload_control, visible_change_rows, visible_file_rows,
-};
-use worktree_panel::{
-    compose_commit_message, fill_commit_draft_entry, grouped_count, tab_count_label,
 };
 pub(crate) use worktree_panel::{is_folded, toggle_folded};
 
@@ -3126,8 +3126,10 @@ pub enum MutationKind {
     Stage,
     Unstage,
     Discard,
-    /// Undoing a discard.
+    /// Undoing a discard, or the choice of a conflict's side.
     RestoreDiscarded,
+    /// Keeping one side of a conflicted file.
+    ResolveConflict,
     Commit,
     Push,
     /// Reading what the remote holds, without changing the branch.
@@ -3155,6 +3157,7 @@ impl MutationKind {
             Self::Unstage => "Unstaging…",
             Self::Discard => "Discarding…",
             Self::RestoreDiscarded => "Restoring…",
+            Self::ResolveConflict => "Resolving…",
             Self::Commit => "Committing…",
             Self::Push => "Pushing…",
             Self::Fetch => "Fetching…",
@@ -3183,7 +3186,11 @@ impl MutationKind {
     pub fn rewrites_files(self) -> bool {
         matches!(
             self,
-            Self::Discard | Self::RestoreDiscarded | Self::Stash | Self::RestoreStash
+            Self::Discard
+                | Self::RestoreDiscarded
+                | Self::ResolveConflict
+                | Self::Stash
+                | Self::RestoreStash
         )
     }
 
@@ -4224,6 +4231,8 @@ pub struct SidebarState {
     /// The background service keeps the wait, so it outlasts the process that
     /// met the limit.
     usage_waits: BTreeSet<CardId>,
+    /// Cards whose agent was asked to stop the turn it works on.
+    stopping: BTreeSet<CardId>,
     agent_activity: BTreeMap<CardId, PaneActivity>,
     decisions: DecisionSummary,
     /// Whether the pointer is over the list, as the list last heard. Outside

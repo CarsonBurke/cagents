@@ -42,7 +42,7 @@ struct Entry {
 }
 
 /// The most one listing of a repository's files may take.
-const LISTING_LIMIT: usize = 64 * 1024 * 1024;
+pub(crate) const LISTING_LIMIT: usize = 64 * 1024 * 1024;
 
 /// How often a drop is tried while others change the list.
 const DROPS: usize = 3;
@@ -126,7 +126,7 @@ fn submodules(listed: &[u8]) -> impl Iterator<Item = RepoPath> {
 }
 
 /// The submodules in what `ls-files --stage -z` or `ls-tree -z` lists.
-fn listed_submodules(listed: &[u8]) -> impl Iterator<Item = RepoPath> {
+pub(crate) fn listed_submodules(listed: &[u8]) -> impl Iterator<Item = RepoPath> {
     listed
         .split(|byte| *byte == 0)
         .filter_map(|entry| entry.strip_prefix(b"160000 "))
@@ -136,7 +136,7 @@ fn listed_submodules(listed: &[u8]) -> impl Iterator<Item = RepoPath> {
         })
 }
 
-fn repository_in_the_way(doing: &str, repository: impl fmt::Display) -> String {
+pub(crate) fn repository_in_the_way(doing: &str, repository: impl fmt::Display) -> String {
     format!("{doing} could delete {repository}, a Git repository of its own. Move it away first.")
 }
 
@@ -895,27 +895,34 @@ impl<'a, E: ProcessExecutor> Stashes<'a, E> {
 
         // Whether they clash is for the person to sort out while each is
         // still whole.
-        let differing_here = |only: &[&str]| {
-            let mut arguments = vec![
-                "diff",
-                "--no-ext-diff",
-                "--no-textconv",
+        // `diff` won't do: without refreshing the index it also names files
+        // that were written again with what they had, and with that it leaves
+        // out what only a clean filter removes, which Git would overwrite.
+        let status = self.read(
+            &[
+                "status",
+                "--porcelain=v1",
                 "--no-renames",
-                "--name-only",
+                "--untracked-files=no",
+                "--ignore-submodules=none",
                 "-z",
-            ];
-            arguments.extend(only);
-            arguments.push("HEAD");
-            self.read(&arguments, cancellation)
+            ],
+            cancellation,
+        )?;
+        // Each says first whether the index differs, then whether the file
+        // does, and with a space that it doesn't.
+        let changed = |column: usize| {
+            status
+                .split(|byte| *byte == 0)
+                .filter(move |entry| entry.get(column).is_some_and(|state| *state != b' '))
+                .filter_map(|entry| RepoPath::from_bytes(entry.get(3..)?).ok())
         };
         // A submodule that is left alone clashes only once it is staged, and
         // so does one that was moved away, which leaves nothing to lose.
-        let unstaged =
-            paths(&differing_here(&["--ignore-submodules=none"])?).collect::<BTreeSet<_>>();
+        let unstaged = changed(1).collect::<BTreeSet<_>>();
         let tree = ["ls-tree", "-z", "--full-tree", "HEAD"];
         let submodules = listed_submodules(&self.listing(&tree, &unstaged, cancellation)?)
             .collect::<HashSet<_>>();
-        let staged = differing_here(&["--cached", "--ignore-submodules=none"])?;
         let mut here = unstaged
             .into_iter()
             .filter(|path| match self.obstacle(path) {
@@ -923,7 +930,7 @@ impl<'a, E: ProcessExecutor> Stashes<'a, E> {
                 Some(Obstacle::File(_)) => true,
                 None => !submodules.contains(path),
             })
-            .chain(paths(&staged));
+            .chain(changed(0));
         let above = changes
             .iter()
             .flat_map(|change| change.as_path().ancestors())

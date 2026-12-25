@@ -497,7 +497,8 @@ impl Cagents {
         // both that older descriptor and a pending local insertion overlay.
         // So does this window's own close: a card it closed stays closed
         // under its identity, whatever a view still lists. Storage holds its
-        // tombstone and would refuse it reopened (#2093, #2444).
+        // tombstone and would refuse it reopened (#2093, #2444). A chat a save
+        // only left out isn't closed here.
         self.index_cards();
         for view in &mut views {
             let closed: Vec<_> = view
@@ -666,7 +667,7 @@ impl Cagents {
         // Held reported titles stay held: publishing them on every view
         // acknowledgment would publish each title again as its own echo.
         let save_timing = measure(Stage::Save);
-        let _ = self.save_projected_workspace(presentation, |app| {
+        let _ = self.save_projected_workspace(presentation, |app, _| {
             let revision =
                 matches!(projection, ViewProjection::All).then(|| app.view_topology_revision());
             if revision.is_some_and(|revision| app.reconciled_publication_still_holds(revision)) {
