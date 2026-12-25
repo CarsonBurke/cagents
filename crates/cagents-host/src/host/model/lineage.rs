@@ -248,6 +248,39 @@ impl Registry {
         lineage_in(&self.db, session)
     }
 
+    /// The lineage of the recorded sessions whose ID starts with `prefix`,
+    /// lowercase hexadecimal digits and hyphens. More than one is an error.
+    pub(in crate::host) fn lineage_with_id_prefix(
+        &self,
+        prefix: &str,
+    ) -> Result<Option<Lineage>, String> {
+        let mut statement = self
+            .db
+            .prepare_cached(
+                "SELECT DISTINCT lineage FROM session_lineages
+                 WHERE session_id >= ?1 AND session_id < ?2 LIMIT 2",
+            )
+            .map_err(|error| error.to_string())?;
+        // Canonical UUIDs contain only ASCII digits, hyphens and a-f.
+        let found = statement
+            .query_map([prefix, &format!("{prefix}g")], |row| {
+                row.get::<_, String>(0)
+            })
+            .map_err(|error| error.to_string())?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| error.to_string())?;
+        match found.as_slice() {
+            [] => Ok(None),
+            [lineage] => lineage
+                .parse()
+                .map(|root| Some(Lineage(root)))
+                .map_err(|_| "Stored session lineage is invalid".to_owned()),
+            _ => Err(format!(
+                "Several earlier sessions match {prefix}; give more of the ID"
+            )),
+        }
+    }
+
     /// The open agents bound to another session of `successor`'s lineage: the
     /// processes a resumed successor may take over once each is proven ended.
     /// A session that started its own lineage has none.
@@ -1175,6 +1208,29 @@ mod tests {
             registry.lineage_succession(Lineage(root)).unwrap(),
             [second, first, root]
         );
+    }
+
+    #[test]
+    fn an_earlier_sessions_id_or_its_start_finds_its_lineage() {
+        let (mut registry, _directory, _request) = fixture();
+        let id = |start: &str| -> TerminalId {
+            format!("{start}-0000-4000-8000-000000000001")
+                .parse()
+                .unwrap()
+        };
+        let root = id("face0000");
+        let (first, second) = (id("fade0001"), id("fade0002"));
+        for (root, session) in [(root, first), (id("0dd00000"), second)] {
+            registry
+                .fresh_agent_authority(&terminal(root, None))
+                .unwrap();
+            drop(registry.succeed(session, root, None, |_| false).unwrap());
+        }
+        let find = |prefix: &str| registry.lineage_with_id_prefix(prefix);
+        assert_eq!(find("fade0001").unwrap(), Some(Lineage(root)));
+        assert_eq!(find(&first.to_string()).unwrap(), Some(Lineage(root)));
+        assert_eq!(find("fade0003").unwrap(), None);
+        assert!(find("fade").unwrap_err().contains("give more of the ID"));
     }
 
     #[test]

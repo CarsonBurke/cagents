@@ -590,7 +590,11 @@ mod tests {
 
         finish_load(&mut state, snapshot);
         assert_eq!(state.files[100].sync, ViewedSync::Unlisted);
-        let list = state.file_list(false, &crate::shortcut_hints::EditorChords::default());
+        let list = state.file_list(
+            false,
+            crate::repository_widget::CommentRoom::Shown,
+            &crate::shortcut_hints::EditorChords::default(),
+        );
         let texts = super::super::tests::element_texts(list);
         let caption = "GitHub doesn’t list 1 file, so it can’t be marked viewed";
         assert!(texts.iter().any(|text| text == caption), "{texts:?}");

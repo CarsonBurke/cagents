@@ -885,8 +885,9 @@ fn disabling_before_dispatch_atomically_cancels_and_releases_unused_agent() {
             params![current.id.to_string(), encode(&current).unwrap()],
         )
         .unwrap();
+    let enabled = enable_fixture(&mut registry, &automation);
     registry
-        .set_automation_enabled(automation.id, 1, None, false, 201)
+        .set_automation_enabled(automation.id, enabled.revision, None, false, 201)
         .unwrap();
     assert!(!registry.claim_agent_dispatch(&accepted, 202).unwrap());
     let pending = registry.pending_automation_attention(100).unwrap();
@@ -1135,8 +1136,9 @@ fn attention_staging_failure_rolls_back_direct_start_failure_and_dispatch_cancel
             .unwrap();
         let accepted = claim.accepted.unwrap();
         if dispatch_cancellation {
+            let enabled = enable_fixture(&mut registry, &automation);
             registry
-                .set_automation_enabled(automation.id, 1, None, false, 201)
+                .set_automation_enabled(automation.id, enabled.revision, None, false, 201)
                 .unwrap();
         }
         let before_model = registry.model().unwrap();
@@ -1530,8 +1532,9 @@ fn disabling_after_dispatch_claim_cannot_cancel_committed_work() {
     let accepted = claim.accepted.unwrap();
     // Manual confirmation authorizes this single run while disabled.
     assert!(registry.claim_agent_dispatch(&accepted, 201).unwrap());
+    let enabled = enable_fixture(&mut registry, &automation);
     registry
-        .set_automation_enabled(automation.id, 1, None, false, 202)
+        .set_automation_enabled(automation.id, enabled.revision, None, false, 202)
         .unwrap();
     assert!(!registry.claim_agent_dispatch(&accepted, 203).unwrap());
     assert_eq!(
@@ -5198,6 +5201,7 @@ include!("history_tests.rs");
 include!("slot_wait_tests.rs");
 include!("placement_tests.rs");
 include!("steward_tests.rs");
+include!("stopped_tests.rs");
 
 /// A page of runs carries a line of what each finished one said, which is
 /// read for the page and not saved with the run.
