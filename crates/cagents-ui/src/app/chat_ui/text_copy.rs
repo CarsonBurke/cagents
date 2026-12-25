@@ -129,7 +129,7 @@ impl Runtime {
                     CopyKey::Row(_, copied) => copied == part.unwrap_or(&CopyPart::Text),
                     #[cfg(test)]
                     CopyKey::Item(_) | CopyKey::Block(..) => key.is(&item.id, part),
-                    CopyKey::Failure(_) => false,
+                    CopyKey::Failure(_) | CopyKey::SideAnswer(_) => false,
                 }
         })
     }
