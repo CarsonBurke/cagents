@@ -51,15 +51,21 @@ jobs:
           printf '%s\n' "$RUNNER_TEMP/$name" >> "$GITHUB_PATH"
 
       # Each step runs even when one before it failed: they answer different questions.
+      # One that hangs fails here, where the job's own limit would cancel the run, which
+      # main's sentinel ignores.
       - name: Files, folders, ports and tools
+        timeout-minutes: 45
         run: scripts/test-macos system "$RUNNER_TEMP/macos"
       - name: Processes
+        timeout-minutes: 45
         if: ${{ !cancelled() }}
         run: scripts/test-macos daemon "$RUNNER_TEMP/macos"
       - name: The interface and the Trash
+        timeout-minutes: 45
         if: ${{ !cancelled() }}
         run: scripts/test-macos ui "$RUNNER_TEMP/macos"
       - name: Open the app
+        timeout-minutes: 30
         if: ${{ !cancelled() }}
         run: scripts/test-macos app "$RUNNER_TEMP/macos"
 

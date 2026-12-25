@@ -79,9 +79,11 @@ const MAX_SEGMENT_IDS: usize = 4096;
 /// The approvals that may be open at once; an agent asking for more is
 /// refused rather than piling them up in front of the reader.
 const MAX_PERMISSIONS: usize = 64;
-/// Bound recoverable input until it reaches the transport, including inline images.
+/// Bound recoverable input until it reaches the transport, including inline
+/// images. A turn takes all of it in one frame, which the runtime bounds at
+/// 32 MiB.
 const MAX_QUEUED: usize = 32;
-const MAX_QUEUED_BYTES: usize = 64 * 1024 * 1024;
+const MAX_QUEUED_BYTES: usize = 31 * 1024 * 1024;
 /// Let the actor retire an unconfirmed start before its command wait expires.
 const FIRST_MODEL_SETTINGS_TIMEOUT: Duration = Duration::from_secs(8);
 
@@ -1044,10 +1046,18 @@ impl Acp {
             || !self.staged_queue.is_empty()
             || self.tracked_compaction.is_some()
             || self.first_model_deadline.is_some()
-            || self
-                .pending
-                .values()
-                .any(|pending| !matches!(pending, Pending::ListTitle { .. }))
+            || self.reply_pending()
+    }
+
+    /// Whether the agent has yet to answer a request that counts. The reply
+    /// to a prompt whose turn has ended may never come: the agent can answer
+    /// only one of a stopped turn's prompts.
+    fn reply_pending(&self) -> bool {
+        self.pending.values().any(|pending| match pending {
+            Pending::ListTitle { .. } => false,
+            Pending::Prompt => self.turn.is_some(),
+            _ => true,
+        })
     }
 
     /// The status that says a mode change waits on the running turn.
@@ -1171,6 +1181,12 @@ impl Acp {
                 )),
             ],
         );
+        // The subagents the process left at work end with it.
+        initial.events.extend(self.subagents.settle(
+            Kind::Cancelled,
+            self.session.as_deref(),
+            true,
+        ));
         fresh.queue_changed(&mut initial);
         Ok(super::ProviderRestart {
             remove: self.permission_arguments.clone(),
@@ -1961,8 +1977,21 @@ impl Acp {
         items: Vec<Item>,
     ) -> Result<Queued, String> {
         let message = self.message(text, attachments, blocks, items);
+        let (count, held) = self.held_for_agent();
+        if count >= MAX_QUEUED || held + message.bytes > MAX_QUEUED_BYTES {
+            self.next_queued -= 1;
+            return Err(format!(
+                "{} has as many messages waiting as it can hold. Send the queued ones first, or remove one.",
+                self.profile.label
+            ));
+        }
+        Ok(message)
+    }
+
+    /// How many messages wait for the agent, and their blocks' size.
+    fn held_for_agent(&self) -> (usize, usize) {
         let listed = self.listed_steers().map(|steered| &steered.message);
-        let (count, held) = self.staged_queue.values().fold(
+        self.staged_queue.values().fold(
             (
                 self.queued.len() + listed.clone().count(),
                 self.queued
@@ -1972,15 +2001,7 @@ impl Acp {
                     .sum::<usize>(),
             ),
             |(count, held), staged| (count + staged.inputs.len(), held + staged.bytes),
-        );
-        if count >= MAX_QUEUED || held + message.bytes > MAX_QUEUED_BYTES {
-            self.next_queued -= 1;
-            return Err(format!(
-                "{} has as many messages waiting as it can hold. Send the queued ones first, or remove one.",
-                self.profile.label
-            ));
-        }
-        Ok(message)
+        )
     }
 
     /// The reader's messages steered into the turn that the agent has yet
@@ -2109,9 +2130,11 @@ impl Acp {
         let cancelling = turn.phase == TurnPhase::Cancelling;
         let blocks_queue = outcome
             .is_err_and(|error| (self.profile.sign_in_required)(error) || no_allowance(error));
-        let refused_steer = request != turn.first_request
-            && outcome.is_err()
-            && (blocks_queue || turn.observed_steer != Some(request));
+        let failed_steer = request != turn.first_request && outcome.is_err();
+        // Work seen while a steer was the only prompt open makes its result
+        // the turn's. It can be the end of the reply before it, so only what
+        // the agent then says of the steer tells whether it was read.
+        let refused_steer = failed_steer && turn.observed_steer != Some(request);
         let has_stop_reason = outcome.is_ok_and(|result| result["stopReason"].is_string());
         let (outcome, notice) = self.turn_outcome(outcome, cancelling);
         // The courier hears of a refusal of its own message, unless it says
@@ -2131,10 +2154,11 @@ impl Acp {
                 fatal: false,
             });
         }
-        // A refused steer never reached the agent. It waits in the queue,
-        // held for the reader unless later work shows the agent takes more.
+        // A refused steer never reached the agent, nor did one it hadn't read
+        // when its account stopped it. It waits in the queue, held for the
+        // reader unless later work shows the agent takes more.
         let label = self.profile.label;
-        let returned = refused_steer
+        let returned = (refused_steer || (failed_steer && blocks_queue))
             && self.unread_steered(
                 |steered| steered.request == request,
                 || crate::chat::runtime::Rejection::Refused(format!("{label} refused the message")),
@@ -2329,7 +2353,9 @@ impl Acp {
         let held = if cancelling {
             !goes_after_stop
         } else {
-            returned
+            // Held through a command, which lets go of nothing.
+            self.queue_held
+                || returned
                 || kind == Kind::Cancelled
                 || turn
                     .queue_blocked_at

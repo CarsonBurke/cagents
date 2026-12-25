@@ -56,6 +56,7 @@ impl Cagents {
             side.push(review.notice(modal_open));
             side.push(review.file_list(
                 modal_open,
+                review.draft_room(&pane.runtime),
                 &crate::shortcut_hints::EditorChords::workspace(&self.settings.keyboard_shortcuts),
             ));
         } else {
@@ -213,6 +214,12 @@ impl Cagents {
                 .into(),
             );
         }
+        if collapsed
+            && let Some(left) =
+                review.left_draft_notice(modal_open, review.draft_room(&pane.runtime))
+        {
+            main.push(left.map(in_review));
+        }
         let main = widget::column::with_children(main)
             .width(Length::Fill)
             .height(Length::Fill)
@@ -351,6 +358,21 @@ impl Cagents {
         pane_retention::wrap_card_chrome_view(id, &props, surface)
     }
 
+    /// Whether `card` is framed as needing the person: its agent waits for
+    /// them or failed, as its row and tab say. Plain news is only their dot.
+    /// The chosen pane does not mark itself; one the pointer only passed over
+    /// was not chosen and keeps its mark.
+    pub(super) fn pane_needs_you(&self, card: CardId, focused: bool) -> bool {
+        (!focused || self.hover_focused(card))
+            && self
+                .sidebar_state
+                .card_attention(card)
+                .state()
+                .is_some_and(|state| {
+                    state.waits_on_user() || state == crate::sidebar::AttentionState::Failed
+                })
+    }
+
     pub(super) fn card_view<'a>(
         &'a self,
         id: CardId,
@@ -358,10 +380,7 @@ impl Cagents {
         show_resize_splitter: bool,
     ) -> Element<'a, Message> {
         let card = self.card_state(id);
-        // The chosen pane does not mark itself; one the pointer only passed
-        // over has not been read and keeps its mark.
-        let attention =
-            self.sidebar_state.has_card_update(id) && (!focused || self.hover_focused(id));
+        let attention = self.pane_needs_you(id, focused);
         let labels = self.card_labels(card.map(|card| &card.kind));
         // `sync_chrome` keeps an entry for every durable card the strip can
         // show; a miss can only be a card that is not durable, which renders
@@ -544,12 +563,7 @@ impl Cagents {
             widget::column::with_children(rows).into()
         });
 
-        // A card that kept model focus under an open dialog would take the
-        // typing aimed at the dialog and write it into a shell, which runs
-        // what it is given. An overlay inspector additionally hides the workspace, so
-        // that shell would not even be on screen.
-        let card_focused =
-            focused && self.refresh_ui.focused && !self.pane_content_inputs_blocked(id);
+        let card_focused = self.pane_takes_keys(id, focused);
         #[cfg(not(target_os = "linux"))]
         let browser_toolbar: Option<Element<'a, Message>> = browser_session.map(|session| {
             let agent_indicator = self.browser_agent_indicator(id, session.id);

@@ -1,5 +1,15 @@
 use super::*;
 
+/// What this computer's background service left word of, when it replaced a
+/// damaged registry.
+fn registry_report() -> Option<crate::damaged_database::Report> {
+    if cfg!(test) || crate::device::selected().is_some() {
+        return None;
+    }
+    let data = crate::instance::project_dirs()?;
+    crate::damaged_database::take_report(&data.data_dir().join("workspace-model.sqlite3"))
+}
+
 impl Cagents {
     pub(super) fn forget_agent_presentation(&mut self, id: crate::model::AgentId) {
         self.chrome_ui.agent_labels.remove(&id);
@@ -562,6 +572,13 @@ impl Cagents {
         update: ModelUpdate,
     ) -> (Task<Message>, Projection) {
         let (task, projection) = self.apply_workspace_model_update_rows(update);
+        let (deleted, deleted_projection) = self.settle_channel_deletions();
+        let task = if deleted.units() == 0 {
+            task
+        } else {
+            Task::batch([task, deleted])
+        };
+        let projection = projection.widen(deleted_projection);
         // Agent panes the update listed, or panes waiting for it to say
         // whose they are.
         let (settled, settled_projection) = self.settle_browser_agents();
@@ -583,6 +600,22 @@ impl Cagents {
             }
         };
         (task, projection.widen(settled_projection))
+    }
+
+    /// Finishes this window's channel deletions that waited for the update
+    /// just applied.
+    fn settle_channel_deletions(&mut self) -> (Task<Message>, Projection) {
+        let settled = self.settled_channel_deletions();
+        if settled.is_empty() {
+            return (Task::none(), Projection::Unchanged);
+        }
+        let mut tasks = Vec::new();
+        self.settle_observed_run(&mut tasks);
+        for id in settled {
+            tasks.push(self.finish_settled_deletion(id));
+        }
+        self.adopt_strip_cards();
+        (Task::batch(tasks), Projection::Full)
     }
 
     pub(super) fn apply_workspace_model_update_rows(
@@ -733,6 +766,15 @@ impl Cagents {
         } = &update
         {
             self.note_channel_retitle_answered(*id);
+        }
+        // Nor does another answer follow for a channel this window deletes.
+        if let ModelUpdate::Committed {
+            receipt,
+            edit: ModelEdit::DeleteChannel { id },
+            ..
+        } = &update
+        {
+            self.note_channel_deletion_accepted(*id, receipt.identity, receipt.sequence);
         }
         let foreign = match &update {
             ModelUpdate::Committed { receipt, .. } => {
@@ -1233,6 +1275,7 @@ impl Cagents {
                     | ModelEdit::RetireUnnamedChannel { home, .. } => {
                         self.finish_channel_reopen(home.channel)
                     }
+                    ModelEdit::DeleteChannel { id } => self.channel_deletion_accepted(id),
                     _ => Task::none(),
                 };
                 let projected = title
@@ -1263,6 +1306,10 @@ impl Cagents {
                     &format!("Could not reopen the channel: {error}. Try reopening again."),
                 );
                 Task::none()
+            }
+            ModelUpdate::DeletionRefused { channel, error } => {
+                tracing::warn!(%channel, %error, "the registry refused to delete a channel");
+                self.channel_deletion_refused(channel, error)
             }
             ModelUpdate::RetitleRefused { channel, error } => {
                 tracing::warn!(%channel, %error, "the registry refused a change of a channel's name");
@@ -1523,6 +1570,12 @@ impl Cagents {
         self.shared_views.registry_unavailable = false;
         self.browser_agents.reconnected();
         let old_seed_refusals = self.join_workspace_model(model.identity);
+        if old_seed_refusals.is_some()
+            && let Some(report) = registry_report()
+        {
+            self.notices
+                .record(super::notices::damaged_registry_notice(&report));
+        }
         if !self.workspace_write_held() {
             // Transient seed failures (such as a connection drop during a
             // daemon swap) should retry automatically once reconnected and
@@ -2823,7 +2876,11 @@ impl Cagents {
         }
         // Includes tombstones: an explicit local close is never undone by an
         // old model read, a reconnect, or another window observing this agent.
-        if let Some(existing) = self.card_state(card_id) {
+        // A chat a save only left out is shown again like one never seen.
+        if let Some(existing) = self
+            .card_state(card_id)
+            .filter(|card| !cagents_window_store::chat_may_return(card))
+        {
             if !existing.existence.is_open() {
                 return None;
             }
@@ -2939,8 +2996,13 @@ impl Cagents {
             existence: Existence::Open,
             kind,
         };
+        let position = self.card_index(card_id);
+        self.return_detached_chat(card_id, &card.kind);
         let durable = Arc::make_mut(&mut self.durable);
-        durable.cards.push(card.clone());
+        match position {
+            Some(position) => durable.cards.replace(position, card.clone()),
+            None => durable.cards.push(card.clone()),
+        }
         let scope_path = match placement {
             Placement::Worktree { path, .. } => path.clone(),
             Placement::Channel(_) => display
@@ -3018,7 +3080,7 @@ impl Cagents {
                 if automation {
                     self.workspace.discard_widget_focus_request(card_id);
                 }
-                self.apply_viewport(update, true, DurableChange::None)
+                self.unasked(|app| app.apply_viewport(update, true, DurableChange::None))
             })
             .unwrap_or_else(|error| {
                 self.report_strip_error(StripAttempt::Restore, Some(card_id), &error);
@@ -3998,8 +4060,9 @@ impl Cagents {
     pub(super) fn publish_model_request(
         &mut self,
         admission: &WorkspaceWriteAdmission,
-        request: ModelRequest,
+        mut request: ModelRequest,
     ) -> bool {
+        request.unsent = self.unsent_change(&request.edit);
         let edit = &request.edit;
         #[cfg(test)]
         super::reconcile_oracle::published();

@@ -434,6 +434,9 @@ mod tests {
                 .unwrap()
         };
         git(&checkout, &["init", "--quiet"]);
+        // Started by the commit, it could remove the record of the worktree
+        // that is added next.
+        git(&checkout, &["config", "maintenance.auto", "false"]);
         git(
             &checkout,
             &["commit", "--quiet", "--allow-empty", "-m", "initial"],
