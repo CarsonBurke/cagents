@@ -10,6 +10,7 @@
 //! decides about.
 
 use std::{
+    ffi::{OsStr, OsString},
     fs::{self, DirBuilder, File, OpenOptions},
     io::{self, Read, Write},
     os::unix::{
@@ -35,6 +36,8 @@ const KEPT_FOR: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 /// process's rather than one about to be locked.
 const SETTLED_AFTER: Duration = Duration::from_secs(60 * 60);
 const LOCK: &str = "lock";
+/// What the name of a copy starts with until all of it is written.
+const UNFINISHED: &str = "unfinished-";
 
 static STORE: OnceLock<Store> = OnceLock::new();
 
@@ -139,7 +142,7 @@ impl Store {
 
     fn find(&self, file: &Path) -> Option<Recovered> {
         let prefix = copy_prefix(file);
-        let (_, copy, base) = self
+        let mut found: Vec<_> = self
             .abandoned()
             .flat_map(|directory| copies(&directory))
             .filter_map(|(written, copy)| {
@@ -152,16 +155,20 @@ impl Store {
                 let base = blake3::Hash::from_hex(base).ok()?;
                 Some((written, copy, base))
             })
-            .max_by(|left, right| (left.0, &left.1).cmp(&(right.0, &right.1)))?;
-        let mut text = String::new();
-        File::open(&copy)
-            .and_then(|file| {
-                file.take(MAX_EDITABLE_FILE_BYTES + 1)
-                    .read_to_string(&mut text)
-            })
-            .inspect_err(|error| tracing::warn!(%error, "could not read an unsaved copy"))
-            .ok()?;
-        (text.len() as u64 <= MAX_EDITABLE_FILE_BYTES).then_some(Recovered { text, base, copy })
+            .collect();
+        found.sort_unstable_by(|left, right| (right.0, &right.1).cmp(&(left.0, &left.1)));
+        // One that can't be read doesn't hide an older one that can.
+        found.into_iter().find_map(|(_, copy, base)| {
+            let mut text = String::new();
+            File::open(&copy)
+                .and_then(|file| {
+                    file.take(MAX_EDITABLE_FILE_BYTES + 1)
+                        .read_to_string(&mut text)
+                })
+                .inspect_err(|error| tracing::warn!(%error, "could not read an unsaved copy"))
+                .ok()?;
+            (text.len() as u64 <= MAX_EDITABLE_FILE_BYTES).then_some(Recovered { text, base, copy })
+        })
     }
 
     /// Removes copies nobody came back for, and the directories left empty.
@@ -170,6 +177,10 @@ impl Store {
         let older = |time: SystemTime, than| now.duration_since(time).is_ok_and(|age| age > than);
         for directory in self.abandoned() {
             let mut kept = false;
+            // Its process ended while writing them, so nothing finishes them.
+            for (_, unfinished) in entries(&directory).filter(|(name, _)| is_unfinished(name)) {
+                remove(&unfinished);
+            }
             for (written, copy) in copies(&directory) {
                 if older(written, KEPT_FOR) {
                     remove(&copy);
@@ -190,16 +201,26 @@ impl Store {
 
 /// The finished copies in one process's directory, with when each was made.
 fn copies(directory: &Path) -> Vec<(SystemTime, PathBuf)> {
+    entries(directory)
+        .filter(|(name, _)| name != LOCK && !is_unfinished(name))
+        .filter_map(|(_, path)| {
+            let written = fs::symlink_metadata(&path).ok()?.modified().ok()?;
+            Some((written, path))
+        })
+        .collect()
+}
+
+/// The names and paths of what is in one process's directory.
+fn entries(directory: &Path) -> impl Iterator<Item = (OsString, PathBuf)> + use<> {
     fs::read_dir(directory)
         .into_iter()
         .flatten()
         .flatten()
-        .filter(|entry| entry.file_name() != LOCK)
-        .filter_map(|entry| {
-            let written = entry.metadata().ok()?.modified().ok()?;
-            Some((written, entry.path()))
-        })
-        .collect()
+        .map(|entry| (entry.file_name(), entry.path()))
+}
+
+fn is_unfinished(name: &OsStr) -> bool {
+    name.as_bytes().starts_with(UNFINISHED.as_bytes())
 }
 
 /// What the names of every copy of `file` start with. The version of the file
@@ -386,17 +407,23 @@ fn write_next(store: &Store, shared: &Mutex<Copy>) -> Turn {
         };
         (asked, text, copy.cleared)
     };
-    // Written beside the last copy, which stays whole until this one is.
+    // Written beside the last copy, which is only removed once this one is
+    // whole and has its name: a crash at any point leaves one of them.
     let written = store.session().and_then(|directory| {
+        let id = uuid::Uuid::new_v4();
+        let unfinished = directory.join(format!("{UNFINISHED}{id}"));
         let path = directory.join(format!(
-            "{}{}-{}",
+            "{}{}-{id}",
             copy_prefix(&asked.file),
             asked.base.to_hex(),
-            uuid::Uuid::new_v4()
         ));
-        let mut file = private_file(&path)?;
+        let mut file = private_file(&unfinished)?;
         file.write_all(text.text().as_bytes())
             .and_then(|()| file.sync_all())
+            .and_then(|()| fs::rename(&unfinished, &path))
+            .inspect_err(|_| remove(&unfinished))?;
+        File::open(&directory)
+            .and_then(|directory| directory.sync_all())
             .inspect_err(|_| remove(&path))?;
         Ok(path)
     });
@@ -499,6 +526,40 @@ mod tests {
         assert_eq!(last.text, "second, and more");
         recovered.clear();
         assert_eq!(store(root.path()).find(file), None);
+    }
+
+    /// Whatever a crash cut off, the last whole copy is what comes back.
+    #[test]
+    fn a_copy_cut_off_by_a_crash_hides_no_whole_one() {
+        let root = tempfile::tempdir().unwrap();
+        let (before, after) = (store(root.path()), store(root.path()));
+        let file = Path::new("/project/notes.txt");
+        keep(&UnsavedCopy::default(), before, file, 1, "all of it");
+        end(before);
+        let whole = after.find(file).unwrap();
+
+        let unfinished = whole.copy.with_file_name(format!("{UNFINISHED}1"));
+        fs::write(&unfinished, "all o").unwrap();
+        assert_eq!(after.find(file).as_ref(), Some(&whole));
+
+        // Newer and under its own name, but cut inside a letter.
+        let broken = whole.copy.with_file_name(format!(
+            "{}{}-1",
+            copy_prefix(file),
+            version("base").to_hex()
+        ));
+        fs::write(&broken, [0xc3]).unwrap();
+        File::options()
+            .write(true)
+            .open(&broken)
+            .unwrap()
+            .set_modified(SystemTime::now() + Duration::from_secs(60))
+            .unwrap();
+        assert_eq!(after.find(file).as_ref(), Some(&whole));
+
+        after.prune();
+        assert!(!unfinished.exists(), "nobody finishes it");
+        assert_eq!(after.find(file).as_ref(), Some(&whole));
     }
 
     #[test]
