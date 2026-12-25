@@ -109,6 +109,52 @@ fn follow(news: &async_channel::Sender<Status>) {
     }
 }
 
+/// Sends a press to the service on this computer, checking the next service's
+/// status if the old one disconnected while giving way to a concurrent press.
+async fn ask_press(request: StartUpdateRequest) -> Result<Option<Answer>, String> {
+    tokio::task::spawn_blocking(move || {
+        let mut service = notification_ui::connect_here()?;
+        match service.start_update(request.clone()) {
+            Ok(answer) => Ok(answer),
+            Err(error) if error.is_daemon_changing() => {
+                let version = request.version.as_deref();
+                let deadline = Instant::now() + Duration::from_secs(10);
+                loop {
+                    if let Ok(mut next) = notification_ui::connect_here()
+                        && let Ok(Some(status)) = next.update_status(Question::default())
+                    {
+                        if press_reached(&status, version, request.back) {
+                            return Ok(Some(Answer::Newest));
+                        }
+                        if let Some(updating) = status.here.updating {
+                            return Ok(Some(Answer::Switching(updating)));
+                        }
+                    }
+                    if Instant::now() >= deadline {
+                        return Err(error.to_string());
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+            }
+            Err(error) => Err(error.to_string()),
+        }
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+fn press_reached(status: &Status, version: Option<&str>, back: bool) -> bool {
+    let Some(version) = version else {
+        return false;
+    };
+    status.here.running == version || (!back && precedes(version, &status.here.running))
+}
+
+fn press_underway_or_reached(status: &Status, pressed: &Button) -> bool {
+    let back = matches!(pressed, Button::GoingBack { .. });
+    status.here.updating.is_some() || press_reached(status, Some(pressed.version()), back)
+}
+
 /// Sends the service on this computer one request.
 async fn ask<T: Send + 'static>(
     request: impl FnOnce(&mut ControlClient) -> Result<T, crate::control::ControlError> + Send + 'static,
@@ -246,7 +292,7 @@ impl Cagents {
                 version: Some(pressed.version().to_owned()),
                 back: matches!(pressed, Button::GoingBack { .. }),
             };
-            let answer = ask(move |service| service.start_update(request)).await;
+            let answer = ask_press(request).await;
             Message::UpdateUi(Action::Answered { pressed, answer })
         })
     }
@@ -262,7 +308,16 @@ impl Cagents {
         face.measure();
         let reason = match answer {
             Ok(Some(Answer::Started(_) | Answer::Switching(_) | Answer::Newest)) => None,
-            Ok(Some(Answer::Failed(reason))) | Err(reason) => Some(reason),
+            Ok(Some(Answer::Failed(reason))) => Some(reason),
+            Err(_)
+                if face
+                    .status
+                    .as_ref()
+                    .is_some_and(|status| press_underway_or_reached(status, pressed)) =>
+            {
+                None
+            }
+            Err(reason) => Some(reason),
             Ok(None) => Some("The background service is an older version.".to_owned()),
         };
         if let Some(reason) = reason {
