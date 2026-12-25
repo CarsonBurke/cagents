@@ -441,6 +441,7 @@ fn a_stalled_helper_admission_returns_within_the_courier_wait() {
             "into the turn".into(),
             crate::chat::runtime::CourierEntry::Steer,
             None,
+            Vec::new(),
             wait,
         )
         .unwrap();
@@ -470,6 +471,7 @@ fn a_helper_that_refuses_admission_within_the_wait_refuses_the_courier() {
             "into the turn".into(),
             crate::chat::runtime::CourierEntry::Steer,
             None,
+            Vec::new(),
             Duration::from_secs(2),
         )
         .err();

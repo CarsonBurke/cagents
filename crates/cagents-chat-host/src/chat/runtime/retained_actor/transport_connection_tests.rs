@@ -196,6 +196,16 @@ fn reads_finish_while_the_serve_loop_and_store_writer_are_held() {
             request_id: 7,
             after: None,
         };
+        // A reader's own window is built from the store without the serve loop.
+        let (scope, own): (chat::own_window::Scope, crate::terminal_ipc::ServerResponse) = serving
+            .query(
+                "own_window",
+                json!([tests::own_window(id, 256)]),
+                Instant::now() + TIMEOUT,
+            )
+            .unwrap();
+        assert!(matches!(scope, chat::own_window::Scope::Own { .. }));
+        assert_eq!(presentation_metadata(&own).unwrap().items, snapshot.items);
         let mut write_store = actor.0.store.lock().unwrap();
         let before_refresh = changed.load(Ordering::Acquire);
         let budget = Duration::from_secs(2);

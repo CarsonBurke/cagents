@@ -91,6 +91,7 @@ fn state() -> ConversationState {
         error: Some("Usage limit reached".into()),
         read_only: Some("Saved history".into()),
         has_earlier: true,
+        has_later: false,
         loading_earlier: false,
         model: Some("opus".into()),
         requests: vec![PendingRequest {
@@ -216,7 +217,23 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
         ),
         (
             "conversation.watch",
-            request(7, Call::WatchConversation { session: session() }),
+            request(
+                7,
+                Call::WatchConversation {
+                    session: session(),
+                    returning: None,
+                },
+            ),
+        ),
+        (
+            "conversation.watch returning",
+            request(
+                7,
+                Call::WatchConversation {
+                    session: session(),
+                    returning: Some(true),
+                },
+            ),
         ),
         (
             "conversation.unwatch",
@@ -247,6 +264,26 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
         (
             "conversation.load_earlier",
             request(9, Call::LoadEarlier { session: session() }),
+        ),
+        (
+            "conversation.latest",
+            request(
+                9,
+                Call::ShowLatest {
+                    session: session(),
+                    following: None,
+                },
+            ),
+        ),
+        (
+            "conversation.latest following",
+            request(
+                9,
+                Call::ShowLatest {
+                    session: session(),
+                    following: Some(true),
+                },
+            ),
         ),
         (
             "conversation.send",
@@ -1568,6 +1605,22 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                 state: ConversationState {
                     activity: Activity::Working,
                     standing: Some(Standing::Stopping),
+                    ..state()
+                },
+                order: None,
+                items: Vec::new(),
+                appends: Vec::new(),
+            }))),
+        ),
+        (
+            "event conversation has later",
+            event(Event::Conversation(Box::new(ConversationUpdate {
+                catalog: None,
+                session: session(),
+                reset: false,
+                read_checkpoint: None,
+                state: ConversationState {
+                    has_later: true,
                     ..state()
                 },
                 order: None,
