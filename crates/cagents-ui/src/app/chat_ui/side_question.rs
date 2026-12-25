@@ -470,6 +470,8 @@ impl Runtime {
                     )
                     .map(move |uri| action(Action::OpenSharedUrl(target, uri.as_str().into()))),
                 )
+                // A link at its edge keeps all of its outline.
+                .overhang(design::BORDER_WIDTH)
                 .width(Length::Fill),
             )
             .max_height(ANSWER_HEIGHT)

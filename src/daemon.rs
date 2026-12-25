@@ -16,6 +16,8 @@ pub use crate::pinned_process::{PeerCredentials, peer_credentials};
 #[cfg(any(feature = "host", feature = "ui"))]
 pub mod codex_temp;
 pub mod holder_registry;
+#[cfg(feature = "host")]
+pub mod hosted_work;
 pub mod hosting;
 pub mod lease_handoff;
 #[cfg(feature = "host")]

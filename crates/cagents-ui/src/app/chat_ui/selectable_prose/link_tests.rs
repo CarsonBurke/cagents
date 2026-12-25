@@ -5,7 +5,7 @@ use super::super::tests::{chat_runtime, live_app_for};
 use super::*;
 use iced::advanced::clipboard;
 use iced::advanced::renderer::Headless;
-use iced::advanced::widget::Operation;
+use iced::advanced::widget::{Operation, operation};
 use iced::runtime::{UserInterface, user_interface::Cache};
 use iced_accessibility::accesskit::{self, Role};
 use keyboard::key::{Code, Named};
@@ -226,7 +226,7 @@ impl Page {
             ui.operate(
                 renderer,
                 &mut Texts(|state: &mut State| {
-                    links.extend(state.stops.iter().map(|stop| stop.uri.clone()));
+                    links.extend(state.stops.iter().map(|stop| stop.link.clone()));
                 }),
             );
             links

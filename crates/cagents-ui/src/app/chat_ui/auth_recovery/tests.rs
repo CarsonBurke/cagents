@@ -192,6 +192,13 @@ fn the_message_is_sent_again_with_one_press_after_signing_in() {
         .unwrap()
         .replace_draft(text_editor::Content::new());
 
+    // So is a file that still waits for its device.
+    app.leave_attachment_unsent(card);
+    assert!(!offers_to_send_again(&app, card));
+    drop(app.handle_chat_ui(Action::SendUnanswered(target)));
+    assert_eq!(chat_runtime(&app, card).commands.outgoing().count(), 0);
+    drop(app.handle_chat_ui(Action::DiscardUnsentAttachments(target)));
+
     drop(app.handle_chat_ui(Action::SendUnanswered(target)));
     let runtime = chat_runtime(&app, card);
     let sent: Vec<_> = runtime
@@ -202,6 +209,19 @@ fn the_message_is_sent_again_with_one_press_after_signing_in() {
     assert_eq!(sent, ["Tidy the notes"], "{:?}", runtime.composer_note());
     assert!(runtime.composer_is_untouched());
     assert_eq!(runtime.unanswered(), None);
+}
+
+/// Signing in puts the keyboard on Send again, so this is where Enter leads.
+#[test]
+fn a_key_that_sends_it_again_leaves_the_keyboard_in_the_message_box() {
+    let (mut app, card, target, handle, id) = expired();
+    read(&mut app, &id, UsageStatus::Ok);
+    check_answered(&mut app, card, target, Ok(()));
+    publish(&mut app, target, &handle, |snapshot| snapshot.error = None);
+    let sent = app.handle_chat_ui(Action::SendUnanswered(target));
+    assert!(chat_runtime(&app, card).composer_keys_rest());
+    let composer = card_control_id(card, "chat-composer");
+    assert!(crate::app::tests::task_focuses(sent, &composer).0);
 }
 
 #[test]

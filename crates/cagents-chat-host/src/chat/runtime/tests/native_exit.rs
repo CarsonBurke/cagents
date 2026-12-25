@@ -31,7 +31,9 @@ connection.sendall(
 )
 said = b'{"text":"hello"}'
 connection.sendall(bytes([0x81, len(said)]) + said)
-connection.recv(4096)
+# One that ends at once leaves what it said to be read after it is gone.
+if sys.argv[2] != "unheard":
+    connection.recv(4096)
 print("\x1b[31mError:\x1b[0m the store is damaged", file=sys.stderr)
 print("refused x-api-key: abc123", file=sys.stderr, flush=True)
 if sys.argv[2] == "killed":
@@ -136,6 +138,10 @@ fn a_chat_says_how_its_server_ended_and_what_it_printed_last() {
         serve("killed"),
     ));
     assert_eq!(summary, "Codex was force-stopped");
+
+    let snapshot = ended(directory.path(), "/usr/bin/python3", serve("unheard"));
+    said(&snapshot);
+    assert_eq!(snapshot.items.len(), 1, "what it said last is lost");
 
     // One that never got as far as listening.
     let (summary, error) = said(&ended(directory.path(), "/bin/sh", |_| {

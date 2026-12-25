@@ -8,6 +8,7 @@ use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 use thiserror::Error;
 
 use std::borrow::Cow;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// A graphics compositor that can draw to windows.
 pub trait Compositor: Sized {
@@ -126,6 +127,19 @@ pub trait Default {
     type Compositor: Compositor<Renderer = Self>;
 }
 
+static LOSS_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+/// Has the next frame any window presents find its graphics device destroyed,
+/// to try out what follows. May be called from a signal handler.
+pub fn request_device_loss() {
+    LOSS_REQUESTED.store(true, Ordering::Relaxed);
+}
+
+/// Whether a loss was requested since the last call.
+pub fn take_requested_device_loss() -> bool {
+    LOSS_REQUESTED.swap(false, Ordering::Relaxed)
+}
+
 /// Result of an unsuccessful call to [`Compositor::present`].
 #[derive(Clone, PartialEq, Eq, Debug, Error)]
 pub enum SurfaceError {
@@ -143,6 +157,10 @@ pub enum SurfaceError {
     /// There is no more memory left to allocate a new frame.
     #[error("There is no more memory left to allocate a new frame")]
     OutOfMemory,
+    /// The graphics device no longer works. The compositor, and every surface
+    /// and renderer it created, must be replaced.
+    #[error("The graphics device was lost")]
+    DeviceLost,
     /// Acquiring a texture failed with a generic error.
     #[error("Acquiring a texture failed with a generic error")]
     Other,
