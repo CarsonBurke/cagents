@@ -836,6 +836,55 @@ fn a_worktree_being_deleted_is_not_to_be_unlocked_for_its_branch() {
         "{refusal}"
     );
     assert!(!refusal.contains("git worktree"), "{refusal}");
+    // Nor for its place.
+    let refusal = fixture.refusal("bar", &missing);
+    assert!(!refusal.contains("git worktree"), "{refusal}");
+    assert!(refusal.contains("choose Delete worktree…"), "{refusal}");
+}
+
+/// Nothing ever ends a lock that somebody gave a reason like cagents' own.
+#[test]
+fn a_persons_own_lock_that_names_cagents_can_be_taken_off() {
+    let mut fixture = Fixture::new();
+    let (missing, _) = missing_worktree(&mut fixture, |_, _| {});
+    let destination = missing.with_file_name("elsewhere");
+    fixture.git(&[
+        "worktree",
+        "lock",
+        "--reason",
+        "cagents is deleting this worktree too often",
+        missing.to_str().unwrap(),
+    ]);
+    let refusal = fixture.refusal("foo", &destination);
+    let unlock = refusal.split('`').nth(1).unwrap();
+    assert!(unlock.starts_with("git worktree unlock "), "{refusal}");
+    fixture.shell(unlock);
+    let refusal = fixture.refusal("foo", &destination);
+    assert!(refusal.contains("already checked out"), "{refusal}");
+}
+
+/// A long list of commands would each need a name.
+#[test]
+fn several_commits_of_a_missing_worktree_are_kept_by_one_command() {
+    let mut fixture = Fixture::new();
+    let mut left = Vec::new();
+    let (missing, _) = missing_worktree(&mut fixture, |fixture, worktree| {
+        for name in ["one", "two", "three", "four", "five"] {
+            fixture.git(&["-C", worktree, "checkout", "--detach", "foo"]);
+            fixture.git(&["-C", worktree, "commit", "--allow-empty", "-m", name]);
+            left.push(fixture.git(&["-C", worktree, "rev-parse", "HEAD"]));
+        }
+        fixture.git(&["-C", worktree, "checkout", "foo"]);
+    });
+    let destination = missing.with_file_name("elsewhere");
+    let refusal = fixture.refusal("foo", &destination);
+    assert_eq!(refusal.matches("git branch NAME ").count(), 1, "{refusal}");
+    fixture.shell(&advised(&refusal, "git branch NAME ").replace("NAME", "kept"));
+    for commit in &left {
+        fixture.git(&["merge-base", "--is-ancestor", commit, "kept"]);
+    }
+    let refusal = fixture.refusal("foo", &destination);
+    assert!(refusal.contains("already checked out"), "{refusal}");
 }
 
 /// The record is looked at again right before Git drops it, by a retry too,

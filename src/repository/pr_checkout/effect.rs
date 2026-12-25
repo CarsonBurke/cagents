@@ -409,6 +409,11 @@ fn transaction<E: ProcessExecutor>(
             include_bytes!("check_new_paths.sh"),
         )
         .map_err(|error| error.to_string())?;
+        fs::write(
+            private.join("check-retyped-paths"),
+            include_bytes!("check_retyped_paths.sh"),
+        )
+        .map_err(|error| error.to_string())?;
     }
     fs::write(private.join("config-expected"), &plan.config).map_err(|error| error.to_string())?;
     if probe && private.join("probe").exists() {

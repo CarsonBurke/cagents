@@ -248,19 +248,19 @@ fn invalid_value(detail: &str, typed: &str, noun: &str) -> String {
 /// `refusal` to replace a missing worktree's record without its advice to
 /// make the worktree elsewhere: a chat goes on only in the folder it ran in.
 fn without_elsewhere(refusal: &str) -> String {
-    let Some((before, rest)) = refusal
-        .split_once("To leave it as it is, ")
-        .and_then(|(before, advice)| Some((before, advice.split_once(". ")?.1)))
-    else {
+    let Some((before, advice)) = refusal.split_once("To leave it as it is, ") else {
         return refusal.to_owned();
     };
-    format!("{before}{rest}")
+    // It ends the refusal unless something follows.
+    let rest = advice.split_once(". ").map_or("", |(_, rest)| rest);
+    format!("{before}{rest}").trim_end().to_owned()
 }
 
-/// A message ending as a sentence does.
+/// A message ending as a sentence does. The last of several lines is a command
+/// to run, which a full stop would change.
 pub(super) fn punctuated(message: &str) -> String {
     let mut message = message.trim().to_owned();
-    if !message.is_empty() && !message.ends_with(['.', '!', '?']) {
+    if !message.is_empty() && !message.contains('\n') && !message.ends_with(['.', '!', '?']) {
         message.push('.');
     }
     message
@@ -3494,6 +3494,13 @@ mod tests {
 
         let _ = app.update(Message::Sidebar(SidebarAction::EditWorktreeOperation(id)));
         assert_eq!(dialog(&app).repository, checkout);
+    }
+
+    #[test]
+    fn a_command_that_ends_a_refusal_is_shown_as_it_is_to_be_run() {
+        let refusal = Refusal::Other("Run this, then try again:\ntouch /mnt/disk".into());
+        let shown = WorktreeInputError::from_resolution(&refusal, &WorktreeDraft::branch("main"));
+        assert_eq!(shown.message.lines().last(), Some("touch /mnt/disk"));
     }
 
     #[test]

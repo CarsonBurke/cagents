@@ -2255,7 +2255,15 @@ pub struct FileSaveFailure {
 /// file. A later edit requires a revision from a daemon that can fence saves.
 #[cfg(feature = "ui")]
 pub fn request_editor_read(root: PathBuf, path: PathBuf) -> Result<editor::Loaded, String> {
-    let mut client = editor_client()?;
+    editor_read_on(&mut editor_client()?, root, path)
+}
+
+#[cfg(feature = "ui")]
+fn editor_read_on(
+    client: &mut crate::control::ControlClient,
+    root: PathBuf,
+    path: PathBuf,
+) -> Result<editor::Loaded, String> {
     let reply = client
         .device_editor_operation(editor::Request::Read {
             root: root.clone(),
@@ -2286,8 +2294,22 @@ pub fn request_observed(
     root: &std::path::Path,
     path: &std::path::Path,
 ) -> Result<copy_edits::Observed, copy_edits::ReadOnly> {
+    request_observed_unless(root, path, &crate::process::CancellationToken::new())
+}
+
+/// [`request_observed`] that `cancel` ends, however long the device needs to
+/// read the file.
+#[cfg(feature = "ui")]
+pub fn request_observed_unless(
+    root: &std::path::Path,
+    path: &std::path::Path,
+    cancel: &crate::process::CancellationToken,
+) -> Result<copy_edits::Observed, copy_edits::ReadOnly> {
     use copy_edits::{Content, Observed, ReadOnly};
-    let unread = match request_editor_read(root.to_owned(), path.to_owned()) {
+    let read = connect_unless(cancel, reader_message).and_then(|(mut client, _hang_up)| {
+        editor_read_on(&mut client, root.to_owned(), path.to_owned())
+    });
+    let unread = match read {
         Ok(loaded) => return Ok(loaded.into()),
         Err(unread) if ReadRefusal::recognize(&unread).is_none() => {
             return Err(ReadOnly::Unreadable(unread));
@@ -2295,7 +2317,7 @@ pub fn request_observed(
         Err(unread) => unread,
     };
     tracing::debug!(%unread, "looking at a device file its editor doesn't read");
-    match file_replace::request_look(root.to_owned(), path.to_owned()) {
+    match file_replace::request_look(root.to_owned(), path.to_owned(), cancel) {
         Ok(looked) => Ok(Observed {
             content: Content::File(looked.sha256),
             revision: Some(looked.revision),
@@ -2408,6 +2430,36 @@ fn editor_save_failure(error: crate::control::ControlError) -> FileSaveFailure {
         message: reader_message(error),
         outcome_unknown,
     }
+}
+
+/// An authenticated connection to the selected daemon that closes when
+/// `cancel` is cancelled, for as long as the waker is held. A device is given
+/// up while it is still being reached; starting this computer's own daemon
+/// isn't cut short.
+#[cfg(feature = "ui")]
+fn connect_unless<'token, E: From<String>>(
+    cancel: &'token crate::process::CancellationToken,
+    mut describe: impl FnMut(crate::control::ControlError) -> E,
+) -> Result<
+    (
+        crate::control::ControlClient,
+        crate::process::CancellationWaker<'token>,
+    ),
+    E,
+> {
+    let authority = crate::agent_execution::Authority::from_environment();
+    let no_start = crate::control::daemon_autostart_disabled();
+    let socket = || crate::terminal::ipc::daemon_socket_path().map_err(|error| error.to_string());
+    if crate::device::is_remote() || authority.token().is_some() || no_start {
+        let (mut client, hang_up) =
+            crate::control::ControlClient::connect_unless(&socket()?, cancel)
+                .map_err(&mut describe)?;
+        client.authenticate(authority).map_err(describe)?;
+        return Ok((client, hang_up));
+    }
+    let mut client = connect_described(authority, no_start, socket, ready_client, &mut describe)?;
+    let hang_up = client.hang_up_on(cancel).map_err(describe)?;
+    Ok((client, hang_up))
 }
 
 #[cfg(feature = "ui")]
@@ -2920,6 +2972,20 @@ impl ReadConnection {
             None => self.client.device_operation(operation),
         }
         .map_err(read_failure)
+    }
+
+    /// [`Self::open`] for reads the caller may stop wanting; see
+    /// [`connect_unless`].
+    fn open_unless<'token>(
+        since: u16,
+        outdated: impl FnOnce(Option<&str>) -> String,
+        cancel: &'token crate::process::CancellationToken,
+    ) -> Result<(Self, crate::process::CancellationWaker<'token>), ReadFailure> {
+        let (client, hang_up) = connect_unless(cancel, read_failure)?;
+        Ok((
+            Self::after_handshake(client, since, outdated, None)?,
+            hang_up,
+        ))
     }
 
     /// The protocol of the daemon answering, for a reader that asks an

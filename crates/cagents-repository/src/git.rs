@@ -24,6 +24,16 @@ pub const REMOVAL_LOCK: &str = "cagents is deleting this worktree";
 /// The same for one being made again.
 pub const RESTORE_LOCK: &str = "cagents is restoring this worktree";
 
+/// Whether `reason` is the lock of a removal or restore, which cagents takes
+/// back itself. The ID in brackets tells it from a reason somebody gave.
+pub fn locked_for_removal(reason: &str) -> bool {
+    [REMOVAL_LOCK, RESTORE_LOCK].iter().any(|lock| {
+        reason
+            .strip_prefix(*lock)
+            .is_some_and(|id| id.starts_with(" ("))
+    })
+}
+
 /// A lock's reason as one line; `None` if none was given.
 fn lock_reason(reason: Option<&str>) -> Option<String> {
     let reason = reason?
@@ -107,9 +117,7 @@ impl DeadRecord {
         match self {
             Self::Gone => true,
             Self::Unsure => false,
-            Self::Locked(reason) => lock_reason(reason.as_deref()).is_some_and(|reason| {
-                reason.starts_with(REMOVAL_LOCK) || reason.starts_with(RESTORE_LOCK)
-            }),
+            Self::Locked(reason) => reason.as_deref().is_some_and(locked_for_removal),
         }
     }
 }
@@ -367,6 +375,15 @@ mod tests {
         for commands in [&gone, &unsure, &locked] {
             assert!(commands.contains("on another device"), "{commands}");
         }
+
+        // Nothing takes back one that only reads like cagents' own.
+        let (alike, clearable) = told(DeadRecord::Locked(Some(format!(
+            "{REMOVAL_LOCK} too often"
+        ))));
+        assert!(
+            !clearable && alike.contains("git worktree unlock"),
+            "{alike}"
+        );
 
         let (own, clearable) = told(DeadRecord::Locked(Some(format!("{RESTORE_LOCK} (6f1c)"))));
         assert!(clearable);
