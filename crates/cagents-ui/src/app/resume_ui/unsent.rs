@@ -197,7 +197,7 @@ impl Cagents {
     }
 
     /// The panes that keep those drafts, in the same order.
-    fn closed_panes_of_open_chat(&self, entry: &SavedConversation) -> Vec<CardId> {
+    pub(super) fn closed_panes_of_open_chat(&self, entry: &SavedConversation) -> Vec<CardId> {
         let mut kept = if self.open_outside_window(entry) {
             self.kept_text_of(&entry.session)
         } else {

@@ -418,7 +418,7 @@ impl Cagents {
         now: i64,
         search: Option<&Search<'_>>,
     ) -> Element<'a, Message> {
-        let content = self.resume_row_content(row, now, search);
+        let content = self.resume_row_content(row, now, search, selected);
         let button = widget::button::custom(content)
             .id(row_id(row.card))
             .name(choosing_name(row))
@@ -435,8 +435,28 @@ impl Cagents {
         // list, so a pointer-only preview could outlive the pointer.
         // Only the rows in and near view are built, so each says where it
         // is among all the matches.
+        let row_view: Element<'a, Message> = if selected && self.offers_discard(row) {
+            // Where the row says when, which the preview says as well.
+            let discard = crate::ui_controls::icon_button(
+                crate::ui_controls::Icon::Delete,
+                "Discard unsent message",
+            )
+            .on_press(Message::ResumeConversation(Action::Discard(row.card)));
+            iced::widget::stack![
+                button,
+                widget::container(discard)
+                    .padding([0.0, design::list::INSET])
+                    .align_x(Alignment::End)
+                    .align_y(Alignment::Center)
+                    .width(Length::Fill)
+                    .height(ROWS.height / 2.0)
+            ]
+            .into()
+        } else {
+            button.into()
+        };
         crate::ui_controls::listbox::option_of(
-            iced::widget::mouse_area(button)
+            iced::widget::mouse_area(row_view)
                 .on_enter(Message::ResumeConversation(Action::Point(index, row.card))),
             selected,
             index,
@@ -455,7 +475,7 @@ impl Cagents {
             .take(count)
             .filter_map(|&index| state.rows.get(index))
             .map(|row| {
-                widget::button::custom(self.resume_row_content(row, now, None))
+                widget::button::custom(self.resume_row_content(row, now, None, false))
                     .id(widget::Id::new(format!("start.resume.{}", row.card)))
                     .name(choosing_name(row))
                     .class(sidebar::navigation_row_style(false))
@@ -471,12 +491,14 @@ impl Cagents {
     }
 
     /// What a row says of its conversation: its title, then where it ran, or
-    /// what was said in it that `search` found it by.
+    /// what was said in it that `search` found it by. The `selected` one leaves
+    /// room for the button that throws its unsent message away.
     fn resume_row_content<'a>(
         &'a self,
         row: &'a Row,
         now: i64,
         search: Option<&Search<'_>>,
+        selected: bool,
     ) -> Element<'a, Message> {
         let mark = crate::ui_controls::icon_slot(crate::ui_controls::passive_icon(
             crate::ui_controls::provider_icon(row.provider),
@@ -508,7 +530,17 @@ impl Cagents {
                 let calendar = crate::ui_controls::Calendar::at_unix_ms(u64::try_from(now).ok()?);
                 Some(crate::ui_controls::time_caption(&calendar, at))
             })
-            .flatten();
+            .flatten()
+            .map(|when| {
+                if selected && self.offers_discard(row) {
+                    // As wide, so the title keeps the room it had.
+                    iced::widget::Space::new()
+                        .width(design::PRIMARY_CONTROL_SIZE)
+                        .into()
+                } else {
+                    when
+                }
+            });
         let state: Option<Element<'a, Message>> = self.row_state(row).map(|(label, tone)| {
             design::caption(label)
                 .class(cosmic::theme::Text::Custom(tone))
@@ -674,6 +706,9 @@ impl Cagents {
         } else if !query.is_empty() {
             format!("No chats match “{query}”.")
         } else if let Some(scope) = &state.scope {
+            if scope.reach == Reach::Unsent {
+                return "Nothing is unsent.".to_owned();
+            }
             let here = scope.label(scope.reach);
             if looking {
                 format!("Looking for chats in {here}…")
@@ -962,18 +997,38 @@ impl Cagents {
             // has nowhere to go.
             let listed = !state.visible.is_empty();
             let copies = state.selected_row().is_some_and(Row::copies_unsent_words);
-            let hints: [(&[&str], &str, bool); 4] = [
+            let hints: [(&[&str], &str, bool); 5] = [
                 (&["Up", "Down"], "choose", listed),
                 (&["Enter"], if copies { "copy" } else { "resume" }, listed),
+                (&["Delete"], "discard message", self.delete_discards()),
                 (&["Tab"], "where to look", state.scope.is_some()),
                 (&["Escape"], "close", true),
             ];
-            crate::interaction::key_hints(
+            let hints = crate::interaction::key_hints(
                 hints
                     .into_iter()
                     .filter(|(_, _, offered)| *offered)
                     .map(|(keys, what, _)| (keys, what)),
-            )
+            );
+            if state.discarded.is_empty() {
+                hints
+            } else {
+                widget::row::with_children(vec![
+                    design::caption("Discarded.").into(),
+                    crate::interaction::tooltip_above(
+                        crate::ui_controls::button::secondary("Undo")
+                            .compact()
+                            .name("Undo discard")
+                            .on_press(Message::ResumeConversation(Action::UndoDiscard)),
+                        crate::interaction::RichTip::new("Undo")
+                            .shortcut(format!("{}+Z", settings::ModifierNames::CURRENT.primary)),
+                    ),
+                    hints,
+                ])
+                .spacing(space::S)
+                .align_y(Alignment::Center)
+                .into()
+            }
         };
         workspace_switcher::panel_footer(
             status,

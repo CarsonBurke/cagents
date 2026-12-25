@@ -2136,7 +2136,7 @@ fn the_keyboard_scrolls_the_list_it_builds_to_the_selection() {
     assert!(built.contains(&selected), "{built:?}");
     assert!(built.len() < 40, "only the rows near view: {built:?}");
     // A new search starts from the top again.
-    drop(app.update_resume(Action::Query(String::new())));
+    drop(app.update_resume(Action::Query("review".into())));
     assert_eq!(app.resume_ui.results.offset(), 0.0);
 }
 
@@ -5204,6 +5204,86 @@ fn unsent_messages_of_every_project_are_one_press_away() {
     hears(&mut app, Vec::new(), false);
     assert_eq!(app.resume_empty_reason(), "No chats match “zzzz”.");
     assert!(app.resume_ui.holds_unsent());
+}
+
+/// Delete, with nothing typed, throws an unsent message away: a chat never
+/// started leaves the list, any other loses its mark. Undo brings back each in
+/// turn, and only leaving the list lets go of them.
+#[test]
+fn an_unsent_message_is_thrown_away_and_taken_back() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let started = saved(directory.path());
+    let draft = never_started(directory.path());
+    let queued = SavedConversation {
+        card: CardId::new(),
+        ..never_started(directory.path())
+    };
+    closed_with(&mut app, &started, "Ask about the zeppelin invoice");
+    closed_with(&mut app, &draft, "Sketch the harbour map");
+    closed_with(&mut app, &queued, "And the pier");
+    let drafts = &mut Arc::make_mut(&mut app.durable).kept_chat_drafts;
+    drafts
+        .get_mut(&queued.card)
+        .unwrap()
+        .waiting
+        .push(chat::QueuedMessage {
+            id: "waiting".into(),
+            text: "Then the lighthouse".into(),
+            editable: true,
+            delivery: Default::default(),
+            attachments: Vec::new(),
+        });
+    list_kept(&mut app);
+    let choose = |app: &mut Cagents, card: CardId| {
+        let state = &app.resume_ui;
+        let at = state
+            .visible
+            .iter()
+            .position(|&index| state.rows[index].card == card)
+            .expect("listed");
+        drop(app.update_resume(Action::Point(at, card)));
+    };
+    let delete = crate::app::tests::KeyPress::named(keyboard::key::Named::Delete).event();
+    let undo = crate::app::tests::KeyPress::character("z")
+        .modifiers(keyboard::Modifiers::COMMAND)
+        .event();
+    assert!(app.resume_key_event(&undo).is_none(), "nothing to undo");
+
+    choose(&mut app, queued.card);
+    assert!(app.resume_key_event(&delete).is_none(), "it waits to go");
+
+    // An empty field tells of the key too, which leaves the chosen row chosen.
+    choose(&mut app, draft.card);
+    drop(app.update_resume(Action::Query(String::new())));
+    assert!(app.resume_key_event(&delete).is_some());
+    assert_eq!(app.resume_ui.visible.len(), 2);
+    choose(&mut app, started.card);
+    assert!(app.resume_key_event(&delete).is_some());
+    assert_eq!(row_label(&app, started.card), None);
+    assert_eq!(app.resume_ui.selected_row().unwrap().card, started.card);
+    assert!(app.resume_key_event(&delete).is_none(), "nothing is left");
+    assert_eq!(app.durable.kept_chat_drafts.len(), 3, "until it closes");
+
+    assert!(app.resume_key_event(&undo).is_some());
+    assert_eq!(row_label(&app, started.card), Some("Unsent message"));
+    assert!(app.resume_key_event(&undo).is_some());
+    assert_eq!(app.resume_ui.selected_row().unwrap().card, draft.card);
+    drop(app.update_resume(Action::Query("zeppelin".into())));
+    assert_eq!(app.resume_ui.visible.len(), 1, "found by its words again");
+    assert!(app.resume_key_event(&delete).is_none(), "a letter's");
+
+    drop(app.update_resume(Action::Discard(draft.card)));
+    drop(app.update_resume(Action::Discard(started.card)));
+    assert!(app.resume_ui.visible.is_empty());
+    // What was written since isn't what was thrown away.
+    let drafts = &mut Arc::make_mut(&mut app.durable).kept_chat_drafts;
+    drafts.get_mut(&started.card).unwrap().text = "Ask again".into();
+    drop(app.update_resume(Action::Close));
+    let kept = &app.durable.kept_chat_drafts;
+    assert!(!kept.contains_key(&draft.card));
+    assert_eq!(kept[&started.card].text, "Ask again");
+    assert!(kept.contains_key(&queued.card));
 }
 
 /// A chat found by what it had not sent stays where it was left: its words

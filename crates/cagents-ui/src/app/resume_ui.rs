@@ -16,6 +16,7 @@ use cosmic::iced::futures::StreamExt;
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 mod arrive;
+mod discard;
 mod heard;
 mod unsent;
 mod view;
@@ -45,6 +46,8 @@ pub(super) struct State {
     /// What was said of it, beyond what the rows keep.
     listening: heard::Listening,
     rows: Vec<Row>,
+    /// Unsent work thrown away since the picker opened, the latest last.
+    discarded: Vec<discard::Discarded>,
     /// What this window's terminals held when the listing began.
     in_terminals: HashSet<(Identity, PathBuf)>,
     /// Indices of the rows the query and scope admit, best first.
@@ -154,9 +157,10 @@ impl Selection {
 }
 
 impl State {
-    /// Whether any chat listed, whatever the search, holds something unsent.
+    /// Whether any chat listed, whatever the search, holds something unsent,
+    /// or did until it was thrown away, which Undo can still take back.
     fn holds_unsent(&self) -> bool {
-        self.rows.iter().any(|row| row.unsent.is_some())
+        !self.discarded.is_empty() || self.rows.iter().any(|row| row.unsent.is_some())
     }
 
     fn row_at(&self, index: usize) -> Option<&Row> {
@@ -276,6 +280,8 @@ struct Row {
     bytes: Option<u64>,
     /// What was not sent when it closed, which going back to it puts back.
     unsent: Option<unsent::Unsent>,
+    /// Whether it is off the list, as what it was listed for was thrown away.
+    gone: bool,
     keys: Keys,
     /// What makes it the conversation it is, for one cagents saved, so a
     /// listing of the same conversation is matched to it.
@@ -320,6 +326,7 @@ impl Row {
             summary: None,
             bytes: None,
             unsent: None,
+            gone: false,
             keys: Keys::default(),
             identity: None,
             source: Source::Saved(Box::new(entry)),
@@ -344,6 +351,7 @@ impl Row {
             summary: Some(found.summary.clone()),
             bytes: Some(found.bytes),
             unsent: None,
+            gone: false,
             keys: Keys::default(),
             identity: None,
             source: Source::Found(found),
@@ -378,6 +386,7 @@ impl Row {
             summary: None,
             bytes: None,
             unsent: None,
+            gone: false,
             keys: Keys::default(),
             identity: None,
             source: Source::Listed {
@@ -589,6 +598,9 @@ pub enum Action {
     /// What the daemon heard said of the search, by the question's number.
     Heard(u64, heard::Answer),
     Resume(CardId),
+    /// Throws away what this row's chat had not sent.
+    Discard(CardId),
+    UndoDiscard,
     TranscriptChecked {
         generation: u64,
         attempt: u64,
@@ -1179,13 +1191,31 @@ impl Cagents {
         if !self.resume_ui.open {
             return None;
         }
-        let keyboard::Event::KeyPressed { key, modifiers, .. } = event else {
+        let keyboard::Event::KeyPressed {
+            key,
+            modifiers,
+            physical_key,
+            repeat,
+            ..
+        } = event
+        else {
             return None;
         };
+        if *modifiers == keyboard::Modifiers::COMMAND
+            && key.to_latin(*physical_key) == Some('z')
+            && !self.resume_ui.discarded.is_empty()
+        {
+            return Some(self.undo_discard_unsent());
+        }
         let keyboard::Key::Named(key) = key else {
             return None;
         };
         use keyboard::key::Named;
+        // Held down, it doesn't go on to the chats after this one.
+        if *key == Named::Delete && modifiers.is_empty() && !repeat && self.delete_discards() {
+            let card = self.resume_ui.selected_row()?.card;
+            return Some(self.discard_unsent(card));
+        }
         if *key == Named::Tab && !modifiers.control() && !modifiers.alt() && !modifiers.logo() {
             return Some(self.step_resume_reach(modifiers.shift()));
         }
@@ -1448,6 +1478,7 @@ impl Cagents {
         state.query.clear();
         state.listening.clear();
         state.rows.clear();
+        state.discarded.clear();
         state.visible.clear();
         state.top = None;
         state.seeds = Arc::from([]);
@@ -1665,6 +1696,7 @@ impl Cagents {
                 self.open_resume(scope).unwrap_or_else(Task::none)
             }
             Action::Close => {
+                self.finish_discards();
                 self.close_resume();
                 // A reopen still waiting for its channel is abandoned with
                 // the picker, and so is where it was to open.
@@ -1673,6 +1705,9 @@ impl Cagents {
                 self.resume_ui.generation = self.resume_ui.generation.wrapping_add(1);
                 self.focus_after_dialog()
             }
+            // The field says so of a Delete that found nothing to take, which
+            // must not lose the chosen row.
+            Action::Query(query) if query == self.resume_ui.query => Task::none(),
             Action::Query(query) => {
                 self.resume_ui.query = query;
                 let listening = self.listen();
@@ -1726,6 +1761,8 @@ impl Cagents {
                 if !self.resume_listed_somewhere() || self.refuse_busy_resume() {
                     return Task::none();
                 }
+                // Before the chat takes back what is kept for it.
+                self.finish_discards();
                 let Some(row) = self.resume_ui.rows.iter().find(|row| row.card == card) else {
                     return Task::none();
                 };
@@ -1736,6 +1773,8 @@ impl Cagents {
                 }
                 self.resume_picked_row(card)
             }
+            Action::Discard(card) => self.discard_unsent(card),
+            Action::UndoDiscard => self.undo_discard_unsent(),
             Action::TranscriptChecked {
                 generation,
                 attempt,
@@ -4354,6 +4393,7 @@ fn resume_matches(
     let mut ranked = rows
         .iter()
         .enumerate()
+        .filter(|(_, row)| !row.gone)
         .filter_map(|(index, row)| {
             let fit = query.fit_told(&row.keys, heard.told(row, &query))?;
             Some((fit, index))
