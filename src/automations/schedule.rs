@@ -1,7 +1,7 @@
 //! Cron matches civil time; cagents owns the explicit gap/fold policy.
 
-mod cadence;
-pub use cadence::cadence;
+// Its readers in the daemon and the window name it here.
+pub use super::cadence::cadence;
 
 use croner::{
     Cron,

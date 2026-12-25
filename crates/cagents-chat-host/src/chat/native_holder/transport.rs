@@ -37,6 +37,8 @@ use std::{
 mod codex_helpers;
 
 const ARGUMENT: &str = "--cagents-native-holder";
+/// Stays as it is: a holder runs on across updates and the way back, and an
+/// earlier version takes no holder with a later number.
 const PROTOCOL: u32 = 3;
 const TIMEOUT: Duration = Duration::from_secs(5);
 // RPCs that fsync durable lineage records to XDG_DATA_HOME need headroom beyond
@@ -1128,8 +1130,8 @@ fn connect(record: &Record) -> Result<UnixStream, String> {
     {
         return Err("Native holder discovery evidence changed".into());
     }
-    let control =
-        crate::daemon::holder_registry::connect(&socket).map_err(|error| error.to_string())?;
+    let control = crate::daemon::holder_registry::connect_until(&socket, Instant::now() + TIMEOUT)
+        .map_err(|error| error.to_string())?;
     let credentials = peer(&control)?;
     if !is_peer(credentials, &record.holder) || !record.holder.is_current() {
         return Err("Native holder endpoint belongs to another process".into());

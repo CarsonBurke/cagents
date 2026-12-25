@@ -12,7 +12,7 @@ pub(super) use admission::{limit_reached, rehome_automation_agent};
 pub(in crate::host) use limits::{Cause, CutRun, HeldRun};
 
 use super::super::chat::{CodexListenerRoots, replays};
-use super::{Registry, repository_key};
+use super::{Registry, native_actor_retirement::names_unknown_provider, repository_key};
 use crate::{
     account::{AccountId, routing::Hold},
     agent::Provider,
@@ -816,6 +816,32 @@ impl Registry {
         .map_err(|error| error.to_string())?;
         tx.commit().map_err(|error| error.to_string())?;
         Ok(Some(run))
+    }
+
+    /// Has the run under way in `chat` go on, although an update killed the
+    /// service its provider ended with, and its agent keep the permission
+    /// `mode` it had there.
+    #[cfg(target_os = "linux")]
+    pub(in crate::host) fn continue_ended_agent(
+        &mut self,
+        chat: crate::model::TerminalId,
+        mode: Option<&str>,
+        now_ms: u64,
+    ) -> Result<(), String> {
+        let Some(agent) = self.agent_for_session(chat)? else {
+            return Ok(());
+        };
+        let Some(run) = self.mark_update_suspension(agent.id, now_ms)? else {
+            return Ok(());
+        };
+        let Some(mode) = mode else {
+            return Ok(());
+        };
+        self.choose_agent_mode(agent.id, Some(mode))
+            .or_else(|error| {
+                self.clear_update_suspension(run)?;
+                Err(error)
+            })
     }
 
     /// Withdraws [`Self::mark_update_suspension`]'s mark when the provider
@@ -1907,7 +1933,11 @@ impl Registry {
                         "Historical cleanup ownership census exceeds its metadata bound".into(),
                     );
                 }
-                let entry: super::NativeActorOwnership = decode(&encoded)?;
+                let entry: super::NativeActorOwnership = match decode(&encoded) {
+                    Ok(entry) => entry,
+                    Err(_) if names_unknown_provider(&encoded) => continue,
+                    Err(error) => return Err(error),
+                };
                 if entry.actor().is_nil() || entry.actor().to_string() != actor {
                     return Err("Historical cleanup census key changed its actor identity".into());
                 }

@@ -70,6 +70,11 @@ use crate::terminal::{
 /// word a test filter or a person would type.
 const ARGUMENT: &str = "--cagents-terminal-holder";
 /// Protocol 1 holders could not be detached.
+///
+/// Stays as it is from here on, as does [`HISTORY_VERSION`]: a holder runs on
+/// across updates and the way back, and an earlier version adopts no holder
+/// with a later number. What a later one says besides is a field that an
+/// earlier one leaves out.
 const PROTOCOL: u32 = 5;
 /// The holders a daemon can adopt: any that speak detaching.
 const ADOPTABLE: std::ops::RangeInclusive<u32> = 2..=PROTOCOL;
@@ -862,7 +867,9 @@ fn attach_with_replay_protection(
     };
     let failed =
         |error: io::Error| format!("adopt terminal holder at {}: {error}", socket.display());
-    let control = crate::daemon::holder_registry::connect(socket).map_err(failed)?;
+    let deadline = Instant::now() + HANDOVER_TIMEOUT;
+    let control =
+        crate::daemon::holder_registry::connect_until(socket, deadline).map_err(failed)?;
     let peer = peer_credentials(&control).map_err(failed)?;
     if evidence.as_ref().is_some_and(|record| {
         i64::from(peer.pid) != i64::from(record.holder.pid)
@@ -890,7 +897,6 @@ fn attach_with_replay_protection(
     // A refused or malformed handshake grants no authority to release it.
     holder.detached = true;
     holder.pin = Some(HolderPin::Adopted(pin));
-    let deadline = Instant::now() + HANDOVER_TIMEOUT;
     let request = Request::Attach {
         protocol: PROTOCOL,
         recovery,
@@ -3186,12 +3192,19 @@ fn hand_over_with(
                 .live_proof()
                 .ok_or(io::ErrorKind::PermissionDenied)?,
         )?;
-        if next.source.launch != current.source.launch
-            || next.execution_recipe != current.execution_recipe
-            || (next.source != current.source
+        // The service may be of a version that knows less of them than this
+        // holder does.
+        let same_execution = match (&next.execution_recipe, &current.execution_recipe) {
+            (Some(next), Some(current)) => next.starts_the_same(current),
+            (None, None) => true,
+            _ => false,
+        };
+        if !next.source.launch.starts_the_same(&current.source.launch)
+            || !same_execution
+            || (!next.source.same_ownership(&current.source)
                 && !next.previous_sources.iter().any(|source| {
                     source.id == current.source.id
-                        && source.launch == current.source.launch
+                        && source.launch.starts_the_same(&current.source.launch)
                         && source.continuity.live_proof() == current.source.continuity.live_proof()
                 }))
             || !next.preserves_history(current).map_err(io::Error::other)?
@@ -3337,7 +3350,8 @@ fn inspect_replay(
     omit_history: bool,
 ) -> Result<(Recovery, bool, bool, bool), String> {
     let control =
-        crate::daemon::holder_registry::connect(socket).map_err(|error| error.to_string())?;
+        crate::daemon::holder_registry::connect_until(socket, Instant::now() + HANDOVER_TIMEOUT)
+            .map_err(|error| error.to_string())?;
     let peer = peer_credentials(&control).map_err(|error| error.to_string())?;
     if peer.uid != crate::daemon::current_uid()
         || i64::from(peer.pid) != i64::from(expected.holder.pid)

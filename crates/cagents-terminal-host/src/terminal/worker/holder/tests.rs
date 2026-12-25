@@ -1470,6 +1470,31 @@ fn registered_holder_survives_sigkill_and_repeated_adoption_without_restarting_r
     assert!(archives_history);
     assert_eq!(wire.previous_sources, next.previous_sources[1..]);
     assert!(wire.archived_history.is_some());
+    // The next owner follows the one there is, not one of its own making.
+    let owned = |host: &str| crate::model::TerminalSession {
+        continuity: crate::model::TerminalContinuity::DetachedSameBoot {
+            host_session_id: crate::model::HostSessionId::new(host),
+            boot_id: boot.clone(),
+            host_incarnation: crate::model::HostIncarnation::new(host),
+        },
+        ..wire.source.clone()
+    };
+    let follows = |previous: crate::model::TerminalSession| {
+        let current = Recovery {
+            source: previous.clone(),
+            ..wire.clone()
+        };
+        let next = Recovery {
+            source: owned("fourth"),
+            previous_sources: vec![previous],
+            archived_history: None,
+            ..wire.clone()
+        };
+        let next = next.transfer_history_from(&current).unwrap();
+        next.preserves_history(&wire).unwrap()
+    };
+    assert!(follows(wire.source.clone()));
+    assert!(!follows(owned("stranger")));
     assert_eq!(
         wire.with_history().unwrap().previous_sources,
         next.previous_sources
@@ -2060,4 +2085,73 @@ fn held_child_live_pinned_family_blocks_exited_confirmation_until_job_ends() {
     assert!(!held.child.has_live_pinned_family());
     super::super::confirm_exited_family(&held.child, Instant::now() + Duration::from_secs(5))
         .unwrap();
+}
+
+/// An earlier version adopts only holders with a number it knows, and holders
+/// outlive the version that started them.
+#[test]
+fn the_protocol_numbers_are_the_ones_every_version_adopts() {
+    assert_eq!((PROTOCOL, HISTORY_VERSION), (5, 2));
+}
+
+/// A service of another version repeats what it knows of a terminal, which can
+/// be less than its holder does. Another launch or owner is still another one.
+#[test]
+fn a_lineage_told_with_less_is_still_the_same() {
+    let owned = |host: &str| crate::model::TerminalContinuity::DetachedSameBoot {
+        host_session_id: crate::model::HostSessionId::new(host),
+        boot_id: crate::model::BootId::new("boot"),
+        host_incarnation: crate::model::HostIncarnation::new(host),
+    };
+    let known = crate::model::TerminalSession {
+        id: crate::model::TerminalId::new(),
+        owned_codex_listener: None,
+        recovery_origin: None,
+        predecessor: None,
+        launch: crate::model::LaunchRecipe {
+            program: "sh".into(),
+            arguments: Vec::new(),
+            working_directory: "/".into(),
+            environment: Default::default(),
+            unset_environment: Default::default(),
+        },
+        transcript_path: Some("/transcript".into()),
+        resume_hint: Some("hint".into()),
+        continuity: owned("first"),
+    };
+    let recovery = |source: crate::model::TerminalSession, previous_sources| Recovery {
+        source,
+        previous_sources,
+        relaunches: Vec::new(),
+        options: Default::default(),
+        execution_environment: None,
+        execution_recipe: None,
+        archived_history: None,
+    };
+    let second = crate::model::TerminalSession {
+        continuity: owned("second"),
+        ..known.clone()
+    };
+    let current = recovery(second.clone(), vec![known.clone()]);
+    let next = |previous| {
+        let third = crate::model::TerminalSession {
+            continuity: owned("third"),
+            ..known.clone()
+        };
+        recovery(third, vec![previous, second.clone()])
+    };
+    let less = crate::model::TerminalSession {
+        transcript_path: None,
+        resume_hint: None,
+        ..known.clone()
+    };
+    assert!(next(less.clone()).preserves_history(&current).unwrap());
+    let mut launched = less.clone();
+    launched.launch.arguments.push("different".into());
+    assert!(!next(launched).preserves_history(&current).unwrap());
+    let another = crate::model::TerminalSession {
+        continuity: owned("another"),
+        ..less
+    };
+    assert!(!next(another).preserves_history(&current).unwrap());
 }

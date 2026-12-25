@@ -36,7 +36,11 @@ mod consoles;
 pub(super) mod continuation;
 pub(super) use commands::{command_recipient_mode, submit_command};
 mod directory;
-pub(super) use directory::{Live, live_session, live_sessions, named, standings_of, tally};
+#[cfg(test)]
+pub(super) use directory::fixture_chat;
+pub(super) use directory::{
+    Live, everything_live, live_session, live_sessions, named, standings_of, tally,
+};
 pub(super) mod mailbox;
 pub(super) mod observations;
 pub(super) mod owed_modes;
@@ -5186,7 +5190,7 @@ fn resolve_answer_field<'a>(
 fn ambiguous_field_error(request: &chat::Request, name: &str, matches: &[&chat::Field]) -> String {
     let keys: Vec<String> = matches
         .iter()
-        .map(|field| format!("{:?}", field.id))
+        .map(|field| crate::process::shell_quote(&field.id))
         .collect();
     format!(
         "Request {} has multiple fields labeled {name}; use the full field key: {}",
@@ -5203,10 +5207,8 @@ fn unknown_field_error(request: &chat::Request, name: &str) -> String {
         );
     }
     let accepted: Vec<String> = request
-        .fields
-        .iter()
-        .enumerate()
-        .map(|(index, field)| accepted_field_name(&request.fields, index, field))
+        .displayed_field_keys()
+        .map(|(_, key, _)| crate::process::shell_quote(key))
         .collect();
     let noun = if accepted.len() == 1 {
         "field"
@@ -5218,43 +5220,6 @@ fn unknown_field_error(request: &chat::Request, name: &str) -> String {
         request.id,
         accepted.join(", ")
     )
-}
-
-fn accepted_field_name(fields: &[chat::Field], index: usize, field: &chat::Field) -> String {
-    let is_simple = |text: &str| {
-        !text.is_empty()
-            && text
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || "-_./~:@%+=,".contains(c))
-    };
-    let label = field.label.trim();
-    let prefer_label =
-        field.id.contains('=') || (!is_simple(&field.id) && label.len() < field.id.len());
-    let unique_label =
-        !label.is_empty() && !label.contains('=') && !label.chars().any(char::is_control) && {
-            let mut matches = 0usize;
-            let mut collides = false;
-            for (other_index, other) in fields.iter().enumerate() {
-                if other_index != index && other.id.eq_ignore_ascii_case(label) {
-                    collides = true;
-                    break;
-                }
-                if other.label.trim().eq_ignore_ascii_case(label) {
-                    matches += 1;
-                }
-            }
-            !collides && matches == 1
-        };
-    let chosen = if prefer_label && unique_label {
-        label
-    } else {
-        field.id.as_str()
-    };
-    if is_simple(chosen) {
-        chosen.to_owned()
-    } else {
-        format!("{chosen:?}")
-    }
 }
 
 /// Whether answering `request` with `choice` lasts past that request, which
@@ -5691,9 +5656,9 @@ fn control(
                 .find(|request| request.id == request_id)
                 .ok_or(chat::PROMPT_GONE)?;
             let choice = offered(request, &action)?;
-            let answers = resolve_answer_fields(request, answers)?;
             let provider = target.provider();
             let caller = caller_ceiling(host, authority)?;
+            let answers = resolve_answer_fields(request, answers)?;
             // An agent that runs with nothing asking gives any answer the
             // request offers: it may do what each of them allows by itself.
             // What the child's provider marks for a person, no agent allows.
@@ -5913,8 +5878,8 @@ pub(in crate::host) fn losses(
 }
 
 /// Why an agent may only refuse `request` rather than give it `choice`, and
-/// what to do instead: its provider marks it for a person, or the agent is
-/// `limited` to its own mode, in which it is asked itself.
+/// what to do instead: its provider marks it for a person, this version of
+/// cagents can't read all of it, or the agent is `limited` to its own mode, in which it is asked itself.
 fn withheld_from_agent(
     request: &chat::Request,
     choice: &chat::Choice,
@@ -5924,10 +5889,14 @@ fn withheld_from_agent(
 ) -> Option<String> {
     const INSTEAD: &str = "Refuse it, or ask the person to answer it in the child's pane in cagents; the child stays yours.";
     if request.is_marked_for_a_person() {
+        let why = if request.is_unread() {
+            "cagents can't read everything it says".to_owned()
+        } else {
+            format!("{} marks it for a person", provider.label())
+        };
         return Some(format!(
-            "{} other than to refuse it, as {} marks it for a person. {INSTEAD}",
-            chat::PERSON_ONLY,
-            provider.label()
+            "{} other than to refuse it, as {why}. {INSTEAD}",
+            chat::PERSON_ONLY
         ));
     }
     if !limited {

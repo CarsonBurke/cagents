@@ -4,7 +4,7 @@ use super::Registry;
 use crate::chat::protocol::SetupError;
 use crate::{account::scope::LaunchAccountScope, chat, daemon::holder_registry::Record};
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, de::Error as _};
 use uuid::Uuid;
 
 const MAX_RECEIPT_BYTES: usize = 256 * 1024;
@@ -50,12 +50,28 @@ pub(in crate::host) struct NativeActorOwnership {
     source: chat::Session,
     scope: Result<LaunchAccountScope, String>,
 }
+// A later version may say more in a row than this one knows; refusing it would
+// fail every row read with it. What this version must not miss takes the
+// identity away from where it looks for it, as Pending does. Beside `pending`
+// nothing may stand, so what a later version says of such a row goes inside.
+//
 // Pending deliberately lacks the legacy reader's required top-level identity.
 // Installed preserves the original wire shape byte-for-byte (field order too).
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PendingEnvelope<T> {
     pending: T,
+}
+/// Refuses an installed row that also says it is pending, which would leave
+/// open which of the two it is.
+#[derive(Default)]
+struct NotPending;
+impl<'de> Deserialize<'de> for NotPending {
+    fn deserialize<D: Deserializer<'de>>(_: D) -> Result<Self, D::Error> {
+        Err(D::Error::custom(
+            "An installed helper's row says it is pending",
+        ))
+    }
 }
 #[derive(Serialize, Deserialize)]
 #[serde(untagged)]
@@ -64,12 +80,13 @@ enum OwnershipWire {
     Installed(OwnershipBody),
 }
 #[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct OwnershipBody {
     actor: Uuid,
     owner: Record,
     source: chat::Session,
     scope: Result<LaunchAccountScope, String>,
+    #[serde(default, rename = "pending", skip_serializing)]
+    _not_pending: NotPending,
 }
 impl From<OwnershipWire> for NativeActorOwnership {
     fn from(wire: OwnershipWire) -> Self {
@@ -84,6 +101,7 @@ impl From<OwnershipWire> for NativeActorOwnership {
             owner,
             source,
             scope,
+            ..
         } = body;
         Self {
             phase,
@@ -108,6 +126,7 @@ impl From<NativeActorOwnership> for OwnershipWire {
             owner,
             source,
             scope,
+            _not_pending: NotPending,
         };
         match phase {
             NativeActorPhase::Pending => Self::Pending(PendingEnvelope { pending: body }),
@@ -122,13 +141,14 @@ enum RetirementWire {
     Installed(RetirementBody),
 }
 #[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct RetirementBody {
     actor: Uuid,
     owner: Record,
     source: chat::Session,
     scope: Result<LaunchAccountScope, String>,
     confirmed_session: Option<String>,
+    #[serde(default, rename = "pending", skip_serializing)]
+    _not_pending: NotPending,
 }
 impl From<RetirementWire> for NativeActorRetirement {
     fn from(wire: RetirementWire) -> Self {
@@ -144,6 +164,7 @@ impl From<RetirementWire> for NativeActorRetirement {
             source,
             scope,
             confirmed_session,
+            ..
         } = body;
         Self {
             phase,
@@ -171,6 +192,7 @@ impl From<NativeActorRetirement> for RetirementWire {
             source,
             scope,
             confirmed_session,
+            _not_pending: NotPending,
         };
         match phase {
             NativeActorPhase::Pending => Self::Pending(PendingEnvelope { pending: body }),
@@ -330,6 +352,32 @@ fn same_scope(
         (Err(old), Err(new)) => old == new,
         _ => false,
     }
+}
+
+/// Whether a later version wrote this row for a provider this one doesn't
+/// have. Nothing this version runs can be the same conversation, so among the
+/// rows of a boot, which are read to find that one, it says nothing.
+pub(super) fn names_unknown_provider(encoded: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(encoded).is_ok_and(|row| {
+        let provider = &row.get("pending").unwrap_or(&row)["source"]["launch"]["provider"];
+        provider.is_string() && crate::agent::Provider::deserialize(provider).is_err()
+    })
+}
+
+/// The pane and helper such a row names. An inspection of what still runs has
+/// to count that helper, whatever it runs.
+pub(in crate::host) fn unknown_providers_owner(
+    encoded: &str,
+) -> Option<(crate::model::TerminalId, Record)> {
+    if !names_unknown_provider(encoded) {
+        return None;
+    }
+    let row: serde_json::Value = serde_json::from_str(encoded).ok()?;
+    let row = row.get("pending").unwrap_or(&row);
+    Some((
+        crate::model::TerminalId::deserialize(&row["source"]["id"]).ok()?,
+        Record::deserialize(&row["owner"]).ok()?,
+    ))
 }
 
 pub(super) fn migrate(tx: &rusqlite::Transaction<'_>) -> Result<(), String> {
@@ -721,7 +769,7 @@ impl Registry {
         if !(1..=128).contains(&limit) {
             return Err("Retained actor census page must contain between one and 128 rows".into());
         }
-        let after = after.map(|id| id.to_string()).unwrap_or_default();
+        let mut after = after.map(|id| id.to_string()).unwrap_or_default();
         let (sql, key) = match census {
             #[cfg(test)]
             ActorCensus::Every => (
@@ -735,24 +783,42 @@ impl Registry {
             ActorCensus::Boot(boot) => (CENSUS_PAGE_BY_BOOT, Some(boot.to_string())),
         };
         let mut statement = self.db.prepare_cached(sql).map_err(read_error)?;
-        let rows = statement
-            .query_map(params![after, limit as i64, key], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-            })
-            .map_err(read_error)?;
-        rows.map(|row| {
-            let (actor, encoded) = row.map_err(read_error)?;
-            if encoded.len() > MAX_RECEIPT_BYTES {
-                return Err("Stored actor census exceeds its metadata bound".into());
+        loop {
+            let rows = statement
+                .query_map(params![after, limit as i64, key], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })
+                .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>())
+                .map_err(read_error)?;
+            let Some((last, _)) = rows.last() else {
+                return Ok(Vec::new());
+            };
+            after.clone_from(last);
+            let mut page = Vec::with_capacity(rows.len());
+            for (actor, encoded) in rows {
+                if encoded.len() > MAX_RECEIPT_BYTES {
+                    return Err("Stored actor census exceeds its metadata bound".into());
+                }
+                let ownership: NativeActorOwnership = match serde_json::from_str(&encoded) {
+                    Ok(ownership) => ownership,
+                    Err(_)
+                        if matches!(census, ActorCensus::Boot(_))
+                            && names_unknown_provider(&encoded) =>
+                    {
+                        continue;
+                    }
+                    Err(error) => return Err(SetupError::Invalid(error.to_string())),
+                };
+                if ownership.actor.to_string() != actor || ownership.actor.is_nil() {
+                    return Err("Stored actor census key changed its identity".into());
+                }
+                page.push(ownership);
             }
-            let ownership: NativeActorOwnership = serde_json::from_str(&encoded)
-                .map_err(|error| SetupError::Invalid(error.to_string()))?;
-            if ownership.actor.to_string() != actor || ownership.actor.is_nil() {
-                return Err("Stored actor census key changed its identity".into());
+            // Callers take an empty page for the end of the census.
+            if !page.is_empty() {
+                return Ok(page);
             }
-            Ok(ownership)
-        })
-        .collect()
+        }
     }
 
     /// The most recently registered ownership of allocation `terminal` by an
@@ -902,7 +968,11 @@ impl Registry {
             .optional()
             .map_err(|e| e.to_string())?;
         if let Some(existing) = existing {
-            if existing != encoded {
+            // Another version may have written it, and in other words.
+            if serde_json::from_str::<NativeActorRetirement>(&existing)
+                .map_err(|e| e.to_string())?
+                != receipt
+            {
                 return Err(
                     "Retained actor retirement changed an already committed exact proof".into(),
                 );
@@ -959,7 +1029,7 @@ pub(super) mod tests {
     use std::os::unix::fs::MetadataExt;
 
     // Exact a96 ownership/retirement field layout: serde accepted unknown fields.
-    // Do not reuse the new deny_unknown_fields payload as an old-reader oracle.
+    // Do not reuse the current payload as an old-reader oracle.
     #[derive(Debug, Serialize, Deserialize)]
     struct LegacyOwnership {
         actor: Uuid,
@@ -1407,6 +1477,7 @@ pub(super) mod tests {
                 owner: owner.clone(),
                 source: source.clone(),
                 scope: Ok(scope.clone()),
+                _not_pending: NotPending,
             })
             .unwrap()
             .as_object()
@@ -1549,6 +1620,114 @@ pub(super) mod tests {
         registry
             .commit_native_actor_retirement(actor, &owner, &source, Ok(&scope), None)
             .unwrap();
+    }
+
+    /// A row that says more than this version knows must not fail the rows it
+    /// is read with, whichever phase it is in.
+    #[test]
+    fn what_a_later_version_adds_to_a_row_costs_no_row() {
+        fn add(registry: &Registry, table: &str, column: &str, actor: Uuid) {
+            let encoded: String = registry
+                .db
+                .query_row(
+                    &format!("SELECT {column} FROM {table} WHERE actor=?1"),
+                    [actor.to_string()],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            let mut row: serde_json::Value = serde_json::from_str(&encoded).unwrap();
+            let body = match row.get("pending") {
+                Some(_) => &mut row["pending"],
+                None => &mut row,
+            };
+            body["later"] = serde_json::json!({"said": 1});
+            body["source"]["later"] = serde_json::json!(["said"]);
+            body["owner"]["later"] = serde_json::json!("said");
+            registry
+                .db
+                .execute(
+                    &format!("UPDATE {table} SET {column}=?1 WHERE actor=?2"),
+                    params![row.to_string(), actor.to_string()],
+                )
+                .unwrap();
+        }
+        for pending in [false, true] {
+            let directory = tempfile::tempdir_in("/var/tmp").unwrap();
+            let mut registry = Registry::at(&directory.path().join("registry")).unwrap();
+            let (actor, owner, source, scope) = fixture(directory.path());
+            if pending {
+                registry.register_pending_native_actor_ownership(actor, &owner, &source, Ok(&scope))
+            } else {
+                registry.register_native_actor_ownership(actor, &owner, &source, Ok(&scope))
+            }
+            .unwrap();
+            add(&registry, "native_actor_ownerships", "ownership", actor);
+            let page = registry.native_actor_ownerships(None, 128).unwrap();
+            assert_eq!(page.len(), 1);
+            assert_eq!(page[0].is_pending(), pending);
+            assert_eq!(page[0].source(), &source);
+
+            registry
+                .commit_native_actor_retirement(actor, &owner, &source, Ok(&scope), None)
+                .unwrap();
+            add(&registry, "native_actor_retirements", "receipt", actor);
+            registry
+                .commit_native_actor_retirement(actor, &owner, &source, Ok(&scope), None)
+                .unwrap();
+            let retired = registry.native_actor_retirement(actor).unwrap().unwrap();
+            assert_eq!(retired.is_pending(), pending);
+            assert_eq!(retired.owner(), &owner);
+        }
+    }
+
+    /// Going back leaves the helpers of a provider only the later version has.
+    /// They hide neither the end of the census nor whoever comes after them.
+    #[test]
+    fn a_provider_only_a_later_version_has_costs_no_other_row() {
+        let directory = tempfile::tempdir_in("/var/tmp").unwrap();
+        let mut registry = Registry::at(&directory.path().join("registry")).unwrap();
+        let mut rows = std::iter::repeat_with(|| fixture(directory.path()))
+            .take(4)
+            .collect::<Vec<_>>();
+        rows.sort_by_key(|(actor, ..)| actor.to_string());
+        for (index, (actor, owner, source, scope)) in rows.iter().enumerate() {
+            if index == 1 {
+                registry.register_pending_native_actor_ownership(*actor, owner, source, Ok(scope))
+            } else {
+                registry.register_native_actor_ownership(*actor, owner, source, Ok(scope))
+            }
+            .unwrap();
+        }
+        for (actor, ..) in &rows[..3] {
+            registry
+                .db
+                .execute(
+                    "UPDATE native_actor_ownerships
+                     SET ownership=replace(ownership,'\"provider\":\"Claude\"','\"provider\":\"Later\"')
+                     WHERE actor=?1",
+                    [actor.to_string()],
+                )
+                .unwrap();
+        }
+        let boot = &rows[0].1.boot;
+        for limit in [1, 2, 128] {
+            let page = registry
+                .native_actor_ownership_page(None, limit, ActorCensus::Boot(boot))
+                .unwrap();
+            assert_eq!(page.len(), 1);
+            assert_eq!(page[0].actor(), rows[3].0);
+            assert!(
+                registry
+                    .native_actor_ownership_page(Some(rows[3].0), limit, ActorCensus::Boot(boot))
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+        // Its own pane's rows are asked for by name, and must be read.
+        assert!(matches!(
+            registry.native_actor_ownership_page(None, 128, ActorCensus::Allocation(rows[0].2.id)),
+            Err(SetupError::Invalid(_))
+        ));
     }
 
     #[test]

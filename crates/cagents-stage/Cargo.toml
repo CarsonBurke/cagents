@@ -1,0 +1,33 @@
+[package]
+name = "cagents-stage"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.93"
+license = "MIT"
+publish = false
+
+[lints]
+workspace = true
+
+[lib]
+bench = false
+
+[dependencies]
+cagents-install = { path = "../cagents-install", features = ["host"] }
+libc.workspace = true
+memmap2 = "0.9"
+semver.workspace = true
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+# Some networks only let through what their own certificate has been put on,
+# so the system's certificates count as well as the usual ones.
+ureq = { workspace = true, features = ["platform-verifier", "rustls"] }
+zstd.workspace = true
+
+[dev-dependencies]
+cagents-install = { path = "../cagents-install", features = ["test-support"] }
+ed25519-dalek.workspace = true
+tempfile.workspace = true

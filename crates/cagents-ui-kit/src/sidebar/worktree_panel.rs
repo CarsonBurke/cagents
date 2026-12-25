@@ -2525,13 +2525,10 @@ fn operation_banner<'a>(
         .as_deref()
         .filter(|subject| *subject != "detached HEAD");
     let mut title = match (operation.kind, subject) {
-        (OperationKind::Merge, _) => "Merge in progress".to_owned(),
         (OperationKind::Rebase, Some(subject)) => format!("Rebasing {subject}"),
-        (OperationKind::Rebase, None) => "Rebase in progress".to_owned(),
         (OperationKind::CherryPick, Some(subject)) => format!("Cherry-picking “{subject}”"),
-        (OperationKind::CherryPick, None) => "Cherry-pick in progress".to_owned(),
         (OperationKind::Revert, Some(subject)) => format!("Reverting “{subject}”"),
-        (OperationKind::Revert, None) => "Revert in progress".to_owned(),
+        (kind, _) => kind.in_progress().to_owned(),
     };
     if let Some((step, steps)) = operation.progress {
         title.push_str(&format!(" · step {step} of {steps}"));

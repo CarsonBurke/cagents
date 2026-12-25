@@ -351,13 +351,14 @@ pub(super) fn switch_withdrawn() -> StartFailure {
 }
 
 /// Opens a native chat connection with its `Connect` handshake, and returns
-/// the daemon's proof and what it answered it understands. No request has been written yet when this fails.
+/// which daemon answered and what it understands. No request has been written
+/// yet when this fails.
 pub(super) fn connect_handshake(
     stream: &mut UnixStream,
     codec: &mut FrameCodec,
     expected: Option<&HostSessionProof>,
     timeout: Duration,
-) -> Result<(HostSessionProof, Capabilities), HandshakeError> {
+) -> Result<(DaemonRun, Capabilities), HandshakeError> {
     use ipc::capabilities::{Capability, Hello};
     use ipc::named::{ChatFind, ChatStop, ResolveExistingChat};
 
@@ -399,7 +400,7 @@ pub(super) fn connect_handshake(
         )
         .map_err(|e| e.to_string())?;
     let mut answered = Capabilities::default();
-    let mut device_id = None;
+    let (mut device_id, mut turn) = (None, None);
     let response = receive_handshake_decoding(stream, codec, 1, expected, timeout, |bytes| {
         let hello = Hello::<ServerEnvelope>::decode(bytes)?;
         if remote.is_some()
@@ -408,6 +409,7 @@ pub(super) fn connect_handshake(
             return Err(error.into());
         }
         answered = hello.capabilities.ok().flatten().unwrap_or_default();
+        turn = hello.turn;
         device_id = hello
             .device_id
             .filter(|_| answered.contains(Capability::DeviceIdentity));
@@ -426,20 +428,20 @@ pub(super) fn connect_handshake(
             } else if let Some(local) = local {
                 local.record(device_id);
             }
-            Ok((proof, answered))
+            Ok((DaemonRun { proof, turn }, answered))
         }
         _ => Err("Daemon did not complete native chat handshake".into()),
     }
 }
 /// Opens a native chat on `stream`, handshaking only a bare connection, and
-/// returns the stream with the daemon's proof and what both understand. A proven connection meets
-/// `expected` as the daemon would have answered its `Connect`.
+/// returns the stream with its daemon and what both understand. A proven
+/// connection meets `expected` as the daemon would have answered its `Connect`.
 pub(super) fn chat_handshake(
     stream: ChatStream,
     codec: &mut FrameCodec,
     expected: Option<&HostSessionProof>,
     intent: Intent,
-) -> Result<(UnixStream, HostSessionProof, Capabilities), HandshakeError> {
+) -> Result<(UnixStream, DaemonRun, Capabilities), HandshakeError> {
     let stream = match stream {
         ChatStream::Bare(stream) if intent == Intent::OpenHistory => {
             crate::control::ControlClient::from_stream_with_deadline(
@@ -451,15 +453,15 @@ pub(super) fn chat_handshake(
         }
         stream => stream,
     };
-    let (stream, proof, capabilities) = match stream {
+    let (stream, run, capabilities) = match stream {
         ChatStream::Bare(mut stream) => {
-            let (proof, capabilities) =
+            let (run, capabilities) =
                 connect_handshake(&mut stream, codec, expected, CHAT_ATTACH_TIMEOUT)?;
-            (stream, proof, capabilities)
+            (stream, run, capabilities)
         }
         ChatStream::Proven {
             stream,
-            proof,
+            run,
             capabilities,
         } => {
             if intent == Intent::OpenHistory
@@ -470,14 +472,14 @@ pub(super) fn chat_handshake(
                 );
             }
             if let Some(expected) = expected {
-                ipc::validate_proof(Some(expected), &proof)
+                ipc::validate_proof(Some(expected), &run.proof)
                     .map_err(|error| HandshakeError::ProofChanged(Some(error)))?;
             }
-            (stream, proof, capabilities)
+            (stream, run, capabilities)
         }
     };
     set_chat_timeouts(&stream)?;
-    Ok((stream, proof, capabilities))
+    Ok((stream, run, capabilities))
 }
 
 pub(super) fn read_history_attachment(

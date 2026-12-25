@@ -8,8 +8,8 @@ use crate::{
     model::{HostSessionProof, TerminalId},
     terminal_ipc::{
         EncodedFrame, FrameCodec, FrameError, PROTOCOL_VERSION, ProtocolError, ProtocolErrorCode,
-        ServerEnvelope, ServerEnvelopeRef, ServerMessage, ServerResponse,
-        capabilities::Capabilities, named::NamedEnvelope,
+        ServerEnvelope, ServerEnvelopeRef, ServerMessage, ServerResponse, capabilities::Trailer,
+        named::NamedEnvelope,
     },
 };
 
@@ -57,7 +57,7 @@ pub(crate) struct Outbound {
 #[derive(Debug)]
 enum Encoding {
     Baseline,
-    Hello(Capabilities, Option<crate::device::DeviceId>),
+    Hello(Trailer),
     Named(Box<NamedEnvelope>),
 }
 
@@ -174,12 +174,9 @@ impl Outbound {
         }
     }
 
-    pub(crate) fn with_hello(
-        mut self,
-        answer: Option<(Capabilities, Option<crate::device::DeviceId>)>,
-    ) -> Self {
-        if let Some((capabilities, device_id)) = answer {
-            self.encoding = Encoding::Hello(capabilities, device_id);
+    pub(crate) fn with_hello(mut self, answer: Option<Trailer>) -> Self {
+        if let Some(answer) = answer {
+            self.encoding = Encoding::Hello(answer);
         }
         self
     }
@@ -204,8 +201,8 @@ impl Outbound {
         codec: &mut FrameCodec,
         writer: &mut impl io::Write,
     ) -> Result<(), String> {
-        let result = if let Encoding::Hello(capabilities, device_id) = self.encoding {
-            codec.write(writer, &capabilities.with_device_id(self.wire(), device_id))
+        let result = if let Encoding::Hello(trailer) = self.encoding {
+            codec.write(writer, &trailer.with_frame(self.wire()))
         } else if let Encoding::Named(reply) = &self.encoding {
             codec.write(writer, &reply.wire())
         } else if let Payload::Shared(publication) = &self.payload
@@ -590,6 +587,8 @@ struct QueueState {
     discarded: VecDeque<Outbound>,
     close_after_drain: bool,
     aborted: bool,
+    /// Nothing is queued any more, while the connection stays open.
+    mute: bool,
 }
 
 impl QueueState {
@@ -668,6 +667,13 @@ impl DeliveryQueue {
         let _ = self.older.set(client);
     }
 
+    /// Sends nothing more by itself, for a client that asks in words of any
+    /// version and can't read this protocol's messages. The connection closes
+    /// with the queue, as every other does.
+    pub(crate) fn mute(&self) {
+        self.lock().mute = true;
+    }
+
     /// Enqueues a message without allowing a slow client to apply backpressure
     /// to a terminal worker. Redraw edges and chat activity for the same
     /// session and full Work board publications are collapsed to the newest
@@ -685,7 +691,7 @@ impl DeliveryQueue {
     pub(crate) fn push(&self, message: impl Into<Outbound>) -> Result<(), DeliveryError> {
         let message = message.into();
         let mut state = self.lock();
-        if state.aborted || state.close_after_drain {
+        if state.aborted || state.close_after_drain || state.mute {
             return Err(DeliveryError::Closed);
         }
         let backlog = state.backlog();

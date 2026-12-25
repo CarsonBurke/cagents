@@ -60,11 +60,15 @@ use std::{
 };
 
 use serde::Deserialize;
-#[cfg(any(feature = "host", target_os = "macos", feature = "test-support"))]
+#[cfg(any(
+    feature = "host",
+    feature = "test-support",
+    all(test, target_os = "macos")
+))]
 use serde::Serialize;
 use thiserror::Error;
 
-use crate::model::{BootId, HostSessionProof};
+use crate::model::{BootId, DaemonTurn, HostSessionProof};
 pub use crate::user_runtime::current_uid;
 use crate::{instance, terminal_ipc::SOCKET_FILE_NAME};
 
@@ -358,10 +362,17 @@ pub struct HostLease {
     socket_path: PathBuf,
     lock: File,
     shared_handoff: bool,
+    /// `None` for a lease no daemon serves under.
+    turn: Option<DaemonTurn>,
     _store_maintenance: Option<crate::instance::OwnedLock>,
 }
 
 impl HostLease {
+    /// Which daemon of this boot holds this lease.
+    pub fn turn(&self) -> Option<DaemonTurn> {
+        self.turn
+    }
+
     #[cfg(any(feature = "host", feature = "test-support"))]
     pub fn acquire(paths: &RuntimePaths, proof: &HostSessionProof) -> Result<Self, PlatformError> {
         Self::acquire_with_handoff(paths, proof, None)
@@ -479,7 +490,8 @@ impl HostLease {
                 result => break result?,
             }
         }
-        let record = lock_owner_bytes(std::process::id(), proof)?;
+        let turn = next_turn(&lock, &proof.boot_id);
+        let record = lock_owner_bytes(std::process::id(), proof, turn)?;
         before_write(&lock, &record)?;
         #[cfg(all(feature = "host", any(test, target_os = "macos")))]
         if !shared_handoff
@@ -492,6 +504,7 @@ impl HostLease {
             socket_path: paths.socket.clone(),
             lock,
             shared_handoff,
+            turn: Some(turn),
             _store_maintenance: None,
         })
     }
@@ -567,6 +580,7 @@ impl HostLease {
             socket_path: paths.socket.clone(),
             lock,
             shared_handoff: false,
+            turn: None,
             _store_maintenance: None,
         })
     }
@@ -598,6 +612,7 @@ impl HostLease {
             socket_path: paths.socket.clone(),
             lock,
             shared_handoff: false,
+            turn: None,
             _store_maintenance: None,
         })
     }
@@ -627,6 +642,7 @@ impl HostLease {
                 socket_path: paths.socket.clone(),
                 lock,
                 shared_handoff: true,
+                turn: None,
                 _store_maintenance: Some(maintenance),
             });
         }
@@ -865,18 +881,49 @@ impl Drop for HostLease {
     }
 }
 
-#[cfg(any(feature = "host", target_os = "macos", feature = "test-support"))]
+#[cfg(any(
+    feature = "host",
+    feature = "test-support",
+    all(test, target_os = "macos")
+))]
 #[derive(Serialize)]
 struct LockMetadata<'a> {
     pid: u32,
     proof: &'a HostSessionProof,
+    turn: DaemonTurn,
 }
 
-#[cfg(any(feature = "host", target_os = "macos", feature = "test-support"))]
-pub(crate) fn lock_owner_bytes(pid: u32, proof: &HostSessionProof) -> io::Result<Vec<u8>> {
-    let mut record = serde_json::to_vec(&LockMetadata { pid, proof })?;
+#[cfg(any(
+    feature = "host",
+    feature = "test-support",
+    all(test, target_os = "macos")
+))]
+pub(crate) fn lock_owner_bytes(
+    pid: u32,
+    proof: &HostSessionProof,
+    turn: DaemonTurn,
+) -> io::Result<Vec<u8>> {
+    let mut record = serde_json::to_vec(&LockMetadata { pid, proof, turn })?;
     record.push(b'\n');
     Ok(record)
+}
+
+/// The turn of the daemon that takes this lease in `boot`. The record of an
+/// earlier boot, a torn one, and one by a daemon that names no turn say
+/// nothing of this boot's turns, and the new daemon's proof differs from
+/// theirs, so counting starts over.
+#[cfg(any(feature = "host", feature = "test-support"))]
+fn next_turn(lock: &File, boot: &BootId) -> DaemonTurn {
+    #[derive(Deserialize)]
+    struct Previous {
+        proof: HostSessionProof,
+        turn: DaemonTurn,
+    }
+    lease_handoff::read_owner_bytes(lock)
+        .ok()
+        .and_then(|record| serde_json::from_slice::<Previous>(&record).ok())
+        .filter(|previous| previous.proof.is_complete() && previous.proof.boot_id == *boot)
+        .map_or(DaemonTurn::FIRST, |previous| previous.turn.next())
 }
 
 /// Keep the inode and the single JSON record legacy readers expect. If the
@@ -948,6 +995,16 @@ pub(crate) fn running_executable() -> Result<Option<PathBuf>, PlatformError> {
 pub(crate) fn running_executable_at(
     paths: &RuntimePaths,
 ) -> Result<Option<PathBuf>, PlatformError> {
+    // The pinned owner answers for itself, so a successor to its pid cannot.
+    Ok(running_process_at(paths)?
+        .map(|process| process.executable())
+        .transpose()?)
+}
+
+/// Pins this instance's live, kernel-verified lock owner.
+pub(crate) fn running_process_at(
+    paths: &RuntimePaths,
+) -> Result<Option<PinnedProcess>, PlatformError> {
     let mut lock = match OpenOptions::new()
         .read(true)
         .custom_flags(LOCK_OPEN_FLAGS)
@@ -957,11 +1014,7 @@ pub(crate) fn running_executable_at(
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error.into()),
     };
-    let Some(process) = daemon_pidfd_from_lock(&mut lock, paths)? else {
-        return Ok(None);
-    };
-    // The pinned owner answers for itself, so a successor to its pid cannot.
-    Ok(Some(process.executable()?))
+    daemon_pidfd_from_lock(&mut lock, paths)
 }
 
 /// Authenticate the current socket against the daemon's exclusive lease before
