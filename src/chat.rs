@@ -4229,6 +4229,10 @@ impl Request {
     }
 }
 
+/// What waits for a person's answer. A version that doesn't know a field a
+/// later one adds, here or in any part of it, takes the request for one it
+/// can't read whole, unless the field is empty, `false` or zero: let that mean
+/// the same as leaving the field out.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(remote = "Self")]
 pub struct Request {

@@ -350,20 +350,32 @@ impl RemoteActor {
             binary
         };
         if !binary {
-            return match self.answer_until::<Option<ServerResponse>>(
-                "presentation",
-                json!([id, after]),
-                deadline,
-            )? {
-                Ok(response) => {
-                    let response = response.unwrap_or(ServerResponse::ChatSnapshot {
-                        chat_id: id,
-                        snapshot: None,
-                    });
-                    self.bind_presented(response.into()).map(Ok)
-                }
-                Err(refusal) => Ok(Err(refusal)),
+            let present = |after: Option<u64>| {
+                self.answer_until::<Option<reading::Presented>>(
+                    "presentation",
+                    json!([id, after]),
+                    deadline,
+                )
             };
+            let mut answer = present(after)?;
+            if matches!(answer, Ok(Some(reading::Presented::UnknownChange))) {
+                answer = present(None)?;
+            }
+            let response = match answer {
+                Ok(Some(reading::Presented::Known(response))) => response,
+                Ok(None) => ServerResponse::ChatSnapshot {
+                    chat_id: id,
+                    snapshot: None,
+                },
+                Ok(Some(reading::Presented::UnknownChange)) => {
+                    return Ok(Err(
+                        "Another version of cagents runs this chat and didn\u{2019}t give all of it"
+                            .into(),
+                    ));
+                }
+                Err(refusal) => return Ok(Err(refusal)),
+            };
+            return self.bind_presented(response.into()).map(Ok);
         }
         let bytes = (|| {
             #[cfg(debug_assertions)]

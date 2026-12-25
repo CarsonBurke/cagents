@@ -17,6 +17,10 @@ pub const UNKNOWN_KIND: &str = "This version of cagents doesn\u{2019}t know this
 /// What a card says of a request that another version of cagents holds and
 /// that says more than this one can read.
 pub const UNREAD_PART: &str = "Another version of cagents runs this chat, and this one can\u{2019}t read everything this request says.";
+/// What stands for a message that another version of cagents holds and that
+/// says nothing this one can read.
+pub const UNREAD_ITEM: &str =
+    "Another version of cagents runs this chat, and this one can\u{2019}t show this part of it.";
 /// What an answer says of itself when this version doesn't know what it does.
 pub const UNKNOWN_ANSWER: &str = "This version of cagents doesn\u{2019}t know this answer.";
 /// What the answers to a Codex command that allow or refuse it alone are
@@ -284,6 +288,13 @@ impl Request {
                 self.subject = Some(Box::new(Subject::unread(&self.title, &self.description)));
             }
         }
+    }
+
+    /// Whether this request says more than this version can read.
+    pub fn is_unread(&self) -> bool {
+        self.subject
+            .as_ref()
+            .is_some_and(|subject| subject.is_unread())
     }
 
     /// Takes out a subject that wasn't read whole, so that whoever asked this
