@@ -10,6 +10,7 @@ use std::{
     fmt,
     io::Write,
     path::{Path, PathBuf},
+    sync::atomic::AtomicBool,
 };
 
 use super::{
@@ -43,6 +44,19 @@ pub trait DeviceFiles: Send + Sync + fmt::Debug {
     /// One connection for a read's requests.
     fn connect(&self) -> Result<Box<dyn DeviceSession>, String>;
 
+    /// The answer to a read made before the person asks for it, if there is
+    /// one by the time `cancel` ends it. A device that can't answer without
+    /// holding up the person's own reads gives none. `asked` is set once the
+    /// device is being asked, when waiting for this beats asking again.
+    fn ahead(
+        &self,
+        _request: &RepositoryRequest,
+        _cancel: &CancellationToken,
+        _asked: &AtomicBool,
+    ) -> Option<RepositoryReply> {
+        None
+    }
+
     /// Sends one save, whose outcome is unknown when the connection fails
     /// after sending it.
     fn save(&self, request: FileWriteRequest) -> Result<FileWriteOutcome, FileSaveFailure>;
@@ -60,6 +74,15 @@ pub struct SelectedDevice;
 impl DeviceFiles for SelectedDevice {
     fn connect(&self) -> Result<Box<dyn DeviceSession>, String> {
         Ok(Box::new(crate::device_folders::DeviceFolders::open()?))
+    }
+
+    fn ahead(
+        &self,
+        request: &RepositoryRequest,
+        cancel: &CancellationToken,
+        asked: &AtomicBool,
+    ) -> Option<RepositoryReply> {
+        crate::device_folders::repository_ahead(request, cancel, asked)
     }
 
     fn save(&self, request: FileWriteRequest) -> Result<FileWriteOutcome, FileSaveFailure> {
@@ -393,6 +416,23 @@ pub(super) fn diff(
 ) -> Result<DiffContent, String> {
     let request = crate::diff_view::diff_request(worktree, pathspec, basis, old_path)?;
     ask(session, RepositoryRequest::Diff(request)).and_then(RepositoryReply::into_diff)
+}
+
+/// [`diff`], before the person asks for it.
+pub(super) fn diff_ahead(
+    device: &dyn DeviceFiles,
+    worktree: &Path,
+    pathspec: &Path,
+    basis: &DiffBasis,
+    old_path: Option<&Path>,
+    cancel: &CancellationToken,
+    asked: &AtomicBool,
+) -> Option<DiffContent> {
+    let request = crate::diff_view::diff_request(worktree, pathspec, basis, old_path).ok()?;
+    device
+        .ahead(&RepositoryRequest::Diff(request), cancel, asked)?
+        .into_diff()
+        .ok()
 }
 
 /// [`super::resolve_basis`], asked of the device's Git.

@@ -386,10 +386,20 @@ impl RepositoryRuntime {
         }
         self.next_diff_request = self.next_diff_request.wrapping_add(1).max(1);
         let request = self.next_diff_request;
-        let cancellation = CancellationToken::new();
         let pathspec = self
             .diff_pathspec()
             .unwrap_or_else(|| identity.path.clone());
+        // Leaving the file then ends the read this takes over. Both together
+        // have the time of one read.
+        let (ahead, cancellation) = self
+            .take_read_ahead(identity.generation, &pathspec, old_path.as_deref(), &basis)
+            .map_or_else(
+                || (None, CancellationToken::new()),
+                |reading| {
+                    let deadline = crate::device_service::read_deadline();
+                    (Some((reading.answer, deadline)), reading.cancellation)
+                },
+            );
         self.set_diff_state(
             basis.clone(),
             DiffState::Loading {
@@ -414,6 +424,7 @@ impl RepositoryRuntime {
             self.editor_font,
             self.diff_ignore_whitespace,
             plain_first,
+            ahead,
             cancellation,
         )
     }
@@ -741,6 +752,7 @@ impl RepositoryRuntime {
         self.document = DocumentState::Loading { predecessor };
         self.disk_comparison = None;
         self.diffs.clear();
+        self.read_ahead = None;
         self.expect_git_comparison();
         self.basis_resolution = None;
         self.apply_diff_viewport(
@@ -829,6 +841,7 @@ impl RepositoryRuntime {
             message,
         };
         self.diffs.clear();
+        self.read_ahead = None;
         self.stale_diff = None;
         self.basis_resolution = None;
         self.source_surface = SourceSurface::Editor;

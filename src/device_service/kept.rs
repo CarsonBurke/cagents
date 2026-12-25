@@ -14,9 +14,10 @@
 use super::{GitOperation, Operation, Reply, editor};
 use crate::agent_execution::Authority;
 use crate::control::{ControlClient, ControlError, DEVICE_OPERATION_DEADLINE};
-use crate::process::clock::since_boot;
+use crate::process::{CancellationToken, clock::since_boot};
 use crate::repository::RepositoryRequest;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -201,6 +202,14 @@ struct Idle {
     answered: Answered,
 }
 
+impl Idle {
+    /// Whether it may still be used. A daemon that stopped or was replaced
+    /// has closed it.
+    fn stands(&self, idle: Duration) -> bool {
+        self.answered.left(idle).is_some() && self.client.is_quiet()
+    }
+}
+
 #[derive(Default)]
 struct State {
     idle: Vec<Idle>,
@@ -288,8 +297,7 @@ impl Kept {
             let mut state = self.state();
             let mut lent = None;
             while let Some(kept) = state.idle.pop() {
-                // A daemon that stopped or was replaced has closed it.
-                if kept.answered.left(self.idle).is_some() && kept.client.is_quiet() {
+                if kept.stands(self.idle) {
                     lent = Some(kept);
                     break;
                 }
@@ -305,6 +313,29 @@ impl Kept {
             answered,
         };
         (place, client)
+    }
+
+    /// A place for a read nobody waits for yet, with a connection if one can
+    /// be spared: the one used last stays for the person's next read. `None`
+    /// when none is kept, as when the link is down or all are in use.
+    fn spare(self: &Arc<Self>) -> Option<(Place, Option<ControlClient>)> {
+        let (link, stands, lent, unfit) = {
+            let mut state = self.state();
+            let (mut fit, unfit): (Vec<_>, Vec<_>) = std::mem::take(&mut state.idle)
+                .into_iter()
+                .partition(|kept| kept.stands(self.idle));
+            let stands = !fit.is_empty();
+            let lent = (fit.len() > 1).then(|| fit.remove(0));
+            state.idle = fit;
+            (state.link, stands, lent, unfit)
+        };
+        drop(unfit);
+        let place = Place {
+            kept: self.clone(),
+            link,
+            answered: None,
+        };
+        stands.then(|| (place, lent.map(|lent| lent.client)))
     }
 
     /// Closes each connection as its time runs out, and ends with the last.
@@ -529,6 +560,56 @@ impl Drop for Reader {
             place.keep(client);
         }
     }
+}
+
+/// The answer to a read made before the person asks for it, or `None` for
+/// whatever reason there isn't one: it isn't asked again, and one that is lost
+/// says nothing about the device's health. The person's own reads come first:
+/// this never uses the last kept connection, and `cancel` ends it by closing
+/// its own. It may take as long as theirs, since they may come to wait for it.
+/// `asked` is set as the question is sent: until then, giving up and asking on
+/// the connection left free is the sooner answer.
+pub(super) fn ahead<E>(
+    kept: &Arc<Kept>,
+    Read(read): Read<'_>,
+    cancel: &CancellationToken,
+    asked: &AtomicBool,
+    connect: impl FnOnce(Carries) -> Result<ControlClient, E>,
+) -> Option<Reply> {
+    // Given up while it waited for a thread.
+    if cancel.is_cancelled() {
+        return None;
+    }
+    let (place, lent) = kept.spare()?;
+    let mut client = match lent {
+        Some(client) => client,
+        None => {
+            let client = connect(Carries::Reads).ok()?;
+            if cancel.is_cancelled() {
+                place.answered_now().keep(client);
+                return None;
+            }
+            client
+        }
+    };
+    client.expect_loss(true);
+    let result = {
+        let _hang_up = client.hang_up_on(cancel).ok()?;
+        // Taken before `asked` is seen, so this ends before a read by whoever
+        // then waits for it would.
+        let deadline = Instant::now() + DEVICE_OPERATION_DEADLINE;
+        asked.store(true, Ordering::SeqCst);
+        if cancel.is_cancelled() {
+            return None;
+        }
+        client.device_read_until(read.clone(), deadline)
+    };
+    if answered(&result) && !cancel.is_cancelled() {
+        client.wanted_again();
+        client.expect_loss(false);
+        place.answered_now().keep(client);
+    }
+    result.ok()
 }
 
 /// Whether the connection had ended, or its daemon was stopping, before the

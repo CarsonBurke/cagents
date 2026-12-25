@@ -1242,7 +1242,10 @@ impl RepositoryRuntime {
                         // its buffer and scroll stay where the reader has them.
                         if self.source_surface == SourceSurface::Diff {
                             self.restore_native_viewport();
-                            let scroll = self.restore_visible_scroll();
+                            let scroll = Task::batch([
+                                self.restore_visible_scroll(),
+                                self.read_ahead_once_settled(identity.clone()),
+                            ]);
                             if self.followed().is_some() {
                                 // Gone back to, a commit may have been
                                 // rewritten since. Its rows tell what to look
@@ -1277,6 +1280,8 @@ impl RepositoryRuntime {
                 }
                 Task::none()
             }
+            // The application answers this one.
+            RepositoryAction::ReadAheadDue { .. } => Task::none(),
             RepositoryAction::EditLines { card, edit } => {
                 if !self.editable_surface_visible() {
                     return Task::none();
@@ -1868,6 +1873,7 @@ impl RepositoryRuntime {
                 self.document_reading = false;
                 self.document_reload_pending = false;
                 self.diffs.clear();
+                self.read_ahead = None;
                 self.basis_resolution = None;
                 self.source_surface = SourceSurface::Editor;
                 self.initial_load(card)

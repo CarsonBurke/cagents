@@ -11415,12 +11415,15 @@ mod repository_clone_navigation {
         read_again(&mut app, &fixture, &key, card).await;
         assert_eq!(head(&app), git(&fixture, &["rev-parse", "topic"]));
         assert_eq!(position(&app, card), "Not the latest · 1 of 2 on branch");
+        let next = app.next_committed_comparison(card).unwrap();
         let task = app.step_review_file(card, true);
         settle(&mut app, task).await;
         assert_eq!(
             runtime(&app, card).selected_path(),
             Some(Path::new("other.txt"))
         );
+        assert_eq!(next.path, Path::new("other.txt"));
+        assert_eq!(next.basis, *runtime(&app, card).selected_diff_basis());
         assert_eq!(head(&app), git(&fixture, &["rev-parse", "elsewhere"]));
         assert_eq!(position(&app, card), "2 of 2 on branch");
     }
@@ -11470,6 +11473,28 @@ mod repository_clone_navigation {
         let source = app.sidebar_model.source_control.as_ref().unwrap();
         assert!(source.commit_changes.is_none(), "the panel is back");
         read_again(&mut app, &fixture, &key, card).await;
+        let next = app.next_committed_comparison(card).unwrap();
+        assert_eq!(next.path, Path::new("other.txt"));
+        assert_eq!(next.basis, basis);
+
+        // Due while a dialog is open, it waits for that to close.
+        let identity = crate::repository_widget::AsyncIdentity {
+            card,
+            worktree: fixture.root.clone(),
+            path: "current.txt".into(),
+            generation: 1,
+        };
+        let waits = |app: &mut Cagents| repository_runtime_mut(app, card).take_waiting_read_ahead();
+        let due = RepositoryAction::ReadAheadDue {
+            identity: identity.clone(),
+        };
+        app.device_ui.open = true;
+        drop(app.update(Message::Repository(due.clone())));
+        assert_eq!(waits(&mut app), Some(identity));
+        drop(app.update(Message::Repository(due)));
+        app.device_ui.open = false;
+        drop(app.update(Message::ChromeUi(chrome_ui::Action::ToggleProjects)));
+        assert_eq!(waits(&mut app), None);
 
         for (forward, shows, at) in [
             (true, "other.txt", "2 of 2 in commit"),
@@ -11508,6 +11533,11 @@ mod repository_clone_navigation {
         settle(&mut app, task).await;
         let card = app.workspace.focused().unwrap();
         assert_shows(&app, card, "current.txt", &unstaged);
+        assert_eq!(
+            app.next_committed_comparison(card),
+            None,
+            "what isn't committed is read when it is opened"
+        );
         assert_eq!(current_change(runtime(&app, card)), 0);
 
         let press = |character: &str, repeat: bool| {

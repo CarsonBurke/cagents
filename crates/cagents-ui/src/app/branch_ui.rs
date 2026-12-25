@@ -1284,13 +1284,7 @@ impl Cagents {
                 self.open_working_comparison(key, path, area, Some(card))
             }
             ReviewScope::Commit(oid) => {
-                let Some(parent) = self
-                    .sidebar_model
-                    .source_control
-                    .as_ref()
-                    .and_then(|source| source.commit_files(&oid))
-                    .map(|changes| changes.commit.parent.clone())
-                else {
+                let Some(basis) = self.committed_basis(&ReviewScope::Commit(oid.clone())) else {
                     return (Task::none(), None);
                 };
                 self.sidebar_state.apply(&SidebarAction::OpenCommitFile {
@@ -1298,28 +1292,17 @@ impl Cagents {
                     oid: oid.clone(),
                     path: path.clone(),
                 });
-                self.open_committed_comparison(
-                    key,
-                    path,
-                    old_path,
-                    DiffBasis::CommitToParent { oid, parent },
-                    Some(card),
-                )
+                self.open_committed_comparison(key, path, old_path, basis, Some(card))
             }
             ReviewScope::Branch => {
-                let Some(branch) = self
-                    .sidebar_model
-                    .source_control
-                    .as_ref()
-                    .and_then(|source| self.listed_branch(source))
+                let Some(DiffBasis::MergeBaseToHead {
+                    base_ref,
+                    head,
+                    merge_base,
+                }) = self.committed_basis(&ReviewScope::Branch)
                 else {
                     return (Task::none(), None);
                 };
-                let (base_ref, head, merge_base) = (
-                    branch.base_ref.clone(),
-                    branch.head.clone(),
-                    branch.merge_base.clone(),
-                );
                 self.sidebar_state.apply(&SidebarAction::OpenBranchFile {
                     key: key.clone(),
                     path: path.clone(),
@@ -1341,6 +1324,87 @@ impl Cagents {
                 )
             }
         }
+    }
+
+    /// The commits a file of `scope` is compared between. `None` for what
+    /// isn't committed, and while the list isn't there.
+    fn committed_basis(&self, scope: &ReviewScope) -> Option<DiffBasis> {
+        let source = self.sidebar_model.source_control.as_ref()?;
+        match scope {
+            ReviewScope::Changes(_) => None,
+            ReviewScope::Commit(oid) => Some(DiffBasis::CommitToParent {
+                oid: oid.clone(),
+                parent: source.commit_files(oid)?.commit.parent.clone(),
+            }),
+            ReviewScope::Branch => {
+                let branch = self.listed_branch(source)?;
+                Some(DiffBasis::MergeBaseToHead {
+                    base_ref: branch.base_ref.clone(),
+                    head: branch.head.clone(),
+                    merge_base: branch.merge_base.clone(),
+                })
+            }
+        }
+    }
+
+    fn comparing_pane(&mut self, card: CardId) -> Option<&mut RepositoryRuntime> {
+        match self.cards.get_mut(&card)? {
+            CardRuntime::Repository(runtime) => Some(runtime),
+            CardRuntime::PullRequests(pane) => Some(&mut pane.runtime),
+            _ => None,
+        }
+    }
+
+    /// Has the pane that `identity` names read the comparison its next step
+    /// opens, once the person is in it and in no dialog.
+    pub(super) fn read_next_comparison(
+        &mut self,
+        identity: repository_widget::AsyncIdentity,
+    ) -> Task<Message> {
+        let card = identity.card;
+        if self.workspace.focused() != Some(card) || self.modal_is_open() {
+            if let Some(runtime) = self.comparing_pane(card) {
+                runtime.read_ahead_later(identity);
+            }
+            return Task::none();
+        }
+        let next = match self.cards.get(&card) {
+            Some(CardRuntime::Repository(_)) => self.next_committed_comparison(card),
+            Some(CardRuntime::PullRequests(pane)) => pane.review.next_comparison(&pane.runtime),
+            _ => None,
+        };
+        let Some(next) = next else {
+            return Task::none();
+        };
+        let Some(runtime) = self.comparing_pane(card) else {
+            return Task::none();
+        };
+        repository_task(runtime.read_ahead(identity, next))
+    }
+
+    /// [`Self::read_next_comparison`] for the pane in use, if that waited for
+    /// the person to come back to it.
+    pub(super) fn read_waiting_comparison(&mut self) -> Task<Message> {
+        self.workspace
+            .focused()
+            .and_then(|card| self.comparing_pane(card))
+            .and_then(RepositoryRuntime::take_waiting_read_ahead)
+            .map_or_else(Task::none, |identity| self.read_next_comparison(identity))
+    }
+
+    /// What the next step from the file `card` shows compares, where that is
+    /// commits.
+    pub(super) fn next_committed_comparison(
+        &self,
+        card: CardId,
+    ) -> Option<repository_widget::NextComparison> {
+        let (_, scope, position) = self.review_position(card)?;
+        let (scope, file) = self.review_neighbor(&scope, &position, true)?;
+        Some(repository_widget::NextComparison {
+            path: file.path.as_path().to_owned(),
+            old_path: file.old_path.map(|path| path.as_path().to_owned()),
+            basis: self.committed_basis(&scope)?,
+        })
     }
 
     /// Opens a comparison of `path` in a repository browser that can take it.
