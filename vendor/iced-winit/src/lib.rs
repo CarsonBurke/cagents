@@ -95,7 +95,6 @@ where
     let settings = program.settings();
     let window_settings = program.window();
 
-    #[cfg_attr(not(target_os = "macos"), expect(unused_mut))]
     let mut event_loop = EventLoop::builder();
     #[cfg(target_os = "macos")]
     {

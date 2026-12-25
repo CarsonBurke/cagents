@@ -252,6 +252,20 @@ impl State {
         Ok(())
     }
 
+    /// What has the window when this program can't go on with what the next
+    /// one has written: that one, unless it crashed. Another version may not
+    /// even be able to read it.
+    fn opens_anew(&self) -> Program {
+        let program = match self.following.asked() {
+            Some(asked) if self.crashed.is_none() => &asked.program,
+            _ => &self.me.program,
+        };
+        Program {
+            program: program.clone(),
+            arguments: self.me.arguments.clone(),
+        }
+    }
+
     fn enter(&mut self, stage: Stage) -> u64 {
         STANDS_STILL.store(matches!(stage, Stage::Leaving { .. }), Ordering::Relaxed);
         self.stage = stage;
@@ -535,13 +549,29 @@ impl Cagents {
                 .unwrap_or_else(PoisonError::into_inner)
                 .is_some_and(|typed| typed.elapsed() < TYPES)
             || self.chat_ui.dictation.listening()
-            || self.cards.values().any(|runtime| {
-                matches!(runtime, CardRuntime::Terminal(terminal) if terminal.typing_waiting())
+            || self.browser_downloads_under_way()
+            // The next program opens files while this one still runs, and only
+            // finds the copies of unsaved text that a program left behind.
+            || self.device_ui.dirty()
+            || self.cards.values().any(|runtime| match runtime {
+                CardRuntime::Repository(editor) => editor.is_dirty(),
+                CardRuntime::Terminal(terminal) => terminal.typing_waiting(),
+                _ => false,
             })
             || self
                 .window_update_blocker()
                 .inspect(|why| tracing::debug!(%why, "this window keeps its program for now"))
                 .is_some()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn browser_downloads_under_way(&self) -> bool {
+        self.browser_downloads.under_way()
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn browser_downloads_under_way(&self) -> bool {
+        false
     }
 
     fn follow_later(&mut self) -> Task<Message> {
@@ -745,7 +775,7 @@ impl Cagents {
                 let keeper = (self.succession.host.as_ref()).is_some_and(|host| host.own.is_none());
                 if !keeper {
                     let again = window_host::start_again(
-                        &self.succession.me,
+                        &self.succession.opens_anew(),
                         self.succession.following.tried(),
                         self.succession.crashed.as_deref(),
                     );
@@ -870,6 +900,38 @@ mod tests {
         }));
         assert!(matches!(app.succession.stage, Stage::Settled));
         assert_eq!(app.succession.looks, 1, "it goes to its program later");
+    }
+
+    /// It was called off or too slow, and has changed what this one saved.
+    #[test]
+    fn a_program_that_did_not_crash_keeps_the_window_it_wrote_to() {
+        let versions = tempfile::tempdir().unwrap();
+        let next = versions.path().join("2/bin/cagents-ui");
+        std::fs::create_dir_all(next.parent().unwrap()).unwrap();
+        std::fs::copy("/bin/sh", &next).unwrap();
+        let mut state = State::default();
+        state.me = Program {
+            program: "/versions/1/bin/cagents-ui".into(),
+            arguments: vec!["--window".into(), "primary".into()],
+        };
+        state.following = Following::new(Some("/versions/1".into()), None);
+        assert!(state.following.meets(&Hello {
+            tree: Some(versions.path().join("2")),
+            pid: 10,
+            serving: true,
+            ..Hello::default()
+        }));
+        state.following.asks().unwrap();
+        assert_eq!(
+            state.opens_anew(),
+            Program {
+                program: next,
+                arguments: state.me.arguments.clone(),
+            }
+        );
+
+        state.crashed = Some("its window ended before its first picture".into());
+        assert_eq!(state.opens_anew(), state.me);
     }
 
     /// An event loop that fails drops the application as well, and whoever
