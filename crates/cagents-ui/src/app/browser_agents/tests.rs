@@ -814,6 +814,88 @@ fn a_tab_shows_a_page_title_cleaned() {
     assert_eq!(app.card_state(card).unwrap().title, "localhost:5173");
 }
 
+/// Whatever names a page by its address reads what the pane last reported.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_page_with_a_very_long_address_is_named_by_its_site_everywhere() {
+    use crate::browser::HostedPage;
+    let first = "https://example.test/";
+    let long = |start: &str| format!("{start}{}", "a".repeat(20_000));
+    for (address, shown, site) in [
+        (
+            long("https://other.example/?q="),
+            "https://other.example/",
+            "other.example",
+        ),
+        (
+            long("https://name:"),
+            "about:blank",
+            BrowserSession::UNSITED,
+        ),
+    ] {
+        for agents in [false, true] {
+            let (mut app, card) = if agents {
+                let (app, card, _) = running_agent_page();
+                (app, card)
+            } else {
+                running_persons_page()
+            };
+            app.browser_session_mut(card).unwrap().fidelity =
+                BrowserRestoreFidelity::HistoryAndScroll;
+            let profile = match &app.cards[&card] {
+                CardRuntime::Browser(browser) => browser.profile.clone(),
+                _ => unreachable!(),
+            };
+            let mut page = HostedPage::open(first);
+            for sent in [
+                HostedPage::address(first),
+                HostedPage::history(&[first], 0),
+                HostedPage::address(&address),
+                HostedPage::document(),
+                HostedPage::history(&[first, &address], 1),
+            ] {
+                for event in page.host_sends(sent) {
+                    drop(app.update(Message::BrowserEvent {
+                        card,
+                        profile: profile.clone(),
+                        event,
+                    }));
+                }
+            }
+            drop(app.sync_chrome());
+
+            // The address bar, and what copying from it takes.
+            let CardRuntime::Browser(browser) = &app.cards[&card] else {
+                unreachable!()
+            };
+            assert_eq!(browser.address.editable_str(true), shown);
+            assert!(!browser.address.as_str().contains("example.test"));
+            // The system browser.
+            let (_, opened) = app.browser_system_request(card).unwrap();
+            assert_eq!(opened.as_str(), shown);
+            // The saved name, and the tab of a page that is the person's.
+            let state = app.card_state(card).unwrap();
+            assert_eq!(state.title, site);
+            if !agents {
+                assert_eq!(app.card_chrome[&card].tab_title(), site);
+            }
+            // What the daemon tells the agent of its page.
+            let pane = Pane::from_card(state, None).unwrap();
+            let CardKind::Browser(told) = &pane.kind else {
+                unreachable!()
+            };
+            assert_eq!(told.current_url.as_str(), shown);
+            // What a restart reopens.
+            let CardKind::Browser(session) = &state.kind else {
+                unreachable!()
+            };
+            let saved = session.durable_descriptor();
+            assert_eq!(saved.current_url.as_str(), shown);
+            assert_eq!(saved.history[saved.history_index].as_str(), shown);
+        }
+    }
+}
+
 /// Earlier builds saved a page's title as its pane's.
 #[cfg(target_os = "linux")]
 #[test]

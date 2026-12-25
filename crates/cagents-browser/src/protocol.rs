@@ -69,7 +69,7 @@ pub const MAX_MESSAGE: usize = 64 * 1024;
 
 /// The longest address a message carries. A page can make its address
 /// megabytes long, with a `data:` URL or `history.pushState`; a longer one is
-/// cut short, so the address bar still shows how it starts.
+/// cut short, and the UI shows its site alone.
 pub const MAX_URL: usize = 16 * 1024;
 
 /// The longest link or image address an [`Event::ContextMenu`] carries, so
