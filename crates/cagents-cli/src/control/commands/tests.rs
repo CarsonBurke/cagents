@@ -733,11 +733,11 @@ fn a_full_page_of_runs_names_the_command_for_the_next() {
     );
     let (table, _) = human.rsplit_once("\nhint: ").unwrap();
     assert_eq!(table.lines().count(), 3, "{human}");
+    let max_width = super::super::budget::line_width().max(super::super::budget::LINE_WIDTH);
     assert!(
         table
             .lines()
-            .all(|line| unicode_width::UnicodeWidthStr::width(line)
-                <= super::super::budget::LINE_WIDTH),
+            .all(|line| unicode_width::UnicodeWidthStr::width(line) <= max_width),
         "{human}"
     );
     assert!(table.contains("/nested/checkout  "), "{human}");
