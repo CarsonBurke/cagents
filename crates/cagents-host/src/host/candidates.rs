@@ -145,6 +145,16 @@ impl Handle {
         self.store().author_lineages()
     }
 
+    /// The titles of the open candidates filed from a worktree `inside` admits.
+    pub(super) fn open_in(&self, inside: impl Fn(&Path) -> bool) -> Result<Vec<String>, String> {
+        let active = self.store().active()?;
+        Ok(active
+            .into_iter()
+            .filter(|candidate| inside(&candidate.worktree))
+            .map(|candidate| candidate.title)
+            .collect())
+    }
+
     pub(super) fn revision(&self, host: &SharedHost) -> Revision {
         self.refresh_if_due(host);
         Revision {
@@ -657,6 +667,15 @@ impl Handle {
             if !matches!(actor, Actor::User) {
                 self::actor(host, authority)?;
             }
+            // A removal looked for open candidates before it began.
+            super::worktree_removal::ensure_outside(host, &checkout.worktree).map_err(|error| {
+                ProtocolError {
+                    message:
+                        "This worktree is being removed, so no candidate can be filed from it."
+                            .into(),
+                    ..error
+                }
+            })?;
             self.store()
                 .create(
                     Candidate {

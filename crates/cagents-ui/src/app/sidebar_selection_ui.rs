@@ -1267,10 +1267,13 @@ impl Cagents {
             ));
             return Task::none();
         }
-        let check = self.check_worktree_deletions(selected.iter().filter_map(|row| match row {
-            SelectionRow::Worktree(project, worktree) => Some((*project, *worktree)),
-            _ => None,
-        }));
+        let check = self.check_worktree_deletions(
+            selected.iter().filter_map(|row| match row {
+                SelectionRow::Worktree(project, worktree) => Some((*project, *worktree)),
+                _ => None,
+            }),
+            &[],
+        );
         match selected
             .into_iter()
             .map(|row| self.selected_row_target(row))
@@ -1331,6 +1334,7 @@ impl Cagents {
                 dialog
                     .worktrees()
                     .map(|(project, worktree, _)| (project, worktree)),
+                &[],
             );
             self.sidebar_selection_ui.dialog = Some(dialog);
             let focus = iced::widget::operation::focus(close_focus_id());

@@ -54,6 +54,9 @@ pub(super) fn remove_worktree(
     }
     if close_sessions {
         removal.ensure_removable().map_err(refusal)?;
+        reservation
+            .ensure_no_open_candidate(host)
+            .map_err(refusal)?;
         let scope = ProjectSessionScope::new(vec![reservation.path().to_owned()], Vec::new());
         // Launch ownership authorizes the close. A reported working
         // directory can be stale or supplied by terminal output, so it only

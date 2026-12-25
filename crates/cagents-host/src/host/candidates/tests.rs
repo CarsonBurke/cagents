@@ -326,6 +326,65 @@ fn create(host: &SharedHost, id: CandidateId, worktree: &Path) -> Candidate {
     )
 }
 
+/// Files a candidate titled `title` from `worktree`, giving `host` a store in
+/// `directory` if it has none.
+pub(in crate::host) fn file(
+    host: &SharedHost,
+    directory: &Path,
+    worktree: &Path,
+    title: &str,
+) -> CandidateId {
+    if host.services().candidates().is_none() {
+        let store = Handle::at(&directory.join("candidates.sqlite3")).unwrap();
+        host.services().set_candidates(Some(store));
+    }
+    let id = Uuid::new_v4();
+    let request = Request::Create {
+        id,
+        title: title.into(),
+        description: String::new(),
+        directory: Some(worktree.to_owned()),
+        base_branch: Some("main".into()),
+    };
+    answer(host, request);
+    id
+}
+
+pub(in crate::host) fn dismiss(host: &SharedHost, id: CandidateId) {
+    answer(host, Request::Discard { id });
+}
+
+fn answer(host: &SharedHost, request: Request) {
+    let candidates = host.services().candidates().unwrap();
+    candidates
+        .process(host, Authority::default(), request)
+        .unwrap();
+}
+
+#[test]
+fn no_candidate_is_filed_from_a_worktree_being_removed() {
+    use crate::host::worktree_removal::Reservation;
+    let (temp, host, _repo, worktree) = fixture();
+    let creation = |id| Request::Create {
+        id,
+        title: "Late".into(),
+        description: String::new(),
+        directory: Some(worktree.clone()),
+        base_branch: Some("main".into()),
+    };
+    let handle = host.services().candidates().unwrap();
+    let reservation = Reservation::install(&host, &worktree).unwrap();
+    let error = handle
+        .process(&host, Authority::default(), creation(Uuid::new_v4()))
+        .unwrap_err();
+    assert!(error.message.contains("being removed"), "{error:?}");
+    assert!(handle.store().active().unwrap().is_empty());
+
+    drop(reservation);
+    file(&host, temp.path(), &worktree, "Later");
+    assert_eq!(handle.store().active().unwrap().len(), 1);
+}
+
 fn board_item() -> ItemRef {
     ItemRef {
         project: "/repo/.git".into(),

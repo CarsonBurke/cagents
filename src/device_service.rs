@@ -2338,6 +2338,34 @@ pub fn request_worktree_deletion(
         .map_err(WorktreeDeletionError::after_asking)
 }
 
+/// The open candidates of `project` on the computer this window shows, newest
+/// first. None from a daemon that can't list them.
+#[cfg(feature = "ui")]
+pub fn request_open_candidates(
+    project: PathBuf,
+) -> Result<Vec<crate::candidates::Candidate>, String> {
+    use crate::candidates::{ListFilter, ListState, MAX_LIMIT};
+    let mut client = editor_client()?;
+    let filter = ListFilter {
+        project: Some(project),
+        state: Some(ListState::Active),
+        has_pull_request: None,
+    };
+    let mut open = Vec::new();
+    let mut before = None;
+    while let Some(page) = client
+        .list_candidates(filter.clone(), before, MAX_LIMIT)
+        .map_err(reader_message)?
+    {
+        open.extend(page.rows.into_iter().map(|row| row.candidate));
+        before = page.earlier;
+        if before.is_none() {
+            break;
+        }
+    }
+    Ok(open)
+}
+
 #[cfg(feature = "ui")]
 impl WorktreeDeletionError {
     /// For a daemon that was reached and asked.

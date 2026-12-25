@@ -701,3 +701,58 @@ fn only_a_lock_an_interrupted_creation_left_is_cleared_for_a_deletion() {
     assert_eq!(ask().refusal(), None);
     assert!(!marker.exists());
 }
+
+/// Two candidates filed from one worktree: it can go with both, and not with
+/// one alone.
+#[test]
+fn a_worktree_stays_for_an_open_candidate_that_is_not_being_dismissed() {
+    use crate::candidates::State;
+    let candidate = |title: &str, worktree: &str| Candidate {
+        id: CandidateId::new_v4(),
+        title: title.into(),
+        description: String::new(),
+        project: "/repo/.git".into(),
+        worktree: worktree.into(),
+        branch: "feature".into(),
+        base_branch: "refs/heads/main".into(),
+        author: None,
+        created_ms: 100,
+        updated_ms: 100,
+        state: State::Open,
+        channel: None,
+        last_viewed_ms: None,
+        worktree_gone: false,
+        session_ended: false,
+    };
+    // Where `Answer::clean` was reviewed.
+    let open = [
+        candidate("Use a cache", "/repo/feature"),
+        candidate("Drop the cache", "/repo/feature"),
+        candidate("Elsewhere", "/repo/feature-2"),
+    ];
+    let judged = |answer, dismissing: &[CandidateId]| {
+        unless_kept(answer, &subject(), dismissing, |project| {
+            assert_eq!(project, Path::new("/repo/.git"));
+            Ok(open.to_vec())
+        })
+    };
+    let [first, second, _] = open.each_ref().map(|candidate| candidate.id);
+
+    let kept = judged(Answer::clean(), &[first]);
+    assert_eq!(kept.consent(false), None);
+    let refusal = kept.refusal().unwrap();
+    assert!(
+        refusal.contains("“Drop the cache” is still open"),
+        "{refusal}"
+    );
+    let refusal = judged(Answer::clean(), &[]).refusal().unwrap();
+    assert!(refusal.contains("“Use a cache” and 1 more"), "{refusal}");
+    assert_eq!(judged(Answer::clean(), &[first, second]), Answer::clean());
+
+    // What already refuses is said as it is, and the daemon still refuses
+    // what couldn't be asked about here.
+    let refused = Answer::Refused("It is locked.".into());
+    assert_eq!(judged(refused.clone(), &[]), refused);
+    let unknown = unless_kept(Answer::clean(), &subject(), &[], |_| Err("offline".into()));
+    assert_eq!(unknown, Answer::clean());
+}

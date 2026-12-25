@@ -841,28 +841,43 @@ impl Cagents {
         })
     }
 
-    /// Asks the daemon afresh what deleting each worktree would lose.
+    /// The open candidate that keeps `worktree`, as its last review says it.
+    pub(super) fn worktree_kept(&self, worktree: WorktreeId) -> Option<&str> {
+        match self.project_ui.deletion_checks.answer(worktree)? {
+            Answer::Kept(reason) => Some(reason),
+            _ => None,
+        }
+    }
+
+    /// Asks the daemon afresh what deleting each worktree would lose, once
+    /// the candidates in `dismissing` are closed.
     pub(super) fn check_worktree_deletions(
         &mut self,
         worktrees: impl IntoIterator<Item = (ProjectId, WorktreeId)>,
+        dismissing: &[crate::candidates::CandidateId],
     ) -> Task<Message> {
         let tasks = worktrees
             .into_iter()
             .filter_map(|(project, worktree)| {
                 let target = self.project_target(project, Some(worktree))?;
-                self.check_worktree_deletion(&target)
+                self.check_worktree_deletion(&target, dismissing)
             })
             .collect::<Vec<_>>();
         Task::batch(tasks)
     }
 
-    fn check_worktree_deletion(&mut self, target: &Target) -> Option<Task<Message>> {
+    fn check_worktree_deletion(
+        &mut self,
+        target: &Target,
+        dismissing: &[crate::candidates::CandidateId],
+    ) -> Option<Task<Message>> {
         let worktree = target.worktree?;
         let subject = self.deletion_subject(target)?;
         let check = self.project_ui.deletion_checks.ask(worktree);
         let creations = self.session.as_ref().map(SessionRuntime::operation_store);
+        let dismissing = dismissing.to_vec();
         Some(cosmic::task::future(async move {
-            let answer = worktree_deletion::reviewed(subject, creations).await;
+            let answer = worktree_deletion::reviewed(subject, creations, dismissing).await;
             Message::ProjectUi(Action::DeletionChecked {
                 check,
                 worktree,
@@ -2096,7 +2111,7 @@ impl Cagents {
                     // The button pressed goes away until the answer is in.
                     let focus =
                         iced::widget::operation::focus(delete_cancel_id()).map(cosmic::Action::App);
-                    let check = self.check_worktree_deletion(&target);
+                    let check = self.check_worktree_deletion(&target, &[]);
                     return Task::batch([focus, check.unwrap_or_else(Task::none)]);
                 }
             }
@@ -2423,7 +2438,7 @@ impl Cagents {
                 Consent::Device(_) => None,
             });
         let check = if blocker.is_none() {
-            self.check_worktree_deletion(&target)
+            self.check_worktree_deletion(&target, &[])
         } else {
             None
         };

@@ -5062,6 +5062,54 @@ fn dismissed_worktrees_go_only_on_their_reviews() {
     }
 }
 
+/// A worktree that a candidate outside the selection also uses stays, without
+/// holding up the rest of the group, and the person reads which one it is.
+#[test]
+fn a_worktree_another_open_candidate_uses_stays_when_its_group_goes() {
+    use crate::candidates::{Candidate, CandidateId, State};
+    use candidates_selection_ui::Action as Group;
+    let (mut app, _directory, _, worktrees) = two_worktrees();
+    let [shared, own] = worktrees.each_ref();
+    let candidates = [shared, own].map(|worktree| Candidate {
+        id: CandidateId::new_v4(),
+        title: "Fix".into(),
+        description: String::new(),
+        project: "/repo/.git".into(),
+        worktree: worktree.path.clone(),
+        branch: "feature".into(),
+        base_branch: "refs/heads/main".into(),
+        author: None,
+        created_ms: 100,
+        updated_ms: 100,
+        state: State::Open,
+        channel: None,
+        last_viewed_ms: None,
+        worktree_gone: false,
+        session_ended: false,
+    });
+    let ids = candidates.each_ref().map(|candidate| candidate.id);
+    drop(app.ask_candidates_dismissal(candidates.into()));
+    drop(app.update_candidates_selection(Group::DeleteWorktrees(true)));
+    let kept = Answer::Kept(crate::candidates::keeping(&["Drop the cache".into()]).unwrap());
+    app.project_ui.answer_deletion_check(shared.id, kept);
+    app.project_ui
+        .answer_deletion_check(own.id, Answer::clean());
+    assert!(app.candidates_selection_dialog().is_some());
+
+    drop(app.update_candidates_selection(Group::Confirm));
+    assert!(app.candidates_selection_ui.dialog.is_none());
+    let confirmed = &app.candidates_selection_ui.confirmed;
+    assert!(!confirmed.contains_key(&ids[0]) && confirmed.contains_key(&ids[1]));
+
+    drop(app.delete_dismissed_worktrees(ids.into(), "Dismissed 2 candidates".into(), None, false));
+    assert!(!app.project_ui.is_deleting(shared.id) && app.project_ui.is_deleting(own.id));
+    let said = &app.status.as_ref().unwrap().message;
+    assert!(
+        said.contains("Kept 1 worktree. The candidate “Drop the cache” is still open"),
+        "{said}"
+    );
+}
+
 /// The daemon can fail after it saved work and dropped Git's record, when the
 /// row's own reason would otherwise be all the person reads.
 #[test]

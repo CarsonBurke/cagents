@@ -3,6 +3,7 @@
 //! deletion runs only on what the person saw.
 use super::*;
 use crate::{
+    candidates::{Candidate, CandidateId},
     device_service::{WorktreeDeletionError, worktree_removal::CheckoutIdentity},
     model::WorktreeId,
     persistence::StateStore,
@@ -30,11 +31,22 @@ async fn in_turn<T: Send + 'static>(
 
 /// [`review`], in its turn. `creations` holds this window's worktree
 /// creations, one of which may have stopped before unlocking its worktree.
-pub(super) async fn reviewed(subject: Subject, creations: Option<Arc<StateStore>>) -> Answer {
+/// The candidates in `dismissing` close before the deletion.
+pub(super) async fn reviewed(
+    subject: Subject,
+    creations: Option<Arc<StateStore>>,
+    dismissing: Vec<CandidateId>,
+) -> Answer {
     in_turn(&REVIEWS, move || {
-        review_unlocked(&subject, review, |subject| {
+        let answer = review_unlocked(&subject, review, |subject| {
             creations.is_some_and(|store| clear_abandoned_lock(subject, &store))
-        })
+        });
+        unless_kept(
+            answer,
+            &subject,
+            &dismissing,
+            crate::device_service::request_open_candidates,
+        )
     })
     .await
     .unwrap_or_else(|error| Answer::unknown(&error.to_string()))
@@ -75,6 +87,8 @@ pub enum Answer {
     /// A device from before reviews would remove it: it is clean. The
     /// identity binds the removal where the device supports that.
     DeviceRemovable(Option<Box<CheckoutIdentity>>),
+    /// An open candidate keeps it, as this says.
+    Kept(String),
     /// Why there is nothing to confirm, as sentences.
     Refused(String),
 }
@@ -107,7 +121,7 @@ impl Answer {
                 delete_branch: delete_branch && landed_branch(review).is_some(),
             }),
             Self::DeviceRemovable(identity) => Some(Consent::Device(identity.clone())),
-            Self::Refused(_) => None,
+            Self::Kept(_) | Self::Refused(_) => None,
         }
     }
 
@@ -123,7 +137,7 @@ impl Answer {
         match self {
             Self::Reviewed(review) => review.refusal(),
             Self::DeviceRemovable(_) => None,
-            Self::Refused(reason) => Some(reason.clone()),
+            Self::Kept(reason) | Self::Refused(reason) => Some(reason.clone()),
         }
     }
 }
@@ -277,6 +291,38 @@ fn review_unlocked(
     } else {
         answer
     }
+}
+
+/// [`Answer::Kept`] in place of an `answer` that lets the worktree go while an
+/// open candidate outside `dismissing` was filed from it. The daemon refuses
+/// that deletion; this says so before anything is confirmed, so not knowing
+/// is no reason to refuse here.
+fn unless_kept(
+    answer: Answer,
+    subject: &Subject,
+    dismissing: &[CandidateId],
+    open: impl FnOnce(PathBuf) -> Result<Vec<Candidate>, String>,
+) -> Answer {
+    let folder = match &answer {
+        Answer::Reviewed(review) if review.refusal().is_none() => match review.inspection() {
+            // As the daemon resolved it, which is how candidates name it.
+            Some(inspection) => inspection.path.as_path(),
+            // Its folder is gone, and with it what a candidate could use.
+            None => return answer,
+        },
+        Answer::DeviceRemovable(_) => subject.path.as_path(),
+        _ => return answer,
+    };
+    let titles = open(subject.repository.clone())
+        .inspect_err(|error| tracing::warn!(%error, "could not read the open candidates"))
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|candidate| {
+            candidate.worktree.starts_with(folder) && !dismissing.contains(&candidate.id)
+        })
+        .map(|candidate| candidate.title)
+        .collect::<Vec<_>>();
+    crate::candidates::keeping(&titles).map_or(answer, Answer::Kept)
 }
 
 /// Unlocks the worktree if a creation in `store` locked it and stopped

@@ -40,6 +40,20 @@ pub struct Candidate {
     pub session_ended: bool,
 }
 
+/// Why a worktree stays: the candidates titled `open` were filed from it.
+pub fn keeping(open: &[String]) -> Option<String> {
+    let (first, more) = open.split_first()?;
+    Some(if more.is_empty() {
+        format!("The candidate “{first}” is still open in this worktree. Dismiss it first.")
+    } else {
+        format!(
+            "The candidate “{first}” and {} more are still open in this worktree. Dismiss them \
+             first.",
+            more.len()
+        )
+    })
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Author {
     pub session: TerminalId,
