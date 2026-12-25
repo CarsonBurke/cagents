@@ -1096,6 +1096,9 @@ async fn shell_path_in_mode(shell: &Path, mode: &str, timeout: Duration) -> Opti
     let mut command = Command::new(shell);
     command.args([mode, "-c", SHELL_PATH_COMMAND]);
     scrub(&mut command, SHELL_SCRUBBED_ENVIRONMENT);
+    for name in login_path::TERMINAL_INTEGRATION_ENVIRONMENT {
+        command.env_remove(name);
+    }
     if let Some(home) = std::env::var_os("HOME") {
         command.current_dir(home);
     }
