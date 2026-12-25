@@ -93,9 +93,9 @@ impl Claude {
     pub(super) fn await_bypass(&mut self, step: &mut Step) -> Result<(), String> {
         if self.bypass_refused_as_root {
             step.events.push(Event::Error {
-                message: format!(
-                    "Claude can't switch to {}: Claude Code doesn't start in that mode as root",
-                    mode_label()
+                message: chat::failure::permission::mode_not_entered(
+                    mode_label(),
+                    "Claude Code doesn't start in that mode as root",
                 ),
                 fatal: false,
             });
@@ -535,6 +535,8 @@ impl Claude {
             session_id: session.clone(),
             resumed: saved,
             settings: confirmed,
+            // Read from the adapter, which goes on being held to them.
+            limits: serde_json::Map::new(),
         });
         fresh.session_id = Some(session);
         fresh.resumed = saved;
@@ -624,6 +626,7 @@ impl Claude {
                 unconfirmed_permissions,
                 titles,
                 resumed,
+                begins_anew,
                 cwd,
                 async_input,
                 side_questions,
@@ -736,7 +739,7 @@ impl Claude {
                 history,
                 // The rest of the file is read on whichever process runs.
                 history_rest,
-                history_error,
+                history_missing,
                 history_only,
                 forced_history,
                 compaction_summary_due,
@@ -767,6 +770,7 @@ impl Claude {
                 reported,
                 ended_interrupted,
                 stop_marked,
+                stop_drawn,
                 refused_calls,
                 suggestion_turn,
                 turn_start,

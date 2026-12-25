@@ -118,6 +118,21 @@ impl Visibility {
         self.is_withheld() || (self.is_obscured() && self.presented)
     }
 
+    /// Whether `frame::presented` should run right after presenting a frame.
+    ///
+    /// X11 drops frames drawn before a window is mapped, so a newly appearing
+    /// X11 window waits for its post-map frame unless it is already obscured
+    /// and skips further frames.
+    pub fn notifies_presented(&self, appears: bool, is_x11: bool) -> bool {
+        !(appears && is_x11) || self.skips_frames()
+    }
+
+    /// Whether an occlusion or hidden-state report should release
+    /// `frame::presented` waiters because no further frame will be drawn.
+    pub fn notifies_when_obscured(&self) -> bool {
+        self.skips_frames() && !self.is_withheld()
+    }
+
     /// Whether an application update leaves rebuilding the window's interface
     /// to the frame that shows it, so that however many updates arrive between
     /// two frames, the window is built and laid out once. That holds before the
@@ -160,6 +175,130 @@ impl X11HiddenState {
     /// Whether `_NET_WM_STATE`'s atom list contains `atom`.
     pub fn property_contains(atoms: &[u32], atom: u32) -> bool {
         atoms.contains(&atom)
+    }
+}
+
+/// Pure X11 `_NET_WM_STATE` fill flags tracked per watched X11 window.
+///
+/// Tracks maximized (`_NET_WM_STATE_MAXIMIZED_HORZ` and
+/// `_NET_WM_STATE_MAXIMIZED_VERT`) and full screen (`_NET_WM_STATE_FULLSCREEN`)
+/// so unrelated `_NET_WM_STATE` updates (such as `_NET_WM_STATE_FOCUSED`) do
+/// not wake the shell.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct X11FillState {
+    maximized: bool,
+    fullscreen: bool,
+}
+
+impl X11FillState {
+    /// Reads maximized and full screen flags from a `_NET_WM_STATE` atom list.
+    pub fn from_atoms(
+        atoms: &[u32],
+        maximized_horz: u32,
+        maximized_vert: u32,
+        fullscreen: u32,
+    ) -> Self {
+        Self {
+            maximized: atoms.contains(&maximized_horz)
+                && atoms.contains(&maximized_vert),
+            fullscreen: atoms.contains(&fullscreen),
+        }
+    }
+
+    /// Updates the tracked fill state. Returns whether maximized or full
+    /// screen changed.
+    pub fn update(&mut self, next: Self) -> bool {
+        if *self == next {
+            false
+        } else {
+            *self = next;
+            true
+        }
+    }
+
+    /// Whether `_NET_WM_STATE` marks the window as maximized on both axes.
+    pub fn maximized(self) -> bool {
+        self.maximized
+    }
+
+    /// Whether `_NET_WM_STATE` marks the window as full screen.
+    pub fn fullscreen(self) -> bool {
+        self.fullscreen
+    }
+}
+
+/// Saved outer position of a window that opened full screen on X11, to restore
+/// once its first full screen ends.
+///
+/// On X11, a window created already full screen was never mapped at its saved
+/// place before going full screen, so leaving that first full screen may land
+/// at the monitor's corner. Once full screen has been observed and then ends
+/// into a non-maximized window, the shell moves the window back to its
+/// validated saved position (if the current monitor still contains it).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub enum X11RestoredFullscreen {
+    #[default]
+    None,
+    /// Opened asking for full screen with this validated outer position;
+    /// waiting to observe full screen take effect.
+    Pending(crate::core::Point),
+    /// Full screen has been observed; move here when it first ends into a
+    /// non-maximized window.
+    Active(crate::core::Point),
+}
+
+impl X11RestoredFullscreen {
+    /// Tracks `position` when a window opens asking for `fullscreen` with a
+    /// specific outer position.
+    pub fn new(
+        fullscreen: bool,
+        position: crate::core::window::Position,
+    ) -> Self {
+        match (fullscreen, position) {
+            (true, crate::core::window::Position::Specific(corner)) => {
+                Self::Pending(corner)
+            }
+            _ => Self::None,
+        }
+    }
+
+    /// Advances the state with observed X11 fill flags.
+    ///
+    /// Returns the saved outer position to move to when the first restored
+    /// full screen ends into a non-maximized window.
+    pub fn on_fill(&mut self, fill: X11FillState) -> Option<crate::core::Point> {
+        match *self {
+            Self::None => None,
+            Self::Pending(corner) => {
+                if fill.fullscreen() {
+                    *self = Self::Active(corner);
+                }
+                None
+            }
+            Self::Active(corner) => {
+                if !fill.fullscreen() {
+                    *self = Self::None;
+                    (!fill.maximized()).then_some(corner)
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    /// Drops a pending restore once the window receives input without having
+    /// entered full screen, so a later full screen does not jump back to the
+    /// startup corner.
+    pub fn cancel_pending(&mut self) {
+        if matches!(self, Self::Pending(_)) {
+            *self = Self::None;
+        }
+    }
+
+    /// Drops any pending or active restore, as when the application moves the
+    /// window explicitly.
+    pub fn clear(&mut self) {
+        *self = Self::None;
     }
 }
 

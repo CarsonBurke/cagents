@@ -1,5 +1,7 @@
 """Count what a switch waits for: flushes to disk, and looks through every process of the computer."""
 
+from __future__ import annotations
+
 from collections import Counter
 import os
 from pathlib import Path
@@ -7,6 +9,7 @@ import re
 import shutil
 import signal
 import subprocess
+import sys
 import time
 
 FLUSHES = ("fsync", "fdatasync", "syncfs")
@@ -58,12 +61,14 @@ def summary(calls, root, began, ended):
             seconds += took
         elif path == "/proc":
             looks += 1
-    return {"count": flushes.total(), "ms": round(seconds * 1000.0, 1), "of": dict(flushes.most_common(20)),
+    return {"count": sum(flushes.values()), "ms": round(seconds * 1000.0, 1), "of": dict(flushes.most_common(20)),
             "looks_through_processes": looks}
 
 
 def cant_trace():
     """Why strace can't watch a process that this one didn't start, or None."""
+    if sys.platform == "darwin":
+        return "strace and /proc are Linux-only; --flushes is unsupported on macOS"
     if not shutil.which("strace"):
         return "strace isn't installed"
     try:

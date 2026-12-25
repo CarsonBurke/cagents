@@ -123,6 +123,9 @@ pub(super) struct State {
     ask: u64,
     /// How it crashed, in one clause.
     crashed: Option<String>,
+    /// How the program crashed that this one was started after, until a
+    /// service is there to hear of it.
+    after_crash: Option<String>,
     host: Option<Host>,
     watcher: Option<Speaker>,
     /// The program before, while it lives.
@@ -146,6 +149,7 @@ impl Default for State {
             next: None,
             ask: 0,
             crashed: None,
+            after_crash: None,
             host: None,
             watcher: None,
             before: None,
@@ -170,6 +174,7 @@ impl State {
         state.opening = with.opening;
         state.me = with.me;
         state.following = Following::new(take_over::own_tree(), with.tried);
+        state.after_crash = with.after_crash;
         if let Some(Words {
             speaker,
             listener,
@@ -272,8 +277,28 @@ impl State {
         }
     }
 
+    /// Lets the service know how the program crashed that was asked for last,
+    /// unless another service has come since.
+    fn tells_of_successor(&self) {
+        let tree = self.following.asked().and_then(follow::Wanted::tree);
+        if let (Some(tree), Some(how)) = (tree, &self.crashed) {
+            tell_of_crash(tree.to_owned(), how);
+        }
+    }
+
     fn enter(&mut self, stage: Stage) -> u64 {
-        STANDS_STILL.store(matches!(stage, Stage::Leaving { .. }), Ordering::Relaxed);
+        let stands_still = matches!(stage, Stage::Leaving { .. });
+        STANDS_STILL.store(stands_still, Ordering::Relaxed);
+        if stands_still {
+            let say = self.say.clone();
+            iced::runtime::window::hold_input(move |event| {
+                if let Some(Message::Succession(event)) = notices_with(event, true) {
+                    let _ = say.try_send(event);
+                }
+            });
+        } else {
+            iced::runtime::window::release_input();
+        }
         self.stage = stage;
         self.step += 1;
         self.step
@@ -359,6 +384,10 @@ impl Drop for State {
     /// Says nothing of the window, which may not close at all: an event loop
     /// that fails drops this too.
     fn drop(&mut self) {
+        if matches!(self.stage, Stage::Leaving { .. }) {
+            STANDS_STILL.store(false, Ordering::Relaxed);
+            iced::runtime::window::release_input();
+        }
         if let Some(Host { speaker, own }) = self.host.take() {
             speaker.hang_up();
             // Whether a program that prepares for this window is ended or
@@ -373,6 +402,14 @@ impl Drop for State {
     }
 }
 
+fn tell_of_crash(tree: PathBuf, how: &str) {
+    let told = cagents::terminal_ipc::local_daemon_socket_path()
+        .and_then(|socket| follow::tell_of_crash(socket, tree, how));
+    if let Err(error) = told {
+        tracing::warn!(%error, "nobody was told of a window's crash");
+    }
+}
+
 fn tell(speaker: &Speaker, word: Word) {
     if let Err(error) = speaker.say(word) {
         // Its end is heard as well.
@@ -384,6 +421,8 @@ fn tell(speaker: &Speaker, word: Word) {
 fn closes(message: &Message, main: Option<window::Id>) -> bool {
     match message {
         Message::TerminationRequested => true,
+        #[cfg(target_os = "macos")]
+        Message::MacOsQuitRequested => true,
         Message::WindowCloseRequested(window) => main == Some(*window),
         _ => false,
     }
@@ -392,6 +431,10 @@ fn closes(message: &Message, main: Option<window::Id>) -> bool {
 /// Keeps in mind what the person does, for when the window could go to its next
 /// program, and answers what the window has to hear of now.
 fn notices(event: &iced::Event) -> Option<Message> {
+    notices_with(event, STANDS_STILL.load(Ordering::Relaxed))
+}
+
+fn notices_with(event: &iced::Event, stands_still: bool) -> Option<Message> {
     if let Some(holds) = hand(event) {
         HANDS.store(holds, Ordering::Relaxed);
     }
@@ -404,8 +447,7 @@ fn notices(event: &iced::Event) -> Option<Message> {
         iced::Event::Mouse(iced::mouse::Event::ButtonPressed(_))
             | iced::Event::Touch(iced::touch::Event::FingerPressed { .. })
     );
-    ((types || presses) && STANDS_STILL.load(Ordering::Relaxed))
-        .then_some(Message::Succession(Event::Touched))
+    ((types || presses) && stands_still).then_some(Message::Succession(Event::Touched))
 }
 
 /// Whether `event` is a key that does something by itself, or text from an
@@ -482,6 +524,12 @@ impl Cagents {
     pub(super) fn update_succession(&mut self, event: Event) -> Task<Message> {
         match event {
             Event::Serves(service) => {
+                let succession = &mut self.succession;
+                if let Some(how) = succession.after_crash.take()
+                    && let Some(tree) = succession.following.crashed_before(&service)
+                {
+                    tell_of_crash(tree, &how);
+                }
                 if self.succession.following.meets(&service) {
                     self.succession.looks = 0;
                     return self.follow();
@@ -645,9 +693,11 @@ impl Cagents {
                     let _ = answer.send(Answer::Stay);
                 }
                 succession.crashed = crashed;
+                succession.tells_of_successor();
             }
             (Stage::Asked(_), Some(Word::Stay(_, crashed))) => {
                 succession.crashed = crashed;
+                succession.tells_of_successor();
                 self.successor_failed();
             }
             (_, Some(Word::End)) => return self.commit_application_exit(None),
@@ -715,6 +765,7 @@ impl Cagents {
                 settings_matter,
                 store: session.operation_store(),
                 carried: self.carried.barrier(),
+                carried_files: self.carried.files(),
                 hold: Arc::clone(hold),
                 opening: succession.opening.clone(),
                 host: host.speaker.clone(),
@@ -1000,5 +1051,95 @@ mod tests {
             since[..],
             [Message::WindowCloseRequested(window), Message::LifecycleSweep] if window == menu
         ));
+    }
+
+    /// Keys pressed while the window stands still are held by the shell so
+    /// controlled one-line fields do not overwrite earlier keys against a
+    /// frozen view, while still withdrawing the hand-over at once.
+    #[test]
+    fn standing_still_holds_input_until_the_window_resumes_and_withdraws_on_key() {
+        use keyboard::key::{Code, Named, Physical};
+
+        let (mut app, _) = alt_tab_test_app();
+        assert!(!iced::runtime::window::is_holding_input());
+        let mut host = leaves(&mut app);
+        assert!(iced::runtime::window::is_holding_input());
+
+        // A bare modifier does not withdraw the hand-over.
+        let shift = iced::Event::Keyboard(keyboard::Event::KeyPressed {
+            key: keyboard::Key::Named(Named::Shift),
+            modified_key: keyboard::Key::Named(Named::Shift),
+            physical_key: Physical::Code(Code::ShiftLeft),
+            location: keyboard::Location::Left,
+            modifiers: keyboard::Modifiers::SHIFT,
+            text: None,
+            repeat: false,
+        });
+        iced::runtime::window::observe_held_input(&shift);
+        assert!(app.succession.said.try_recv().is_err());
+
+        // A typed key notifies `Event::Touched` so the window withdraws at once.
+        let press_a = iced::Event::Keyboard(keyboard::Event::KeyPressed {
+            key: keyboard::Key::Character("a".into()),
+            modified_key: keyboard::Key::Character("a".into()),
+            physical_key: Physical::Code(Code::KeyA),
+            location: keyboard::Location::Standard,
+            modifiers: keyboard::Modifiers::empty(),
+            text: Some("a".into()),
+            repeat: false,
+        });
+        iced::runtime::window::observe_held_input(&press_a);
+        let touched = app
+            .succession
+            .said
+            .try_recv()
+            .expect("held key must signal Event::Touched");
+        assert!(matches!(touched, Event::Touched));
+        drop(app.update(Message::Succession(touched)));
+        assert_eq!(word(&mut host), Some(Word::Withdraw));
+
+        drop(app.left(Left {
+            settings: Err("nothing to save".into()),
+            how: How::Kept,
+        }));
+        assert!(!iced::runtime::window::is_holding_input());
+    }
+
+    #[test]
+    fn dropping_a_standing_still_window_releases_held_input() {
+        let (mut app, _) = alt_tab_test_app();
+        let _host = leaves(&mut app);
+        assert!(iced::runtime::window::is_holding_input());
+        drop(app);
+        assert!(!iced::runtime::window::is_holding_input());
+    }
+
+    /// When a button press is followed by Unfocused while standing still,
+    /// Unfocused stays ordered after the press so HANDS clears immediately and
+    /// does not get stuck true after ordered replay.
+    #[test]
+    fn button_press_then_unfocused_while_standing_still_clears_hands_after_replay() {
+        let (mut app, _) = alt_tab_test_app();
+        let _host = leaves(&mut app);
+
+        let press =
+            iced::Event::Mouse(iced::mouse::Event::ButtonPressed(iced::mouse::Button::Left));
+        let unfocused = iced::Event::Window(window::Event::Unfocused);
+
+        iced::runtime::window::observe_held_input(&press);
+        assert!(HANDS.load(Ordering::Relaxed));
+        iced::runtime::window::observe_held_input(&unfocused);
+        assert!(!HANDS.load(Ordering::Relaxed));
+
+        drop(app.left(Left {
+            settings: Err("nothing to save".into()),
+            how: How::Kept,
+        }));
+        assert!(!iced::runtime::window::is_holding_input());
+
+        // Ordered replay broadcasts the press first, then Unfocused.
+        assert!(notices(&press).is_none());
+        assert!(notices(&unfocused).is_none());
+        assert!(!HANDS.load(Ordering::Relaxed));
     }
 }

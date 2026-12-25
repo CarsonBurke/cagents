@@ -375,6 +375,22 @@ fn a_crash_is_still_told_when_the_program_that_was_to_tell_it_is_too_slow() {
     assert_eq!(course.ended(3, CRASH, &view, late), [comes_back(CRASHED)]);
 }
 
+/// It takes a crash before its start for that of the service it tried.
+#[test]
+fn a_program_that_came_back_isnt_told_of_its_own_crash() {
+    let now = Instant::now();
+    let (mut course, view) = given(now);
+    assert_eq!(course.ended(1, CLOSED, &view, now), []);
+    assert_eq!(course.ended(2, CRASH, &view, now), [comes_back(CRASHED)]);
+    course.started(3, now);
+    let mut drawn = View::default();
+    drawn.pictures.insert(3, 1);
+    course.turn(&drawn, now);
+    let unasked = course.next_turn().unwrap();
+    assert!(course.turn(&drawn, unasked).contains(&Do::Show(3)));
+    assert_eq!(course.ended(3, CRASH, &view, unasked), [comes_back(None)]);
+}
+
 #[test]
 fn an_old_program_that_doesnt_let_go_is_ended_first() {
     let now = Instant::now();

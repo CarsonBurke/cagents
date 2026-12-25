@@ -425,6 +425,15 @@ impl Handle {
     ) -> bool {
         matches!(&self.0, Owner::Remote(remote) if remote.hosts_live_provider(provider))
     }
+    /// The unique instance of a retained helper that outlives daemon restarts
+    /// and deduplicates named inputs (`Once`), or `None` for daemon-local
+    /// actors and legacy helpers that predate `takes_once`.
+    pub fn surviving_once_actor(&self) -> Option<uuid::Uuid> {
+        match &self.0 {
+            Owner::Remote(remote) if remote.takes_once() => Some(remote.identity().instance),
+            Owner::Local(_) | Owner::Remote(_) => None,
+        }
+    }
     pub fn actor_identity(&self) -> Option<ActorIdentity> {
         match &self.0 {
             Owner::Remote(remote) => Some(remote.identity()),
@@ -524,9 +533,9 @@ impl Handle {
     /// the latest after `wait`: a steer's answer can come later, from its
     /// provider, and any answer can come after `wait`.
     ///
-    /// `names` are those of the messages in it. A conversation that outlives
-    /// the daemon takes nothing twice under one name, and refuses all of it
-    /// as [`ALREADY_TAKEN`](super::ALREADY_TAKEN).
+    /// `names` are those of the messages in it. Both live local actors and
+    /// retained helpers that outlive the daemon take nothing twice under one
+    /// name, and refuse all of it as [`ALREADY_TAKEN`](super::ALREADY_TAKEN).
     pub fn begin_courier_prompt(
         &self,
         text: String,
@@ -536,7 +545,7 @@ impl Handle {
         wait: std::time::Duration,
     ) -> Result<super::CourierAnswer, Rejection> {
         match &self.0 {
-            Owner::Local(local) => local.begin_courier_prompt(text, entry, wait),
+            Owner::Local(local) => local.begin_courier_prompt_named(text, entry, names, wait),
             Owner::Remote(remote) => {
                 remote.begin_courier_prompt(text, entry, evidence, names, wait)
             }
@@ -546,9 +555,27 @@ impl Handle {
     /// not refused since. One it still decides about is not among them.
     pub fn already_taken(&self, names: &[String]) -> Result<Vec<String>, String> {
         match &self.0 {
-            Owner::Local(_) => Ok(Vec::new()),
+            Owner::Local(local) => Ok(local.already_taken(names)),
             Owner::Remote(remote) => remote.already_taken(names),
         }
+    }
+    /// Returns `(taken, pending)` among `names`: `taken` are settled as taken
+    /// or uncertain, while `pending` are still admitted and awaiting the
+    /// provider's decision. Older helpers that predate the combined query fall
+    /// back to `(already_taken(names), [])`.
+    pub fn taken_and_pending(
+        &self,
+        names: &[String],
+    ) -> Result<(Vec<String>, Vec<String>), String> {
+        match &self.0 {
+            Owner::Local(local) => Ok(local.taken_and_pending(names)),
+            Owner::Remote(remote) => remote.taken_and_pending(names),
+        }
+    }
+    /// Whether a retained helper tracks message names and answers
+    /// [`Self::already_taken`].
+    pub fn takes_once(&self) -> bool {
+        self.surviving_once_actor().is_some()
     }
     pub fn accepts_mailbox_evidence(&self) -> bool {
         match &self.0 {
@@ -879,6 +906,19 @@ impl Handle {
             self.provider_state(),
             ProviderState::Running | ProviderState::Retiring
         )
+    }
+
+    /// Whether this attachment's provider process is confirmed to have exited
+    /// or been parked (never true for preserved holders, shared servers,
+    /// read-only history attachments, or a helper that may still own work).
+    pub fn provider_confirmed_stopped(&self) -> bool {
+        match &self.0 {
+            Owner::Local(local) => local.provider_confirmed_stopped(),
+            Owner::Remote(remote) => {
+                let state = remote.state();
+                state.completed && !state.owns_work
+            }
+        }
     }
 
     pub fn provider_state(&self) -> ProviderState {
@@ -1249,6 +1289,17 @@ impl Handle {
             Owner::Remote(remote) => remote.state().finished_at,
         }
     }
+    /// Whether a local provider has ended a turn it started since it opened.
+    /// Unlike [`Self::finished_at`], a later turn doesn't take that back.
+    pub fn ended_a_turn(&self) -> bool {
+        match &self.0 {
+            Owner::Local(local) => {
+                let state = local.0.state.lock().unwrap_or_else(|p| p.into_inner());
+                state.ended_turn.is_some() || state.finished_at.is_some()
+            }
+            Owner::Remote(_) => false,
+        }
+    }
     /// The conversation's prompt cache activity, and the context its next
     /// request reads, as of the latest observation.
     pub fn prompt_cache(&self) -> (chat::prompt_cache::Activity, u64) {
@@ -1421,6 +1472,16 @@ impl Handle {
             }
         }
     }
+    /// Whether the conversation's agent takes the courier's messages into its
+    /// running turns at all, even if this one takes none at the moment: its
+    /// provider may still hold an earlier message, or the turn may wait on a
+    /// question. A helper that predates it reports no.
+    pub fn takes_courier_steers(&self) -> bool {
+        match &self.0 {
+            Owner::Local(local) => local.takes_courier_steers(),
+            Owner::Remote(remote) => remote.state().takes_courier_steers,
+        }
+    }
     /// The provider-confirmed permission mode. A local actor reads it
     /// without publishing a snapshot.
     pub fn permission_mode(&self) -> Option<String> {
@@ -1429,6 +1490,79 @@ impl Handle {
             Owner::Remote(remote) => remote
                 .snapshot(None)
                 .and_then(|snapshot| snapshot.permission_mode),
+        }
+    }
+
+    /// The permission mode in force, and the one that counts from the next
+    /// turn where that is another, as they were at one moment.
+    pub fn permission_modes(&self) -> (Option<String>, Option<String>) {
+        match &self.0 {
+            Owner::Local(local) => local.permission_modes(),
+            Owner::Remote(remote) => remote.snapshot(None).map_or((None, None), |snapshot| {
+                (snapshot.permission_mode, snapshot.next_permission_mode)
+            }),
+        }
+    }
+
+    /// The permission mode asked for last, where the provider answered that it
+    /// doesn't take it. A helper from an earlier version never says so.
+    pub fn refused_permission_mode(&self) -> Option<String> {
+        match &self.0 {
+            Owner::Local(local) => local.refused_permission_mode(),
+            Owner::Remote(remote) => remote
+                .snapshot(None)
+                .and_then(|snapshot| snapshot.refused_permission_mode),
+        }
+    }
+
+    /// What this process left for the conversation's next one to finish; see
+    /// [`Snapshot::left_to_do`](crate::chat::Snapshot::left_to_do). It follows
+    /// the ID of the conversation it is for.
+    pub fn left_to_do(&self) -> Option<(String, String)> {
+        match &self.0 {
+            Owner::Local(local) => local.left_to_do(),
+            Owner::Remote(remote) => remote
+                .snapshot(None)
+                .and_then(|snapshot| snapshot.session_id.zip(snapshot.left_to_do)),
+        }
+    }
+
+    /// The fork made last of this chat, with what it lacks; see
+    /// [`Snapshot::fork_made`](crate::chat::Snapshot::fork_made).
+    pub fn fork_made(&self) -> Option<crate::chat::ForkMade> {
+        match &self.0 {
+            Owner::Local(local) => local.fork_made(),
+            Owner::Remote(remote) => remote
+                .snapshot(None)
+                .and_then(|snapshot| snapshot.fork_made),
+        }
+    }
+
+    /// The permission mode of the next turn, which is what was chosen last as
+    /// far as the provider has said.
+    pub fn permission_mode_ahead(&self) -> Option<String> {
+        let (now, next) = self.permission_modes();
+        next.or(now)
+    }
+
+    /// As [`Self::permission_mode_ahead`], for one looked at again and again: a
+    /// helper is asked for its snapshot only where that changed since `seen`,
+    /// the generation the mode was read at last. Where it doesn't answer, the
+    /// mode is the one seen.
+    pub fn permission_mode_ahead_since(
+        &self,
+        seen: &mut Option<(u64, Option<String>)>,
+    ) -> Option<String> {
+        match &self.0 {
+            Owner::Local(_) => self.permission_mode_ahead(),
+            Owner::Remote(remote) => {
+                let after = seen.as_ref().map(|(generation, _)| *generation);
+                if let Some(snapshot) = remote.snapshot(after) {
+                    let ahead = snapshot.next_permission_mode.or(snapshot.permission_mode);
+                    *seen = Some((snapshot.generation, ahead));
+                }
+                seen.as_ref().and_then(|(_, mode)| mode.clone())
+            }
         }
     }
 
@@ -1508,6 +1642,44 @@ impl Handle {
             _ => None,
         }
     }
+
+    /// Whether a stopped provider had answered every permission mode the
+    /// person chose, so the mode it last reported is the one to go on in.
+    pub fn stopped_mode_settled(&self) -> bool {
+        match &self.0 {
+            Owner::Local(local) => local.stopped_mode_settled(),
+            Owner::Remote(_) => false,
+        }
+    }
+
+    /// What a stopped provider had queued, as it last said.
+    pub fn stopped_queue(&self) -> Vec<super::super::QueuedMessage> {
+        match &self.0 {
+            Owner::Local(local) if local.is_completed() => local
+                .0
+                .state
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .queued_messages
+                .clone(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// What a stopped Codex thread last confirmed it may do. `None` when a
+    /// change was still unanswered, or can't be asked for again.
+    pub fn stopped_codex_policy(&self) -> Option<super::super::protocol::codex::ThreadPolicy> {
+        match &self.0 {
+            Owner::Local(local) if local.is_completed() => local
+                .0
+                .stopped_continuity
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .codex_policy(),
+            _ => None,
+        }
+    }
+
     /// Launch-time restrictions on a conversation's delegation, which do not
     /// change with later account settings edits or provider mode events, only
     /// when the provider restarts in a new permission mode.
@@ -1544,6 +1716,36 @@ impl Handle {
             Owner::Remote(remote) => {
                 let state = remote.state();
                 super::super::notification::waiting_content(state.title.as_deref(), &state.requests)
+            }
+        }
+    }
+    /// Current activity, leading pending request ID, waiting notification
+    /// content, and resident generation sampled atomically under one
+    /// resident-state lock.
+    pub fn attention_state(
+        &self,
+    ) -> (
+        crate::agent::ActivityState,
+        Option<String>,
+        Option<crate::notifications::Content>,
+        u64,
+    ) {
+        match &self.0 {
+            Owner::Local(local) => local.attention_state(),
+            Owner::Remote(remote) => {
+                let state = remote.state();
+                let activity = state.status().0;
+                let leading_request_id =
+                    chat::leading_request(&state.requests).map(|request| request.id.clone());
+                let content = if activity.waits_on_user() {
+                    super::super::notification::waiting_content(
+                        state.title.as_deref(),
+                        &state.requests,
+                    )
+                } else {
+                    None
+                };
+                (activity, leading_request_id, content, state.generation)
             }
         }
     }
@@ -1819,6 +2021,14 @@ impl Handle {
             Owner::Remote(remote) => remote.preserve(),
         }
     }
+    /// Ends waits to admit new inputs on a retained helper attachment, as when
+    /// this daemon hands over to a successor, so callers already waiting hear
+    /// that nothing was sent before the connection closes.
+    pub fn stop_waiting_for_input(&self) {
+        if let Owner::Remote(remote) = &self.0 {
+            remote.stop_waiting_for_input();
+        }
+    }
     /// Decides, before any close, whether it leaves running the work the
     /// provider had already detached from itself, such as a server a command
     /// started with `nohup`. Closes that have not decided stop it.
@@ -2001,5 +2211,7 @@ mod tests {
         assert!(handle.is_completed());
         assert!(handle.failure().is_some());
         assert!(handle.owns_work());
+        assert!(!handle.provider_confirmed_stopped());
+        assert!(Handle::fixture_ended_remote().provider_confirmed_stopped());
     }
 }

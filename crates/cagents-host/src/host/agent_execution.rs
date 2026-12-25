@@ -3,7 +3,8 @@
 //! RunId rather than consulting whichever turn happens to be current.
 use super::{
     control_gate::OwnedShared,
-    model::{Forgone, Led, Registry, Sandbox, Selection},
+    model::{ClaimCas, Forgone, Led, PreLaunchClaim, PromptAtRisk, Registry, Sandbox, Selection},
+    parting,
     state::{ClientId, HostState, SharedHost},
     torture_fault,
     unfinished::Who,
@@ -19,7 +20,7 @@ use crate::{
 };
 use std::{
     borrow::Cow,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, MutexGuard, TryLockError},
     time::{Duration, Instant},
 };
 
@@ -29,6 +30,8 @@ pub(super) mod account_workload;
 pub(super) mod candidates;
 pub(super) mod usage;
 pub(super) use account_selection::selected_account;
+mod answers;
+use answers::{Allowed, Answers};
 mod commands;
 pub(in crate::host) mod console_operator;
 use console_operator::Operator;
@@ -43,11 +46,12 @@ pub(super) use directory::{
 };
 pub(super) mod holds;
 pub(super) mod mailbox;
+mod named_agent;
 pub(super) mod observations;
 pub(super) mod owed_modes;
 mod ownership;
 pub(super) mod presenter;
-pub(super) use observations::{flush_observations, observed};
+pub(super) use observations::{flush_observations, note_provider_ended, observed};
 pub(super) mod prompt_cache;
 mod resume;
 pub(super) mod sandbox;
@@ -180,25 +184,20 @@ fn session_ceiling(
     use crate::agent_execution::permission::Ceiling;
     match source {
         HostedSession::Chat(source) => {
-            let (handle, launched_sandbox) = match host
-                .chat_presentation()
-                .chat_ceiling_context_for_source(&source)
-            {
-                Some((handle, launched_sandbox)) => (Some(handle), launched_sandbox),
-                None => (None, None),
-            };
-            let mode = handle.as_ref().and_then(|handle| handle.permission_mode());
+            let handle = host.chat_presentation().chat_handle_for_source(&source);
+            let mode = handle
+                .as_ref()
+                .and_then(|handle| handle.permission_mode_ahead());
+            let mode = continuation::narrower_mode(host, source.id, mode);
             let ceiling = Ceiling::conversation(
                 source.launch.provider,
                 mode.as_deref(),
                 &source.launch.recipe,
             );
-            let ceiling = launched_sandbox
-                .into_iter()
-                .fold(ceiling, Ceiling::restricted);
-            // What the provider's reported mode omits, such as Antigravity
-            // settings' sandbox or rules, caps it rather than refusing every
-            // child and the session's own terminals (#7859, #7872).
+            // What the provider's reported mode omits, such as the sandbox or
+            // rules its settings chose as it started, caps it rather than
+            // refusing every child and the session's own terminals (#7859,
+            // #7872).
             let restrictions = handle
                 .map(|handle| handle.delegation_restrictions())
                 .unwrap_or_default();
@@ -424,8 +423,9 @@ fn running_ceiling(
 }
 
 /// The ceiling of the agent of `lineage`, none of whose sessions runs now, by
-/// the permission mode it last had: the stricter one where the mode kept for
-/// it and the one its chat still shows differ. `None` when neither is known.
+/// the permission mode it last had: the strictest where the mode kept for it,
+/// the one its chat still shows and the one its next process is to be given
+/// differ. `None` when none is known.
 fn ended_ceiling(
     host: &SharedHost,
     registry: &SharedRegistry,
@@ -461,6 +461,12 @@ fn ended_ceiling(
             .handle(source.id())
             .and_then(|handle| handle.permission_mode())
     };
+    // One chosen since that its process didn't live to take. It counts beside
+    // what is known otherwise, so a wider one allows nothing more.
+    let owed = |source: &HostedSession| match source {
+        HostedSession::Chat(session) => continuation::mode_ahead(host, session),
+        HostedSession::Terminal(_) => None,
+    };
     let last = match agent {
         Some(Agent {
             session: Some(source),
@@ -474,11 +480,22 @@ fn ended_ceiling(
             if modes.is_empty() {
                 modes.extend(spec.permission_mode);
             }
+            modes.extend(owed(&source));
             Some((source, modes))
         }
-        _ => sources
-            .into_iter()
-            .find_map(|source| shown(&source).map(|mode| (source, vec![mode]))),
+        _ => {
+            let known = |mode: &dyn Fn(&HostedSession) -> Option<String>| {
+                sources
+                    .iter()
+                    .find_map(|source| Some((source.clone(), mode(source)?)))
+            };
+            known(&shown)
+                .or_else(|| known(&owed))
+                .map(|(source, mode)| {
+                    let modes = std::iter::once(mode).chain(owed(&source)).collect();
+                    (source, modes)
+                })
+        }
     };
     let last = last.and_then(|(source, modes)| match source {
         HostedSession::Chat(source) => Some((source.launch.provider, source.launch.recipe, modes)),
@@ -503,6 +520,30 @@ fn ended_ceiling(
         }))
 }
 
+/// Whether a running Oh My Pi chat of `lineage` has finished opening.
+fn omp_chat_is_ready(
+    host: &SharedHost,
+    registry: &SharedRegistry,
+    lineage: Lineage,
+) -> Result<bool, String> {
+    let sources = {
+        let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+        registry
+            .lineage_succession(lineage)?
+            .into_iter()
+            .filter_map(|session| registry.retained_agent_authority_source(session).ok()?)
+            .collect::<Vec<_>>()
+    };
+    Ok(sources.iter().any(|source| {
+        matches!(source, HostedSession::Chat(chat)
+            if chat.launch.provider == crate::agent::Provider::Omp)
+            && host
+                .chat_presentation()
+                .handle(source.id())
+                .is_some_and(|handle| handle.is_ready())
+    }))
+}
+
 /// The ceiling of the lead of `lineage` now, or `None` when nothing is known of
 /// its mode any more. What of it is known counts: a terminal that shows no mode
 /// itself has that of the agent that started it, and one of which only a part
@@ -517,6 +558,9 @@ fn lead_ceiling(
     let depth = crate::agent_execution::MAX_PARENT_DEPTH + 1;
     let mut lineage = lead;
     for _ in 0..depth {
+        // Read first: a chat that becomes ready meanwhile isn't mistaken for
+        // one whose mode can't be read.
+        let omp_ready = omp_chat_is_ready(host, registry, lineage)?;
         if let Some(ceiling) = running_ceiling(host, lineage, depth)? {
             let in_terminal = || -> Result<bool, String> {
                 let sessions = registry
@@ -529,8 +573,14 @@ fn lead_ceiling(
                     .any(|session| state.terminal_is_live(session)))
             };
             // A chat that has reported no mode yet, as while it is opened
-            // again, has the one kept for it.
-            if ceiling.names_mode() || (ceiling != Ceiling::unknown() && in_terminal()?) {
+            // again, has the one kept for it. An Oh My Pi chat reports its
+            // mode before it is ready: one that is ready without a mode
+            // couldn't read its settings, which may be stricter than what was
+            // kept, so it asks.
+            if ceiling.names_mode()
+                || omp_ready
+                || (ceiling != Ceiling::unknown() && in_terminal()?)
+            {
                 return Ok(Some(ceiling));
             }
         }
@@ -935,6 +985,7 @@ pub(super) fn spawn<E: From<AcceptanceError>>(
                 directory: Some(recorded),
                 attachments,
                 waits_for_slot: true,
+                title: None,
                 led,
             },
             None,
@@ -1391,7 +1442,7 @@ fn start_with_interrupt(
         )
     };
     let fail = |error: String| {
-        if finish_failure_registry(&registry, id, State::Failed, error.clone()) {
+        if finish_failure_registry(&registry, id, State::Failed, error.clone(), None) {
             announce(host, &registry);
         }
         error
@@ -1535,11 +1586,16 @@ fn start_with_interrupt(
         created: true,
     };
     // Ends a run that can't go on with the turn it was cut off in.
+    let agent_id = agent.id;
     let give_up = |chat: Option<&chat::Session>, error: String| {
         if cut_off
             && let Some(chat) = chat
-            && settle_cut_turn(host, &registry, id, chat, CutTurn::Over)
+            && matches!(
+                settle_cut_turn(host, &registry, id, chat, CutTurn::Over),
+                Ok(true)
+            )
         {
+            host.execution().reopening_ended(agent_id);
             return Ok((Start::Sent { resumed: false }, None));
         }
         Err(fail(error))
@@ -1565,8 +1621,20 @@ fn start_with_interrupt(
         }
         Some(Provider::Gone(source)) => {
             // Its turn was completed after all: nothing to open it for.
-            if cut_off && settle_cut_turn(host, &registry, id, &source, CutTurn::MayGoOn) {
-                return Ok((Start::Sent { resumed: false }, None));
+            if cut_off {
+                match settle_cut_turn(host, &registry, id, &source, CutTurn::MayGoOn) {
+                    Ok(true) => {
+                        host.execution().reopening_ended(agent.id);
+                        return Ok((Start::Sent { resumed: false }, None));
+                    }
+                    Ok(false) => {}
+                    Err(error) => {
+                        if resumes && reopens_later(host, agent.id, id, &error) {
+                            return Ok((Start::Queued { behind: None }, None));
+                        }
+                        return Err(fail(error));
+                    }
+                }
             }
             // Nothing was ever sent to it, so there is nothing to reopen.
             let unused = registry
@@ -1586,7 +1654,34 @@ fn start_with_interrupt(
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .hosts_chat(source.id);
-            if let Err(error) = resume(host, &registry, &agent, &source) {
+            // Before it opens, so that it has the mode from the start. Given
+            // later, that would pass for the person's choice.
+            let owes = cut_off || unseen;
+            if owes {
+                // What its last process changed to since counts.
+                continuation::last_look(host, source.id);
+            }
+            let modes = host.services().owed_modes();
+            let conversation = source.launch.session_id.clone();
+            let conversation = conversation.unwrap_or_else(|| source.id.to_string());
+            let kept = modes.kept(&conversation);
+            let owed = if owes {
+                continuation::owe_chosen_mode(host, &agent)
+            } else {
+                Ok(())
+            };
+            let given = modes.kept(&conversation);
+            if let Err(error) =
+                owed.and_then(|()| resume(host, &registry, &agent, &source).map(drop))
+            {
+                // It is owed no more than before, unless someone chose since.
+                if owes
+                    && kept != given
+                    && modes.kept(&conversation) == given
+                    && let Err(error) = owed_modes::owe(host, &conversation, kept.as_deref())
+                {
+                    tracing::warn!(chat = %source.id, %error, "cannot save which permission mode a conversation is owed");
+                }
                 if resumes && reopens_later(host, agent.id, id, &error) {
                     return Ok((Start::Queued { behind: None }, None));
                 }
@@ -1596,11 +1691,6 @@ fn start_with_interrupt(
                 let store = registry.lock().unwrap_or_else(|p| p.into_inner());
                 (store.agent(agent.id)?, store.agent_run(id)?)
             };
-            if (cut_off || (unseen && !resumes))
-                && let Err(error) = continuation::owe_chosen_mode(host, &agent)
-            {
-                return give_up(hosted_chat(&agent), error);
-            }
             // An interrupt can withdraw it while its conversation is opened.
             if reopened.state.is_terminal() {
                 return Err(reopened
@@ -1705,6 +1795,15 @@ fn resume(
     Ok(session)
 }
 
+/// What [`resume`] does for an agent's next prompt.
+#[cfg(test)]
+pub(in crate::host) fn reopen_for_prompt(
+    host: &SharedHost,
+    source: &chat::Session,
+) -> Result<chat::Session, String> {
+    resume::reopen(host, source, resume::Basis::Prompt).map(|reopened| reopened.session)
+}
+
 /// Restarts a parked provider for work addressed to its conversation, without
 /// submitting a managed run. The caller can retry when the exact attachment
 /// or the agent's start gate is already changing hands.
@@ -1727,7 +1826,7 @@ pub(super) fn reopen_parked(
         return reopen_parked_pane(host, &registry, id, expected);
     };
     let gate = start_gate(host, agent.id);
-    let Ok(_start) = gate.try_lock() else {
+    let Some(_start) = begin_start(&gate) else {
         return Ok(None);
     };
     let store = registry.lock().unwrap_or_else(|p| p.into_inner());
@@ -1971,7 +2070,8 @@ fn continues_after_update(
     Err(failed(reason.into()))
 }
 
-/// The usage limit that stops `agent`'s live conversation, if one does.
+/// The usage limit that stops `agent`'s live conversation, if one does and a
+/// run given to it now wouldn't go on under another account.
 fn usage_limit(
     host: &SharedHost,
     registry: &SharedRegistry,
@@ -1994,7 +2094,25 @@ fn usage_limit(
     else {
         return Ok(None);
     };
-    Ok(current_chat_limit(host, provider, &handle))
+    let limit = current_chat_limit(host, provider, &handle);
+    Ok(limit
+        .filter(|_| !continuation::has_room_elsewhere(host, &agent))
+        .map(|limit| follow_up_limit(provider, limit)))
+}
+
+/// `limit` as it bears on the next prompt. Where the account counts some
+/// models apart, the agent may have been given one that still has quota, so
+/// the limit's reset says nothing certain of that prompt.
+fn follow_up_limit(
+    provider: crate::agent::Provider,
+    limit: crate::agent_execution::directory::UsageLimit,
+) -> crate::agent_execution::directory::UsageLimit {
+    crate::agent_execution::directory::UsageLimit {
+        resets_at: limit
+            .resets_at
+            .filter(|_| !chat::failure::counts_models_apart(provider)),
+        ..limit
+    }
 }
 
 pub(super) fn current_chat_limit(
@@ -2091,11 +2209,13 @@ fn dispatch_accepted_from(
     }
     let registry = registry(host)
         .inspect_err(|_| account_selection::release_run(host, accepted.run.id, false))?;
-    let claimed = registry
+    let claim = registry
         .lock()
         .unwrap_or_else(|p| p.into_inner())
-        .claim_agent_dispatch(&accepted, now());
-    if !claimed.inspect_err(|_| account_selection::release_run(host, accepted.run.id, false))? {
+        .claim_agent_dispatch_staged(&accepted, host.proof(), now());
+    let Some(claim) =
+        claim.inspect_err(|_| account_selection::release_run(host, accepted.run.id, false))?
+    else {
         account_selection::release_run(host, accepted.run.id, false);
         let ended = registry
             .lock()
@@ -2108,7 +2228,7 @@ fn dispatch_accepted_from(
             announce(host, &registry);
         }
         return Ok(());
-    }
+    };
     if matches!(accepted.agent.origin, Origin::Automation { .. }) {
         // Acceptance can hide an earlier automatic pane. Send that view
         // revision before the worker can deliver a prompt to the reused actor.
@@ -2116,22 +2236,34 @@ fn dispatch_accepted_from(
     }
     let worker = Arc::clone(host);
     let run = accepted.run.id;
+    let spawn_expected = Some((claim.revision, Some(claim.claim_id)));
     std::thread::Builder::new()
         .name("agent-dispatch".into())
         .spawn(move || {
-            let dispatched = dispatch(&worker, &accepted, directory);
+            let mut active_claim = Some(claim);
+            let dispatched = dispatch_with_claim(&worker, &accepted, directory, &mut active_claim);
             // The conversation is hosted and counts for itself now, or it
             // never started.
             account_selection::release_run(&worker, run, dispatched.is_ok());
             if let Err((state, diagnostic)) = dispatched {
-                fail_dispatch(&worker, &accepted, state, diagnostic);
+                let expected = Some((
+                    accepted.run.revision,
+                    active_claim.as_ref().map(|claim| claim.claim_id),
+                ));
+                fail_dispatch(&worker, &accepted, state, diagnostic, expected);
             }
         })
         .map_err(|error| {
             account_selection::release_run(host, run, false);
             // No worker exists, so no provider could have received this run.
             let message = format!("Cannot create the agent dispatch worker: {error}");
-            if finish_failure_registry(&registry, run, State::Failed, message.clone()) {
+            if finish_failure_registry(
+                &registry,
+                run,
+                State::Failed,
+                message.clone(),
+                spawn_expected,
+            ) {
                 announce(host, &registry);
             }
             message
@@ -2263,6 +2395,7 @@ fn withdraw_undelivered(
             claim.run,
             State::Cancelled,
             UNDELIVERED_CANCELLATION.into(),
+            None,
         ) {
             announce(host, &registry);
         }
@@ -2292,9 +2425,26 @@ pub(super) fn remove_waiting(
     let claim = dispatch
         .as_mut()
         .filter(|claim| claim.run == run && claim.admission.is_some());
+    let agent_label = agent
+        .name
+        .clone()
+        .unwrap_or_else(|| crate::agent_execution::mailbox::short(agent.id));
+    let agent_session = agent
+        .session
+        .as_ref()
+        .map(crate::agent_execution::HostedSession::id);
     let removed = {
         let mut registry = registry.lock().unwrap_or_else(|p| p.into_inner());
-        match registry.drop_waiting_run(agent.id, run, claim.is_some(), REMOVED, now())? {
+        match registry.drop_waiting_run(
+            agent.id,
+            run,
+            claim.is_some(),
+            REMOVED,
+            &agent_label,
+            agent.name.as_deref(),
+            agent_session,
+            now(),
+        )? {
             Some(removed) => removed,
             None => {
                 let sent = registry.agent_run(run).is_ok_and(|run| {
@@ -2315,13 +2465,8 @@ pub(super) fn remove_waiting(
     }
     drop(dispatch);
     announce(host, &registry);
-    if let Some(message) = removed
-        .key
-        .strip_prefix(crate::agent_execution::MESSAGE_RUN_KEY)
-        .and_then(|id| id.parse().ok())
-        && let Err(error) = mailbox::tell_removed(&registry, agent, message)
-    {
-        tracing::warn!(%error, %run, "the sender of a removed message could not be told");
+    if let Some(device) = removed.cross_device_reply {
+        mailbox::wake_device_reply(host, &device);
     }
     // Something may have waited behind it.
     mailbox::wake(host);
@@ -2399,6 +2544,7 @@ fn requeue_busy(
     registry: &SharedRegistry,
     accepted: &Accepted,
     resumes: bool,
+    claim: Option<&PreLaunchClaim>,
 ) -> Result<bool, String> {
     if matches!(accepted.agent.origin, Origin::Automation { .. }) && !resumes {
         return Ok(false);
@@ -2406,7 +2552,7 @@ fn requeue_busy(
     registry
         .lock()
         .unwrap_or_else(|p| p.into_inner())
-        .release_agent_dispatch(accepted.run.id)
+        .release_agent_dispatch_for_claim(accepted.run.id, claim)
 }
 
 /// Puts a run the daemon goes on with back in its queue after its reopened
@@ -2422,6 +2568,7 @@ fn waits_to_reopen(
     accepted: &Accepted,
     resumes: bool,
     error: &str,
+    claim: Option<&PreLaunchClaim>,
 ) -> Result<bool, (State, String)> {
     let before = |message| (State::Failed, message);
     let run = accepted.run.id;
@@ -2436,7 +2583,10 @@ fn waits_to_reopen(
         {
             return Err((State::Cancelled, "its owner interrupted it".into()));
         }
-        // What settles a lost helper can have put it back already.
+        // What settles a lost helper can have put it back already, or ended it.
+        if registry.agent_run(run).map_err(before)?.state.is_terminal() {
+            return Ok(false);
+        }
         if registry.agent_run_is_queued(run).map_err(before)? {
             return Ok(true);
         }
@@ -2451,7 +2601,7 @@ fn waits_to_reopen(
         let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
         registry.agent_run_is_queued(run).map_err(before)
     };
-    Ok(requeue_busy(registry, accepted, resumes).map_err(before)? || queued_already()?)
+    Ok(requeue_busy(registry, accepted, resumes, claim).map_err(before)? || queued_already()?)
 }
 
 /// If cached idle already covers the turn's end, its wake may have arrived
@@ -2494,10 +2644,28 @@ fn automatic_dispatch_is_authorized(
         .agent_dispatch_is_authorized(accepted.agent.id, accepted.run.id)
 }
 
+#[cfg(test)]
 fn dispatch(
     host: &SharedHost,
     accepted: &Accepted,
     directory: Option<Arc<std::fs::File>>,
+) -> Result<(), (State, String)> {
+    let mut staged_claim = None;
+    dispatch_with_claim(host, accepted, directory, &mut staged_claim)
+}
+
+fn apply_confirmed_identity(session: &mut chat::Session, current: &chat::Session) {
+    if session.launch.session_id.is_none() && chat::is_confirmed_identity_update(session, current) {
+        session.launch.session_id = current.launch.session_id.clone();
+        session.native_continuity = current.native_continuity.clone();
+    }
+}
+
+fn dispatch_with_claim(
+    host: &SharedHost,
+    accepted: &Accepted,
+    directory: Option<Arc<std::fs::File>>,
+    staged_claim: &mut Option<PreLaunchClaim>,
 ) -> Result<(), (State, String)> {
     let before = |message| (State::Failed, message);
     let control = Arc::clone(host.control_gate());
@@ -2506,18 +2674,24 @@ fn dispatch(
     let gate = agent_gate(host, accepted.agent.id);
     let mut dispatch = gate.lock().unwrap_or_else(|p| p.into_inner());
     let registry = registry(host).map_err(before)?;
-    registry
+    let current = registry
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .validate_agent_dispatch(accepted)
         .map_err(before)?;
+    let current = Accepted {
+        agent: current,
+        run: accepted.run.clone(),
+        created: accepted.created,
+    };
+    let accepted = &current;
     let resumes = registry
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .agent_run_resumes_after_update(accepted.run.id)
         .map_err(before)?;
     // What asks the conversation to carry on, where the run does.
-    let carry_on = if resumes {
+    let mut carry_on = if resumes {
         continues_after_update(&registry, accepted)?;
         let (past_limit, cut) = {
             let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
@@ -2549,7 +2723,7 @@ fn dispatch(
                 .into(),
         ));
     }
-    let (request, attachments) = {
+    let (request, mut attachments) = {
         let store = registry.lock().unwrap_or_else(|p| p.into_inner());
         let run = accepted.run.id;
         (
@@ -2557,7 +2731,9 @@ fn dispatch(
             store.agent_request_attachments(run).map_err(before)?,
         )
     };
-    let (session, handle) = if let Some(HostedSession::Chat(session)) = &accepted.agent.session {
+    let (mut session, handle) = if let Some(HostedSession::Chat(current_session)) =
+        &accepted.agent.session
+    {
         let ended = registry
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -2571,15 +2747,30 @@ fn dispatch(
             })
         } else {
             host.chat_presentation()
-                .running_chat_for_process(session)
+                .running_chat_for_process(current_session)
                 // Its helper is gone, so it could take nothing.
                 .filter(|(_, handle)| !handle.lost_helper())
                 .ok_or("The exact hosted conversation is unavailable; its prompt was not resent")
         };
         match running {
-            Ok(running) => running,
+            Ok((mut running_session, handle)) => {
+                // The presentation stream can keep the unnamed launch alias
+                // after the agent row learned its confirmed identity; carry
+                // the current session forward for downstream dispatch work.
+                apply_confirmed_identity(&mut running_session, current_session);
+                (running_session, handle)
+            }
             // A provider can end as soon as it is opened again.
-            Err(error) if waits_to_reopen(host, &registry, accepted, resumes, error)? => {
+            Err(error)
+                if waits_to_reopen(
+                    host,
+                    &registry,
+                    accepted,
+                    resumes,
+                    error,
+                    staged_claim.as_ref(),
+                )? =>
+            {
                 drop(dispatch);
                 mailbox::wake(host);
                 return Ok(());
@@ -2587,6 +2778,9 @@ fn dispatch(
             Err(error) => return Err(before(error.into())),
         }
     } else {
+        if accepted.agent.session.is_some() {
+            return Err(before("Agent already has a hosted session".into()));
+        }
         let spec = &accepted.agent.spec;
         let accounts = account_selection::AccountSelection::current(host).map_err(before)?;
         let account = accounts.select(spec).map_err(before)?;
@@ -2649,51 +2843,115 @@ fn dispatch(
         let listeners = host.codex_listeners();
         listeners.claim(&mut session, &proof);
         session.proof = Some(proof);
-        registry
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .reserve_agent_launch(accepted.agent.id, &HostedSession::Chat(session.clone()))
-            .map_err(before)?;
+        if let Some(active) = staged_claim.as_mut() {
+            match registry
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .reserve_agent_launch_for_claim(
+                    accepted.agent.id,
+                    accepted.run.id,
+                    active,
+                    &HostedSession::Chat(session.clone()),
+                )
+                .map_err(before)?
+            {
+                ClaimCas::Applied => {}
+                ClaimCas::Superseded => return Ok(()),
+            }
+        } else {
+            registry
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .reserve_agent_launch(accepted.agent.id, &HostedSession::Chat(session.clone()))
+                .map_err(before)?;
+        }
         let intent = HostedSession::Chat(session.clone());
-        let response = super::chat::start_execution(host, EXECUTION_CLIENT, session, context.clone())
-            .map_err(|error| {
-                let cleanup = (!context.startup_cancel_requested())
-                    .then(|| super::chat::retained_actor::reconcile_startup_cleanup(host, &context));
+        let launch_fence = staged_claim
+            .as_mut()
+            .map(|active| super::chat::LaunchFence {
+                agent: accepted.agent.id,
+                run: accepted.run.id,
+                claim: active,
+            });
+        let response = match super::chat::start_execution_fenced(
+            host,
+            EXECUTION_CLIENT,
+            session,
+            context.clone(),
+            launch_fence,
+        ) {
+            Ok(response) => response,
+            Err(super::chat::StartExecutionError::Superseded) => return Ok(()),
+            Err(super::chat::StartExecutionError::Failed(error)) => {
+                let cleanup = (!context.startup_cancel_requested()).then(|| {
+                    super::chat::retained_actor::reconcile_startup_cleanup(host, &context)
+                });
                 if context.startup_cancel_requested() {
                     // Ordinary exit owns the exact cleanup wait and commits
                     // the launch-intent update once the helper settles.
                     host.execution_startups()
                         .insert(accepted.agent.id, (intent.clone(), context.clone()));
-                    finish_failure(host, accepted.run.id, State::Interrupted, error.message.clone());
-                    return (State::Interrupted, error.message);
+                    let expected = Some((
+                        accepted.run.revision,
+                        staged_claim.as_ref().map(|active| active.claim_id),
+                    ));
+                    finish_failure(
+                        host,
+                        accepted.run.id,
+                        State::Interrupted,
+                        error.message.clone(),
+                        expected,
+                    );
+                    return Err((State::Interrupted, error.message));
                 }
                 // The retained owner joins startup or receives an explicit
                 // helper teardown receipt. A timed-out caller is not proof.
-                let cleanup = cleanup.expect("a start without shutdown cancellation checks custody");
-                if matches!(cleanup, Ok(chat::protocol::LaunchOutcome::NoProvider | chat::protocol::LaunchOutcome::TeardownProved)) {
+                let cleanup =
+                    cleanup.expect("a start without shutdown cancellation checks custody");
+                if matches!(
+                    cleanup,
+                    Ok(chat::protocol::LaunchOutcome::NoProvider
+                        | chat::protocol::LaunchOutcome::TeardownProved)
+                ) {
                     if let HostedSession::Chat(session) = &intent
-                        && let Err(error) =
-                            super::chat::retained_actor::release_ended_startups(host, session, false)
+                        && let Err(error) = super::chat::retained_actor::release_ended_startups(
+                            host, session, false,
+                        )
                     {
                         // Resuming or closing it tries again.
                         tracing::warn!(agent = %accepted.agent.id, %error, "The failed start was not released");
                     }
-                    let cleared = registry.lock().unwrap_or_else(|p| p.into_inner())
+                    let cleared = registry
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
                         .clear_quiescent_agent_launch(accepted.agent.id, &intent);
                     match cleared {
-                        Ok(()) => before(error.message),
+                        Ok(()) => return Err(before(error.message)),
                         Err(clear) => {
                             host.execution_startups()
                                 .insert(accepted.agent.id, (intent.clone(), context.clone()));
-                            (State::Interrupted, format!("{}; cannot clear proved-quiescent launch intent: {clear}. Close the agent to retry the durable update.", error.message))
-                        },
+                            return Err((
+                                State::Interrupted,
+                                format!(
+                                    "{}; cannot clear proved-quiescent launch intent: {clear}. Close the agent to retry the durable update.",
+                                    error.message
+                                ),
+                            ));
+                        }
                     }
                 } else {
                     host.execution_startups()
                         .insert(accepted.agent.id, (intent.clone(), context.clone()));
-                    (State::Interrupted, format!("Provider startup did not establish confirmed ownership: {}; cleanup: {cleanup:?}. The exact cleanup owner is retained; close the agent to retry teardown. No prompt was resent.", error.message))
+                    return Err((
+                        State::Interrupted,
+                        format!(
+                            "Provider startup did not establish confirmed ownership: {}; cleanup: {cleanup:?}. The exact cleanup owner is retained; close the agent to retry teardown. No prompt was resent.",
+                            error.message
+                        ),
+                    ));
                 }
-            })?;
+            }
+        };
         let ServerResponse::ChatAttached { session, .. } = response else {
             return Err((
                 State::Interrupted,
@@ -2720,38 +2978,55 @@ fn dispatch(
             .handle()
             .clone();
         torture_fault::hit(torture_fault::AGENT_DISPATCH_AFTER_SPAWN_BEFORE_BIND);
-        let binding = registry
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .bind_agent(
-                accepted.agent.id,
-                None,
-                HostedSession::Chat(session.clone()),
-            );
-        if let Err(error) = binding {
-            // Teardown is synchronous and uses the same exact actor retirement
-            // path as UI close. A failed teardown retains the private launch
-            // identity and interrupted capacity instead of losing ownership.
-            match super::chat::process(
-                host,
-                EXECUTION_CLIENT,
-                ClientRequest::ChatClose {
-                    chat_id: session.id,
-                },
-            ) {
-                Ok(_) => {
-                    return Err(before(format!(
-                        "Cannot bind provider: {error}; provider teardown confirmed"
-                    )));
-                }
-                Err(close) => {
-                    return Err((
-                        State::Interrupted,
-                        format!(
-                            "Cannot bind provider: {error}; teardown is unconfirmed: {}",
-                            close.message
-                        ),
-                    ));
+        let binding = if let Some(active) = staged_claim.as_mut() {
+            registry
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .bind_agent_for_claim(
+                    accepted.agent.id,
+                    accepted.run.id,
+                    active,
+                    HostedSession::Chat(session.clone()),
+                )
+        } else {
+            registry
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .bind_agent(
+                    accepted.agent.id,
+                    None,
+                    HostedSession::Chat(session.clone()),
+                )
+                .map(|_| ClaimCas::Applied)
+        };
+        match binding {
+            Ok(ClaimCas::Applied) => {}
+            Ok(ClaimCas::Superseded) => return Ok(()),
+            Err(error) => {
+                // Teardown is synchronous and uses the same exact actor retirement
+                // path as UI close. A failed teardown retains the private launch
+                // identity and interrupted capacity instead of losing ownership.
+                match super::chat::process(
+                    host,
+                    EXECUTION_CLIENT,
+                    ClientRequest::ChatClose {
+                        chat_id: session.id,
+                    },
+                ) {
+                    Ok(_) => {
+                        return Err(before(format!(
+                            "Cannot bind provider: {error}; provider teardown confirmed"
+                        )));
+                    }
+                    Err(close) => {
+                        return Err((
+                            State::Interrupted,
+                            format!(
+                                "Cannot bind provider: {error}; teardown is unconfirmed: {}",
+                                close.message
+                            ),
+                        ));
+                    }
                 }
             }
         }
@@ -2813,14 +3088,21 @@ fn dispatch(
     // that turn to end.
     if let Err((_, error)) = &ready
         && error == NOT_IDLE
-        && requeue_busy(&registry, accepted, resumes).map_err(before)?
+        && requeue_busy(&registry, accepted, resumes, staged_claim.as_ref()).map_err(before)?
     {
         drop(dispatch);
         wake_if_idle_after_requeue(host, &handle);
         return Ok(());
     }
     if let Err((state, error)) = ready {
-        if waits_to_reopen(host, &registry, accepted, resumes, &error)? {
+        if waits_to_reopen(
+            host,
+            &registry,
+            accepted,
+            resumes,
+            &error,
+            staged_claim.as_ref(),
+        )? {
             drop(dispatch);
             mailbox::wake(host);
             return Ok(());
@@ -2833,13 +3115,13 @@ fn dispatch(
         };
         return Err((state, error));
     }
-    host.execution().reopening_ended(accepted.agent.id);
     save_identity();
     let automatic_dispatch_permitted =
         automatic_dispatch_is_authorized(host, &registry, accepted).map_err(before)?;
-    {
+    let current_agent = {
         let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
-        if registry.agent(accepted.agent.id).map_err(before)?.closed
+        let current_agent = registry.agent(accepted.agent.id).map_err(before)?;
+        if current_agent.closed
             || registry.agent_run(accepted.run.id).map_err(before)? != accepted.run
             || !automatic_dispatch_permitted
         {
@@ -2847,15 +3129,39 @@ fn dispatch(
                 "Execution ownership changed while the provider initialized".into(),
             ));
         }
+        current_agent
+    };
+    if let Some(HostedSession::Chat(learned)) = &current_agent.session {
+        apply_confirmed_identity(&mut session, learned);
     }
     if resumes {
         // No turn is under way, so the one it was cut off in is over, and
         // may have been completed by a process that outlived the daemon.
-        if settle_cut_turn(host, &registry, accepted.run.id, &session, CutTurn::Over) {
-            return Ok(());
+        match settle_cut_turn(host, &registry, accepted.run.id, &session, CutTurn::Over) {
+            Ok(true) => {
+                host.execution().reopening_ended(accepted.agent.id);
+                return Ok(());
+            }
+            Ok(false) => {}
+            Err(error) => {
+                if waits_to_reopen(
+                    host,
+                    &registry,
+                    accepted,
+                    resumes,
+                    &error,
+                    staged_claim.as_ref(),
+                )? {
+                    drop(dispatch);
+                    mailbox::wake(host);
+                    return Ok(());
+                }
+                return Err(before(error));
+            }
         }
         continues_after_update(&registry, accepted)?;
     }
+    host.execution().reopening_ended(accepted.agent.id);
     if !host
         .lock()
         .unwrap_or_else(|p| p.into_inner())
@@ -2870,6 +3176,16 @@ fn dispatch(
     if accepted.agent.spec.surface == Surface::Terminal
         && consoles::lacks(host, &registry, &accepted.agent, &session)
     {
+        if let Some(active) = staged_claim.as_ref()
+            && registry
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .validate_pre_send_claim(accepted.run.id, active)
+                .map_err(before)?
+                == ClaimCas::Superseded
+        {
+            return Ok(());
+        }
         let preserve_output =
             consoles::keeps_output(&registry, &accepted.agent, accepted.run.id).map_err(before)?;
         create_console(
@@ -2921,7 +3237,9 @@ fn dispatch(
     {
         return Err((State::Cancelled, UNDELIVERED_CANCELLATION.into()));
     }
-    let owner_prompt = if carry_on.is_none() {
+    let asks_again =
+        carry_on.is_some() && lost_its_prompt(host, &registry, accepted.run.id, &session)?;
+    let owner_prompt = if carry_on.is_none() || asks_again {
         owner_run_prompt(host, accepted, &request, &handle).map_err(before)?
     } else {
         None
@@ -2932,10 +3250,34 @@ fn dispatch(
     tests::before_dispatch_input();
     super::client::ensure_control_open(host)
         .map_err(|error| (State::Interrupted, error.message))?;
+    if let Some(active) = staged_claim.as_ref() {
+        if registry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .commit_agent_send(accepted.run.id, active)
+            .map_err(before)?
+            == ClaimCas::Superseded
+        {
+            return Ok(());
+        }
+        *staged_claim = None;
+    }
     let run = accepted.run.id;
+    // What a message is given with; a prompt says it in its own words below.
+    let again = if asks_again {
+        registry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .ask_agent_run_again(run)
+            .map_err(before)?;
+        chat::GIVEN_AGAIN
+    } else {
+        ""
+    };
     // A run carrying on a stopped turn asks its conversation to go on: the
-    // provider already has its prompt, or its message.
-    let submission = if let Some(text) = carry_on {
+    // provider already has its prompt, or its message, unless the computer
+    // went down before that was written out.
+    let submission = if let Some(text) = carry_on.take_if(|_| !asks_again) {
         submit_work(Some(host), session.id, &handle, || {
             handle.command_for_run(
                 run,
@@ -2950,16 +3292,28 @@ fn dispatch(
         .idempotency_key
         .starts_with(crate::agent_execution::MESSAGE_RUN_KEY)
     {
-        let late = mailbox::given_late(&registry, &request, now());
+        let late = mailbox::given_late(&registry, &request, now()) + again;
         mailbox::deliver_run(host, session.id, run, &handle, request.prompt, &late)
     } else if let Some(prompt) = owner_prompt {
-        mailbox::deliver_run(host, session.id, run, &handle, prompt, "")
+        mailbox::deliver_run(host, session.id, run, &handle, prompt, again)
     } else {
+        if asks_again {
+            // One that was only in memory went with the power. The provider
+            // would refuse the prompt for it, and the run would be over.
+            attachments.retain(|attachment| {
+                chat::attachment_assets::resolve(attachment).is_ok_and(|found| found.path.exists())
+            });
+        }
+        let prompt = chat::naming_images(request.prompt, &attachments);
+        let text = match &carry_on {
+            Some(notice) => chat::ask_again(&prompt, notice),
+            None => prompt,
+        };
         submit_work(Some(host), session.id, &handle, || {
             handle.command_for_run(
                 run,
                 Command::Prompt {
-                    text: chat::naming_images(request.prompt, &attachments),
+                    text,
                     attachments,
                     mode: PromptMode::Send,
                 },
@@ -2969,7 +3323,7 @@ fn dispatch(
     if submission
         .as_ref()
         .is_err_and(|rejection| rejection.run_busy())
-        && requeue_busy(&registry, accepted, resumes).map_err(before)?
+        && requeue_busy(&registry, accepted, resumes, staged_claim.as_ref()).map_err(before)?
     {
         drop(dispatch);
         wake_if_idle_after_requeue(host, &handle);
@@ -2984,7 +3338,46 @@ fn dispatch(
 
 /// Ends a run whose prompt wasn't sent, or may not have been, with all it did
 /// before.
-fn fail_dispatch(host: &SharedHost, accepted: &Accepted, state: State, diagnostic: String) {
+fn fail_dispatch(
+    host: &SharedHost,
+    accepted: &Accepted,
+    state: State,
+    diagnostic: String,
+    expected: Option<(u64, Option<uuid::Uuid>)>,
+) {
+    let store = registry(host);
+    if let Some((expected_rev, expected_claim)) = expected {
+        let Ok(store) = &store else {
+            tracing::warn!(
+                run = %accepted.run.id,
+                "cannot open registry to verify dispatch revision before settling failure"
+            );
+            return;
+        };
+        match store
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .run_matches_expected(accepted.run.id, expected_rev, expected_claim)
+        {
+            Ok(true) => {}
+            Ok(false) => {
+                tracing::debug!(
+                    run = %accepted.run.id,
+                    expected_rev,
+                    "ignoring stale dispatch failure for superseded run"
+                );
+                return;
+            }
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    run = %accepted.run.id,
+                    "cannot verify dispatch revision before settling failure"
+                );
+                return;
+            }
+        }
+    }
     let turn = match state {
         // It was stopped, so its turn is not what settles it.
         State::Cancelled => CutTurn::Stopped,
@@ -2993,12 +3386,22 @@ fn fail_dispatch(host: &SharedHost, accepted: &Accepted, state: State, diagnosti
         _ => CutTurn::Over,
     };
     if let Some(session) = hosted_chat(&accepted.agent)
-        && let Ok(registry) = registry(host)
-        && settle_cut_turn(host, &registry, accepted.run.id, session, turn)
+        && let Ok(store) = &store
+        && matches!(
+            settle_cut_turn(host, store, accepted.run.id, session, turn),
+            Ok(true)
+        )
     {
         return;
     }
-    finish_failure(host, accepted.run.id, state, diagnostic);
+    match store {
+        Ok(store)
+            if finish_failure_registry(&store, accepted.run.id, state, diagnostic, expected) =>
+        {
+            announce(host, &store);
+        }
+        _ => super::automations::wake(host),
+    }
 }
 
 /// Keeps what the turn `run` was cut off in said and used, before something
@@ -3013,7 +3416,7 @@ fn keep_cut_turn(host: &SharedHost, registry: &SharedRegistry, run: RunId) {
     if let Ok(agent) = agent
         && let Some(session) = hosted_chat(&agent)
     {
-        settle_cut_turn(host, registry, run, session, CutTurn::Stopped);
+        let _ = settle_cut_turn(host, registry, run, session, CutTurn::Stopped);
     }
 }
 
@@ -3101,33 +3504,39 @@ pub(super) fn said_after(
 
 /// Reads the turn `run` was cut off in from the conversation its provider
 /// saved, unless it was read before or the run wasn't cut off. Where the
-/// provider completed it, as when its process outlived the daemon, the run
-/// ends with its answer, which this returns, instead of asking the agent to
-/// look at finished work again. Otherwise what the turn said and used is
+/// provider ended it, as when its process outlived the daemon, the run ends
+/// with its answer, or stopped, which this returns, instead of asking the agent
+/// to look at finished work again. Otherwise what the turn said and used is
 /// added to the run's result once it is over: no process is left to report it,
 /// and the run's owner hears nothing more of it.
 ///
-/// Where it can't be read, the run goes on without it.
+/// Where a Codex rollout can't be read, returns an error without marking the
+/// turn counted, so callers retry once the rollout is readable instead of
+/// duplicating a turn that may already have completed. Other providers'
+/// transcripts never record turn completion, so a read error leaves the run to
+/// go on without it.
 fn settle_cut_turn(
     host: &SharedHost,
     registry: &SharedRegistry,
     run: RunId,
     chat: &chat::Session,
     turn: CutTurn,
-) -> bool {
+) -> Result<bool, String> {
     let locked = || registry.lock().unwrap_or_else(|p| p.into_inner());
+    let mut codex = chat.launch.provider == crate::agent::Provider::Codex;
     let settled = (|| {
         let uncounted = locked().uncounted_cut_turn(run)?;
         let Some(key) = uncounted else {
             return Ok(None);
         };
+        codex |= key.starts_with("codex:");
         let chat = named_chat(registry, chat)?;
         // Read outside the registry: a long conversation takes a while.
         let Some(saved) = transcript::turn(host, &chat, &key)? else {
             return Ok(None);
         };
-        if saved.answered && turn != CutTurn::Stopped {
-            let ended = locked().finish_cut_turn(run, &key, saved.did, now())?;
+        if let Some(state) = saved.ended.filter(|_| turn != CutTurn::Stopped) {
+            let ended = locked().finish_cut_turn(run, &key, state, saved.did, now())?;
             return Ok(ended.then(|| chat.into_owned()));
         }
         if turn != CutTurn::MayGoOn {
@@ -3143,13 +3552,50 @@ fn settle_cut_turn(
                 }
                 announce(host, registry);
             }
-            ended.is_some()
+            Ok(ended.is_some())
+        }
+        Err(error) if codex => {
+            tracing::warn!(%run, %error, "cannot read what a run did before it was cut off");
+            Err(error)
         }
         Err(error) => {
             tracing::warn!(%run, %error, "cannot read what a run did before it was cut off");
-            false
+            Ok(false)
         }
     }
+}
+
+/// Whether the conversation in `chat` may be without the prompt of `run`,
+/// which is to go on there. Its provider had it, but writes nothing out before
+/// it goes on, so what it was asked last is gone where the computer went down
+/// in the seconds after. A prompt it gets twice is better than none, so this
+/// is so then unless the provider's file has it.
+fn lost_its_prompt(
+    host: &SharedHost,
+    registry: &SharedRegistry,
+    run: RunId,
+    chat: &chat::Session,
+) -> Result<bool, (State, String)> {
+    let failed = |message: String| (State::Failed, message);
+    let at_risk = registry
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .agent_run_prompt_at_risk(run, now())
+        .map_err(failed)?;
+    let Some(PromptAtRisk { key, went_down }) = at_risk else {
+        return Ok(false);
+    };
+    let chat = named_chat(registry, chat).map_err(failed)?;
+    // Read outside the registry, as a long conversation takes a while.
+    Ok(match transcript::has_prompt(host, &chat, &key) {
+        Ok(Some(has)) => !has,
+        // Then only a computer that is known to have gone down can have lost it.
+        Ok(None) => went_down,
+        Err(error) => {
+            tracing::warn!(%run, %error, "cannot tell whether a conversation still has its prompt");
+            true
+        }
+    })
 }
 
 /// The prompt of a run an agent session gave an agent it started, framed
@@ -3312,9 +3758,15 @@ pub(super) fn persist_confirmed_identity(
 /// How a first prompt that a stopping daemon never sent ends.
 const SHUT_DOWN: &str = "Daemon shutdown cancelled the first prompt";
 
-fn finish_failure(host: &SharedHost, run: RunId, state: State, diagnostic: String) {
+fn finish_failure(
+    host: &SharedHost,
+    run: RunId,
+    state: State,
+    diagnostic: String,
+    expected: Option<(u64, Option<uuid::Uuid>)>,
+) {
     match registry(host) {
-        Ok(registry) if finish_failure_registry(&registry, run, state, diagnostic) => {
+        Ok(registry) if finish_failure_registry(&registry, run, state, diagnostic, expected) => {
             announce(host, &registry);
         }
         _ => super::automations::wake(host),
@@ -3329,22 +3781,40 @@ fn finish_failure_registry(
     run: RunId,
     state: State,
     diagnostic: String,
+    expected: Option<(u64, Option<uuid::Uuid>)>,
 ) -> bool {
     let mut registry = registry.lock().unwrap_or_else(|p| p.into_inner());
     let result = registry.agent_run(run).and_then(|current| {
         if current.state.is_terminal() {
             return Ok(false);
         }
+        if let Some((expected_rev, expected_claim)) = expected
+            && (current.revision != expected_rev
+                || !registry.run_matches_expected(run, expected_rev, expected_claim)?)
+        {
+            tracing::debug!(
+                %run,
+                expected_rev,
+                actual_rev = current.revision,
+                "ignoring stale dispatch failure for superseded run"
+            );
+            return Ok(false);
+        }
         // Every failure of a run still accepted precedes its prompt.
         let unsent = state == State::Failed || diagnostic == SHUT_DOWN;
         if unsent
-            && registry.take_back_unsent_automation_run(&current, unsent_cause(&diagnostic))?
+            && registry.take_back_unsent_automation_run(
+                &current,
+                unsent_cause(&diagnostic),
+                expected,
+            )?
         {
             return Ok(true);
         }
+        let expected_revision = expected.map_or(current.revision, |(rev, _)| rev);
         registry.update_agent_run(
             run,
-            current.revision,
+            expected_revision,
             Update::Finished {
                 state,
                 result: crate::agent_execution::ResultSummary {
@@ -3607,6 +4077,38 @@ pub(super) fn publish_automation_pane(
     Ok(())
 }
 
+pub(super) fn wake_slot_waiters(host: &SharedHost) {
+    super::automations::wake(host);
+    mailbox::wake(host);
+}
+
+/// Records that the provider process of `session` has exited or been retired,
+/// freeing any concurrency slot held by an unacknowledged interruption on that
+/// exact process without recording full attachment teardown (`process_end`).
+pub(in crate::host) fn note_interrupted_provider_ended(host: &SharedHost, session: &chat::Session) {
+    let Ok(registry) = registry(host) else {
+        return;
+    };
+    let freed = match registry
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .note_interrupted_process_gone(&HostedSession::Chat(session.clone()))
+    {
+        Ok(freed) => freed,
+        Err(error) => {
+            tracing::warn!(
+                chat = %session.id,
+                %error,
+                "cannot record that an interrupted agent's provider ended"
+            );
+            return;
+        }
+    };
+    if freed {
+        wake_slot_waiters(host);
+    }
+}
+
 pub(super) fn announce(host: &SharedHost, registry: &SharedRegistry) {
     // Retain the connection mutex through delivery: an announcer that follows
     // this drain cannot overtake its scope revisions on the watcher socket.
@@ -3823,6 +4325,9 @@ pub(super) fn begin_work(
 /// How long new work waits for a conversation that is pausing or changing
 /// accounts.
 const SETTLING: Duration = Duration::from_secs(6);
+/// Why an answer that waited isn't sent.
+const ANSWER_RIGHTS_CHANGED: &str =
+    "Not sent. This session's permissions changed while the answer waited. Answer again.";
 /// Why a conversation between two accounts takes no message yet.
 const CHANGING_ACCOUNTS: &str = "The conversation is changing accounts. Send again once it has.";
 
@@ -3833,26 +4338,68 @@ pub(super) fn admit_chat_input(
     chat: TerminalId,
     handle: &chat::runtime::Handle,
 ) -> Result<WorkAttempt, Rejection> {
+    admit_input(host, chat, handle, Gives::Turn)
+}
+
+/// As [`admit_chat_input`], for what goes to the turn that runs. That turn may
+/// go on in the permission mode it has, where one that begins may not.
+pub(super) fn admit_turn_input(
+    host: &SharedHost,
+    chat: TerminalId,
+    handle: &chat::runtime::Handle,
+) -> Result<WorkAttempt, Rejection> {
+    admit_input(host, chat, handle, Gives::ToTurn)
+}
+
+/// As [`admit_turn_input`], for an answer to what that turn asked. One that
+/// allows no more than the request never waits for a permission mode.
+pub(super) fn admit_answer(
+    host: &SharedHost,
+    chat: TerminalId,
+    handle: &chat::runtime::Handle,
+) -> Result<WorkAttempt, Rejection> {
+    admit_input(host, chat, handle, Gives::Answer)
+}
+
+/// What an input gives its conversation.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Gives {
+    Turn,
+    ToTurn,
+    Answer,
+}
+
+fn admit_input(
+    host: &SharedHost,
+    chat: TerminalId,
+    handle: &chat::runtime::Handle,
+    gives: Gives,
+) -> Result<WorkAttempt, Rejection> {
     let until = Instant::now() + SETTLING;
+    // The person's Stop and approvals wait behind what they send.
+    let starts = Instant::now() + continuation::STARTING;
     let taken_back = continuation::wrote(host, chat);
     loop {
         // Where a conversation goes on, it first gets back the settings it
         // had, such as a narrower permission mode than it was launched with.
         if continuation::arriving(host, chat) && !handle.is_completed() {
-            if Instant::now() < until {
+            if Instant::now() < until && !parting::is_last_moment(host) {
                 std::thread::sleep(Duration::from_millis(20));
                 continue;
             }
             return Err(Rejection::Refused(CHANGING_ACCOUNTS.into()));
         }
-        continuation::restored(host, chat, handle, until)?;
+        if gives != Gives::Answer {
+            let joins_turn = gives == Gives::ToTurn;
+            continuation::restored(host, chat, handle, starts, until, joins_turn)?;
+        }
         let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
         // Waiting for a conversation that changes accounts would only find it
         // closed. Once it is, its original refuses input itself. A move the
         // daemon began by itself yields to the input instead.
         let moving = state.account_moves.contains_key(&chat);
         if moving && !handle.is_completed() {
-            if taken_back && Instant::now() < until {
+            if taken_back && Instant::now() < until && !parting::is_last_moment(host) {
                 drop(state);
                 std::thread::sleep(Duration::from_millis(20));
                 continue;
@@ -3918,9 +4465,60 @@ pub(super) fn submit_work(
     submit: impl FnOnce() -> Result<(), Rejection>,
 ) -> Result<(), Rejection> {
     if let Some(host) = host {
-        continuation::restored(host, chat, handle, Instant::now() + SETTLING)?;
+        let until = Instant::now() + SETTLING;
+        continuation::restored(host, chat, handle, until, until, false)?;
     }
     let work = host.map_or_else(WorkAttempt::default, |host| begin_work(host, chat, handle));
+    submit_begun(work, submit)
+}
+
+/// As [`submit_work`], for an answer, which goes to the turn that asked. One
+/// that allows no more than the request never waits for a permission mode, as
+/// one that `widens` the mode does.
+pub(super) fn submit_answer(
+    host: &SharedHost,
+    chat: TerminalId,
+    handle: &chat::runtime::Handle,
+    widens: bool,
+    submit: impl FnOnce() -> Result<(), Rejection>,
+) -> Result<(), Rejection> {
+    if widens {
+        let until = Instant::now() + SETTLING;
+        continuation::restored(host, chat, handle, until, until, true)?;
+    }
+    submit_begun(begin_work(host, chat, handle), submit)
+}
+
+/// Whether `action` allows more than `request` asks. An approved plan sets the
+/// mode its turn goes on in, and an answer that lasts covers later requests.
+/// Both wait for the mode chosen last, whoever gives them.
+fn answer_widens(request: &chat::Request, action: &str) -> bool {
+    !chat::declines(action)
+        && (chat::plan_approval_mode(action).is_some() || !request.answers_alone(action))
+}
+
+/// What a caller's answer was checked against. An answer can wait for its
+/// chat's mode after that, while the caller's own permissions change.
+struct AnswerRights {
+    ceiling: Option<crate::agent_execution::permission::Ceiling>,
+    reaches_any: bool,
+}
+
+impl AnswerRights {
+    fn still_hold(&self, host: &SharedHost, authority: &Authority) -> Result<(), Rejection> {
+        let ceiling = caller_ceiling(host, authority).map_err(Rejection::Refused)?;
+        let answerer = Answerer::of(host, authority).map_err(Rejection::Refused)?;
+        if ceiling == self.ceiling && answerer.reaches_any() == self.reaches_any {
+            return Ok(());
+        }
+        Err(Rejection::Refused(ANSWER_RIGHTS_CHANGED.into()))
+    }
+}
+
+fn submit_begun(
+    work: WorkAttempt,
+    submit: impl FnOnce() -> Result<(), Rejection>,
+) -> Result<(), Rejection> {
     let result = submit();
     work.finish(!matches!(result, Err(Rejection::Refused(_))));
     result
@@ -4195,8 +4793,9 @@ fn adopt_successor(
 /// provider work, and recording the stop revokes any authority issued to it.
 /// The process itself is not proven to have exited, as an earlier boot would
 /// prove: it may still finish a step it had begun. The restart that runs
-/// `successor` beside it already accepted that, which is why a prompt alone
-/// never reopens such a conversation (`resume::Basis::Prompt`).
+/// `successor` beside it already accepted that. A prompt alone doesn't, so it
+/// reopens such a conversation only where the start itself proves the exit
+/// (`resume::Basis::Prompt`).
 /// That holds only for a provider nothing else kept: a live native holder, a
 /// retained provider, or a paired terminal or console may outlive the daemon,
 /// and those keep their own recovery. A pending launch or a closed agent is
@@ -4429,6 +5028,15 @@ pub(super) fn agent_gate(host: &SharedHost, id: AgentId) -> Arc<Mutex<Option<Und
 /// holds it while it stops the agent's provider, so no start sends to it.
 pub(super) fn start_gate(host: &SharedHost, id: AgentId) -> Arc<Mutex<()>> {
     host.execution().start_gate(id)
+}
+
+/// Holds the `gate` of an agent's starts, unless another start has it.
+pub(super) fn begin_start(gate: &Mutex<()>) -> Option<MutexGuard<'_, ()>> {
+    match gate.try_lock() {
+        Ok(start) => Some(start),
+        Err(TryLockError::Poisoned(start)) => Some(start.into_inner()),
+        Err(TryLockError::WouldBlock) => None,
+    }
 }
 
 fn retire_closed_agent_attention(host: &SharedHost, session: Option<&HostedSession>) {
@@ -4732,8 +5340,15 @@ pub(super) fn process_request_from_peer(
 ) -> Result<crate::agent_execution::Reply, crate::agent_execution::AcceptanceError> {
     match operation {
         crate::agent_execution::Operation::Hook(hook) => {
-            mailbox::take_for_hook(host, &authority, hook, peer, None)
-                .map(crate::agent_execution::Reply::Hook)
+            let delivery = mailbox::take_for_hook(host, &authority, hook, peer, None)?;
+            if let Some(claim) = delivery.claim {
+                mailbox::settle_hook_claim(
+                    host,
+                    claim,
+                    crate::host::model::ClaimOutcome::KeepDelivered,
+                );
+            }
+            Ok(crate::agent_execution::Reply::Hook(delivery.text))
         }
         operation => process_request(host, authority, operation),
     }
@@ -4919,12 +5534,16 @@ pub(super) fn process(
             account_info::read(host, &authority, query, false).map(Reply::AccountInfo)
         }
         Operation::Requests(id) => {
-            let handle = match plain_chat(host, &authority, id)? {
-                Some((_, handle)) => handle,
-                None => answerable_provider(host, &authority, id)?.2,
+            let (target, handle) = match plain_chat(host, &authority, id)? {
+                Some((session, handle)) => (Target::Chat(session), handle),
+                None => {
+                    let (agent, run, handle) = answerable_provider(host, &authority, id)?;
+                    (Target::Agent(agent, run), handle)
+                }
             };
             refresh_retained_requests(&handle);
-            Ok(Reply::Requests(displayed_requests(&handle)))
+            let answers = Answers::of(host, &authority, &target)?;
+            Ok(Reply::Requests(offered_requests(&handle, &answers)))
         }
         Operation::Control { agent, command } => {
             control(host, &authority, agent, command).map(|(requests, _)| Reply::Requests(requests))
@@ -4933,9 +5552,18 @@ pub(super) fn process(
             suspend_for_update(host, &authority, chat).map(|()| Reply::Requests(Vec::new()))
         }
         // Only a connection says which process asked; see `process_request_from_peer`.
-        Operation::Hook(hook) => mailbox::take_for_hook(host, &authority, hook, None, None)
-            .map(Reply::Hook)
-            .map_err(|error| error.to_string()),
+        Operation::Hook(hook) => {
+            let delivery = mailbox::take_for_hook(host, &authority, hook, None, None)
+                .map_err(|error| error.to_string())?;
+            if let Some(claim) = delivery.claim {
+                mailbox::settle_hook_claim(
+                    host,
+                    claim,
+                    crate::host::model::ClaimOutcome::KeepDelivered,
+                );
+            }
+            Ok(Reply::Hook(delivery.text))
+        }
         Operation::SendMessage(outgoing) => mailbox::send(host, &authority, outgoing)
             .map(Reply::Sent)
             .map_err(|error| error.to_string()),
@@ -5250,10 +5878,20 @@ fn refresh_retained_requests(handle: &chat::runtime::Handle) {
 }
 
 /// Pending requests as a caller may see them: a secret field's prefilled
-/// value is never sent back out of the provider.
+/// value is never sent back out of the provider. [`Answers::offer`] then
+/// leaves the answers the caller may give.
 fn displayed_requests(handle: &chat::runtime::Handle) -> Vec<chat::Request> {
     let mut requests = handle.requests();
     hide_secrets(&mut requests);
+    requests
+}
+
+/// Pending requests filtered to the answers `answers` permits.
+fn offered_requests(handle: &chat::runtime::Handle, answers: &Answers) -> Vec<chat::Request> {
+    let mut requests = displayed_requests(handle);
+    for request in &mut requests {
+        answers.offer(request);
+    }
     requests
 }
 
@@ -5394,7 +6032,7 @@ fn control(
             .unwrap_or_else(|p| p.into_inner())
             .agent_is_interactive(id)?;
     if taken_over && !answerer.reaches_any() {
-        return Err("A person took this agent over; its controls are theirs".into());
+        return Err(settings::TAKEN_OVER.into());
     }
     // A turn the owner stops stays stopped, even one a confirmed update stops
     // too, and a run waiting to carry on such a turn ends with it, whether or
@@ -5450,7 +6088,9 @@ fn control(
                 (Target::Agent(agent, run), _) => (agent, run),
                 (Target::Chat(session), Some(handle)) => {
                     interrupt_chat(host, session, handle, who, including_subagents)?;
-                    return Ok((displayed_requests(handle), interrupted));
+                    let answers = Answers::of(host, authority, &target)
+                        .unwrap_or_else(|_| Answers::least(target.provider()));
+                    return Ok((offered_requests(handle, &answers), interrupted));
                 }
                 (Target::Chat(_), None) => return Err(NO_LIVE_PROVIDER.into()),
             };
@@ -5545,6 +6185,7 @@ fn control(
                             run.id,
                             State::Cancelled,
                             WITHDRAWN.into(),
+                            None,
                         ) {
                             interrupted.withdrawn.push(run.id);
                         }
@@ -5666,90 +6307,39 @@ fn control(
                 .find(|request| request.id == request_id)
                 .ok_or(chat::PROMPT_GONE)?;
             let choice = offered(request, &action)?;
-            let provider = target.provider();
-            let caller = caller_ceiling(host, authority)?;
             let answers = resolve_answer_fields(request, answers)?;
-            // An agent that runs with nothing asking gives any answer the
-            // request offers: it may do what each of them allows by itself.
-            // What the child's provider marks for a person, no agent allows.
-            let limited = match &caller {
-                Some(ceiling) => !ceiling.may_approve(),
-                None => !answerer.person,
-            };
-            // The conversation checks most of this as well; here the agent is
-            // told what to do instead, and a helper from before that check is
-            // sent nothing but a refusal.
-            let withheld = (caller.is_some() || limited)
-                .then(|| withheld_from_agent(request, choice, &answers, provider, limited))
-                .flatten();
-            // One that is kept for later chats here, even if it refuses, isn't
-            // for a session of another computer either.
-            if caller.is_some()
-                && crate::automations::prompts::outlasts_chat(choice)
-                && !terminals::full_agent(host, authority)?
-            {
-                return Err(withheld.unwrap_or_else(|| {
-                    format!(
-                        "A session of another computer can't give the answer {action}, which is kept for later chats here. Choose one that ends with this chat, or ask the person to answer it in cagents; the child stays yours."
-                    )
-                }));
+            let policy = Answers::of(host, authority, &target)?;
+            let rights = policy.rights();
+            let allowed = policy.allowed(request, choice, &answers);
+            if let Allowed::No(why) = allowed {
+                return Err(why);
             }
-            // Only an agent that runs with nothing asking may grant what its
-            // child asked for. Any agent may refuse it, as the provider's
-            // adapter reads the action. A plan approved into a mode the agent
-            // could start its child in grants no more than that start would.
-            let plan_mode = (request.kind == chat::RequestKind::Plan)
-                .then(|| chat::plan_approval_mode(&action).map(str::to_owned))
-                .flatten();
-            let ceiling = if answer_grants(provider, request.kind) {
-                caller.filter(|ceiling| {
-                    !ceiling.may_approve()
-                        && !plan_mode
-                            .as_deref()
-                            .is_some_and(|mode| ceiling.may_approve_plan(provider, mode))
-                })
-            } else {
-                None
-            };
-            let refusal = |ceiling: &crate::agent_execution::permission::Ceiling| match plan_mode
-                .as_deref()
-            {
-                Some(mode) => {
-                    let within: Vec<_> = request
-                        .actions
-                        .iter()
-                        .map(|choice| choice.id.as_str())
-                        .filter(|id| {
-                            chat::plan_approval_mode(id)
-                                .is_some_and(|mode| ceiling.may_approve_plan(provider, mode))
-                        })
-                        .collect();
-                    ceiling.plan_approval_refusal(mode, &within)
-                }
-                None => ceiling.approval_refusal(),
-            };
+            let widens = answer_widens(request, &action);
             let command = Command::Answer {
                 request_id: request_id.clone(),
                 action,
                 answers,
             };
             let synchronization = super::chat::retained_actor::AnswerSync::capture(host, handle)?;
-            if (target.is_settled() && !answerer.reaches_any())
-                || ceiling.is_some()
-                || withheld.is_some()
-            {
+            if let Allowed::IfRefusing(why) = allowed {
                 handle.decline_answer(command).map_err(|error| {
                     if error != chat::runtime::NOT_A_DECLINE {
                         return error;
                     }
-                    withheld
-                        .or_else(|| ceiling.as_ref().map(refusal))
-                        .unwrap_or(error)
+                    why
                 })?;
-            } else if limited {
-                handle.answer_by_agent(command)?;
             } else {
-                handle.command(command)?;
+                let chat = target.session().ok_or(NO_LIVE_PROVIDER)?;
+                submit_answer(host, chat, handle, widens, || {
+                    if widens {
+                        rights.still_hold(host, authority)?;
+                    }
+                    if policy.is_limited() {
+                        handle.answer_by_agent(command)
+                    } else {
+                        handle.try_command(command)
+                    }
+                })?;
             }
             if let Some(synchronization) = synchronization {
                 torture_fault::hit(torture_fault::APPROVAL_AFTER_PROVIDER_BEFORE_SYNC);
@@ -5762,7 +6352,24 @@ fn control(
     };
     // An answered request is no longer the caller's to answer, even before the
     // provider has dropped it.
-    let mut requests = handle.as_ref().map(displayed_requests).unwrap_or_default();
+    let mut requests = match handle.as_ref() {
+        Some(handle) => {
+            // The control is done, so failing to read what the caller may
+            // answer next is no failure of it. It may have ended the run.
+            let provider = target.provider();
+            let answers = match &target {
+                Target::Chat(_) => Answers::of(host, authority, &target),
+                Target::Agent(_, _) => {
+                    answerable_status(host, authority, id).and_then(|(agent, run)| {
+                        Answers::of(host, authority, &Target::Agent(agent, run))
+                    })
+                }
+            }
+            .unwrap_or_else(|_| Answers::least(provider));
+            offered_requests(handle, &answers)
+        }
+        None => Vec::new(),
+    };
     requests.retain(|request| Some(&request.id) != answered.as_ref());
     Ok((requests, interrupted))
 }
@@ -5789,12 +6396,6 @@ impl Target {
             Self::Agent(agent, _) => agent.session.as_ref().map(HostedSession::id),
             Self::Chat(session) => Some(session.id),
         }
-    }
-
-    /// Whether the agent's run ended, so that what still waits is its
-    /// background work's.
-    fn is_settled(&self) -> bool {
-        matches!(self, Self::Agent(_, run) if run.state.is_terminal())
     }
 }
 
@@ -5872,17 +6473,29 @@ pub(in crate::host) fn losses(
         let Some(why) = unfinished.lost(session) else {
             continue;
         };
-        let standing = registry
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .standing_agent_run_state(agent.id)?;
-        if standing.is_some_and(|(_, state)| state.is_terminal()) {
-            losses.push(crate::terminal_ipc::named::AgentLost {
-                agent: agent.id,
-                why,
-                name: agent.name,
-            });
+        let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+        let Some((run, state)) = registry.standing_agent_run_state(agent.id)? else {
+            continue;
+        };
+        if !state.is_terminal() {
+            continue;
         }
+        let exit = if state == State::Failed {
+            registry
+                .agent_run(run)?
+                .result
+                .diagnostic
+                .as_deref()
+                .and_then(crate::agent_execution::ProviderExit::said_in)
+        } else {
+            None
+        };
+        losses.push(crate::terminal_ipc::named::AgentLost {
+            agent: agent.id,
+            why,
+            name: agent.name,
+            exit: exit.map(|exit| exit.to_string()),
+        });
     }
     Ok(losses)
 }
@@ -5923,8 +6536,9 @@ fn withheld_from_agent(
     } else {
         crate::automations::prompts::lasting_choice(request, answers)?
     };
+    let label = answers::choice_label(lasting);
     Some(format!(
-        "The answer {} lasts past this request, which this agent can't give as it doesn't run with full access. Choose one that answers only this request, or ask the person to answer it in cagents; the child stays yours.",
+        "The answer {}{label} lasts past this request, which this agent can't give as it doesn't run with full access. Choose one that answers only this request, or ask the person to answer it in cagents; the child stays yours.",
         lasting.id
     ))
 }
@@ -5963,6 +6577,119 @@ fn create_console(
     handle: &chat::runtime::Handle,
     preserve_output: bool,
 ) -> Result<(), ConsoleError> {
+    enum PairedConsole {
+        Live(Box<crate::model::TerminalSession>),
+        ExitedAttached(
+            Box<crate::model::TerminalSession>,
+            crate::terminal::TerminalHandle,
+        ),
+        ExitedDetached(crate::terminal::TerminalHandle),
+    }
+    let paired_state = {
+        let state = host.lock().unwrap_or_else(|p| p.into_inner());
+        state
+            .chats
+            .get(&session.id)
+            .filter(|record| record.handle().same_actor(handle))
+            .and_then(|record| {
+                let paired = record.paired_terminal.as_ref()?;
+                let terminal = record.session().terminal;
+                let matching_agent = terminal.as_deref().is_some_and(|terminal| {
+                    terminal.id == session.id
+                        && crate::agent_execution::console_agent(&terminal.launch) == Some(agent)
+                });
+                let attached = state
+                    .terminals
+                    .get(&session.id)
+                    .filter(|term| term.handle.same_worker(paired));
+                match (attached, paired.is_completed(), matching_agent) {
+                    (Some(_), false, true) => terminal.map(PairedConsole::Live),
+                    (Some(term), true, _)
+                        if crate::agent_execution::console_agent(&term.session.launch)
+                            == Some(agent) =>
+                    {
+                        Some(PairedConsole::ExitedAttached(
+                            Box::new(term.session.clone()),
+                            paired.clone(),
+                        ))
+                    }
+                    (None, true, _) if terminal.is_none() || matching_agent => {
+                        Some(PairedConsole::ExitedDetached(paired.clone()))
+                    }
+                    _ => None,
+                }
+            })
+    };
+    match paired_state {
+        Some(PairedConsole::Live(existing_console)) => {
+            let bound = {
+                let mut store = registry.lock().unwrap_or_else(|p| p.into_inner());
+                let current = store.agent(agent)?;
+                if current.console.is_none() {
+                    let expected = current.session.ok_or("Provider binding disappeared")?;
+                    store.bind_agent_console(agent, &expected, *existing_console)?;
+                    true
+                } else {
+                    false
+                }
+            };
+            if bound {
+                announce(host, registry);
+                if let Some(titles) = host.services().channel_titles() {
+                    titles.offer(super::workspace::titles::Target::Terminal(session.id));
+                }
+            }
+            return Ok(());
+        }
+        Some(PairedConsole::ExitedAttached(stale_console, stale_worker)) => {
+            if registry
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .agent(agent)?
+                .console
+                .is_some()
+            {
+                return Ok(());
+            }
+            let mut alone = handle.confirmed_source(session)?;
+            alone.terminal = None;
+            consoles::end(host, handle, alone, &stale_console, &stale_worker)
+                .map_err(ConsoleError::Uncertain)?;
+        }
+        Some(PairedConsole::ExitedDetached(stale_worker)) => {
+            if registry
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .agent(agent)?
+                .console
+                .is_some()
+            {
+                return Ok(());
+            }
+            let mut alone = handle.confirmed_source(session)?;
+            alone.terminal = None;
+            handle
+                .update_native_source(alone, None, None)
+                .map_err(|rollback| {
+                    ConsoleError::Uncertain(format!(
+                        "console ownership rollback is unconfirmed: {rollback}. Its cleanup proof and pair were retained."
+                    ))
+                })?;
+            let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(record) = state.chats.get_mut(&session.id).filter(|record| {
+                record.handle().same_actor(handle)
+                    && record
+                        .paired_terminal
+                        .as_ref()
+                        .is_some_and(|paired| paired.same_worker(&stale_worker))
+            }) {
+                record.set_terminal(None);
+                record.console_recipe = None;
+                record.paired_terminal = None;
+            }
+        }
+        None => {}
+    }
     super::chat::end_unpaired_console(host, session.id, agent)?;
     let program = super::chat::matched_cli()?;
     let recipe = crate::model::LaunchRecipe {
@@ -6110,11 +6837,12 @@ pub(super) fn console(
     }
     let reads = matches!(command, crate::agent_execution::ConsoleCommand::Read { .. });
     let operator = Operator::of(host, authority, terminal.id, peer, reads);
-    operate_console(host, &registry, &agent, command, operator)
+    operate_console(host, authority, &registry, &agent, command, operator)
 }
 
 fn operate_console(
     host: &SharedHost,
+    authority: &Authority,
     registry: &SharedRegistry,
     agent: &Agent,
     command: crate::agent_execution::ConsoleCommand,
@@ -6256,6 +6984,7 @@ fn operate_console(
             }
             let gate = agent_gate(host, id);
             let _dispatch = gate.lock().unwrap_or_else(|p| p.into_inner());
+            let mut widens = false;
             if let Command::Answer {
                 request_id, action, ..
             } = &command
@@ -6268,6 +6997,7 @@ fn operate_console(
                     .find(|request| request.id == *request_id)
                     .ok_or(chat::PROMPT_GONE)?;
                 let choice = offered(request, action)?;
+                widens = answer_widens(request, action);
                 if let Some(withheld) = operator.withheld(id, agent.spec.provider, request, choice)
                 {
                     if !withheld.may_decline {
@@ -6306,11 +7036,29 @@ fn operate_console(
                 && let Err(error) = claim(None)
             {
                 if let Some(choosing) = choosing {
-                    choosing.refused(host);
+                    choosing.undone(host);
                 }
                 return Err(error.into());
             }
-            if let Err(error) = handle.try_command(command) {
+            // Asking for another plan begins a turn, as a message does.
+            let told = if matches!(command, Command::RevisePlan { .. }) {
+                submit_work(Some(host), terminal.id, &handle, || {
+                    handle.try_command(command)
+                })
+            } else if widens {
+                submit_answer(host, terminal.id, &handle, true, || {
+                    // The mode that arrived can be the agent's own.
+                    if let Operator::Caller(rights) = operator
+                        && rights != console_operator::Rights::of(host, authority)
+                    {
+                        return Err(Rejection::Refused(ANSWER_RIGHTS_CHANGED.into()));
+                    }
+                    handle.try_command(command)
+                })
+            } else {
+                handle.try_command(command)
+            };
+            if let Err(error) = told {
                 if let (Rejection::Refused(_), Some(choosing)) = (&error, choosing) {
                     choosing.refused(host);
                 }

@@ -1,8 +1,9 @@
 //! The one button, and the few words, of an update that the background service
 //! carries out by itself; see [`crate::update::face`].
 //!
-//! The window shows what this computer's service says and decides nothing: it
-//! neither looks for versions nor asks anybody anything.
+//! The window shows what this computer's service says and decides nothing. It
+//! looks for a version only when the person asks for that, having told cagents
+//! not to look by itself.
 
 use super::*;
 use crate::{
@@ -10,7 +11,7 @@ use crate::{
     terminal_ipc::named::StartUpdateRequest,
     update::{
         direct::Answer,
-        face::{Question, Status},
+        face::{Question, Status, precedes},
     },
 };
 
@@ -58,6 +59,13 @@ impl Face {
     }
 }
 
+/// Whether a service that belongs to this window's version gets new versions
+/// itself. A build from source and a system package have none to get, and on a
+/// Mac the person runs the installer.
+pub(super) fn service_gets_versions() -> bool {
+    cfg!(target_os = "linux") && crate::install::Install::of_running().is_ok()
+}
+
 /// Asks this computer's service for as long as the window is open, whichever
 /// computer the window works with.
 fn follow(news: &async_channel::Sender<Status>) {
@@ -99,6 +107,52 @@ fn follow(news: &async_channel::Sender<Status>) {
         tracing::debug!(%error, "lost sight of updates");
         crate::daemon_health::wait_to_retry(|| news.is_closed());
     }
+}
+
+/// Sends a press to the service on this computer, checking the next service's
+/// status if the old one disconnected while giving way to a concurrent press.
+async fn ask_press(request: StartUpdateRequest) -> Result<Option<Answer>, String> {
+    tokio::task::spawn_blocking(move || {
+        let mut service = notification_ui::connect_here()?;
+        match service.start_update(request.clone()) {
+            Ok(answer) => Ok(answer),
+            Err(error) if error.is_daemon_changing() => {
+                let version = request.version.as_deref();
+                let deadline = Instant::now() + Duration::from_secs(10);
+                loop {
+                    if let Ok(mut next) = notification_ui::connect_here()
+                        && let Ok(Some(status)) = next.update_status(Question::default())
+                    {
+                        if press_reached(&status, version, request.back) {
+                            return Ok(Some(Answer::Newest));
+                        }
+                        if let Some(updating) = status.here.updating {
+                            return Ok(Some(Answer::Switching(updating)));
+                        }
+                    }
+                    if Instant::now() >= deadline {
+                        return Err(error.to_string());
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+            }
+            Err(error) => Err(error.to_string()),
+        }
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+fn press_reached(status: &Status, version: Option<&str>, back: bool) -> bool {
+    let Some(version) = version else {
+        return false;
+    };
+    status.here.running == version || (!back && precedes(version, &status.here.running))
+}
+
+fn press_underway_or_reached(status: &Status, pressed: &Button) -> bool {
+    let back = matches!(pressed, Button::GoingBack { .. });
+    status.here.updating.is_some() || press_reached(status, Some(pressed.version()), back)
 }
 
 /// Sends the service on this computer one request.
@@ -238,7 +292,7 @@ impl Cagents {
                 version: Some(pressed.version().to_owned()),
                 back: matches!(pressed, Button::GoingBack { .. }),
             };
-            let answer = ask(move |service| service.start_update(request)).await;
+            let answer = ask_press(request).await;
             Message::UpdateUi(Action::Answered { pressed, answer })
         })
     }
@@ -254,7 +308,16 @@ impl Cagents {
         face.measure();
         let reason = match answer {
             Ok(Some(Answer::Started(_) | Answer::Switching(_) | Answer::Newest)) => None,
-            Ok(Some(Answer::Failed(reason))) | Err(reason) => Some(reason),
+            Ok(Some(Answer::Failed(reason))) => Some(reason),
+            Err(_)
+                if face
+                    .status
+                    .as_ref()
+                    .is_some_and(|status| press_underway_or_reached(status, pressed)) =>
+            {
+                None
+            }
+            Err(reason) => Some(reason),
             Ok(None) => Some("The background service is an older version.".to_owned()),
         };
         if let Some(reason) = reason {
@@ -324,13 +387,49 @@ impl Cagents {
         Some(crate::interaction::tooltip(control, hint))
     }
 
+    /// Whether the service gets new versions and starts them, so that this
+    /// window has none to offer. One older than that doesn't say where updates
+    /// stand.
+    pub(super) fn service_updates(&self) -> bool {
+        self.update_ui.service_gets_versions && self.update_ui.face.status.is_some()
+    }
+
+    /// Whether this window looks for releases without being asked.
+    pub(super) fn checks_by_itself(&self) -> bool {
+        self.settings.check_for_updates && !self.service_updates()
+    }
+
     /// Where updates stand, for About, once the service has something to say.
-    pub(super) fn face_summary(&self) -> Option<UpdateFace> {
+    /// `looked` and `check` are what this window found when it was asked to
+    /// look, and the button that asks it.
+    pub(super) fn face_summary(
+        &self,
+        looked: &str,
+        check: Option<&'static str>,
+    ) -> Option<UpdateFace> {
         let status = self.update_ui.face.status.as_ref()?;
         let button = self.update_ui.face.button();
-        (status.speaks() || button.is_some()).then(|| UpdateFace {
+        let serves = self.service_updates();
+        if !(serves || status.speaks() || button.is_some()) {
+            return None;
+        }
+        // The service doesn't look by itself then, so the person does it here.
+        let by_hand = serves
+            && !self.settings.check_for_updates
+            && button.is_none()
+            && status.here.preparing.is_none()
+            && status.here.trouble.is_none();
+        let found = match &self.update_ui.result {
+            Some(UpdateState::Available { release }) if by_hand => Some(release),
+            _ => None,
+        };
+        // A window can stay open while the service goes on to what it found.
+        let runs = found.is_some_and(|it| !precedes(&status.here.running, &it.version));
+        let found = found.filter(|_| !runs);
+        Some(UpdateFace {
             stands: match &button {
                 Some(going @ (Button::Updating { .. } | Button::GoingBack { .. })) => going.label(),
+                None if by_hand && !runs => looked.to_owned(),
                 Some(Button::Update { .. }) | None => status.stands(),
             },
             back: match &button {
@@ -339,9 +438,13 @@ impl Cagents {
             },
             offer: match button {
                 Some(Button::Update { version }) => Some(version),
-                _ => None,
+                _ => found.map(|release| release.version.clone()),
             },
-            notes: status.offer.as_ref().and_then(|offer| offer.notes.clone()),
+            check: check.filter(|_| by_hand && found.is_none()),
+            notes: match found {
+                Some(release) => Some(release.url.clone()),
+                None => status.offer.as_ref().and_then(|offer| offer.notes.clone()),
+            },
             computers: status.exceptions(),
         })
     }

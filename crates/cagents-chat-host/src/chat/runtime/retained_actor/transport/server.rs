@@ -426,6 +426,7 @@ impl Server {
         let interrupt_stops_background = state.capabilities.interrupt_stops_background;
         let queued_input = !state.queued_messages.is_empty();
         let steers_courier = self.actor.courier_steerable() && self.actor.can_admit_work();
+        let takes_courier_steers = self.actor.takes_courier_steers();
         let compact = state.capabilities.compact;
         let prompt_eligible =
             super::super::super::accepts_prompt(&state) && self.actor.can_admit_work();
@@ -447,6 +448,7 @@ impl Server {
         let ready = ready && close.ready;
         let idle = prompt_eligible && !completed && !close.closing;
         let steers_courier = steers_courier && !completed && !close.closing;
+        let takes_courier_steers = takes_courier_steers && !completed && !close.closing;
         let owns_work = close.owns_work;
         let completed = close.completed;
         let provider_process = self.actor.provider_process();
@@ -506,6 +508,7 @@ impl Server {
             idle,
             queued_input,
             steers_courier,
+            takes_courier_steers,
             compact: Some(compact),
             failure,
             finished_at: self.actor.finished_at(),
@@ -949,6 +952,13 @@ impl Server {
                         .taken(names)
                 )
             }
+            "taken_or_pending" => {
+                let (names,) = decode!((Vec<String>,));
+                let journal = self.journal.lock().unwrap_or_else(|p| p.into_inner());
+                let taken = journal.taken(names.clone());
+                let pending = journal.pending_names(names);
+                value!((taken, pending))
+            }
             "input_receipt" => {
                 let (identity,) = decode!((InputIdentity,));
                 value!(
@@ -1163,7 +1173,7 @@ impl Server {
                     }
                 };
                 let receipt = journal.admit_with_run(&identity, run)?;
-                journal.remember_names(&identity, names);
+                journal.remember_names(&identity, names)?;
                 self.changed.fetch_add(1, Ordering::Release);
                 match self.actor.enqueue_actor(command) {
                     Ok(reply) => {

@@ -934,6 +934,21 @@ impl Cagents {
                     } else {
                         false
                     };
+                    // A chat this window couldn't attach while its conversation
+                    // had no name attaches once the service lists the name, as
+                    // one a new window opens on would.
+                    let named_since_it_failed = !keeps_reopening
+                        && matches!(self.cards.get(&pane.id), Some(CardRuntime::Failed(_)))
+                        && matches!((&*saved, &pane.kind),
+                            (CardKind::Chat(saved), CardKind::Chat(canonical))
+                                if saved.id == canonical.id
+                                    && saved.launch.provider == canonical.launch.provider
+                                    && saved.launch.recipe == canonical.launch.recipe
+                                    && names_hosted_chat(saved, canonical)
+                                    && canonical
+                                        .proof
+                                        .as_ref()
+                                        .is_some_and(crate::model::HostSessionProof::is_complete));
                     if (*saved != pane.kind || replaced) && !keeps_chat_start {
                         // Runtime metadata can change, but an exact live actor
                         // remains attached unless the session identity changes.
@@ -996,7 +1011,7 @@ impl Cagents {
                             {
                                 self.reclaim_shared_terminal_draft(pane.id, terminal.id, canonical);
                             } else if let CardKind::Chat(canonical) = &pane.kind
-                                && self.page_awaits_first_start(pane.id)
+                                && self.page_awaits_connection(pane.id)
                             {
                                 self.release_superseded_page(pane.id, canonical);
                             }
@@ -1081,7 +1096,8 @@ impl Cagents {
                         self.release_superseded_page(pane.id, session);
                         tasks.push(self.attach_shared_pane(pane));
                     } else if let CardKind::Chat(session) = &pane.kind {
-                        if self.release_chat_returned_to_draft(pane.id, session)
+                        if named_since_it_failed
+                            || self.release_chat_returned_to_draft(pane.id, session)
                             || self.release_draft_started_elsewhere(pane.id, session)
                         {
                             tasks.push(self.attach_shared_pane(pane));
@@ -1364,8 +1380,11 @@ impl Cagents {
             // Storage decides at the write whether anything is left to adopt,
             // including a return to the conversation it already holds.
             Entry::Occupied(mut entry) => entry.get_mut().canonical = canonical.clone(),
+            // It takes a name only together with the proof it holds, and may
+            // not hold the one the card followed its view to yet.
             Entry::Vacant(entry)
-                if crate::persistence::chat_identity_change(&stored, canonical).is_some() =>
+                if crate::persistence::chat_identity_change(&stored, canonical).is_some()
+                    || names_hosted_chat(&stored, canonical) =>
             {
                 entry.insert(crate::session::ChatIdentityAdoption {
                     card,
@@ -1493,6 +1512,21 @@ impl Cagents {
                     || (!self.shared_views.quarantined.contains(&id)
                         && !self.chat_close_returns_through_stop(id)))
         })
+    }
+
+    /// Whether this window keeps `id` closed when a shared view offers it as
+    /// `incoming`. A chat or terminal left out of a snapshot (or whose close
+    /// was retracted) may return as an open chat, subject to conversion checks
+    /// in storage.
+    pub(super) fn closed_here_for(&self, id: CardId, incoming: &CardKind) -> bool {
+        if matches!(incoming, CardKind::Chat(_))
+            && self
+                .card_state(id)
+                .is_some_and(cagents_window_store::card_may_return_as_chat)
+        {
+            return false;
+        }
+        self.closed_here(id)
     }
 
     /// The title a notice names `card` by, open or closed, when it has one.
@@ -1804,6 +1838,84 @@ impl Cagents {
         durable.pending_chat_admissions.remove(&id);
         durable.worktree_focus.retain(|_, focused| *focused != id);
         self.worktree_owners.remove(&id);
+    }
+
+    /// Lets a closed pane back in once a newer revision of the view that
+    /// retired it lists it again as a chat, as when an automation's agent
+    /// waits anew after its pane was closed. Only a newer revision of that
+    /// same view shows this; any other listing may be older than the close,
+    /// and a transfer moving a pane back to a view it once left never undoes
+    /// a local close.
+    pub(in crate::app) fn admit_reopened_panes(&mut self, views: &[&View]) {
+        if self.shared_views.closed.is_empty() || views.is_empty() {
+            return;
+        }
+        let reopened: Vec<CardId> = views
+            .iter()
+            .filter_map(|view| {
+                let held = self
+                    .workspace_model
+                    .views
+                    .iter()
+                    .find(|held| held.scope == view.scope && held.revision < view.revision)?;
+                Some((held, *view))
+            })
+            .flat_map(|(held, view)| {
+                view.panes
+                    .iter()
+                    .filter(|pane| matches!(pane.kind, CardKind::Chat(_)))
+                    .map(|pane| pane.id)
+                    .filter(move |id| {
+                        held.retired.contains(id)
+                            && !view.retired.contains(id)
+                            && !views.iter().any(|other| {
+                                other.scope != view.scope && other.retired.contains(id)
+                            })
+                    })
+            })
+            .filter(|id| {
+                self.shared_views.closed.contains(id)
+                    && !self
+                        .workspace_model
+                        .views
+                        .iter()
+                        .any(|held| held.panes.iter().any(|pane| pane.id == *id))
+            })
+            .collect();
+        for id in reopened {
+            if self.closed_here(id) && !self.let_closed_card_return(id) {
+                continue;
+            }
+            self.shared_views.closed.remove(&id);
+        }
+    }
+
+    /// Lets the pane of a card closed here be admitted again as a chat,
+    /// because a new wait or the person asks for it. Returns whether the
+    /// stored card kind can return as a chat.
+    ///
+    /// Storage holds the close and never reopens it on a snapshot's word, so
+    /// what is typed in the pane would not be saved. A closed chat or
+    /// non-archived terminal is therefore recorded as reopened and kept as one
+    /// a save left out, which storage takes back as a chat (subject to
+    /// conversion checks); [`Self::return_detached_chat`] still needs any
+    /// conversation it held. Any other closed card stays closed.
+    pub(in crate::app) fn let_closed_card_return(&mut self, id: CardId) -> bool {
+        if !self
+            .card_state(id)
+            .is_some_and(|card| cagents_window_store::card_kind_may_return_as_chat(&card.kind))
+        {
+            return false;
+        }
+        if let Some(card) = self.card_state_mut(id) {
+            card.existence = super::super::project_ui::removed_existence(
+                cagents_window_store::SNAPSHOT_ABSENCE_REASON,
+            );
+        }
+        // Its admission lists it in its channel again.
+        self.remove_shared_channel_member(id);
+        self.shared_views.chat_returns.insert(id);
+        true
     }
 
     /// Lets a hidden run's chat return as `kind` holds it now, which may be
@@ -2164,4 +2276,12 @@ impl Cagents {
             self.workspace.discard_widget_focus_request(card);
         }
     }
+}
+
+/// Whether `canonical` names the conversation of a chat whose service hosted
+/// it without a name when `saved` was read.
+fn names_hosted_chat(saved: &crate::chat::Session, canonical: &crate::chat::Session) -> bool {
+    saved.proof.is_some()
+        && saved.launch.session_id.is_none()
+        && canonical.launch.session_id.is_some()
 }

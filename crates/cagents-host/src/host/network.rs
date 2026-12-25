@@ -44,6 +44,9 @@ use crate::{
 const TICK: Duration = Duration::from_secs(30);
 /// The same while it is about to be done with starting, which nobody says.
 const SHORT_TICK: Duration = Duration::from_millis(250);
+/// The same while another version can't take over for a moment, as while a
+/// window opens or an installer is at work. Nobody says when that is over.
+const HELD_UP_TICK: Duration = Duration::from_secs(1);
 /// A nap shorter than this leaves connections as they were.
 const NAP: Duration = Duration::from_secs(60);
 /// A connection that comes and goes has nobody called more often than this.
@@ -213,6 +216,7 @@ impl Network {
         // on its way any more.
         let coming = line.wanted();
         let trial = line.trial();
+        let on_trial = trial.is_some();
         // One that is still restoring may yet turn out not to work.
         let startup = host.startup_state();
         let ready = startup == StartupState::Ready;
@@ -248,9 +252,22 @@ impl Network {
         }
 
         let next = self.next();
+        if ready && !selected && settled && coming.is_none() && on_trial {
+            let wants_later = self
+                .install
+                .state()
+                .wanted
+                .as_ref()
+                .is_some_and(|wanted| later(&wanted.version, self.running.version()));
+            if wants_later || returned {
+                line.keep_now();
+            }
+        }
         if ready && selected && settled && coming.is_none() {
             self.follow(next.as_deref(), now);
             self.go_on(host);
+        } else {
+            self.refused = None;
         }
         // It may have just begun.
         let coming = line
@@ -259,6 +276,7 @@ impl Network {
             .map(|tree| tree.version().to_owned());
         let again = match startup {
             StartupState::Restoring { .. } => SHORT_TICK,
+            _ if self.refused.as_ref().is_some_and(|refused| refused.retry) => HELD_UP_TICK,
             StartupState::Ready | StartupState::Retained { .. } => TICK,
         };
         let state = self.install.state();
@@ -721,11 +739,15 @@ fn go_to(
     agent: bool,
     given_up: impl Fn() -> bool,
 ) -> Result<Option<String>, String> {
-    let (handle, running, selected) = {
+    let (handle, running, mut selected) = {
         let network = lock(network);
         let running = network.running.version().to_owned();
         (network.handle.clone(), running, network.is_selected())
     };
+    let line = host.services().supervisor();
+    if version.is_none() && !selected && line.trial().is_some() && line.wanted().is_none() {
+        selected = wait_until_selected(host, network, &handle, &given_up)?;
+    }
     // Nobody looks for a newer one before that.
     let unready = (!selected).then(|| match host.services().supervisor().trial() {
         Some(_) => "This version has only just taken over. Try again in a minute",
@@ -765,6 +787,38 @@ fn go_to(
     // that comes.
     let instead = seeing.coming.filter(|coming| later(coming, &wanted));
     Ok(Some(instead.unwrap_or(wanted)))
+}
+
+/// Finishes an active trial early so an unnamed update press during the first
+/// minute moves `current` first and then looks for a newer version.
+fn wait_until_selected(
+    host: &SharedHost,
+    network: &Mutex<Network>,
+    handle: &Handle,
+    given_up: &impl Fn() -> bool,
+) -> Result<bool, String> {
+    let line = host.services().supervisor();
+    line.keep_now();
+    let until = Instant::now() + LOOKING;
+    loop {
+        if lock(network).is_selected() {
+            return Ok(true);
+        }
+        if given_up() {
+            return Err("Nobody waits for the update any more".into());
+        }
+        if (line.trial().is_none() && !line.is_kept()) || line.wanted().is_some() {
+            return Ok(false);
+        }
+        let Some(observed) = handle.changed().generation() else {
+            return Err("The background service is stopping".into());
+        };
+        let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Ok(false);
+        }
+        handle.changed().wait(observed, Some(left.min(SHORT_TICK)));
+    }
 }
 
 /// The newest version there is, unless it runs already. `unready` says why

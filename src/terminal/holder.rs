@@ -47,6 +47,12 @@ pub struct Recovery {
     pub execution_recipe: Option<crate::model::LaunchRecipe>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub archived_history: Option<crate::upgrade::handoff::TerminalHistory>,
+    /// What the terminal was allowed when it started, which a daemon that
+    /// takes it over can't read again: its agent can have edited the settings.
+    /// Absent from an earlier version's holder and for a program that is no
+    /// agent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launched_ceiling: Option<crate::agent_execution::permission::LaunchedCeiling>,
 }
 
 #[cfg(any(feature = "host", test, feature = "test-support"))]

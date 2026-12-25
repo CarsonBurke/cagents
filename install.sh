@@ -787,7 +787,13 @@ select_link() {
         rm -f "$1"
         return
     fi
-    rm -f "$PREFIX/next" "$PREFIX/previous" && mv -Tf "$1" "$PREFIX/current"
+    if command -v sync >/dev/null 2>&1; then
+        sync -f "$PREFIX/versions" 2>/dev/null || :
+    fi
+    rm -f "$PREFIX/next" "$PREFIX/previous" && mv -Tf "$1" "$PREFIX/current" || return 1
+    if command -v sync >/dev/null 2>&1; then
+        sync "$PREFIX" 2>/dev/null || :
+    fi
 }
 
 # Selects the version from before again, with what belonged to it.

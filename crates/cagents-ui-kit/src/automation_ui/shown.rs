@@ -3,7 +3,7 @@
 use super::*;
 use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Shown {
     commands: bool,
@@ -17,7 +17,7 @@ pub struct Shown {
 }
 
 /// An open form. What is written in it is kept apart; see [`State::unsent`].
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(default)]
 struct Form {
     /// The automation it edits, unless it is for a new one.
@@ -78,6 +78,41 @@ impl State {
                     .then(|| Some(draft.builtin.as_ref()?.key.clone()))
                     .flatten(),
             }),
+        }
+    }
+
+    pub fn hash_shown(&self, state: &mut impl std::hash::Hasher) {
+        use std::hash::Hash;
+        if self.shows_commands() {
+            0u8.hash(state);
+            return;
+        }
+        if let Some(returning) = &self.returning {
+            1u8.hash(state);
+            returning.to.hash(state);
+            return;
+        }
+        2u8.hash(state);
+        let reading = match self.pending {
+            Some((_, Pending::Show { id })) => Some(id),
+            _ => None,
+        };
+        self.is_all_history().hash(state);
+        (self.selected.as_ref().map(|selected| selected.id))
+            .or(reading)
+            .hash(state);
+        self.run.as_ref().map(|run| run.firing.id).hash(state);
+        self.search.hash(state);
+        match self.draft.as_ref() {
+            None => false.hash(state),
+            Some(draft) => {
+                true.hash(state);
+                draft.base.map(|(id, _)| id).hash(state);
+                (draft.base.is_none())
+                    .then(|| draft.builtin.as_ref().map(|builtin| builtin.key.as_str()))
+                    .flatten()
+                    .hash(state);
+            }
         }
     }
 

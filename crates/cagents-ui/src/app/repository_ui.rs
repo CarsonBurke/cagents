@@ -146,7 +146,7 @@ impl Cagents {
             RepositoryAction::Clipboard {
                 op: repository_widget::ClipboardOp::Copy | repository_widget::ClipboardOp::Cut,
                 ..
-            } | RepositoryAction::CopyDiagnostic { .. }
+            }
         ) {
             chat_ui::invalidate_copy_intent();
         }
@@ -161,6 +161,12 @@ impl Cagents {
         }
         if self.modal_is_open() && !action.allowed_while_modal() {
             return ControlFlow::Break(Task::none());
+        }
+        if let RepositoryAction::CopyDiagnostic { diagnostic, .. } = &action {
+            return ControlFlow::Break(chat_ui::copy_saying(
+                diagnostic.copy_text(),
+                "Copied diagnostic",
+            ));
         }
         let card = action.card();
         // Past a file's last change is the next file.
@@ -192,6 +198,7 @@ impl Cagents {
             _ => None,
         };
         let basis_resolved = matches!(action, RepositoryAction::DiffBasisResolved { .. });
+        let searched = matches!(action, RepositoryAction::DiffBasisRefreshed { .. });
         let save_finished = matches!(
             action,
             RepositoryAction::SaveFinished { .. }
@@ -203,7 +210,9 @@ impl Cagents {
             RepositoryAction::SaveFinished { result: Ok(_), .. }
                 | RepositoryAction::DeviceSaveFinished { result: Ok(_), .. }
                 | RepositoryAction::RetainedSaveFinished { result: Ok(_), .. }
+                | RepositoryAction::WorkspaceEditWritten { result: Ok(()), .. }
         );
+        let files_written = matches!(action, RepositoryAction::WorkspaceEditWritten { .. });
         // A refused save is answered too: the file holds what someone else
         // wrote.
         let landed = match &action {
@@ -239,6 +248,7 @@ impl Cagents {
             .as_ref()
             .map(|close| close.card);
         let holds_keyboard = self.card_holds_keyboard(card);
+        let measures = action.measures_comments();
         let task = match self.cards.get_mut(&card) {
             Some(CardRuntime::Repository(runtime)) => runtime
                 .update(action)
@@ -262,14 +272,17 @@ impl Cagents {
                     .map(cosmic::Action::App);
                 // Someone typing in another pane, a web page included, goes
                 // on there.
-                if holds_keyboard {
-                    Task::batch([updated, read])
-                } else {
-                    updated
+                match (holds_keyboard, measures) {
+                    (true, true) => updated.chain(read),
+                    (true, false) => Task::batch([updated, read]),
+                    (false, _) => updated,
                 }
             }
             _ => Task::none(),
         };
+        if searched {
+            self.expedite_device_search();
+        }
         if let Some(CardRuntime::Repository(runtime)) = self.cards.get_mut(&card)
             && let Some(reverted) = runtime.take_reverted()
         {
@@ -408,7 +421,7 @@ impl Cagents {
         if save_finished {
             tasks.push(self.stage_after_save_finished(card, landed));
         }
-        if save_finished && closing_card == Some(card) {
+        if (save_finished || files_written) && closing_card == Some(card) {
             tasks.push(self.advance_dirty_close());
         }
         tasks.extend(self.resume_project_channel_deletions());

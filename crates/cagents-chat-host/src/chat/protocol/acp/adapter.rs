@@ -231,7 +231,7 @@ impl Acp {
                     return Err(format!("{label} is still starting its conversation."));
                 }
                 if !self.config.offers_model(&model) {
-                    return Err(format!("{label} does not offer the model {model:?}."));
+                    return Err(setting::not_offered(label, "model", &model));
                 }
                 if self.first_model_pending() {
                     return Err(format!("{label} is still applying the first model choice."));
@@ -250,21 +250,32 @@ impl Acp {
                 Ok(step)
             }
             Command::SetPermissionMode { mode } => {
+                // Refused below, it goes on in a mode the person chose to
+                // leave.
+                let may_edit = self.subagents_may_edit;
+                if self.bypass && mode != BYPASS {
+                    self.subagents_may_edit = false;
+                }
                 if self.stage != Stage::Ready {
                     return Err(format!("{label} is still starting its conversation."));
                 }
                 let mut step = Step::default();
                 // Antigravity takes bypass only as a switch of its process:
                 // crossing it starts the conversation again in a new one,
-                // once the running one is idle.
-                if (mode == BYPASS) != self.bypass {
+                // once the running one is idle. Muse has it as a mode.
+                let own_bypass = self
+                    .profile
+                    .modes
+                    .iter()
+                    .any(|(_, meaning)| *meaning == BYPASS);
+                if !own_bypass && (mode == BYPASS) != self.bypass {
                     if !self.restarts() {
                         return Err(if self.bypass {
                             format!(
                                 "{label} was started to approve every action itself and can't be put back to asking. Start a new conversation to change that."
                             )
                         } else {
-                            format!("{label} does not offer the mode {mode:?}.")
+                            setting::not_offered(label, setting::MODE, &mode)
                         });
                     }
                     if mode != BYPASS
@@ -274,11 +285,12 @@ impl Acp {
                             .iter()
                             .any(|(_, meaning)| *meaning == mode)
                     {
-                        return Err(format!("{label} does not offer the mode {mode:?}."));
+                        return Err(setting::not_offered(label, setting::MODE, &mode));
                     }
                     if mode != BYPASS {
                         self.save_awaited_mode(&mode)?;
                     }
+                    self.subagents_may_edit = may_edit;
                     // The new process records Always proceed once it runs so.
                     self.restart_to = Some(mode);
                     if self.restart_waits() {
@@ -306,7 +318,7 @@ impl Acp {
                 }
                 let own = self.profile.own_mode(&mode).to_owned();
                 if !self.config.offers_mode(&own) {
-                    return Err(format!("{label} does not offer the mode {mode:?}."));
+                    return Err(setting::not_offered(label, setting::MODE, &mode));
                 }
                 self.settings.push_back(Setting::Mode(own));
                 self.advance_settings(&mut step);
@@ -508,6 +520,10 @@ impl Acp {
 }
 
 impl Adapter for Acp {
+    fn project_is_on(&mut self) {
+        self.subagents_may_edit = true;
+    }
+
     fn expendable_write(&self, frame: &Value) -> bool {
         frame["method"] == "session/list"
             && frame["id"]
@@ -539,7 +555,14 @@ impl Adapter for Acp {
         )
     }
 
-    fn delegation_restrictions(&self) -> Vec<crate::agent_execution::permission::Restriction> {
+    fn permission_mode_settled(&self) -> bool {
+        self.was_ready && !self.mode_pending()
+    }
+
+    fn delegation_restrictions(
+        &self,
+        _process: &ProcessSpec,
+    ) -> Vec<crate::agent_execution::permission::Restriction> {
         self.permission_settings
             .as_ref()
             .map(|settings| settings.delegation_restrictions.clone())
@@ -875,19 +898,23 @@ impl Adapter for Acp {
     }
 
     /// A steer starts a `session/prompt` the agent answers in the running
-    /// turn, once the agent has taken that turn up. A turn answering a
-    /// correlated run, being stopped, or running a slash command such as
-    /// `/compact` takes none.
+    /// turn, once the agent has taken that turn up. A turn being stopped, or
+    /// running a slash command such as `/compact`, takes none.
     /// It waits for the agent to read it, or to let it go, before the
     /// courier counts it delivered, and the turn takes one at a time.
     fn courier_steers(&self) -> bool {
         self.profile.steers
             && self.activity.turn_started()
-            && self.turn.as_ref().is_some_and(|turn| {
-                turn.run.is_none() && turn.phase != TurnPhase::Cancelling && !turn.command
-            })
+            && self
+                .turn
+                .as_ref()
+                .is_some_and(|turn| turn.phase != TurnPhase::Cancelling && !turn.command)
             && self.courier_steer.is_none()
             && !self.courier_steer_pending()
+    }
+
+    fn takes_courier_steers(&self) -> bool {
+        self.profile.steers
     }
 
     fn courier_steer(&mut self, command: Command) -> Result<Step, String> {
@@ -999,7 +1026,18 @@ impl Adapter for Acp {
             return None;
         }
         let target = self.restart_to.take()?;
-        let restarted = self.restarted(&target);
+        // The process goes on in its mode, whichever step of this failed.
+        let restarted = self.restarted(&target).map_err(|why| {
+            if permission::is_reported(&why) {
+                why
+            } else {
+                permission::mode_not_changed(&why)
+            }
+        });
+        if restarted.is_err() {
+            // It goes on in a mode the person chose to leave.
+            self.subagents_may_edit = false;
+        }
         if restarted.is_err() && !self.queued.is_empty() && !self.queue_held {
             // The turn this change waited on held the queue back for it.
             self.activity.set_reserved(true);

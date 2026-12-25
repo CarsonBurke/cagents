@@ -11,6 +11,7 @@ import json
 import os
 from pathlib import Path
 import random
+import re
 import shutil
 import signal
 import socket
@@ -180,6 +181,104 @@ class Ending(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 run.version_of(pid, "a")
 
+    def test_a_window_that_stayed_on_the_old_version_is_known_by_its_program(self):
+        run = object.__new__(proof.InstalledProof)
+        run.root, run.version = Path("/var/tmp/tr12345678"), "new"
+        with tempfile.TemporaryDirectory(dir="/var/tmp") as folder:
+            run.versions = {name: Path(folder, name) for name in ("old", "new")}
+            old, new = (str(path.resolve() / "cagents-ui") for path in run.versions.values())
+            running = [{"exe": old, "argv": [old, "--window", "primary"]}, {"exe": new, "argv": [new, "--watch-window", "7"]},
+                       {"exe": "/bin/sh", "argv": ["sh"]}, {"exe": "", "argv": [old]}, {"exe": "", "argv": []}]
+            with patch.object(proof.torture, "discover_root_processes", return_value=running):
+                self.assertEqual((run.window_versions(), run.window_versions(watchers=True)), (["old"], ["new"]))
+
+    def after_a_switch(self, follows=1.0, watcher_ends=11.0, titles=lambda at: ["a chat"],
+                       says=lambda at: ["Completed prompt t1 in 2 steps."], no_picture=False):
+        """What is found wrong with a window that follows and changes at these seconds after the switch."""
+        run, failures, at = object.__new__(proof.InstalledProof), [], [0.0]
+
+        def rehearse(*arguments):
+            if arguments[0] == "shot" and no_picture:
+                raise RuntimeError("no picture")
+            if arguments == ("drive", "--json", "observe"):
+                return json.dumps({"runs": [{"ref": f"t{number}", "text": text, "x": 9}
+                                            for number, text in enumerate(says(at[0]))]})
+            return ""
+
+        def window_versions(watchers=False):
+            return ["old"] * (at[0] < watcher_ends) if watchers else ["new" if at[0] >= follows else "old"]
+        run.shown, run.version, run.legs, run.has_desktop = "a chat", "new", [{"leg": 1}], True
+        run.windows = SimpleNamespace(stopped=threading.Event(), join=lambda timeout: None, error=None,
+                                      is_alive=lambda: False, now=lambda: titles(at[0]),
+                                      longest_without_ms=lambda title=None: 90)
+        run.rehearse, run.window_versions = rehearse, window_versions
+        run.record_failure = lambda kind, area, detail, kill_index=None: failures.append((kind, kill_index))
+        with patch.object(proof.Proof, "verify_post_restart"), patch.object(proof.Proof, "settle_and_verify_end"), \
+                patch.object(proof.time, "sleep", lambda seconds: at.__setitem__(0, at[0] + seconds)), \
+                patch.object(proof.time, "monotonic", lambda: at[0]):
+            run.verify_post_restart(1, 10, 20)
+            run.settle_and_verify_end()
+        return failures
+
+    def test_a_window_has_a_moment_to_follow_and_its_watcher_to_end(self):
+        self.assertEqual(self.after_a_switch(follows=20.0, watcher_ends=30.0), [])
+        self.assertEqual(self.after_a_switch(follows=60.0), [("window_stayed", 1)])
+        self.assertEqual(self.after_a_switch(watcher_ends=60.0), [("watcher_stayed", None)])
+
+    def test_a_window_is_judged_after_it_followed(self):
+        for then in ([], ["another chat"], ["a chat", "a chat"]):
+            self.assertEqual(self.after_a_switch(follows=7.0, titles=lambda at: ["a chat"] if at < 8.0 else then),
+                             [("window_differs", 1)])
+        self.assertEqual(self.after_a_switch(follows=3.5, titles=lambda at: ["a chat"] * (not 2.5 < at < 3.5)), [])
+
+    def test_the_chat_in_a_window_is_connected_again_in_the_end(self):
+        gave_up, tries = ["Could not reconnect this chat. Retry to"], ["Reconnecting", "Completed prompt t1"]
+        self.assertEqual(self.after_a_switch(follows=7.0, says=lambda at: gave_up if at > 9.0 else []),
+                         [("chat_not_reconnected", 1), ("chat_not_reconnected", None)])
+        for wrong in (tries, ["Message"], []):
+            self.assertEqual(self.after_a_switch(says=lambda at: wrong), [("chat_not_reconnected", None)])
+        self.assertEqual(self.after_a_switch(says=lambda at: tries if at < 12.0 else ["Ran echo step-1-t1"]), [])
+
+    def test_a_window_nobody_can_read_ends_no_run(self):
+        def unread(at):
+            raise RuntimeError("no picture")
+        self.assertEqual(self.after_a_switch(says=unread), [("window_unread", 1), ("window_unread", None)])
+        self.assertEqual(self.after_a_switch(no_picture=True), [("window_unread", 1)])
+
+    def test_a_switch_that_begins_without_a_window_is_a_failure_and_not_watched(self):
+        run, failures = object.__new__(proof.InstalledProof), []
+        run.record_failure = lambda kind, area, detail, kill_index=None: failures.append((kind, kill_index))
+        run.has_desktop, run.root, run.shown, run.rehearse = True, Path("/"), None, lambda *_: ""
+        for titles, watched in (([], False), (["a chat"], True)):
+            started = []
+            window = SimpleNamespace(now=lambda: titles, start=lambda: started.append(True))
+            with patch.object(proof, "Windows", return_value=window):
+                run.watch_windows({"leg": 2})
+            self.assertEqual((run.shown, bool(started)), ("a chat" if watched else None, watched))
+        self.assertEqual(failures, [("window_missing", 2)])
+
+    def test_a_chat_is_opened_although_the_list_changes_before_the_click(self):
+        def opened(*chats):
+            """What is clicked when each click opens the next of `chats`."""
+            run, clicks, shows, at = object.__new__(proof.InstalledProof), [], [], [0.0]
+            window = object.__new__(proof.Windows)
+            window.now = lambda: shows[-1:]
+
+            def rehearse(*arguments):
+                if arguments[1] == "click":
+                    clicks.append(arguments[-1])
+                    shows.append(chats[len(clicks) - 1])
+                return json.dumps({"runs": [{"ref": f"t{len(clicks)}", "text": "Initial check for chat-1..."}]})
+            run.rehearse, run.windows = rehearse, window
+            with patch.object(proof.time, "sleep", lambda seconds: at.__setitem__(0, at[0] + seconds)), \
+                    patch.object(proof.time, "monotonic", lambda: at[0]):
+                run.open_chat()
+            return clicks
+        self.assertEqual(opened("chat-1 · Initial"), ["t0"])
+        self.assertEqual(opened("chat-2 · Initial", "chat-2 · Initial", "chat-1 · Initial"), ["t0", "t1", "t2"])
+        with self.assertRaises(RuntimeError):
+            opened("chat-2 · Initial", "chat-2 · Initial", "chat-2 · Initial")
+
 
 class Environment(unittest.TestCase):
     def test_a_service_that_is_asked_to_update_has_its_supervisor(self):
@@ -188,6 +287,13 @@ class Environment(unittest.TestCase):
             run.options = SimpleNamespace(way=way)
             with patch.object(proof.torture.TortureRun, "env", return_value={"CAGENTS_DAEMON_SUPERVISOR": "off"}):
                 self.assertEqual(run.env(), expected)
+
+    def test_proof_disables_torture_extra_providers_under_full_profile(self):
+        self.assertFalse(proof.Proof.include_extra_providers)
+        run = object.__new__(proof.Proof)
+        run.options = proof.build_parser().parse_args(["--version", "a=/tmp", "--route", "a,a"])
+        self.assertEqual(run.options.profile, "full")
+        self.assertEqual((run.codex_chat_count(), run.acp_chat_count()), (0, 0))
 
 
 class Past(unittest.TestCase):
@@ -300,7 +406,7 @@ class FakeProof:
             return 1, None, 0, "no\n"
         token = proof.counting.ASKED.search(arguments[-1])[2]
         self.note(100.0, token, "prompt_start", "prompt_done")
-        return 0, {"ok": True}, 0, ""
+        return 0, {"ok": True, "data": {"run": {"id": f"run of {token}"}}}, 0, ""
 
 
 class Others(unittest.TestCase):
@@ -316,6 +422,12 @@ class Others(unittest.TestCase):
             rows = [{"event": event, "token": "t"} for event in events] + [{"event": "prompt_done", "token": "other"}]
             self.assertEqual(proof.outcome(rows, "t"), became)
 
+    def test_a_turn_that_finished_has_lost_its_result_when_its_run_says_otherwise(self):
+        events = [{"event": "prompt_done", "token": token} for token in "abc"] + [{"event": "prompt_cut", "token": "d"}]
+        runs = {token: f"run-{token}" for token in "abcd"}
+        states = {"run-a": "succeeded", "run-b": "interrupted", "run-d": "interrupted"}
+        self.assertEqual(proof.results_lost(events, runs, states), {"b": "interrupted", "c": None})
+
     def test_every_turn_and_the_next_prompt_are_accounted_for_by_provider(self):
         run = FakeProof(refuses=("omp-1",))
         others = proof.OtherChats(run, ["codex", "omp"], 1)
@@ -327,6 +439,7 @@ class Others(unittest.TestCase):
         self.assertEqual(result, {"codex": {"turns": {"finished": 1}, "next": {"finished": 1}},
                                   "omp": {"turns": {"cut": 1}, "next": {"refused": 1}}})
         self.assertEqual(run.failures, [("turn_cut", "omp-1: o"), ("next_prompt_refused", "omp-1: no")])
+        self.assertEqual(others.runs, {"after-codex-1-1": "run of after-codex-1-1"})
 
     def test_a_turn_that_ended_before_the_switch_proves_nothing_about_it(self):
         run = FakeProof()
@@ -341,6 +454,23 @@ class Others(unittest.TestCase):
         others.seed()
         self.assertEqual(list(others.chats), ["agy-1"])
         self.assertEqual(run.failures, [("chat_did_not_start", "agy-2: no")])
+
+
+class Modes(unittest.TestCase):
+    def test_only_an_accepted_prompt_can_be_stuck(self):
+        failures = []
+        run = SimpleNamespace(
+            modes={"chat-1": "plan", "chat-2": "plan", "chat-3": "plan"}, idle={"chat-2"},
+            options=SimpleNamespace(hold=4.0),
+            send_all=lambda kind, work, kill_index: {"chat-1": "t1", "chat-2": "t2"},
+            started_in=lambda tokens, seconds: {"chat-1": "plan"},
+            record_failure=lambda kind, category, message, kill_index=None: failures.append((kind, message)),
+        )
+        self.assertEqual(proof.Proof.verify_modes(run, 1), 1)
+        self.assertEqual(failures, [("prompt_stuck", "chat-2, idle during the switch and changed to plan: "
+                                     "its next prompt wasn't done after 64.0 s"),
+                                    ("mode_unchecked", "chat-3, at work during the switch: "
+                                     "its next prompt wasn't accepted")])
 
 
 class Strikes(unittest.TestCase):
@@ -370,6 +500,38 @@ class Strikes(unittest.TestCase):
         self.assertEqual(first, second)
 
 
+class SavedText(unittest.TestCase):
+    PRINTED = "".join(f"T1-LINE-{number:06}\r\n" for number in range(1, 269))
+
+    def lost(self, saved, **options):
+        run = proof.Proof.__new__(proof.Proof)
+        run.options = SimpleNamespace(**{"way": "update", "strikes": None, "install": None, **options})
+        run.transcript_metrics = {"term-1": {**proof.torture.check_transcript_repeats(saved, "T1"), "printed": 268}}
+        failures = []
+        run.record_failure = lambda kind, area, detail, **_: failures.append((kind, detail))
+        run.verify_saved_text()
+        return failures
+
+    def test_what_was_not_written_out_is_a_failure(self):
+        lines = self.PRINTED.splitlines(keepends=True)
+        for saved, missing in (
+            (lines, None),
+            (lines[:179] + lines[180:], "line 180"),
+            (lines[:179] + lines[190:], "lines 180 to 190"),
+            (lines[1:], "line 1"),
+            (lines[:179], "lines 180 to 268"),
+            ([], "lines 1 to 268"),
+        ):
+            with self.subTest(missing=missing):
+                self.assertEqual(self.lost("".join(saved)), [] if missing is None else [
+                    ("terminal_text_lost", f"term-1: {missing} of 268 missing from what is saved of it")])
+
+    def test_only_a_killed_service_may_leave_some_out(self):
+        self.assertEqual(len(self.lost("", way="kill", install="release")), 1)
+        self.assertEqual(self.lost("", strikes=1), [])
+        self.assertEqual(self.lost("", way="kill"), [])
+
+
 class Steps(unittest.TestCase):
     def test_the_last_start_that_is_over_names_its_parts(self):
         said = "".join(
@@ -379,6 +541,10 @@ class Steps(unittest.TestCase):
         )
         self.assertEqual(proof.start_steps(said + "2026 INFO cagents_host::host: starting cagentsd\n"),
                          {"answering_ms": 14, "ready_ms": 529, "parts_ms": {"process": 0.2, "Work board": 1.3}})
+        parting = ("2026-12-25T13:24:13Z  INFO cagents_host::host::parting: let go for the daemon that takes this one's "
+                   "place closed_ms=3 took_ms=21 sessions=111 windows=1 without=[] remembered=true\n")
+        self.assertEqual(proof.start_steps(parting + said)["let_go"],
+                         {"closed_ms": 3, "took_ms": 21, "sessions": 111, "windows": 1})
         for half in ("", "starting cagentsd\n", "cagents daemon is ready ready_ms=5\n", said.rstrip()[:-3]):
             self.assertIsNone(proof.start_steps(half.splitlines(keepends=True)[-1] if half else half))
 
@@ -418,6 +584,23 @@ class Families(unittest.TestCase):
             self.assertRegex(line, rf"^{service.pid} service of {version}, child of {os.getpid()}, .*, gone \d+$")
 
 
+    def test_the_programs_own_helpers_are_no_services(self):
+        self.assertTrue(proof.is_service([b"/x/bin/cagentsd", b""]))
+        self.assertTrue(proof.is_service([b"cagentsd", b"--supervised", b"--beside-another", b""]))
+        self.assertFalse(proof.is_service([b"/x/bin/cagentsd", b"--prepare-update", b""]))
+        self.assertFalse(proof.is_service([b"/usr/bin/sleep", b"30", b""]))
+
+    def test_the_one_that_follows_is_found_whoever_started_it(self):
+        """The supervisor may have ended just before, and another have taken over."""
+        family = proof.Family(1 << 30)
+        family.members = {10: ["service of old", 1, 1.0, 5.0], 11: ["supervisor of old", 10, 2.0, None],
+                          12: ["service of new", 11, 3.0, None], 13: ["service of older", 1, 0.5, None],
+                          14: ["service of new", 12, 4.0, None], 15: ["service of old", 10, 2.5, None]}  # not yet a program
+        with patch.object(proof, "is_running", lambda pid: family.members[pid][3] is None):
+            self.assertEqual(family.successor(10), 12)
+            family.members[12][3] = 6.0
+            self.assertIsNone(family.successor(10))
+
     def test_a_process_is_no_service_once_it_runs_another_program(self):
         """It is seen first as a copy of its parent, which is what a process is until it runs its own."""
         with tempfile.TemporaryDirectory(dir="/var/tmp") as version:
@@ -434,7 +617,7 @@ class Families(unittest.TestCase):
                     time.sleep(0.1)
                     self.assertEqual(list(family.running()), [service.pid])
             finally:
-                for child in proof.children_of_all(service.pid):
+                for child in proof.children_of(service.pid):
                     os.kill(child, signal.SIGKILL)
                 service.kill()
                 service.wait()
@@ -442,9 +625,9 @@ class Families(unittest.TestCase):
 
 class Installers(unittest.TestCase):
     def test_another_installer_keeps_the_fence_once_it_has_it(self):
-        with tempfile.NamedTemporaryFile(dir="/var/tmp") as fence, patch.object(proof, "INSTALLER_SECONDS", 0.2):
+        with tempfile.NamedTemporaryFile(dir="/var/tmp") as fence:
             begun = threading.Event()
-            with open(fence.name, "r+b") as service, proof.Installer(fence.name, begun, 0.0) as installer:
+            with open(fence.name, "r+b") as service, proof.Installer(fence.name, begun, 0.0, 0.2) as installer:
                 fcntl.flock(service, fcntl.LOCK_EX)
                 begun.set()
                 time.sleep(0.1)
@@ -453,12 +636,13 @@ class Installers(unittest.TestCase):
                 time.sleep(0.1)
                 with self.assertRaises(BlockingIOError):
                     fcntl.flock(service, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                self.assertTrue(installer.at_work.wait(1.0))
             self.assertGreaterEqual(installer.since, freed)
             self.assertAlmostEqual(installer.until - installer.since, 0.2, delta=0.1)
             fcntl.flock(fence.file, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
     def test_a_switch_may_be_put_off_only_while_it_works(self):
-        installer = proof.Installer("fence", threading.Event(), 0.0)
+        installer = proof.Installer("fence", threading.Event(), 0.0, 2.0)
         self.assertFalse(installer.worked(1.0, 2.0))
         installer.since = 3.0
         self.assertFalse(installer.worked(1.0, 2.0))
@@ -468,13 +652,62 @@ class Installers(unittest.TestCase):
         self.assertFalse(installer.worked(6.0, 9.0))
 
     def test_it_met_a_switch_only_where_that_had_to_wait_for_it(self):
-        installer = proof.Installer("fence", threading.Event(), 0.0)
+        installer = proof.Installer("fence", threading.Event(), 0.0, 2.0)
         self.assertFalse(installer.met(1.0, 2.0))
         installer.since = 1.5
         self.assertFalse(installer.met(1.0, 2.0), "the new service had given the fence back by then")
         self.assertTrue(installer.met(1.7, 2.0))
         installer.until = 3.5
         self.assertTrue(installer.met(1.0, 3.6))
+
+    def test_a_run_that_failed_does_not_wait_for_the_installer(self):
+        with tempfile.NamedTemporaryFile() as fence:
+            begun = threading.Event()
+            began = time.monotonic()
+            with self.assertRaisesRegex(RuntimeError, "over"):
+                with proof.Installer(fence.name, begun, 0.0, 30.0) as installer:
+                    begun.set()
+                    self.assertTrue(installer.at_work.wait(5.0))
+                    raise RuntimeError("the run is over")
+            self.assertLess(time.monotonic() - began, 5.0)
+            self.assertFalse(installer.is_alive())
+
+    def test_held_turns_outlast_the_installer_by_half_of_their_time_at_least(self):
+        for installer, shortest, longest in ((None, 6.0, 12.0), (15.0, 21.0, 27.0), (60.0, 66.0, 72.0)):
+            with self.subTest(installer=installer):
+                run, sent = object.__new__(proof.Proof), {}
+                run.options, run.installer_hold = SimpleNamespace(hold=12 + int(installer or 0)), int(installer or 0)
+                run.chats, run.pending_approvals, run.idle = dict.fromkeys(map(str, range(50))), {}, set()
+                run.others = SimpleNamespace(chats={}, hold=lambda *_: None)
+                run.rng, run._read_ledger = random.Random(1), lambda: []
+                run.send_all = lambda kind, prompts, kill_index: sent.update(prompts) or {}
+                run.hold_turns(1)
+                lengths = [int(steps) * float(sleep) for steps, sleep in
+                           (re.fullmatch(r"steps=(\d+) sleep=([\d.]+)", prompt).groups() for prompt in sent.values())]
+                self.assertEqual(len(lengths), 50)
+                self.assertGreaterEqual(min(lengths), shortest - 0.2)
+                self.assertLessEqual(max(lengths), longest + 0.2)
+
+    def test_a_release_that_is_replaced_from_outside_says_that_no_installer_was_in_its_way(self):
+        run, failures = object.__new__(proof.InstalledProof), []
+        run.route, run.version, run.legs, run.next_ready_ms = ["0.2.19", "0.2.20"], "0.2.19", [], {}
+        run.asks, run.watch_windows, run.through_its_updater = lambda: [], lambda leg: None, lambda *_: "changed"
+        run.options = SimpleNamespace(strikes=None, unasked=False, installer=15.0, flushes=False, steps=False)
+        run.record_failure = lambda kind, area, detail, kill_index: failures.append((kind, detail))
+        self.assertEqual(run.replace_service(1, 10, 11), "changed")
+        self.assertEqual([kind for kind, _ in failures], ["option_without_effect"])
+        self.assertIn("--installer", failures[0][1])
+
+    def test_a_switch_waits_for_an_installer_that_was_there_first_and_not_much_longer(self):
+        run = proof.Proof.__new__(proof.Proof)
+        for flushes, usable, found in ((False, 14.4, ["installer_ignored"]), (False, 15.2, []),
+                                       (False, 21.0, ["update_held_up"]), (True, 21.0, []),
+                                       (True, 14.4, ["installer_ignored"])):
+            with self.subTest(flushes=flushes, usable=usable):
+                run.options, failures, leg = SimpleNamespace(flushes=flushes), [], {"leg": 1}
+                run.record_failure = lambda kind, area, detail, kill_index: failures.append(kind)
+                self.assertEqual(run.verify_after_installer(leg, 15.0, usable), usable > 15.0)
+                self.assertEqual((failures, leg["after_installer_ms"]), (found, round((usable - 15.0) * 1000)))
 
 
 class Switching(unittest.TestCase):
@@ -507,6 +740,18 @@ class Switching(unittest.TestCase):
     def test_a_command_that_fails_ends_the_wait(self):
         with self.assertRaisesRegex(RuntimeError, "command"):
             self.run_on([(False, None)], asks_itself=False, rc=1)
+
+    def test_an_update_an_installer_held_up_is_waited_for_after_its_command_has_failed(self):
+        installer = SimpleNamespace(worked=lambda since, until: True)
+        run = proof.Proof.__new__(proof.Proof)
+        run.asks_itself, run.patience, run.legs = False, 5.0, [{"leg": 1}]
+        run.gave_up = lambda: True
+        said = [(False, None), (True, None)]
+        run.goes_on = lambda old: said.pop(0) if said else None
+        watch = SimpleNamespace(answers=[], serving=lambda but: None if said else (7.0, {"pid": 2}))
+        steps = iter(range(10_000))
+        with patch.object(proof.time, "sleep"), patch.object(proof.time, "monotonic", lambda: next(steps) * 0.01):
+            self.assertEqual(run.switched(run.legs[0], "next", watch, 0.0, 1, installer), (7.0, 2))
 
     def test_what_is_put_off_for_an_installer_is_asked_for_again(self):
         installer = SimpleNamespace(worked=lambda since, until: True)
@@ -606,6 +851,21 @@ class Installed(unittest.TestCase):
         windows.seen.append((9.1, []))
         self.assertEqual(windows.longest_without_ms(), 6000)
 
+    def test_what_is_wrong_with_a_chat_is_read_from_the_picture(self):
+        seen = {"t3": "chat-1", "t12": "Could not reconnect this chat. Retry to", "t13": "Retry"}
+        self.assertEqual(proof.chat_trouble(seen, over=False), "says 'Could not reconnect this chat. Retry to'")
+        self.assertEqual(proof.chat_trouble({"t1": "Disconnected"}, over=False), "says 'Disconnected'")
+        self.assertIsNone(proof.chat_trouble({"t1": "Reconnecting"}, over=False))
+
+    def test_the_chat_to_open_is_one_in_the_list(self):
+        seen = {"t1": "quiet-heron", "t2": "4 Work of omp-5 [torture-pro", "t3": "* Initial check for chat-12..."}
+        self.assertEqual(proof.chat_to_open(seen), ("t3", "chat-12"))
+        del seen["t3"]
+        self.assertEqual(proof.chat_to_open(seen), ("t2", "omp-5"))
+        del seen["t2"]
+        with self.assertRaises(RuntimeError):
+            proof.chat_to_open(seen)
+
     def test_a_window_is_back_once_it_shows_what_it_showed(self):
         windows = self.windows()
         windows.seen = [(0.0, ["a"]), (1.0, []), (2.0, ["cagents"]), (4.0, ["a"]), (4.1, ["a"])]
@@ -652,6 +912,67 @@ class Trial(unittest.TestCase):
                 run.verify_version()
             self.assertEqual(slept, waited)
         self.assertEqual(found, ["another_version_serves"] * 3)
+
+
+class DarwinProof(unittest.TestCase):
+    def test_darwin_target_installer_prefix_and_allow_runs(self):
+        with tempfile.TemporaryDirectory(dir="/var/tmp") as folder:
+            root = Path(folder)
+            (root / ".cagents-fixture-root").touch()
+            source, feed = root / "old", root / "feed"
+            source.mkdir()
+            (feed / "latest/download").mkdir(parents=True)
+            (feed / "latest/download/release-metadata-2.json").write_text('{"version": "0.2.20"}')
+            (source / "cagents-0.2.19-aarch64-apple-darwin.tar.gz").touch()
+            with patch.object(proof.torture.sys, "platform", "darwin"):
+                self.assertEqual(proof.platform_target(), "aarch64-apple-darwin")
+                self.assertEqual(proof.platform_installer(), "install-macos.sh")
+                self.assertEqual(
+                    proof.platform_install_prefix(root),
+                    root / "home/Library/Application Support/cagents-install",
+                )
+                self.assertEqual(proof.installed_versions(source, feed), ("0.2.19", "0.2.20"))
+                run = object.__new__(proof.Proof)
+                run.home = root / "home"
+                run.runtime_subdir = root / "rt/cagents"
+                run.options = SimpleNamespace(chats=4)
+                run.others = SimpleNamespace(chats={})
+                run.allow_runs()
+                limits = run.home / "Library/Application Support/dev.cagents.cagents/agent-concurrency.toml"
+                self.assertTrue(limits.is_file())
+                self.assertIn("total = 24", limits.read_text(encoding="utf-8"))
+        with patch.object(proof.flushes.sys, "platform", "darwin"):
+            reason = proof.flushes.cant_trace()
+            self.assertIsNotNone(reason)
+            self.assertIn("Linux-only", reason)
+
+    def test_point_feed_atomically_switches_feeds_and_parser_validates_flags(self):
+        with tempfile.TemporaryDirectory(dir="/var/tmp") as folder:
+            root = Path(folder)
+            for name, ver in (("f1", "0.2.20"), ("f2", "0.2.21")):
+                (root / name / "latest/download").mkdir(parents=True)
+                (root / name / f"download/v{ver}").mkdir(parents=True)
+                (root / name / "latest/download/release-metadata-2.json").write_text(
+                    json.dumps({"version": ver})
+                )
+            active = root / "active-feed"
+            proof.point_feed(active, root / "f1")
+            self.assertEqual(proof.feed_version(active), "0.2.20")
+            proof.point_feed(active, root / "f2")
+            self.assertEqual(proof.feed_version(active), "0.2.21")
+        import contextlib, io
+        with patch.object(proof.torture, "check_caller_authority"), \
+                patch.object(proof.torture.sys, "platform", "darwin"):
+            buf = io.StringIO()
+            with contextlib.redirect_stderr(buf), self.assertRaises(SystemExit) as cm:
+                proof.main(["--install", "/tmp/a", "--feed", "/tmp/b", "--windows"])
+            self.assertEqual(cm.exception.code, 2)
+            self.assertIn("unsupported on macOS", buf.getvalue())
+            buf = io.StringIO()
+            with contextlib.redirect_stderr(buf), self.assertRaises(SystemExit) as cm:
+                proof.main(["--version", "a=/tmp", "--route", "a,a", "--then-feed", "/tmp/c"])
+            self.assertEqual(cm.exception.code, 2)
+            self.assertIn("--then-feed", buf.getvalue())
 
 
 if __name__ == "__main__":

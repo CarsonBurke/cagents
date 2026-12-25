@@ -1329,6 +1329,8 @@ fixture thread resumes. Without the file, it keeps the usual `fixture-mini`
 catalog. This exercises catalog and selection handling, without checking
 which models or efforts a live account can use. Permissions chosen in the
 chat are retained too, and count over `home/.codex/fixture-permissions.json`.
+With `home/.codex/fixture-forgets-sandbox` present, a resumed thread has the
+sandbox `config.toml` names instead, or read-only, as in Codex 0.157.1.
 With `home/.codex/fixture-unconfirmed-model` present, thread start/resume omits
 the model field while turns keep their ordinary activity and completion frames.
 Remove the marker to report the selected model on the next start/resume.
@@ -1422,8 +1424,9 @@ the peer also keeps its last finished turn beside the rollout, as
 as Codex replays a rollout: after the daemon is killed and its Codex servers
 with it, a reconnected conversation shows what it had said. It replays only that
 last turn unless `fixture-thread-history` is also in the home; then it keeps the
-thread's every finished turn and serves them all, newest first, as Codex pages
-a resumed thread, so a restarted conversation reads back from its first prompt. A turn still under
+thread's every finished turn and serves them newest first, as many at once as it
+is asked for, as Codex pages a resumed thread, so a restarted conversation reads
+back to its first prompt, page by page. A turn still under
 way then is not kept. Each finished turn is also appended to the rollout as Codex
 records it, with an `apply_patch` call and a `FileChange` item for each edit,
 so what reads the rollout alone, such as a finished automation run's history,

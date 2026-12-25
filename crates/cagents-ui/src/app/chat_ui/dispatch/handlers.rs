@@ -613,7 +613,11 @@ impl Cagents {
                 } else {
                     Task::none()
                 };
-                if !self.chat_reconnects_quietly(target.card) {
+                if self.chat_reconnects_quietly(target.card) {
+                    // Between the end of the connection and this, the queue
+                    // reads its decision as one to look at again.
+                    self.sync_decision_inbox_summary();
+                } else {
                     self.chat_loss_shows(target.card);
                 }
                 rejoin
@@ -630,7 +634,7 @@ impl Cagents {
         if self.waits_for_chat_return(target.card)
             && self
                 .chat_runtime(target)
-                .is_some_and(Runtime::send_under_way)
+                .is_some_and(Runtime::send_waits_for_provider)
         {
             return Task::none();
         }
@@ -684,7 +688,7 @@ impl Cagents {
             runtime.release_start_block();
         }
         if runtime.command_leaves_quotes(mode) {
-            runtime.note_attempt("Take the quoted lines off to use this command.");
+            runtime.note_attempt("Take the quotes off to use this command.");
             return Task::none();
         }
         // What a device didn't receive belongs to the draft until it is
@@ -1019,6 +1023,7 @@ impl Cagents {
             self.forget_unsent_answers(target.card, chat);
             self.stash_unsent_chat(target.card);
         }
+        self.forget_terminal_chat_state(target.card);
         if preserve && let Some(CardRuntime::Chat(mut runtime)) = self.cards.remove(&target.card) {
             runtime.deferred_hold = false;
             // Nothing follows a parked conversation back.

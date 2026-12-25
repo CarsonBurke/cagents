@@ -10,10 +10,7 @@ use cosmic::{
 };
 use std::borrow::Cow;
 
-mod combobox_widget;
 mod switch_row;
-
-pub use combobox_widget::{Combobox, ComboboxOption, combobox};
 
 /// The narrowest a setting's name may become beside its control before the
 /// control moves beneath it.
