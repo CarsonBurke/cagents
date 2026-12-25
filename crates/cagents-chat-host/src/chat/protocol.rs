@@ -1166,6 +1166,11 @@ pub trait Adapter: Send {
     /// conversation's project nor one around it. Called before
     /// [`Self::initialize`].
     fn project_is_on(&mut self) {}
+    /// What [`Self::trust_project`] left the conversation, for the adapter that
+    /// takes it up from a server that outlives this one.
+    fn project_limits(&self) -> super::native_holder::ProjectLimits {
+        super::native_holder::ProjectLimits::Unrecorded
+    }
     /// Keeps the conversation to `limits`, those of its launch's settings that
     /// come from a project that is off, for a provider whose settings are
     /// replaced once it runs. Called before [`Self::initialize`].

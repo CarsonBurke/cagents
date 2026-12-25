@@ -804,10 +804,11 @@ impl Codex {
                     let notices = self.project_notices.drain(..).map(Event::Item);
                     step.events.extend(notices);
                     let looser = self.looser_than_limits(result, !fresh);
+                    // A server that was kept had its chat say so before.
                     let kept = self
                         .trust
                         .as_ref()
-                        .filter(|_| !fresh)
+                        .filter(|_| !fresh && self.retained_identity.is_none())
                         .and_then(|trust| kept_from_project(trust, result, &looser));
                     step.events.extend(kept.map(Event::Item));
                     // The person can have chosen more, and a mode on its way is
@@ -2584,9 +2585,11 @@ impl Codex {
         // Codex starts a turn of its own right after its answer, before
         // anything can hold the thread to the limits of a project that is off.
         // Only reading needs no look: it goes with the resume. Nor does a mode
-        // that the person just chose for a chat that isn't loaded.
+        // that the person just chose for a chat that isn't loaded, or a server
+        // that was kept, where the thread is as it was.
         let held_after = self.thread.is_some()
             && !self.unloaded
+            && self.retained_identity.is_none()
             && self.trust.as_ref().is_some_and(|trust| {
                 trust.saved.is_some() && !trust.resumed.contains_key("sandbox")
             });
@@ -2728,7 +2731,11 @@ impl Codex {
     /// The limits of a project that is off that the thread does more than, by
     /// `reply`, as Codex's settings. One that is `resumed` can have more of its
     /// sandbox from the project than the kind.
-    fn looser_than_limits(&self, reply: &Value, resumed: bool) -> serde_json::Map<String, Value> {
+    pub(super) fn looser_than_limits(
+        &self,
+        reply: &Value,
+        resumed: bool,
+    ) -> serde_json::Map<String, Value> {
         let Some(trust) = &self.trust else {
             return Default::default();
         };

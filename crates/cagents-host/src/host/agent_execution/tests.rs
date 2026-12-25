@@ -3282,7 +3282,8 @@ fn retained_old_alias_preflights_current_agent_before_real_holder_release() {
         environment: Default::default(),
         unset_environment: Default::default(),
     };
-    let mut holder = chat::native_holder::spawn(process, original.clone()).unwrap();
+    let nothing = chat::native_holder::ProjectLimits::Nothing;
+    let mut holder = chat::native_holder::spawn(process, original.clone(), nothing).unwrap();
     context.installed();
     let owner = holders::evidence(
         &holders::socket(&holders::directory(Kind::Native).unwrap(), id),

@@ -15,6 +15,10 @@ impl Adapter for Codex {
         self.trust = Some(trust);
     }
 
+    fn project_limits(&self) -> crate::chat::native_holder::ProjectLimits {
+        crate::chat::native_holder::ProjectLimits::of(self.trust.as_ref())
+    }
+
     fn always_ask(&mut self) {
         if self.start.get("approvalPolicy").is_none() {
             self.start["approvalPolicy"] = APPROVALS[0].into();

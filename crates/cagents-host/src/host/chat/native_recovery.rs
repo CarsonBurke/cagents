@@ -636,7 +636,13 @@ fn restore_authenticated(
     let directory = read_retained_workspace(execution_registry, |registry| {
         registry.retained_agent_directory(&retained)
     })?;
-    let (mut spec, mut adapter) = chat::protocol::codex::create_restored_for_start(recovery)?;
+    let project = trust::taken_up(host, &recovery.source, &recovery.project_limits, || {
+        read_retained_workspace(execution_registry, |registry| {
+            Ok(trust::registered(registry, &recovery.source))
+        })
+    })?;
+    let (mut spec, mut adapter) =
+        chat::protocol::codex::create_restored_for_start(recovery, project)?;
     spec.environment = recovery.execution_environment.0.clone();
     spec.execution =
         directory.map(|identity| Arc::new(chat::protocol::ExecutionContext::restored(identity)));
