@@ -859,8 +859,7 @@ impl Cagents {
             return Task::none();
         };
         let relative = relative.to_path_buf();
-        // `OpenFile` answers a path the card has no row for by doing nothing,
-        // so parking on that open would wait for something that never happens
+        // `OpenFile` opens nothing for a path the card has no row for, so parking on that open would wait for something that never happens
         // and leave the user with no answer at all. A generated or ignored
         // source inside the worktree is the ordinary way to reach this.
         let openable = match self.cards.get(&card) {

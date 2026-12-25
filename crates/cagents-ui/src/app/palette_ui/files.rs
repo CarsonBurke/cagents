@@ -380,11 +380,11 @@ impl Cagents {
         };
         files.listing = match result {
             Ok(listed) => Listing::Read(listed),
-            Err(error) => {
-                self.palette.enter_waits = false;
-                Listing::Failed(error)
-            }
+            Err(error) => Listing::Failed(error),
         };
+        if matches!(files.listing, Listing::Failed(_)) {
+            self.forget_waiting_enter();
+        }
         self.find_palette_files()
     }
 
@@ -411,27 +411,31 @@ impl Cagents {
         }
         files.answer = Some(Answer { query, rows });
         let shown = self.show_late_palette_results();
-        // Finding nothing, it says so rather than closing on a late Enter.
-        if std::mem::take(&mut self.palette.enter_waits)
+        if self.palette.enter_waits
             && matches!(self.palette.selected, Some(EntryIdentity::File(..)))
         {
+            self.palette.enter_waits = false;
             return Task::batch([shown, self.update_palette(Action::Submit)]);
         }
+        // Finding nothing, it says so rather than closing on a late Enter.
+        self.forget_waiting_enter();
         shown
     }
 
     /// Lists again when the checkout in front is no longer the one listed,
     /// as when the project was switched or the worktree deleted behind the
     /// open palette, and for the first time when one only now came in front.
+    /// Files listed while the palette was on another page, such as a saved
+    /// command's input, are ranked on the way back.
     pub(in crate::app) fn follow_palette_files(&mut self) -> Task<Message> {
         let Some(files) = &self.palette.files else {
             return self.find_palette_files();
         };
         if self.palette_files_key().as_ref() == Some(&files.key) {
-            return Task::none();
+            return self.find_palette_files();
         }
         self.palette.files = None;
-        self.palette.enter_waits = false;
+        self.forget_waiting_enter();
         let shown = self.show_late_palette_results();
         Task::batch([shown, self.find_palette_files()])
     }

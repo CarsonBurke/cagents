@@ -1209,7 +1209,7 @@ impl Cagents {
             }
             Action::Submit => {
                 // The best file for what was typed may not be here yet.
-                if self.palette_files_pending() && self.palette_takes_late_files() {
+                if self.palette_files_pending() && self.palette_enter_means_a_file() {
                     self.palette.enter_waits = true;
                     return Task::none();
                 }
@@ -1310,6 +1310,8 @@ impl Cagents {
     }
 
     fn run_palette_command(&mut self, message: Message) -> Task<Message> {
+        // A result chosen since is what was wanted.
+        self.palette.enter_waits = false;
         // A saved command runs inside the palette, which shows how it went,
         // and so does reading the commands again.
         if let Message::Palette(Action::SavedCommand(
@@ -2072,13 +2074,30 @@ impl Cagents {
         }
     }
 
+    /// Whether Enter asks for the best file found: nothing is highlighted, or
+    /// a file the highlight wasn't moved to. Any other result chosen is meant
+    /// even once it is no longer listed.
+    fn palette_enter_means_a_file(&self) -> bool {
+        match self.palette.selected {
+            None => true,
+            Some(EntryIdentity::File(..)) => !self.palette.moved,
+            Some(_) => false,
+        }
+    }
+
     /// Whether files that arrive now may take the highlight: nothing listed
     /// has it, or a file it wasn't moved to does. Any other result it is on
     /// keeps it, as Enter may be about to be pressed for that one.
     fn palette_takes_late_files(&self) -> bool {
-        self.selected_palette_index().is_none()
-            || (!self.palette.moved
-                && matches!(self.palette.selected, Some(EntryIdentity::File(..))))
+        self.selected_palette_index().is_none() || self.palette_enter_means_a_file()
+    }
+
+    /// Gives up an Enter that waited for files. Still held, it answers
+    /// nothing more, so what is said instead can be read.
+    fn forget_waiting_enter(&mut self) {
+        if std::mem::take(&mut self.palette.enter_waits) {
+            self.input_focus.held_key.forget();
+        }
     }
 
     /// Shows results that came after the query was typed, and highlights the

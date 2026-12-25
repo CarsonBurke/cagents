@@ -318,6 +318,22 @@ mod tests {
         ));
     }
 
+    /// An ignored file is open though the list doesn't hold it.
+    #[test]
+    fn an_open_file_the_list_lacks_is_read_again() {
+        let card = CardId::new();
+        let (mut runtime, _) = RepositoryRuntime::open_fixture(card, "notes.txt", "one\n");
+        runtime.files = FileListState::Ready(Vec::new());
+        drop(runtime.update(RepositoryAction::Reload { card }));
+        assert!(matches!(
+            runtime.document,
+            DocumentState::Loading {
+                predecessor: Some(_)
+            }
+        ));
+        assert_eq!(runtime.selected_path(), Some(Path::new("notes.txt")));
+    }
+
     #[test]
     fn a_match_is_selected_and_one_that_is_gone_is_said_to_be() {
         let card = CardId::new();

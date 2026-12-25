@@ -1756,10 +1756,13 @@ impl RepositoryRuntime {
                     }
                     return Task::batch([reload, self.focus_editor(card)]);
                 }
-                let Some(path) = self.selected.as_ref().map(|file| file.path.clone()) else {
+                let Some(selected) = self.selected.clone() else {
                     return Task::none();
                 };
-                self.open_file(card, path)
+                // As the list has it now, or as it was opened: the list holds
+                // no ignored file.
+                let file = self.file(&selected.path).cloned().unwrap_or(selected);
+                self.open_file_entry(card, file)
             }
             RepositoryAction::KeepBufferVersion { card } => {
                 if self.is_saving() || self.has_editor_recovery() {

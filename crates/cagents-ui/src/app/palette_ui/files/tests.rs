@@ -296,6 +296,87 @@ fn a_waiting_enter_is_forgotten_once_something_else_is_done() {
     assert!(app.pending_panel_open.is_none());
 }
 
+/// A channel's row, say, is another once the channel changes.
+#[test]
+fn enter_on_a_result_since_changed_does_not_open_a_file() {
+    let (mut app, _) = worktree_app();
+    typed(&mut app, "zzqx978");
+    assert!(app.palette_files_pending());
+    app.palette.selected = Some(EntryIdentity::Pane(CardId::new()));
+    drop(app.update(Message::Palette(Action::Submit)));
+    assert!(!app.palette.enter_waits());
+    assert!(app.palette.refusal.is_some(), "it says the result is gone");
+}
+
+#[test]
+fn a_held_enter_that_found_nothing_leaves_the_palette_open() {
+    let press = |app: &mut Cagents, repeat| {
+        let event = crate::app::tests::KeyPress::named(keyboard::key::Named::Enter)
+            .repeat(repeat)
+            .event();
+        let palette = held_key::Surface::Palette(app.palette.page());
+        let admitted = app.input_focus.held_key.admits(&event, palette);
+        if admitted {
+            drop(app.update(Message::Palette(Action::Submit)));
+        }
+        admitted
+    };
+    // Nothing is found.
+    let (mut app, _) = worktree_app();
+    typed(&mut app, "zzqx978");
+    assert!(press(&mut app, false));
+    list(&mut app, &["src/main.rs"]);
+    assert!(press(&mut app, true), "it still waits");
+    let ranked = ranking_of(&app, "zzqx978");
+    drop(app.update(ranked));
+    assert!(!press(&mut app, true));
+    assert!(app.palette.is_open());
+    // Nothing could be read.
+    let (mut app, _) = worktree_app();
+    typed(&mut app, "zzqx978");
+    assert!(press(&mut app, false));
+    let generation = searched(&app).generation;
+    drop(app.update(Message::Palette(Action::FilesListed {
+        generation,
+        result: Err("gone".into()),
+    })));
+    assert!(!press(&mut app, true));
+    assert!(app.palette.is_open());
+}
+
+#[test]
+fn choosing_a_result_that_is_refused_forgets_a_waiting_enter() {
+    let (mut app, _) = worktree_app();
+    typed(&mut app, "zzqx978");
+    drop(app.update(Message::Palette(Action::Submit)));
+    assert!(app.palette.enter_waits());
+    let mut key = searched(&app).key.clone();
+    key.canonical_path = "/elsewhere".into();
+    drop(app.update(Message::Palette(Action::Run(MessageBox(Box::new(
+        Message::Palette(Action::OpenFile {
+            key,
+            path: RepoPath::parse("main.rs").unwrap(),
+            line: None,
+        }),
+    ))))));
+    assert!(app.palette.is_open(), "the file's checkout is not listed");
+    assert!(!app.palette.enter_waits());
+}
+
+#[test]
+fn files_listed_while_another_page_was_shown_are_ranked_on_the_way_back() {
+    let (mut app, terminal) = worktree_app();
+    typed(&mut app, "main");
+    app.palette.move_pane = Some(terminal);
+    list(&mut app, &["src/main.rs"]);
+    assert!(!searched(&app).ranking);
+    app.palette.move_pane = None;
+    drop(app.follow_palette_files());
+    let ranked = ranking_of(&app, "main");
+    drop(app.update(ranked));
+    assert_eq!(files(&app), ["main.rs · src"]);
+}
+
 #[test]
 fn a_late_file_leaves_the_highlight_on_another_result() {
     let (mut app, _) = worktree_app();
