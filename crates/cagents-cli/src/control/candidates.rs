@@ -238,14 +238,14 @@ pub(super) fn execute(
 /// and repeating it under the ID it had, which `retry` names with its option,
 /// doesn't file the candidate or start an agent on the feedback twice.
 fn unanswered(error: ControlError, retry: Option<(&str, Uuid)>) -> AppError {
-    let uncertain = error.may_have_been_carried_out();
+    let lost = error.may_have_been_carried_out().then(|| error.to_string());
     let mut error = protocol_error(error);
     if let Some((option, id)) = retry
-        && uncertain
+        && let Some(lost) = lost
     {
-        error.message.push_str(&format!(
-            ". The request may have been carried out all the same. To try again without doing it twice, run the same command with {option} {id}"
-        ));
+        error.message = format!(
+            "{lost}. The request may have been carried out all the same. To try again without doing it twice, run the same command with {option} {id}"
+        );
         error.details = Some(json!({ "retry": { "option": option, "id": id } }));
     }
     error

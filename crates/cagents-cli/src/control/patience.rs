@@ -4,7 +4,7 @@
 //! runs, messages and proposals.
 
 use super::*;
-use cagents::control::REMOTE_HANDSHAKE_TIMEOUT;
+use cagents::control::{Pauses, Redial};
 
 /// How long a wait goes on with no daemon to ask. An update replaces it
 /// within about a minute, or longer where its chats are slow to close. After
@@ -14,21 +14,9 @@ const ABSENCE: Duration = Duration::from_secs(5 * 60);
 /// over. An update replaces it within about a minute, and the shells agents
 /// run commands in often end them after two.
 #[cfg(not(test))]
-const CHANGE: Duration = Duration::from_secs(90);
+pub(super) const CHANGE: Duration = Duration::from_secs(90);
 #[cfg(test)]
-const CHANGE: Duration = Duration::from_secs(3);
-/// The pause before each attempt to reach the daemon that takes over.
-const RETRY: Duration = Duration::from_millis(500);
-
-fn reconnect_daemon(until: Instant) -> Result<ControlClient, ControlError> {
-    let socket = daemon_socket_path().map_err(ControlError::Connect)?;
-    let handshake = if cagents::device::is_remote() {
-        REMOTE_HANDSHAKE_TIMEOUT
-    } else {
-        io_timeout()
-    };
-    ControlClient::connect_before(&socket, until.min(Instant::now() + handshake))
-}
+pub(super) const CHANGE: Duration = Duration::from_secs(3);
 
 /// Bounds one remote wait poll by [`io_timeout`] so a silent link fails and
 /// retries before a long wait deadline expires.
@@ -54,16 +42,14 @@ pub(super) fn patiently<T>(
     deadline: Option<Instant>,
     question: impl FnMut(&mut ControlClient) -> Result<T, ControlError>,
 ) -> Result<T, ControlError> {
-    ask(
+    outlast(
         client,
         deadline,
         Patience {
             absence: ABSENCE,
-            retry: RETRY,
             retry_reply_timeout: cagents::device::is_remote(),
             poll_timeout: io_timeout(),
         },
-        reconnect_daemon,
         question,
     )
 }
@@ -71,15 +57,16 @@ pub(super) fn patiently<T>(
 /// Connects to the daemon, waiting for one that is stopping or taking over,
 /// until `deadline` or [`ABSENCE`]. Starts no daemon on this computer.
 pub(super) fn connect_before(deadline: Instant) -> Result<ControlClient, ControlError> {
+    let socket = daemon_socket_path().map_err(ControlError::Connect)?;
+    let redial = Redial::to(&socket);
     connect_with(
         Some(deadline),
         Patience {
             absence: ABSENCE,
-            retry: RETRY,
             retry_reply_timeout: true,
             poll_timeout: Duration::ZERO,
         },
-        reconnect_daemon,
+        |until| redial.connect(until),
     )
 }
 
@@ -89,24 +76,39 @@ pub(super) fn repeating<T>(
     client: &mut ControlClient,
     change: impl FnMut(&mut ControlClient) -> Result<T, ControlError>,
 ) -> Result<T, ControlError> {
-    ask(
+    outlast(
         client,
         Some(Instant::now() + CHANGE),
         Patience {
             absence: ABSENCE,
-            retry: RETRY,
             retry_reply_timeout: false,
             poll_timeout: Duration::ZERO,
         },
-        reconnect_daemon,
         change,
     )
+}
+
+fn outlast<T>(
+    client: &mut ControlClient,
+    deadline: Option<Instant>,
+    patience: Patience,
+    question: impl FnMut(&mut ControlClient) -> Result<T, ControlError>,
+) -> Result<T, ControlError> {
+    let socket = daemon_socket_path().map_err(ControlError::Connect)?;
+    client.repeated_by(&socket, |client, redial| {
+        ask(
+            client,
+            deadline,
+            patience,
+            |until| redial.connect(until),
+            question,
+        )
+    })
 }
 
 #[derive(Clone, Copy)]
 struct Patience {
     absence: Duration,
-    retry: Duration,
     retry_reply_timeout: bool,
     poll_timeout: Duration,
 }
@@ -159,55 +161,20 @@ fn ask<T>(
     mut reconnect: impl FnMut(Instant) -> Result<ControlClient, ControlError>,
     mut question: impl FnMut(&mut ControlClient) -> Result<T, ControlError>,
 ) -> Result<T, ControlError> {
-    let poll_started = Instant::now();
     let retry_initial_reply_timeout = patience.retry_reply_timeout
         && deadline.is_none_or(|deadline| {
-            deadline.saturating_duration_since(poll_started) >= patience.poll_timeout
+            deadline.saturating_duration_since(Instant::now()) >= patience.poll_timeout
         });
-    let mut lost = match question(client) {
+    let lost = match question(client) {
         Err(error) if is_connection_loss(&error, retry_initial_reply_timeout) => error,
         answered => return answered,
     };
-    let given_up = Instant::now() + patience.absence;
-    let until = deadline.map_or(given_up, |deadline| deadline.min(given_up));
+    let mut search = Search::begin(deadline, patience.absence, lost);
     loop {
-        let now = Instant::now();
-        if now >= until {
-            return Err(connection_lost(
-                lost,
-                deadline.is_some_and(|deadline| now >= deadline),
-            ));
-        }
-        match reconnect(until) {
-            Ok(connected) => *client = connected,
-            // No later attempt could speak to it either.
-            Err(error) if is_permanent_reconnect_error(&error) => return Err(error),
-            // It isn't up yet, or not ready to answer.
-            Err(error) => {
-                if !is_timeout_error(&error) || is_timeout_error(&lost) {
-                    lost = error;
-                }
-                let remaining = until.saturating_duration_since(Instant::now());
-                if !remaining.is_zero() {
-                    thread::sleep(patience.retry.min(remaining));
-                }
-                continue;
-            }
-        }
-        if let Some(deadline) = deadline
-            && Instant::now() >= deadline
-        {
-            return Err(connection_lost(lost, true));
-        }
+        *client = search.next(&mut reconnect)?;
         match question(client) {
             Err(error) if is_connection_loss(&error, patience.retry_reply_timeout) => {
-                if !is_timeout_error(&error) || is_timeout_error(&lost) {
-                    lost = error;
-                }
-                let remaining = until.saturating_duration_since(Instant::now());
-                if !remaining.is_zero() {
-                    thread::sleep(patience.retry.min(remaining));
-                }
+                search.lost_again(error);
             }
             answered => return answered,
         }
@@ -220,38 +187,72 @@ fn connect_with(
     mut reconnect: impl FnMut(Instant) -> Result<ControlClient, ControlError>,
 ) -> Result<ControlClient, ControlError> {
     let given_up = Instant::now() + patience.absence;
-    let until = deadline.map_or(given_up, |deadline| deadline.min(given_up));
-    let mut lost = match reconnect(until) {
-        Ok(connected) => return Ok(connected),
-        Err(error) if is_connection_loss(&error, patience.retry_reply_timeout) => error,
-        Err(error) => return Err(error),
-    };
-    loop {
-        let remaining = until.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            let now = Instant::now();
-            return Err(connection_lost(
-                lost,
-                deadline.is_some_and(|deadline| now >= deadline),
-            ));
+    match reconnect(deadline.map_or(given_up, |deadline| deadline.min(given_up))) {
+        Err(error) if is_connection_loss(&error, patience.retry_reply_timeout) => {
+            Search::begin(deadline, patience.absence, error).next(&mut reconnect)
         }
-        thread::sleep(patience.retry.min(remaining));
-        let now = Instant::now();
-        if now >= until {
-            return Err(connection_lost(
-                lost,
-                deadline.is_some_and(|deadline| now >= deadline),
-            ));
+        connected => connected,
+    }
+}
+
+/// Looking for the daemon that takes over.
+struct Search {
+    deadline: Option<Instant>,
+    given_up: Instant,
+    pauses: Pauses,
+    /// What became of the last connection.
+    lost: ControlError,
+}
+
+impl Search {
+    fn begin(deadline: Option<Instant>, absence: Duration, lost: ControlError) -> Self {
+        Self {
+            deadline,
+            given_up: Instant::now() + absence,
+            pauses: Pauses::begin(),
+            lost,
         }
-        match reconnect(until) {
-            Ok(connected) => return Ok(connected),
-            Err(error) if is_permanent_reconnect_error(&error) => return Err(error),
-            Err(error) => {
-                if !is_timeout_error(&error) || is_timeout_error(&lost) {
-                    lost = error;
+    }
+
+    /// Keeps the error that says most: a timeout only follows from the loss.
+    fn lost_again(&mut self, error: ControlError) {
+        if !is_timeout_error(&error) || is_timeout_error(&self.lost) {
+            self.lost = error;
+        }
+    }
+
+    /// A connection to the next daemon that takes one.
+    fn next(
+        &mut self,
+        reconnect: &mut impl FnMut(Instant) -> Result<ControlClient, ControlError>,
+    ) -> Result<ControlClient, ControlError> {
+        let until = self
+            .deadline
+            .map_or(self.given_up, |deadline| deadline.min(self.given_up));
+        loop {
+            self.pauses.pause(until);
+            if Instant::now() >= until {
+                return Err(self.gone());
+            }
+            match reconnect(until) {
+                Ok(_) if self.deadline.is_some_and(|deadline| Instant::now() >= deadline) => {
+                    return Err(self.gone());
                 }
+                Ok(connected) => return Ok(connected),
+                // No later attempt could speak to it either.
+                Err(error) if is_permanent_reconnect_error(&error) => return Err(error),
+                // It isn't up yet, or not ready to answer.
+                Err(error) => self.lost_again(error),
             }
         }
+    }
+
+    fn gone(&mut self) -> ControlError {
+        connection_lost(
+            std::mem::replace(&mut self.lost, ControlError::ConnectionClosed),
+            self.deadline
+                .is_some_and(|deadline| Instant::now() >= deadline),
+        )
     }
 }
 
@@ -265,7 +266,6 @@ mod tests {
 
     const QUICK: Patience = Patience {
         absence: Duration::from_secs(30),
-        retry: Duration::from_millis(1),
         retry_reply_timeout: false,
         poll_timeout: Duration::ZERO,
     };
@@ -652,5 +652,14 @@ mod tests {
             assert_eq!(app.kind, "connection");
             assert_eq!(error_exit_code(&app), ExitCode::FAILURE);
         }
+    }
+
+    #[test]
+    fn a_change_that_may_have_been_made_says_so() {
+        let error = protocol_error(ControlError::Unacknowledged(Box::new(
+            ControlError::ConnectionClosed,
+        )));
+        assert_eq!(error.kind, "connection");
+        assert!(error.message.contains("may have been done"), "{error:?}");
     }
 }

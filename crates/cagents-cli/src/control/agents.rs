@@ -1750,9 +1750,7 @@ impl Session {
         };
         match sent {
             Ok(reply) => Ok((reply, tries > 1)),
-            Err(
-                ControlError::Frame(_) | ControlError::ConnectionClosed | ControlError::Connect(_),
-            ) => {
+            Err(error) if error.is_daemon_changing() || matches!(error, ControlError::Frame(_)) => {
                 // A new connection, to the daemon that is running now.
                 self.connection = None;
                 let reply = send(self.client()?, authority).map_err(protocol_error)?;

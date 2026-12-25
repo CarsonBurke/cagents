@@ -591,6 +591,23 @@ provider-confirmation allowance for each native chat. A missing listening socket
 does not mean shutdown is complete while the daemon still holds its inventory
 lease.
 
+### While the daemon is away
+
+A daemon that is replaced is back within a moment, so whoever finds it gone
+asks again for up to 10 seconds instead of failing: a command, an agent's tool
+call, a terminal's hook or a bridge whose connection is refused or ends, or that
+is told that the daemon is stopping. What only reads is simply asked again. What
+changes something is sent again only where the daemon had not taken it or
+recognizes it from the first time. Otherwise the command says that it may have
+been carried out. None of them starts a daemon while another process holds the
+daemon's lock.
+
+A daemon that leaves says so on each connection, `host_shutting_down`, also in
+place of the greeting on a new one. By then it has answered everything it did,
+so whatever it hasn't answered is asked again, changes included. While a
+supervisor is about to start a daemon that ended unasked, `cagents daemon status`
+says so instead of waiting for an answer, and has `restarting` in its JSON.
+
 ### When the daemon stops without an upgrade
 
 A daemon that crashes or is killed first restores authenticated same-boot
