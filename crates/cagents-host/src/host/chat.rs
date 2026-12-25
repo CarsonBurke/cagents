@@ -1634,8 +1634,10 @@ pub(super) fn start_replacing_completed(
         None,
         replacing.as_ref(),
     )?;
-    let (response, _published) = start.into_response(host)?;
+    let (response, published) = start.into_response(host)?;
     finish_start(host, id, &response);
+    // An agent follows only a start that no longer holds its reservation.
+    drop(published);
     if let Some(started) = host.chat_presentation().session(id) {
         super::agent_execution::follow_restart(host, &started);
     }
