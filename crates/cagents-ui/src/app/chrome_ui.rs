@@ -3338,7 +3338,7 @@ impl Cagents {
         .id(focus_id.clone())
         // No mark has a name of its own.
         .name(if marked.state().is_some() {
-            Cow::Owned(format!("{name}, {}", marked.description()))
+            Cow::Owned(format!("{name}, {}", marked.pane_description()))
         } else {
             name
         })
@@ -3371,14 +3371,14 @@ impl Cagents {
             tip.push_str(line);
         };
         if attention != sidebar::AttentionSummary::default() {
-            add(&attention.description());
+            add(&attention.pane_description());
             // The one mark a tab leaves out, for being in sight elsewhere.
             if attention.limited != marked.limited {
                 let limited = sidebar::AttentionSummary {
                     limited: attention.limited,
                     ..Default::default()
                 };
-                unsaid.push(Cow::Owned(limited.description()));
+                unsaid.push(Cow::Owned(limited.pane_description()));
             }
             if attention.unread != 0
                 && self.settings.notifications.message_previews
