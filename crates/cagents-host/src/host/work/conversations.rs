@@ -1340,6 +1340,16 @@ impl Handle {
         }
     }
 
+    /// What is known of `sessions` beside what their providers report changed,
+    /// so the board and who holds its work are told again at once.
+    pub(in crate::host) fn standings_changed(&self, sessions: &[TerminalId]) {
+        for &session in sessions {
+            self.0.holders.wake(session);
+        }
+        self.0.send_back.signal.notify();
+        self.0.publisher.notify();
+    }
+
     pub(in crate::host) fn input_changed(&self, conversation: TerminalId) {
         let conversations = &self.0.conversations;
         if conversations

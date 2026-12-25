@@ -12,8 +12,10 @@ use crate::{
     agent::Provider,
     agent_execution::{
         Destination, Placement, ResultSummary, Spec, State, Submit, Surface, Target, Update,
+        permission::Ceiling,
     },
     chat::runtime::Handle as Chat,
+    commands,
     github::GitHubRepoKey,
     host::unfinished,
     model::{CardId, CardKind, TerminalId},
@@ -295,6 +297,37 @@ impl Fixture {
         self.pushes(session, FIRST, "me", "fix/login");
         self.daemon.work.handed_over(agent);
         agent
+    }
+
+    /// The agent of `session` asks to save a command.
+    fn asks_to_save(&self, session: TerminalId) {
+        let registry = agent_execution::registry(&self.daemon.host).unwrap();
+        let mut registry = registry.lock().unwrap();
+        registry
+            .propose_command(
+                uuid::Uuid::new_v4(),
+                Lineage(session),
+                "Agent".into(),
+                commands::Change::Create,
+                commands::Definition {
+                    name: "Release notes".into(),
+                    description: String::new(),
+                    accepts: commands::Accepts::Nothing,
+                    prompt: "Write the release notes".into(),
+                    input_label: None,
+                    variants: vec![commands::Variant {
+                        provider: Provider::Claude,
+                        model: None,
+                        reasoning_effort: None,
+                        permission_mode: None,
+                    }],
+                    accounts: commands::Accounts::Auto,
+                    session: commands::Session::Background,
+                },
+                &Ceiling::unknown(),
+                1,
+            )
+            .unwrap();
     }
 
     /// The person stops what `agent` does. Returns its session.
@@ -633,6 +666,56 @@ fn an_agent_that_failed_is_told_unless_nobody_can_reach_it() {
         fixture.look(61);
         let told = fixture.message(7, Problem::Conflict).is_some();
         assert_eq!(told, !lost);
+    }
+}
+
+/// It is done with its work, failed or not, though the person has yet to
+/// decide what it asked to save.
+#[test]
+fn an_agent_whose_saved_request_waits_is_told() {
+    for failed in [false, true] {
+        let mut fixture = Fixture::new(conflicting());
+        let (chat, _helper) = fixture.daemon.scripted(FIRST);
+        let (agent, session) = fixture.agent(FIRST, &Origin::User, chat);
+        fixture.pushes(session, FIRST, "me", "fix/login");
+        fixture.daemon.work.handed_over(agent);
+        if failed {
+            let host = &fixture.daemon.host;
+            let source = host.lock().unwrap().chats[&session].current_session();
+            unfinished::failed(host, &source);
+        }
+        fixture.asks_to_save(session);
+        assert_eq!(fixture.holder_state(), Standing::Waiting);
+        fixture.look(61);
+        assert!(
+            fixture.message(7, Problem::Conflict).is_some(),
+            "failed: {failed}"
+        );
+    }
+}
+
+/// Nor does it hold up the agents it started, unless its provider asks too.
+#[test]
+fn an_agent_is_told_while_a_saved_request_of_its_lead_waits() {
+    for provider_asks in [false, true] {
+        let mut fixture = Fixture::new(conflicting());
+        let (idle, _helper) = fixture.daemon.scripted(SECOND);
+        let chat = if provider_asks {
+            Chat::fixture_waiting_remote()
+        } else {
+            idle
+        };
+        let (lead, above) = fixture.agent(SECOND, &Origin::User, chat);
+        fixture.daemon.work.handed_over(lead);
+        fixture.asks_to_save(above);
+        let origin = Origin::Child {
+            parent: Lineage(above),
+        };
+        let (_, session) = fixture.finished(FIRST, &origin);
+        fixture.pushes(session, FIRST, "me", "fix/login");
+        fixture.look(61);
+        let told = fixture.message(7, Problem::Conflict).is_some();
+        assert_eq!(told, !provider_asks);
     }
 }
 

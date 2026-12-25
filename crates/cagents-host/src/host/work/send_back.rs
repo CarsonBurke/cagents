@@ -623,7 +623,7 @@ impl<E: ProcessExecutor> Watcher<E> {
         // What someone else wrote to one goes first.
         let waiting = registry.pending_message_lineages_including_exact()?;
         for (lineage, agent) in agents {
-            let standing = sessions.standing_of(*lineage);
+            let standing = sessions.standing_apart_from_request(*lineage);
             let held = |session: &HostedSession| host.held_followups().is_held(session.id());
             let rests = agent.closed
                 || standing == Standing::Closed
