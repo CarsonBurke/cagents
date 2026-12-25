@@ -10445,7 +10445,7 @@ fn a_request_is_turned_down_while_a_mode_is_owed() {
     let chat = Limited::worked();
     let id = chat.chat.id;
     let handle = chat.handle(id);
-    chat.prompt(id, "ASK_PERMISSION");
+    chat.prompt(id, "ASK_PLAN");
     eventually("the request", || !handle.requests().is_empty());
     let request_id = handle.requests()[0].id.clone();
     let _refusal = refuse_modes(&chat.accounts.default);
@@ -10466,9 +10466,56 @@ fn a_request_is_turned_down_while_a_mode_is_owed() {
         let error = answer(wider).unwrap_err();
         assert!(error.message.contains(&not_in_plan()), "{wider}: {error:?}");
     }
+    // As from `cagents agent answer`, by a person or an agent that may.
+    let command = Control::Answer {
+        request_id: request_id.clone(),
+        action: "approve:acceptEdits".into(),
+        answers: Vec::new(),
+    };
+    let named = AgentId::from_uuid(id.as_uuid());
+    let error =
+        super::super::control(&chat.host, &Authority::default(), named, command).unwrap_err();
+    assert!(error.contains(&not_in_plan()), "{error}");
     answer("deny").unwrap();
     eventually("the answer arriving", || {
         std::fs::read_to_string(chat.root.join("decisions")).is_ok_and(|said| said == "deny\n")
+    });
+}
+
+/// An answer from `cagents agent answer` that lasts past its request waits for
+/// the mode chosen last, as the person's does. One for the request alone doesn't.
+#[test]
+fn an_answer_that_lasts_waits_for_the_owed_mode_whoever_gives_it() {
+    if isolated(
+        "host::agent_execution::continuation::tests::an_answer_that_lasts_waits_for_the_owed_mode_whoever_gives_it",
+    )
+    .is_some()
+    {
+        return;
+    }
+    let chat = Limited::worked();
+    let id = chat.chat.id;
+    let handle = chat.handle(id);
+    chat.prompt(id, "ASK_LASTING");
+    eventually("the request", || !handle.requests().is_empty());
+    let request_id = handle.requests()[0].id.clone();
+    let _refusal = refuse_modes(&chat.accounts.default);
+    let conversation = place(&chat.host, id).unwrap().name;
+    owed_modes::owe(&chat.host, &conversation, Some("plan")).unwrap();
+    let answer = |action: &str| {
+        let command = Control::Answer {
+            request_id: request_id.clone(),
+            action: action.into(),
+            answers: Vec::new(),
+        };
+        let named = AgentId::from_uuid(id.as_uuid());
+        super::super::control(&chat.host, &Authority::default(), named, command).map(drop)
+    };
+    let error = answer("allow_session").unwrap_err();
+    assert!(error.contains(&not_in_plan()), "{error}");
+    answer("allow").unwrap();
+    eventually("the answer arriving", || {
+        std::fs::read_to_string(chat.root.join("decisions")).is_ok_and(|said| said == "allow\n")
     });
 }
 
