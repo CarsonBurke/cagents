@@ -546,10 +546,19 @@ fn a_conversation_chosen_over_a_pull_request_form_leaves_the_form_the_keyboard()
         if open_already {
             entry.session = saved_chat(&app, chosen).unwrap();
         } else {
-            // Never started, it opens as a draft, with its input drawn.
+            // Never started, it opens for its unsent message, with its input
+            // drawn.
             entry.session.launch.session_id = None;
             entry.session.proof = None;
             entry.session.native_continuity = chat::NativeContinuity::ReconnectOnly;
+            Arc::make_mut(&mut app.durable).kept_chat_drafts.insert(
+                entry.card,
+                crate::model::KeptChatDraft {
+                    text: "Look at the tests first".into(),
+                    closed_at_unix_ms: unix_millis(),
+                    ..Default::default()
+                },
+            );
         }
         let form = pull_request_test_dialog();
         authorize_pull_request_test(&mut app, &form);
