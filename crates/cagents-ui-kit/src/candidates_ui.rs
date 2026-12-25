@@ -1422,12 +1422,15 @@ impl State {
                     return Vec::new();
                 };
                 let was = self.tab;
+                // Looking further under the tab shown chooses no other,
+                // though it may not be the one the settings keep.
+                let same_tab = place.pull_requests == self.filter.pull_requests;
                 self.filter.project = place.project;
                 self.choose_tab(place.pull_requests);
                 self.relist();
                 // The button that had the keyboard went with what it said.
                 let mut effects = self.resume();
-                if self.tab != was {
+                if self.tab != was && !same_tab {
                     effects.push(Effect::SavePullRequestFilter(self.tab));
                 }
                 effects

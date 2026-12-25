@@ -529,6 +529,15 @@ fn a_project_without_a_pull_request_opens_on_its_branches() {
     state.update(project("comet"));
     assert_eq!(state.pull_request_filter(), PullRequestFilter::With);
 
+    // Nor is a tab chosen by looking for a branch in the other projects.
+    state.update(project("atlas"));
+    state.update(Action::Query("third".into()));
+    assert!(says(&state, "Look in all projects"));
+    let effects = state.update(Action::ShowElsewhere);
+    assert!(matches!(effects[..], [Effect::Reveal(_)]), "{effects:?}");
+    assert_eq!(shown(&state), ["Third"]);
+    state.update(Action::Query(String::new()));
+
     // Someone who asks for the pull requests is shown that there are none.
     state.update(project("atlas"));
     state.update(Action::PullRequests(PullRequestFilter::With));
@@ -2499,8 +2508,7 @@ fn page_keys_step_by_what_the_list_shows() {
     let none = Modifiers::empty();
     let mut state = inbox();
     // Room for three rows.
-    let row = |at: usize| Line::Row(at);
-    let height = list::height_of(&[row(0), row(1), row(2)]);
+    let height = list::height_of(&[Line::Row(0), Line::Row(1), Line::Row(2)]);
     state.scroll.set((0.0, height));
     press(&mut state, "Home", none);
     let mut walked = Vec::new();
