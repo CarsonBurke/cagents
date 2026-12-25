@@ -173,8 +173,11 @@ fn an_offer_that_was_taken_back_is_none() {
     // For other computers only.
     say("0.2.21", status(1, &["another-target"]));
     assert!(offer(&world).unwrap().is_some());
-    assert!(world.install.state().withdrawn.is_empty());
+    assert_eq!(world.stager(false).taken_back("0.2.21").unwrap(), None);
     say("0.2.21", status(2, &["another-target", TARGET]));
+    let taken_back = world.stager(false).taken_back("0.2.21").unwrap().unwrap();
+    assert_eq!(taken_back.reason, "it is slow");
+    assert_eq!(world.stager(false).taken_back("0.2.20").unwrap(), None);
     assert!(offer(&world).unwrap().is_none());
     assert!(next(&world).is_none());
     // The version that replaces it is offered, and the other one goes.
