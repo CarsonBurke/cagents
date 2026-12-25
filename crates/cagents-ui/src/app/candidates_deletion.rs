@@ -1,12 +1,13 @@
 //! Confirming the deletion of the worktrees selected in Candidates, which can
 //! be every finished one a project has. Each is reviewed as if it were deleted
 //! alone. Those with work that is nowhere else are left out and say why, so
-//! one of them doesn't keep the rest from going.
+//! one of them doesn't keep the rest from going, nor does one whose review
+//! doesn't come.
 use super::*;
 use crate::{
     candidates_ui::Clearable,
     model::WorktreeId,
-    ui_controls::{button, culled_column},
+    ui_controls::{button, culled_column, keep_in_place},
 };
 use candidates_selection_ui::{Action, Dialog, Listed, close_focus_id, focus_id, worktrees};
 
@@ -14,7 +15,9 @@ use candidates_selection_ui::{Action, Dialog, Listed, close_focus_id, focus_id, 
 pub(super) struct Deletion {
     members: Vec<Member>,
     /// The reviews still running, which stop with the question.
-    _reviews: Option<iced::task::Handle>,
+    reviews: Option<iced::task::Handle>,
+    /// Whether the person goes on without the reviews still due.
+    settled: bool,
 }
 
 #[derive(Debug)]
@@ -37,11 +40,45 @@ enum Fate {
 
 /// A line of the question's list.
 enum Line {
+    Heading(&'static str),
     /// A worktree that goes, or may, by position among the members.
     Goes(usize),
-    /// Over those that stay.
-    Staying,
     Stays(usize, String),
+}
+
+/// The question's list. The order the worktrees were listed in holds until
+/// every review is in, so none moves while it is read. Then those that take
+/// something with them come first, and those that stay last.
+fn lines(fates: Vec<Fate>, checking: bool, loses: impl Fn(usize) -> bool) -> Vec<Line> {
+    let mut lines = Vec::with_capacity(fates.len() + 3);
+    if checking {
+        lines.extend(fates.into_iter().enumerate().map(|(at, fate)| match fate {
+            Fate::Stays(why) => Line::Stays(at, why),
+            Fate::Checking | Fate::Goes => Line::Goes(at),
+        }));
+        return lines;
+    }
+    let (mut losing, mut going, mut staying) = (Vec::new(), Vec::new(), Vec::new());
+    for (at, fate) in fates.into_iter().enumerate() {
+        match fate {
+            Fate::Stays(why) => staying.push(Line::Stays(at, why)),
+            _ if loses(at) => losing.push(Line::Goes(at)),
+            _ => going.push(Line::Goes(at)),
+        }
+    }
+    let parts = [
+        ("These take something with them", losing),
+        ("These lose nothing", going),
+        ("These stay", staying),
+    ];
+    let alone = parts.iter().filter(|(_, part)| !part.is_empty()).count() == 1;
+    for (heading, part) in parts {
+        if !part.is_empty() && !alone {
+            lines.push(Line::Heading(heading));
+        }
+        lines.extend(part);
+    }
+    lines
 }
 
 impl Deletion {
@@ -50,20 +87,38 @@ impl Deletion {
             .iter()
             .filter_map(|member| member.worktree.as_ref())
     }
+
+    /// Has `reviews` stop with the question.
+    fn follow(&mut self, reviews: Task<Message>) -> Task<Message> {
+        let (reviews, handle) = reviews.abortable();
+        self.reviews = Some(handle.abort_on_drop());
+        reviews
+    }
+
+    /// The worktrees that go, or may, by `fates`.
+    fn going(&self, fates: &[Fate]) -> Vec<(WorktreeId, &Path)> {
+        self.members
+            .iter()
+            .zip(fates)
+            .filter(|(_, fate)| !matches!(fate, Fate::Stays(_)))
+            .filter_map(|(member, _)| member.worktree.as_ref())
+            .map(|(_, worktree, path)| (*worktree, path.as_path()))
+            .collect()
+    }
 }
 
 impl Cagents {
     /// Asks once before deleting the worktrees of the branches selected.
     pub(super) fn ask_candidates_deletion(&mut self, asked: Vec<Clearable>) -> Task<Message> {
-        let listed: HashMap<&Path, (ProjectId, WorktreeId)> = self
-            .sidebar_model
-            .projects
-            .iter()
-            .flat_map(|project| {
-                (project.worktrees.iter())
-                    .map(|worktree| (worktree.path.as_path(), (project.id, worktree.id)))
-            })
-            .collect();
+        // The first project that lists it, as everywhere else in the window.
+        let mut listed: HashMap<&Path, (ProjectId, WorktreeId)> = HashMap::new();
+        for project in self.sidebar_model.projects.iter() {
+            for worktree in &project.worktrees {
+                listed
+                    .entry(worktree.path.as_path())
+                    .or_insert((project.id, worktree.id));
+            }
+        }
         let members = asked
             .into_iter()
             .map(|asked| Member {
@@ -77,49 +132,51 @@ impl Cagents {
             .collect();
         let mut deletion = Deletion {
             members,
-            _reviews: None,
+            reviews: None,
+            settled: false,
         };
-        let reviews = self.review_candidates_deletion(&mut deletion);
+        let all: Vec<_> = deletion
+            .listed()
+            .map(|(project, worktree, _)| (*project, *worktree))
+            .collect();
+        let reviews = self.check_worktree_deletions(all);
+        let reviews = deletion.follow(reviews);
         self.candidates_selection_ui.dialog = Some(Dialog::Deletion(deletion));
         Task::batch([self.focus_candidates_dismissal(), reviews])
     }
 
-    fn review_candidates_deletion(&mut self, deletion: &mut Deletion) -> Task<Message> {
-        let worktrees: Vec<_> = deletion
-            .listed()
-            .map(|(project, worktree, _)| (*project, *worktree))
-            .collect();
-        let (reviews, handle) = self.check_worktree_deletions(worktrees).abortable();
-        deletion._reviews = Some(handle.abort_on_drop());
-        reviews
+    /// Whether another look could let this worktree go: its review said that
+    /// it stays, or never came.
+    fn may_go_yet(&self, worktree: WorktreeId) -> bool {
+        (self.project_ui.deletion_answer(worktree))
+            .is_none_or(|answer| worktree_deletion::left_out(answer).is_some())
     }
 
-    fn deletion_fate(&self, member: &Member) -> Fate {
-        let Some((project, worktree, path)) = &member.worktree else {
-            return Fate::Stays("This window doesn't list it.".to_owned());
+    fn deletion_fates(&self, deletion: &Deletion) -> Vec<Fate> {
+        let survey = self.survey_worktree_deletions();
+        let fate = |member: &Member| {
+            let Some((_, worktree, path)) = &member.worktree else {
+                return Fate::Stays("This window doesn't list it.".to_owned());
+            };
+            if let Some(blocker) = self.surveyed_blocker(&survey, *worktree, path) {
+                return Fate::Stays(blocker);
+            }
+            match self.project_ui.deletion_answer(*worktree) {
+                None if deletion.settled => {
+                    Fate::Stays("What would be lost wasn't checked.".to_owned())
+                }
+                None => Fate::Checking,
+                Some(answer) => worktree_deletion::left_out(answer).map_or(Fate::Goes, Fate::Stays),
+            }
         };
-        if let Some(blocker) = self.selected_worktree_deletion_blocker(*project, *worktree) {
-            return Fate::Stays(blocker);
-        }
-        if self.unsaved_editors_in(&[path.as_path()]).next().is_some() {
-            return Fate::Stays("A file open in an editor has unsaved changes.".to_owned());
-        }
-        match self.project_ui.deletion_checks.answer(*worktree) {
-            None => Fate::Checking,
-            Some(answer) => worktree_deletion::left_out(answer).map_or(Fate::Goes, Fate::Stays),
-        }
+        deletion.members.iter().map(fate).collect()
     }
 
     /// Where the question takes the keyboard: Delete, or Cancel where that
     /// would delete nothing, or lose something the person may not know of.
     pub(super) fn candidates_deletion_focus(&self, deletion: &Deletion) -> widget::Id {
-        let going: Vec<(WorktreeId, &Path)> = deletion
-            .members
-            .iter()
-            .filter(|member| !matches!(self.deletion_fate(member), Fate::Stays(_)))
-            .filter_map(|member| member.worktree.as_ref())
-            .map(|(_, worktree, path)| (*worktree, path.as_path()))
-            .collect();
+        let fates = self.deletion_fates(deletion);
+        let going = deletion.going(&fates);
         dialog_ui::Question::DeleteSelectedWorktrees.initial_focus_if(
             !going.is_empty() && self.worktree_deletion_expected(&going),
             close_focus_id(),
@@ -132,56 +189,56 @@ impl Cagents {
         mut deletion: Deletion,
         action: Action,
     ) -> Task<Message> {
-        match action {
-            Action::Dismiss => self.focus_after_dialog(),
+        // The button pressed goes away until the answers are in.
+        let to_cancel =
+            || iced::widget::operation::focus(close_focus_id()).map(cosmic::Action::App);
+        let task = match action {
+            Action::Dismiss => return self.focus_after_dialog(),
             // Only a dismissal asks that.
-            Action::DeleteWorktrees(_) => {
-                self.candidates_selection_ui.dialog = Some(Dialog::Deletion(deletion));
-                Task::none()
+            Action::DeleteWorktrees(_) => Task::none(),
+            Action::StopChecking => {
+                deletion.settled = true;
+                deletion.reviews = None;
+                to_cancel()
             }
             Action::CheckAgain => {
-                let reviews = self.review_candidates_deletion(&mut deletion);
-                self.candidates_selection_ui.dialog = Some(Dialog::Deletion(deletion));
-                let focus = iced::widget::operation::focus(close_focus_id());
-                Task::batch([focus.map(cosmic::Action::App), reviews])
+                let due = (deletion.listed())
+                    .filter(|(_, worktree, _)| self.may_go_yet(*worktree))
+                    .map(|(project, worktree, _)| (*project, *worktree))
+                    .collect::<Vec<_>>();
+                deletion.settled = false;
+                let reviews = self.check_worktree_deletions(due);
+                Task::batch([to_cancel(), deletion.follow(reviews)])
             }
             Action::Confirm => {
-                let fates: Vec<_> = deletion
-                    .members
-                    .iter()
-                    .map(|member| self.deletion_fate(member))
-                    .collect();
-                if fates.contains(&Fate::Checking) || !fates.contains(&Fate::Goes) {
-                    self.candidates_selection_ui.dialog = Some(Dialog::Deletion(deletion));
-                    return self.focus_candidates_dismissal();
+                let fates = self.deletion_fates(&deletion);
+                if !fates.contains(&Fate::Checking) && fates.contains(&Fate::Goes) {
+                    return self.delete_candidates_worktrees(deletion, &fates);
                 }
-                let going: Vec<_> = deletion
-                    .members
-                    .into_iter()
-                    .zip(fates)
-                    .filter(|(_, fate)| *fate == Fate::Goes)
-                    .filter_map(|(member, _)| {
-                        let worktree = member.worktree?;
-                        let consent = self.worktree_deletion_consent(worktree.1)?;
-                        Some((worktree, consent))
-                    })
-                    .collect();
-                let count = going.len();
-                let focus = self.focus_after_dialog();
-                let (deleting, kept) = self.delete_confirmed_worktrees(going);
-                self.status = Some(match kept.first() {
-                    None => TransientNotice::success(
-                        Raised::Asked,
-                        format!("Deleting {}", worktrees(count)),
-                    ),
-                    Some(first) => TransientNotice::warning(
-                        Raised::Asked,
-                        format!("Kept {}. {first}", worktrees(kept.len())),
-                    ),
-                });
-                Task::batch([focus, deleting])
+                self.candidates_selection_ui.dialog = Some(Dialog::Deletion(deletion));
+                return self.focus_candidates_dismissal();
             }
-        }
+        };
+        self.candidates_selection_ui.dialog = Some(Dialog::Deletion(deletion));
+        task
+    }
+
+    fn delete_candidates_worktrees(&mut self, deletion: Deletion, fates: &[Fate]) -> Task<Message> {
+        let going: Vec<_> = deletion
+            .members
+            .into_iter()
+            .zip(fates)
+            .filter(|(_, fate)| **fate == Fate::Goes)
+            .filter_map(|(member, _)| {
+                let worktree = member.worktree?;
+                let consent = self.worktree_deletion_consent(worktree.1)?;
+                Some((worktree, consent))
+            })
+            .collect();
+        let focus = self.focus_after_dialog();
+        let before = self.active_workspace.clone();
+        let deleting = self.delete_worktrees_together(going);
+        Task::batch([focus, deleting, self.return_to_candidates(before)])
     }
 
     pub(super) fn candidates_deletion_dialog<'a>(
@@ -189,69 +246,72 @@ impl Cagents {
         deletion: &'a Deletion,
     ) -> Element<'a, Message> {
         let members = &deletion.members;
-        let mut lines = Vec::with_capacity(members.len() + 1);
-        let mut staying = Vec::new();
-        let mut going = Vec::new();
-        let mut checking = 0;
         // What keeps one can clear in the background, as an editor saves, so
         // it is read live; Confirm reads it again.
-        for (index, member) in members.iter().enumerate() {
-            let fate = self.deletion_fate(member);
-            checking += usize::from(fate == Fate::Checking);
-            match fate {
-                Fate::Stays(why) => staying.push(Line::Stays(index, why)),
-                Fate::Checking | Fate::Goes => {
-                    going.extend(
-                        (member.worktree.as_ref())
-                            .map(|(_, worktree, path)| (*worktree, path.as_path())),
-                    );
-                    lines.push(Line::Goes(index));
-                }
-            }
-        }
-        let stays = staying.len();
-        if stays > 0 && !lines.is_empty() {
-            lines.push(Line::Staying);
-        }
-        lines.extend(staying);
+        let fates = self.deletion_fates(deletion);
+        let going = deletion.going(&fates);
+        let count = |sought: fn(&Fate) -> bool| fates.iter().filter(|fate| sought(fate)).count();
+        let checking = count(|fate| *fate == Fate::Checking);
+        let ready = count(|fate| *fate == Fate::Goes);
+        let stays = members.len() - going.len();
         let title = match going.len() {
             _ if checking > 0 => "Delete worktrees?".to_owned(),
             0 => "None of these can be deleted".to_owned(),
             count => format!("Delete {}?", worktrees(count)),
         };
         let mut rows: Vec<Element<'a, Message>> = vec![design::title(title).into()];
+        let lines = lines(fates, checking > 0, |member| {
+            (members[member].worktree.as_ref())
+                .is_some_and(|(_, worktree, _)| self.project_ui.deletion_loses(*worktree))
+        });
         // There can be hundreds, so only those in view are built.
         let keys = lines
             .iter()
-            .map(|line| match line {
-                Line::Goes(index) | Line::Stays(index, _) => *index as u64,
-                Line::Staying => u64::MAX,
+            .enumerate()
+            .map(|(at, line)| match line {
+                Line::Goes(member) | Line::Stays(member, _) => *member as u64,
+                Line::Heading(_) => u64::MAX - at as u64,
             })
             .collect();
         let list = culled_column(keys, move |line| match &lines[line] {
-            Line::Goes(index) => {
-                let member = &members[*index];
+            Line::Heading(heading) => {
+                widget::container(design::body(*heading).font(cosmic::font::semibold()))
+                    .padding(iced::Padding::ZERO.top(if line == 0 { 0.0 } else { space::S }))
+                    .into()
+            }
+            Line::Goes(member) => {
+                let member = &members[*member];
                 let worktree = member.worktree.as_ref().map(|(_, worktree, _)| *worktree);
                 self.group_member_view(&member.title, &member.detail, None, worktree)
             }
-            Line::Staying => {
-                widget::container(design::body("These stay").font(cosmic::font::semibold()))
-                    .padding(iced::Padding::ZERO.top(space::S))
-                    .into()
-            }
-            Line::Stays(index, why) => {
-                let member = &members[*index];
-                self.group_member_view(&member.title, &member.detail, Some(why.clone()), None)
+            Line::Stays(member, why) => {
+                let member = &members[*member];
+                widget::column::with_children(vec![
+                    self.group_member_view(&member.title, &member.detail, None, None),
+                    design::caption(why.clone())
+                        .class(cosmic::theme::Text::Custom(design::warning_text))
+                        .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
+                        .width(Length::Fill)
+                        .into(),
+                ])
+                .into()
             }
         })
         .spacing(space::S);
-        rows.push(dialog_ui::scrolled_region(list, 280.0));
+        rows.push(keep_in_place(dialog_ui::scrolled_region(list, 280.0)));
         if checking > 0 {
             rows.push(super::notice_detail(format!(
                 "Checking what would be lost: {} of {}",
                 members.len() - checking,
                 members.len()
             )));
+            if ready > 0 {
+                rows.push(
+                    button::secondary("Go on without the rest")
+                        .on_press(Message::CandidatesSelection(Action::StopChecking))
+                        .into(),
+                );
+            }
         } else {
             if stays > 0 && !going.is_empty() {
                 rows.push(super::notice_body(if stays == 1 {
@@ -260,7 +320,7 @@ impl Cagents {
                     format!("{stays} stay. The end of the list says why.")
                 }));
             }
-            if self.worktree_deletion_refused(deletion.listed().map(|(_, worktree, _)| *worktree)) {
+            if (deletion.listed()).any(|(_, worktree, _)| self.may_go_yet(*worktree)) {
                 rows.push(project_ui::check_again_control(
                     Message::CandidatesSelection(Action::CheckAgain),
                 ));
@@ -270,9 +330,9 @@ impl Cagents {
                 rows.push(super::notice_detail("Their branches stay."));
             }
         }
-        let ready = checking == 0 && !going.is_empty();
-        let confirm = if ready {
-            format!("Delete {}", worktrees(going.len()))
+        let sure = checking == 0 && ready > 0;
+        let confirm = if sure {
+            format!("Delete {}", worktrees(ready))
         } else {
             "Delete worktrees".to_owned()
         };
@@ -282,7 +342,7 @@ impl Cagents {
                 .on_press(Message::CandidatesSelection(Action::Dismiss)),
             button::destructive(confirm)
                 .id(focus_id())
-                .on_press_maybe(ready.then_some(Message::CandidatesSelection(Action::Confirm)))
+                .on_press_maybe(sure.then_some(Message::CandidatesSelection(Action::Confirm)))
                 .focus_stop(checking > 0),
         );
         dialog_ui::confirmation_surface(
@@ -291,5 +351,39 @@ impl Cagents {
             actions,
             500.0,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// No row moves while reviews come in. Then those that lose something are
+    /// read first.
+    #[test]
+    fn the_list_is_sorted_once_every_review_is_in() {
+        let fates = |last| vec![Fate::Stays("It has work.".to_owned()), Fate::Goes, last];
+        let order = |fates, checking| {
+            lines(fates, checking, |member| member == 2)
+                .into_iter()
+                .map(|line| match line {
+                    Line::Heading(heading) => heading.to_owned(),
+                    Line::Goes(member) | Line::Stays(member, _) => member.to_string(),
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(order(fates(Fate::Checking), true), ["0", "1", "2"]);
+        assert_eq!(
+            order(fates(Fate::Goes), false),
+            [
+                "These take something with them",
+                "2",
+                "These lose nothing",
+                "1",
+                "These stay",
+                "0"
+            ]
+        );
+        assert_eq!(order(vec![Fate::Goes], false), ["0"]);
     }
 }

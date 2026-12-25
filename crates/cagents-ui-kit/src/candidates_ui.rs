@@ -49,7 +49,7 @@ use crate::{
     live_read::{LiveRead, Ticket},
     model::{ChannelId, TerminalId},
     settings::PullRequestFilter,
-    sidebar::{AttentionState, SidebarProject},
+    sidebar::{AttentionState, RowDeletion, SidebarProject},
     steward_ui,
     ui_controls::{Icon, listbox::option_id},
     work::{Board, Forge, WorkSession as _},
@@ -591,6 +591,8 @@ pub struct State {
     sessions: Vec<Session>,
     /// What keeps each chat's agent from finishing, by the chat.
     halts: HashMap<TerminalId, Halt>,
+    /// The worktrees being deleted, and those that couldn't be, by path.
+    deletions: HashMap<PathBuf, RowDeletion>,
     /// The steward queue, where the daemon has one, and which of its entries
     /// each row's work is.
     steward: steward_ui::Shared,
@@ -698,6 +700,7 @@ impl State {
             unsent,
             outbox: std::mem::take(&mut self.outbox),
             halts: std::mem::take(&mut self.halts),
+            deletions: std::mem::take(&mut self.deletions),
             steward: self.steward.take(),
             ..Self::default()
         };
@@ -851,6 +854,30 @@ impl State {
     /// as they are drawn, so none is worked out again.
     pub fn set_halts(&mut self, halts: HashMap<TerminalId, Halt>) {
         self.halts = halts;
+    }
+
+    /// Takes which worktrees are being deleted or couldn't be, by path. Work
+    /// whose worktree goes is no longer among what is selected.
+    pub fn set_deletions(&mut self, deletions: HashMap<PathBuf, RowDeletion>) {
+        self.deletions = deletions;
+        let going: Vec<_> = self
+            .rows
+            .iter()
+            .filter(|row| self.selection.contains(&row.card) && self.deletes_worktree(row))
+            .map(|row| row.card.clone())
+            .collect();
+        for card in &going {
+            self.selection.remove(card);
+        }
+    }
+
+    /// What became of deleting the worktree of `row`'s work.
+    fn deletion(&self, row: &Row) -> Option<&RowDeletion> {
+        self.deletions.get(&self.item(row)?.worktree.as_ref()?.path)
+    }
+
+    fn deletes_worktree(&self, row: &Row) -> bool {
+        self.deletion(row) == Some(&RowDeletion::Deleting)
     }
 
     /// Takes the steward queue as it is now, or `None` where the daemon has
@@ -1553,6 +1580,9 @@ impl State {
                 Some((line, Line::Row(row))) => {
                     self.selection.toggle(&self.rows[row].card);
                     self.go_to(line)
+                }
+                Some((_, Line::Fold(Fold::Finished))) => {
+                    self.update(Action::CheckFold(Fold::Finished))
                 }
                 Some((_, Line::Fold(fold))) => self.update(Action::Fold(fold, !self.unfolds(fold))),
                 Some((_, Line::Project(_))) | None => Vec::new(),
@@ -2346,10 +2376,9 @@ impl State {
     /// Leaves the keyboard on the row a press just acted on, so that no key
     /// goes to another that had it.
     fn left_on(&self) -> Option<Effect> {
-        match &self.cursor {
-            Some(cursor) => Some(Effect::LeaveKeyboardOn(cursor.control())),
-            None => None,
-        }
+        self.cursor
+            .as_ref()
+            .map(|cursor| Effect::LeaveKeyboardOn(cursor.control()))
     }
 
     /// Selects a row or takes it out, or with Shift held, selects from the
@@ -2402,7 +2431,7 @@ impl State {
     fn clearable(&self) -> impl Iterator<Item = Clearable> + '_ {
         self.selected_rows()
             .into_iter()
-            .filter(|row| !row.pull_request)
+            .filter(|row| !row.pull_request && !self.deletes_worktree(row))
             .filter_map(|row| Some((row, self.item(row)?)))
             .filter(|(_, item)| rows::has_linked_worktree(item))
             .filter_map(|(row, item)| {

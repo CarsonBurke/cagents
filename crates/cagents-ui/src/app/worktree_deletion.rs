@@ -18,14 +18,19 @@ use crate::{
 static REVIEWS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
 static DELETIONS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
 
-/// Runs blocking `work` once one of `turns` is free.
+/// Runs blocking `work` once one of `turns` is free. The turn is the work's
+/// until it ends, even if nobody waits for its answer any more.
 async fn in_turn<T: Send + 'static>(
-    turns: &tokio::sync::Semaphore,
+    turns: &'static tokio::sync::Semaphore,
     work: impl FnOnce() -> T + Send + 'static,
 ) -> Result<T, tokio::task::JoinError> {
     // Neither semaphore is ever closed.
-    let _turn = turns.acquire().await;
-    tokio::task::spawn_blocking(work).await
+    let turn = turns.acquire().await;
+    tokio::task::spawn_blocking(move || {
+        let _turn = turn;
+        work()
+    })
+    .await
 }
 
 /// [`review`], in its turn. `creations` holds this window's worktree
@@ -162,21 +167,38 @@ impl Answer {
 pub(super) struct Checks {
     /// Numbers each question, so an answer to an earlier one is dropped.
     next: u64,
-    checks: HashMap<WorktreeId, (u64, Option<Answer>)>,
+    checks: HashMap<WorktreeId, Check>,
+}
+
+/// One question, and what came of it.
+#[derive(Debug)]
+struct Check {
+    number: u64,
+    answer: Option<Answer>,
+    /// Whether that says something would be lost for good.
+    loses: bool,
 }
 
 impl Checks {
     pub(super) fn ask(&mut self, worktree: WorktreeId) -> u64 {
         self.next += 1;
-        self.checks.insert(worktree, (self.next, None));
+        let check = Check {
+            number: self.next,
+            answer: None,
+            loses: false,
+        };
+        self.checks.insert(worktree, check);
         self.next
     }
 
     /// Whether `answer` was to the latest question about `worktree`.
     pub(super) fn answered(&mut self, worktree: WorktreeId, check: u64, answer: Answer) -> bool {
         match self.checks.get_mut(&worktree) {
-            Some((number, slot)) if *number == check => {
-                *slot = Some(answer);
+            Some(asked) if asked.number == check => {
+                asked.loses = answer
+                    .review()
+                    .is_some_and(|review| !consequences(review, Telling::Listed).lost.is_empty());
+                asked.answer = Some(answer);
                 true
             }
             _ => false,
@@ -184,7 +206,13 @@ impl Checks {
     }
 
     pub(super) fn answer(&self, worktree: WorktreeId) -> Option<&Answer> {
-        self.checks.get(&worktree)?.1.as_ref()
+        self.checks.get(&worktree)?.answer.as_ref()
+    }
+
+    /// Whether the answer about `worktree` says something would be lost for
+    /// good.
+    pub(super) fn loses(&self, worktree: WorktreeId) -> bool {
+        self.checks.get(&worktree).is_some_and(|check| check.loses)
     }
 }
 

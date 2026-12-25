@@ -33,7 +33,7 @@ use crate::{
     model::TerminalId,
     settings::PullRequestFilter,
     sidebar::{
-        AttentionState, MARK_DONE_LABEL, WorktreePullRequestState, attention_mark,
+        AttentionState, MARK_DONE_LABEL, RowDeletion, WorktreePullRequestState, attention_mark,
         sidebar_button_style,
     },
     steward_ui,
@@ -616,6 +616,7 @@ impl<'a> View<'a> {
                     format!("Select all {words}"),
                 )
                 .width(MARK_WIDTH)
+                .always_shown()
                 .on_press_maybe(self.gated(Action::CheckFold(fold)))
                 .into()
             }
@@ -876,6 +877,27 @@ impl<'a> View<'a> {
                 class,
             });
         };
+        match state.deletion(entry.row) {
+            Some(RowDeletion::Deleting) => say("Deleting its worktree…".into(), design::muted_text),
+            // Kept on purpose, for it is no longer what the person confirmed.
+            Some(RowDeletion::Failed {
+                reason,
+                review: true,
+                ..
+            }) => say(
+                format!("Its worktree was kept: {}", reason.trim_end_matches('.')).into(),
+                design::warning_text,
+            ),
+            Some(RowDeletion::Failed { reason, .. }) => say(
+                format!(
+                    "Its worktree couldn’t be deleted: {}",
+                    reason.trim_end_matches('.')
+                )
+                .into(),
+                design::destructive_text,
+            ),
+            None => {}
+        }
         if let Some(because) = (entry.item)
             .filter(|_| entry.row.is_finished())
             .and_then(rows::finished_because)

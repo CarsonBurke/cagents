@@ -508,8 +508,6 @@ fn stays(notice: TransientNotice) -> bool {
     log.next_expiry().is_none()
 }
 
-/// The total never promises a branch to commits that have none, and never
-/// passes over a folder that may only be on a disk that isn't connected.
 /// Only what surely isn't the last copy of anything goes with many others.
 #[test]
 fn many_are_deleted_without_those_that_hold_the_last_copy() {
@@ -552,6 +550,8 @@ fn many_are_deleted_without_those_that_hold_the_last_copy() {
     assert!(left_out(&Answer::DeviceRemovable(None)).is_some());
 }
 
+/// The total never promises a branch to commits that have none, and never
+/// passes over a folder that may only be on a disk that isn't connected.
 #[test]
 fn a_group_totals_what_each_member_loses() {
     let unpushed = |branch: Option<&str>| {
@@ -625,11 +625,11 @@ fn working_agents_are_named_where_this_window_can() {
 #[tokio::test]
 async fn a_large_selection_takes_turns() {
     use std::sync::atomic::{AtomicUsize, Ordering};
-    let turns = tokio::sync::Semaphore::new(2);
+    static TURNS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
     let (running, most) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
     let work = || {
         let (running, most) = (Arc::clone(&running), Arc::clone(&most));
-        in_turn(&turns, move || {
+        in_turn(&TURNS, move || {
             most.fetch_max(running.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
             std::thread::sleep(Duration::from_millis(20));
             running.fetch_sub(1, Ordering::SeqCst);

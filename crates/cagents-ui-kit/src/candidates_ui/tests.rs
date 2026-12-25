@@ -2469,8 +2469,33 @@ fn finished_worktrees_are_selected_and_asked_about_together() {
             worktree: "/trees/atlas-fix-done".into(),
         }]
     );
-    state.update(Action::CheckFold(Fold::Finished));
+    // The line has the keyboard, where Space is its mark.
+    state.update(Action::ToggleCurrent);
     assert!(picked(&state).is_empty());
+    state.update(Action::ToggleCurrent);
+    assert_eq!(picked(&state), ["Done"]);
+
+    // One that is being deleted says so, and isn't asked about again.
+    let deleting = |shown| HashMap::from([(PathBuf::from("/trees/atlas-fix-done"), shown)]);
+    state.set_deletions(deleting(RowDeletion::Deleting));
+    assert!(picked(&state).is_empty());
+    state.update(Action::CheckFold(Fold::Finished));
+    assert!(state.update(Action::DeleteSelected).is_empty());
+    let says = |state: &State, words: &str| {
+        accessible_nodes(state)
+            .iter()
+            .any(|node| node.node().label().is_some_and(|name| name.contains(words)))
+    };
+    assert!(says(&state, "Deleting its worktree"));
+    state.set_deletions(deleting(RowDeletion::Failed {
+        reason: "Git is busy.".into(),
+        can_keep: true,
+        review: false,
+    }));
+    assert!(says(
+        &state,
+        "Its worktree couldn’t be deleted: Git is busy"
+    ));
 }
 
 /// Given the keyboard, the list takes it on a row, where Enter opens it: the
