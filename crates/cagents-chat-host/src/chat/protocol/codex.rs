@@ -151,6 +151,8 @@ const MAX_ACTIVE_ITEMS: usize = 128;
 const MAX_CHILD_HYDRATION_FRAMES: usize = 128;
 const MAX_CHILD_HYDRATION_BYTES: usize = 512 * 1024;
 const MAX_ITEM_BYTES: usize = 512 * 1024;
+/// The most of a command, or of what a search found, that is kept.
+const MAX_NAMED_BYTES: usize = 32 * 1024;
 // Reserve for every possible byte count, leaving the rest for real output.
 const OUTPUT_MARKER_BYTES: usize =
     "\n[...  bytes omitted ...]\n".len() + usize::MAX.ilog10() as usize + 1;
@@ -2832,10 +2834,9 @@ fn parse_item_with_windows(
     Ok(items)
 }
 
-/// Shortens content too large to hold, saying where: a log pasted into a
-/// message, or a file handed to a tool whole, is one item among the turn's
-/// others, and refusing it would end the conversation it is part of and keep
-/// it from opening again.
+/// Shortens a step too large to hold, saying where: a file handed to a tool
+/// whole is one item among the turn's others, and refusing it would end the
+/// conversation it is part of and keep it from opening again.
 fn fit_item(
     content: &mut ItemContent,
     kind: &str,
@@ -2844,25 +2845,39 @@ fn fit_item(
     window: &mut OutputWindow,
 ) {
     fn shorten(text: &mut String, limit: usize) {
-        if text.len() > limit {
-            let full = std::mem::take(text);
-            clip_display_output(text, &full, limit, &mut OutputWindow::default());
+        if text.len() <= limit {
+            return;
         }
-    }
-    if content.byte_len() <= MAX_ITEM_BYTES {
-        return;
+        let keep = limit - OUTPUT_MARKER_BYTES;
+        let head = text.floor_char_boundary(keep / 4);
+        let tail = text.ceil_char_boundary(text.len() - (keep - head));
+        *text = format!(
+            "{}\n[... {} bytes omitted ...]\n{}",
+            &text[..head],
+            tail - head,
+            &text[tail..]
+        );
     }
     match content {
-        ItemContent::Text { text, .. } => shorten(text, MAX_ITEM_BYTES),
+        // The store pages a message of any length, and part of one would be
+        // sent again, or compared with what was sent, as if it were all of it.
+        // Of a change it keeps the files that fit.
+        ItemContent::Text { .. } | ItemContent::Changes { .. } => return,
         // What was asked for leaves room for what came of it.
-        ItemContent::Tool { input, .. } => shorten(input, MAX_ITEM_BYTES / 2),
+        ItemContent::Tool { input, output, .. }
+            if input.len().saturating_add(output.len()) > MAX_ITEM_BYTES =>
+        {
+            shorten(input, MAX_ITEM_BYTES / 2);
+        }
+        // The store keeps these whole with the item or cuts them short
+        // without a word, so they stay well within its 64 KiB for that.
         ItemContent::Command { label, command, .. } => {
-            shorten(label, MAX_ITEM_BYTES / 8);
-            shorten(command, MAX_ITEM_BYTES / 4);
+            shorten(label, MAX_NAMED_BYTES / 4);
+            shorten(command, MAX_NAMED_BYTES);
         }
         ItemContent::WebSearch { query, results } => {
-            shorten(query, MAX_ITEM_BYTES / 8);
-            let mut room = MAX_ITEM_BYTES - query.len();
+            shorten(query, MAX_NAMED_BYTES / 4);
+            let mut room = MAX_NAMED_BYTES;
             results.retain(|result| {
                 let size = result.title.len() + result.url.len() + result.snippet.len();
                 let fits = size <= room;
