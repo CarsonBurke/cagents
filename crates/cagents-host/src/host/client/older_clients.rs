@@ -1,18 +1,20 @@
 //! Clients of an older protocol that this daemon still serves.
 //!
-//! An update carries a running provider process across, and that process keeps
-//! the `PATH` its daemon gave it at launch, so it keeps running the older
-//! `cagents` executable. When the older protocol is wire-compatible with this
-//! one for everything it can say, the daemon answers it in its own envelope
-//! version instead of refusing every command the carried session runs.
+//! An update replaces the daemon first. Windows, commands that wait, tool
+//! servers of running chats and linked computers change over later, so the
+//! daemon answers each in the protocol it opened its connection with.
 //!
-//! Only that CLI is served. An older `cagents-ui` must keep failing its
-//! handshake: that is how it learns an update superseded it and hands over
-//! to the installed window. The CLI may not stop or update the daemon either,
-//! since it was built for another one.
+//! From [`OLDEST_PROTOCOL`] on every client is served in full. It is refused
+//! only the requests that prepare the daemon for an update, since it was built
+//! for another one.
 //!
-//! Admission is per protocol and proven against that protocol's recorded wire
-//! format (`tests/fixtures/wire-formats/<protocol>.json`):
+//! Before that, only the CLI of the listed protocols is served. An older
+//! `cagents-ui` must keep failing its handshake: that is how it learns an
+//! update superseded it and hands over to the installed window. Nor may that
+//! CLI stop the daemon.
+//!
+//! Admission is proven against each protocol's recorded wire format
+//! (`tests/fixtures/wire-formats/<protocol>.json`):
 //! - every request the older client can send decodes here as it meant it;
 //! - every message the daemon delivers to it is one it decodes as meant.
 //!
@@ -30,9 +32,14 @@ use serde::{
     ser::{self, Impossible},
 };
 
-use crate::terminal_ipc::{
-    CANDIDATE_LINE_PROTOCOL, ClientRequest, PROTOCOL_VERSION, ProtocolError, ProtocolErrorCode,
-    ServerMessage, ServerResponse, encoding_for,
+use crate::{
+    agent_execution::Operation,
+    terminal_ipc::{
+        CANDIDATE_LINE_PROTOCOL, ClientRequest, OLDEST_PROTOCOL, PROTOCOL_VERSION, ProtocolError,
+        ProtocolErrorCode, ServerMessage, ServerResponse,
+        capabilities::{Capabilities, Capability},
+        encoding_for,
+    },
 };
 
 /// What an older protocol's client can decode, as variant counts of the three
@@ -73,7 +80,21 @@ const CANDIDATE_LINE: OlderClient = OlderClient {
     automation_responses: 10,
 };
 
-const OLDER_CLIENTS: &[OlderClient] = &[CANDIDATE_LINE];
+/// 0.2.19, the last release from before [`OLDEST_PROTOCOL`]. Commands that wait
+/// and the tool servers of its running chats outlive the update.
+const RELEASE_0_2_19: OlderClient = OlderClient {
+    protocol: 318,
+    proven_at: 331,
+    client_requests: 128,
+    server_messages: 33,
+    server_responses: 72,
+    work_responses: 8,
+    agent_replies: 24,
+    device_replies: 29,
+    automation_responses: 12,
+};
+
+const OLDER_CLIENTS: &[OlderClient] = &[CANDIDATE_LINE, RELEASE_0_2_19];
 
 /// The first protocol whose `Firing` carries its skipped occurrences. Postcard
 /// is positional, so a client before this one cannot read a reply holding one.
@@ -108,8 +129,8 @@ const WORK_BOARD_MESSAGES: &[&str] = &["work_board"];
 /// The older protocol a client opened its connection with, when this daemon
 /// serves it.
 pub fn older_client(protocol: u16) -> Option<OlderClient> {
-    if protocol == PROTOCOL_VERSION {
-        return None;
+    if (OLDEST_PROTOCOL..PROTOCOL_VERSION).contains(&protocol) {
+        return Some(OlderClient::in_range(protocol));
     }
     OLDER_CLIENTS
         .iter()
@@ -118,16 +139,15 @@ pub fn older_client(protocol: u16) -> Option<OlderClient> {
 }
 
 impl OlderClient {
-    /// A client that knows only the first `server_messages` messages and
-    /// `server_responses` replies.
-    #[cfg(test)]
-    pub fn knowing(protocol: u16, server_messages: u32, server_responses: u32) -> Self {
+    /// A client from [`OLDEST_PROTOCOL`] on. No variant was added since, so it
+    /// knows every one there is.
+    const fn in_range(protocol: u16) -> Self {
         Self {
             protocol,
             proven_at: PROTOCOL_VERSION,
             client_requests: u32::MAX,
-            server_messages,
-            server_responses,
+            server_messages: u32::MAX,
+            server_responses: u32::MAX,
             work_responses: u32::MAX,
             agent_replies: u32::MAX,
             device_replies: u32::MAX,
@@ -135,16 +155,38 @@ impl OlderClient {
         }
     }
 
-    /// Whether this request exists in the client's protocol and leaves the
-    /// daemon to the CLI that matches it.
+    /// Whether only the CLI of this protocol is served, no window or bridge.
+    pub fn only_cli(&self) -> bool {
+        self.protocol < OLDEST_PROTOCOL
+    }
+
+    /// A client that knows only the first `server_messages` messages and
+    /// `server_responses` replies.
+    #[cfg(test)]
+    pub fn knowing(protocol: u16, server_messages: u32, server_responses: u32) -> Self {
+        Self {
+            server_messages,
+            server_responses,
+            ..Self::in_range(protocol)
+        }
+    }
+
+    /// Whether this request exists in the client's protocol and isn't one only
+    /// a client that matches the daemon may make.
     pub fn admits_request(&self, request: &ClientRequest) -> bool {
         variant_index(request).is_some_and(|index| index < self.client_requests)
-            && !changes_the_daemon(request)
+            && !self.may_not_manage(request)
             && !self.cannot_read_the_firing_for(request)
             && !self.cannot_read_audit_for(request)
             && !self.cannot_read_model_edges_for(request)
             && !self.cannot_read_work_checks_for(request)
-            && !matches!(
+            && !self.predates(request)
+    }
+
+    /// Requests nested in one the first listed CLI knows, which it can't make.
+    fn predates(&self, request: &ClientRequest) -> bool {
+        self.protocol < RELEASE_0_2_19.protocol
+            && matches!(
                 request,
                 ClientRequest::Work(crate::work::Request::PinCard { .. })
                     | ClientRequest::Agent {
@@ -259,17 +301,44 @@ impl OlderClient {
     /// Answers a request this client may not make, or whose reply it cannot
     /// read.
     pub fn refusal(&self) -> ProtocolError {
-        ProtocolError::new(
-            ProtocolErrorCode::UnsupportedVersion,
+        let message = if self.only_cli() {
             format!(
                 "this cagents CLI is from an older release (protocol {}) and the running daemon \
                  (protocol {PROTOCOL_VERSION}) can't serve this request to it. Start a new \
                  session, or run `bin/cagents` in the daemon's runtime directory \
                  ($XDG_RUNTIME_DIR/cagents by default).",
                 self.protocol
-            ),
-            false,
-        )
+            )
+        } else {
+            "This cagents is older than the background service, which can't do this for it. \
+             Reopen the window, or run the command again in a new terminal."
+                .into()
+        };
+        ProtocolError::new(ProtocolErrorCode::UnsupportedVersion, message, false)
+    }
+
+    /// Requests that stop, update or hand off the daemon itself. A stop reads
+    /// the same from [`OLDEST_PROTOCOL`] on; an update belongs to the version
+    /// that installs it.
+    fn may_not_manage(&self, request: &ClientRequest) -> bool {
+        match request {
+            ClientRequest::Shutdown | ClientRequest::ShutdownV1 { .. } => self.only_cli(),
+            ClientRequest::PrepareUpgrade { .. }
+            | ClientRequest::UpgradeImpact { .. }
+            | ClientRequest::PrepareConfirmedUpgrade { .. }
+            | ClientRequest::ResolveUpgradeChat { .. }
+            | ClientRequest::Agent {
+                operation: Operation::SuspendForUpdate { .. },
+                ..
+            } => true,
+            _ => false,
+        }
+    }
+
+    /// The requests by name this client may make. What an update would
+    /// interrupt is asked by the version that installs it, as above.
+    pub fn may_name(&self, capabilities: Capabilities) -> Capabilities {
+        capabilities.without(Capability::UpdateInterruptionImpact)
     }
 }
 
@@ -277,25 +346,13 @@ fn holds_a_firing(response: &crate::automations::Response) -> bool {
     variant_name(response).is_some_and(|name| FIRING_REPLIES.contains(&name))
 }
 
-/// Requests that stop, update or hand off the daemon itself.
-fn changes_the_daemon(request: &ClientRequest) -> bool {
-    matches!(
-        request,
-        ClientRequest::Shutdown
-            | ClientRequest::ShutdownV1 { .. }
-            | ClientRequest::PrepareUpgrade { .. }
-            | ClientRequest::UpgradeImpact { .. }
-            | ClientRequest::PrepareConfirmedUpgrade { .. }
-            | ClientRequest::ResolveUpgradeChat { .. }
-    )
-}
-
 /// Whether a peer, by its `/proc/<pid>/exe` and NUL-separated
-/// `/proc/<pid>/cmdline`, is the `cagents` CLI: the only older client this
-/// daemon serves. A pruned version directory leaves the link marked deleted.
+/// `/proc/<pid>/cmdline`, is the `cagents` CLI: the only client this daemon
+/// serves from before [`OLDEST_PROTOCOL`]. A pruned version directory leaves
+/// the link marked deleted.
 ///
 /// `cagents daemon bridge` is excluded: it relays a remote device's window,
-/// or any other client, which must meet this protocol as it did before.
+/// or any other client, which is served only from that protocol on.
 pub fn is_cli_peer(executable: &Path, command_line: &[u8]) -> bool {
     let cli = executable
         .file_name()

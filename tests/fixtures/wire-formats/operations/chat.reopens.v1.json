@@ -1,0 +1,16 @@
+{
+  "client": {
+    "Container": "cagents::terminal::ipc::named::ChatReopens"
+  },
+  "server": "Unit",
+  "containers": {
+    "cagents::terminal::ipc::named::ChatReopens": {
+      "Struct": [
+        [
+          "chat",
+          "Bytes"
+        ]
+      ]
+    }
+  }
+}

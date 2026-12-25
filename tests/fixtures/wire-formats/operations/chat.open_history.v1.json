@@ -1,0 +1,2305 @@
+{
+  "client": {
+    "Container": "cagents::terminal::ipc::named::ChatOpenHistory"
+  },
+  "server": {
+    "Container": "cagents::terminal::ipc::named::ChatOpenHistoryReply"
+  },
+  "containers": {
+    "cagents::agent::Provider": {
+      "Enum": [
+        [
+          "Omp",
+          "Unit"
+        ],
+        [
+          "Claude",
+          "Unit"
+        ],
+        [
+          "Codex",
+          "Unit"
+        ],
+        [
+          "Antigravity",
+          "Unit"
+        ],
+        [
+          "Muse",
+          "Unit"
+        ]
+      ]
+    },
+    "cagents::agent::background::Task": {
+      "Struct": [
+        [
+          "item",
+          {
+            "Option": "Str"
+          }
+        ],
+        [
+          "label",
+          "Str"
+        ],
+        [
+          "command",
+          "Bool"
+        ]
+      ]
+    },
+    "cagents::agent::background::Tasks": {
+      "Struct": [
+        [
+          "listed",
+          {
+            "Seq": {
+              "Container": "cagents::agent::background::Task"
+            }
+          }
+        ],
+        [
+          "more",
+          "U32"
+        ]
+      ]
+    },
+    "cagents::chat::Attachment": {
+      "Struct": [
+        [
+          "path",
+          "Str"
+        ],
+        [
+          "reference",
+          {
+            "Option": {
+              "Container": "cagents::chat::ImageReference"
+            }
+          }
+        ]
+      ]
+    },
+    "cagents::chat::BranchPoint": {
+      "Struct": [
+        [
+          "id",
+          "Str"
+        ],
+        [
+          "label",
+          "Str"
+        ]
+      ]
+    },
+    "cagents::chat::Capabilities": {
+      "Struct": [
+        [
+          "steer",
+          "Bool"
+        ],
+        [
+          "queue",
+          "Bool"
+        ],
+        [
+          "attachments",
+          "Bool"
+        ],
+        [
+          "compact",
+          "Bool"
+        ],
+        [
+          "model_selection",
+          "Bool"
+        ],
+        [
+          "reasoning_selection",
+          "Bool"
+        ],
+        [
+          "fast_mode",
+          "Bool"
+        ],
+        [
+          "permission_modes",
+          {
+            "Seq": "Str"
+          }
+        ],
+        [
+          "skill_reach",
+          {
+            "Container": "cagents::chat::SkillReach"
+          }
+        ],
+        [
+          "queue_remove",
+          "Bool"
+        ],
+        [
+          "queue_start",
+          "Bool"
+        ],
+        [
+          "interrupt_modes",
+          {
+            "Seq": "Str"
+          }
+        ],
+        [
+          "branch",
+          "Bool"
+        ],
+        [
+          "stop_subagent",
+          "Bool"
+        ],
+        [
+          "interrupt_stops_background",
+          "Bool"
+        ],
+        [
+          "send_queued_now",
+          "Bool"
+        ],
+        [
+          "queue_holds",
+          "Bool"
+        ],
+        [
+          "side_questions",
+          "Bool"
+        ],
+        [
+          "refuses_images",
+          "Bool"
+        ],
+        [
+          "stops_schedule",
+          "Bool"
+        ]
+      ]
+    },
+    "cagents::chat::Choice": {
+      "Struct": [
+        [
+          "id",
+          "Str"
+        ],
+        [
+          "label",
+          "Str"
+        ],
+        [
+          "description",
+          "Str"
+        ]
+      ]
+    },
+    "cagents::chat::DeliveryKind": {
+      "Enum": [
+        [
+          "Report",
+          "Unit"
+        ],
+        [
+          "Message",
+          "Unit"
+        ],
+        [
+          "Notice",
+          "Unit"
+        ]
+      ]
+    },
+    "cagents::chat::FastMode": {
+      "Struct": [
+        [
+          "state",
+          {
+            "Container": "cagents::chat::FastModeState"
+          }
+        ],
+        [
+          "disabled_reason",
+          {
+            "Option": "Str"
+          }
+        ]
+      ]
+    },
+    "cagents::chat::FastModeState": {
+      "Enum": [
+        [
+          "off",
+          "Unit"
+        ],
+        [
+          "on",
+          "Unit"
+        ],
+        [
+          "cooldown",
+          "Unit"
+        ]
+      ]
+    },
+    "cagents::chat::Field": {
+      "Struct": [
+        [
+          "id",
+          "Str"
+        ],
+        [
+          "label",
+          "Str"
+        ],
+        [
+          "description",
+          "Str"
+        ],
+        [
+          "choices",
+          {
+            "Seq": {
+              "Container": "cagents::chat::Choice"
+            }
+          }
+        ],
+        [
+          "multiple",
+          "Bool"
+        ],
+        [
+          "secret",
+          "Bool"
+        ],
+        [
+          "initial",
+          "Str"
+        ],
+        [
+          "choices_only",
+          "Bool"
+        ]
+      ]
+    },
+    "cagents::chat::HistoryExtent": {
+      "Struct": [
+        [
+          "before",
+          "U64"
+        ],
+        [
+          "after",
+          "U64"
+        ],
+        [
+          "unfetched",
+          {
+            "Option": "U64"
+          }
+        ]
+      ]
+    },
+    "cagents::chat::ImageReference": {
+      "Struct": [
+        [
+          "id",
+          "Bytes"
+        ],
+        [
+          "number",
+          "U64"
+        ],
+        [
+          "device",
+          "Bytes"
+        ],
+        [
+          "name",
+          "Str"
+        ],
+        [
+          "sha256",
+          "Str"
+        ],
+        [
+          "extension",
+          "Str"
+        ]
+      ]
+    },
+    "cagents::chat::Item": {
+      "Struct": [
+        [
+          "started_at",
+          {
+            "Option": "U64"
+          }
+        ],
+        [
+          "id",
+          "Str"
+        ],
+        [
+          "role",
+          {
+            "Container": "cagents::chat::Role"
+          }
+        ],
+        [
+          "content",
+          {
+            "Container": "cagents::chat::ItemContent"
+          }
+        ],
+        [
+          "at",
+          {
+            "Option": "U64"
+          }
+        ]
+      ]
+    },
+    "cagents::chat::ItemContent": {
+      "Enum": [
+        [
+          "Text",
+          {
+            "Struct": [
+              [
+                "text",
+                "Str"
+              ],
+              [
+                "thinking",
+                "Bool"
+              ],
+              [
+                "phase",
+                {
+                  "Container": "cagents::chat::Phase"
+                }
+              ]
+            ]
+          }
+        ],
+        [
+          "Command",
+          {
+            "Struct": [
+              [
+                "label",
+                "Str"
+              ],
+              [
+                "command",
+                "Str"
+              ],
+              [
+                "working_directory",
+                "Str"
+              ],
+              [
+                "action",
+                {
+                  "Container": "cagents::chat::file_change::CommandAction"
+                }
+              ],
+              [
+                "status",
+                {
+                  "Container": "cagents::chat::ToolStatus"
+                }
+              ],
+              [
+                "exit_code",
+                {
+                  "Option": "I32"
+                }
+              ],
+              [
+                "duration_ms",
+                {
+                  "Option": "U64"
+                }
+              ],
+              [
+                "output",
+                "Str"
+              ]
+            ]
+          }
+        ],
+        [
+          "Changes",
+          {
+            "Struct": [
+              [
+                "changes",
+                {
+                  "Seq": {
+                    "Container": "cagents::chat::file_change::FileChange"
+                  }
+                }
+              ],
+              [
+                "status",
+                {
+                  "Container": "cagents::chat::ToolStatus"
+                }
+              ]
+            ]
+          }
+        ],
+        [
+          "WebSearch",
+          {
+            "Struct": [
+              [
+                "query",
+                "Str"
+              ],
+              [
+                "results",
+                {
+                  "Seq": {
+                    "Container": "cagents::chat::file_change::SearchResult"
+                  }
+                }
+              ]
+            ]
+          }
+        ],
+        [
+          "Tool",
+          {
+            "Struct": [
+              [
+                "name",
+                "Str"
+              ],
+              [
+                "input",
+                "Str"
+              ],
+              [
+                "output",
+                "Str"
+              ],
+              [
+                "status",
+                {
+                  "Container": "cagents::chat::ToolStatus"
+                }
+              ]
+            ]
+          }
+        ],
+        [
+          "Image",
+          {
+            "Struct": [
+              [
+                "path",
+                "Str"
+              ],
+              [
+                "description",
+                "Str"
+              ],
+              [
+                "reference",
+                {
+                  "Option": {
+                    "Container": "cagents::chat::ImageReference"
+                  }
+                }
+              ],
+              [
+                "steered",
+                "Bool"
+              ]
+            ]
+          }
+        ],
+        [
+          "Delivery",
+          {
+            "Struct": [
+              [
+                "kind",
+                {
+                  "Container": "cagents::chat::DeliveryKind"
+                }
+              ],
+              [
+                "from",
+                "Str"
+              ],
+              [
+                "sender",
+                "Str"
+              ],
+              [
+                "summary",
+                "Str"
+              ],
+              [
+                "body",
+                "Str"
+              ]
+            ]
+          }
+        ]
+      ]
+    },
+    "cagents::chat::Model": {
+      "Struct": [
+        [
+          "id",
+          "Str"
+        ],
+        [
+          "label",
+          "Str"
+        ],
+        [
+          "reasoning",
+          {
+            "Seq": "Str"
+          }
+        ]
+      ]
+    },
+    "cagents::chat::NativeContinuity": {
+      "Enum": [
+        [
+          "ReconnectOnly",
+          "Unit"
+        ],
+        [
+          "Durable",
+          {
+            "Struct": [
+              [
+                "provider_version",
+                "Str"
+              ]
+            ]
+          }
+        ],
+        [
+          "RetainedClaudeActor",
+          {
+            "Struct": [
+              [
+                "protocol",
+                "U32"
+              ]
+            ]
+          }
+        ]
+      ]
+    },
+    "cagents::chat::PermissionBehavior": {
+      "Enum": [
+        [
+          "allow",
+          "Unit"
+        ],
+        [
+          "ask",
+          "Unit"
+        ],
+        [
+          "deny",
+          "Unit"
+        ]
+      ]
+    },
+    "cagents::chat::PermissionDenial": {
+      "Struct": [
+        [
+          "tool_use_id",
+          "Str"
+        ],
+        [
+          "tool_name",
+          "Str"
+        ],
+        [
+          "tool_input",
+          {
+            "Option": "Str"
+          }
+        ],
+        [
+          "reason",
+          "Str"
+        ],
+        [
+          "reason_type",
+          {
+            "Option": "Str"
+          }
+        ],
+        [
+          "agent_id",
+          {
+            "Option": "Str"
+          }
+        ]
+      ]
+    },
+    "cagents::chat::PermissionEnvironment": {
+      "Struct": [
+        [
+          "text",
+          "Str"
+        ],
+        [
+          "source",
+          "Str"
+        ]
+      ]
+    },
+    "cagents::chat::PermissionRule": {
+      "Struct": [
+        [
+          "behavior",
+          {
+            "Container": "cagents::chat::PermissionBehavior"
+          }
+        ],
+        [
+          "rule",
+          "Str"
+        ],
+        [
+          "source",
+          "Str"
+        ]
+      ]
+    },
+    "cagents::chat::PermissionSettings": {
+      "Struct": [
+        [
+          "rules",
+          {
+            "Seq": {
+              "Container": "cagents::chat::PermissionRule"
+            }
+          }
+        ],
+        [
+          "environment",
+          {
+            "Seq": {
+              "Container": "cagents::chat::PermissionEnvironment"
+            }
+          }
+        ]
+      ]
+    },
+    "cagents::chat::Phase": {
+      "Enum": [
+        [
+          "Final",
+          "Unit"
+        ],
+        [
+          "Commentary",
+          "Unit"
+        ],
+        [
+          "Steer",
+          "Unit"
+        ]
+      ]
+    },
+    "cagents::chat::PlanState": {
+      "Enum": [
+        [
+          "Pending",
+          "Unit"
+        ],
+        [
+          "Active",
+          "Unit"
+        ],
+        [
+          "Done",
+          "Unit"
+        ]
+      ]
+    },
+    "cagents::chat::PlanStep": {
+      "Struct": [
+        [
+          "text",
+          "Str"
+        ],
+        [
+          "status",
+          {
+            "Container": "cagents::chat::PlanState"
+          }
+        ]
+      ]
+    },
+    "cagents::chat::PromptSuggestion": {
+      "Struct": [
+        [
+          "session_id",
+          "Str"
+        ],
+        [
+          "source",
+          "Str"
+        ],
+        [
+          "turn_generation",
+          "U64"
+        ],
+        [
+          "text",
+          "Str"
+        ]
+      ]
+    },
+    "cagents::chat::QueueDelivery": {
+      "Enum": [
+        [
+          "NextStep",
+          "Unit"
+        ],
+        [
+          "NextTurn",
+          "Unit"
+        ],
+        [
+          "WithAgent",
+          "Unit"
+        ]
+      ]
+    },
+    "cagents::chat::QueueRemoval": {
+      "Struct": [
+        [
+          "id",
+          "Str"
+        ],
+        [
+          "removed",
+          "Bool"
+        ]
+      ]
+    },
+    "cagents::chat::QueuedMessage": {
+      "Struct": [
+        [
+          "id",
+          "Str"
+        ],
+        [
+          "text",
+          "Str"
+        ],
+        [
+          "editable",
+          "Bool"
+        ],
+        [
+          "delivery",
+          {
+            "Container": "cagents::chat::QueueDelivery"
+          }
+        ],
+        [
+          "attachments",
+          {
+            "Seq": {
+              "Container": "cagents::chat::Attachment"
+            }
+          }
+        ]
+      ]
+    },
+    "cagents::chat::Request": {
+      "Struct": [
+        [
+          "kind",
+          {
+            "Container": "cagents::chat::RequestKind"
+          }
+        ],
+        [
+          "id",
+          "Str"
+        ],
+        [
+          "title",
+          "Str"
+        ],
+        [
+          "description",
+          "Str"
+        ],
+        [
+          "fields",
+          {
+            "Seq": {
+              "Container": "cagents::chat::Field"
+            }
+          }
+        ],
+        [
+          "actions",
+          {
+            "Seq": {
+              "Container": "cagents::chat::Choice"
+            }
+          }
+        ],
+        [
+          "subject",
+          {
+            "Option": {
+              "Container": "cagents::chat::subject::Subject"
+            }
+          }
+        ]
+      ]
+    },
+    "cagents::chat::RequestKind": {
+      "Enum": [
+        [
+          "Approval",
+          "Unit"
+        ],
+        [
+          "Question",
+          "Unit"
+        ],
+        [
+          "Consent",
+          "Unit"
+        ],
+        [
+          "Plan",
+          "Unit"
+        ]
+      ]
+    },
+    "cagents::chat::Role": {
+      "Enum": [
+        [
+          "User",
+          "Unit"
+        ],
+        [
+          "Assistant",
+          "Unit"
+        ],
+        [
+          "System",
+          "Unit"
+        ]
+      ]
+    },
+    "cagents::chat::SendNow": {
+      "Enum": [
+        [
+          "Requested",
+          "Unit"
+        ],
+        [
+          "Delivering",
+          "Unit"
+        ],
+        [
+          "Stopped",
+          "Unit"
+        ],
+        [
+          "Declined",
+          "Unit"
+        ]
+      ]
+    },
+    "cagents::chat::Session": {
+      "Struct": [
+        [
+          "id",
+          "Bytes"
+        ],
+        [
+          "launch",
+          {
+            "Container": "cagents::chat::launch::Launch"
+          }
+        ],
+        [
+          "proof",
+          {
+            "Option": {
+              "Container": "cagents::model::HostSessionProof"
+            }
+          }
+        ],
+        [
+          "terminal",
+          {
+            "Option": {
+              "Container": "cagents::model::TerminalSession"
+            }
+          }
+        ],
+        [
+          "owned_codex_listener",
+          {
+            "Option": {
+              "Container": "cagents::chat::continuity::OwnedCodexListener"
+            }
+          }
+        ],
+        [
+          "native_continuity",
+          {
+            "Container": "cagents::chat::NativeContinuity"
+          }
+        ]
+      ]
+    },
+    "cagents::chat::Skill": {
+      "Struct": [
+        [
+          "name",
+          "Str"
+        ],
+        [
+          "description",
+          "Str"
+        ],
+        [
+          "invocation",
+          "Str"
+        ]
+      ]
+    },
+    "cagents::chat::SkillReach": {
+      "Enum": [
+        [
+          "Anywhere",
+          "Unit"
+        ],
+        [
+          "Leading",
+          "Unit"
+        ],
+        [
+          "First",
+          "Unit"
+        ]
+      ]
+    },
+    "cagents::chat::SlashCommand": {
+      "Struct": [
+        [
+          "name",
+          "Str"
+        ],
+        [
+          "description",
+          "Str"
+        ]
+      ]
+    },
+    "cagents::chat::Snapshot": {
+      "Struct": [
+        [
+          "sampled_at",
+          {
+            "Option": "U64"
+          }
+        ],
+        [
+          "generation",
+          "U64"
+        ],
+        [
+          "turn_generation",
+          "U64"
+        ],
+        [
+          "finished_at",
+          {
+            "Option": "U64"
+          }
+        ],
+        [
+          "items",
+          {
+            "Seq": {
+              "Container": "cagents::chat::Item"
+            }
+          }
+        ],
+        [
+          "text_copy_sources",
+          {
+            "Container": "cagents::chat::TextCopySources"
+          }
+        ],
+        [
+          "requests",
+          {
+            "Seq": {
+              "Container": "cagents::chat::Request"
+            }
+          }
+        ],
+        [
+          "capabilities",
+          {
+            "Container": "cagents::chat::Capabilities"
+          }
+        ],
+        [
+          "models",
+          {
+            "Seq": {
+              "Container": "cagents::chat::Model"
+            }
+          }
+        ],
+        [
+          "selected_model",
+          {
+            "Option": "Str"
+          }
+        ],
+        [
+          "reasoning",
+          {
+            "Option": "Str"
+          }
+        ],
+        [
+          "fast_mode",
+          {
+            "Option": {
+              "Container": "cagents::chat::FastMode"
+            }
+          }
+        ],
+        [
+          "permission_mode",
+          {
+            "Option": "Str"
+          }
+        ],
+        [
+          "permissions",
+          {
+            "Option": {
+              "Container": "cagents::chat::PermissionSettings"
+            }
+          }
+        ],
+        [
+          "permission_denials",
+          {
+            "Seq": {
+              "Container": "cagents::chat::PermissionDenial"
+            }
+          }
+        ],
+        [
+          "commands",
+          {
+            "Seq": {
+              "Container": "cagents::chat::SlashCommand"
+            }
+          }
+        ],
+        [
+          "skills",
+          {
+            "Seq": {
+              "Container": "cagents::chat::Skill"
+            }
+          }
+        ],
+        [
+          "usage",
+          {
+            "Container": "cagents::chat::Usage"
+          }
+        ],
+        [
+          "busy",
+          "Bool"
+        ],
+        [
+          "detail",
+          "Str"
+        ],
+        [
+          "session_id",
+          {
+            "Option": "Str"
+          }
+        ],
+        [
+          "native_continuity",
+          {
+            "Container": "cagents::chat::NativeContinuity"
+          }
+        ],
+        [
+          "title",
+          {
+            "Option": "Str"
+          }
+        ],
+        [
+          "error",
+          {
+            "Option": "Str"
+          }
+        ],
+        [
+          "read_only_reason",
+          {
+            "Option": "Str"
+          }
+        ],
+        [
+          "exited",
+          "Bool"
+        ],
+        [
+          "has_earlier",
+          "Bool"
+        ],
+        [
+          "has_later",
+          "Bool"
+        ],
+        [
+          "composer",
+          {
+            "Option": "Str"
+          }
+        ],
+        [
+          "prompt_suggestion",
+          {
+            "Option": {
+              "Container": "cagents::chat::PromptSuggestion"
+            }
+          }
+        ],
+        [
+          "open_url",
+          {
+            "Option": {
+              "Tuple": [
+                "Str",
+                "Str"
+              ]
+            }
+          }
+        ],
+        [
+          "waiting",
+          "Bool"
+        ],
+        [
+          "plan",
+          {
+            "Seq": {
+              "Container": "cagents::chat::PlanStep"
+            }
+          }
+        ],
+        [
+          "subagents",
+          {
+            "Seq": {
+              "Container": "cagents::chat::Subagent"
+            }
+          }
+        ],
+        [
+          "ready",
+          "Bool"
+        ],
+        [
+          "queued_messages",
+          {
+            "Seq": {
+              "Container": "cagents::chat::QueuedMessage"
+            }
+          }
+        ],
+        [
+          "queue_removals",
+          {
+            "Seq": {
+              "Container": "cagents::chat::QueueRemoval"
+            }
+          }
+        ],
+        [
+          "history_loading",
+          "Bool"
+        ],
+        [
+          "interrupt_mode",
+          {
+            "Option": "Str"
+          }
+        ],
+        [
+          "branch_points",
+          {
+            "Seq": {
+              "Container": "cagents::chat::BranchPoint"
+            }
+          }
+        ],
+        [
+          "forked",
+          {
+            "Option": "Str"
+          }
+        ],
+        [
+          "file_changes",
+          {
+            "Container": "cagents::chat::file_change::FileChangesSummary"
+          }
+        ],
+        [
+          "send_now",
+          {
+            "Option": {
+              "Container": "cagents::chat::SendNow"
+            }
+          }
+        ],
+        [
+          "reasoning_observed_at",
+          {
+            "Option": {
+              "Map": [
+                "Str",
+                "U64"
+              ]
+            }
+          }
+        ],
+        [
+          "history",
+          {
+            "Container": "cagents::chat::HistoryExtent"
+          }
+        ],
+        [
+          "schedule",
+          {
+            "Container": "cagents::chat::schedule::Schedule"
+          }
+        ],
+        [
+          "provider_parked",
+          "Bool"
+        ],
+        [
+          "unknown_turn_stopped_by_reader",
+          "Bool"
+        ],
+        [
+          "compacting",
+          "Bool"
+        ],
+        [
+          "plan_turn",
+          {
+            "Option": "U64"
+          }
+        ],
+        [
+          "left_running",
+          {
+            "Container": "cagents::agent::background::Tasks"
+          }
+        ],
+        [
+          "returned_draft",
+          {
+            "Option": "Str"
+          }
+        ]
+      ]
+    },
+    "cagents::chat::Subagent": {
+      "Struct": [
+        [
+          "id",
+          "Str"
+        ],
+        [
+          "kind",
+          "Str"
+        ],
+        [
+          "description",
+          "Str"
+        ],
+        [
+          "status",
+          {
+            "Container": "cagents::chat::ToolStatus"
+          }
+        ],
+        [
+          "model",
+          {
+            "Option": "Str"
+          }
+        ],
+        [
+          "waiting",
+          "Bool"
+        ],
+        [
+          "detail",
+          "Str"
+        ],
+        [
+          "background",
+          "Bool"
+        ],
+        [
+          "items",
+          {
+            "Seq": {
+              "Container": "cagents::chat::Item"
+            }
+          }
+        ]
+      ]
+    },
+    "cagents::chat::TextCopyScope": {
+      "Enum": [
+        [
+          "Conversation",
+          "Unit"
+        ],
+        [
+          "Subagent",
+          {
+            "Struct": [
+              [
+                "id",
+                "Str"
+              ]
+            ]
+          }
+        ]
+      ]
+    },
+    "cagents::chat::TextCopySource": {
+      "Struct": [
+        [
+          "cache",
+          "Bytes"
+        ],
+        [
+          "scope",
+          {
+            "Container": "cagents::chat::TextCopyScope"
+          }
+        ],
+        [
+          "token",
+          "U64"
+        ],
+        [
+          "revision",
+          "U64"
+        ],
+        [
+          "bytes",
+          "U64"
+        ]
+      ]
+    },
+    "cagents::chat::TextCopySources": {
+      "Struct": [
+        [
+          "conversation_revision",
+          "U64"
+        ],
+        [
+          "conversation",
+          {
+            "Seq": {
+              "Option": {
+                "Container": "cagents::chat::TextCopySource"
+              }
+            }
+          }
+        ],
+        [
+          "children",
+          {
+            "Map": [
+              "Str",
+              {
+                "Seq": {
+                  "Option": {
+                    "Container": "cagents::chat::TextCopySource"
+                  }
+                }
+              }
+            ]
+          }
+        ]
+      ]
+    },
+    "cagents::chat::ToolStatus": {
+      "Enum": [
+        [
+          "Running",
+          "Unit"
+        ],
+        [
+          "Succeeded",
+          "Unit"
+        ],
+        [
+          "Failed",
+          "Unit"
+        ],
+        [
+          "Denied",
+          "Unit"
+        ],
+        [
+          "Stopped",
+          "Unit"
+        ],
+        [
+          "Waiting",
+          "Unit"
+        ],
+        [
+          "Ended",
+          "Unit"
+        ]
+      ]
+    },
+    "cagents::chat::Usage": {
+      "Struct": [
+        [
+          "input_tokens",
+          "U64"
+        ],
+        [
+          "output_tokens",
+          "U64"
+        ],
+        [
+          "context_tokens",
+          "U64"
+        ],
+        [
+          "context_limit",
+          "U64"
+        ],
+        [
+          "cost_microusd",
+          {
+            "Option": "U64"
+          }
+        ],
+        [
+          "cost_estimate",
+          {
+            "Option": {
+              "Container": "cagents::chat::pricing::CostEstimate"
+            }
+          }
+        ],
+        [
+          "compact_limit",
+          {
+            "Option": "U64"
+          }
+        ]
+      ]
+    },
+    "cagents::chat::continuity::OwnedCodexListener": {
+      "Struct": [
+        [
+          "socket",
+          "Str"
+        ],
+        [
+          "allocator",
+          {
+            "Container": "cagents::model::HostSessionProof"
+          }
+        ]
+      ]
+    },
+    "cagents::chat::file_change::ChangeKind": {
+      "Enum": [
+        [
+          "Added",
+          "Unit"
+        ],
+        [
+          "Deleted",
+          "Unit"
+        ],
+        [
+          "Updated",
+          "Unit"
+        ],
+        [
+          "Renamed",
+          {
+            "Struct": [
+              [
+                "from",
+                "Str"
+              ]
+            ]
+          }
+        ]
+      ]
+    },
+    "cagents::chat::file_change::CommandAction": {
+      "Enum": [
+        [
+          "Run",
+          "Unit"
+        ],
+        [
+          "Read",
+          "Unit"
+        ],
+        [
+          "Search",
+          "Unit"
+        ],
+        [
+          "List",
+          "Unit"
+        ]
+      ]
+    },
+    "cagents::chat::file_change::FileChange": {
+      "Struct": [
+        [
+          "path",
+          "Str"
+        ],
+        [
+          "kind",
+          {
+            "Container": "cagents::chat::file_change::ChangeKind"
+          }
+        ],
+        [
+          "diff",
+          "Str"
+        ],
+        [
+          "lines",
+          {
+            "Container": "cagents::chat::file_change::LineOrigin"
+          }
+        ],
+        [
+          "patch_too_large",
+          "Bool"
+        ]
+      ]
+    },
+    "cagents::chat::file_change::FileChangeKey": {
+      "Struct": [
+        [
+          "source",
+          {
+            "Container": "cagents::chat::file_change::FileChangeSource"
+          }
+        ],
+        [
+          "path",
+          "Str"
+        ]
+      ]
+    },
+    "cagents::chat::file_change::FileChangeSource": {
+      "Enum": [
+        [
+          "Conversation",
+          "Unit"
+        ],
+        [
+          "Subagent",
+          {
+            "Struct": [
+              [
+                "id",
+                "Str"
+              ]
+            ]
+          }
+        ]
+      ]
+    },
+    "cagents::chat::file_change::FileChangeSummary": {
+      "Struct": [
+        [
+          "ownership_unverified",
+          "Bool"
+        ],
+        [
+          "resolved_path",
+          {
+            "Option": "Str"
+          }
+        ],
+        [
+          "revision",
+          "U64"
+        ],
+        [
+          "key",
+          {
+            "Container": "cagents::chat::file_change::FileChangeKey"
+          }
+        ],
+        [
+          "kind",
+          {
+            "Container": "cagents::chat::file_change::ChangeKind"
+          }
+        ],
+        [
+          "succeeded",
+          "U64"
+        ],
+        [
+          "pending",
+          "U64"
+        ],
+        [
+          "failed",
+          "U64"
+        ],
+        [
+          "additions",
+          {
+            "Option": "U64"
+          }
+        ],
+        [
+          "deletions",
+          {
+            "Option": "U64"
+          }
+        ],
+        [
+          "imported",
+          "U64"
+        ],
+        [
+          "patch_too_large",
+          "Bool"
+        ]
+      ]
+    },
+    "cagents::chat::file_change::FileChangesCoverage": {
+      "Struct": [
+        [
+          "has_unloaded_history",
+          "Bool"
+        ],
+        [
+          "has_imported_history",
+          "Bool"
+        ],
+        [
+          "has_incomplete_delegated_history",
+          "Bool"
+        ],
+        [
+          "has_uncached_changes",
+          "Bool"
+        ]
+      ]
+    },
+    "cagents::chat::file_change::FileChangesSummary": {
+      "Struct": [
+        [
+          "request_id",
+          "U64"
+        ],
+        [
+          "revision",
+          "U64"
+        ],
+        [
+          "files",
+          {
+            "Seq": {
+              "Container": "cagents::chat::file_change::FileChangeSummary"
+            }
+          }
+        ],
+        [
+          "total_files",
+          "U64"
+        ],
+        [
+          "applied_files",
+          "U64"
+        ],
+        [
+          "has_more",
+          "Bool"
+        ],
+        [
+          "coverage",
+          {
+            "Container": "cagents::chat::file_change::FileChangesCoverage"
+          }
+        ]
+      ]
+    },
+    "cagents::chat::file_change::LineOrigin": {
+      "Enum": [
+        [
+          "File",
+          "Unit"
+        ],
+        [
+          "Excerpt",
+          "Unit"
+        ]
+      ]
+    },
+    "cagents::chat::file_change::SearchResult": {
+      "Struct": [
+        [
+          "title",
+          "Str"
+        ],
+        [
+          "url",
+          "Str"
+        ],
+        [
+          "snippet",
+          "Str"
+        ]
+      ]
+    },
+    "cagents::chat::launch::Launch": {
+      "Struct": [
+        [
+          "provider",
+          {
+            "Container": "cagents::agent::Provider"
+          }
+        ],
+        [
+          "recipe",
+          {
+            "Container": "cagents::model::LaunchRecipe"
+          }
+        ],
+        [
+          "session_id",
+          {
+            "Option": "Str"
+          }
+        ],
+        [
+          "draft_model",
+          {
+            "Option": {
+              "Container": "cagents::model::ChatDraftModel"
+            }
+          }
+        ]
+      ]
+    },
+    "cagents::chat::pricing::CostEstimate": {
+      "Struct": [
+        [
+          "microusd",
+          "U64"
+        ],
+        [
+          "partial",
+          "Bool"
+        ]
+      ]
+    },
+    "cagents::chat::schedule::Schedule": {
+      "Struct": [
+        [
+          "jobs",
+          {
+            "Seq": {
+              "Container": "cagents::chat::schedule::ScheduledJob"
+            }
+          }
+        ],
+        [
+          "wakeup",
+          {
+            "Option": {
+              "Container": "cagents::chat::schedule::Wakeup"
+            }
+          }
+        ],
+        [
+          "paused",
+          "Bool"
+        ],
+        [
+          "kept",
+          "Bool"
+        ]
+      ]
+    },
+    "cagents::chat::schedule::ScheduledJob": {
+      "Struct": [
+        [
+          "id",
+          "Str"
+        ],
+        [
+          "cron",
+          "Str"
+        ],
+        [
+          "description",
+          "Str"
+        ],
+        [
+          "prompt",
+          "Str"
+        ],
+        [
+          "recurring",
+          "Bool"
+        ],
+        [
+          "durable",
+          "Bool"
+        ],
+        [
+          "next_at",
+          {
+            "Option": "U64"
+          }
+        ],
+        [
+          "expires_at",
+          {
+            "Option": "U64"
+          }
+        ],
+        [
+          "missed",
+          "Bool"
+        ]
+      ]
+    },
+    "cagents::chat::schedule::Wakeup": {
+      "Struct": [
+        [
+          "at",
+          "U64"
+        ],
+        [
+          "reason",
+          "Str"
+        ],
+        [
+          "prompt",
+          "Str"
+        ],
+        [
+          "missed",
+          "Bool"
+        ]
+      ]
+    },
+    "cagents::chat::subject::Detail": {
+      "Struct": [
+        [
+          "label",
+          "Str"
+        ],
+        [
+          "value",
+          "Str"
+        ]
+      ]
+    },
+    "cagents::chat::subject::Subject": {
+      "Struct": [
+        [
+          "heading",
+          "Str"
+        ],
+        [
+          "reason",
+          "Str"
+        ],
+        [
+          "literal",
+          "Str"
+        ],
+        [
+          "changes",
+          {
+            "Seq": {
+              "Container": "cagents::chat::file_change::FileChange"
+            }
+          }
+        ],
+        [
+          "notes",
+          {
+            "Seq": "Str"
+          }
+        ],
+        [
+          "details",
+          {
+            "Seq": {
+              "Container": "cagents::chat::subject::Detail"
+            }
+          }
+        ],
+        [
+          "unshown",
+          "Str"
+        ],
+        [
+          "whole",
+          {
+            "Option": "Str"
+          }
+        ],
+        [
+          "allows",
+          {
+            "Option": "Str"
+          }
+        ],
+        [
+          "refuses",
+          {
+            "Option": "Str"
+          }
+        ]
+      ]
+    },
+    "cagents::model::ChatDraftModel": {
+      "Struct": [
+        [
+          "session",
+          "Bytes"
+        ],
+        [
+          "provider",
+          {
+            "Container": "cagents::agent::Provider"
+          }
+        ],
+        [
+          "model",
+          {
+            "Option": "Str"
+          }
+        ],
+        [
+          "reasoning",
+          {
+            "Option": "Str"
+          }
+        ]
+      ]
+    },
+    "cagents::model::HostSessionProof": {
+      "Struct": [
+        [
+          "host_session_id",
+          "Str"
+        ],
+        [
+          "boot_id",
+          "Str"
+        ],
+        [
+          "host_incarnation",
+          "Str"
+        ]
+      ]
+    },
+    "cagents::model::LaunchRecipe": {
+      "Struct": [
+        [
+          "program",
+          "Str"
+        ],
+        [
+          "arguments",
+          {
+            "Seq": "Str"
+          }
+        ],
+        [
+          "working_directory",
+          "Str"
+        ],
+        [
+          "environment",
+          {
+            "Map": [
+              "Str",
+              "Str"
+            ]
+          }
+        ],
+        [
+          "unset_environment",
+          {
+            "Seq": "Str"
+          }
+        ]
+      ]
+    },
+    "cagents::model::RuntimeError": {
+      "Struct": [
+        [
+          "code",
+          "Str"
+        ],
+        [
+          "message",
+          "Str"
+        ]
+      ]
+    },
+    "cagents::model::TerminalContinuity": {
+      "Enum": [
+        [
+          "live",
+          {
+            "Struct": [
+              [
+                "host_session_id",
+                "Str"
+              ],
+              [
+                "boot_id",
+                "Str"
+              ],
+              [
+                "host_incarnation",
+                "Str"
+              ]
+            ]
+          }
+        ],
+        [
+          "detached_same_boot",
+          {
+            "Struct": [
+              [
+                "host_session_id",
+                "Str"
+              ],
+              [
+                "boot_id",
+                "Str"
+              ],
+              [
+                "host_incarnation",
+                "Str"
+              ]
+            ]
+          }
+        ],
+        [
+          "relaunch_available",
+          {
+            "Struct": [
+              [
+                "recipe",
+                {
+                  "Container": "cagents::model::LaunchRecipe"
+                }
+              ],
+              [
+                "last_exit",
+                {
+                  "Option": {
+                    "Container": "cagents::model::TerminalExit"
+                  }
+                }
+              ]
+            ]
+          }
+        ],
+        [
+          "exited",
+          {
+            "Struct": [
+              [
+                "last_exit",
+                {
+                  "Container": "cagents::model::TerminalExit"
+                }
+              ]
+            ]
+          }
+        ],
+        [
+          "failed",
+          {
+            "Struct": [
+              [
+                "typed_error",
+                {
+                  "Container": "cagents::model::RuntimeError"
+                }
+              ],
+              [
+                "retryable",
+                "Bool"
+              ]
+            ]
+          }
+        ]
+      ]
+    },
+    "cagents::model::TerminalExit": {
+      "Struct": [
+        [
+          "code",
+          {
+            "Option": "I32"
+          }
+        ],
+        [
+          "signal",
+          {
+            "Option": "Str"
+          }
+        ],
+        [
+          "occurred_at_unix_ms",
+          "I64"
+        ]
+      ]
+    },
+    "cagents::model::TerminalSession": {
+      "Struct": [
+        [
+          "id",
+          "Bytes"
+        ],
+        [
+          "owned_codex_listener",
+          {
+            "Option": {
+              "Container": "cagents::chat::continuity::OwnedCodexListener"
+            }
+          }
+        ],
+        [
+          "recovery_origin",
+          {
+            "Option": "Bytes"
+          }
+        ],
+        [
+          "predecessor",
+          {
+            "Option": "Bytes"
+          }
+        ],
+        [
+          "launch",
+          {
+            "Container": "cagents::model::LaunchRecipe"
+          }
+        ],
+        [
+          "transcript_path",
+          {
+            "Option": "Str"
+          }
+        ],
+        [
+          "resume_hint",
+          {
+            "Option": "Str"
+          }
+        ],
+        [
+          "continuity",
+          {
+            "Container": "cagents::model::TerminalContinuity"
+          }
+        ]
+      ]
+    },
+    "cagents::terminal::ipc::named::ChatOpenHistory": {
+      "Struct": [
+        [
+          "session",
+          {
+            "Container": "cagents::chat::Session"
+          }
+        ]
+      ]
+    },
+    "cagents::terminal::ipc::named::ChatOpenHistoryReply": {
+      "Struct": [
+        [
+          "session",
+          {
+            "Container": "cagents::chat::Session"
+          }
+        ],
+        [
+          "snapshot",
+          {
+            "Container": "cagents::chat::Snapshot"
+          }
+        ]
+      ]
+    }
+  }
+}
