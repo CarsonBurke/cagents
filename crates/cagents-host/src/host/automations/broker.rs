@@ -1417,7 +1417,7 @@ impl Handle {
         if let Err((error, problem)) =
             service::target_to_start(host, &automation.definition, &identity)
         {
-            // As in `launch`, one answering prompts stays on.
+            // As in `launch`, one answering prompts tries again later.
             let pause = (!automation.definition.when.answers_prompts()).then_some(problem);
             self.0
                 .registry
