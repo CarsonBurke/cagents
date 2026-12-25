@@ -303,6 +303,7 @@ impl Editor {
                 continue;
             };
             let absolute = opened.root.join(file);
+            let from = self.here();
             let owner = match self.file_owner(&absolute) {
                 Some(owner) => {
                     if focus {
@@ -320,6 +321,7 @@ impl Editor {
             };
             if let Some(line) = line {
                 tasks.push(self.go_to_line_when_open(owner, &absolute, line));
+                self.left(from);
             }
         }
         if focus {

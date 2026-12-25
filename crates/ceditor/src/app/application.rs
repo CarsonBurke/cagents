@@ -588,6 +588,7 @@ impl Application for Editor {
                         }
                     };
                     let path = opened.file.as_ref().map(|file| opened.root.join(file));
+                    let from = self.here();
                     let task = self.add(opened, epoch == self.selection_epoch);
                     if epoch != self.selection_epoch {
                         return task;
@@ -616,7 +617,17 @@ impl Application for Editor {
                                     Task::none()
                                 }
                             });
-                    Task::batch([task, navigation])
+                    // A heading's place is known only once the window has
+                    // scrolled to it, so whether the link went anywhere is
+                    // settled after that.
+                    let followed = from.map_or_else(Task::none, |from| {
+                        Task::done(cosmic::Action::App(Message::LinkFollowed(from)))
+                    });
+                    Task::batch([task, navigation.chain(followed)])
+                }
+                Message::LinkFollowed(from) => {
+                    self.left(Some(from));
+                    Task::none()
                 }
                 Message::Chosen(_, Ok(None)) => Task::none(),
                 Message::Chosen(_, Err(error)) | Message::Opened(_, Err(error)) => {
@@ -2464,6 +2475,7 @@ impl Application for Editor {
                         );
                         return Task::none();
                     }
+                    let from = self.here();
                     // From Preview or Diff, the jump shows the buffer first:
                     // the reader clicked to see the line.
                     let Some(shown) = self
@@ -2472,6 +2484,7 @@ impl Application for Editor {
                     else {
                         return Task::none();
                     };
+                    self.left(from);
                     self.reconcile_completion_intent(id);
                     repository_task(shown)
                 }

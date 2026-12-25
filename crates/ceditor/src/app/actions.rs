@@ -1384,7 +1384,9 @@ impl Editor {
             };
             if tab.owned_file.as_ref() == Some(&canonical) {
                 if let Some(line) = line {
+                    let from = self.here();
                     tasks.push(self.go_to_line_when_open(id, &canonical, line));
+                    self.left(from);
                 }
                 if pending.focus_editor && self.active == Some(id) {
                     tasks.push(self.focus_active_editor());
