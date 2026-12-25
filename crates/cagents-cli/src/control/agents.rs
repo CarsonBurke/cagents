@@ -3799,12 +3799,12 @@ fn provider_line(member: &Member) -> Option<&'static str> {
     }
 }
 
-/// Whether an account's standing is worth a line in a run's status: its
-/// allowance for this agent's models is past the warning mark (or its shorter
-/// limit is next to its end), used up, or needs a new sign-in, or its
-/// provider still refuses it. A special allowance running out does not warn
-/// an agent on the main models, and a reading that is merely old is still
-/// believed.
+/// Whether an account's standing is worth a line in a run's status: its main
+/// allowance for this agent's models is past the warning mark or used up, it
+/// needs a new sign-in, or its provider still refuses it beyond what its
+/// meters explain. Neither a special allowance nor a shorter limit alone warns
+/// an agent whose main week is healthy, and a reading that is merely old is
+/// still believed.
 fn account_needs_attention(
     account: &cagents::agent_execution::directory::SessionAccount,
     provider: Option<cagents::agent::Provider>,

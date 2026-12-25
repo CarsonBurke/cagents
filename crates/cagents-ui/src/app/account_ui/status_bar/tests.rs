@@ -467,12 +467,13 @@ fn the_popup_lists_the_low_accounts_first() {
     assert!(fine_row.contains("this chat"), "{fine_row}");
 }
 
-/// "Running low" includes an account whose main week is low or whose shorter
-/// limit is next to its end (or used up), and never because a special
-/// allowance ran out. The bar adds the shorter limit only while it warns,
-/// both with and without user-chosen preview rows.
+/// "Running low" and the status bar go by the week of the main models only
+/// (or signed out), never because a shorter limit is next to its end or used
+/// up, and never because a special allowance ran out. Where an account is in
+/// the bar anyway (because the reader chose rows for its provider or its main
+/// week is low), the shorter limit adds its warning words beside the week.
 #[test]
-fn running_low_and_the_bar_follow_main_week_and_critical_shorter_never_special_allowances() {
+fn running_low_and_the_bar_follow_main_week_only_never_shorter_or_special_allowances() {
     let mut app = app();
     let now = unix_seconds(NOW);
     let agy_win =
@@ -517,7 +518,6 @@ fn running_low_and_the_bar_follow_main_week_and_critical_shorter_never_special_a
     };
 
     // Account 1: 3p Weekly is 0% left, Gemini Weekly is 31% left, Gemini 5h is 20% left.
-    // Neither main week (> 75% used) nor 5h (> 90% used) warns.
     let tp_out = app
         .account_ui
         .add_managed_fixture(Provider::Antigravity, 11);
@@ -527,12 +527,57 @@ fn running_low_and_the_bar_follow_main_week_and_critical_shorter_never_special_a
         .account_ui
         .add_managed_fixture(Provider::Antigravity, 12);
     set_agy(&mut app, &low_5h, 0.46, 0.94, 0.10);
+    // Account 3: Claude account with 62% week left and Session 0% out (Limited).
+    let session_out = app.account_ui.add_managed_fixture(Provider::Claude, 13);
+    {
+        let mut snapshot = UsageSnapshot::state(UsageStatus::Limited, "", NOW);
+        snapshot.detail = None;
+        snapshot.windows = vec![
+            UsageWindow {
+                key: "session".into(),
+                kind: account::WindowKind::Session,
+                label: "Session".into(),
+                used: 1.0,
+                resets_at: Some(now + 90 * 60),
+                span_secs: Some(H5),
+                binding: true,
+            },
+            UsageWindow {
+                key: "weekly".into(),
+                kind: account::WindowKind::Weekly,
+                label: "Weekly".into(),
+                used: 0.38,
+                resets_at: Some(now + 5 * 86_400),
+                span_secs: Some(W7),
+                binding: false,
+            },
+        ];
+        app.account_ui
+            .account_mut(&session_out)
+            .unwrap()
+            .usage_for_test()
+            .snapshot = Some(snapshot);
+    }
+    chat_on(&mut app, &session_out);
     chat_on(&mut app, &tp_out);
     chat_on(&mut app, &low_5h);
 
-    // Only account 2 is in "Running low"; account 1's exhausted 3p pool does
-    // not put it there.
-    assert_eq!(named(&app), (Some(low_5h.clone()), Vec::new()));
+    // None of the three belongs in "Running low" or the status bar: every one
+    // has a healthy main week, even though 3p is spent, 5-hour is at 6%, and
+    // Claude's session is out.
+    assert_eq!(named(&app), (None, Vec::new()));
+    assert!(app.low_accounts_in_use().is_empty());
+
+    // Used-up 5-hour with 54% week left still does not put the account in
+    // "Running low" or the bar on its own.
+    set_agy(&mut app, &low_5h, 0.46, 1.0, 0.10);
+    assert_eq!(named(&app), (None, Vec::new()));
+    assert!(app.low_accounts_in_use().is_empty());
+
+    // Where the segment is drawn anyway, the ring stays at 54% in Current
+    // color, and 5-hour colours its own words ("out until …" in destructive
+    // ink, or "6% left · 55m" in warning ink).
+    set_agy(&mut app, &low_5h, 0.46, 0.94, 0.10);
     let seg = app.segment(app.account_ui.account(&low_5h).unwrap(), false, NOW);
     assert_eq!(seg.figures.len(), 2);
     assert_eq!(seg.figures[0].text, "54% left");
@@ -547,12 +592,14 @@ fn running_low_and_the_bar_follow_main_week_and_critical_shorter_never_special_a
     assert_eq!(calm_seg.figures.len(), 1);
     assert_eq!(calm_seg.figures[0].text, "31% left");
 
-    // With checkboxes choosing Weekly, the bar shows Weekly plus the warning
-    // shorter limit (and does not duplicate it when 5-hour itself is checked).
+    // With checkboxes choosing Weekly, the front chat's account appears in
+    // the bar with Weekly plus the warning shorter limit (and does not
+    // duplicate it when 5-hour itself is checked).
     app.settings.usage_preview_rows.insert(
         Provider::Antigravity.executable().to_owned(),
         vec!["window:agy:Gemini Models:gemini-weekly".into()],
     );
+    assert_eq!(named(&app), (Some(low_5h.clone()), Vec::new()));
     let chosen_seg = app.segment(app.account_ui.account(&low_5h).unwrap(), true, NOW);
     assert_eq!(chosen_seg.figures.len(), 2);
     assert_eq!(chosen_seg.figures[0].text, "Weekly: 54% left");
@@ -570,6 +617,23 @@ fn running_low_and_the_bar_follow_main_week_and_critical_shorter_never_special_a
     assert_eq!(both_chosen.figures.len(), 2);
     assert_eq!(both_chosen.figures[0].text, "Weekly: 54% left");
     assert_eq!(both_chosen.figures[1].text, "5-hour: 6% left");
+
+    // An account whose main week actually runs low DOES enter "Running low"
+    // and the status bar.
+    app.settings.usage_preview_rows.clear();
+    let low_week = app
+        .account_ui
+        .add_managed_fixture(Provider::Antigravity, 14);
+    set_agy(&mut app, &low_week, 0.88, 0.20, 0.10);
+    chat_on(&mut app, &low_week);
+    assert_eq!(named(&app), (Some(low_week.clone()), Vec::new()));
+    assert_eq!(
+        app.low_accounts_in_use()
+            .into_iter()
+            .map(|account| account.id.clone())
+            .collect::<Vec<_>>(),
+        vec![low_week]
+    );
 
     // Used-up 5-hour with 54% week left: ring stays at 54% in Current color,
     // and 5-hour says "out until …" in destructive ink.

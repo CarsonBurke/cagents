@@ -381,33 +381,15 @@ fn order(state: &State, sort: Sort, left: &AccountState, right: &AccountState) -
     };
     // What its summaries lead with is left; an account whose windows have
     // all refilled since its check reads as unused, as they show it.
+    // The shorter limit never moves an account in this order.
     let headroom = |account: &AccountState| {
-        figure(
-            account
-                .headline(state.now_ms)
-                .map(|window| f64::from(window.left()))
-                .or_else(|| account.refilled(state.now_ms).then_some(1.0)),
-        )
+        account
+            .headline(state.now_ms)
+            .map(|window| f64::from(window.left()))
+            .or_else(|| account.refilled(state.now_ms).then_some(1.0))
     };
-    // An account that is currently stopped by a limit (such as an exhausted
-    // session) sorts behind accounts that can take work right now under "Most
-    // left first", even when its weekly allowance has more left.
-    let blocked =
-        |account: &AccountState| {
-            account.usage().snapshot.as_ref().is_some_and(|snapshot| {
-                snapshot.summary_status(state.now_ms) == UsageStatus::Limited
-            })
-        };
     match sort {
-        Sort::Headroom => match (headroom(left), headroom(right)) {
-            (Some(_), None) => Ordering::Less,
-            (None, Some(_)) => Ordering::Greater,
-            (None, None) => by_name(),
-            (Some(l), Some(r)) => blocked(left)
-                .cmp(&blocked(right))
-                .then_with(|| r.total_cmp(&l))
-                .then_with(by_name),
-        },
+        Sort::Headroom => last(headroom(left), headroom(right), true).then_with(by_name),
         Sort::Reset => last(
             left.headline(state.now_ms)
                 .and_then(|window| window.resets_at)

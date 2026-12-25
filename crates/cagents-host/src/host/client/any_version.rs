@@ -378,9 +378,23 @@ fn work(host: &SharedHost) -> Work {
     }
 }
 
+/// Checks whether the version in `to` can begin taking over right now without
+/// starting the replacement or recording an attempt.
+pub(in crate::host) fn can_update(host: &SharedHost, to: Option<&Path>) -> Result<(), Refused> {
+    preflight_update(host, to).map(drop)
+}
+
 /// Has the version in the folder `to` take this one's place. This one serves
 /// until that one is ready, and [`status`] says so if it never is.
 pub(in crate::host) fn update(host: &SharedHost, to: Option<&Path>) -> Result<(), Refused> {
+    let program = preflight_update(host, to)?;
+    host.services()
+        .supervisor()
+        .replace(program)
+        .map_err(cant_replace)
+}
+
+fn preflight_update(host: &SharedHost, to: Option<&Path>) -> Result<PathBuf, Refused> {
     let cant = |why: &str, retry| Refused {
         why: why.into(),
         retry,
@@ -414,14 +428,23 @@ pub(in crate::host) fn update(host: &SharedHost, to: Option<&Path>) -> Result<()
     }
     host.services()
         .supervisor()
-        .replace(program)
-        .map_err(|error| match error {
-            CantReplace::Unsupervised => cant(
-                "The background service can't be replaced while it runs",
-                false,
-            ),
-            CantReplace::Underway => underway("Another version is taking over just now"),
-        })
+        .can_replace(&program)
+        .map_err(cant_replace)?;
+    Ok(program)
+}
+
+fn cant_replace(error: CantReplace) -> Refused {
+    match error {
+        CantReplace::Unsupervised => Refused {
+            why: "The background service can't be replaced while it runs".into(),
+            retry: false,
+            reason: None,
+        },
+        CantReplace::Underway => Refused {
+            retry: true,
+            ..Refused::because(Refused::UPDATE, "Another version is taking over just now")
+        },
+    }
 }
 
 /// Whether the version that `program` belongs to answers the windows of this

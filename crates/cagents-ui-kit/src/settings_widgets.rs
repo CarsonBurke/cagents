@@ -343,6 +343,18 @@ impl<'a, Message: Clone + 'a> Group<'a, Message> {
     }
 
     pub fn view(self, category: &str, query: &str) -> Option<Element<'a, Message>> {
+        self.view_matching(category, query, false)
+    }
+
+    /// Like [`Self::view`], but when `include_all` is true keeps every setting
+    /// in the group (for example when `query` matched the category name) while
+    /// still rendering search breadcrumbs and match highlights for `query`.
+    pub fn view_matching(
+        self,
+        category: &str,
+        query: &str,
+        include_all: bool,
+    ) -> Option<Element<'a, Message>> {
         use design::rhythm;
         let breadcrumb = self.breadcrumb(category);
         let context = format!(
@@ -352,7 +364,7 @@ impl<'a, Message: Clone + 'a> Group<'a, Message> {
         let settings: Vec<_> = self
             .settings
             .into_iter()
-            .filter(|setting| setting.matches(&context, query))
+            .filter(|setting| include_all || setting.matches(&context, query))
             .map(|setting| {
                 // A lone line is as tall whether a switch or a button ends
                 // it, so the rows of a card keep one rhythm.
@@ -856,5 +868,40 @@ mod tests {
                 .view("Editor", "editor terminal")
                 .is_none()
         );
+    }
+
+    #[test]
+    fn view_matching_keeps_breadcrumb_heading_when_category_matches_query() {
+        use iced::advanced::{layout, widget::Tree};
+
+        let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+        let make = || {
+            let row = toggle("Wrap long lines", "", true, |_| ());
+            let mut group = group("", "", vec![row]);
+            let _ = group.untitled();
+            group
+        };
+        // Without a query an untitled group renders only its card (1 child).
+        let mut plain = make().view("Appearance", "").expect("plain group");
+        let mut plain_tree = Tree::new(&plain);
+        let plain_node = plain.as_widget_mut().layout(
+            &mut plain_tree,
+            &renderer,
+            &layout::Limits::new(iced::Size::ZERO, iced::Size::new(600.0, 600.0)),
+        );
+        assert_eq!(plain_node.children().len(), 1);
+
+        // Under a category-name search, `view_matching(..., true)` preserves
+        // the breadcrumb heading above the card (2 children) while keeping all rows.
+        let mut matched = make()
+            .view_matching("Appearance", "appearance", true)
+            .expect("category match keeps group");
+        let mut matched_tree = Tree::new(&matched);
+        let matched_node = matched.as_widget_mut().layout(
+            &mut matched_tree,
+            &renderer,
+            &layout::Limits::new(iced::Size::ZERO, iced::Size::new(600.0, 600.0)),
+        );
+        assert_eq!(matched_node.children().len(), 2);
     }
 }

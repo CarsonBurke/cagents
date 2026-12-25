@@ -113,7 +113,8 @@ esac
 METADATA = r"""#!/bin/bash
 echo "release-metadata $*" >> "$FIXTURE/calls.log"
 [[ ! -e $FIXTURE/bundle-mismatch ]] || exit 1
-sha256sum < "$3/release-metadata.json" | cut -d' ' -f1
+dist=$3; [[ $1 != check-listed ]] || dist=${3%/*}
+sha256sum < "$dist/release-metadata.json" | cut -d' ' -f1
 """
 
 
@@ -513,10 +514,51 @@ class ReleaseWorkflow(unittest.TestCase):
         self.assertLess(sign.index("scripts/release-metadata assemble"), sign.index("RELEASE_SIGNING_KEY:"))
         self.assertIn("path: ${{ runner.temp }}/dist", sign.split("- name: Keep the signed bundle", 1)[1])
         self.assertIn("artifact-ids: ${{ needs.sign.outputs.artifact_id }}", publish)
-        self.assertEqual(publish.count("uses: actions/download-artifact@"), 1)
         self.assertIn("metadata_sha256: ${{ steps.sign.outputs.metadata_sha256 }}", sign)
-        self.assertIn("METADATA_SHA256: ${{ needs.sign.outputs.metadata_sha256 }}", publish)
-        self.assertIn('--expect-metadata "$METADATA_SHA256"', publish)
+        self.assertEqual(publish.count('--expect-metadata "$METADATA_SHA256"'), 2)
+        self.assertEqual(publish.count("METADATA_SHA256: ${{ needs.sign.outputs.metadata_sha256 }}"), 2)
+
+    def test_a_tag_publishes_the_complete_bundle_its_qualification_made(self):
+        release_jobs = jobs()
+        admit, files, sign, publish = (release_jobs[name] for name in ("admit", "files", "sign", "publish"))
+
+        def step(job, name):
+            return job.split(f"      - name: {name}\n", 1)[1].split("\n      - ", 1)[0]
+        # Only a finished qualification on main makes one, of the files it made and checked.
+        join = step(files, "Join both platforms' files into the complete bundle")
+        self.assertIn("github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'", join)
+        self.assertLess(files.index("scripts/release-files check"), files.index("scripts/release-metadata assemble"))
+        for name, artifact in (("Keep the complete bundle for the commit's release", "qualified-release-"),
+                               ("Keep its metadata by itself", "qualified-release-metadata-")):
+            self.assertIn("if: steps.complete.outcome == 'success'", step(files, name))
+            self.assertIn(f"name: {artifact}${{{{ github.run_attempt }}}}\n", step(files, name))
+            # Failing to keep it leaves the commit qualified: its tag then takes the other way.
+            self.assertIn("continue-on-error: true", step(files, name))
+        # Whatever goes wrong while looking for it leaves the tag to the other way.
+        for name in ("Check for a complete bundle of both", "Take the metadata of the complete bundle",
+                     "Refresh the release notes in the metadata", "Keep the metadata for signing"):
+            self.assertIn("continue-on-error: true", step(admit, name))
+        self.assertIn("if: steps.admit.outputs.sign == 'true'", step(admit, "Check for a complete bundle of both"))
+        self.assertIn("if: steps.renote.outcome == 'success'", step(admit, "Keep the metadata for signing"))
+        self.assertIn("metadata: ${{ steps.metadata.outputs.artifact-id }}", admit)
+        self.assertNotIn("secrets.", admit)
+        for name in ("build-linux-shard", "build", "build-macos-shard", "build-macos", "build-macos-fallback", "files"):
+            condition = release_jobs[name].split("    if: >-\n", 1)[1].split("    runs-on:", 1)[0]
+            self.assertIn("needs.admit.outputs.sign == 'true' && needs.admit.outputs.metadata == ''", condition, name)
+        # Each step that fetches something belongs to one of the two ways.
+        whole, made = "if: needs.admit.outputs.metadata != ''\n", "if: needs.admit.outputs.metadata == ''\n"
+        for job, count in ((sign, (1, 3)), (publish, (2, 1))):
+            downloads = [part for part in job.split("\n      - ") if "uses: actions/download-artifact@" in part]
+            self.assertEqual((sum(whole in part for part in downloads), sum(made in part for part in downloads)), count)
+        signing = step(sign, "Sign the metadata") if "      - name: Sign the metadata\n" in sign else sign
+        self.assertIn("LISTED: ${{ needs.admit.outputs.metadata != '' && 'listed' || '' }}", signing)
+        taken = step(publish, "Take the complete bundle, which the qualification installed and ran")
+        self.assertIn("run-id: ${{ needs.admit.outputs.complete_run }}", taken)
+        self.assertIn("artifact-ids: ${{ needs.admit.outputs.complete }}", taken)
+        draft = step(publish, "Verify the complete bundle against what was signed, then upload it as a draft")
+        self.assertIn(whole, draft)
+        self.assertIn("--draft --smoke-tested", draft)
+        self.assertEqual(publish.count("--smoke-tested"), 1)
 
 
 class ReleaseActions(unittest.TestCase):
@@ -1032,7 +1074,24 @@ class ReleaseActions(unittest.TestCase):
         self.assertIn("/runs/27/artifacts -f name=qualified-macos-2", self.log_gh())
         bad = self.find_bundle(sha, "windows")
         self.assertNotEqual(bad.returncode, 0)
-        self.assertIn("must be linux or macos", bad.stderr)
+        self.assertIn("must be linux, macos or release", bad.stderr)
+
+    def test_the_complete_bundle_is_found_with_its_metadata_from_the_attempt_that_made_it(self):
+        sha = self.git("rev-parse", "HEAD")
+        self.write_prepared_runs(self.write_qualified_run(sha, 27, attempt=2, platforms=("linux", "macos", "files")))
+        whole = [self.prepared_artifact(sha, 27, 300 + attempt, attempt, "release") for attempt in (1, 2)]
+        metadata = [self.prepared_artifact(sha, 27, 400 + attempt, attempt, "release-metadata") for attempt in (1, 2)]
+        self.write_prepared_artifacts(27, *whole, *metadata)
+        result = self.find_bundle(sha, "release")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.outputs(), {"run_id": "27", "artifact_id": "302", "metadata_artifact_id": "402"})
+        # One without the other, or of another attempt, is no complete bundle.
+        for artifacts in ((whole[1],), (metadata[1],), (whole[1], metadata[0]), (whole[1], metadata[1] | {"expired": True})):
+            with self.subTest(artifacts=[artifact["name"] for artifact in artifacts]):
+                self.write_prepared_artifacts(27, *artifacts)
+                result = self.find_bundle(sha, "release")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(self.outputs(), {})
 
     def test_a_linux_qualification_counts_whatever_became_of_the_macos_job(self):
         sha = self.git("rev-parse", "HEAD")
@@ -1852,6 +1911,19 @@ class ReleaseActions(unittest.TestCase):
         self.assertIn(f"--version 0.2.5 --source-commit {'a' * 40}", (self.root / "calls.log").read_text())
         self.assertIn("signed already", self.run_actions("sign", str(dist), "0.2.5", "a" * 40,
                                                          env={"RELEASE_SIGNING_KEY": key}).stderr)
+
+    def test_sign_signs_the_metadata_of_a_complete_bundle_that_is_elsewhere(self):
+        dist = self.root / "listed"
+        dist.mkdir()
+        (dist / "release-metadata.json").write_text("{}\n")
+        key = (self.root / "keys/actions").read_text()
+        result = self.run_actions("sign", str(dist), "0.2.5", "a" * 40, "listed", env={"RELEASE_SIGNING_KEY": key})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue((dist / "release-metadata.json.sig").is_file())
+        self.assertIn(f"release-metadata check-listed --metadata {dist}/release-metadata.json --version 0.2.5"
+                      f" --source-commit {'a' * 40}\n", (self.root / "calls.log").read_text())
+        self.assertIn("not anything", self.run_actions("sign", str(dist), "0.2.5", "a" * 40, "anything",
+                                                       env={"RELEASE_SIGNING_KEY": key}).stderr)
 
     def test_sign_refuses_a_bundle_that_does_not_match_or_a_key_that_is_not_the_public_one(self):
         dist = self.root / "dist"

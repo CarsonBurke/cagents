@@ -16843,6 +16843,60 @@ fn busy_composer_escape_dismisses_actions_before_interrupting() {
 }
 
 #[test]
+fn busy_composer_escape_closes_find_before_interrupting() {
+    use iced::advanced::{Layout, Shell, clipboard};
+
+    let renderer = crate::app::tests::headless_renderer();
+    let viewport = iced::Rectangle::with_size(iced::Size::new(620.0, 720.0));
+    let (mut runtime, _handle) = frame_cost::live_runtime(&[]);
+    let snapshot = Arc::make_mut(&mut runtime.snapshot);
+    snapshot.ready = true;
+    snapshot.busy = true;
+    runtime.find = Some("needle".into());
+    let target = runtime.target;
+    let mut element = view_at(&runtime, viewport.width);
+    let (mut tree, node) = laid_out(&mut element, &renderer, viewport.size());
+    operated(
+        &mut element,
+        &mut tree,
+        &node,
+        &renderer,
+        iced::advanced::widget::operation::focusable::focus::<()>(card_control_id(
+            target.card,
+            "chat-composer",
+        )),
+    );
+    let escape = iced::Event::Keyboard(coded_key(
+        keyboard::key::Named::Escape,
+        keyboard::key::Code::Escape,
+    ));
+    let mut messages = Vec::new();
+    element.as_widget_mut().update(
+        &mut tree,
+        &escape,
+        Layout::new(&node),
+        iced::mouse::Cursor::Unavailable,
+        &renderer,
+        &mut clipboard::Null,
+        &mut Shell::new(&mut messages),
+        &viewport,
+    );
+    assert!(
+        messages.iter().any(|message| matches!(
+            message,
+            Message::ChatUi(Action::CloseFind(actual)) if *actual == target
+        )),
+        "Escape from the composer closes Find first: {messages:?}"
+    );
+    assert!(
+        !messages
+            .iter()
+            .any(|message| matches!(message, Message::ChatUi(Action::Interrupt(..)))),
+        "Escape must not interrupt the running turn while Find is open"
+    );
+}
+
+#[test]
 fn switching_review_and_fork_popover_keeps_the_composer_visible_at_600px() {
     use iced::advanced::Layout;
     let (mut live, _handle) = frame_cost::live_runtime(&[]);

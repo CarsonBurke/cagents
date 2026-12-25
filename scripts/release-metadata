@@ -59,6 +59,7 @@ import string
 import subprocess
 import sys
 import tempfile
+import textwrap
 from pathlib import Path
 
 SCHEMA = 2
@@ -241,24 +242,31 @@ def check_manifest(directory: Path, name: str, members: set[str], assets: dict) 
     require_inventory(seen, members, name)
 
 
-def check_actions_assets(directory: Path, metadata: dict, profile: str) -> None:
-    version, assets = metadata["version"], metadata["assets"]
+def actions_manifests(version: str, profile: str) -> dict[str, set[str]]:
+    """The checksum files of a bundle Actions builds, with what each names."""
     editor = {f"ceditor-{version}-{TARGET}.tar.gz"}
     linux = {f"cagents-{version}-{TARGET}.tar.gz", f"cagents_{version}_amd64.deb",
              f"cagents-{version}-sizes.txt", "install.sh",
              *editor, "SHA256SUMS-ceditor", *appimage_names(version)}
     manifests = {"SHA256SUMS": linux, "SHA256SUMS-ceditor": editor}
-    expected = linux | {"SHA256SUMS"}
     if profile == "desktop":
-        macos = macos_checksum_members(version)
-        expected |= macos | {DARWIN_CHECKSUMS} | desktop_file_lists(version)
-        manifests[DARWIN_CHECKSUMS] = macos
-    require_inventory(set(assets), expected, f"the Actions {profile} bundle")
+        manifests[DARWIN_CHECKSUMS] = macos_checksum_members(version)
+    return manifests
+
+
+def actions_assets(version: str, profile: str) -> set[str]:
+    manifests = actions_manifests(version, profile)
+    return set(manifests).union(*manifests.values(), desktop_file_lists(version) if profile == "desktop" else ())
+
+
+def check_actions_assets(directory: Path, metadata: dict, profile: str) -> None:
+    version, assets = metadata["version"], metadata["assets"]
+    require_inventory(set(assets), actions_assets(version, profile), f"the Actions {profile} bundle")
     if profile == "desktop":
         dmg, alias = dmg_names(version)
         if assets[dmg] != assets[alias]:
             raise Refused(f"{alias} differs from {dmg}")
-    for name, members in manifests.items():
+    for name, members in actions_manifests(version, profile).items():
         check_manifest(directory, name, members, assets)
 
 
@@ -281,7 +289,8 @@ def check_android(directory: Path, version: str, assets: dict):
         raise Refused(f"{checksums} does not match the two APKs")
 
 
-def build(directory: Path, version: str, source_commit: str, protocol: int, notes: str) -> dict:
+def compose(version: str, source_commit: str, protocol: int, notes: str, assets: dict) -> dict:
+    """The metadata of a release of ASSETS, each described by its size and digest."""
     if version_key(version) is None:
         raise Refused("version must be a stable semantic version without a leading v")
     if not isinstance(source_commit, str) or not COMMIT.fullmatch(source_commit):
@@ -290,8 +299,7 @@ def build(directory: Path, version: str, source_commit: str, protocol: int, note
         raise Refused("protocol must be a daemon protocol number")
     if len(notes.encode()) > NOTES_LIMIT:
         raise Refused(f"release notes exceed {NOTES_LIMIT} bytes")
-    files = payloads(directory)
-    names = {path.name for path in files}
+    names = set(assets)
     targets = []
     linux = linux_target(version, names)
     if linux is not None:
@@ -308,8 +316,6 @@ def build(directory: Path, version: str, source_commit: str, protocol: int, note
     image_names = {appimage, appimage_alias}
     if names & image_names and not image_names <= names:
         raise Refused(f"a Linux AppImage release needs {appimage} and {appimage_alias}")
-    assets = describe_files(files)
-    check_android(directory, version, assets)
     if appimage in assets and assets[appimage] != assets[appimage_alias]:
         raise Refused(f"{appimage_alias} differs from the versioned AppImage {appimage}")
     return {
@@ -322,6 +328,13 @@ def build(directory: Path, version: str, source_commit: str, protocol: int, note
         "assets": assets,
         "targets": targets,
     }
+
+
+def build(directory: Path, version: str, source_commit: str, protocol: int, notes: str) -> dict:
+    assets = describe_files(payloads(directory))
+    metadata = compose(version, source_commit, protocol, notes, assets)
+    check_android(directory, version, assets)
+    return metadata
 
 
 def encode(metadata: dict) -> bytes:
@@ -349,11 +362,10 @@ def unique_json_object(fields: list[tuple[str, object]]) -> dict[str, object]:
     return result
 
 
-def verified_bundle(directory: Path, version: str | None, source_commit: str | None,
-                    required_assets: str | None) -> tuple[dict, str]:
-    path = directory / METADATA
+def read_document(path: Path, version: str | None, source_commit: str | None) -> tuple[dict, bytes]:
+    """The metadata in PATH, whose files are not compared with it."""
     if path.is_symlink() or not path.is_file():
-        raise Refused(f"{directory} has no regular {METADATA}")
+        raise Refused(f"{path.parent} has no regular {path.name}")
     raw = read_metadata_bytes(path)
     try:
         metadata = json.loads(raw.decode("utf-8"), object_pairs_hook=unique_json_object)
@@ -370,6 +382,41 @@ def verified_bundle(directory: Path, version: str | None, source_commit: str | N
     if (not isinstance(notes, str) or isinstance(protocol, bool) or not isinstance(protocol, int)
             or not isinstance(metadata.get("assets"), dict)):
         raise Refused(f"{METADATA} lacks its notes, protocol or assets")
+    return metadata, raw
+
+
+def listed_bundle(path: Path, version: str, source_commit: str) -> tuple[dict, str]:
+    """The metadata in PATH of a complete desktop bundle that is somewhere else:
+    exactly what `build` makes of files with these sizes and digests. Whoever
+    publishes the bundle compares every file with them."""
+    metadata, raw = read_document(path, version, source_commit)
+    assets = metadata["assets"]
+    require_inventory(set(assets), actions_assets(version, "desktop"), "the Actions desktop bundle")
+    for name, asset in assets.items():
+        if (not isinstance(asset, dict) or set(asset) != {"size", "sha256"} or type(asset["size"]) is not int
+                or asset["size"] <= 0 or not re.fullmatch(r"[0-9a-f]{64}", str(asset["sha256"]))):
+            raise Refused(f"{path} lists {name} without its size or digest")
+    dmg, alias = dmg_names(version)
+    if assets[dmg] != assets[alias]:
+        raise Refused(f"{alias} differs from {dmg}")
+    if encode(compose(version, source_commit, metadata["protocol"], metadata["notes"], assets)) != raw:
+        raise Refused(f"{path} is not the metadata of the files it lists")
+    return metadata, hashlib.sha256(raw).hexdigest()
+
+
+def renote(path: Path, version: str, source_commit: str, text: str) -> str:
+    """Replace only the notes in the metadata of a complete bundle."""
+    metadata, _ = listed_bundle(path, version, source_commit)
+    raw = encode(compose(version, source_commit, metadata["protocol"], text, metadata["assets"]))
+    require_metadata_size(raw, path)
+    path.write_bytes(raw)
+    return hashlib.sha256(raw).hexdigest()
+
+
+def verified_bundle(directory: Path, version: str | None, source_commit: str | None,
+                    required_assets: str | None) -> tuple[dict, str]:
+    metadata, raw = read_document(directory / METADATA, version, source_commit)
+    protocol, notes = metadata["protocol"], metadata["notes"]
     expected = build(directory, metadata.get("version", ""), metadata.get("source_commit", ""), protocol, notes)
     # JSON preserves the type distinctions that Python equality collapses.
     if encode(metadata) != encode(expected):
@@ -461,14 +508,70 @@ UNSHIPPED = re.compile(
     r"|(^|/)tests(/|\.rs$)|_tests?\.rs$")
 # Tags pushed for a release that was never published. The release tag ruleset
 # forbids deleting or moving them, so notes for the next release must not start
-# there. v0.2.5's Linux build ran Ghostty code compiled for the build host's CPU
-# and crashed with SIGILL on the draft job's runner.
-ABANDONED_TAGS = frozenset({"v0.2.5", "v0.2.7", "v0.2.10", "v0.2.11", "v0.2.13", "v0.2.14", "v0.2.16", "v0.2.17"})
+# there; nor at a prerelease nobody was offered. `abandon` adds one, with its reason.
+ABANDONED_TAGS = frozenset({
+    # Its Linux build ran Ghostty code compiled for the build host's CPU and
+    # crashed with SIGILL on CPUs that lack its instructions.
+    "v0.2.5",
+    # hdiutil sized its Apple Silicon disk image too small for the payload.
+    "v0.2.7",
+    # Apple's linker on the macOS runner image of December 7 could not link its
+    # daemon, which referenced the address of an initializer entry that linker gives none.
+    "v0.2.10",
+    # Its source retired protocol 283, which 0.2.9 serves, so 0.2.9 could not
+    # have updated to it live.
+    "v0.2.11",
+    # Its source retired protocol 304, which 0.2.12 serves, so 0.2.12 could not
+    # have updated to it live.
+    "v0.2.13",
+    # Updating a 0.2.12 install with the Permission reviewer on failed its
+    # recovery check: the update closed the reviewer's chat it still expected.
+    "v0.2.14",
+    # scripts/release-actions used an associative array, which macOS's Bash 3.2 lacks.
+    "v0.2.16",
+    # packaging/macos/smoke expected the message of a refused second update in its old words.
+    "v0.2.17",
+})
 # The curated summaries, read from the released source itself: its metadata is
 # signed before main could be consulted.
 RELEASES_PATH = "website/releases.json"
 # Between a curated summary and the commit notes, as in the release body.
 EVERY_CHANGE = "## Every change"
+
+
+def abandon(repository: Path, version: str, following: str, reason: str) -> None:
+    """List VERSION's tag as abandoned for REASON in REPOSITORY, and give its
+    curated summary to the version FOLLOWING it. If that has one, its headline
+    stays, and its lists are filled up from the other's."""
+    tag, next_tag = f"v{version}", f"v{following}"
+    if version_key(version) is None or version_key(following) is None or version_key(following) <= version_key(version):
+        raise Refused(f"{following} does not follow {version}")
+    if not reason.strip() or "\n" in reason or not reason.isprintable():
+        raise Refused("the reason must be one line of text")
+    script = repository / "scripts/release-metadata"
+    source = script.read_text(encoding="utf-8")
+    listed = re.search(r"^ABANDONED_TAGS = frozenset\(\{\n(.*?)^\}\)$", source, re.MULTILINE | re.DOTALL)
+    if listed is None:
+        raise Refused(f"{script} has no list of abandoned tags")
+    if f'"{tag}"' not in listed[1]:
+        comment = textwrap.fill(reason.strip(), 96, initial_indent="    # ", subsequent_indent="    # ")
+        script.write_text(f'{source[:listed.end(1)]}{comment}\n    "{tag}",\n{source[listed.end(1):]}', encoding="utf-8")
+    path = repository / RELEASES_PATH
+    if not path.exists():
+        return
+    releases = json.loads(path.read_text(encoding="utf-8"))
+    given_up = next((entry for entry in releases if entry["tag"] == tag), None)
+    if given_up is None:
+        return
+    successor = next((entry for entry in releases if entry["tag"] == next_tag), None)
+    if successor is None:
+        given_up["tag"] = next_tag
+    else:
+        for name, _, _, most in SUMMARY_LISTS:
+            if lines := [*successor.get(name, []), *given_up.get(name, [])]:
+                successor[name] = lines[:most]
+        releases.remove(given_up)
+    path.write_text(json.dumps(releases, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
 
 def previous_release(repository: Path, version: str, advertised_tags: str | None) -> str | None:
@@ -808,6 +911,13 @@ def main() -> int:
     check_parser.add_argument("--version")
     check_parser.add_argument("--source-commit")
     check_parser.add_argument("--require-assets", choices=("linux", "desktop"))
+    for command in ("check-listed", "renote"):
+        listed_parser = commands.add_parser(command)
+        listed_parser.add_argument("--metadata", type=Path, required=True)
+        listed_parser.add_argument("--version", required=True)
+        listed_parser.add_argument("--source-commit", required=True)
+        if command == "renote":
+            listed_parser.add_argument("--notes", type=Path, required=True)
     assemble_parser = commands.add_parser("assemble")
     assemble_parser.add_argument("--linux", type=Path, required=True)
     assemble_parser.add_argument("--macos", type=Path, required=True)
@@ -828,6 +938,11 @@ def main() -> int:
     commit_notes_parser = commands.add_parser("commit-notes")
     commit_notes_parser.add_argument("--metadata", type=Path, required=True)
     commit_notes_parser.add_argument("--version", required=True)
+    abandon_parser = commands.add_parser("abandon")
+    abandon_parser.add_argument("--repository", type=Path, required=True)
+    abandon_parser.add_argument("--version", required=True)
+    abandon_parser.add_argument("--next", dest="following", required=True)
+    abandon_parser.add_argument("--reason", required=True)
     feed_parser = commands.add_parser("feed")
     feed_parser.add_argument("--dir", type=Path, required=True)
     feed_parser.add_argument("--feed", type=Path, required=True)
@@ -849,6 +964,11 @@ def main() -> int:
             _, metadata_hash = check(arguments.dir, arguments.version, arguments.source_commit,
                                      arguments.require_assets)
             print(metadata_hash)
+        elif arguments.command == "check-listed":
+            print(listed_bundle(arguments.metadata, arguments.version, arguments.source_commit)[1])
+        elif arguments.command == "renote":
+            print(renote(arguments.metadata, arguments.version, arguments.source_commit,
+                         arguments.notes.read_text(encoding="utf-8")))
         elif arguments.command == "assemble":
             print(assemble(arguments.linux, arguments.macos, arguments.files, arguments.output,
                            arguments.version, arguments.source_commit))
@@ -862,6 +982,8 @@ def main() -> int:
             sys.stdout.write(notes(arguments.repository, start, arguments.to, arguments.version))
         elif arguments.command == "summary":
             sys.stdout.write(summary(arguments.releases, arguments.version))
+        elif arguments.command == "abandon":
+            abandon(arguments.repository, arguments.version, arguments.following, arguments.reason)
         elif arguments.command == "commit-notes":
             if version_key(arguments.version) is None:
                 raise Refused("version must be a stable semantic version")
