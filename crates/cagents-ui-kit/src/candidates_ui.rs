@@ -661,8 +661,6 @@ pub struct State {
     cursor: Option<Cursor>,
     /// The work picked to act on together.
     selection: Selection,
-    /// The work that was picked until the deletion of its worktree began.
-    let_go_to_delete: HashSet<CardRef>,
     /// Whether the daemon is dismissing what was selected; more waits.
     dismissing: bool,
     /// The keyboard's modifiers as a row is clicked, which the application
@@ -878,31 +876,18 @@ impl State {
     }
 
     /// Takes which worktrees are being deleted or couldn't be, by path. Work
-    /// whose worktree goes is no longer among what is selected, and is again
-    /// if that fails.
+    /// whose worktree goes is no longer among what is selected. It isn't again
+    /// if that fails, as the person may have selected something else by then:
+    /// its row says why.
     pub fn set_deletions(&mut self, deletions: HashMap<PathBuf, RowDeletion>) {
         self.deletions = deletions;
-        let mut going = Vec::new();
-        let mut refused = Vec::new();
-        for row in &self.rows {
-            let card = &row.card;
-            match self.deletion(row) {
-                Some(RowDeletion::Deleting)
-                    if self.selection.contains(card) || self.let_go_to_delete.contains(card) =>
-                {
-                    going.push(card.clone());
-                }
-                Some(RowDeletion::Failed { .. }) if self.let_go_to_delete.contains(card) => {
-                    refused.push(card.clone());
-                }
-                _ => {}
-            }
-        }
+        let going: Vec<_> = self
+            .rows
+            .iter()
+            .filter(|row| self.selection.contains(&row.card) && self.deletes_worktree(row))
+            .map(|row| row.card.clone())
+            .collect();
         self.let_go(&going);
-        self.let_go_to_delete = going.into_iter().collect();
-        for card in refused {
-            self.selection.restore(card);
-        }
     }
 
     /// What became of deleting the worktree of `row`'s work.

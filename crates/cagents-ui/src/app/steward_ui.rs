@@ -366,7 +366,7 @@ fn mark_worktree(
             .ok_or("The background service has no steward queue. Update cagents there first.")?;
         return Ok((queue, item));
     }
-    Err("Work doesn’t list this worktree.".to_owned())
+    Err("Candidates doesn’t list this worktree.".to_owned())
 }
 
 /// Sends one request for the queue off the update thread. Only a change

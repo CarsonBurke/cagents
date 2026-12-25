@@ -1206,7 +1206,8 @@ mod tests {
             Counts::of(&rows, &local),
             Counts {
                 local: 1,
-                pull_requests: 1
+                pull_requests: 1,
+                finished: 0,
             }
         );
     }

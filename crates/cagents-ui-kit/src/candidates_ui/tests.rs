@@ -3023,16 +3023,43 @@ fn finished_worktrees_are_selected_and_asked_about_together() {
         &state,
         "Its worktree couldn’t be deleted: Git is busy"
     ));
-    // It is selected as it was, to try again, and not once that is undone.
+    assert!(picked(&state).is_empty(), "it isn't selected again");
+    // It can be, to try again.
+    state.update(Action::CheckFold(Fold::Finished));
     assert_eq!(picked(&state), ["Done"]);
-    state.update(Action::ClearSelection);
-    state.set_deletions(HashMap::new());
-    state.set_deletions(deleting(RowDeletion::Failed {
+}
+
+/// A deletion can be refused long after it was asked for, when other rows are
+/// selected. The refused one doesn't join them, or what is done to them next
+/// would be done to it too.
+#[test]
+fn a_refused_deletion_leaves_the_selection_made_meanwhile() {
+    let items = vec![
+        branch("atlas", "a", "First", 1),
+        branch("atlas", "b", "Second", 2),
+    ];
+    let [first, second] = [0, 1].map(|item| CardRef::of(&items[item]));
+    let mut state = viewing(board(&["atlas"], items), Vec::new());
+    state.update(Action::ToggleRow(second));
+    assert_eq!(picked(&state), ["Second"]);
+    let shown = |deletion| HashMap::from([(PathBuf::from("/trees/atlas-b"), deletion)]);
+    state.set_deletions(shown(RowDeletion::Deleting));
+    assert!(picked(&state).is_empty());
+
+    state.update(Action::ToggleRow(first));
+    state.set_deletions(shown(RowDeletion::Failed {
         reason: "Git is busy.".into(),
         can_keep: true,
         review: false,
     }));
-    assert!(picked(&state).is_empty(), "nobody picked it for this one");
+    assert_eq!(picked(&state), ["First"]);
+    let said = accessible_nodes(&state).iter().any(|node| {
+        node.node().label().is_some_and(|name| {
+            name.starts_with("Second, ")
+                && name.contains("Its worktree couldn’t be deleted: Git is busy")
+        })
+    });
+    assert!(said, "its row says why");
 }
 
 /// Given the keyboard, the list takes it on a row, where Enter opens it: the

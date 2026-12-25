@@ -53,11 +53,6 @@ impl Selection {
         self.anchor = Some(card.clone());
     }
 
-    /// Selects one row again, leaving a later range to start where it would.
-    pub fn restore(&mut self, card: CardRef) {
-        self.cards.insert(card);
-    }
-
     pub fn remove(&mut self, card: &CardRef) {
         self.cards.remove(card);
     }

@@ -167,11 +167,11 @@ impl Cagents {
         }
     }
 
-    /// Whether a Work pane is open, even while momentarily unfocused,
+    /// Whether a Candidates pane is open, even while momentarily unfocused,
     /// occluded, covered by a modal, or scrolled out of view. Used to keep
     /// wake detection's clock baseline alive across brief visibility flips so
     /// a suspend during one is not missed, without keeping the wake timer
-    /// alive when no Work pane is open.
+    /// alive when no Candidates pane is open.
     pub(super) fn live_panes_active(&self) -> bool {
         self.durable
             .cards
@@ -408,7 +408,7 @@ mod tests {
         assert!(app.candidates_ui.list_due_at().is_none());
         assert!(identities(app.computer_wake_subscription()).is_empty());
 
-        // Outage recovery while no Work pane is open must not owe reads or
+        // Outage recovery while no Candidates pane is open must not owe reads or
         // leak the wake subscription.
         drop(app.update(Message::DaemonHealth(
             crate::daemon_health::State::Unreachable {
