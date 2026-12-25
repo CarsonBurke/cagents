@@ -20,7 +20,7 @@ use crate::app::{
 use crate::model::StoppingChat;
 use crate::persistence::SavedConversation;
 use crate::{
-    control::{ControlClient, ControlError},
+    control::{ControlClient, ControlError, StillRuns},
     device::{DeviceEndpoint, DeviceKey},
     terminal::{ReadyDaemon, connect_ready_daemon_at, ipc::ChatCloseOutcome},
 };
@@ -60,6 +60,10 @@ pub(in crate::app) struct Closing {
     /// Whether an earlier window asked for it. The conversation may have been
     /// resumed since, in the closed pane a shared view kept.
     earlier: bool,
+    /// Whether it is known to have stopped, for an earlier window, and only
+    /// whether the conversation runs again is still to hear. Parked, it waits
+    /// for its device to say.
+    checking: bool,
     /// Its retries while its device's health says it answers but it can't
     /// be reached.
     retry: ParkedRetry,
@@ -185,7 +189,7 @@ impl Closing {
     /// Takes the stop back, for the person, unless it has been sent: a try
     /// under way then sends nothing.
     fn take_back(&self) -> bool {
-        (self.receipt.is_none() || self.awaiting_acceptance) && self.claim.take()
+        !self.checking && (self.receipt.is_none() || self.awaiting_acceptance) && self.claim.take()
     }
 
     fn read_receipt(
@@ -260,11 +264,14 @@ pub enum CloseHandoff {
 /// Whether a conversation an earlier window stopped runs again.
 #[derive(Debug, Clone)]
 pub enum RunsAgain {
-    /// As this.
-    Yes(Box<chat::Session>),
+    /// As this, or without a console to name.
+    Yes(Option<Box<chat::Session>>),
     No,
-    /// The service that would know couldn't be asked.
+    /// The service that would know can't say.
     Unknown,
+    /// Another computer's service couldn't be reached, for this reason. It is
+    /// asked once that computer answers.
+    Unanswered(String),
 }
 
 /// Sends the stop of `session` on a connection already made, unless what it
@@ -551,6 +558,7 @@ impl Cagents {
                     parked: true,
                     reported: true,
                     earlier: false,
+                    checking: false,
                     retry: ParkedRetry::default(),
                 },
             );
@@ -588,6 +596,7 @@ impl Cagents {
                 parked: false,
                 reported: again,
                 earlier: false,
+                checking: false,
                 retry: ParkedRetry::default(),
             },
         );
@@ -855,6 +864,10 @@ impl Cagents {
         let Some(endpoint) = self.close_endpoint_now(closing.device) else {
             return Task::none();
         };
+        if closing.checking {
+            // It stopped, so nothing is sent: only the question is asked.
+            return self.settle_earlier_stop(target);
+        }
         if let Some(receipt) = closing.receipt {
             let closing = self.chat_ui.background_closes.get_mut(&target).unwrap();
             closing.parked = false;
@@ -887,11 +900,18 @@ impl Cagents {
         let pending_panes = self.durable.pending_chat_pane_removals.clone();
         let registry = crate::device::registry();
         for stopping in self.durable.stopping_chats.clone() {
-            // A stop heard to have ended needs no daemon, so launch settled it.
+            // A stop heard to have ended needs no daemon, so launch settled
+            // it, unless its computer has yet to say whether it runs again.
             let needs_daemon = !stopping.stopped || stopping.close_receipt.is_some();
+            let checking = || {
+                self.chat_ui
+                    .background_closes
+                    .values()
+                    .any(|closing| closing.checking && closing.session.id == stopping.session.id)
+            };
             if only.is_some_and(|device| {
                 stopping.refused.is_some()
-                    || !needs_daemon
+                    || !(needs_daemon || checking())
                     || registry.canonical(stopping.device_key()) != device
             }) {
                 continue;
@@ -996,6 +1016,7 @@ impl Cagents {
                     parked,
                     reported: parked,
                     earlier: true,
+                    checking: false,
                     retry: ParkedRetry::default(),
                 },
             );
@@ -1326,11 +1347,14 @@ impl Cagents {
     /// pane, and the conversation been resumed there since, so the service is
     /// asked what it runs before that pane is taken away. With another pane
     /// of it open here, taking the closed one away leaves nothing without a
-    /// pane.
+    /// pane. Another computer that is away is asked once it answers.
     fn settle_earlier_stop(&mut self, target: Target) -> Task<Message> {
-        let Some(closing) = self.chat_ui.background_closes.get(&target) else {
+        let Some(closing) = self.chat_ui.background_closes.get_mut(&target) else {
             return Task::none();
         };
+        closing.checking = true;
+        closing.parked = false;
+        let closing = &self.chat_ui.background_closes[&target];
         let card = closing.card;
         let returned = self
             .chat_return_session(card)
@@ -1341,26 +1365,45 @@ impl Cagents {
         if self.open_in_another_pane(card, &held) {
             return self.background_close_finished(target, Ok(()));
         }
+        let waits = Self::waits_for_device(closing.device);
         let Some(endpoint) = self.close_endpoint_now(closing.device) else {
-            return self.earlier_stop_checked(target, RunsAgain::Unknown);
+            let answer = if waits {
+                RunsAgain::Unanswered(String::new())
+            } else {
+                RunsAgain::Unknown
+            };
+            return self.earlier_stop_checked(target, answer);
         };
         cosmic::task::future(async move {
             let running = close_observer(move || {
-                let ReadyDaemon { mut client, .. } =
+                let connected =
                     connect_ready_daemon_at(endpoint, crate::notifications::Application::Cagents)
-                        .map_err(|error| error.to_string())?;
-                let running = client.list_chats().map_err(|error| error.to_string())?;
-                Ok(running
-                    .into_iter()
-                    .find(|chat| held.iter().any(|held| shares_conversation(held, chat))))
+                        .map_err(ChatCloseConnectError::from);
+                Ok(match connected {
+                    Ok(ReadyDaemon { mut client, .. }) => client
+                        .still_runs(&held)
+                        .map_err(ChatCloseConnectError::from),
+                    // Another computer that can't be reached is waited for.
+                    Err(ChatCloseConnectError::Refused(reason)) if waits => {
+                        Err(ChatCloseConnectError::Unanswered(reason))
+                    }
+                    Err(error) => Err(error),
+                })
             })
-            .await;
+            .await
+            .unwrap_or_else(|error| Err(ChatCloseConnectError::Unanswered(error)));
             let answer = match running {
-                Ok(Some(chat)) => RunsAgain::Yes(Box::new(chat)),
-                Ok(None) => RunsAgain::No,
+                Ok(StillRuns::As(chat)) => RunsAgain::Yes(Some(chat)),
+                Ok(StillRuns::WithoutConsole) => RunsAgain::Yes(None),
+                Ok(StillRuns::No) => RunsAgain::No,
                 Err(error) => {
-                    tracing::warn!(%error, "could not tell whether a stopped chat runs again");
-                    RunsAgain::Unknown
+                    tracing::warn!(?error, "could not tell whether a stopped chat runs again");
+                    match error {
+                        ChatCloseConnectError::Unanswered(reason) if waits => {
+                            RunsAgain::Unanswered(reason)
+                        }
+                        _ => RunsAgain::Unknown,
+                    }
                 }
             };
             Message::ChatUi(Action::EarlierStopChecked(target, answer))
@@ -1381,20 +1424,33 @@ impl Cagents {
     }
 
     /// Whether the conversation of the stop `target` runs again. Its pane
-    /// goes only when it is known not to.
+    /// goes only when it is known not to, and stays out of sight while its
+    /// computer has yet to say.
     pub(super) fn earlier_stop_checked(
         &mut self,
         target: Target,
         answer: RunsAgain,
     ) -> Task<Message> {
-        self.settle_background_close(
-            target,
-            match answer {
-                RunsAgain::No => CloseSettled::Stopped,
-                RunsAgain::Yes(chat) => CloseSettled::LeftAlone(Some(chat)),
-                RunsAgain::Unknown => CloseSettled::LeftAlone(None),
-            },
-        )
+        let settled = match answer {
+            RunsAgain::No => CloseSettled::Stopped,
+            RunsAgain::Yes(chat) => CloseSettled::LeftAlone(chat),
+            RunsAgain::Unknown => CloseSettled::LeftAlone(None),
+            RunsAgain::Unanswered(reason) => {
+                let Some(closing) = self.chat_ui.background_closes.get_mut(&target) else {
+                    return Task::none();
+                };
+                closing.parked = true;
+                closing.retry.reason = reason;
+                let device = closing.device;
+                // It stays saved, for the next window to ask.
+                return if self.window_exit.exit.is_some() {
+                    Task::none()
+                } else {
+                    self.retry_parked_stop_while_answering(target, device)
+                };
+            }
+        };
+        self.settle_background_close(target, settled)
     }
 
     pub(in crate::app) fn chat_close_acknowledgement_save_ready(&self) -> bool {
@@ -2953,15 +3009,22 @@ impl Cagents {
 
     /// The parked stops whose notice shows: those not dismissed, and a
     /// dismissed one again while a pane waits on it, which says why that
-    /// pane doesn't attach.
+    /// pane doesn't attach. One that did stop shows only for such a pane,
+    /// not for the closed pane itself, which is out of sight.
     /// Each comes with why it keeps failing, and whether a pane waits on it.
     fn noticed_parked_stops(&self) -> impl Iterator<Item = (&StoppingChat, Option<&str>, bool)> {
         self.parked_closes().filter_map(|(_, closing, stopping)| {
             let waiting = closing.reopens.iter().any(|&card| {
-                self.card_state(card)
-                    .is_some_and(|state| state.existence.is_open())
+                !(closing.checking && card == closing.card)
+                    && self
+                        .card_state(card)
+                        .is_some_and(|state| state.existence.is_open())
             });
-            (!stopping.dismissed || waiting).then_some((stopping, closing.retry.why(), waiting))
+            (waiting || !(stopping.dismissed || closing.checking)).then_some((
+                stopping,
+                closing.retry.why(),
+                waiting,
+            ))
         })
     }
 
@@ -2980,6 +3043,7 @@ impl Cagents {
                     .find(|closing| {
                         closing.reported
                             && !closing.parked
+                            && !closing.checking
                             && closing.session.id == stopping.session.id
                     })
                     .map(|closing| (stopping, &closing.retry))
@@ -3112,13 +3176,21 @@ impl Cagents {
         // waits on it: then it says why.
         let asked = stopping.close_receipt.is_some();
         let device = stopping.device_key();
-        let mut message = stops_when_connected(
-            &stopping.title,
-            &crate::app::device_refusals::computer_name(device),
-            asked,
-            self.close_endpoint_now(device).is_some(),
-        );
-        if asked && waiting {
+        let on = crate::app::device_refusals::computer_name(device);
+        let mut message = if stopping.stopped {
+            format!(
+                "{} stopped. Once {on} answers, Cagents will check whether it runs again.",
+                named(&stopping.title, "The chat")
+            )
+        } else {
+            stops_when_connected(
+                &stopping.title,
+                &on,
+                asked,
+                self.close_endpoint_now(device).is_some(),
+            )
+        };
+        if (asked || stopping.stopped) && waiting {
             message.push_str(WAITING_PANE);
         }
         let notice = NoticeContent {
@@ -3126,7 +3198,7 @@ impl Cagents {
             message,
             note: None,
             details: why.map(Cow::Borrowed),
-            actions: (!asked)
+            actions: (!asked && !stopping.stopped)
                 .then(|| keep_running_action(id, device))
                 .into_iter()
                 .collect(),
@@ -4609,6 +4681,92 @@ mod tests {
                 drop(app.resume_stopping_chats_on(device));
                 assert_eq!(app.chat_ui.background_closes.len(), 1);
                 assert_eq!(saved_receipt(&app, &session), Some(receipt));
+            },
+        );
+    }
+
+    /// A closed pane its view kept, whose chat stopped on another computer,
+    /// waits out of sight at launch until that computer is connected and says
+    /// whether the chat runs again. A try that can't reach it settles nothing
+    /// either, and no stop is sent again.
+    #[test]
+    fn a_kept_closed_pane_waits_for_its_computer_to_say_whether_it_runs() {
+        in_own_process(
+            "app::chat_ui::background_close::tests::a_kept_closed_pane_waits_for_its_computer_to_say_whether_it_runs",
+            |root| {
+                use crate::daemon_health::State;
+                let (closed, _, session, device) = parked_on_this_computer(root);
+                let open = |app: &Cagents, card: CardId| {
+                    app.card_state(card)
+                        .is_some_and(|state| state.existence.is_open())
+                };
+                let launch = || {
+                    let mut app = crate::app::tests::context_inspector_test_app(false);
+                    let card = CardId::new();
+                    let durable = Arc::make_mut(&mut app.durable);
+                    durable.cards.push(CardState {
+                        id: card,
+                        generation: 0,
+                        title: "Fix sign-in".into(),
+                        kind: CardKind::Chat(session.clone()),
+                        width_fraction: 0.5,
+                        existence: Existence::Open,
+                    });
+                    let mut stopping = closed.durable.stopping_chats[0].clone();
+                    assert_eq!(stopping.device_key(), device);
+                    stopping.card = card;
+                    stopping.stopped = true;
+                    durable.stopping_chats.push(stopping);
+                    app.workspace = Cagents::rebuild_workspace(&app.durable);
+                    drop(app.resume_stopping_chats());
+                    let target = app.background_close_for_test(card).expect("it waits");
+                    (app, card, target)
+                };
+                let waits = |app: &Cagents, card: CardId, target: Target| {
+                    assert!(app.chat_ui.background_closes[&target].parked);
+                    assert!(open(app, card) && app.returned_close_is_hidden(card));
+                    assert!(app.durable.stopping_chats[0].stopped, "saved for the next");
+                    assert_eq!(saved_receipt(app, &session), None);
+                    assert!(app.stop_notices().is_empty());
+                };
+                let windows = [
+                    (RunsAgain::No, launch()),
+                    (RunsAgain::Yes(None), launch()),
+                    (RunsAgain::Yes(Some(Box::new(session.clone()))), launch()),
+                ];
+                for (_, (app, card, target)) in &windows {
+                    waits(app, *card, *target);
+                }
+
+                // Its computer connects, and is asked then.
+                cagents::device::test_support::record_local_device_id(device_id(device));
+                for (answer, (mut app, card, target)) in windows {
+                    drop(app.device_health_changed(Arc::new(
+                        [(device, State::Responsive)].into_iter().collect(),
+                    )));
+                    let closing = &app.chat_ui.background_closes[&target];
+                    assert!(!closing.parked && closing.checking, "asked: {answer:?}");
+                    assert_eq!(closing.receipt, None, "no stop is sent");
+                    assert!(open(&app, card));
+
+                    // It couldn't be reached after all, and is asked again.
+                    let unanswered = RunsAgain::Unanswered("connection refused".into());
+                    drop(app.earlier_stop_checked(target, unanswered));
+                    waits(&app, card, target);
+                    let due = app.chat_ui.background_closes[&target].retry.generation;
+                    drop(app.retry_parked_stop(target, due));
+                    let closing = &app.chat_ui.background_closes[&target];
+                    assert!(!closing.parked && closing.receipt.is_none());
+
+                    let stays = matches!(answer, RunsAgain::Yes(_));
+                    drop(app.earlier_stop_checked(target, answer));
+                    assert!(app.background_close_for_test(card).is_none());
+                    let in_sight = open(&app, card) && !app.returned_close_is_hidden(card);
+                    assert_eq!(in_sight, stays);
+                    if stays {
+                        assert!(app.durable.stopping_chats.is_empty());
+                    }
+                }
             },
         );
     }

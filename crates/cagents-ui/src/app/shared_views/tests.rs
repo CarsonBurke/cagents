@@ -11023,7 +11023,7 @@ fn a_kept_closed_pane_whose_chat_may_run_again_stays() {
                 "{case}: a window that closes meanwhile leaves it to the next"
             );
             let answer = if known {
-                RunsAgain::Yes(Box::new(session.clone()))
+                RunsAgain::Yes(Some(Box::new(session.clone())))
             } else {
                 RunsAgain::Unknown
             };

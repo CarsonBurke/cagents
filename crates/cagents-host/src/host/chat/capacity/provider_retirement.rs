@@ -1476,7 +1476,7 @@ exec /usr/bin/python3 -I "{}" "$@" 2>>"$CAGENTS_TOOL_ROWS_FIXTURE_ROOT/codex.std
     #[test]
     fn a_phone_keeps_following_a_parked_chat_and_resumes_it_by_name() {
         use crate::{
-            control::{ControlClient, ControlError},
+            control::{ControlClient, ControlError, StillRuns},
             terminal_ipc::{MobileWatch, ServerMessage},
         };
 
@@ -1545,6 +1545,13 @@ exec /usr/bin/python3 -I "{}" "$@" 2>>"$CAGENTS_TOOL_ROWS_FIXTURE_ROOT/codex.std
             handle.provider_parked(),
             "finding a chat must not resume it"
         );
+        // A window that asks whether it still runs hears so too, although the
+        // list of chats leaves it out.
+        let listed = control.list_chats().unwrap();
+        assert!(listed.iter().all(|chat| chat.id != source.id));
+        let still = control.still_runs(std::slice::from_ref(&source)).unwrap();
+        assert!(matches!(still, StillRuns::As(chat) if chat.id == source.id));
+        assert!(handle.provider_parked(), "asking must not resume it");
 
         let resumed = control.hosted_chat(source.id, true).unwrap().unwrap();
         assert_eq!(
@@ -1555,6 +1562,14 @@ exec /usr/bin/python3 -I "{}" "$@" 2>>"$CAGENTS_TOOL_ROWS_FIXTURE_ROOT/codex.std
         assert!(running.is_ready() && running.provider_running());
         assert_ne!(resumed.id, source.id);
         assert!(ended(control.hosted_chat(source.id, false)));
+        // It runs under another ID now, and is known by its conversation.
+        let mut before = source.clone();
+        before.launch.session_id = Some(conversation.clone());
+        let still = control.still_runs(std::slice::from_ref(&before)).unwrap();
+        assert!(matches!(still, StillRuns::As(chat) if chat.id == resumed.id));
+        before.launch.session_id = Some("another-conversation".into());
+        let still = control.still_runs(&[before]).unwrap();
+        assert!(matches!(still, StillRuns::No));
         // Asked again, it answers with what already runs.
         let again = control.hosted_chat(resumed.id, true).unwrap().unwrap();
         assert_eq!(again.id, resumed.id);
