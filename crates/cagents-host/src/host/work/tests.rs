@@ -922,6 +922,23 @@ fn a_board_read_during_a_rate_limit_waits_for_the_reset() {
 }
 
 #[test]
+fn only_a_refresh_has_tickets_that_could_not_be_read_tried_again() {
+    let handle = polling_handle();
+    let selected = [test_project("/fixture/repo")];
+    {
+        let mut shared = handle.shared();
+        let tracked = shared.track(&selected[0].repository, &selected[0].name, 0, None);
+        tracked.local = Some(Arc::new(scan::Local::default()));
+        // As though what is asked for here were done, so nothing is waited for.
+        (tracked.scans, tracked.polls) = (1, 1);
+    }
+    handle.settle(&selected, false, handle.shared());
+    assert!(!handle.shared().refresh_tickets);
+    handle.settle(&selected, true, handle.shared());
+    assert!(handle.shared().refresh_tickets);
+}
+
+#[test]
 fn work_watcher_reconnect_preserves_failed_backoff_but_refreshes_healthy_stale_data() {
     let handle = polling_handle();
     let selected = [test_project("/fixture/repo")];

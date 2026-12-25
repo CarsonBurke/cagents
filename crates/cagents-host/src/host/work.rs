@@ -601,6 +601,8 @@ struct Shared {
     tickets: BTreeMap<String, store::Ticket>,
     /// Why Linear cannot be asked about tickets cards still want.
     linear_unavailable: Option<String>,
+    /// A refresh asked for tickets that couldn't be read to be tried again.
+    refresh_tickets: bool,
     stale_after_days: u16,
     /// When a CLI request last read the board. Tickets are resolved only
     /// while the board is read; a watched conversation reads its project's
@@ -1437,6 +1439,7 @@ impl Handle {
             in_use: Arc::default(),
             tickets: BTreeMap::new(),
             linear_unavailable: None,
+            refresh_tickets: false,
             stale_after_days,
             board_read_at: None,
             watching: false,
@@ -1733,6 +1736,7 @@ impl Handle {
         let deadline = Instant::now() + if fresh { FRESH_WAIT } else { FIRST_SCAN_WAIT };
         let targets = {
             let mut targets = Vec::new();
+            let mut refreshed = false;
             for project in selected {
                 let Some(tracked) = shared.projects.get_mut(&project.repository) else {
                     continue;
@@ -1742,6 +1746,7 @@ impl Handle {
                 // running may have read the worktrees before the change the
                 // caller wants to see.
                 let rescan = fresh && !recent(tracked.last_full_scan);
+                refreshed |= rescan;
                 // A first scan that just failed answers with its failure.
                 let first = tracked.local.is_none()
                     && !(tracked.scan_error.is_some() && recent(tracked.last_scan));
@@ -1789,6 +1794,7 @@ impl Handle {
                 }
                 targets.push((project.repository.clone(), tracked.id, scan, poll));
             }
+            shared.refresh_tickets |= refreshed;
             targets
         };
         drop(shared);
@@ -2465,12 +2471,19 @@ impl Handle {
         // Tickets are resolved only while someone reads the board, so the
         // daemon never reaches for Linear credentials unattended.
         let wanted = {
-            let shared = self.shared();
-            shared
-                .board_being_read()
-                .then(|| (shared.wanted_tickets(), shared.tickets.clone()))
+            let mut shared = self.shared();
+            shared.board_being_read().then(|| {
+                (
+                    shared.wanted_tickets(),
+                    shared.tickets.clone(),
+                    std::mem::take(&mut shared.refresh_tickets),
+                )
+            })
         };
-        if let Some((wanted, shown)) = wanted {
+        if let Some((wanted, shown, refresh)) = wanted {
+            if refresh {
+                tickets.ask_again();
+            }
             let round = tickets::resolve(&wanted, &shown, tickets, &self.0.cancellation);
             for (reference, ticket) in &round.resolved {
                 self.store(|store| store.save_ticket(reference, ticket));

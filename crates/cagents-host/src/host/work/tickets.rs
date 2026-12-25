@@ -109,6 +109,13 @@ impl Memory {
         (!reasons.is_empty()).then(|| reasons.join("; "))
     }
 
+    /// Has the next round ask again about what Linear could not say: whoever
+    /// refreshes the board may have connected it or unlocked a keyring since.
+    pub(super) fn ask_again(&mut self) {
+        self.missing.clear();
+        self.unavailable.clear();
+    }
+
     fn forget_expired(&mut self) {
         self.missing.retain(|_, at| at.elapsed() < MISSING_FOR);
         self.confirmed.retain(|_, at| at.elapsed() < CONFIRMED_FOR);
@@ -323,6 +330,32 @@ mod tests {
             "linear_transport",
             "offline"
         )));
+    }
+
+    #[test]
+    fn a_refresh_asks_linear_again_before_the_hour_is_up() {
+        let work = super::super::Handle::idle(std::sync::Weak::new());
+        let reference = |id: &str, workspace: Option<&str>| Reference {
+            id: id.into(),
+            workspace: workspace.map(Into::into),
+        };
+        let unknown = reference("TEAM-1", None);
+        let locked = reference("uuid", Some("WORK"));
+        let mut memory = Memory::default();
+        memory.missing.insert(unknown.id.clone(), Instant::now());
+        memory.set_aside(
+            &locked.workspace,
+            &crate::linear::Error::new("linear_auth_missing", "no key"),
+        );
+        let poll = |memory: &mut Memory| {
+            work.forge_tick(memory, |_, _, _, _| unreachable!("no project is open"));
+            [&unknown, &locked].map(|reference| memory.askable(reference))
+        };
+        work.shared().board_read_at = Some(Instant::now());
+        assert_eq!(poll(&mut memory), [false, false]);
+        work.shared().refresh_tickets = true;
+        assert_eq!(poll(&mut memory), [true, true]);
+        assert!(!work.shared().refresh_tickets, "each refresh asks once");
     }
 
     /// A workspace's issues by identifier, counting each lookup.
