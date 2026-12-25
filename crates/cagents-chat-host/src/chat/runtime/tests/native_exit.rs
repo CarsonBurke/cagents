@@ -175,7 +175,7 @@ fn a_chat_says_how_its_server_ended_and_what_it_printed_last() {
     let (summary, _) = said(&snapshot);
     assert_eq!(summary, "Codex was force-stopped");
 
-    let snapshot = ended(directory.path(), "/usr/bin/python3", serve("unheard"));
+    let (snapshot, _) = ended(directory.path(), "/usr/bin/python3", serve("unheard"));
     said(&snapshot);
     assert_eq!(snapshot.items.len(), 1, "what it said last is lost");
 
