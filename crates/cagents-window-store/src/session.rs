@@ -854,7 +854,7 @@ impl TranscriptPruner {
             Ok(paths) => {
                 for path in paths {
                     // Its damaged copy can name terminals nothing else does.
-                    if crate::persistence::has_damaged_copy(&path) {
+                    if crate::damaged_database::is_kept(&path) {
                         owners.every_window_read = false;
                     }
                     if path == self.database_path {
@@ -978,10 +978,12 @@ impl SessionRuntime {
         boot_id: BootId,
     ) -> Result<(Self, Option<WorkspaceState>), SessionError> {
         let path = database_path.as_ref();
-        let kept = if let Some(kept) = crate::persistence::finish_replacement(path)? {
+        let kept = if let Some(kept) =
+            crate::damaged_database::finish(path).map_err(StoreError::Io)?
+        {
             kept
         } else {
-            let damage = match crate::persistence::noted_damage(path) {
+            let damage = match crate::damaged_database::noted(path) {
                 Some(damage) => damage,
                 None => match Self::open(path, boot_id.clone()) {
                     Err(SessionError::Store(error)) if crate::persistence::is_damaged(&error) => {

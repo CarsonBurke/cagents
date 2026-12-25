@@ -2424,6 +2424,7 @@ impl Cagents {
             Action::DiscardUnsentAttachments(target) => {
                 if let Some(runtime) = self.chat_runtime_mut(target) {
                     runtime.attachment_inserts.unsent = None;
+                    runtime.aim_empty_draft();
                 }
             }
             Action::AttachmentProgress(id, received, total) => {
