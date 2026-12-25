@@ -1079,6 +1079,12 @@ pub trait Adapter: Send {
         None
     }
     fn command(&mut self, command: Command) -> Result<Step, String>;
+    /// An earlier page nobody asked for, to fill a window that has room for
+    /// it. `None` if it would take reading far more than a page, which waits
+    /// until someone pages back.
+    fn fill_earlier(&mut self) -> Result<Option<Step>, String> {
+        self.command(Command::LoadEarlier).map(Some)
+    }
     /// A Stop requested through the chat surface. Adapters report reader
     /// attribution only for an exact Stop they can confirm.
     fn interrupt_by_reader(&mut self) -> Result<Step, String> {
@@ -1545,6 +1551,30 @@ pub fn create_claude_history_ending(
     bytes: u64,
 ) -> Result<(ProcessSpec, Box<dyn Adapter>), String> {
     claude::create_history_ending(launch, bytes).map_err(|error| error.to_string())
+}
+
+/// How much of the end of a Claude transcript of `length` bytes to try before
+/// reading all of it, the least first. One that is most of the file saves too
+/// little to be tried.
+pub fn claude_history_endings(length: u64) -> impl Iterator<Item = u64> {
+    const ENDINGS: [u64; 2] = [8 * 1024 * 1024, 64 * 1024 * 1024];
+    ENDINGS.into_iter().filter(move |bytes| *bytes < length / 2)
+}
+
+/// How long a saved Claude conversation's transcript is, or 0 where it can't be
+/// opened: reading it says why.
+pub fn claude_transcript_length(launch: &Launch) -> u64 {
+    claude::transcript_length(launch)
+}
+
+/// A reader that opens on the newest page of a saved Claude conversation from
+/// about its last `bytes`, and reads the rest once an earlier page is asked
+/// for. It fails to open if the newest page needs more.
+pub fn create_claude_history_page(
+    launch: &Launch,
+    bytes: u64,
+) -> Result<(ProcessSpec, Box<dyn Adapter>), SetupError> {
+    claude::create_history_page(launch, bytes)
 }
 
 pub fn create_history_for_start(
