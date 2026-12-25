@@ -11,7 +11,7 @@ use super::{
 use crate::{
     agent_execution::{
         AcceptanceError, Accepted, Agent, Authority, Destination, HostedSession, Interrupted,
-        Lineage, Origin, Run, Spec, Start, State, Submit, Surface, Update,
+        Lineage, Origin, Run, Spec, Start, State, Submit, Surface, Update, WAITS_FOR_NEWER,
     },
     chat::{self, Command, PromptMode, runtime::Rejection},
     model::{AgentId, RunId, TerminalId},
@@ -3546,7 +3546,7 @@ fn note_takeover(registry: &Registry, run: &mut Run) -> Result<(), String> {
 /// that ended says in its result that it was cut off.
 fn note_cut(registry: &Registry, run: &mut Run) -> Result<(), String> {
     let said = if run.state == State::Accepted && registry.agent_run_waits_for_newer(run.id)? {
-        Some("It waits for a newer version of cagents, and goes on once that is installed.".into())
+        Some(WAITS_FOR_NEWER.into())
     } else {
         registry
             .agent_run_cut(run.id)?
@@ -4881,8 +4881,8 @@ pub(super) fn process(
                     .agents(Some(&origin))?
                     .into_iter()
                     .filter_map(|agent| {
-                        // One in a state this version has no word for is left
-                        // out, as the reply can't say so.
+                        // One that is over in a state this version has no word
+                        // for is left out, as the reply can't say so.
                         let standing = registry.standing_agent_run_state(agent.id).transpose()?;
                         Some(standing.map(|(run, state)| Summary { agent, run, state }))
                     })

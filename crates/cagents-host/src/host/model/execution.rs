@@ -3029,8 +3029,9 @@ impl Registry {
     }
 
     /// The ID and state of the agent's latest run, without its record, or
-    /// `None` for an agent that has no run. A state this version has no word for
-    /// is none either, since a listing asks for that of each agent.
+    /// `None` for an agent that has no run. One that is over in a state this
+    /// version has no word for is none either, since a listing asks for that of
+    /// each agent.
     pub(crate) fn latest_agent_run_state(
         &self,
         agent: AgentId,
@@ -3051,12 +3052,34 @@ impl Registry {
         else {
             return Ok(None);
         };
-        let state = State::from_key(&state).ok_or("Stored agent run state is invalid");
-        let Some(state) = readable("agent_runs", &run, state) else {
-            return Ok(None);
+        self.known_run_state(&run, &state)
+    }
+
+    /// The run `id` and the state `saved` of it. In one that only a later
+    /// version has a word for it counts as under way until it is over, so that
+    /// nobody ends it without being told of it.
+    fn known_run_state(&self, id: &str, saved: &str) -> Result<Option<(RunId, State)>, String> {
+        let state = State::from_key(saved).ok_or("Stored agent run state is invalid");
+        let state = match readable("agent_runs", id, state) {
+            Some(state) => state,
+            None if self.run_is_over(id)? => return Ok(None),
+            None => State::Running,
         };
-        let run = run.parse().map_err(|_| "Stored agent run ID is invalid")?;
-        Ok(Some((run, state)))
+        let id = id.parse().map_err(|_| "Stored agent run ID is invalid")?;
+        Ok(Some((id, state)))
+    }
+
+    fn run_is_over(&self, id: &str) -> Result<bool, String> {
+        self.db
+            .query_row(
+                "SELECT CASE WHEN json_valid(record)
+                             THEN json_extract(record, '$.finished_ms') IS NOT NULL
+                             ELSE 0 END
+                 FROM agent_runs WHERE id = ?1",
+                [id],
+                |row| row.get(0),
+            )
+            .map_err(|error| error.to_string())
     }
 
     /// The first failed run can still supply its original prompt when every
@@ -3095,7 +3118,7 @@ impl Registry {
     }
 
     /// The ID and state of [`Self::standing_agent_run`], without its record.
-    /// `None` where this version has no word for that state, as for
+    /// `None` where it is over in a state this version has no word for, as for
     /// [`Self::latest_agent_run_state`].
     pub(crate) fn standing_agent_run_state(
         &self,
@@ -3105,12 +3128,7 @@ impl Registry {
             self.standing_agent_run_value(agent, "r.id, r.state", |row| {
                 Ok((row.get(0)?, row.get(1)?))
             })?;
-        let state = State::from_key(&state).ok_or("Stored agent run state is invalid");
-        let Some(state) = readable("agent_runs", &run, state) else {
-            return Ok(None);
-        };
-        let run = run.parse().map_err(|_| "Stored agent run ID is invalid")?;
-        Ok(Some((run, state)))
+        self.known_run_state(&run, &state)
     }
 
     fn standing_agent_run_value<T>(

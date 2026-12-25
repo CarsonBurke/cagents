@@ -71,7 +71,7 @@ const LONGEST_BACK_OFF: Duration = Duration::from_secs(60 * 60);
 /// How often in a row a conversation that can't be opened is tried again.
 const MOST_REOPENS: u16 = (OVERDUE.as_secs() / REOPEN.as_secs()) as u16;
 const WAITS_NO_MORE: &str = "This conversation no longer waits for usage.";
-const NEEDS_NEWER: &str =
+pub(super) const NEEDS_NEWER: &str =
     "This needs a newer version of cagents, and goes on once that is installed.";
 
 /// Whether this version leaves `wait` alone for a later one, by its run or by
@@ -80,9 +80,23 @@ fn waits_for_newer(registry: &Registry, wait: &LimitWait) -> Result<bool, String
     if let Some(run) = wait.run {
         return registry.agent_run_waits_for_newer(run);
     }
-    match registry.lineage_agent(wait.lineage)? {
+    lineage_waits_for_newer(registry, wait.lineage)
+}
+
+fn lineage_waits_for_newer(registry: &Registry, lineage: Lineage) -> Result<bool, String> {
+    match registry.lineage_agent(lineage)? {
         Some(agent) => registry.agent_waits_for_newer(agent.id),
         None => Ok(false),
+    }
+}
+
+/// Whether this version leaves the conversation in `chat` alone for a later
+/// one, stopped or not.
+pub(super) fn chat_waits_for_newer(registry: &Registry, chat: TerminalId) -> Result<bool, String> {
+    let lineage = registry.session_lineage(chat)?.unwrap_or(Lineage(chat));
+    match registry.limit_wait(lineage)? {
+        Some(wait) => waits_for_newer(registry, &wait),
+        None => lineage_waits_for_newer(registry, lineage),
     }
 }
 
@@ -1779,18 +1793,16 @@ fn views(host: &SharedHost, chats: &[TerminalId]) -> Result<LimitWaitsReply, Str
         if chats.is_empty() {
             let mut waits = Vec::new();
             for wait in registry.limit_waits()? {
-                if !waits_for_newer(registry, &wait)? {
-                    waits.push((wait.session.id, wait));
-                }
+                let newer = waits_for_newer(registry, &wait)?;
+                waits.push((wait.session.id, wait, newer));
             }
             return Ok(waits);
         }
         let mut waits = Vec::new();
         for chat in chats {
-            if let Some(wait) = registry.limit_wait_of(*chat)?
-                && !waits_for_newer(registry, &wait)?
-            {
-                waits.push((*chat, wait));
+            if let Some(wait) = registry.limit_wait_of(*chat)? {
+                let newer = waits_for_newer(registry, &wait)?;
+                waits.push((*chat, wait, newer));
             }
         }
         Ok(waits)
@@ -1801,11 +1813,13 @@ fn views(host: &SharedHost, chats: &[TerminalId]) -> Result<LimitWaitsReply, Str
     let accounts = AccountSelection::installation()?;
     let courier = host.services().mailbox();
     let mut views = Vec::new();
-    for (chat, wait) in waits {
+    for (chat, wait, newer) in waits {
         // Until it waits for something, it is about to go on, or the person
-        // stopped it before it did. One that may have been asked needs them.
+        // stopped it before it did. One that may have been asked needs them,
+        // and one left for a later version goes on with nothing.
         let waits_for = wait.waits_for.as_ref();
-        if waits_for.is_none() && wait.phase != WaitPhase::Asking || !wait.waits_for_usage() {
+        let about_to = waits_for.is_none() && wait.phase != WaitPhase::Asking && !newer;
+        if about_to || !wait.waits_for_usage() {
             continue;
         }
         let going = match &courier {
@@ -1819,6 +1833,8 @@ fn views(host: &SharedHost, chats: &[TerminalId]) -> Result<LimitWaitsReply, Str
         views.push(LimitWaitView {
             chat,
             state: match wait.phase {
+                // Why is said once the person has it go on.
+                _ if newer => LimitWaitState::Ended,
                 _ if going => LimitWaitState::Waiting,
                 WaitPhase::Waiting if overdue(&wait, now) => LimitWaitState::Overdue,
                 WaitPhase::Waiting => LimitWaitState::Waiting,
@@ -1827,7 +1843,7 @@ fn views(host: &SharedHost, chats: &[TerminalId]) -> Result<LimitWaitsReply, Str
             },
             until_ms: wait.until_ms(),
             back: wait.until_ms().is_some_and(|until| now >= until),
-            own: waits_for.is_some_and(|waits| waits.own),
+            own: waits_for.map_or(newer, |waits| waits.own),
             account: waits_for
                 .and_then(|waits| waits.account.as_ref())
                 .and_then(|account| {
