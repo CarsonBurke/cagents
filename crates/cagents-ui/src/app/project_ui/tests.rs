@@ -2087,7 +2087,7 @@ fn a_worktree_deletion_says_where_unsaved_work_stays() {
                     unreachable!("the fixture's editor")
                 };
                 let descriptor = runtime.descriptor.clone();
-                **runtime = RepositoryRuntime::post_persist_warning_fixture(card);
+                **runtime = RepositoryRuntime::clean_post_persist_warning_fixture(card);
                 runtime.descriptor = descriptor;
             }
             let channel = ChannelId::new();
