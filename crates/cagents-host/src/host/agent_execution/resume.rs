@@ -545,9 +545,14 @@ pub(super) fn resume(
     )?;
     let registry = registry(host)?;
     let retry_initial = |mut resumed: Resumed| {
-        if retry_refused_initial_prompt(host, &registry, authority, &caller_origin, resumed.session)
-            .is_err()
-        {
+        if let Err(error) = retry_refused_initial_prompt(
+            host,
+            &registry,
+            authority,
+            &caller_origin,
+            resumed.session,
+        ) {
+            tracing::warn!(chat = %resumed.session, %error, "could not send an agent's first prompt after it was resumed");
             add_note(
                 &mut resumed.note,
                 "The conversation reopened, but its original prompt could not be submitted.".into(),
