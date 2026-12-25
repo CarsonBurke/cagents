@@ -14,6 +14,11 @@ Add --pictures, with --live, for a pull request whose description shows
 pictures of the page before and after, from a branch of the project's own
 history, as this repository's pull requests do.
 
+Add --conversation, with --live, for a pull request much was said on: more
+than thirty comments, some with Markdown, a bot's long report, a review that
+asked for changes, one that approved without a word, and a discussion on a
+file that the pull request no longer changes.
+
 Add --device NAME, with --live, to review it in a window on the fixture
 device NAME instead: the project is devices/NAME/home/project, made if
 missing, and the device's gh and Git load the review there. The forge is the
@@ -72,6 +77,21 @@ GIT_ENVIRONMENT = {
     "GIT_COMMITTER_EMAIL": "fixture@example.invalid",
 }
 
+# What a check's bot says after every push.
+CHECK_REPORT = """<!-- fixture-checks -->
+## Check report
+
+Response times are unchanged, within 2% of `main` on every page.
+
+| Page | main | this branch |
+| --- | --- | --- |
+| `/` | 12 ms | 12 ms |
+| `/invoices` | 31 ms | 30 ms |
+| `/customers` | 27 ms | 27 ms |
+
+Each page was asked for 500 times in `en` and `de`, with an empty cache and
+with a full one. The slowest answer took 48 ms, against 47 ms on `main`.
+"""
 CACHE = """use std::collections::HashMap;
 
 /// Responses kept in memory, keyed by request path.
@@ -435,6 +455,48 @@ def write_cache(database, oids, entries):
         connection.close()
 
 
+def conversation(pr):
+    """What was said on the pull request over two days, oldest first, as
+    fixture-gh.sh's seeds hold it: (comments, reviews, a left-behind thread)."""
+    remarks = ["Does this also cover the error pages?", "They aren't cached, so they stay as they are.",
+               "Rebased on main.", "Which locales did you try?", "`en`, `de` and one that doesn't exist."]
+    people = ["fixture-reviewer", "octocat"]
+
+    def comment(index, at, author, body, **extra):
+        return {"id": f"IC_said{index}", "author": {"login": author, **extra}, "body": body,
+                "createdAt": at, "url": f"{pr['url']}#issuecomment-{index}"}
+
+    comments = [comment(index, f"2026-11-18T{10 + index // 4:02}:{index % 4 * 15:02}:00Z", people[index % 2],
+                        remarks[index % len(remarks)])
+                for index in range(34)]
+    comments += [
+        comment(34, "2026-11-19T08:02:00Z", "fixture-checks", CHECK_REPORT, __typename="Bot"),
+        comment(35, "2026-11-19T09:30:00Z", "octocat",
+                "Done, with a test for each:\n\n- the locale is part of the key\n"
+                "- an unknown locale falls back to `en`\n\n"
+                "```rust\nfn key(locale: &str, path: &str) -> String {\n    format!(\"{locale}:{path}\")\n}\n```"),
+    ]
+
+    def review(index, at, author, state, body):
+        return {"id": f"PRR_said{index}", "url": f"{pr['url']}#pullrequestreview-{index}", "state": state,
+                "author": {"login": author}, "commit": {"oid": pr["headRefOid"]}, "body": body,
+                "createdAt": at, "submittedAt": at}
+
+    reviews = [
+        review(1, "2026-11-19T08:40:00Z", "fixture-reviewer", "CHANGES_REQUESTED",
+               "The key is right. Two things before this goes in:\n\n"
+               "1. Test a locale nobody has asked for before.\n2. Say in `docs/caching.md` that the cache grows."),
+        review(2, "2026-11-19T09:50:00Z", "fixture-maintainer", "APPROVED", ""),
+    ]
+    thread = {"id": "PRRT_left57", "path": "src/locale.rs", "line": 4, "originalLine": 4,
+              "isOutdated": True, "isResolved": False,
+              "comments": {"nodes": [{"id": "PRRC_left57", "author": {"login": "fixture-reviewer"},
+                                      "body": "Is this file still needed?", "createdAt": "2026-11-18T12:05:00Z",
+                                      "url": pr["url"] + "#discussion_r58"}],
+                           "pageInfo": {"hasNextPage": False, "endCursor": None}}}
+    return comments, reviews, thread
+
+
 def write(path, content):
     """Whole or not at all: the forge reads it on every call."""
     partial = path.with_name(path.name + ".next")
@@ -443,8 +505,8 @@ def write(path, content):
 
 
 def arguments(given):
-    """(live, website, pictures, device) from the command line, or a usage failure."""
-    usage = f"usage: scripts/native-evidence env python3 {sys.argv[0]} [--live [--website | --pictures] [--device NAME]]"
+    """(live, website, pictures, talk, device) from the command line, or a usage failure."""
+    usage = f"usage: scripts/native-evidence env python3 {sys.argv[0]} [--live [--website | --pictures | --conversation] [--device NAME]]"
     device = None
     if "--device" in given:
         at = given.index("--device")
@@ -453,13 +515,14 @@ def arguments(given):
             fail(usage)
         device = given[at + 1]
         given = given[:at] + given[at + 2:]
-    if given not in ([], ["--live"], ["--live", "--website"], ["--live", "--pictures"]) or (device and not given):
+    if given not in ([], ["--live"], ["--live", "--website"], ["--live", "--pictures"],
+                     ["--live", "--conversation"]) or (device and not given):
         fail(usage)
-    return bool(given), "--website" in given, "--pictures" in given, device
+    return bool(given), "--website" in given, "--pictures" in given, "--conversation" in given, device
 
 
 def main():
-    live, website, pictures, device = arguments(sys.argv[1:])
+    live, website, pictures, talk, device = arguments(sys.argv[1:])
     fixture = os.environ.get("CAGENTS_EVIDENCE_FIXTURE")
     if not fixture:
         fail("run it in a native-evidence fixture: scripts/native-evidence env python3 " + sys.argv[0])
@@ -534,6 +597,9 @@ def main():
                     "pageInfo": {"hasNextPage": False, "endCursor": None},
                 },
             }]
+        if talk:
+            pr["fixtureComments"], pr["fixtureReviews"], left = conversation(pr)
+            pr["fixtureReviewThreads"].append(left)
     else:
         pr = pull_request(oids)
         write_cache(database, oids, entries)

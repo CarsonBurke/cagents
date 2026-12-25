@@ -921,6 +921,15 @@ review reads per pull request through its `fixtureReviewFiles` array. To supply
 canonical casing for another repository, put its `OWNER/NAME` in
 `home/.config/fixture-forge-canonical-repository` inside the fixture.
 
+For the conversation beneath the description, add `--conversation`. It holds more
+than thirty comments, some with Markdown, a bot's long report, a review that asked
+for changes, one that approved without a summary, and a discussion on a file no
+longer among the changes. Posting a comment adds it to the seed. The forge
+serves the latest comments and reviews fifty at a time, and the app reads 200 of
+each, so a seed with more in `fixtureComments` shows the link to the rest. To fail one
+part alone, write what gh should say to `home/.config/fixture-forge-discussion-error-comments`,
+or `-reviews` or `-reviewThreads`.
+
 To check out a pull request whose branch was deleted, set
 `"fixtureHeadBranchDeleted": true` on its seed and delete the branch from the
 fixture's local repository.

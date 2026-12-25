@@ -78,10 +78,10 @@ class OfflineReviewCache(unittest.TestCase):
     def gh(self, *arguments):
         return json.loads(self.gh_run(*arguments).stdout)
 
-    def graphql(self, query, *, check=True):
+    def graphql(self, query, *arguments, check=True):
         return self.gh_run("api", "--include", "graphql", "-f", f"query={query}",
                            "-f", "owner=OCTO-ORG", "-f", "name=Fixture-App", "-F", "number=57",
-                           check=check)
+                           *arguments, check=check)
 
     def refresh_query(self):
         source = (GITHUB_SOURCE / "github" / "review_refresh.rs").read_text()
@@ -210,6 +210,45 @@ class OfflineReviewCache(unittest.TestCase):
         self.assertEqual(output.stderr, error.read_text())
         context = self.graphql(self.refresh_query())
         self.assertIn("PR_fixture57", context.stdout)
+
+    def test_one_part_of_the_discussion_can_fail_alone(self):
+        self.helper("--live")
+        error = self.fixture / "home" / ".config" / "fixture-forge-discussion-error-reviews"
+        error.write_text("gh: HTTP 502\n")
+        for section, status in (("reviews(last:50,", 1), ("comments(last:50,", 0), ("reviewThreads(first:50,", 0)):
+            answer = self.graphql(f"query($number:Int!){{pullRequest(number:$number){{{section}", check=False)
+            self.assertEqual(answer.returncode, status, section)
+
+    def test_a_long_conversation_is_read_from_its_end(self):
+        printed = self.helper("--live", "--conversation").stdout
+        seeds = self.fixture / "home" / ".config" / "fixture-forge-prs.json"
+
+        def read(section, *cursor):
+            answer = self.graphql(f"query($number:Int!){{pullRequest(number:$number){{{section}(last:50,", *cursor)
+            return json.loads(answer.stdout.split("\n\n", 1)[1])["data"]["repository"]["pullRequest"][section]
+
+        comments = read("comments")
+        self.assertGreater(len(comments["nodes"]), 30)
+        self.assertIsNone(comments["pageInfo"]["endCursor"])
+        times = [node["createdAt"] for node in comments["nodes"]]
+        self.assertEqual(times, sorted(times))
+        report, = (node for node in comments["nodes"] if node["author"].get("__typename") == "Bot")
+        self.assertGreater(len(report["body"]), 280)
+        self.assertEqual([(node["state"], bool(node["body"])) for node in read("reviews")["nodes"]],
+                         [("CHANGES_REQUESTED", True), ("APPROVED", False)])
+
+        rows = json.loads(seeds.read_text())
+        said = rows[0]["fixtureComments"]
+        rows[0]["fixtureComments"] = [{**said[0], "id": f"IC_{index}"} for index in range(120)]
+        seeds.write_text(json.dumps(rows))
+        read_back, cursor = [], []
+        for page in range(3):
+            answer = read("comments", *cursor)
+            read_back[:0] = [node["id"] for node in answer["nodes"]]
+            self.assertEqual(answer["pageInfo"]["hasNextPage"], page < 2)
+            cursor = ["-f", f"cursor={answer['pageInfo']['endCursor']}"]
+        self.assertEqual(read_back, [f"IC_{index}" for index in range(120)])
+        self.assertEqual(self.helper("--live", "--conversation").stdout, printed)
 
     def test_live_checkout_query_matches_the_existing_worktree_and_remote_branch(self):
         seed = json.loads(self.helper("--live").stdout)

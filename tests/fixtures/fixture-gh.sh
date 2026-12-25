@@ -26,11 +26,13 @@
 #       fixtureHeadBranchDeleted says its branch is gone, as after a merge.
 #       fixtureReviewThreads supplies the review threads, when present.
 #       fixtureReviews, each {id, url, state, author: {login}, commit: {oid},
-#       body}, are its reviews, oldest first. Those that can hold it back
+#       body, submittedAt}, are its reviews, oldest first. Those that can hold it back
 #       are COMMENTED ones, and each author's last of the others. They are by
 #       someone who can push unless authorCanPushToRepository is false.
 #       fixtureComments are the comments on the pull request itself, in the
-#       shape of the review query's nodes. Posting one adds it here.
+#       shape of the review query's nodes, oldest first. Posting one adds it
+#       here. An author of either with __typename Bot is one. The app reads
+#       the latest 200 of each, fifty a page.
 #       fixtureCommits lists its commits' IDs, oldest first, or else it has
 #       only its head.
 #   home/.config/fixture-forge-base-checks.json  An array of checks in the
@@ -59,6 +61,8 @@
 #       read by the daemon fails; the windows' reads still answer.
 #   home/.config/fixture-forge-discussion-error  What gh says on stderr
 #       when loading discussion, while the review context and files still load.
+#       With -reviewThreads, -comments or -reviews after its name, only that
+#       part of the discussion fails.
 #   home/.config/fixture-forge-comment-error  GitHub's words as it refuses a
 #       comment on a pull request.
 #   home/.config/fixture-forge-viewed-error  GitHub's words as it refuses to
@@ -549,14 +553,19 @@ pr_create() {
     printf '%s\n' "$url"
 }
 
+# Reads the section $1 of a seed's review. $2 is true for a query that takes
+# the latest of it.
 review_read() {
     review_section=$1
     case $review_section in
         reviewThreads | comments | reviews)
-            if [ -f "$config/fixture-forge-discussion-error" ]; then
-                cat -- "$config/fixture-forge-discussion-error" >&2
-                exit 1
-            fi
+            for failure in "$config/fixture-forge-discussion-error" \
+                "$config/fixture-forge-discussion-error-$review_section"; do
+                if [ -f "$failure" ]; then
+                    cat -- "$failure" >&2
+                    exit 1
+                fi
+            done
             ;;
     esac
     check_seed
@@ -566,7 +575,8 @@ review_read() {
         review_not_found
     fi
     ! "$include" || headers '200 OK' graphql
-    printf '%s\n' "$found" | jq -c --arg login "$login" --arg section "$review_section" --argjson offset "${cursor:-0}" "$checks_jq"'
+    printf '%s\n' "$found" | jq -c --arg login "$login" --arg section "$review_section" --argjson offset "${cursor:-0}" \
+        --argjson latest "${2:-false}" "$checks_jq"'
         def checkout_head:
             {headRefName, headRefOid, maintainerCanModify: false,
              headRef: (if .fixtureHeadBranchDeleted then null else {name: .headRefName} end),
@@ -577,6 +587,12 @@ review_read() {
               else null end)};
         def connection($nodes; $next):
             {nodes: $nodes, pageInfo: {hasNextPage: ($next != null), endCursor: $next}};
+        # The fifty before the $offset latest, or all of them for a query
+        # that reads from the oldest.
+        def latest($nodes): ($nodes | length - $offset) as $end
+            | if $latest then connection($nodes[([$end - 50, 0] | max):([$end, 0] | max)];
+                if $end > 50 then ($offset + 50 | tostring) else null end)
+              else connection($nodes; null) end;
         def reviews(of_kind): .fixtureReviews // []
             | map({authorCanPushToRepository: true} + . | select(of_kind));
         def files: .fixtureReviewFiles
@@ -602,9 +618,10 @@ review_read() {
          elif $section == "reviewThreads" then
             {reviewThreads: connection(.fixtureReviewThreads // []; null)}
          elif $section == "reviews" then
-            {reviews: connection(.fixtureReviews // []; null)}
+            .updatedAt as $updated
+            | {reviews: latest(.fixtureReviews // [] | map({createdAt: (.submittedAt // $updated)} + .))}
          elif $section == "comments" then
-            {comments: connection(.fixtureComments // []; null)}
+            {comments: latest(.fixtureComments // [])}
          elif $section == "checkout" then
             checkout_head
          else
@@ -1134,6 +1151,8 @@ api() {
             'query('*'pullRequest(number:$number){reviewThreads(first:50,'*) review_read reviewThreads ;;
             'query('*'pullRequest(number:$number){comments(first:50,'*) review_read comments ;;
             'query('*'pullRequest(number:$number){reviews(first:50,'*) review_read reviews ;;
+            'query('*'pullRequest(number:$number){comments(last:50,'*) review_read comments true ;;
+            'query('*'pullRequest(number:$number){reviews(last:50,'*) review_read reviews true ;;
             'mutation($pullRequest:ID!,$path:String!){markFileAsViewed('* \
                 | 'mutation($pullRequest:ID!,$path:String!){unmarkFileAsViewed('* \
                 | 'mutation($pr:ID!){f0:markFileAsViewed('* \
