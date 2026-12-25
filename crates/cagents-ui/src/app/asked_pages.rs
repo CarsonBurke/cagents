@@ -6,6 +6,20 @@ use super::notice_row::{Action, NoticeAction};
 use super::*;
 use crate::web_page::{self, Page};
 
+/// How long a pane's pages go to Notices alone once the person has put one
+/// away, so that a program that keeps opening pages can't keep the status bar.
+const QUIET: Duration = Duration::from_secs(60);
+
+#[derive(Debug, Default)]
+pub(super) struct State {
+    /// Panes whose page someone is on, or has just opened, each with the
+    /// newest one asked about since. It waits until they are done, or it
+    /// would take the press meant for the page that was there.
+    held_back: BTreeMap<CardId, Option<TransientNotice>>,
+    /// When the person last put a page of a pane away.
+    put_away: BTreeMap<CardId, Instant>,
+}
+
 /// A pane's newest page. The host leads, since it is what the person decides
 /// by, and the row may cut the rest.
 fn notice(device: &str, card: CardId, url: &Url) -> TransientNotice {
@@ -44,16 +58,88 @@ pub(super) fn action(entry: &LoggedNotice) -> Option<NoticeAction> {
 
 impl Cagents {
     /// Programs on `device` opened `pages`.
-    pub(super) fn pages_asked(&mut self, device: &str, pages: Vec<Page>) {
+    pub(super) fn pages_asked(&mut self, device: &str, pages: Vec<Page>, now: Instant) {
         for page in pages {
             let Some(url) = web_page::address(&page.url) else {
                 continue;
             };
-            // Its pane may have closed since.
-            if let Some((card, _)) = self.session_card(page.session) {
-                self.notices.record(notice(device, card, &url));
+            // A page goes with its pane, which may have closed by now.
+            let Some((card, _)) = self.session_card(page.session) else {
+                continue;
+            };
+            let notice = notice(device, card, &url);
+            if self.page_would_land_on_another(card) {
+                self.notice_row.pages.held_back.insert(card, Some(notice));
+            } else {
+                self.record_page(card, notice, now);
             }
         }
+    }
+
+    /// Whether a new page of `card` would come where the person may be about
+    /// to open another. In Notices a new one moves all below it.
+    fn page_would_land_on_another(&self, card: CardId) -> bool {
+        let listed = self.chrome_ui.open_popup() == Some(chrome_ui::Popup::Notices)
+            && self
+                .notices
+                .entries
+                .iter()
+                .any(|entry| matches!(entry.notice.key, Some(NoticeKey::PageAsked(_))));
+        listed
+            || self.notice_row.pages.held_back.contains_key(&card)
+            || self.notice_row.held_notice().is_some_and(|id| {
+                self.notices
+                    .get(id)
+                    .is_some_and(|entry| entry.notice.key == Some(NoticeKey::PageAsked(card)))
+            })
+    }
+
+    fn record_page(&mut self, card: CardId, notice: TransientNotice, now: Instant) {
+        self.notices.record_at(notice, now);
+        let quiet = self
+            .notice_row
+            .pages
+            .put_away
+            .get(&card)
+            .is_some_and(|since| now.saturating_duration_since(*since) < QUIET);
+        if quiet && let Some(entry) = self.notices.entries.back_mut() {
+            entry.put_away = true;
+        }
+    }
+
+    /// Asks about the pages held back once the person has left the row and
+    /// Notices.
+    pub(super) fn settle_asked_pages(&mut self, now: Instant) {
+        if self.notice_row.pages.held_back.is_empty()
+            || self.notice_row.is_attended()
+            || self.chrome_ui.open_popup() == Some(chrome_ui::Popup::Notices)
+        {
+            return;
+        }
+        for (card, notice) in std::mem::take(&mut self.notice_row.pages.held_back) {
+            let open = self
+                .card_state(card)
+                .is_some_and(|state| state.existence.is_open());
+            if let Some(notice) = notice.filter(|_| open) {
+                self.record_page(card, notice, now);
+            }
+        }
+    }
+
+    /// The person puts away the notice `id`, or every one.
+    pub(super) fn put_pages_away(&mut self, id: Option<u64>, now: Instant) {
+        let quiet = &mut self.notice_row.pages.put_away;
+        quiet.retain(|_, since| now.saturating_duration_since(*since) < QUIET);
+        quiet.extend(
+            self.notices
+                .entries
+                .iter()
+                .filter(|entry| id.is_none_or(|id| entry.id == id))
+                .filter_map(|entry| match entry.notice.key {
+                    Some(NoticeKey::PageAsked(card)) => Some((card, now)),
+                    _ => None,
+                }),
+        );
     }
 
     /// The person opens the page the notice `id` asks about, as they would a
@@ -68,6 +154,8 @@ impl Cagents {
             return Task::none();
         };
         self.notices.dismiss(id);
+        // A second press in the same place must not open the next one.
+        self.notice_row.pages.held_back.entry(card).or_default();
         if self.chrome_ui.open_popup() == Some(chrome_ui::Popup::Notices) {
             self.chrome_ui.close();
         }
@@ -111,12 +199,17 @@ mod tests {
     }
 
     fn ask(app: &mut Cagents, session: TerminalId, url: &str) {
+        ask_at(app, session, url, Instant::now());
+    }
+
+    fn ask_at(app: &mut Cagents, session: TerminalId, url: &str, now: Instant) {
         app.pages_asked(
             "build-host",
             vec![Page {
                 session,
                 url: url.into(),
             }],
+            now,
         );
         app.settle_notice_row();
     }
@@ -140,6 +233,17 @@ mod tests {
     fn says(app: &Cagents) -> Option<(String, String)> {
         app.notice_row_says()
             .map(|(message, actions, _)| (message, actions.first().cloned().unwrap_or_default()))
+    }
+
+    fn attend(app: &mut Cagents, attended: bool) {
+        drop(app.update(Message::NoticeRow(Action::Attended(attended))));
+    }
+
+    fn addresses(app: &Cagents) -> Vec<String> {
+        app.notices
+            .recent()
+            .map(|entry| entry.notice.details.clone().unwrap())
+            .collect()
     }
 
     #[test]
@@ -183,12 +287,10 @@ mod tests {
         let stale = action(app.notices.recent().next().unwrap()).unwrap();
         ask(&mut app, second, "https://two.test/");
         ask(&mut app, first, "https://three.test/");
-        let asked: Vec<_> = app
-            .notices
-            .recent()
-            .map(|entry| entry.notice.details.clone().unwrap())
-            .collect();
-        assert_eq!(asked, ["https://three.test/", "https://two.test/"]);
+        assert_eq!(
+            addresses(&app),
+            ["https://three.test/", "https://two.test/"]
+        );
 
         // A press meant for the page that was there opens neither: the button
         // is another, and so is what it asks for.
@@ -197,6 +299,104 @@ mod tests {
         drop(app.update(stale.message));
         assert!(opened.lock().unwrap().is_empty());
         assert_eq!(app.notices.len(), 2);
+    }
+
+    /// What the program opens while the person is on the row waits, so the
+    /// press opens the page they read about, and a second press nothing.
+    #[test]
+    fn a_page_does_not_change_under_the_pointer() {
+        let (mut app, [(_, session), ..], opened) = app();
+        ask(&mut app, session, "https://github.com/login");
+        attend(&mut app, true);
+        ask(&mut app, session, "https://other.test/");
+        ask(&mut app, session, "https://evil.test/");
+        let shown = "Open github.com? A program on build-host asked to.";
+        assert_eq!(says(&app).unwrap().0, shown);
+        assert_eq!(addresses(&app), ["https://github.com/login"]);
+
+        let press = action(app.notices.recent().next().unwrap())
+            .unwrap()
+            .message;
+        let task = app.update(press);
+        polled_until_opened(task, &opened);
+        assert_eq!(
+            opened.lock().unwrap()[..],
+            [Url::parse("https://github.com/login").unwrap()]
+        );
+        assert_eq!(says(&app), None);
+        ask(&mut app, session, "https://last.test/");
+        assert_eq!(says(&app), None, "nor one that comes only now");
+
+        attend(&mut app, false);
+        assert_eq!(addresses(&app), ["https://last.test/"], "the newest alone");
+        assert!(says(&app).is_some());
+    }
+
+    /// A new page at the top of Notices would move the others down.
+    #[test]
+    fn pages_do_not_move_in_open_notices() {
+        let (mut app, [(_, first), (card, second), _], _) = app();
+        ask(&mut app, first, "https://one.test/");
+        drop(app.update(Message::ChromeUi(chrome_ui::Action::ToggleNotices)));
+        assert_eq!(app.chrome_ui.open_popup(), Some(chrome_ui::Popup::Notices));
+        ask(&mut app, first, "https://evil.test/");
+        ask(&mut app, second, "https://two.test/");
+        assert_eq!(addresses(&app), ["https://one.test/"]);
+
+        // One whose pane closes meanwhile goes with it.
+        app.card_state_mut(card).unwrap().existence = Existence::Closed {
+            tombstone: crate::model::Tombstone {
+                operation_id: None,
+                closed_at_unix_ms: 1,
+                reason: None,
+            },
+        };
+        app.chrome_ui.close();
+        app.settle_notice_row();
+        assert_eq!(addresses(&app), ["https://evil.test/"]);
+    }
+
+    /// A program that opens pages without end keeps the status bar only until
+    /// the person hides or dismisses one.
+    #[test]
+    fn a_page_put_away_keeps_its_panes_next_ones_out_of_the_row_for_a_minute() {
+        for dismiss in [false, true] {
+            let (mut app, [(_, first), (_, second), _], _) = app();
+            ask(&mut app, first, "https://one.test/");
+            let id = app.notices.recent().next().unwrap().id;
+            let before = Instant::now();
+            drop(app.update(if dismiss {
+                Message::DismissNotice(id)
+            } else {
+                Message::NoticeRow(Action::PutAway(notice_row::Source::Logged(id)))
+            }));
+            let after = Instant::now();
+            assert_eq!(says(&app), None);
+
+            // The same page again, and another.
+            for url in ["https://one.test/", "https://three.test/"] {
+                ask_at(
+                    &mut app,
+                    first,
+                    url,
+                    before + QUIET - Duration::from_secs(1),
+                );
+                assert_eq!(says(&app), None, "{url}");
+                assert_eq!(addresses(&app), [url], "Notices has it");
+            }
+            // Another pane's program is another matter.
+            ask(&mut app, second, "https://two.test/");
+            assert_eq!(
+                says(&app).unwrap().0,
+                "Open two.test? A program on build-host asked to."
+            );
+
+            ask_at(&mut app, first, "https://four.test/", after + QUIET);
+            assert_eq!(
+                says(&app).unwrap().0,
+                "Open four.test? A program on build-host asked to."
+            );
+        }
     }
 
     #[test]

@@ -157,9 +157,18 @@ pub(super) struct State {
     /// Notices alone.
     asked_stops: HashSet<TerminalId>,
     stops: Vec<ToldStop>,
+    pub(super) pages: asked_pages::State,
 }
 
 impl State {
+    /// The logged notice the person is on.
+    pub(super) fn held_notice(&self) -> Option<u64> {
+        match self.held? {
+            Source::Logged(id) => Some(id),
+            Source::Stop(_) => None,
+        }
+    }
+
     pub(super) fn is_attended(&self) -> bool {
         self.attended
     }
@@ -285,7 +294,9 @@ impl Cagents {
     /// went another way, and what the person is on, which nothing replaces.
     pub(super) fn settle_notice_row(&mut self) {
         let stops = self.standing_stops();
-        self.notice_row.follow_stops(&stops, Instant::now());
+        let now = Instant::now();
+        self.notice_row.follow_stops(&stops, now);
+        self.settle_asked_pages(now);
         if !self.notice_row.attended {
             self.notice_row.held = None;
             return;
@@ -305,6 +316,7 @@ impl Cagents {
                 match source {
                     Source::Logged(id) => {
                         recorded = self.put_update_failure_aside(Some(id));
+                        self.put_pages_away(Some(id), Instant::now());
                         self.notices.put_away(id);
                     }
                     Source::Stop(id) => self

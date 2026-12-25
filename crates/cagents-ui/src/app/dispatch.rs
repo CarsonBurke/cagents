@@ -3484,6 +3484,7 @@ impl Cagents {
                     Task::none()
                 };
                 let put_aside = self.put_update_failure_aside(None);
+                self.put_pages_away(None, Instant::now());
                 self.status = None;
                 self.notices.clear();
                 // An update or save-health notice can keep the popup open
@@ -3495,6 +3496,7 @@ impl Cagents {
             Message::DismissNotice(id) => {
                 let saved = self.acknowledge_notices(Some(id));
                 let put_aside = self.put_update_failure_aside(Some(id));
+                self.put_pages_away(Some(id), Instant::now());
                 self.notices.dismiss(id);
                 let reconciled = self.reconcile_notice_popup();
                 Task::batch([saved, put_aside, reconciled, self.refocus_notices()])

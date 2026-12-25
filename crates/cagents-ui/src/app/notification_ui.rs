@@ -1512,7 +1512,7 @@ impl Cagents {
             }
             Action::PagesAsked(pages) => {
                 if let Some(device) = crate::device::selected() {
-                    self.pages_asked(&device.name, pages);
+                    self.pages_asked(&device.name, pages, Instant::now());
                 }
                 Task::none()
             }
