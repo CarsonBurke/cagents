@@ -2,15 +2,20 @@ use super::*;
 use iced::runtime::clipboard::WriteResult;
 
 /// Result of asking the daemon's `chat.account_route.v1` which account a new
-/// local draft should start on.
+/// draft should start on.
 #[derive(Clone, Debug)]
 pub enum CapacityRouteOutcome {
     /// The daemon selected and reserved an account for the draft.
     Routed(crate::terminal_ipc::named::ChatAccountRouteReply),
-    /// The daemon could not answer (offline, busy, or predates the route), so
-    /// the window may fall back to the draft's shown account when it is not
-    /// blocked.
+    /// The daemon could not answer (offline or busy), so the window may fall
+    /// back to the draft's shown account when it is not blocked.
     Fallback,
+    /// The daemon predates the route. A device can keep an older one, so
+    /// there the window moves the draft off a blocked account by itself.
+    Unsupported,
+    /// The daemon selected another account, which doesn't have every skill
+    /// the draft names as the shown account has it.
+    LacksSkill,
     /// The daemon explicitly refused the send (for example, all accounts are
     /// blocked after refreshing stale alternates, or daemon shutdown
     /// committed).
@@ -204,6 +209,9 @@ pub enum Action {
     ),
     /// What the project a draft is about to start in brings was read.
     ProjectTrustChecked(Box<project_trust::Checked>),
+    /// The settings' list of projects was read, by the read's number. `None`
+    /// where it couldn't be.
+    ProjectTrustListed(u64, Option<Vec<cagents_ui_settings::ProjectAnswer>>),
     /// The person chose whether to trust the project a draft asks about.
     AnswerProjectTrust(Target, bool),
     /// Explicitly continue a settled saved-history reader in this same pane.
@@ -298,6 +306,8 @@ pub enum Action {
     Interrupt(Target),
     /// Lets a cancel waiting for its second press lapse, if it is that one.
     DisarmInterrupt(Target, Instant),
+    /// The Stop pressed at this time has had long enough to end its turn.
+    StopOverdue(Target, Instant),
     /// Takes back the message waiting for an automatic account switch to
     /// send it, keeping it in the composer.
     CancelAutomaticSend(CardId),
@@ -384,7 +394,8 @@ pub enum Action {
     /// Brings forward the tab of the agent whose ID starts with the given
     /// one, as the CLI printed it when a conversation started the agent.
     OpenAgent(String),
-    SessionResolved(Result<session_links::Destination, String>),
+    /// Where the session that the link's ID, or start of one, names is.
+    SessionResolved(String, Result<session_links::Destination, String>),
     SessionLinkOpened(Result<(), String>),
     SessionLinkWindowBackend(String, TerminalId, bool),
     SessionLinkToken(String, TerminalId, Option<String>),
@@ -435,6 +446,9 @@ pub enum Action {
     ProbeFigures(Target),
     /// What a device's daemon said of the images asked about.
     FiguresProbed(Target, Vec<images::figure::Probed>),
+    /// A picture a person waits for lacks memory that Markdown images out of
+    /// sight hold.
+    MakeImageRoom,
     /// A while after a Markdown image could not be shown: it is looked at
     /// again if it is still near the viewport.
     RecheckFigure(Target, u64),
@@ -457,9 +471,6 @@ pub enum Action {
     /// What in the pane's image viewer has the keyboard now, if anything.
     ImageKeyboard(Target, Option<images::ViewerFocus>),
     CloseImage(images::ViewerHost),
-    /// The image dialog closing on its own Escape, which the window then
-    /// leaves alone rather than also closing what it returns to.
-    EscapeImageDialog,
     ImageNext(images::ViewerHost, bool),
     /// The whole picture the viewer the host shows, opened as the given
     /// serial, read for the entry the string names.
@@ -545,7 +556,10 @@ pub enum Action {
     ComposerActions(Target, bool),
     /// What the reader has typed into the `+` menu's search.
     ComposerActionsQuery(Target, String),
-    /// Enter in the `+` menu's search: its first row that can be pressed.
+    /// Down or, when true, Up in the `+` menu's search: marks another row for
+    /// Enter to take.
+    ComposerActionsStep(Target, bool),
+    /// Enter in the `+` menu's search: the row it marks.
     ComposerActionsSubmit(Target),
     /// The `+` menu's search took the keyboard or lost it.
     ComposerSearchFocus(Target, bool),
@@ -603,11 +617,13 @@ pub enum Action {
         Result<file_suggestions::ReadResult, file_suggestions::ReadError>,
     ),
     Find(Target, String),
-    /// To the next newer match where it says so, or the next older one.
+    /// Back to the match before where it says so, or on to the next: through
+    /// those in one message, then to the next newer or older one.
     FindNext(Target, bool),
-    /// The same with an arrow key, which opens the list of matches.
+    /// To the next newer message with a match, or the next older one, with an
+    /// arrow key, which opens the list of matches.
     FindArrow(Target, bool),
-    /// Takes the match the list is at, or goes on to the next older one.
+    /// Takes the match the list is at, or goes on to the next one.
     FindEnter(Target),
     /// Goes to the listed match in this item.
     FindChoose(Target, String),
@@ -631,10 +647,13 @@ pub enum Action {
     /// Goes on toward the turn that filed a candidate, by the ticket of the
     /// press that asked, with what the daemon said of where it is.
     SeekFiledTurn(u64, Option<Result<Option<Box<chat::find::Found>>, String>>),
+    /// Goes on toward the place kept over a reconnect, with what the daemon
+    /// said of where it is.
+    SeekKeptPlace(Target, Option<kept_place::Answer>),
     /// The first and last item on screen, where a search starts from.
     FindFrom(Target, Option<(String, String)>),
     /// Where the person's own message beyond the loaded window is, by the
-    /// reader's intent it was looked for with.
+    /// reader's trip it was looked for on.
     OwnMessage(
         Target,
         u64,
@@ -653,6 +672,8 @@ pub enum Action {
     SelectionPrepared(Target, selection::Prepared),
     /// Copies what is selected in the transcript, or quotes it in the message.
     TakeSelection(Target, selection::Purpose),
+    /// Copies a link's address, or the full path of the file it names.
+    CopyLink(Target, markdown::Uri),
     /// Puts words of the conversation in the message, to write about.
     QuoteWords(Target, String),
     FindResume(Target, find_navigation::Intent),
@@ -704,6 +725,8 @@ pub enum Action {
     ComposerUndo(Target, bool),
     /// The composer's selection is about to be copied or cut.
     ComposerCopied(Target),
+    /// Copies what is selected in the composer, or cuts it when `true`.
+    CopyFromComposer(Target, bool),
     /// Opens the tray's `index`th image in the image viewer.
     OpenAttachment(Target, usize),
     /// The full-size pixels of a draft image the tray asked to open.
@@ -914,6 +937,7 @@ impl Action {
             | Self::FindGroups(target, ..)
             | Self::FindWhole(target, ..)
             | Self::FindFrom(target, ..)
+            | Self::SeekKeptPlace(target, ..)
             | Self::OwnMessage(target, ..)
             | Self::FindRoomChanged(target, ..)
             | Self::FindRoomSettled(target)
@@ -1044,6 +1068,7 @@ impl Action {
             Self::DeviceDraftStartPermissionChecked(..) => "DeviceDraftStartPermissionChecked",
             Self::LocalDraftStartPermissionChecked(..) => "LocalDraftStartPermissionChecked",
             Self::ProjectTrustChecked(..) => "ProjectTrustChecked",
+            Self::ProjectTrustListed(..) => "ProjectTrustListed",
             Self::AnswerProjectTrust(..) => "AnswerProjectTrust",
             Self::ResumeSaved(..) => "ResumeSaved",
             Self::HistoryResumeCheckpointed(..) => "HistoryResumeCheckpointed",
@@ -1087,6 +1112,7 @@ impl Action {
             Self::Command(..) => "Command",
             Self::Interrupt(..) => "Interrupt",
             Self::DisarmInterrupt(..) => "DisarmInterrupt",
+            Self::StopOverdue(..) => "StopOverdue",
             Self::CancelAutomaticSend(..) => "CancelAutomaticSend",
             Self::CommandFinished(..) => "CommandFinished",
             Self::StopCameLate(..) => "StopCameLate",
@@ -1153,6 +1179,7 @@ impl Action {
             Self::RecheckPagePreview(..) => "RecheckPagePreview",
             Self::ProbeFigures(..) => "ProbeFigures",
             Self::FiguresProbed(..) => "FiguresProbed",
+            Self::MakeImageRoom => "MakeImageRoom",
             Self::RecheckFigure(..) => "RecheckFigure",
             Self::FigureOutOfSight => "FigureOutOfSight",
             Self::Figure(..) => "Figure",
@@ -1160,7 +1187,6 @@ impl Action {
             Self::FocusImage(..) => "FocusImage",
             Self::ImageKeyboard(..) => "ImageKeyboard",
             Self::CloseImage(..) => "CloseImage",
-            Self::EscapeImageDialog => "EscapeImageDialog",
             Self::ImageNext(..) => "ImageNext",
             Self::ViewerLoaded(..) => "ViewerLoaded",
             Self::ResumeImageViewer(..) => "ResumeImageViewer",
@@ -1192,6 +1218,7 @@ impl Action {
             Self::MoveDraftOffMissingProvider(..) => "MoveDraftOffMissingProvider",
             Self::ComposerActions(..) => "ComposerActions",
             Self::ComposerActionsQuery(..) => "ComposerActionsQuery",
+            Self::ComposerActionsStep(..) => "ComposerActionsStep",
             Self::ComposerActionsSubmit(..) => "ComposerActionsSubmit",
             Self::ComposerSearchFocus(..) => "ComposerSearchFocus",
             Self::ComposerName(..) => "ComposerName",
@@ -1227,6 +1254,7 @@ impl Action {
             Self::FindGroups(..) => "FindGroups",
             Self::FindWhole(..) => "FindWhole",
             Self::SeekFiledTurn(..) => "SeekFiledTurn",
+            Self::SeekKeptPlace(..) => "SeekKeptPlace",
             Self::FindFrom(..) => "FindFrom",
             Self::OwnMessage(..) => "OwnMessage",
             Self::FindTryAgain(..) => "FindTryAgain",
@@ -1235,6 +1263,7 @@ impl Action {
             Self::SelectionRequested(..) => "SelectionRequested",
             Self::SelectionPrepared(..) => "SelectionPrepared",
             Self::TakeSelection(..) => "TakeSelection",
+            Self::CopyLink(..) => "CopyLink",
             Self::QuoteWords(..) => "QuoteWords",
             Self::FindResume(..) => "FindResume",
             Self::FindExpired(..) => "FindExpired",
@@ -1255,6 +1284,7 @@ impl Action {
             Self::ToggleLocalQuote(..) => "ToggleLocalQuote",
             Self::ComposerUndo(..) => "ComposerUndo",
             Self::ComposerCopied(..) => "ComposerCopied",
+            Self::CopyFromComposer(..) => "CopyFromComposer",
             Self::OpenAttachment(..) => "OpenAttachment",
             Self::AttachmentOpened(..) => "AttachmentOpened",
             Self::Model(..) => "Model",
@@ -1382,6 +1412,7 @@ impl Action {
             | Self::ComposerUp(..)
             | Self::ComposerCursor(..)
             | Self::Paste(..)
+            | Self::CopyFromComposer(..)
             | Self::CancelAttachmentTransfers(..)
             | Self::RetryUnsentAttachments(..)
             | Self::DiscardUnsentAttachments(..)
@@ -1458,6 +1489,7 @@ impl Action {
             | Self::DictationRemove(..)
             | Self::ComposerActions(..)
             | Self::ComposerActionsQuery(..)
+            | Self::ComposerActionsStep(..)
             | Self::ComposerActionsSubmit(..)
             | Self::ComposerName(..)
             | Self::BranchPicker(..)
@@ -1484,6 +1516,7 @@ impl Action {
             | Self::FindRetry(..)
             | Self::FindTryAgain(..)
             | Self::TakeSelection(..)
+            | Self::CopyLink(..)
             | Self::CloseFind(..)
             | Self::LeaveFind(..)
             | Self::Attach(..)
@@ -1595,6 +1628,7 @@ impl Action {
             | Self::DeviceDraftStartPermissionChecked(..)
             | Self::LocalDraftStartPermissionChecked(..)
             | Self::ProjectTrustChecked(..)
+            | Self::ProjectTrustListed(..)
             | Self::HistoryResumeCheckpointed(..)
             | Self::PastedImage(..)
             | Self::PastedText(..)
@@ -1608,6 +1642,7 @@ impl Action {
             | Self::RoutingUsageTimedOut(..)
             | Self::CapacityRouted(..)
             | Self::DisarmInterrupt(..)
+            | Self::StopOverdue(..)
             | Self::CommandFinished(..)
             | Self::StopCameLate(..)
             | Self::ProviderParkedBeforeSend(..)
@@ -1628,6 +1663,7 @@ impl Action {
             | Self::LocalPromptPrepared(..)
             | Self::ChangedFileResolved(..)
             | Self::ImageLoaded(..)
+            | Self::MakeImageRoom
             | Self::LoadFigure(..)
             | Self::FigureLoaded(..)
             | Self::ProbeFigures(..)
@@ -1639,8 +1675,6 @@ impl Action {
             | Self::RecheckPagePreview(..)
             | Self::ThumbnailLoaded(..)
             | Self::ImageKeyboard(..)
-            // The image dialog's own Escape.
-            | Self::EscapeImageDialog
             | Self::ViewerLoaded(..)
             | Self::ResumeImageViewer(..)
             | Self::ImageZoomed(..)
@@ -1665,6 +1699,7 @@ impl Action {
             | Self::FindGroups(..)
             | Self::FindWhole(..)
             | Self::SeekFiledTurn(..)
+            | Self::SeekKeptPlace(..)
             | Self::FindFrom(..)
             | Self::OwnMessage(..)
             | Self::FindHighlight(..)
@@ -1896,7 +1931,7 @@ impl Action {
                 ImageRef::Transcript(target, _) | ImageRef::Viewer(ViewerHost::Pane(target), _),
                 ImageCommand::OpenExternally,
             )
-            | Self::Figure(target, _, FigureCommand::Open | FigureCommand::OpenSource) => {
+            | Self::Figure(target, _, FigureCommand::Open { .. } | FigureCommand::OpenSource) => {
                 Some(*target)
             }
             // The copy the window keeps of a page is this computer's.

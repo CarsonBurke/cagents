@@ -328,6 +328,40 @@ impl History {
         through: Option<u64>,
         ending: bool,
     ) -> Result<Self, Unindexed> {
+        #[cfg(test)]
+        if history_scan::READS.get() == history_scan::Reads::Both {
+            use history_scan::{READS, Reads, assert_same};
+            let version = |file: &File| {
+                file.metadata()
+                    .and_then(|now| Ok((now.len(), now.modified()?)))
+            };
+            let index = |reads| {
+                READS.set(reads);
+                let index = Self::index_from(
+                    file.try_clone().expect("a file open in a test"),
+                    id,
+                    tool_bytes_limit,
+                    tool_count_limit,
+                    stops.clone(),
+                    stopped_by_updates,
+                    from,
+                    through,
+                    ending,
+                );
+                READS.set(Reads::Both);
+                index
+            };
+            let before = version(&file).ok();
+            let (kept, whole) = (index(Reads::Kept), index(Reads::Whole));
+            // Another thread of the test may write to it meanwhile.
+            if before.is_some() && before == version(&file).ok() {
+                assert_eq!(kept.is_ok(), whole.is_ok(), "one way of reading fails");
+                if let (Ok(kept), Ok(whole)) = (&kept, &whole) {
+                    assert_same(kept, whole);
+                }
+            }
+            return kept;
+        }
         use std::io::BufRead as _;
         let read_started = SystemTime::now();
         let metadata = file
@@ -348,7 +382,8 @@ impl History {
         let mut reader = std::io::BufReader::new((&mut file).take(end - before));
         let mut nodes = HashMap::<String, HistoryNode>::new();
         let mut parents = std::collections::HashSet::new();
-        let mut message_offsets = HashMap::<String, usize>::new();
+        // Where each message began, and how many blocks of it were read.
+        let mut message_offsets = HashMap::<String, (u64, usize)>::new();
         let mut first_message = None;
         let mut retracted = std::collections::HashSet::<String>::new();
         let mut queued_sources = HashMap::<String, String>::new();
@@ -594,13 +629,17 @@ impl History {
                 first_message = value["message"]["id"].as_str().map(str::to_owned);
             }
             let message_id = value["message"]["id"].as_str().unwrap_or(uuid);
-            let base = nodes
-                .get(uuid)
-                .map(|node| node.range.2)
-                .unwrap_or_else(|| *message_offsets.get(message_id).unwrap_or(&0));
+            let (message_start, read) = message_offsets
+                .get(message_id)
+                .copied()
+                .unwrap_or((record_offset, 0));
+            let base = nodes.get(uuid).map_or(read, |node| node.range.2);
             message_offsets.insert(
                 message_id.into(),
-                base + value["message"]["content"].as_array().map_or(1, Vec::len),
+                (
+                    message_start,
+                    base + value["message"]["content"].as_array().map_or(1, Vec::len),
+                ),
             );
             let range = (record_offset, count as u64, base);
             let order = record_offset as usize;
@@ -707,6 +746,7 @@ impl History {
                     asks,
                     tool_result_carrier,
                     range,
+                    message_start,
                     order,
                     tool_refs,
                     agents,
@@ -960,7 +1000,7 @@ impl History {
                 message: record
                     .message_id
                     .as_ref()
-                    .and_then(|id| Some((id.clone(), *message_offsets.get(id)?))),
+                    .and_then(|id| Some((id.clone(), message_offsets.get(id)?.1))),
                 visible,
                 shown: false,
                 retry_at: None,
@@ -1069,16 +1109,18 @@ impl History {
             .collect();
         let stopped_tools =
             index_stopped_tools(&nodes, &stop_markers, &provider_stops, &result_calls);
-        let active_offsets: HashSet<u64> = seen
+        // Of the calls made together, only some lead to the newest record, and
+        // so do only some of their results. All are the branch's.
+        let active_messages: HashSet<u64> = seen
             .iter()
             .filter_map(|uuid| nodes.get(*uuid))
-            .filter(|node| node.visible && node.top_level)
-            .map(|node| node.range.0)
+            .filter(|node| node.assistant)
+            .map(|node| node.message_start)
             .collect();
         let mut plan_call_sites = HashSet::new();
         for (uuid, blocks) in node_plan_calls {
-            if seen.contains(uuid.as_str())
-                && let Some(node) = nodes.get(&uuid)
+            if let Some(node) = nodes.get(&uuid)
+                && active_messages.contains(&node.message_start)
                 && node.visible
                 && node.top_level
             {
@@ -1090,11 +1132,9 @@ impl History {
         let mut plan_result_records = HashSet::new();
         if !plan_call_sites.is_empty() {
             for (&result_offset, deps) in &result_calls {
-                if active_offsets.contains(&result_offset)
-                    && deps.iter().any(|&(_, (call_offset, _, _, call_block))| {
-                        plan_call_sites.contains(&(call_offset, call_block))
-                    })
-                {
+                if deps.iter().any(|&(_, (call_offset, _, _, call_block))| {
+                    plan_call_sites.contains(&(call_offset, call_block))
+                }) {
                     plan_result_records.insert(result_offset);
                 }
             }
@@ -1373,10 +1413,7 @@ impl History {
                 .and_then(|dir| {
                     self.agent_ids
                         .get(tool)
-                        .filter(|agent| {
-                            !agent.is_empty()
-                                && agent.bytes().all(|byte| byte.is_ascii_alphanumeric())
-                        })
+                        .filter(|agent| names_a_sidecar(agent))
                         .and_then(|agent| {
                             sidecar_meta(&dir.join(format!("agent-{agent}.meta.json")))
                         })
@@ -1532,7 +1569,7 @@ impl History {
                 continue;
             };
             let agent_id = stem.strip_prefix("agent-").unwrap_or("");
-            if agent_id.is_empty() || !agent_id.bytes().all(|byte| byte.is_ascii_alphanumeric()) {
+            if !names_a_sidecar(agent_id) {
                 continue;
             }
             let Some(meta) = sidecar_meta(&meta_path) else {

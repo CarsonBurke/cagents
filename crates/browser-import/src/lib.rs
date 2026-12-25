@@ -324,37 +324,11 @@ fn cancelled(cancel: &AtomicBool) -> Result<(), Error> {
     }
 }
 
-/// Boundary-aware host matching for callers offering a scoped selection.
-pub fn matches_host(host: &str, scope: &str) -> bool {
-    let host = host.trim_start_matches('.');
-    let scope = scope.trim_start_matches('.');
-    !scope.is_empty()
-        && (host.eq_ignore_ascii_case(scope)
-            || host.len() > scope.len()
-                && host
-                    .get(host.len() - scope.len()..)
-                    .is_some_and(|tail| tail.eq_ignore_ascii_case(scope))
-                && host.as_bytes()[host.len() - scope.len() - 1] == b'.')
-}
-
 #[cfg(feature = "desktop-keyring")]
 pub use keyring::DesktopKeys;
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn scoped_hosts_respect_label_boundaries() {
-        assert!(super::matches_host(".sub.example.com", "example.com"));
-        assert!(super::matches_host("EXAMPLE.COM", "example.com"));
-        assert!(!super::matches_host("notexample.com", "example.com"));
-        assert!(!super::matches_host(
-            "example.com.attacker.test",
-            "example.com"
-        ));
-        assert!(!super::matches_host("é.test", "a.test"));
-        assert!(!super::matches_host("example.com", ""));
-    }
-
     /// Each browser's key is read under the name its build writes, which
     /// follows branding: forks share Chromium's unless they patch it.
     #[test]

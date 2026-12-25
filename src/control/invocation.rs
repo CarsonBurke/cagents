@@ -46,6 +46,12 @@ pub(crate) fn reads_stdin(argv: &[String]) -> bool {
         TopCommand::Agent {
             command: AgentCommand::Spawn { prompt, .. } | AgentCommand::Send { prompt, .. },
         } => prompt.reads_stdin(),
+        TopCommand::Terminal {
+            command: TerminalCommand::Write { text, file, .. },
+        } => {
+            text.as_deref().is_some_and(standard_input)
+                || file.as_deref().is_some_and(standard_input)
+        }
         TopCommand::Linear(linear) => linear.reads_stdin(),
         TopCommand::Automation { command } => command.reads_stdin(),
         TopCommand::Command { command } => command.reads_stdin(),
@@ -128,8 +134,8 @@ pub(crate) fn coordination(argv: &[String], stdin: Text) -> Option<Kind> {
                 directory: directory
                     .map(|directory| directory.display().to_string())
                     .unwrap_or_default(),
-                channel,
-                placement: channel.map(crate::agent_execution::Placement::Channel),
+                channel: known(channel.as_ref()),
+                placement: known(channel.as_ref()).map(crate::agent_execution::Placement::Channel),
                 waits: wait.wait,
             }),
             AgentCommand::Send {
@@ -450,6 +456,14 @@ fn arrived(output: &str) -> Vec<crate::chat::coordination::Received> {
         })
 }
 
+/// The channel an ID names. A title's is known once the reply says it.
+fn known(channel: Option<&Handle<crate::model::ChannelId>>) -> Option<crate::model::ChannelId> {
+    match channel? {
+        Handle::Id(id) => Some(*id),
+        Handle::Named(_) => None,
+    }
+}
+
 /// The leading subcommand words of `argv`, such as `terminal list`. It reads
 /// the commands [`parse_cli`] built parsing the same `argv`.
 fn subcommand_path(argv: &[String]) -> String {
@@ -740,6 +754,14 @@ mod tests {
         assert_eq!(spawn.channel, Some(channel));
         assert_eq!(spawn.model, "gpt-6-luna");
         assert!(spawn.provider.is_empty());
+
+        // Only the reply says which channel a title named.
+        let Kind::Spawn(named) =
+            parse("cagents agent spawn --channel research Review", None).unwrap()
+        else {
+            panic!()
+        };
+        assert!(named.channel.is_none() && named.placement.is_none());
     }
 
     #[test]
@@ -934,6 +956,15 @@ mod tests {
         );
         assert_eq!(outcome.run.unwrap().result, "Done.");
         assert_eq!(outcome.receipt, None);
+
+        // With every agent slot taken it says at once that it waits for one.
+        let outcome = super::outcome(
+            &prompt,
+            "Accepted agent 1a2b3c4d run 5e6f7a8b; no agent slot is free\nhint: `cagents agent list` shows them\nagent 1a2b3c4d (claude) run 5e6f7a8b Succeeded\n\nDone.",
+        );
+        let run = outcome.run.unwrap();
+        assert_eq!(run.state, Some(crate::agent_execution::State::Succeeded));
+        assert_eq!(run.result, "Done.");
     }
 
     #[test]

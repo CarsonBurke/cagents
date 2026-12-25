@@ -193,6 +193,7 @@ pub(super) fn start_publishing(
         source.as_ref(),
         retrying,
         replacing_login,
+        reconnect.is_some(),
     )?;
     if let Some(pane) = reconnect.and_then(|reconnect| reconnect.pane.as_ref()) {
         require_direct_resume_pane(host, pane)?;
@@ -719,6 +720,15 @@ pub(super) fn start_publishing(
             effort.as_deref(),
         );
     }
+    // The issued descriptor stays as it is: this start alone names the switch.
+    let assumes_sandbox = process_launch.provider == Provider::Antigravity
+        && super::super::agent_execution::sandbox::keep(
+            host,
+            [session.id, requested_source.id],
+            process_launch.session_id.as_deref(),
+            &mut process_launch.recipe,
+        )
+        .map_err(retryable_unavailable)?;
     let (mut spec, mut adapter) = if let Some(owned_socket) = owned_socket {
         chat::protocol::codex::create_with_listener_for_start(&process_launch, owned_socket)
     } else if source.is_some() {
@@ -757,7 +767,8 @@ pub(super) fn start_publishing(
         execution.is_some(),
         &mut spec,
         adapter.as_mut(),
-    );
+    )
+    .map_err(error)?;
     let remote = retained_actor::enabled(session.launch.provider, &spec.transport);
     if direct_resume.is_some()
         && (remote
@@ -827,9 +838,13 @@ pub(super) fn start_publishing(
             .map(|(_, opened)| opened.directory.as_ref()),
     )?;
     let mut initial = adapter.initialize_for_start().map_err(setup_error)?;
-    initial
-        .events
-        .extend(untrusted.clone().map(chat::Event::Item));
+    initial.events.extend(
+        untrusted
+            .clone()
+            .into_iter()
+            .chain(assumes_sandbox.then(super::super::agent_execution::sandbox::notice))
+            .map(chat::Event::Item),
+    );
     let store = chat::runtime::preflight_for_start(&spec, &mut initial).map_err(setup_error)?;
     if terminate_source && source.is_none() {
         return Err(error("Source termination requires an exact host proof"));
@@ -877,7 +892,11 @@ pub(super) fn start_publishing(
                     "Chat already owns work; attach instead of starting another writer",
                 ));
             }
-            validate_proof(session.proof.as_ref(), state.proof())?;
+            // A reconnect names the earlier daemon's process, which it has
+            // proved ended, and only a saved transcript can stand here then.
+            if reconnect.is_none() || !record.handle().is_read_only_history() {
+                validate_proof(session.proof.as_ref(), state.proof())?;
+            }
             if record.session().launch.provider != session.launch.provider
                 || record.session().launch.recipe != session.launch.recipe
                 || record.handle().session_id() != session.launch.session_id

@@ -296,9 +296,15 @@ impl Shown {
     /// to speak for itself.
     pub fn correcting(reported: ActivityState, known: Standing) -> Option<Self> {
         let nothing_reported = matches!(reported, ActivityState::Idle | ActivityState::Unknown);
+        // The turn is over: what it started, or planned, goes on without it.
+        let turn_over = nothing_reported
+            || matches!(
+                reported,
+                ActivityState::LeftRunning | ActivityState::Scheduled
+            );
         match known {
             Standing::Limited => Some(Self::Limited),
-            Standing::Failed(failure) if nothing_reported => Some(Self::Failed(failure)),
+            Standing::Failed(failure) if turn_over => Some(Self::Failed(failure)),
             Standing::Starting if nothing_reported => Some(Self::Starting),
             Standing::Stopping if reported == ActivityState::Working => Some(Self::Stopping),
             Standing::NotConnected if nothing_reported => {
@@ -419,7 +425,23 @@ impl SessionAccount {
     /// The window that limits the account most; see
     /// [`RemainingWindow::tightest`](crate::account::info::RemainingWindow::tightest).
     pub fn tightest(&self) -> Option<&crate::account::info::RemainingWindow> {
-        crate::account::info::RemainingWindow::tightest(&self.remaining)
+        crate::account::info::RemainingWindow::tightest(&self.remaining, self.verdict())
+    }
+
+    /// How the account stands now that some of its windows may have reset;
+    /// see [`RemainingWindow::standing`](crate::account::info::RemainingWindow::standing).
+    pub fn standing(&self) -> Option<crate::account::UsageStatus> {
+        self.verdict().map(|verdict| {
+            crate::account::info::RemainingWindow::standing(&self.remaining, verdict)
+        })
+    }
+
+    fn verdict(&self) -> Option<crate::account::Verdict> {
+        self.status.map(|status| crate::account::Verdict {
+            status,
+            ordinary_usage_allowed: self.ordinary_usage_allowed,
+            observed_at: self.observed_at,
+        })
     }
 }
 

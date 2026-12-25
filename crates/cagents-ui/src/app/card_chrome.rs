@@ -422,39 +422,41 @@ impl Cagents {
             matches!(card.kind, CardKind::Terminal(_))
                 && !self.chrome_ui.terminal_ordinals.contains_key(&card.id)
         }) {
+            // A long-lived workspace has a terminal here for each one ever
+            // closed, so their folders are looked up in one index.
+            let terminals: Vec<(CardId, Option<u32>, PathBuf)> = {
+                let roots = self.lazy_worktree_roots();
+                self.durable
+                    .cards
+                    .iter()
+                    .filter_map(|card| {
+                        let ordinal = self.chrome_ui.terminal_ordinals.get(&card.id).copied();
+                        if ordinal.is_none() && !matches!(card.kind, CardKind::Terminal(_)) {
+                            return None;
+                        }
+                        let scope = self
+                            .unchanneled_card_worktree_indexed(card, &roots)
+                            .map(Path::to_owned)
+                            .unwrap_or_default();
+                        Some((card.id, ordinal, scope))
+                    })
+                    .collect()
+            };
+            let next_ordinals = &mut self.chrome_ui.terminal_next_ordinals;
             // Moved worktrees keep their pane numbers. Seed the counters from
             // the current scopes before assigning numbers in saved order.
-            for card in &self.durable.cards {
-                if let Some(ordinal) = self.chrome_ui.terminal_ordinals.get(&card.id).copied() {
-                    let scope = self
-                        .unchanneled_card_worktree(card)
-                        .unwrap_or_else(|| Path::new(""))
-                        .to_owned();
-                    let next = self
-                        .chrome_ui
-                        .terminal_next_ordinals
-                        .entry(scope)
-                        .or_default();
+            for (_, ordinal, scope) in &terminals {
+                if let Some(ordinal) = *ordinal {
+                    let next = next_ordinals.entry(scope.clone()).or_default();
                     *next = (*next).max(ordinal);
                 }
             }
-            for card in &self.durable.cards {
-                if !matches!(card.kind, CardKind::Terminal(_))
-                    || self.chrome_ui.terminal_ordinals.contains_key(&card.id)
-                {
-                    continue;
+            for (card, ordinal, scope) in terminals {
+                if ordinal.is_none() {
+                    let next = next_ordinals.entry(scope).or_default();
+                    *next += 1;
+                    self.chrome_ui.terminal_ordinals.insert(card, *next);
                 }
-                let scope = self
-                    .unchanneled_card_worktree(card)
-                    .unwrap_or_else(|| Path::new(""))
-                    .to_owned();
-                let next = self
-                    .chrome_ui
-                    .terminal_next_ordinals
-                    .entry(scope)
-                    .or_default();
-                *next += 1;
-                self.chrome_ui.terminal_ordinals.insert(card.id, *next);
             }
         }
         // Closed cards keep their numbers until they leave the saved list.
@@ -1309,10 +1311,11 @@ impl Cagents {
     pub(super) fn fail_terminal_creation(&mut self, card: CardId, reason: &str, requested: bool) {
         // A sign-in's busy callback port keeps the fixed explanation the
         // sign-in recovery recognizes.
-        let login_busy = matches!(
+        let login_busy = (matches!(
             self.card_state(card).map(|state| &state.kind),
             Some(CardKind::Terminal(session)) if account::login::is_codex_browser(&session.launch)
-        ) && account::login::callback_failed(reason);
+        ) && account::login::callback_failed(reason))
+        .then(|| self.browser_sign_in_busy(card));
         let failure = terminal_failure::creation_failure(reason, login_busy);
         self.sidebar_state.clear_agent_activity(card);
         self.mark_runtime_failed(card, failure.message().to_owned());
@@ -1322,7 +1325,8 @@ impl Cagents {
                 Raised::asked_if(requested),
                 terminal_failure::creation_title(self.notice_pane_name(card).as_deref()),
             )
-            .with_details(reason.to_owned())
+            // The daemon can't tell which control the sign-in came from.
+            .with_details(login_busy.unwrap_or(reason))
             .with_key(NoticeKey::TerminalStart(card)),
         );
     }
@@ -1460,7 +1464,13 @@ impl Cagents {
             || self.antigravity_recovery_home(card).is_some()
         {
             FailedPaneLead::Nothing
-        } else if browser && self.browser_unavailable_reason().is_some() {
+        } else if browser
+            && (self.browser_unavailable_reason().is_some()
+                || matches!(
+                    self.cards.get(&card),
+                    Some(CardRuntime::Failed(terminal_failure::Failure::BrowserInUse))
+                ))
+        {
             FailedPaneLead::SystemBrowser
         } else if self.terminal_retry_unavailable(card) {
             FailedPaneLead::NewTerminal
@@ -1627,6 +1637,9 @@ impl Cagents {
         self.lifecycle.remove(card);
         self.sidebar_state.clear_agent_activity(card);
         self.set_residency(card, Residency::Hibernated);
+        if !already_ended {
+            self.terminal_end_seen(card);
+        }
         // An install says how it went once its agent has been looked for.
         let installs = matches!(
             self.card_state(card).map(|state| &state.kind),

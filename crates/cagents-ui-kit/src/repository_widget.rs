@@ -13,6 +13,7 @@ use std::{
 #[path = "editor_widget.rs"]
 pub mod text_editor;
 
+mod conflicts;
 mod device_host;
 mod diff_find;
 mod diff_layout;
@@ -31,8 +32,9 @@ mod trail;
 mod typing;
 mod update;
 mod view;
+pub use conflicts::KeptLines;
 pub use device_host::{EarlierSaves, SelectedDevice, UnreachableDevice};
-pub use diff_selection::LinesRef;
+pub use diff_selection::{DiffKeyboard, LinesRef};
 pub use file_host::{DeviceFiles, FileHost};
 pub use match_target::{MatchMiss, MatchTarget};
 pub use runtime::ClosingSave;
@@ -41,9 +43,9 @@ pub use typing::LineEdit;
 #[cfg(test)]
 use view::{
     DIFF_MARKER_WIDTH, DIFF_ROW_PADDING, DiffAnnotationMeasure, DiffFold, DiffHorizontalContent,
-    DiffReviewContext, DiffScrollGeometry, DiffScrollObserver, DiffScrollPolicy,
-    DiffViewportReport, DrawnCode, completion_row, diff_fold_row, diff_header, diff_model_view,
-    diff_surface, editable_document_view, editor_surface, find_strip, inline_diff_row,
+    DiffScrollGeometry, DiffScrollObserver, DiffScrollPolicy, DiffViewportReport, DrawnCode,
+    completion_row, diff_fold_row, diff_header, diff_model_view, diff_surface,
+    disk_comparison_view, editable_document_view, editor_surface, find_strip, inline_diff_row,
     inline_diff_row_with_review, pdf_document_view, replace_field_key, split_diff_row,
     split_diff_row_with_review, staging_choices,
 };
@@ -55,7 +57,7 @@ pub use view::{
     view_with_review,
 };
 use view::{
-    DiffTypography, corresponding_change, corresponding_row, diff_row_lines,
+    DiffReviewContext, DiffTypography, corresponding_change, corresponding_row, diff_row_lines,
     local_file_error_detail, read_only_detail, review_begin_anchor,
 };
 #[cfg(test)]
@@ -105,11 +107,12 @@ use crate::{
     lsp::{LspCompletionItem, LspDocumentId, LspPosition, LspRange, LspTextEdit},
     model::{CardId, RepositoryView},
     repository::{
-        CancellationToken, ChangeArea, ChangeKind, ChangedPath, CommitSummary, ConflictKind,
-        DiffBasis, DiffContent, DiffSide, FileInventoryDigest, FileInventoryRead,
-        HISTORY_PAGE_SIZE, HistoryRequest, HistoryRevision, MAX_DIFF_SIDE_BYTES,
+        CancellationToken, ChangeArea, ChangeKind, ChangedPath, CommitSummary, Conflict,
+        ConflictKind, ConflictSide, DiffBasis, DiffContent, DiffSide, FileInventoryDigest,
+        FileInventoryRead, HISTORY_PAGE_SIZE, HistoryRequest, HistoryRevision, MAX_DIFF_SIDE_BYTES,
         MAX_FILE_INVENTORY_OUTPUT_BYTES, Oid, ProcessFailureKind, RepoPath, RepositoryError,
-        RepositoryService, RepositorySnapshot, StatusSnapshot, ValidatedRefName, WorkingFiles,
+        RepositoryService, RepositorySnapshot, ResolveConflictRequest, ShownConflict,
+        StatusSnapshot, ValidatedRefName, WorkingFiles,
     },
     ui_controls::{Icon, icon_button},
 };
@@ -681,7 +684,7 @@ impl TabFocus<'_> {
     pub fn description(self) -> String {
         let toggle = self.toggle.map(|chord| {
             crate::interaction::KeyChord::new(chord)
-                .label()
+                .spoken()
                 .into_owned()
         });
         if self.moves {
@@ -692,7 +695,7 @@ impl TabFocus<'_> {
             description
         } else {
             let mut description =
-                "Tab indents. To leave the editor, press Escape, then Tab or Shift+Tab.".to_owned();
+                "Tab indents. To leave the editor, press Escape, then Tab or Shift Tab.".to_owned();
             if let Some(chord) = toggle {
                 description.push_str(&format!(" Press {chord} to make Tab move focus instead."));
             }
@@ -1031,6 +1034,25 @@ pub enum RepositoryAction {
         hunk: HunkRef,
         stage: bool,
     },
+    /// Makes one side of the conflict on screen, which was `shown`, the file.
+    /// Run by the host, as [`RepositoryRuntime::conflict_resolution`] says.
+    ResolveConflict {
+        card: CardId,
+        shown: Box<ShownConflict>,
+        keep: ConflictSide,
+    },
+    /// Replaces one of the conflicts marked in the text at `revision` with the
+    /// lines kept of it, as one edit that Undo takes back.
+    KeepLines {
+        card: CardId,
+        revision: u64,
+        conflict: usize,
+        keep: KeptLines,
+    },
+    /// Opens the text of a file in conflict at the first of its conflicts.
+    EditConflicts {
+        card: CardId,
+    },
     /// [`Self::StageHunk`] for the changes among the selected lines alone;
     /// [`RepositoryRuntime::line_staging`] says what to run.
     StageLines {
@@ -1292,8 +1314,13 @@ pub enum DiffTextCommand {
     /// Stages them, or unstages them in the staged comparison.
     StageLines,
     RevertLines,
+    /// [`Self::StageLines`] for the whole change that has them.
+    StageChange,
+    RevertChange,
     OpenInEditor,
     AskAgent,
+    /// Begins a review comment on the lines.
+    Comment,
     SelectAll,
     Find,
 }
@@ -1360,6 +1387,9 @@ impl RepositoryAction {
             | Self::CopyImage { card }
             | Self::StageSelected { card, .. }
             | Self::StageHunk { card, .. }
+            | Self::ResolveConflict { card, .. }
+            | Self::KeepLines { card, .. }
+            | Self::EditConflicts { card }
             | Self::StageLines { card, .. }
             | Self::RevertLines { card, .. }
             | Self::LinesRefused { card, .. }
@@ -1636,6 +1666,8 @@ struct EditorDocument {
     /// The brackets last found beside the caret, for the text and caret they
     /// were found at.
     matched_brackets: std::cell::Cell<Option<typing::MatchedBrackets>>,
+    /// The conflicts last read from the text, and at which revision.
+    conflicts: std::cell::RefCell<Option<(u64, Arc<conflicts::Conflicts>)>>,
 }
 
 /// What a save whose disk didn't confirm it means for the text. The write
@@ -2846,6 +2878,14 @@ enum Search {
 /// lists after it, before the next `HEAD`.
 const MAX_SEARCH_RETRIES: u8 = 2;
 
+/// What a comparison of `path` showed before it was read again and had no
+/// change left, which it may be before Git's list says where the change went.
+struct EmptiedDiff {
+    path: PathBuf,
+    basis: DiffBasis,
+    model: Arc<DiffModel>,
+}
+
 /// A comparison the pane went over to because an agent staged, unstaged or
 /// committed the change being read.
 #[derive(Debug, Clone, PartialEq)]
@@ -3370,6 +3410,8 @@ pub struct RepositoryRuntime {
     kept_comparison: Option<(PathBuf, DiffBasis)>,
     /// The change on screen, once Git no longer lists it.
     departed: Option<Departed>,
+    /// The change last on screen in a comparison that has none any more.
+    emptied: Option<EmptiedDiff>,
     /// The comparison the pane went over to by itself.
     followed: Option<Followed>,
     /// Whose disk and Git answer this pane's reads, listings and
@@ -3443,6 +3485,9 @@ pub struct RepositoryRuntime {
     /// A Git mutation of this worktree has been admitted and has not
     /// finished, so the comparison on screen may already be out of date.
     index_mutation_in_flight: bool,
+    /// What was last reverted, until the host has said so; see
+    /// [`RepositoryRuntime::take_reverted`].
+    reverted: Option<String>,
     /// Last comparison stays readable while Git refreshes this file, or
     /// while it is rebuilt in a new presentation.
     stale_diff: Option<RetainedDiff>,
@@ -4767,5 +4812,7 @@ fn repository_files(files: &WorkingFiles, status: &StatusSnapshot) -> Vec<Reposi
         .collect()
 }
 
+#[cfg(test)]
+mod diff_page_tests;
 #[cfg(test)]
 mod tests;

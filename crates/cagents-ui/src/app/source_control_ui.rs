@@ -194,6 +194,7 @@ impl Cagents {
                 ]));
             }
             Err(error) => {
+                crate::ui_trace::forget("changes shown");
                 self.replace_source_control(SourceControlModel::failed(key, error));
                 self.cancel_branch_changes();
                 // A device that could not be read once is tried again later.
@@ -209,6 +210,7 @@ impl Cagents {
         };
         self.apply_worktree_status(&key, &snapshot.status);
         self.replace_source_control(model);
+        crate::ui_trace::arrived("changes shown");
         // A worktree's first read decides which Git view it opens on.
         if let Some(source) = self.sidebar_model.source_control.as_ref() {
             self.sidebar_state.settle_changes_tab(source);
@@ -482,7 +484,35 @@ impl Cagents {
             return ControlFlow::Break(Task::none());
         };
         let kind = mutation.queue.behind.unwrap_or(mutation.kind);
-        let fetched = kind == MutationKind::Fetch && report.is_none();
+        // What it changed may be out of sight, or nothing at all.
+        let done = match kind {
+            _ if report.is_some() => None,
+            MutationKind::Fetch => Some("Fetched the remote’s commits"),
+            MutationKind::Commit if committed => Some("Committed your changes"),
+            MutationKind::Push => Some("Pushed your branch"),
+            MutationKind::Stash => Some("Stashed your changes"),
+            MutationKind::RestoreStash => Some("Restored the stash"),
+            MutationKind::DropStash => Some("Deleted the stash"),
+            // Git may have stopped again at a later step.
+            MutationKind::Continue => Some("Continued past that step"),
+            MutationKind::Skip => Some("Skipped that step"),
+            _ => None,
+        };
+        // Git may keep the commits of the steps already done, so this says no
+        // more than that.
+        let aborted = (kind == MutationKind::Abort && report.is_none()).then(|| {
+            mutation.during.map_or_else(
+                || "Aborted".to_owned(),
+                |operation| format!("Aborted the {}", operation.noun()),
+            )
+        });
+        // Of several clicked in turn, the last.
+        let indexed = match mutation.kind {
+            _ if report.is_some() || mutation.queue.questioned => None,
+            MutationKind::Stage => Some("Staged the changes"),
+            MutationKind::Unstage => Some("Unstaged the changes"),
+            _ => None,
+        };
         // Otherwise "Cancelling…" would end as if it had been cancelled.
         let outran_cancel = match kind {
             _ if report.is_some() || !mutation.cancellation.is_cancelled() => None,
@@ -505,6 +535,7 @@ impl Cagents {
             | MutationKind::Unstage
             | MutationKind::Discard
             | MutationKind::RestoreDiscarded
+            | MutationKind::ResolveConflict
             | MutationKind::Abort
             | MutationKind::Continue
             | MutationKind::Skip
@@ -578,14 +609,15 @@ impl Cagents {
             // captured here, so the other Git actions keep their notices.
             self.resolve_notice(notice_key);
         }
-        if fetched {
-            // It may have found nothing, and then nothing else would change.
-            self.status = Some(TransientNotice::success(
-                Raised::Asked,
-                "Fetched the remote’s commits",
-            ));
-        } else if let Some(notice) = outran_cancel {
+        if let Some(notice) = outran_cancel {
             self.status = Some(TransientNotice::warning(Raised::Asked, notice));
+        } else if let Some(done) = aborted.or_else(|| done.map(str::to_owned)) {
+            self.status = Some(TransientNotice::success(Raised::Asked, done));
+        } else if let Some(indexed) = indexed {
+            self.status = Some(
+                TransientNotice::success(Raised::Asked, indexed)
+                    .with_key(NoticeKey::GitIndex(key.clone())),
+            );
         }
         // Navigation does not cancel Git. Only this exact completion
         // releases the worktree, then the index is read afresh.

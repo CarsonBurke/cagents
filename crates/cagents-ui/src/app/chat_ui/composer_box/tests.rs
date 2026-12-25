@@ -147,6 +147,70 @@ fn the_keyboard_returns_to_the_terminal_it_came_from() {
     opens_and_returns(app, card);
 }
 
+/// What `event` asks the chats for in `window`, without it being done.
+fn asks_for(window: &mut Window<'_>, event: keyboard::Event) -> Vec<&'static str> {
+    let (messages, _) = window.deliver_event(event);
+    messages
+        .iter()
+        .filter_map(|message| match message {
+            Message::ChatUi(action) => Some(action.name()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Enter sends from the box and Escape closes it. Pressed twice, neither sends
+/// the draft in the chat the keyboard went back to, nor stops its turn.
+#[test]
+fn a_key_that_closed_the_box_does_nothing_in_the_chat_pressed_again() {
+    for key in [Named::Enter, Named::Escape] {
+        let (mut app, _, card) = in_a_chat();
+        app.settings.chat_enter_sends = true;
+        chat_runtime_mut(&mut app, card)
+            .replace_draft(text_editor::Content::with_text("Half a message"));
+        let pane = card_control_id(card, "chat-composer");
+        let mut window = Window::new(&mut app);
+        window.focus(&pane);
+        press(&mut window, [shortcut()]);
+        write(&mut window, "hello");
+        press(&mut window, [named(key)]);
+        assert!(!window.app.quick_chat.is_shown());
+        assert_eq!(window.focused().as_ref(), Some(&pane));
+
+        let again = asks_for(&mut window, named(key));
+        assert!(again.contains(&"RequestKeyIgnored"), "{key:?}: {again:?}");
+        assert!(!again.contains(&"Submit"), "{key:?}: {again:?}");
+
+        chat_runtime(window.app, card).composer_rests.set(None);
+        let later = asks_for(&mut window, named(Named::Enter));
+        assert!(later.contains(&"Submit"), "{key:?}: {later:?}");
+    }
+}
+
+/// The Escape that closed the box, pressed twice or held down, isn't for the
+/// program in the terminal behind it. Any other key is, and the next Escape.
+#[test]
+fn an_escape_that_closed_the_box_reaches_no_terminal_pressed_again() {
+    let (mut app, card, _directory) = in_a_terminal();
+    add_project(&mut app, "acme-api", API);
+    let terminal = app.card_keyboard_focus(card);
+    let mut window = Window::new(&mut app);
+    window.focus(&terminal);
+    press(&mut window, [shortcut(), named(Named::Escape)]);
+    assert!(!window.app.quick_chat.is_shown());
+    assert_eq!(window.focused(), Some(terminal));
+    for repeat in [true, false] {
+        let escape = KeyPress::named(Named::Escape).repeat(repeat).event();
+        let again = asks_for(&mut window, escape);
+        assert!(again.contains(&"RequestKeyIgnored"), "{repeat}: {again:?}");
+    }
+
+    for key in [typed('x'), named(Named::Escape)] {
+        let taken = asks_for(&mut window, key.clone());
+        assert!(!taken.contains(&"RequestKeyIgnored"), "{key:?}: {taken:?}");
+    }
+}
+
 #[test]
 fn the_keyboard_returns_to_the_editor_it_came_from() {
     let (mut app, card) = editing_repository_app();

@@ -134,6 +134,7 @@ pub mod project_catalog;
 pub mod project_location;
 pub mod project_sessions;
 pub mod project_trust;
+pub mod prompt_data;
 pub mod proposals;
 #[cfg(any(feature = "ui", feature = "host"))]
 pub mod pull_request_checkout;
@@ -181,6 +182,8 @@ pub use cagents_repository::worktree_content;
 pub mod worktree_creation;
 pub mod worktree_deletion;
 pub mod worktree_setup;
+#[cfg(any(feature = "ui", feature = "host", not(test)))]
+pub mod worktree_snapshot;
 pub use terminal::ipc as terminal_ipc;
 /// The shared half of the sidebar model. Ungated: the CLI mutates it, the
 /// daemon owns it and the UI mirrors it, so all three lanes name these types.

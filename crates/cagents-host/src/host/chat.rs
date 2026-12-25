@@ -15,8 +15,9 @@ pub(super) use capacity::open_saved_history;
 mod codex_owners;
 mod commands;
 mod publish;
-mod trust;
+pub(super) mod trust;
 use publish::*;
+pub(in crate::host) use trust::mode_within_limits;
 mod account_recovery;
 #[cfg(all(test, target_os = "linux"))]
 pub(in crate::host) use account_recovery::BEFORE_RETAINED_UPGRADE_CONFIRMATION;
@@ -43,8 +44,8 @@ pub(super) use upgrade::record_agent_search_path;
 use upgrade::*;
 pub(super) use upgrade::{
     close_terminal_actor, owns_codex_listener, paired_upgrade_recipe, preflight_for_terminal_close,
-    resolve_upgrade, restore_upgrade, restore_upgrade_with_queue_budget, restored_terminal_source,
-    stop_failed_upgrade_restore, validate_upgrade_environment,
+    replays, resolve_upgrade, restore_upgrade, restore_upgrade_with_queue_budget,
+    restored_terminal_source, stop_failed_upgrade_restore, validate_upgrade_environment,
 };
 pub(super) mod codex_reconnect;
 mod console_relaunch;

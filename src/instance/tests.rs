@@ -338,17 +338,21 @@ fn window_ownership_cannot_combine_different_descriptors() {
 #[test]
 fn opaque_editor_identity_preserves_editors_without_blocking_unrelated_hardened_processes() {
     let process = tempfile::tempdir().unwrap();
-    for (name, editor) in [
-        ("unrelated-daemo", false),
-        ("ceditor", true),
-        ("ceditor-develop", true),
-    ] {
-        fs::write(process.path().join("comm"), format!("{name}\n")).unwrap();
+    let names: [(&[u8], bool); 5] = [
+        (b"unrelated-daemo", false),
+        // Linux cuts a name at 15 bytes, which can split a character.
+        (b"unrelated-da\xe2\x82", false),
+        (b"ceditor\xe2\x82", false),
+        (b"ceditor", true),
+        (b"ceditor-develop", true),
+    ];
+    for (name, editor) in names {
+        fs::write(process.path().join("comm"), [name, b"\n"].concat()).unwrap();
         let result = editor_executable(
             process.path(),
             Err(io::Error::from(io::ErrorKind::PermissionDenied)),
         );
-        assert_eq!(result.is_err(), editor, "{name}");
+        assert_eq!(result.is_err(), editor, "{name:?}");
         if !editor {
             assert!(result.unwrap().is_none());
         }
@@ -410,7 +414,7 @@ fn automatic_cleanup_preserves_older_and_unregistered_independent_editors() {
     assert!(verified_editors_in(runtime.path(), processes.path()).is_err());
 }
 
-fn guard_in(runtime: &Path) -> UiUpdateGuard {
+pub(crate) fn guard_in(runtime: &Path) -> UiUpdateGuard {
     UiUpdateGuard {
         lock: Some(
             owned_lock(
@@ -1295,9 +1299,7 @@ fn recovery_guard_relaunch_and_drop_keep_attachment_policy_out_of_ordinary_launc
         // argv or environment policy to inherit.
         launch_window_at(
             &executable,
-            false,
-            Some(PRIMARY_WINDOW),
-            None,
+            PRIMARY_WINDOW,
             WindowRestorePolicy::Ordinary,
             #[cfg(target_os = "linux")]
             None,
@@ -1854,6 +1856,31 @@ fn device_window_relaunch_retains_target_and_missing_identity_fails_closed() {
 }
 
 #[test]
+fn a_running_window_tells_which_device_it_shows() {
+    let runtime = tempdir().unwrap();
+    let lease = |slot: &str| runtime.path().join(slot_lock_name(slot));
+    let slot = crate::device::scoped_window_slot("build-host", "primary");
+    assert_eq!(device_shown_by(&lease("primary")), None);
+    assert_eq!(
+        device_shown_by(&lease(&slot)).as_deref(),
+        Some("another computer"),
+        "a name that can't be read doesn't make it a window of this computer"
+    );
+    owned_lock(
+        &runtime.path().join(device_identity_file_name(&slot)),
+        libc::LOCK_EX,
+    )
+    .unwrap()
+    .file_mut()
+    .write_all(b"build-host")
+    .unwrap();
+    assert_eq!(
+        device_shown_by(&lease(&slot)).as_deref(),
+        Some("build-host")
+    );
+}
+
+#[test]
 fn saved_window_enumeration_retains_inactive_stores_and_refuses_excess() {
     let root = tempdir().unwrap();
     let primary = root.path().join("sessions.sqlite3");
@@ -1937,6 +1964,40 @@ fn update_launch_fence_blocks_new_windows_and_retains_old_version_fence() {
     assert!(WindowLease::acquire_in(runtime.path(), true, None).is_ok());
 }
 
+/// Two running windows, of which the second refuses to be prepared for an
+/// update each time. Each ends with the requests it was sent, up to its
+/// release.
+pub(crate) fn two_windows_one_refusing(
+    runtime: &Path,
+    reason: &'static str,
+) -> Vec<std::thread::JoinHandle<Vec<String>>> {
+    [(PRIMARY_WINDOW, false), ("window-2", true)]
+        .into_iter()
+        .map(|(slot, veto)| {
+            let lease = owned_lock(&runtime.join(slot_lock_name(slot)), libc::LOCK_EX).unwrap();
+            let listener = crate::descriptor::bind(runtime.join(slot_socket_name(slot))).unwrap();
+            std::thread::spawn(move || {
+                let _lease = lease;
+                let mut actions = Vec::<String>::new();
+                while actions
+                    .last()
+                    .is_none_or(|action| action != "update-cancel")
+                {
+                    let (stream, _) = crate::descriptor::accept(&listener).unwrap();
+                    let action = read_capped_line(&stream).unwrap();
+                    if veto && action == "update-prepare" {
+                        writeln!(&stream, "error: {reason}").unwrap();
+                    } else {
+                        writeln!(&stream, "ok").unwrap();
+                    }
+                    actions.push(action);
+                }
+                actions
+            })
+        })
+        .collect()
+}
+
 #[test]
 fn one_window_veto_cancels_every_prepared_window_before_any_close() {
     let runtime = tempdir().unwrap();
@@ -1948,28 +2009,7 @@ fn one_window_veto_cancels_every_prepared_window_before_any_close() {
     )
     .unwrap();
     let legacy = owned_lock(&runtime.path().join(APPLICATION_LOCK_FILE), libc::LOCK_SH).unwrap();
-    let mut workers = Vec::new();
-    for (slot, veto) in [(PRIMARY_WINDOW, false), ("window-2", true)] {
-        let lease = owned_lock(&runtime.path().join(slot_lock_name(slot)), libc::LOCK_EX).unwrap();
-        let listener =
-            crate::descriptor::bind(runtime.path().join(slot_socket_name(slot))).unwrap();
-        workers.push(std::thread::spawn(move || {
-            let _lease = lease;
-            let mut actions = Vec::new();
-            for _ in 0..2 {
-                let (stream, _) = crate::descriptor::accept(&listener).unwrap();
-                let action = read_capped_line(&stream).unwrap();
-                let response = if veto && action == "update-prepare" {
-                    "error: unsaved editor"
-                } else {
-                    "ok"
-                };
-                writeln!(&stream, "{response}").unwrap();
-                actions.push(action);
-            }
-            actions
-        }));
-    }
+    let workers = two_windows_one_refusing(runtime.path(), "unsaved editor");
     let mut guard = UiUpdateGuard {
         lock: Some(lock),
         _legacy_fence: legacy,

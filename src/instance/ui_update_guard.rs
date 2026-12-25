@@ -116,6 +116,24 @@ pub fn update_in_progress() -> bool {
         .is_err()
 }
 
+/// A window's own answer that it can't take part in an update now: something
+/// open in it would be lost, it couldn't save itself, or it was no longer
+/// preparing. Unlike a window that can't be reached or doesn't answer, it
+/// goes on working and says why, in `reason`.
+#[derive(Debug, thiserror::Error)]
+#[error("A window isn't ready. {reason}")]
+pub(crate) struct WindowRefusal {
+    pub(crate) reason: String,
+}
+
+impl WindowRefusal {
+    fn error(reason: &str) -> io::Error {
+        io::Error::other(Self {
+            reason: reason.to_owned(),
+        })
+    }
+}
+
 pub(super) fn update_window(
     runtime: &Path,
     slot: &str,
@@ -785,9 +803,7 @@ impl UiUpdateGuard {
     /// Flush and freeze windows while a candidate asks for destructive consent.
     /// Dropping the guard cancels preparation without closing a window.
     pub(crate) fn prepare_windows(&mut self, timeout: Duration) -> io::Result<Vec<String>> {
-        self.prepare_windows_waiting(timeout, |reason| {
-            Err(io::Error::other(format!("A window isn't ready. {reason}")))
-        })
+        self.prepare_windows_waiting(timeout, |reason| Err(WindowRefusal::error(reason)))
     }
 
     /// [`Self::prepare_windows`], which asks a window that isn't ready, as
@@ -832,7 +848,7 @@ impl UiUpdateGuard {
                         let reason = response.strip_prefix("error: ").unwrap_or(&response);
                         waits(reason)?;
                         waited = true;
-                        io::Error::other(format!("A window isn't ready. {reason}"))
+                        WindowRefusal::error(reason)
                     }
                     // Waited for, it may have been closed instead.
                     Err(_) if waited && !running_window_slots(&self.runtime)?.contains(&slot) => {
@@ -1525,9 +1541,7 @@ impl UiUpdateGuard {
     ) -> io::Result<Option<String>> {
         launch_window_at_with_device(
             executable,
-            false,
-            Some(slot),
-            None,
+            slot,
             self.restore_policy,
             device_name,
             #[cfg(target_os = "linux")]
