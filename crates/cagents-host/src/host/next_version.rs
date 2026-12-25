@@ -37,6 +37,9 @@ pub const PREPARE: &str = "--prepare-update";
 
 /// How often it notices that the computer slept or changed networks.
 const TICK: Duration = Duration::from_secs(30);
+/// How long somebody waits for this to become the version that starts, which
+/// takes it a minute after an update.
+const UNSELECTED: Duration = Duration::from_secs(if cfg!(test) { 0 } else { 10 * 60 });
 /// A nap shorter than this leaves the network as it was.
 const NAP: Duration = Duration::from_secs(60);
 /// A line is one event, and what a broken program prints is none.
@@ -185,6 +188,16 @@ impl Shared {
         };
         drop(preparing);
         self.changed.notify();
+    }
+
+    /// Nobody looks for now, and nobody has asked for it.
+    fn say_idle(&self) {
+        let mut preparing = self.preparing();
+        let looking = |it: &mut Preparing| it.state == Preparing::LOOKING;
+        if !self.asked.load(Ordering::Acquire) && preparing.take_if(looking).is_some() {
+            drop(preparing);
+            self.changed.notify();
+        }
     }
 
     /// Says why it goes on only at the next attempt.
@@ -388,8 +401,8 @@ fn keep(
     let mut sleeps = SleepWatch::new(NAP);
     let mut network = cagents_stage::network();
     let mut settled = false;
-    // Somebody asked, and no look since had an answer.
-    let mut waited_for = false;
+    // Since when somebody waits for a look that has an answer.
+    let mut waits_since = None;
     service::spawn("cagents-next-version", TICK, move || {
         let Some(observed) = shared.wake.generation() else {
             return Turn::Stop;
@@ -397,7 +410,7 @@ fn keep(
         if !settled {
             settled = settle();
             // What was asked for before could not be had until now.
-            if settled && waited_for {
+            if settled && waits_since.is_some() {
                 schedule.ask();
             }
         }
@@ -412,19 +425,30 @@ fn keep(
         let asked = shared.asked.swap(false, Ordering::Acquire);
         if asked {
             schedule.ask();
-            waited_for = true;
+            waits_since = Some(now);
         }
         let left = schedule.wait(now);
         if !left.is_zero() {
             return wait(&shared, observed, left.min(TICK));
         }
+        let waited_for = waits_since.is_some();
         let looked = if (waited_for || network != 0) && may_look(waited_for) {
             look(&shared, cagentsd())
         } else {
+            match waits_since {
+                Some(since) if now.saturating_sub(since) >= UNSELECTED => {
+                    shared.say_failed("another version of cagents is selected here");
+                    waits_since = None;
+                }
+                Some(_) => {}
+                None => shared.say_idle(),
+            }
             // As if somebody else were at it: it may be different soon.
             Looked::Busy
         };
-        waited_for &= looked != Looked::Done;
+        if looked == Looked::Done {
+            waits_since = None;
+        }
         let spread = getrandom::u32().map_or(0.5, |random| f64::from(random) / f64::from(u32::MAX));
         schedule.looked(since_boot().unwrap_or(now), looked, spread);
         Turn::Continue
@@ -504,10 +528,14 @@ fn look(shared: &Shared, mut cagentsd: Command) -> Looked {
             if let Ok(event) = serde_json::from_slice::<Event>(&line) {
                 let event = match (event, &first) {
                     // Whoever asked for one learns what became of it.
-                    (Event::Current, Some(first)) if first != crate::version() => Event::Failed {
-                        reason: format!("cagents {first} is not available for this computer"),
-                        detail: String::new(),
-                    },
+                    (Event::Current, Some(first))
+                        if cagents_stage::newer(first, crate::version()).unwrap_or(true) =>
+                    {
+                        Event::Failed {
+                            reason: format!("cagents {first} is not available for this computer"),
+                            detail: String::new(),
+                        }
+                    }
                     (event, _) => event,
                 };
                 shared.say(&event);
@@ -522,10 +550,10 @@ fn look(shared: &Shared, mut cagentsd: Command) -> Looked {
         last,
         Some(Event::Ready { .. } | Event::Current | Event::Failed { .. })
     ) {
-        // Unless somebody has asked for another one meanwhile.
-        let mut asked = shared.first();
-        if *asked == first {
-            *asked = None;
+        // Unless somebody has asked for this or another one meanwhile.
+        let _preparing = shared.preparing();
+        if !shared.asked.load(Ordering::Acquire) {
+            *shared.first() = None;
         }
     }
     match last {
@@ -688,10 +716,11 @@ echo '{"event":"ready","version":"0.2.21","tree":"/x/versions/0.2.21-1"}'"#,
         let keeper = keeper(folder.path(), r#"echo '{"event":"current"}'"#);
         for (version, why) in [
             (
-                "0.0.1",
-                Some("cagents 0.0.1 is not available for this computer"),
+                "99.0.0",
+                Some("cagents 99.0.0 is not available for this computer"),
             ),
             (crate::version(), None),
+            ("0.0.1", None),
         ] {
             keeper.handle().ask(Some(version)).unwrap();
             until("nobody says so", || {
@@ -701,6 +730,17 @@ echo '{"event":"ready","version":"0.2.21","tree":"/x/versions/0.2.21-1"}'"#,
             let preparing = keeper.handle().preparing();
             assert_eq!(preparing.and_then(|it| it.why).as_deref(), why);
         }
+    }
+
+    #[test]
+    fn nobody_waits_forever_for_a_version_that_is_not_selected() {
+        let cagentsd = || -> Command { panic!("it must not look") };
+        let keeper = keep(cagentsd, |_| false).unwrap();
+        keeper.handle().ask(None).unwrap();
+        until("nobody says so", || {
+            let preparing = keeper.handle().preparing();
+            preparing.is_some_and(|it| it.state == Preparing::FAILED && it.why.is_some())
+        });
     }
 
     #[test]

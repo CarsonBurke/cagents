@@ -521,7 +521,7 @@ pub fn is_version(text: &str) -> bool {
 }
 
 /// Whether version `one` comes after `other`.
-fn newer(one: &str, other: &str) -> Result<bool> {
+pub fn newer(one: &str, other: &str) -> Result<bool> {
     let parse = |text: &str| {
         Version::parse(text)
             .map_err(|_| Error::Invalid(format!("{text:?} is not a version of cagents")))
