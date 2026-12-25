@@ -283,7 +283,8 @@ impl Cagents {
     /// The device answered about a setup, whose answer may have been lost
     /// before. Told again only that it was handed out, nobody here can say
     /// whether another window ran its commands, and they must not run twice,
-    /// so that is left to the person.
+    /// so that is left to the person. Nor can they say that every file was
+    /// copied, since the device's service may have ended partway.
     pub(in crate::app) fn settle_lost_device_setup(
         &mut self,
         operation: OperationId,
@@ -295,27 +296,34 @@ impl Cagents {
         }
         let lost = self.device_ui.creations.setups.remove(&operation);
         self.resolve_notice(NoticeKey::DeviceSetup(operation));
-        let Some(lost) = lost.filter(|lost| {
-            skipped
-                && lost
-                    .intent
-                    .plan
-                    .as_ref()
-                    .is_some_and(|plan| !plan.commands.is_empty())
-        }) else {
+        let Some(lost) = lost.filter(|_| skipped) else {
+            return;
+        };
+        let Some(plan) = lost.intent.plan.as_ref() else {
+            return;
+        };
+        let name = worktree_name(&lost.worktree);
+        let message = if plan.requires_trust() {
+            // Whether the commands are trusted only the device can say.
+            format!(
+                "The connection dropped while {name} was being set up, so its setup commands \
+                 weren't run from this window. If no other window ran them, open a terminal in \
+                 the worktree. If you haven't trusted them, read them with `cagents work setup \
+                 show` and trust them with `cagents work setup trust`. Then enter `cagents work \
+                 setup run .`"
+            )
+        } else if !plan.copy.is_empty() {
+            format!(
+                "The connection dropped while {name} was being set up, so some of its files may \
+                 not have been copied. To copy any that are missing, open a terminal in the \
+                 worktree and enter `cagents work setup run .`"
+            )
+        } else {
             return;
         };
         self.status = Some(
-            TransientNotice::warning(
-                Raised::Asked,
-                format!(
-                    "The connection dropped while {} was being set up, so its setup commands \
-                     weren't run from this window. If no other window ran them, open a terminal \
-                     in the worktree and enter `cagents work setup run .`",
-                    worktree_name(&lost.worktree)
-                ),
-            )
-            .with_key(NoticeKey::DeviceSetup(operation)),
+            TransientNotice::warning(Raised::Asked, message)
+                .with_key(NoticeKey::DeviceSetup(operation)),
         );
     }
 

@@ -3208,7 +3208,12 @@ mod tests {
         assert_eq!(said(&app), Some(lost));
         answer(&mut app, true, skipped());
         let held = said(&app).expect("a notice");
-        assert!(held.contains("`cagents work setup run .`"), "{held}");
+        // Commands nobody has trusted are refused, so trusting them is first.
+        let steps = ["show", "trust", "run ."].map(|step| {
+            held.find(&format!("`cagents work setup {step}`"))
+                .unwrap_or_else(|| panic!("{step} is missing from {held}"))
+        });
+        assert!(steps.is_sorted(), "{held}");
         assert_eq!(app.cards.len(), terminals, "nothing is run blindly");
         assert!(!app.device_ui.creations.asks_again_for_setup(operation));
 
@@ -3225,11 +3230,15 @@ mod tests {
         );
         assert_eq!(said(&app), None);
 
-        // Without commands there is nothing left to run.
+        // Without commands, files may still not have been copied, as when the
+        // device's service ended partway. There is nothing to trust.
         lose(&mut app, &[]);
         drop(app.catch_up_device_creations(true));
         answer(&mut app, true, skipped());
-        assert_eq!(said(&app), None);
+        let held = said(&app).expect("a notice");
+        assert!(held.contains("may not have been copied"), "{held}");
+        assert!(held.contains("`cagents work setup run .`"), "{held}");
+        assert!(!held.contains("setup trust"), "{held}");
     }
 
     /// Creating on a device is the same dialog and the same row: Create waits
