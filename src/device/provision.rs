@@ -1161,9 +1161,7 @@ fn plan(
                 note: None,
             });
         }
-        Daemon::Stopped | Daemon::Unknown(_)
-            if remote.off_path && speaks_with(remote) =>
-        {
+        Daemon::Stopped | Daemon::Unknown(_) if remote.off_path && speaks_with(remote) => {
             return refuse(remote.missing_profile_message(device));
         }
         Daemon::Stopped if speaks_with(remote) => {

@@ -447,10 +447,15 @@ full, in the protocol it opened its connection with, including the optional
 requests both know by name. It refuses such a client only the requests that
 prepare it for an update, which belong to the version that installs it.
 
-What a session starts keeps calling the `cagents` it began with, which can be
-out of that range one day, or ahead of it after going back to an earlier
-version. So an installed CLI first asks the daemon which protocols it reads. If
-its own isn't among them, the CLI of the version that serves takes its place,
+Going back to an earlier version leaves clients that are newer than the daemon.
+The newer side always speaks the older one's protocol: the daemon refuses the
+first greeting in its own protocol, and the client greets it again in that one
+on the same connection.
+
+What a session starts keeps calling the `cagents` it began with, for as long as
+the session lives. An update can leave the two without a protocol they share, so
+an installed CLI first asks the daemon which protocols it reads. If this CLI
+speaks none of them, the CLI of the version that serves takes its place,
 with the same arguments, input and environment. A session's hooks and its
 scheduling tools do the same. Commands that start, stop, update or describe the
 daemon stay with the CLI they were given to.

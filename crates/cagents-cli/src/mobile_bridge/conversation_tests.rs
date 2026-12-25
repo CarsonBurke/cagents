@@ -13,7 +13,7 @@ use cagents::{
     agent::Provider,
     chat::{find::Earlier, own_window::Held},
     model::{BootId, HostIncarnation, HostSessionId},
-    terminal::ipc::{ClientEnvelope, read_frame},
+    terminal::ipc::{ClientEnvelope, PROTOCOL_VERSION, read_frame},
 };
 
 const WAIT: Duration = Duration::from_secs(10);

@@ -21,8 +21,8 @@ use crate::{
     terminal::{
         self, TerminalSpawnOptions,
         ipc::{
-            ClientEnvelope, ClientRequest, FrameError, PROTOCOL_VERSION, ProtocolError,
-            ProtocolErrorCode, ResumeCursor, SHUTDOWN_VERSION, SUPPRESS_GRID_REPLAY,
+            ClientEnvelope, ClientRequest, FrameError, OLDEST_PROTOCOL, PROTOCOL_VERSION,
+            ProtocolError, ProtocolErrorCode, ResumeCursor, SHUTDOWN_VERSION, SUPPRESS_GRID_REPLAY,
             ServerEnvelope, ServerMessage, ServerResponse, ShutdownCapability, ShutdownOperation,
             ShutdownOutcome, ShutdownPreflight, TerminalDescriptor, TerminalSnapshot,
             TerminalVisibility,

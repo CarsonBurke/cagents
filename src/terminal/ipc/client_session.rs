@@ -371,6 +371,41 @@ mod tests {
         }
     }
 
+    /// Only an older service that this build still speaks with is greeted
+    /// again, and only when it answered the greeting itself.
+    #[test]
+    fn an_older_service_in_the_range_is_greeted_again_in_its_own_protocol() {
+        use super::super::OLDEST_PROTOCOL;
+
+        let next = PROTOCOL_VERSION + 1;
+        let answer = |version, request_id| ServerEnvelope {
+            version,
+            request_id,
+            ..connected()
+        };
+        for version in OLDEST_PROTOCOL..next {
+            assert_eq!(
+                Greeting::of(&answer(version, Some(7)), next, 7),
+                Greeting::Again(version)
+            );
+            // The service refused the client before it read the greeting.
+            assert_eq!(
+                Greeting::of(&answer(version, None), next, 7),
+                Greeting::Answered(version)
+            );
+        }
+        for version in [OLDEST_PROTOCOL - 1, next, next + 1] {
+            assert_eq!(
+                Greeting::of(&answer(version, Some(7)), next, 7),
+                Greeting::Answered(next)
+            );
+        }
+        assert_eq!(
+            Greeting::of(&answer(OLDEST_PROTOCOL, Some(7)), OLDEST_PROTOCOL, 7),
+            Greeting::Answered(OLDEST_PROTOCOL)
+        );
+    }
+
     #[test]
     fn accepts_matching_proofs_only_at_the_selected_protocol() {
         let mut envelope = connected();

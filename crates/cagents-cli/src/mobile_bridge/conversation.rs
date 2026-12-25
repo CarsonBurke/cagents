@@ -406,26 +406,28 @@ struct Arrived {
 
 impl Arrived {
     fn read(reader: &mut UnixStream, protocol: u16) -> Result<Option<Self>, FrameError> {
-        Ok(match decoding_from(protocol, || named::read_response(reader))? {
-            None => None,
-            Some(Frame::Baseline(envelope)) => Some(Self {
-                envelope,
-                scope: None,
-            }),
-            // A watch asks for nothing else by name.
-            Some(Frame::Named(named)) => {
-                let (scope, response) = named.decode_payload::<Reply>()?.decode()?;
-                Some(Self {
-                    envelope: ServerEnvelope {
-                        version: named.version,
-                        request_id: Some(named.request_id),
-                        proof: named.proof,
-                        message: ServerMessage::Response { response },
-                    },
-                    scope: Some(scope),
-                })
-            }
-        })
+        Ok(
+            match decoding_from(protocol, || named::read_response(reader))? {
+                None => None,
+                Some(Frame::Baseline(envelope)) => Some(Self {
+                    envelope,
+                    scope: None,
+                }),
+                // A watch asks for nothing else by name.
+                Some(Frame::Named(named)) => {
+                    let (scope, response) = named.decode_payload::<Reply>()?.decode()?;
+                    Some(Self {
+                        envelope: ServerEnvelope {
+                            version: named.version,
+                            request_id: Some(named.request_id),
+                            proof: named.proof,
+                            message: ServerMessage::Response { response },
+                        },
+                        scope: Some(scope),
+                    })
+                }
+            },
+        )
     }
 }
 

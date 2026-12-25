@@ -15,8 +15,8 @@ use crate::{
         PROTOCOL_VERSION, ProtocolErrorCode, ServerEnvelope, ServerMessage,
         capabilities::{Capabilities, Hello, read_answer},
         client_session::{
-            DeadlineReader, DeadlineWriter, HandshakeError, ReplyError, connect_until,
-            Greeting, validate_handshake,
+            DeadlineReader, DeadlineWriter, Greeting, HandshakeError, ReplyError, connect_until,
+            validate_handshake,
         },
         write_frame,
     },

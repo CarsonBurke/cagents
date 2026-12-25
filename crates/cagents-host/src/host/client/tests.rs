@@ -6154,6 +6154,68 @@ fn every_protocol_in_the_range_is_answered_in_its_own_number() {
     }
 }
 
+/// A client newer than this daemon learns the daemon's protocol from the
+/// refusal, and is served once it greets again in that one.
+#[test]
+fn a_newer_client_is_served_after_it_greets_again_in_this_protocol() {
+    use crate::terminal_ipc::{read_frame, write_frame};
+
+    let (proof, host) = panic_test_host("greeted-again");
+    let directory = crate::fixture_tempdir().unwrap();
+    host.lock().unwrap().install_model(
+        super::super::model::Registry::at(&directory.path().join("registry.sqlite3")).unwrap(),
+    );
+    let (mut client, daemon) = UnixStream::pair().unwrap();
+    client.set_read_timeout(Some(HANDSHAKE_TIMEOUT)).unwrap();
+    let server = thread::spawn(move || serve_fixture_user(daemon, 1, host));
+    let greet = |version| {
+        Capabilities::supported().with_frame(ClientEnvelope {
+            version,
+            request_id: 1,
+            proof: None,
+            request: ClientRequest::Connect {
+                expected_host: Some(proof.clone()),
+                resume: Vec::new(),
+            },
+        })
+    };
+    write_frame(&mut client, &greet(PROTOCOL_VERSION + 1)).unwrap();
+    let refused: ServerEnvelope = read_frame(&mut client).unwrap().unwrap();
+    assert_eq!(
+        (refused.version, refused.request_id),
+        (PROTOCOL_VERSION, Some(1))
+    );
+    assert!(matches!(
+        refused.message,
+        ServerMessage::Error(error) if error.code == ProtocolErrorCode::UnsupportedVersion
+    ));
+
+    write_frame(&mut client, &greet(PROTOCOL_VERSION)).unwrap();
+    let hello = read_hello::<ServerEnvelope>(&mut client, MAX_FRAME_BYTES)
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        hello.envelope.message,
+        ServerMessage::Response {
+            response: ServerResponse::Connected { .. }
+        }
+    ));
+    let list = ClientEnvelope {
+        version: PROTOCOL_VERSION,
+        request_id: 2,
+        proof: Some(proof.clone()),
+        request: ClientRequest::List,
+    };
+    write_frame(&mut client, &list).unwrap();
+    let listed: ServerEnvelope = read_frame(&mut client).unwrap().unwrap();
+    assert_eq!(
+        (listed.version, listed.request_id),
+        (PROTOCOL_VERSION, Some(2))
+    );
+    drop(client);
+    server.join().unwrap();
+}
+
 #[test]
 fn device_identity_hello_refuses_a_different_device_before_resuming() {
     use crate::terminal_ipc::{capabilities::Capability, write_frame};
