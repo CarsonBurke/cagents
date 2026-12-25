@@ -462,7 +462,8 @@ impl Claude {
 
     /// Says what waits after `held` changed, and whether any of it does so
     /// for the reader.
-    pub(super) fn publish_held(&self, step: &mut Step) {
+    pub(super) fn publish_held(&mut self, step: &mut Step) {
+        self.capabilities_dirty = false;
         step.events.push(Event::Capabilities(self.capabilities()));
         step.events.push(self.queue_listing());
     }
@@ -526,6 +527,7 @@ impl Claude {
                 self.staged_queue = Some((seq, held));
                 step.writes.extend(sent.writes);
                 // `Store::apply_queued_turn` requires `Event::QueueChanged` first.
+                self.capabilities_dirty = false;
                 step.events.push(self.queue_listing());
                 step.events.push(Event::Capabilities(self.capabilities()));
                 step.events.extend(sent.events);
@@ -558,13 +560,14 @@ impl Claude {
 
     /// Says whether what waits does so for the reader, where that is no longer
     /// what it `held` and `step` doesn't say so yet.
-    pub(super) fn publish_hold_change(&self, held: bool, step: &mut Step) {
+    pub(super) fn publish_hold_change(&mut self, held: bool, step: &mut Step) {
+        let dirty = std::mem::take(&mut self.capabilities_dirty);
         let holds = self.holds_for_reader();
         let said = step.events.iter().rev().find_map(|event| match event {
             Event::Capabilities(capabilities) => Some(capabilities.queue_holds),
             _ => None,
         });
-        if said.unwrap_or(held) != holds {
+        if (dirty && said.is_none()) || said.unwrap_or(held) != holds {
             step.events.push(Event::Capabilities(self.capabilities()));
         }
     }
@@ -596,16 +599,17 @@ impl Claude {
         Ok(())
     }
 
-    /// Marks locally buffered `NextTurn` messages as held for sign-in recovery
-    /// without downgrading `ForReader` or `ForRestart`, and asks Claude Code
-    /// to withdraw any unconsumed in-flight wire messages with `Hold::ForSignIn`.
+    /// Marks locally buffered messages as held for sign-in recovery without
+    /// downgrading `ForReader` (upgrading `NextTurn` and `ForRestart`), and
+    /// asks Claude Code to withdraw any unconsumed in-flight wire messages
+    /// with `Hold::ForSignIn`.
     pub(super) fn hold_for_sign_in(&mut self) -> Result<Vec<Value>, String> {
         for submission in self.submissions.values_mut() {
-            if matches!(submission.hold, Some(Hold::Released)) {
+            if matches!(submission.hold, Some(Hold::Released | Hold::ForRestart)) {
                 submission.hold = Some(Hold::ForSignIn);
             }
         }
-        if !self.held.is_empty() && self.held_state == BufferedState::NextTurn {
+        if !self.held.is_empty() && self.held_state != BufferedState::ForReader {
             self.held_state = BufferedState::ForSignIn;
         }
         self.take_from_queue(Hold::ForSignIn, |_| true)
@@ -665,7 +669,7 @@ impl Claude {
         match hold {
             Hold::ForReader => self.held_state = BufferedState::ForReader,
             Hold::ForSignIn => {
-                if self.held.is_empty() || self.held_state == BufferedState::NextTurn {
+                if self.held.is_empty() || self.held_state != BufferedState::ForReader {
                     self.held_state = BufferedState::ForSignIn;
                 }
             }
@@ -1402,6 +1406,7 @@ impl Claude {
         self.turn_prompt_received = false;
         self.turn_prompt_queued = false;
         self.turn_is_user_prompt = false;
+        self.turn_sign_in_failed = false;
         self.autonomous_turn = false;
         self.idle_result = None;
         if let Some(prompt) = self.turn_prompt.take() {

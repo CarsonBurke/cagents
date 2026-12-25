@@ -439,6 +439,8 @@ impl Claude {
                 turn_prompt_queued,
                 turn_is_user_prompt,
                 unanswered_sign_in_turn,
+                turn_sign_in_failed,
+                capabilities_dirty,
                 autonomous_turn,
                 turn_error_items,
             ],
@@ -1321,10 +1323,10 @@ impl Claude {
                     .is_none();
                 let turn_prompt_queued = self.turn_prompt_queued;
                 let autonomous_before_prompt = untagged_result
-                    && self.autonomous_turn
                     && self.turn_prompt.is_some()
-                    && (!self.turn_prompt_received || turn_prompt_queued);
+                    && (turn_prompt_queued || (self.autonomous_turn && !self.turn_prompt_received));
                 let turn_was_user_prompt = !autonomous_before_prompt && self.turn_is_user_prompt;
+                let turn_sign_in_failed = self.turn_sign_in_failed;
                 if !autonomous_before_prompt {
                     self.retire_turn_submission(&mut step);
                 }
@@ -1393,6 +1395,12 @@ impl Claude {
                         self.hold_queue_for_reader(&mut step)?;
                     }
                     None => {}
+                }
+                if turn_sign_in_failed
+                    && blocking_failure != Some(chat::failure::FailureKind::Authentication)
+                {
+                    self.hold_queue_for_sign_in(&mut step)?;
+                    self.unanswered_sign_in_turn |= turn_was_user_prompt;
                 }
                 if !autonomous_before_prompt
                     && self.tracked_compaction.as_ref().is_some_and(|compaction| {
@@ -1489,16 +1497,11 @@ impl Claude {
                 let turn_error_items = std::mem::take(&mut self.turn_error_items);
                 if native_stop {
                     for submission in self.submissions.values_mut() {
-                        if submission.hold == Some(Hold::ForSignIn) {
+                        if submission.hold.is_some() {
                             submission.hold = Some(Hold::ForReader);
                         }
                     }
-                    if !self.held.is_empty()
-                        && matches!(
-                            self.held_state,
-                            BufferedState::NextTurn | BufferedState::ForSignIn
-                        )
-                    {
+                    if !self.held.is_empty() {
                         self.held_state = BufferedState::ForReader;
                     }
                 }
@@ -1531,6 +1534,7 @@ impl Claude {
                     // starts the next: until then the conversation is not free
                     // for a run, a compaction or closing.
                     if blocking_failure.is_none()
+                        && !turn_sign_in_failed
                         && !native_stop
                         && !stopped
                         && !made_way
@@ -1552,6 +1556,7 @@ impl Claude {
                         && !handing_over
                         && !courier_held
                         && blocking_failure.is_none()
+                        && !turn_sign_in_failed
                         && self.can_auto_advance_buffered();
                     self.queued_turn_reserved = reserve_next;
                     let busy =

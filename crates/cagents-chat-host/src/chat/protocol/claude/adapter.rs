@@ -282,6 +282,7 @@ impl Adapter for Claude {
             }
             self.queued_turn_reserved = true;
             self.activity.set_reserved(true);
+            self.capabilities_dirty = true;
         } else {
             self.held_state = BufferedState::ForSignIn;
         }

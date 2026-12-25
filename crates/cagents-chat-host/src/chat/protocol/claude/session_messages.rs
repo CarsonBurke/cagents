@@ -570,7 +570,7 @@ impl Claude {
                     self.autonomous_turn = true;
                 } else if self.async_input
                     && self.turn_prompt.is_some()
-                    && !self.turn_prompt_received
+                    && (!self.turn_prompt_received || self.turn_prompt_queued)
                 {
                     self.autonomous_turn = true;
                 }
@@ -1539,6 +1539,7 @@ impl Claude {
                     self.login.said(Some(&message));
                     if !history && let Some(kind) = blocking_turn_failure(&message) {
                         let hold_result = if kind == chat::failure::FailureKind::Authentication {
+                            self.turn_sign_in_failed = true;
                             self.hold_queue_for_sign_in(step)
                         } else {
                             self.hold_queue_for_reader(step)

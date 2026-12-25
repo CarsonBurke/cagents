@@ -816,6 +816,8 @@ impl Claude {
                 staged_queue,
                 turn_prompt_queued,
                 turn_is_user_prompt,
+                turn_sign_in_failed,
+                capabilities_dirty,
                 autonomous_turn,
                 turn_error_items,
             ],

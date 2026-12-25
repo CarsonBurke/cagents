@@ -1580,6 +1580,13 @@ struct Claude {
     /// Whether a user prompt turn ended with a sign-in failure and has not yet
     /// been answered by a succeeding user turn, `SendQueuedNow`, or reset.
     unanswered_sign_in_turn: bool,
+    /// Whether the current turn reported an `assistant` authentication failure
+    /// so its closing `result` cannot undo `ForSignIn` even if untagged or
+    /// non-error.
+    turn_sign_in_failed: bool,
+    /// Whether `Capabilities` changed outside a `Step` (for example in
+    /// `login_recovered`) and still needs to be published on the next step.
+    capabilities_dirty: bool,
     /// Whether Claude Code started an autonomous turn (for example on a
     /// `<task-notification>` delivery) while a queued prompt was reserved or
     /// still unreceived.
@@ -3641,6 +3648,7 @@ impl Claude {
                 if state == "idle"
                     && (self.turn_start.needs_result()
                         || self.turn_prompt.is_some()
+                        || self.queued_turn_reserved
                         || self.execution.is_some()
                         || self.awaiting_courier
                         || self.hand_over.is_some()
