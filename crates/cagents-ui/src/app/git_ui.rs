@@ -1256,16 +1256,28 @@ impl Cagents {
                 self.status = Some(git_watch_unavailable(project, &name, error));
             }
             if let Some(untracked_only) = self.source_control_watch_change(project, &change) {
-                self.refresh_ui
-                    .source_reload
-                    .owe(Instant::now(), untracked_only);
+                if self.source_control_on_screen() {
+                    self.refresh_ui
+                        .source_reload
+                        .owe(Instant::now(), untracked_only);
+                } else {
+                    self.refresh_ui.source_missed = true;
+                }
             }
             if let Some(untracked_only) =
                 self.mark_secondary_inspector_watch_changes(project, &change)
             {
                 self.refresh_ui
                     .source_reload
-                    .owe(Instant::now(), untracked_only);
+                    .owe_others(Instant::now(), untracked_only);
+            }
+            if self.mark_changed_panes(|key| {
+                key.project_id == project
+                    && refresh_ui::checkout_change(&change, key.worktree_id) == Some(false)
+            }) {
+                self.refresh_ui
+                    .source_reload
+                    .owe_others(Instant::now(), false);
             }
             self.refresh_ui.git.changed(project, change);
         }
@@ -1614,24 +1626,15 @@ impl Cagents {
         self.refresh_ui.gone.insert(project, false);
         // The Changes panels read the folder once more, to say so themselves
         // rather than keep showing what was there.
-        let workspace_shown = self.workspace_shown();
-        let mut shown = Vec::new();
-        if let Some(source) = self.sidebar_model.source_control.as_ref()
-            && (workspace_shown || self.worktree_has_mounted_diff(&source.key.canonical_path))
-            && source.key.project_id == project
-            && !source.busy()
-        {
-            shown.push(source.key.clone());
-        }
-        for entry in self.inspector_sources.entries.values() {
-            if (workspace_shown || self.worktree_has_mounted_diff(&entry.model.key.canonical_path))
-                && entry.model.key.project_id == project
-                && !entry.model.busy()
-                && !shown.contains(&entry.model.key)
-            {
-                shown.push(entry.model.key.clone());
-            }
-        }
+        let bound = (self.sidebar_model.source_control.as_ref())
+            .filter(|_| self.source_control_on_screen());
+        let others = self.inspector_sources.entries.values();
+        let shown: HashSet<_> = bound
+            .into_iter()
+            .chain(others.map(|entry| &entry.model))
+            .filter(|source| source.key.project_id == project && !source.busy())
+            .map(|source| source.key.clone())
+            .collect();
         Task::batch(
             shown
                 .into_iter()
