@@ -4701,6 +4701,22 @@ fn managed_display_fixture() -> (
     (app, agent, pane, destination)
 }
 
+/// An agent started elsewhere fills the empty channel in front while someone
+/// types in the sidebar's search, and what they type goes on there.
+#[test]
+fn an_agent_arriving_in_an_empty_channel_leaves_the_keyboard_where_it_is() {
+    let (mut app, agent, pane, destination) = managed_display_fixture();
+    app.workspace = Workspace::default();
+    app.workspace.resize_viewport(1100.0);
+    Arc::make_mut(&mut app.durable).active_channel = Some(destination);
+    let mut window = super::super::tests::Keyboard::new(&mut app);
+    window.update(Message::FocusProjectSearch);
+    let arrived = window.app.adopt_execution_agent(&agent).unwrap();
+    window.run_operations(arrived);
+    assert_eq!(window.app.workspace.focused(), Some(pane.id));
+    assert_eq!(window.focused(), Some(crate::sidebar::search_focus_id()));
+}
+
 fn unloaded_chat_label_fixture() -> (
     Cagents,
     crate::agent_execution::Agent,
@@ -5502,6 +5518,29 @@ fn automation_chat_target(app: &Cagents, card: CardId) -> super::super::chat_ui:
         panic!("expected the automation chat to attach");
     };
     runtime.target
+}
+
+/// An automation's chat that nobody has opened takes the place of a pane being
+/// typed in. What was meant for that one neither opens the run nor joins its
+/// draft.
+#[test]
+fn typing_for_a_lost_pane_does_not_open_a_run_in_its_place() {
+    use super::super::tests::KeyPress;
+
+    let (mut app, _, pane, _) = mounted_automation_chat();
+    drop(app.workspace.focus(pane.id).unwrap());
+    assert!(app.automation_pane_needs_open(pane.id));
+    let draft = app.chat_composer_text(pane.id);
+    drop(app.unasked_after(Some(CardId::new()), |app| app.focus_pane_keyboard(pane.id)));
+    assert!(app.landed_on(pane.id));
+    drop(app.update(Message::KeyEvent {
+        event: KeyPress::character("x").typing_event(),
+        captured: false,
+    }));
+    assert_eq!(app.chat_composer_text(pane.id), draft);
+    assert!(app.automation_pane_needs_open(pane.id));
+    assert!(!app.shared_views.automation_interaction.protects(pane.id));
+    assert!(app.landed_on(pane.id), "the letter goes on with the typing");
 }
 
 #[test]
@@ -8750,12 +8789,15 @@ fn a_channel_this_window_deleted_is_never_adopted_back() {
     let published = intercept_publishes(&mut app);
 
     let _ = app.delete_channel(id);
-    assert!(!app.durable.channels.iter().any(|channel| channel.id == id));
     assert!(
         drain(&published)
             .iter()
             .any(|edit| matches!(edit, ModelEdit::DeleteChannel { id: deleted } if *deleted == id))
     );
+    let deleted = test_server::channel_deleted(&app.workspace_model, id);
+    let _ = app.apply_workspace_model_update(deleted);
+    assert!(!app.durable.channels.iter().any(|channel| channel.id == id));
+    drain(&published);
 
     let _ = app.reconcile_workspace_model();
     let _ = app.apply_workspace_model_update(ModelUpdate::Read(model));
