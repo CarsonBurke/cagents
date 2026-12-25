@@ -354,6 +354,9 @@ pub(super) struct DiscussionState {
     cancels: u64,
     /// The comment gets the keyboard once the changes it is in are read.
     pub(super) focus_waits: bool,
+    /// Gives back the keyboard once the discussion is read after a write, which
+    /// may take away the control that asked for it.
+    returns_to: Option<Effect>,
 }
 
 impl Default for DiscussionState {
@@ -395,6 +398,7 @@ impl Default for DiscussionState {
             saving: Vec::new(),
             cancels: 0,
             focus_waits: false,
+            returns_to: None,
         }
     }
 }
@@ -929,6 +933,7 @@ impl State {
             mutation,
             Mutation::OnPullRequest { .. } | Mutation::Resolve { .. }
         );
+        self.discussion.returns_to = self.return_after(&mutation);
         self.discussion.discarding = matches!(mutation, Mutation::Discard { .. });
         self.discussion.delete_sent = matches!(mutation, Mutation::Delete { .. });
         self.discussion.write = Write::from(&mutation);
@@ -1069,6 +1074,7 @@ impl State {
                             .fences
                             .sync(self.syntax_theme, self.discussion.markdown.values());
                         self.discussion.conversation = Some(conversation);
+                        self.effects.extend(self.discussion.returns_to.take());
                         // GitHub never said whether this one was deleted.
                         if !self.discussion.busy
                             && !truncated
@@ -1079,7 +1085,7 @@ impl State {
                         }
                     }
                     Err(error) => {
-                        self.pending_still_unread(&error);
+                        self.discussion_unread(&error);
                         // Why something pressed failed is said only once;
                         // this read is owed, and says so again if it fails.
                         if self.failed_press().is_none() {
@@ -1098,6 +1104,11 @@ impl State {
                 }
                 self.discussion.busy = false;
                 self.discussion.confirmation = None;
+                // A comment that wasn't posted is still there to be written.
+                let returns_to = self.discussion.returns_to.take().filter(|_| {
+                    outcome == Outcome::Applied
+                        || self.discussion.sent != Some(cache::Sent::Composer)
+                });
                 if let Some(saved) = self.discussion.receipt.take()
                     && !matches!(outcome, Outcome::Unsent(_))
                 {
@@ -1183,6 +1194,10 @@ impl State {
                     )
                 {
                     self.effects.push(Effect::ReturnKeyboard(opener));
+                } else if self.discussion.submitting && self.discussion.review_open {
+                    // The question it was confirmed in is answered.
+                    let submit = self.question_ids.submit.clone();
+                    self.effects.push(Effect::CatchKeyboard(Some(submit)));
                 }
                 if self.target.as_ref().is_some_and(|target| {
                     self.api
@@ -1191,6 +1206,7 @@ impl State {
                     self.refreshing = true;
                     let load = self.start_load();
                     self.notice_survives_load = Some(self.load_generation);
+                    self.discussion.returns_to = returns_to;
                     return load;
                 }
                 self.refreshing = false;
@@ -1212,6 +1228,9 @@ impl State {
                     None => {}
                 }
                 self.discussion.confirmation = None;
+                let returns_to = (arrived && sent == Some(cache::Sent::Composer))
+                    .then(|| Effect::CatchKeyboard(opener.clone()));
+                let mut shown = ActionTask::none();
                 // The question goes, and its answers with it. What wasn't sent
                 // is there to send again.
                 let back = match sent {
@@ -1219,7 +1238,15 @@ impl State {
                     Some(cache::Sent::Summary) if !arrived => {
                         Some(self.question_ids.review.clone())
                     }
-                    Some(cache::Sent::Comment) if !arrived => self.answer_id().cloned(),
+                    Some(cache::Sent::Comment) => {
+                        self.answer_id().cloned().or_else(|| self.open_composer())
+                    }
+                    Some(cache::Sent::Composer) if !arrived => {
+                        let place = (self.discussion.composer.as_ref())
+                            .and_then(|composer| self.place(composer));
+                        shown = self.show_composer(place, None);
+                        self.open_composer()
+                    }
                     _ if self.discussion.composer.is_some() => {
                         if let Some(composer) = &mut self.discussion.composer {
                             composer.preview = false;
@@ -1230,7 +1257,11 @@ impl State {
                     _ => opener,
                 };
                 self.effects.push(Effect::ReturnKeyboard(back));
-                return self.refresh();
+                let load = self.refresh();
+                if self.is_reading() {
+                    self.discussion.returns_to = returns_to;
+                }
+                return ActionTask::batch([shown, load]);
             }
             Action::ToggleThread(id) => {
                 if !self.discussion.expanded.remove(&id) {
@@ -1919,9 +1950,12 @@ impl State {
             .and_then(|target| self.api.polling_rate_limit(&target.repository.authority()))
     }
 
-    /// Says why the pending comments a refused submission waits for couldn't
-    /// be read this time either, in place of a time that is over.
-    pub(super) fn pending_still_unread(&mut self, error: &str) {
+    /// Settles what waited for a read of the discussion that failed. The
+    /// keyboard is wherever the person has it by the next one. A refused
+    /// submission says why its pending comments couldn't be read this time
+    /// either, in place of a time that is over.
+    pub(super) fn discussion_unread(&mut self, error: &str) {
+        self.discussion.returns_to = None;
         if (self.discussion.submit_error.as_ref()).is_some_and(|said| said.starts_with(UNREAD)) {
             let why = (self.read_limit()).map_or_else(|| error.into(), |limit| limit.to_string());
             self.discussion.submit_error = Some(format!("{UNREAD} {why}"));
@@ -2363,6 +2397,7 @@ impl State {
         if let Some(composer) = &mut self.discussion.composer {
             composer.preview = false;
         }
+        self.keep_in_composer();
         self.discussion.focus_waits = true;
     }
 
@@ -2415,9 +2450,53 @@ impl State {
         if let Some(composer) = &mut self.discussion.composer {
             composer.preview = false;
         }
+        self.keep_in_composer();
         self.discussion.focus_waits = false;
         iced::widget::operation::focus(self.question_ids.composer.clone())
             .chain(crate::interaction::reveal_focused())
+    }
+
+    /// Leaves the keyboard with the comment gone to when a read of the
+    /// discussion ends, unless GitHub has that comment by then, and it goes.
+    fn keep_in_composer(&mut self) {
+        let sending = self.discussion.busy && self.discussion.sent == Some(cache::Sent::Composer);
+        if !sending {
+            self.discussion.returns_to = None;
+        }
+    }
+
+    /// Gives back the keyboard once GitHub has answered `mutation` and the
+    /// discussion is read again. `None` where that takes no control away.
+    fn return_after(&self, mutation: &Mutation) -> Option<Effect> {
+        let control = match mutation {
+            Mutation::Comment { .. }
+            | Mutation::FileComment { .. }
+            | Mutation::Reply { .. }
+            | Mutation::Edit { .. } => {
+                self.opener_of(&self.discussion.composer.as_ref()?.destination)
+            }
+            // Resolved, the discussion folds.
+            Mutation::Resolve { thread, .. } => Some(self.fold_id(thread)),
+            // Where the comment would be written again, which on a line is no
+            // place for the keyboard while another is open.
+            Mutation::Delete { .. } => {
+                let (_, deleted) = self.discussion.deleting.as_ref()?;
+                self.opener_of(&deleted.composer.destination)
+                    .or_else(|| self.open_composer())
+            }
+            // The comment this was asked from moves if it is on a pending one.
+            Mutation::Discard { .. } => self.writing_opener(),
+            Mutation::OnPullRequest { .. } | Mutation::Submit { .. } => return None,
+        };
+        Some(Effect::CatchKeyboard(control))
+    }
+
+    /// Whether an answer from GitHub may give the keyboard to `control`. Someone
+    /// at the pointer isn't on the keyboard, and the open review popover covers
+    /// all but its own controls.
+    pub(super) fn catches_keyboard(&self, control: &widget::Id) -> bool {
+        !crate::interaction::pointer_pressed_last()
+            && (!self.discussion.review_open || *control == self.question_ids.submit)
     }
 
     /// Scrolls the diff to the comment being written, if it is on the file
@@ -2503,6 +2582,11 @@ impl State {
 
     fn edit_id(&self, comment: &str) -> widget::Id {
         widget::Id::new(format!("{:?}.edit.{comment}", self.question_ids.composer))
+    }
+
+    /// What folds `thread` and shows it again.
+    fn fold_id(&self, thread: &str) -> widget::Id {
+        widget::Id::new(format!("{:?}.fold.{thread}", self.question_ids.composer))
     }
 
     /// Moves the keyboard to where `question` opens.
@@ -3265,6 +3349,7 @@ impl State {
             }
             rows.push(
                 crate::ui_controls::button::quiet(label)
+                    .id(self.fold_id(&thread.id))
                     .on_press(Action::ToggleThread(thread.id.clone()))
                     .into(),
             );

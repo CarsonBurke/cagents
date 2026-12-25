@@ -325,3 +325,106 @@ pub fn keyboard_enters<Message: 'static, T: Send + 'static>(
     ui.operate(&renderer, &mut find);
     find.found == [true]
 }
+
+/// The name of the button with the keyboard once `task` has run over `view`,
+/// drawn as the window draws it, if one has it. The button named `held` had
+/// it before. A button is found by where it is, so not in a scrolled view.
+pub fn keyboard_after<'a, Message: 'a, T: Send + 'static>(
+    view: Element<'a, Message>,
+    held: Option<&str>,
+    task: cosmic::iced::Task<T>,
+) -> Option<String> {
+    use cosmic::iced::advanced::widget::{Id, Operation, operation};
+    use cosmic::iced::futures::{FutureExt, StreamExt};
+    use cosmic::iced::runtime::{Action, UserInterface, task, user_interface::Cache};
+    use iced_accessibility::accesskit::Role;
+
+    /// A node's far edges are sums, so its size may be a rounding off.
+    fn same_place(node: &Rectangle, control: &Rectangle) -> bool {
+        node.position() == control.position() && (node.width - control.width).abs() < 0.5
+    }
+
+    /// Focuses what is at `take`, if anything is to be, and finds what then
+    /// has the keyboard.
+    struct Keyboard {
+        take: Option<Rectangle>,
+        at: Option<Rectangle>,
+    }
+    impl Operation for Keyboard {
+        fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
+            visit(self);
+        }
+        fn focusable(
+            &mut self,
+            _id: Option<&Id>,
+            bounds: Rectangle,
+            state: &mut dyn operation::Focusable,
+        ) {
+            if self.take.is_some_and(|take| same_place(&take, &bounds)) {
+                state.focus();
+            }
+            if state.is_focused() {
+                self.at = Some(bounds);
+            }
+        }
+    }
+
+    let mut renderer = headless_renderer();
+    let mut ui = UserInterface::build(
+        view,
+        Size::new(1_200.0, 1_000.0),
+        Cache::new(),
+        &mut renderer,
+    );
+    let nodes = ui.a11y_nodes(mouse::Cursor::Unavailable);
+    let buttons: Vec<(String, Rectangle)> = nodes
+        .root()
+        .iter()
+        .chain(nodes.children())
+        .map(|node| node.node())
+        .filter(|node| node.role() == Role::Button)
+        .filter_map(|node| {
+            let bounds = node.bounds()?;
+            let (x, y) = (bounds.x0 as f32, bounds.y0 as f32);
+            let size = Size::new(bounds.x1 as f32 - x, bounds.y1 as f32 - y);
+            let at = Rectangle::new(cosmic::iced::Point::new(x, y), size);
+            Some((node.label()?.to_owned(), at))
+        })
+        .collect();
+    if let Some(held) = held {
+        let (_, bounds) = buttons
+            .iter()
+            .find(|(name, _)| name == held)
+            .unwrap_or_else(|| panic!("{held} is drawn: {buttons:?}"));
+        let mut keyboard = Keyboard {
+            take: Some(*bounds),
+            at: None,
+        };
+        ui.operate(&renderer, &mut keyboard);
+        assert!(keyboard.at.is_some(), "{held} takes the keyboard");
+    }
+    if let Some(mut stream) = task::into_stream(task) {
+        while let Some(Some(action)) = stream.next().now_or_never() {
+            let Action::Widget(mut operation) = action else {
+                continue;
+            };
+            loop {
+                ui.operate(&renderer, operation.as_mut());
+                match operation.finish() {
+                    operation::Outcome::Chain(next) => operation = next,
+                    _ => break,
+                }
+            }
+        }
+    }
+    let mut keyboard = Keyboard {
+        take: None,
+        at: None,
+    };
+    ui.operate(&renderer, &mut keyboard);
+    let at = keyboard.at?;
+    buttons
+        .into_iter()
+        .find(|(_, bounds)| same_place(bounds, &at))
+        .map(|(name, _)| name)
+}
