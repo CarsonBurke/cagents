@@ -499,12 +499,26 @@ pub fn document<'a, Message: 'a>(
     label: String,
     columns: Vec<Column>,
 ) -> Element<'a, Message> {
+    document_with_keys(content, document, id, label, columns, |_| None)
+}
+
+/// [`document`], where a key pressed alone may do something to the selection:
+/// `on_key` says what.
+pub fn document_with_keys<'a, Message: 'a>(
+    content: impl Into<Element<'a, Message>>,
+    document: Rc<dyn Document + 'a>,
+    id: Id,
+    label: String,
+    columns: Vec<Column>,
+    on_key: impl Fn(&keyboard::Key) -> Option<Message> + 'a,
+) -> Element<'a, Message> {
     Element::new(Body {
         content: content.into(),
         document,
         id,
         label,
         columns,
+        on_key: Box::new(on_key),
     })
 }
 
@@ -514,6 +528,7 @@ struct Body<'a, Message> {
     id: Id,
     label: String,
     columns: Vec<Column>,
+    on_key: Box<dyn Fn(&keyboard::Key) -> Option<Message> + 'a>,
 }
 
 /// Why the caret is still to be brought into view. A row that isn't mounted
@@ -1592,12 +1607,21 @@ impl<'a, Message: 'a> Body<'a, Message> {
                 key,
                 physical_key,
                 modifiers,
+                repeat,
                 ..
             }) if state.focused
                 && keyboard_owner::owns(state.identity)
                 && !shell.is_event_captured() =>
             {
-                if self.take_key(
+                if modifiers.is_empty()
+                    && let Some(message) = (self.on_key)(key)
+                {
+                    // Held down, it would go on to what comes after.
+                    if !repeat {
+                        shell.publish(message);
+                    }
+                    shell.capture_event();
+                } else if self.take_key(
                     tree,
                     layout,
                     renderer,

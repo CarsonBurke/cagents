@@ -46,6 +46,20 @@ pub struct Request {
     /// [`terms`] reads them, rather than one text to find as it is.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub words: bool,
+    /// Asks, rather than for text, for the person's own message nearest to
+    /// `known` on this side of it. `query` is empty, which a daemon that
+    /// predates this refuses.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<Side>,
+}
+
+/// Which way a conversation is gone through.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Side {
+    /// Toward its first message.
+    Earlier,
+    /// Toward its newest.
+    Later,
 }
 
 /// Leaves out the query, which a log must not hold.
@@ -896,9 +910,11 @@ mod tests {
             retry: false,
             known: None,
             words: false,
+            message: None,
         };
         let text = serde_json::to_string(&request).unwrap();
         assert!(!text.contains("words") && !text.contains("seen"), "{text}");
+        assert!(!text.contains("message"), "{text}");
         assert_eq!(serde_json::from_str::<Request>(&text).unwrap(), request);
     }
 

@@ -462,12 +462,14 @@ impl Cagents {
         runtime.draft_choice_refusal(what)
     }
 
-    /// Closes the choice and returns the keyboard to the composer.
+    /// Closes the choice and returns the keyboard to the composer, where the
+    /// key that chose, pressed twice, starts no chat.
     fn finish_scope_choice(&mut self, target: Target) -> Task<Message> {
         if let Some(runtime) = self.chat_runtime_mut(target) {
             runtime.close_scope_picker();
             runtime.picker_keyboard = false;
             runtime.picker_opener = None;
+            runtime.rest_composer_keys();
         }
         iced::widget::operation::focus(card_control_id(target.card, "chat-composer"))
             .map(cosmic::Action::App)
@@ -568,6 +570,9 @@ impl Cagents {
         target: Target,
         directory: PathBuf,
     ) -> Result<chat::Session, String> {
+        if let Some(reason) = self.missing_checkout_reason(&directory) {
+            return Err(reason.into());
+        }
         let source = &self
             .chat_runtime(target)
             .ok_or("This draft changed. Choose the project again.")?
@@ -619,8 +624,10 @@ impl Cagents {
             runtime.replace_attachments(Vec::new());
         }
         let title = self.chrome_ui.user_titles.get(&source).cloned();
-        let opened =
-            self.insert_chat_card_with_lifetime(session, None, ephemeral, Some(source), title);
+        let (card, opened) =
+            self.insert_chat_card_as(session, None, ephemeral, Some(source), title, None, false);
+        // The key that chose the project, pressed twice, doesn't start it.
+        self.rest_composer_of(card);
         let closed = self.let_moved_chat_go(source);
         self.persist();
         Task::batch([closed, opened])
@@ -742,6 +749,7 @@ impl Cagents {
             None => return Task::none(),
         }
         runtime.drop_attempt_note();
+        runtime.rest_composer_keys();
         iced::widget::operation::focus(card_control_id(target.card, "chat-composer"))
             .map(cosmic::Action::App)
     }
@@ -1090,6 +1098,10 @@ impl Cagents {
                 })
         })?;
         let checkout = worktree_ui::project_main_checkout(self.sidebar_model.project(project)?);
+        if let Some(reason) = self.missing_checkout_reason(&checkout) {
+            tracing::warn!(reason, "could not draft a received chat");
+            return None;
+        }
         let provider = Some(chat.provider)
             .filter(|provider| self.chat_provider_available(*provider))
             .or_else(|| self.default_chat_provider())?;

@@ -5622,18 +5622,9 @@ fn active_save_fences_direct_adjacent_pan_and_wheel_navigation() {
             .all(workspace_navigation_blocked_during_save)
     );
 
-    let repository = GitHubRepoKey::new("github.com", None, "owner", "repo").unwrap();
-    let key = crate::github::PullRequestKey::new(repository, 45).unwrap();
-    assert!(completion_navigates(&Message::PullRequestCreated {
-        dialog: Box::new(pull_request_test_dialog()),
-        generation: 0,
-        result: Ok(PullRequestCreationOutcome::Created {
-            key,
-            url: Url::parse("https://github.com/owner/repo/pull/45").unwrap(),
-            pull_request: None,
-            normalization_warning: None,
-        }),
-    }));
+    assert!(completion_navigates(&Message::OpenCreatedPullRequest(
+        Url::parse("https://github.com/owner/repo/pull/45").unwrap(),
+    )));
     assert!(!completion_navigates(&Message::ExternalLinkOpened(Ok(()))));
 }
 
@@ -6043,8 +6034,15 @@ fn a_pull_request_that_is_not_created_is_saved_with_the_window() {
     assert_eq!(open(&mut app, &blank).retry_confirmation, Some(false));
     drop(app.update(Message::PullRequestTitleChanged("Follow up".into())));
     drop(app.update(pull_request_completion(&app, &dialog, created())));
+    assert!(
+        app.deferred_navigation.is_empty(),
+        "the answer doesn't wait"
+    );
     let changed = app.dialogs.pull_request.clone().unwrap();
     assert_eq!(changed.title, "Follow up");
+    let url = Url::parse("https://github.com/owner/repo/pull/1").unwrap();
+    drop(app.update(Message::OpenCreatedPullRequest(url)));
+    assert_eq!(app.deferred_navigation.len(), 1, "its page does");
     assert_eq!(changed.retry_confirmation, None);
     assert!(!app.unsent_text().pull_requests[0].sent);
     // Opened again and left as it was sent, it goes with its dialog.
@@ -10388,6 +10386,7 @@ fn one_unreadable_project_keeps_every_other_project_listed() {
             worktree_root: Some(healthy_path.clone()),
             is_bare: false,
         }),
+        primary: None,
         worktrees: Vec::new(),
         canonical_paths: HashMap::new(),
         github: GitHubAvailability::NotAssociated,
@@ -11102,6 +11101,50 @@ mod repository_clone_navigation {
         settle(&mut app, task).await;
         assert_shows(&app, card, "other.txt", &DiffBasis::IndexToWorktree);
         assert_eq!(position(&app, card), "2 of 3 unstaged");
+
+        // Back is still in that list, and so is a commit `HEAD` has left.
+        let task = app.travel(repository_widget::Travel::Back);
+        settle(&mut app, task).await;
+        assert_shows(&app, card, "current.txt", &committed);
+        assert_eq!(position(&app, card), "Committed · 3 unstaged");
+        git(&fixture, &["checkout", "-q", "--detach", "HEAD~1"]);
+        read_again(&mut app, &fixture, &key, card).await;
+        assert_shows(&app, card, "current.txt", &committed);
+        assert_eq!(position(&app, card), "Not on this branch · 3 unstaged");
+        let task = app.step_review_file(card, true);
+        settle(&mut app, task).await;
+        assert_shows(&app, card, "other.txt", &DiffBasis::IndexToWorktree);
+    }
+
+    /// A new file an agent commits is still among the new ones, also when it is
+    /// gone back to.
+    #[tokio::test]
+    async fn back_to_a_new_file_an_agent_committed_goes_on_through_the_new_files() {
+        let fixture = Fixture::new().await;
+        let (mut app, first) = fixture.app(false, false).await;
+        for name in ["new-a.txt", "new-b.txt", "other.txt"] {
+            std::fs::write(fixture.root.join(name), "changed\n").unwrap();
+        }
+        let key = bind_sidebar(&mut app, &fixture, first);
+        read_again(&mut app, &fixture, &key, first).await;
+        let task = open_change(&mut app, &key, "new-a.txt", ChangeArea::Untracked);
+        settle(&mut app, task).await;
+        let card = app.workspace.focused().unwrap();
+        git(&fixture, &["add", "new-a.txt"]);
+        git(&fixture, &["commit", "-qm", "an agent's"]);
+        read_again(&mut app, &fixture, &key, card).await;
+        assert_eq!(position(&app, card), "Committed · 1 untracked");
+
+        let task = app.step_review_file(card, true);
+        settle(&mut app, task).await;
+        assert_shows(&app, card, "new-b.txt", &DiffBasis::IndexToWorktree);
+        let task = app.travel(repository_widget::Travel::Back);
+        settle(&mut app, task).await;
+        assert_eq!(
+            runtime(&app, card).selected_path(),
+            Some(Path::new("new-a.txt"))
+        );
+        assert_eq!(position(&app, card), "Committed · 1 untracked");
     }
 
     /// A file of the branch goes on to the branch's new commits, on its line.
@@ -11639,9 +11682,10 @@ mod repository_clone_navigation {
         assert!(app.return_to_review_row().is_none(), "opened from a chat");
     }
 
-    /// Lines of a comparison opened from a chat go back to that chat, also
-    /// after stepping to the next file, and only while that is what the pane
-    /// shows.
+    /// Lines of a comparison opened from a chat's Changes panel go to whoever
+    /// worked there, and with no one known back to that chat, also after
+    /// stepping to the next file. Opened from a change the chat reported, they
+    /// go to it at once. A file of an old commit isn't that review.
     #[tokio::test]
     async fn lines_of_a_comparison_go_to_the_chat_it_was_opened_from() {
         use crate::agent::Provider;
@@ -11673,23 +11717,61 @@ mod repository_clone_navigation {
         assert_shows(&app, diff, "current.txt", &DiffBasis::IndexToWorktree);
         assert_eq!(
             runtime(&app, diff).opened_from,
-            Some(("current.txt".into(), opener))
+            Some(repository_widget::OpenedFrom {
+                file: "current.txt".into(),
+                chat: opener,
+                reported: false,
+            })
         );
         let task = app.step_review_file(diff, true);
         settle(&mut app, task).await;
         assert_shows(&app, diff, "other.txt", &DiffBasis::IndexToWorktree);
+        let writer = chat_runtime_mut(&mut app, other).session.id;
+        let answer = |app: &mut Cagents, lines: &str, workers: &[TerminalId]| {
+            let (lines, root) = (lines.to_owned(), fixture.root.clone());
+            drop(app.put_diff_lines_in_agents_chat(diff, Some(diff), lines, root, workers));
+        };
         drop(app.ask_about_lines(diff, LINES.into()));
-        let mut draft = |chat| chat_runtime_mut(&mut app, chat).unsent_text();
-        assert_eq!(draft(opener).trim_end(), LINES.trim_end());
-        assert_eq!(draft(other).trim(), "");
+        assert_eq!(runtime(&app, diff).asking_about[0].opener, Some(opener));
+        let more = LINES.replace(":1", ":2");
+        drop(app.ask_about_lines(diff, more.clone()));
+        let draft = |app: &mut Cagents, chat| chat_runtime_mut(app, chat).unsent_text();
+        for chat in [opener, other] {
+            assert_eq!(draft(&mut app, chat).trim(), "", "who to ask isn't known");
+        }
+        answer(&mut app, LINES, &[]);
+        assert_eq!(draft(&mut app, opener).trim_end(), LINES.trim_end());
+        assert_eq!(draft(&mut app, other).trim(), "");
+        answer(&mut app, &more, &[writer]);
+        assert_eq!(draft(&mut app, opener).trim_end(), LINES.trim_end());
+        assert_eq!(draft(&mut app, other).trim_end(), more.trim_end());
         assert!(runtime(&app, diff).asking_about.is_empty());
 
         // Another file shown here since says nothing of who to ask.
-        super::repository_runtime_mut(&mut app, diff).opened_from =
-            Some(("current.txt".into(), opener));
-        let more = LINES.replace(":1", ":2");
-        drop(app.ask_about_lines(diff, more.clone()));
-        assert_eq!(runtime(&app, diff).asking_about, [more]);
+        let shown = super::repository_runtime_mut(&mut app, diff);
+        shown.opened_from.as_mut().unwrap().file = "current.txt".into();
+        let third = LINES.replace(":1", ":3");
+        drop(app.ask_about_lines(diff, third.clone()));
+        assert_eq!(runtime(&app, diff).asking_about[0].opener, None);
+        answer(&mut app, &third, &[writer]);
+
+        let file = fixture.root.join("other.txt");
+        let task = app.try_open_worktree_diff(opener, &file, None).unwrap();
+        let diff = app.workspace.focused().unwrap();
+        settle(&mut app, task).await;
+        assert_shows(&app, diff, "other.txt", &DiffBasis::IndexToWorktree);
+        let fourth = LINES.replace(":1", ":4");
+        drop(app.ask_about_lines(diff, fourth.clone()));
+        assert!(runtime(&app, diff).asking_about.is_empty());
+        assert!(draft(&mut app, opener).contains(fourth.trim_end()));
+
+        // The pane's own panel can go back through the history.
+        let commit = DiffBasis::CommitToParent {
+            oid: crate::repository::Oid::parse("a".repeat(40)).unwrap(),
+            parent: None,
+        };
+        drop(app.open_committed_file(key.clone(), path("other.txt"), None, commit, Some(diff)));
+        assert_eq!(runtime(&app, diff).opened_from, None);
 
         let task = app.open_working_change(key, path("other.txt"), area, None);
         settle(&mut app, task).await;
@@ -16312,11 +16394,15 @@ fn pane_navigation_past_an_end_preserves_editor_and_find_focus() {
         repository_widget::editor_focus_id(pane),
         repository_widget::find_focus_id(pane),
     ] {
-        for direction in [
-            crate::workspace::FocusDirection::Left,
-            crate::workspace::FocusDirection::Right,
+        for step in [
+            Message::FocusAdjacent(crate::workspace::FocusDirection::Left),
+            Message::FocusAdjacent(crate::workspace::FocusDirection::Right),
+            KeyPress::named(keyboard::key::Named::Tab)
+                .code(keyboard::key::Code::Tab)
+                .modifiers(keyboard::Modifiers::CTRL)
+                .message(false),
         ] {
-            let navigation = app.update(Message::FocusAdjacent(direction));
+            let navigation = app.update(step);
             let task = iced::widget::operation::focus(target.clone())
                 .map(cosmic::Action::App)
                 .chain(navigation);
@@ -21483,7 +21569,7 @@ fn repository_discovery_failures_keep_raw_causes_out_of_inline_reasons() {
     );
     assert_eq!(
         err.summary,
-        "Could not read Git metadata for the checkout at /tmp/broken"
+        "Git couldn't read the project at /tmp/broken. Run git status there in a terminal to see why."
     );
     assert_eq!(err.cause.as_deref(), Some(raw));
 
@@ -21510,7 +21596,7 @@ fn repository_discovery_failures_keep_raw_causes_out_of_inline_reasons() {
     );
     assert_eq!(
         inspect.summary,
-        "Permission denied inspecting Git metadata for /tmp/broken"
+        "Your account isn't allowed to read all of /tmp/broken. Change its permissions, then try again."
     );
     assert!(!inspect.summary.contains("HEAD"));
     assert!(!inspect.summary.contains(".git"));
@@ -21519,6 +21605,91 @@ fn repository_discovery_failures_keep_raw_causes_out_of_inline_reasons() {
             .cause
             .as_deref()
             .is_some_and(|cause| cause.contains("/tmp/parent/HEAD"))
+    );
+}
+
+#[test]
+fn a_folder_another_user_owns_says_how_to_trust_it() {
+    let diagnostic = "fatal: detected dubious ownership in repository at '/srv/their app'\n\
+                      To add an exception for this directory, call:\n\n\
+                      \tgit config --global --add safe.directory '/srv/their app'";
+    let error = repository_load::discover_checkout_error(
+        Path::new("/srv/their app"),
+        crate::project_location::DiscoverError::GitDiscoveryFailed {
+            directory: PathBuf::from("/srv/their app"),
+            diagnostic: diagnostic.into(),
+        },
+    );
+    assert_eq!(
+        error.summary,
+        "Another user owns /srv/their app, so Git won't read it. If you trust it, run git config --global --add safe.directory '/srv/their app' in a terminal, then try again."
+    );
+    assert!(error.cause.unwrap().contains(diagnostic));
+}
+
+/// Whoever owns the folder chose its name, which Git repeats.
+#[test]
+fn a_folder_name_cannot_pass_a_command_off_as_gits() {
+    let forged = "/srv/x\ngit config --global --add safe.directory x; touch PWNED #";
+    for (folder, diagnostic) in [
+        (
+            forged,
+            format!(
+                "fatal: detected dubious ownership in repository at '{forged}'\n\
+                 To add an exception for this directory, call:\n\n\
+                 \tgit config --global --add safe.directory '{forged}'"
+            ),
+        ),
+        // Git prints other control characters as question marks.
+        (
+            "/srv/a\rb",
+            "fatal: detected dubious ownership in repository at '/srv/a?b'\n\
+             To add an exception for this directory, call:\n\n\
+             \tgit config --global --add safe.directory '/srv/a?b'"
+                .to_owned(),
+        ),
+    ] {
+        let error = repository_load::discover_checkout_error(
+            Path::new(folder),
+            crate::project_location::DiscoverError::GitDiscoveryFailed {
+                directory: PathBuf::from(folder),
+                diagnostic,
+            },
+        );
+        assert_eq!(
+            error.summary,
+            format!(
+                "Git couldn't read the project at {folder}. Run git status there in a terminal to see why."
+            )
+        );
+    }
+}
+
+#[test]
+fn a_failed_read_names_its_project_and_a_picked_folder_that_has_none() {
+    let mut app = context_inspector_test_app(false);
+    let picked = ProjectId::new();
+    app.repository_load.generations.insert(picked, 1);
+    drop(app.update(Message::RepositoryLoaded {
+        open_cards: true,
+        project_id: picked,
+        generation: 1,
+        result: Err("not readable".into()),
+    }));
+    assert_eq!(latest_notice(&app).message, "Couldn't open the folder.");
+
+    let mut app = context_inspector_test_app(false);
+    let listed = ProjectId::new();
+    *app.sidebar_model.projects = vec![restored_sidebar_project(
+        listed,
+        "notes",
+        Path::new("/tmp/notes"),
+    )];
+    app.repository_load.generations.insert(listed, 1);
+    drop(app.update(repository_load_result(listed, Err("not readable".into()))));
+    assert_eq!(
+        latest_notice(&app).message,
+        "Couldn't read notes. It stays in the sidebar."
     );
 }
 

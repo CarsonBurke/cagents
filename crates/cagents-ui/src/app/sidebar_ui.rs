@@ -88,12 +88,9 @@ impl Cagents {
 
     fn activate_focused_sidebar_row(&mut self, row: SelectionRow) -> Task<Message> {
         let activation = match Current::find(&self.sidebar_model, row) {
-            Some(Current::Project(project)) => Activation::project_heading(
-                project,
-                self.sidebar_state
-                    .worktree_display(project.id)
-                    .shows_checkouts(),
-            ),
+            Some(Current::Project(project)) => {
+                Activation::project_heading(project, self.sidebar_state.listed_under(project))
+            }
             Some(current) => Some(Activation::open(current)),
             None => None,
         };
@@ -564,7 +561,10 @@ impl Cagents {
                 if matches!(key, Named::ArrowLeft | Named::ArrowRight) {
                     if let SelectionRow::Project(project) = row {
                         let expanded = self.sidebar_state.project_expanded(project);
-                        if expanded == (key == Named::ArrowLeft) {
+                        // A search shows its matches whether folded or not.
+                        if expanded == (key == Named::ArrowLeft)
+                            && !self.sidebar_state.has_search_query()
+                        {
                             return ControlFlow::Break(self.dispatch(Message::Sidebar(SidebarAction::ToggleProject(project))));
                         }
                     } else if key == Named::ArrowLeft
