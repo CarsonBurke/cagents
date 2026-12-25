@@ -63,6 +63,18 @@ impl ActiveWorktreeOperation {
             .and_then(|draft| draft.pr_checkout.as_ref())
     }
 
+    /// Lets a creation the device was lost during go on without the pull
+    /// request it was for, now closed or changed: it becomes an ordinary new
+    /// worktree. Returns whether it does.
+    pub(super) fn outlive_pull_request(&mut self) -> bool {
+        if self.lost {
+            // Trying it again would create it without the pull request's
+            // checks, so the whole draft goes.
+            self.draft = None;
+        }
+        self.lost
+    }
+
     pub(super) fn project(&self) -> ProjectId {
         self.project
     }

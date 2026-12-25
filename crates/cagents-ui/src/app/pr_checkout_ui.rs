@@ -60,7 +60,13 @@ impl Cagents {
             })
             .collect::<Vec<_>>();
         for id in stale {
-            drop(self.cancel_worktree_operation(id));
+            let goes_on = self
+                .worktree_operations
+                .get_mut(&id)
+                .is_some_and(ActiveWorktreeOperation::outlive_pull_request);
+            if !goes_on {
+                drop(self.cancel_worktree_operation(id));
+            }
         }
     }
 
