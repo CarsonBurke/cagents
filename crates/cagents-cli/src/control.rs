@@ -3984,7 +3984,11 @@ fn channel_output(
             let mut again = format!("{} channel list", format::program());
             if let Some(repository) = &filter {
                 again.push_str(" --repository ");
-                again.push_str(&format::shell_word(&repository.display().to_string()));
+                again.push_str(&format::shell_word(
+                    &cagents::workspace_model::primary_checkout(repository)
+                        .display()
+                        .to_string(),
+                ));
             }
             if let Some(ending) = budget::ending(omitted, ["channel", "channels"], &again) {
                 human.push('\n');
@@ -4025,7 +4029,7 @@ fn channel_list_human(channels: &[&ModelChannel], width: usize) -> String {
             .map(|channel| {
                 [
                     channel.id.to_string(),
-                    format::location(&channel.repository, None),
+                    format::project_location(&channel.repository),
                     channel.title.clone(),
                     channel
                         .checkout

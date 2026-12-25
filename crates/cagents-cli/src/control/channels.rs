@@ -801,12 +801,14 @@ pub(super) fn channel_in(
                 "{named:?} fits more than one channel; name one by its ID: {}",
                 several
                     .iter()
-                    .map(|channel| format!(
-                        "{} {:?} in {}",
-                        channel.id,
-                        channel.title,
-                        super::format::location(&channel.repository, None)
-                    ))
+                    .map(|channel| {
+                        format!(
+                            "{} {:?} in {}",
+                            channel.id,
+                            channel.title,
+                            super::format::project_location(&channel.repository)
+                        )
+                    })
                     .collect::<Vec<_>>()
                     .join(", ")
             ),
