@@ -1094,10 +1094,10 @@ agents it started. One that runs in a terminal is never told. When cagents
 can't tell for certain which agent a pull request belongs to, it tells nobody. Two
 computers with agents on the same pull request each count their own messages.
 
-`cagents work` says with the pull request how it stands, such as "Sent back to its
-agent" or "Needs you: `test` still fails after two tries". Where you closed the
-agent, open the pull request and write what should change in the box beneath its
-description.
+`cagents work` and the pull request's row in [Candidates](#candidates) say how it
+stands, such as "Sent back to its agent" or "Needs you: `test` still fails after two
+tries". Where you closed the agent, open the pull request and write what should
+change in the box beneath its description.
 
 To stop all of it, turn off **Settings → Projects → Pull requests → Send problems back to the agent**.
 

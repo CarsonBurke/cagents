@@ -688,10 +688,17 @@ fn rows_hold_their_places_until_the_person_comes_back() {
 
 /// What a screen reader finds in the list as `state` draws it.
 fn accessible_nodes(state: &State) -> Vec<iced_accessibility::A11yNode> {
+    accessible_nodes_with(state, &work_ui::State::default())
+}
+
+/// The same where the watch of the work has told `work`.
+fn accessible_nodes_with(
+    state: &State,
+    work: &work_ui::State,
+) -> Vec<iced_accessibility::A11yNode> {
     use cosmic::iced::advanced::{Layout, layout, mouse, widget::Tree};
-    let work = work_ui::State::default();
     let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
-    let mut element = state.view(&work, false, &crate::daemon_health::State::Responsive);
+    let mut element = state.view(work, false, &crate::daemon_health::State::Responsive);
     let mut tree = Tree::new(element.as_widget());
     let node = element.as_widget_mut().layout(
         &mut tree,
@@ -901,7 +908,11 @@ fn halted_rows(state: &State) -> Vec<String> {
 }
 
 fn row_name(state: &State) -> String {
-    accessible_nodes(state)
+    row_name_with(state, &work_ui::State::default())
+}
+
+fn row_name_with(state: &State, work: &work_ui::State) -> String {
+    accessible_nodes_with(state, work)
         .iter()
         .find(|node| node.node().role() == Role::ListBoxOption)
         .and_then(|node| node.node().label().map(str::to_owned))
@@ -985,6 +996,85 @@ fn a_row_says_that_its_agent_stopped_or_has_no_usage_left() {
     item.sessions = vec![agent(3, ActivityState::Working)];
     let carried_on = state(&item, &[(session(1), cut_off(None))]);
     assert!(!row_name(&carried_on).contains("Cut off"));
+}
+
+/// A row says what became of the problems sent back to its agent, in the words
+/// of `cagents work`, unless it says as much another way.
+#[test]
+fn a_row_says_what_became_of_the_problems_sent_back_to_its_agent() {
+    use crate::{
+        candidates::steward::{ItemRef, Queue, State as Stage},
+        steward_ui::test_support::entry,
+        work::holders::{SendBack, SentBack},
+    };
+
+    let mut item = branch("atlas", "feat/labels", "wip", 2);
+    item.pull_request = Some(pull_request(48, "Labels"));
+    let told = |became: SendBack| {
+        let mut work = work_ui::State::default();
+        work.update(work_ui::Action::Watched(
+            work.watch_generation(),
+            work_ui::Watch::SentBack(vec![SentBack {
+                project: "/atlas/.git".into(),
+                number: 48,
+                state: became,
+            }]),
+        ));
+        work
+    };
+    let fails = SendBack::Fails {
+        check: "test".into(),
+        tries: 2,
+    };
+    let needs_you = "Needs you: `test` still fails after two tries";
+
+    let row = |item: &Item| viewing(board(&["atlas"], vec![item.clone()]), Vec::new());
+    let quiet = row_name(&row(&item));
+    assert!(!quiet.contains("Sent back"), "{quiet}");
+    assert!(!quiet.contains("Needs you"), "{quiet}");
+    let sent = row_name_with(&row(&item), &told(SendBack::Sent));
+    assert!(sent.contains(", Sent back to its agent, "), "{sent}");
+    let stuck = row_name_with(&row(&item), &told(fails.clone()));
+    assert!(stuck.contains(&format!(", {needs_you}, ")), "{stuck}");
+
+    // Stewarding says it.
+    let stewarded = |stage| {
+        let mut state = row(&item);
+        state.set_steward(Some(Arc::new(Queue {
+            entries: vec![entry(ItemRef::of(&item), stage)],
+        })));
+        state
+    };
+    let waits = row_name_with(&stewarded(Stage::NeedsMe), &told(fails.clone()));
+    assert!(waits.contains("Stewarding needs you"), "{waits}");
+    assert!(!waits.contains("Needs you:"), "{waits}");
+    let runs = row_name_with(&stewarded(Stage::Running), &told(SendBack::Sent));
+    assert!(!runs.contains("Sent back"), "{runs}");
+    let queued = row_name_with(&stewarded(Stage::Queued), &told(fails.clone()));
+    assert!(queued.contains(needs_you), "{queued}");
+
+    // Its agent says it, there and stopped or waiting.
+    let mut at_work = item.clone();
+    let agent = |state| work::Session {
+        id: session(2),
+        provider: Some(Provider::Claude),
+        title: None,
+        state,
+        background: None,
+        standing: None,
+    };
+    at_work.sessions = vec![agent(ActivityState::Idle)];
+    let mut stopped = row(&at_work);
+    stopped.set_halts(HashMap::from([(session(2), cut_off(None))]));
+    let name = row_name_with(&stopped, &told(SendBack::AgentCutOff));
+    assert!(name.contains(", Cut off, "), "{name}");
+    assert!(!name.contains("Needs you"), "{name}");
+    let name = row_name_with(&stopped, &told(fails.clone()));
+    assert!(name.contains(needs_you), "{name}");
+    at_work.sessions = vec![agent(ActivityState::Approval)];
+    let asks = row_name_with(&row(&at_work), &told(fails));
+    assert!(asks.contains("Waiting for your permission"), "{asks}");
+    assert!(!asks.contains("Needs you"), "{asks}");
 }
 
 /// An agent that filed several pieces of work stopped on one of them.

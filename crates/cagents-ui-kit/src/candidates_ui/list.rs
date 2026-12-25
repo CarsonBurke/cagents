@@ -43,7 +43,7 @@ use crate::{
         listbox::{listbox, option_id, walked_option_of},
         mark_sweep, owned, placeholder, pointer_moves_focus, popover, popover_choice, row_mark,
     },
-    work::{CheckState, Item, PullRequest, Review, Size, WorkSession as _},
+    work::{CheckState, Item, PullRequest, Review, Size, WorkSession as _, holders::SendBack},
     work_ui::{self, Toned, sized_glyph},
 };
 
@@ -853,6 +853,34 @@ impl<'a> View<'a> {
         }
     }
 
+    /// What became of sending the problems of a row's pull request back to its
+    /// agent, unless the row says as much through the agent itself or through
+    /// stewarding.
+    fn sent_back(&self, entry: &Entry<'a>, halt: Option<&Halt>) -> Option<Said<'a>> {
+        let became = self.work.sent_back(entry.item?)?;
+        let stewarded = (self.state.stewarded(&entry.row.card)).map(|stewarded| stewarded.state);
+        let said_already = if became.needs_you() {
+            let asks = (entry.attention()).is_some_and(AttentionState::waits_on_user);
+            let stopped = matches!(became, SendBack::AgentStopped | SendBack::AgentCutOff)
+                && matches!(halt, Some(Halt::Stopped(_)));
+            asks || stopped || stewarded == Some(Stage::NeedsMe)
+        } else {
+            *became == SendBack::Sent && stewarded == Some(Stage::Running)
+        };
+        if said_already {
+            return None;
+        }
+        Some(Said {
+            text: became.label()?.into(),
+            class: if became.needs_you() {
+                design::warning_text
+            } else {
+                design::muted_text
+            },
+            drawn: true,
+        })
+    }
+
     /// What the person should know about a row's work, each as a sentence, what
     /// needs them most first: an agent there that waits for them or can't go
     /// on, what stands in the way of landing it, commits left behind, what they
@@ -941,6 +969,8 @@ impl<'a> View<'a> {
             };
             say(words.into(), design::accent_text);
         }
+        // Told whatever else is, as what came of the person's own steps is.
+        said.extend(self.sent_back(entry, halt));
         // What came of the person's own comment is told whatever else is.
         let comment = entry
             .item
