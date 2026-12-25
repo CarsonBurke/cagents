@@ -1950,7 +1950,9 @@ fn settle_attention_at_shutdown(
     }
     for id in pending.acknowledged.clone() {
         if let Err(error) = pending.commit_acknowledgement(journal, id) {
-            tracing::warn!(%error, "a read notice could not settle during shutdown");
+            tracing::warn!(%error, "read notices could not settle during shutdown");
+            // Each further write could wait for a locked journal as long.
+            break;
         }
     }
     if let Err(error) = pending.flush_started_turns(journal) {
