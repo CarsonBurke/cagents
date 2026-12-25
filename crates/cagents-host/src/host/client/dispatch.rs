@@ -1,7 +1,7 @@
 use super::*;
 use crate::terminal::typing::TypedInput;
 
-mod agents;
+pub(super) mod agents;
 mod chats;
 mod device;
 mod inventory;

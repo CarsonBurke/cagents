@@ -15,6 +15,7 @@ use crate::{
         AcceptanceError, Authority, Lineage, MAX_PROMPT_BYTES,
         mailbox::{FramedPrompt, Hook},
     },
+    host::model::{ClaimOutcome, ConversationClaim, HookClaim},
     model::{TerminalId, agent_recovery::AgentProcessIdentity},
     terminal::TerminalHandle,
 };
@@ -57,34 +58,50 @@ impl Proof {
     }
 }
 
-/// The framed messages waiting for the caller, settled as delivered to it,
-/// for its hook to put into its agent's turn. `peer` is the process that
-/// made the call, which the provider's hook started. Nothing, and no proof of
-/// the hook, unless the caller is a session in a terminal whose own agent,
-/// a `provider` process, ran that process.
+/// Framed messages claimed for a terminal hook together with the 32-byte
+/// `PreDispatch` claim to settle once the reply flushes to the hook's socket.
+pub(in crate::host) struct HookDelivery {
+    pub(in crate::host) text: Option<String>,
+    pub(in crate::host) claim: Option<ConversationClaim>,
+}
+
+impl HookDelivery {
+    fn none() -> Self {
+        Self {
+            text: None,
+            claim: None,
+        }
+    }
+}
+
+/// The framed messages waiting for the caller, claimed for its hook to put
+/// into its agent's turn once the reply flushes to the socket. `peer` is the
+/// process that made the call, which the provider's hook started. Nothing, and
+/// no proof of the hook, unless the caller is a session in a terminal whose
+/// own agent, a `provider` process, ran that process.
 pub(in crate::host) fn take(
     host: &SharedHost,
     authority: &Authority,
     hook: Hook,
     peer: Option<u32>,
     activity: Option<(u64, bool)>,
-) -> Result<Option<String>, AcceptanceError> {
+) -> Result<HookDelivery, AcceptanceError> {
     let (_, session) = caller(host, authority)?;
     let Some(session) = session else {
-        return Ok(None);
+        return Ok(HookDelivery::none());
     };
     // The courier prompts a native conversation, including one whose
     // provider loads the same hooks.
     if host.chat_presentation().contains(session) {
-        return Ok(None);
+        return Ok(HookDelivery::none());
     }
     let Some(handle) = host.presentation().worker_handle(session) else {
-        return Ok(None);
+        return Ok(HookDelivery::none());
     };
     let Some(process) = peer
         .and_then(|pid| crate::model::agent_recovery::hook_provider_process(pid, hook.provider))
     else {
-        return Ok(None);
+        return Ok(HookDelivery::none());
     };
     // Only the terminal's own agent: another one it runs, such as `agy -p`
     // as a tool, inherits the session's authority but not its messages.
@@ -92,14 +109,14 @@ pub(in crate::host) fn take(
         agent.is_some_and(|agent| agent.pid == process.pid && agent.start == process.start)
     };
     if !own(handle.cached_agent_process()) && !own(handle.observe_agent_process()) {
-        return Ok(None);
+        return Ok(HookDelivery::none());
     }
     if !host
         .presentation()
         .worker_handle(session)
         .is_some_and(|current| current.same_worker(&handle))
     {
-        return Ok(None);
+        return Ok(HookDelivery::none());
     }
     let worker = handle.execution_instance();
     let previous = host
@@ -121,24 +138,37 @@ pub(in crate::host) fn take(
     };
     host.terminal_hooks().insert(session, proof);
     let changed = previous.and_then(|proof| proof.working(now)) != proof.working(now);
-    let text = match hook.take_until_ms {
+    let delivery = match hook.take_until_ms {
         Some(until) => hand_waiting_messages(host, session, until),
-        None => Ok(None),
+        None => Ok(HookDelivery::none()),
     };
-    if changed || text.as_ref().is_ok_and(Option::is_some) {
+    if changed
+        || delivery
+            .as_ref()
+            .is_ok_and(|delivery| delivery.text.is_some())
+    {
         wake(host);
     }
-    text
+    delivery
 }
 
 fn hand_waiting_messages(
     host: &SharedHost,
     session: TerminalId,
     until: u64,
-) -> Result<Option<String>, AcceptanceError> {
+) -> Result<HookDelivery, AcceptanceError> {
+    enum Outcome {
+        None,
+        Abandoned(ConversationClaim),
+        Claimed(
+            Vec<crate::agent_execution::mailbox::Message>,
+            ConversationClaim,
+        ),
+    }
     let registry = registry(host)?;
     let now = super::super::now();
-    let given = {
+    let claim_epoch = host.claim_epoch();
+    let outcome = {
         let mut registry = registry.lock().unwrap_or_else(|p| p.into_inner());
         let lineage = registry
             .session_lineage(session)?
@@ -148,19 +178,38 @@ fn hand_waiting_messages(
         // A hook that stopped waiting would drop what it was given.
         let listens = || super::super::now() + REPLY_MARGIN_MS <= until;
         if waiting.is_empty() || !listens() {
-            return Ok(None);
+            return Ok(HookDelivery::none());
         }
         let ids: Vec<_> = waiting.iter().map(|message| message.id).collect();
-        let settled = registry.hand_messages_to_hook(&ids, session, now, listens)?;
-        waiting
-            .into_iter()
-            .filter(|message| settled.contains(&message.id))
-            .collect::<Vec<_>>()
+        match registry.claim_messages_for_hook(&ids, session, now, claim_epoch, listens)? {
+            HookClaim::None => Outcome::None,
+            HookClaim::Abandoned(claim) => Outcome::Abandoned(claim),
+            HookClaim::Claimed(claim) => {
+                let given = waiting
+                    .into_iter()
+                    .filter(|message| claim.ids.contains(&message.id))
+                    .collect::<Vec<_>>();
+                Outcome::Claimed(given, claim)
+            }
+        }
     };
-    if given.is_empty() {
-        return Ok(None);
+    match outcome {
+        Outcome::None => Ok(HookDelivery::none()),
+        Outcome::Abandoned(claim) => {
+            super::settle_hook_claim(host, claim, ClaimOutcome::ReturnPending);
+            Ok(HookDelivery::none())
+        }
+        Outcome::Claimed(given, claim) => {
+            if given.is_empty() {
+                super::settle_hook_claim(host, claim, ClaimOutcome::ReturnPending);
+                return Ok(HookDelivery::none());
+            }
+            Ok(HookDelivery {
+                text: Some(FramedPrompt::batch(&given, now).text),
+                claim: Some(claim),
+            })
+        }
     }
-    Ok(Some(FramedPrompt::batch(&given, now).text))
 }
 
 /// The oldest of `waiting` that fit in one prompt, as the courier gives a

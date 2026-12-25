@@ -2350,9 +2350,26 @@ pub(super) fn remove_waiting(
     let claim = dispatch
         .as_mut()
         .filter(|claim| claim.run == run && claim.admission.is_some());
+    let agent_label = agent
+        .name
+        .clone()
+        .unwrap_or_else(|| crate::agent_execution::mailbox::short(agent.id));
+    let agent_session = agent
+        .session
+        .as_ref()
+        .map(crate::agent_execution::HostedSession::id);
     let removed = {
         let mut registry = registry.lock().unwrap_or_else(|p| p.into_inner());
-        match registry.drop_waiting_run(agent.id, run, claim.is_some(), REMOVED, now())? {
+        match registry.drop_waiting_run(
+            agent.id,
+            run,
+            claim.is_some(),
+            REMOVED,
+            &agent_label,
+            agent.name.as_deref(),
+            agent_session,
+            now(),
+        )? {
             Some(removed) => removed,
             None => {
                 let sent = registry.agent_run(run).is_ok_and(|run| {
@@ -2373,13 +2390,8 @@ pub(super) fn remove_waiting(
     }
     drop(dispatch);
     announce(host, &registry);
-    if let Some(message) = removed
-        .key
-        .strip_prefix(crate::agent_execution::MESSAGE_RUN_KEY)
-        .and_then(|id| id.parse().ok())
-        && let Err(error) = mailbox::tell_removed(&registry, agent, message)
-    {
-        tracing::warn!(%error, %run, "the sender of a removed message could not be told");
+    if let Some(device) = removed.cross_device_reply {
+        mailbox::wake_device_reply(host, &device);
     }
     // Something may have waited behind it.
     mailbox::wake(host);
@@ -5118,8 +5130,15 @@ pub(super) fn process_request_from_peer(
 ) -> Result<crate::agent_execution::Reply, crate::agent_execution::AcceptanceError> {
     match operation {
         crate::agent_execution::Operation::Hook(hook) => {
-            mailbox::take_for_hook(host, &authority, hook, peer, None)
-                .map(crate::agent_execution::Reply::Hook)
+            let delivery = mailbox::take_for_hook(host, &authority, hook, peer, None)?;
+            if let Some(claim) = delivery.claim {
+                mailbox::settle_hook_claim(
+                    host,
+                    claim,
+                    crate::host::model::ClaimOutcome::KeepDelivered,
+                );
+            }
+            Ok(crate::agent_execution::Reply::Hook(delivery.text))
         }
         operation => process_request(host, authority, operation),
     }
@@ -5319,9 +5338,18 @@ pub(super) fn process(
             suspend_for_update(host, &authority, chat).map(|()| Reply::Requests(Vec::new()))
         }
         // Only a connection says which process asked; see `process_request_from_peer`.
-        Operation::Hook(hook) => mailbox::take_for_hook(host, &authority, hook, None, None)
-            .map(Reply::Hook)
-            .map_err(|error| error.to_string()),
+        Operation::Hook(hook) => {
+            let delivery = mailbox::take_for_hook(host, &authority, hook, None, None)
+                .map_err(|error| error.to_string())?;
+            if let Some(claim) = delivery.claim {
+                mailbox::settle_hook_claim(
+                    host,
+                    claim,
+                    crate::host::model::ClaimOutcome::KeepDelivered,
+                );
+            }
+            Ok(Reply::Hook(delivery.text))
+        }
         Operation::SendMessage(outgoing) => mailbox::send(host, &authority, outgoing)
             .map(Reply::Sent)
             .map_err(|error| error.to_string()),
