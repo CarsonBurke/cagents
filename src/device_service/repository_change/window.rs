@@ -67,15 +67,7 @@ pub fn change(request: String, cancel: &CancellationToken) -> Result<String, Fai
     change_through(
         request,
         cancel,
-        || {
-            device_service::connect_described(
-                Authority::from_environment(),
-                crate::control::daemon_autostart_disabled(),
-                selected_socket,
-                device_service::ready_client,
-                device_service::reader_message,
-            )
-        },
+        connect,
         Arc::new(|| {
             device_service::connect_to_cancel(
                 Authority::from_environment(),
@@ -85,6 +77,36 @@ pub fn change(request: String, cancel: &CancellationToken) -> Result<String, Fai
                 device_service::reader_message,
             )
         }),
+    )
+}
+
+/// Has the selected device carry out `request`, a
+/// [`RepositoryRequest`](crate::repository::RepositoryRequest) as JSON that
+/// nothing may stop half way, and returns its reply as JSON.
+///
+/// This gives up after two minutes. A device that is up to date hasn't begun
+/// it by then, or is done with it; an older one may make the change yet.
+pub fn change_whole(request: String) -> Result<String, Failure> {
+    whole_through(&mut connect().map_err(Failure::Failed)?, request)
+}
+
+fn whole_through(client: &mut ControlClient, request: String) -> Result<String, Failure> {
+    match client.device_operation(Operation::Repository(request)) {
+        Ok(device_service::Reply::Repository(reply)) => Ok(reply),
+        Ok(_) => Err(unreadable()),
+        Err(error) => Err(failure(error)),
+    }
+}
+
+/// A connection of its own for each change. The device counts how long a
+/// change has been waited for from when it last answered on that connection.
+fn connect() -> Result<ControlClient, String> {
+    device_service::connect_described(
+        Authority::from_environment(),
+        crate::control::daemon_autostart_disabled(),
+        selected_socket,
+        device_service::ready_client,
+        device_service::reader_message,
     )
 }
 
@@ -113,11 +135,7 @@ fn change_through(
     STOPS_CHANGES.store(stops, Ordering::Relaxed);
     unless_cancelled()?;
     if !stops {
-        return match client.device_operation(Operation::Repository(request)) {
-            Ok(device_service::Reply::Repository(reply)) => Ok(reply),
-            Ok(_) => Err(unreadable()),
-            Err(error) => Err(failure(error)),
-        };
+        return whole_through(&mut client, request);
     }
     let operation = Uuid::new_v4();
     let run = Request::Run { operation, request }
