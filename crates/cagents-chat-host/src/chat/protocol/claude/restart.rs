@@ -454,7 +454,7 @@ impl Claude {
             && self
                 .submissions
                 .values()
-                .all(|submission| submission.released)
+                .all(|submission| submission.released || submission.missing)
             && self.hand_over.is_none()
             && self.courier_steer.is_none()
             && self.deferred_attention.is_empty()

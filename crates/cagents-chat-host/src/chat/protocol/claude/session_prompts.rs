@@ -269,12 +269,22 @@ impl Claude {
     /// Forgets the oldest messages kept only for the chat's end where they
     /// would keep one of `bytes` from being sent beside `held` others.
     fn make_room(&mut self, held: usize, bytes: usize) {
-        while !self.shown_missing.is_empty()
-            && (self.submissions.len() + held >= chat::QueuedMessage::LIMIT
-                || bytes > MAX_PAYLOAD.saturating_sub(self.retained_bytes()))
+        while self.submissions.len() + held >= chat::QueuedMessage::LIMIT
+            || bytes > MAX_PAYLOAD.saturating_sub(self.retained_bytes())
         {
-            let oldest = self.shown_missing.remove(0);
-            self.submissions.remove(&oldest);
+            if !self.shown_missing.is_empty() {
+                let oldest = self.shown_missing.remove(0);
+                self.submissions.remove(&oldest);
+            } else if let Some(evict) = self
+                .submissions
+                .iter()
+                .find(|(_, submission)| submission.missing && submission.deferred.is_none())
+                .map(|(id, _)| id.clone())
+            {
+                self.submissions.remove(&evict);
+            } else {
+                break;
+            }
         }
     }
 

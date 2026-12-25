@@ -1598,10 +1598,11 @@ impl Claude {
         let only_a_question = !self.pending.is_empty()
             && !self.turn_start.needs_result()
             && self.hand_over.is_none()
-            && self
-                .submissions
-                .values()
-                .all(|submission| submission.released || submission.hold == Some(Hold::ForReader));
+            && self.submissions.values().all(|submission| {
+                submission.released
+                    || submission.hold == Some(Hold::ForReader)
+                    || submission.missing
+            });
         // Claude may have stopped answering, which is when a Stop matters
         // most. Each turn has at most two.
         let mut step = self.write_control(request)?;
