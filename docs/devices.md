@@ -111,12 +111,16 @@ accounts.
 Files and Git work in a device window as they do on this computer: a file opens
 in an editor tab, which edits text up to 8 MiB, and **Source control** commits,
 pulls and pushes on the device. **Browse device files…** in the device menu
-browses any folder there, edits UTF-8 text files up to 512 KiB, and runs Git
-status, unstaged/staged diff, stage, unstage, and commit. It can also list
-worktrees and remove a clean one without forcing deletion.
+browses any folder there, in a project or not: choosing a file closes it and
+opens the file in an editor tab, and choosing an image shows it over the window.
+A linked file can't be chosen there; open the folder it points to.
+It also runs Git status, unstaged/staged diff, stage, unstage, and commit, lists
+worktrees, and removes a clean one without forcing deletion.
 
-**Open in this computer's app** in Device files copies a file of any size here,
-while this computer's disk has room, and opens it in its usual app.
+**Open in this computer's app** copies a file of any size here, while this
+computer's disk has room, and opens it in its usual app. It is in a file's menu
+in Device files, and in a tab whose file is binary, too large or damaged. A tab
+that couldn't read its file, or won't follow a link, doesn't offer it.
 A file opened in this computer's app, whether text, an image, a document or
 anything larger, saves back to the device over the version it was opened from; a
 file changed there meanwhile asks which version to keep. A device on an older
@@ -170,8 +174,7 @@ device has looked through everything, rather than as each is found. A device
 whose cagents can't do this yet says so there, with the command that updates it.
 
 If a file changes on the device while you have unsaved edits, its editor tab
-offers **Reload**, **Compare** and **Keep mine**. **Browse device files…**
-refuses the save instead, and you reload the file first. If the replacement is
+offers **Reload**, **Compare** and **Keep mine**. If the replacement is
 published but syncing its directory fails, the editor reports that the file was
 saved with unconfirmed durability. The new content becomes the saved baseline;
 the warning means crash durability could not be confirmed. File operations

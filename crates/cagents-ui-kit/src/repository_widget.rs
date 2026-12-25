@@ -999,6 +999,12 @@ pub enum RepositoryAction {
         card: CardId,
         path: PathBuf,
     },
+    /// Opens the device's file at `path`, which the pane can't show, in this
+    /// computer's app. The application does this.
+    OpenDeviceFileHere {
+        card: CardId,
+        path: PathBuf,
+    },
     /// Reverts the newest step of the open buffer's edit history.
     Undo {
         card: CardId,
@@ -1353,6 +1359,7 @@ impl RepositoryAction {
             | Self::ReadAgain { card }
             | Self::OpenInstead { card }
             | Self::OpenInDeviceFiles { card, .. }
+            | Self::OpenDeviceFileHere { card, .. }
             | Self::Undo { card }
             | Self::Redo { card }
             | Self::BackToFiles { card }

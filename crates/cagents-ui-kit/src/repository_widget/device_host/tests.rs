@@ -660,6 +660,60 @@ async fn an_older_device_can_read_without_accepting_an_unfenced_save() {
     );
 }
 
+/// Choosing a file again reads it again in a pane that couldn't open it,
+/// whether the pane is that file's own or a folder's.
+#[tokio::test]
+async fn a_file_that_could_not_open_is_read_when_chosen_again() {
+    for own in [true, false] {
+        let device = FixtureDevice::with(&[("notes.md", "text\n")]);
+        let (mut runtime, card) = device_pane(&device);
+        runtime.descriptor.selected_file = own.then(|| "notes.md".into());
+        device.state().unreachable = true;
+        open(&mut runtime, card, "notes.md").await;
+        assert!(matches!(runtime.document, DocumentState::Failed { .. }));
+
+        device.state().unreachable = false;
+        let task = runtime.retry_failed_open(card);
+        drop(super::super::test_support::finish(&mut runtime, task).await);
+        assert_eq!(text(&runtime), "text\n");
+    }
+}
+
+/// A pane that can't show the device's file offers this computer's app for
+/// it, and one that shows its file doesn't.
+#[test]
+fn a_file_the_pane_cannot_show_offers_this_computers_app() {
+    let executor = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let device = FixtureDevice::with(&[("notes.md", "text\n")]);
+    device
+        .state()
+        .files
+        .insert("data.bin".into(), vec![0, 159, 146, 150]);
+    for (path, offered) in [("data.bin", true), ("notes.md", false)] {
+        let (mut runtime, card) = device_pane(&device);
+        executor.block_on(open(&mut runtime, card, path));
+        assert_eq!(
+            matches!(runtime.document, DocumentState::ReadOnly { .. }),
+            offered,
+            "{path}"
+        );
+        let controls = crate::ui_controls::accessibility_probe::control_bounds(
+            super::super::view(card, &runtime),
+            900.0,
+        );
+        assert_eq!(
+            controls
+                .iter()
+                .any(|(name, _)| name == "Open in this computer's app"),
+            offered,
+            "{path}: {controls:?}"
+        );
+    }
+}
+
 /// A folder tab on the device lists the device's folder.
 #[test]
 fn a_device_folder_tab_lists_the_devices_folder() {
