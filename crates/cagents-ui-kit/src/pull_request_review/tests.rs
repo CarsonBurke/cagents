@@ -2462,8 +2462,8 @@ fn a_pull_request_opened_by_number_has_the_pane_while_it_is_looked_up() {
         element_texts(state.summary(false)),
         ["Loading pull request"]
     );
-    let close = press_named(|| state.header(false, false), "Close review").unwrap();
-    assert!(matches!(close.as_slice(), [Action::Close]), "{close:?}");
+    let back = press_named(|| state.header(false, false), "Back to pull requests").unwrap();
+    assert!(matches!(back.as_slice(), [Action::Close]), "{back:?}");
 
     let asked = state.generation;
     drop(state.update(Action::OpenNumber(35)));
