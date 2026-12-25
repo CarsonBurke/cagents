@@ -774,7 +774,7 @@ impl Cagents {
             item.index = whole.left().unwrap_or(item.index);
             item.known = whole.known_place().cloned();
         }
-        let moves = runtime.window_on_its_way();
+        let moves = runtime.window_may_leave();
         runtime.close_find();
         let Some(left) =
             left.filter(|left| left.subagent() == runtime.selected_subagent.as_deref())
@@ -2036,6 +2036,12 @@ impl Runtime {
             || self.deferred_page == Some(HistoryNavigation::Seek)
             || (self.commands.iter())
                 .any(|pending| pending.page.is_some() || pending.sought().is_some_and(moves))
+    }
+    /// Whether a loaded place the reader is brought to now may be taken from
+    /// them. Beside [`Self::window_on_its_way`], that is where the daemon said
+    /// it moved the window, and the window itself hasn't arrived.
+    pub(super) fn window_may_leave(&self) -> bool {
+        self.window_on_its_way() || self.scroll_memory.awaits_window()
     }
     /// The place a reader who closed Find is on the way back to, with what
     /// has arrived before it since, and how far below the top it was.

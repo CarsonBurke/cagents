@@ -286,6 +286,11 @@ impl Memory {
             anchor.revision = anchor.revision.wrapping_add(1);
         }
     }
+    /// Whether a window asked for before the reader was to go back is still to
+    /// arrive, or the one that brings them back after it.
+    pub(super) fn awaits_window(&self) -> bool {
+        (self.0.borrow().returning.as_ref()).is_some_and(|bound| bound.awaits.is_some())
+    }
     /// The window asked for before the reader was to go back doesn't come.
     pub(super) fn no_window_comes(&self) {
         let mut anchor = self.0.borrow_mut();

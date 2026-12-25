@@ -282,7 +282,7 @@ impl Cagents {
             return self.go_on_to_own_message(target);
         }
         runtime.find_navigation.cancel();
-        let moves = runtime.window_on_its_way();
+        let moves = runtime.window_may_leave();
         self.step_own_messages(target, side, 1, moves)
     }
 
@@ -424,7 +424,7 @@ impl Cagents {
         match going.at {
             At::Unplaced => {
                 let presses = going.presses;
-                let moves = runtime.window_on_its_way();
+                let moves = runtime.window_may_leave();
                 return self.step_own_messages(target, side, presses, moves);
             }
             At::Asked | At::Loading => return Task::none(),
@@ -768,6 +768,33 @@ mod tests {
         laid_out(&app, card, &["step-30"]);
         drop(asked_before_the_window(&mut app, target));
         drop(app.go_to_own_message(target, Side::Later));
+        drop(app.go_to_own_message(target, Side::Later));
+        let runtime = chat_runtime(&app, card);
+        assert_eq!(bound_for(&app, card).as_deref(), Some("asked-later"));
+        assert_eq!(runtime.scroll_memory.returning(), Some((260, REST)));
+        assert_eq!(runtime.deferred_page, Some(HistoryNavigation::Seek));
+    }
+
+    /// The daemon answers that it moved the window before the window arrives.
+    /// The one asked for to bring them back holds what is loaded still.
+    #[test]
+    fn a_loaded_message_is_kept_from_a_window_that_was_answered_but_not_shown() {
+        let (mut app, card, target, handle) = history_app_for(Provider::Codex);
+        publish(&mut app, target, &handle, |snapshot| {
+            live_window(snapshot);
+            snapshot.items[60] = own("asked-later");
+        });
+        laid_out(&app, card, &["step-30"]);
+        drop(asked_before_the_window(&mut app, target));
+        drop(app.go_to_own_message(target, Side::Later));
+        settle(&mut app, card, Ok(()));
+        // As once the pane is laid out.
+        app.chat_runtime_mut(target).unwrap().deferred_page = None;
+        drop(app.seek_history(target, 230, Some(0.0)));
+        let runtime = chat_runtime(&app, card);
+        assert!(runtime.commands.repeats(&Command::Seek { index: 230 }));
+        assert!(!runtime.window_on_its_way(), "nothing asked for moves it");
+
         drop(app.go_to_own_message(target, Side::Later));
         let runtime = chat_runtime(&app, card);
         assert_eq!(bound_for(&app, card).as_deref(), Some("asked-later"));
