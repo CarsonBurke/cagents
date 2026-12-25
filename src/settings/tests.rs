@@ -4881,11 +4881,14 @@ fn candidates_open_on_pull_requests_and_remember_another_choice() {
 fn candidates_keep_the_filter_they_shared_with_worktrees() {
     let directory = tempfile::tempdir().unwrap();
     let path = path_in(&directory);
-    let mut document = written(&AppSettings::default()).unwrap();
-    let table = document.as_table_mut().unwrap();
-    table.insert("preference_defaults_revision".into(), 4.into());
-    table.insert("work_pull_request_filter".into(), "without".into());
-    fs::write(&path, toml::to_string_pretty(&document).unwrap()).unwrap();
+    let file = |revision: u32| {
+        format!(
+            "schema_version = {SETTINGS_SCHEMA_VERSION}\n\
+             preference_defaults_revision = {revision}\n\
+             work_pull_request_filter = \"without\"\n"
+        )
+    };
+    fs::write(&path, file(4)).unwrap();
     let mut settings = load(&path).unwrap();
     assert_eq!(
         settings.candidates_pull_request_filter,
@@ -4896,16 +4899,21 @@ fn candidates_keep_the_filter_they_shared_with_worktrees() {
         PullRequestFilter::Without
     );
 
-    // Back to the default, which saving leaves out of the file.
+    // Another choice for Candidates is kept, and leaves Worktrees alone.
     settings.candidates_pull_request_filter = PullRequestFilter::With;
     save(&path, &settings).unwrap();
-    assert!(!saved(&path).contains_key("candidates_pull_request_filter"));
     let loaded = load(&path).unwrap();
     assert_eq!(
         loaded.candidates_pull_request_filter,
         PullRequestFilter::With
     );
     assert_eq!(loaded.work_pull_request_filter, PullRequestFilter::Without);
+
+    fs::write(&path, file(5)).unwrap();
+    assert_eq!(
+        load(&path).unwrap().candidates_pull_request_filter,
+        PullRequestFilter::With
+    );
 }
 
 /// Open candidates has a chord of its own on each platform that no other
