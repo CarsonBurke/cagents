@@ -23645,7 +23645,7 @@ fn repository_discovery_failures_keep_raw_causes_out_of_inline_reasons() {
     assert!(!notice.message.contains("fatal:"));
 
     // InspectPath errors keep internal Git probe paths (HEAD/objects/refs) out
-    // of the inline summary and strip a trailing `.git` segment.
+    // of the inline summary, which names the folder they are in.
     let inspect = repository_load::discover_checkout_error(
         Path::new("/tmp/broken/.git"),
         crate::project_location::DiscoverError::InspectPath {
@@ -23655,7 +23655,7 @@ fn repository_discovery_failures_keep_raw_causes_out_of_inline_reasons() {
     );
     assert_eq!(
         inspect.summary,
-        "Your account isn't allowed to read all of /tmp/broken. Change its permissions, then try again."
+        "Your account isn't allowed to read all of /tmp/parent. Change its permissions, then try again."
     );
     assert!(!inspect.summary.contains("HEAD"));
     assert!(!inspect.summary.contains(".git"));
@@ -23665,6 +23665,152 @@ fn repository_discovery_failures_keep_raw_causes_out_of_inline_reasons() {
             .as_deref()
             .is_some_and(|cause| cause.contains("/tmp/parent/HEAD"))
     );
+}
+
+/// Git fails to start in a folder the account may not enter, and takes a
+/// repository it may not read for none. Neither is Git's to explain.
+#[test]
+fn a_closed_project_names_its_permissions_instead_of_git() {
+    use std::os::unix::fs::PermissionsExt;
+
+    if crate::daemon::current_uid() == 0 {
+        // Root reads everything.
+        return;
+    }
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().canonicalize().unwrap();
+    let (locked, project) = (root.join("locked"), root.join("project"));
+    let metadata = project.join(".git");
+    let inside = project.join("source");
+    for folder in [&locked, &inside] {
+        std::fs::create_dir_all(folder).unwrap();
+    }
+    for directory in ["objects", "refs"] {
+        std::fs::create_dir_all(metadata.join(directory)).unwrap();
+    }
+    std::fs::write(metadata.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+    let picked = |path: &Path| {
+        let error = crate::project_location::discover_checkout(path).unwrap_err();
+        repository_load::discover_checkout_error(path, error).summary
+    };
+    let reloaded = |path: &Path| {
+        repository_load::load_repository_checkout(
+            path,
+            None,
+            &crate::repository::CancellationToken::new(),
+        )
+        .err()
+        .unwrap()
+    };
+
+    for closed in [&locked, &metadata] {
+        std::fs::set_permissions(closed, std::fs::Permissions::from_mode(0o000)).unwrap();
+    }
+    let folder = picked(&locked);
+    // A project is saved by its Git directory.
+    let repository = [
+        picked(&project),
+        picked(&inside),
+        reloaded(&metadata),
+        reloaded(&project),
+    ];
+    for closed in [&locked, &metadata] {
+        std::fs::set_permissions(closed, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    assert_eq!(
+        folder,
+        format!(
+            "Your account isn't allowed to read {}. Change its permissions, then try again.",
+            display_path(&locked)
+        )
+    );
+    for summary in repository {
+        assert_eq!(
+            summary,
+            format!(
+                "Your account isn't allowed to read all of {}. Change its permissions, then try again.",
+                display_path(&project)
+            )
+        );
+    }
+}
+
+/// The worktree is open, so its own permissions are not the ones to change.
+#[test]
+fn a_closed_bare_repository_is_named_instead_of_its_worktree() {
+    use std::os::unix::fs::PermissionsExt;
+
+    if crate::daemon::current_uid() == 0 {
+        // Root reads everything.
+        return;
+    }
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().canonicalize().unwrap();
+    let (bare, worktree) = (root.join("b.git"), root.join("worktree"));
+    let private = bare.join("worktrees/worktree");
+    for directory in [
+        &worktree,
+        &private,
+        &bare.join("objects"),
+        &bare.join("refs"),
+    ] {
+        std::fs::create_dir_all(directory).unwrap();
+    }
+    for (file, content) in [
+        (bare.join("HEAD"), "ref: refs/heads/main\n".to_owned()),
+        (bare.join("config"), "[core]\n\tbare = true\n".to_owned()),
+        (private.join("HEAD"), "ref: refs/heads/topic\n".to_owned()),
+        (private.join("commondir"), "../..\n".to_owned()),
+        (
+            private.join("gitdir"),
+            format!("{}\n", worktree.join(".git").display()),
+        ),
+        (
+            worktree.join(".git"),
+            format!("gitdir: {}\n", private.display()),
+        ),
+    ] {
+        std::fs::write(file, content).unwrap();
+    }
+    let expected = format!(
+        "Your account isn't allowed to read all of {}. Change its permissions, then try again.",
+        display_path(&bare)
+    );
+    for closed in [
+        bare.join("objects"),
+        bare.join("config"),
+        private.join("HEAD"),
+        private.join("commondir"),
+    ] {
+        let open = std::fs::metadata(&closed).unwrap().permissions();
+        std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let found = crate::project_location::discover_checkout(&worktree);
+        std::fs::set_permissions(&closed, open).unwrap();
+        let error = repository_load::discover_checkout_error(&worktree, found.unwrap_err());
+        assert_eq!(error.summary, expected, "{}", closed.display());
+        let cause = error.cause.unwrap();
+        assert!(cause.contains(&*closed.to_string_lossy()), "{cause}");
+    }
+}
+
+/// macOS answers this for a folder its privacy settings protect, where the
+/// folder's own permissions already allow it.
+#[test]
+fn a_protected_mac_folder_is_not_blamed_on_its_permissions() {
+    let error = repository_load::discover_checkout_error(
+        Path::new("/srv/app"),
+        crate::project_location::DiscoverError::InspectPath {
+            path: PathBuf::from("/srv/app/.git"),
+            error: std::io::Error::from_raw_os_error(libc::EPERM),
+        },
+    );
+    let expected = if cfg!(target_os = "macos") {
+        "Your Mac may be keeping cagents out of /srv/app. Allow it in System Settings, under Privacy & Security, Files and Folders, then try again."
+    } else {
+        "Your account isn't allowed to read all of /srv/app. Change its permissions, then try again."
+    };
+    assert_eq!(error.summary, expected);
 }
 
 #[test]
