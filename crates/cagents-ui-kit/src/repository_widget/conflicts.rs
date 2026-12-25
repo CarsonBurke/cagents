@@ -48,12 +48,18 @@ struct Open {
 /// The length of Git's markers where nothing sets another.
 const USUAL_WIDTH: usize = 7;
 
+/// Whether a porcelain `XY` status represents a two-sided content conflict
+/// where Git writes conflict markers into the working-tree file.
+pub(super) fn is_text_conflict_status(status: Option<&str>) -> bool {
+    matches!(status, Some("UU" | "AA" | "AU" | "UA"))
+}
+
 /// How long the marker of `mark`s that `line` starts with is, and what follows
 /// it.
 fn marker(line: &str, mark: char) -> Option<(usize, &str)> {
     let rest = line.trim_start_matches(mark);
     let width = line.len() - rest.len();
-    (width >= USUAL_WIDTH && (rest.is_empty() || rest.starts_with(' ')))
+    (width >= USUAL_WIDTH && (rest.is_empty() || rest.starts_with([' ', '\t'])))
         .then(|| (width, rest.trim()))
 }
 
@@ -117,6 +123,16 @@ impl Conflicts {
 
     pub(super) fn is_empty(&self) -> bool {
         self.whole.is_empty() && self.broken.is_empty()
+    }
+
+    /// The zero-based line of the first conflict marker in the buffer, whether
+    /// part of a whole conflict or a broken marker.
+    pub(super) fn first_line(&self) -> Option<usize> {
+        self.whole
+            .iter()
+            .map(|conflict| conflict.lines.start)
+            .chain(self.broken.iter().copied())
+            .min()
     }
 
     /// The conflict `line` is in.
@@ -246,11 +262,12 @@ impl RepositoryRuntime {
         };
         // Any other conflict is over the file and not its lines, and leaves no
         // markers in it.
-        matches!(
-            self.subject_file()?.status.as_deref(),
-            Some("UU" | "AA" | "AU" | "UA")
-        )
-        .then_some(document)
+        is_text_conflict_status(self.subject_file()?.status.as_deref()).then_some(document)
+    }
+
+    /// Whether the open file is an editable text conflict.
+    pub fn has_conflicted_document(&self) -> bool {
+        self.conflicted_document().is_some()
     }
 
     /// The conflicts of the text on screen, with the text's revision and the
@@ -280,7 +297,7 @@ impl RepositoryRuntime {
     }
 
     /// Whether the open file's conflicts can be edited in its text.
-    pub(super) fn can_edit_conflicts(&self) -> bool {
+    pub fn can_edit_conflicts(&self) -> bool {
         self.conflicted_document()
             .is_some_and(|document| !document.conflicts().is_empty())
     }
@@ -290,15 +307,23 @@ impl RepositoryRuntime {
         let Some(conflicts) = self.conflicted_document().map(EditorDocument::conflicts) else {
             return Task::none();
         };
-        let first = conflicts
-            .whole
-            .iter()
-            .map(|conflict| conflict.lines.start)
-            .chain(conflicts.broken.iter().copied())
-            .min();
-        first
+        conflicts
+            .first_line()
             .and_then(|line| self.go_to_line(card, line + 1, None))
             .unwrap_or_else(Task::none)
+    }
+
+    /// Lands a conflicted file opened from Source Control in the editable
+    /// buffer at its first conflict marker (or focused on the buffer if a
+    /// text conflict has no markers left), leaving binary or missing-file
+    /// conflicts on the Diff conflict view.
+    pub(super) fn land_pending_conflict(&mut self, card: CardId) -> Option<Task<RepositoryAction>> {
+        let conflicts = self.conflicted_document()?.conflicts();
+        self.set_surface_mode(SourceSurface::Editor, MarkdownMode::Edit);
+        match conflicts.first_line() {
+            Some(first) => self.place_on_line(card, first + 1, None),
+            None => Some(self.focus_editor(card)),
+        }
     }
 
     /// Keeps lines of one conflict of the text on screen at `revision`.
@@ -486,5 +511,225 @@ mod tests {
 
         runtime.selected.as_mut().unwrap().status = Some("M ".into());
         assert!(runtime.shown_conflicts().is_none());
+    }
+
+    fn open_conflict_via_working_diff(
+        card: CardId,
+        status: &str,
+        content: FileContent,
+    ) -> RepositoryRuntime {
+        let mut runtime = RepositoryRuntime::new(RepositoryView {
+            project: crate::model::ProjectId::new(),
+            repository: PathBuf::from("/repo/.git"),
+            worktree: PathBuf::from("/repo"),
+            selected_file: None,
+            reveal: None,
+        });
+        let file = RepositoryFile {
+            path: PathBuf::from("cfg.txt"),
+            staged: true,
+            unstaged: true,
+            status: Some(status.into()),
+            conflicted: true,
+            ..RepositoryFile::default()
+        };
+        drop(runtime.update(RepositoryAction::OpenWorkingDiff {
+            card,
+            file,
+            basis: DiffBasis::IndexToWorktree,
+        }));
+        let identity = runtime.current_identity(card, PathBuf::from("cfg.txt"));
+        drop(runtime.update(RepositoryAction::FileLoaded {
+            identity,
+            result: Ok(LoadedFile {
+                source: PathBuf::from("cfg.txt"),
+                content,
+            }),
+        }));
+        runtime
+    }
+
+    #[test]
+    fn opening_a_conflicted_file_lands_in_editor_at_first_conflict_marker() {
+        let card = CardId::new();
+        let body = "line 1\nline 2\nline 3\n<<<<<<< HEAD\nours\n||||||| base\nold\n=======\ntheirs\n>>>>>>> side\n";
+        let runtime = open_conflict_via_working_diff(
+            card,
+            "UU",
+            FileContent::Editable {
+                text: body.into(),
+                content_hash: blake3::hash(body.as_bytes()),
+                markdown: false,
+            },
+        );
+        assert_eq!(runtime.source_surface, SourceSurface::Editor);
+        assert_eq!(runtime.markdown_mode, MarkdownMode::Edit);
+        assert_eq!(caret(&runtime), 3, "caret lands on the first <<<<<<< line");
+        let labels = super::super::tests::element_labels(
+            super::super::view::conflict_strip(card, &runtime).unwrap(),
+        );
+        assert!(
+            labels.iter().any(|label| label == "Mark resolved"),
+            "Mark resolved stays accessible while markers remain: {labels:?}"
+        );
+    }
+
+    #[test]
+    fn opening_a_clean_text_conflict_lands_in_editor_with_mark_resolved() {
+        let card = CardId::new();
+        let body = "already resolved\n";
+        let runtime = open_conflict_via_working_diff(
+            card,
+            "UU",
+            FileContent::Editable {
+                text: body.into(),
+                content_hash: blake3::hash(body.as_bytes()),
+                markdown: false,
+            },
+        );
+        assert_eq!(runtime.source_surface, SourceSurface::Editor);
+        assert_eq!(runtime.markdown_mode, MarkdownMode::Edit);
+        let labels = super::super::tests::element_labels(
+            super::super::view::conflict_strip(card, &runtime).unwrap(),
+        );
+        assert!(labels.iter().any(|label| label == "Mark resolved"));
+    }
+
+    #[test]
+    fn opening_a_binary_or_delete_conflict_stays_on_diff_conflict_view() {
+        let card = CardId::new();
+        let binary = open_conflict_via_working_diff(
+            card,
+            "UU",
+            FileContent::ReadOnly(ReadOnlyReason::Binary),
+        );
+        assert_eq!(binary.source_surface, SourceSurface::Diff);
+
+        let body = "kept on our side\n";
+        let delete_conflict = open_conflict_via_working_diff(
+            card,
+            "UD",
+            FileContent::Editable {
+                text: body.into(),
+                content_hash: blake3::hash(body.as_bytes()),
+                markdown: false,
+            },
+        );
+        assert_eq!(delete_conflict.source_surface, SourceSurface::Diff);
+    }
+
+    #[test]
+    fn conflict_strip_keeps_mark_resolved_accessible_when_markers_remain() {
+        let card = CardId::new();
+        let text = "<<<<<<< HEAD\n1\n=======\n2\n>>>>>>> topic\n<<<<<<< HEAD\n3\n=======\n4\n>>>>>>> topic\n";
+        let mut runtime = conflicted(card, text);
+        let labels = |runtime: &RepositoryRuntime| {
+            super::super::tests::element_labels(
+                super::super::view::conflict_strip(card, runtime).unwrap(),
+            )
+        };
+        assert!(
+            labels(&runtime)
+                .iter()
+                .any(|label| label == "Mark resolved")
+        );
+        assert!(runtime.selected_staging_selection(true).is_some());
+
+        // Editing one conflict makes the buffer dirty while another remains:
+        // Save is offered alongside Mark resolved, and staging stays disabled
+        // until the edits are saved.
+        keep(&mut runtime, card, 0, KeptLines::Upper);
+        assert!(runtime.is_dirty());
+        assert!(runtime.selected_staging_selection(true).is_none());
+        let dirty_labels = labels(&runtime);
+        assert!(dirty_labels.iter().any(|label| label == "Save"));
+        assert!(dirty_labels.iter().any(|label| label == "Mark resolved"));
+    }
+
+    #[test]
+    fn trail_back_and_failed_open_do_not_arm_pending_conflict_open() {
+        let card = CardId::new();
+        let body = "line 1\n<<<<<<< HEAD\nours\n=======\ntheirs\n>>>>>>> side\n";
+        let cfg_file = RepositoryFile {
+            path: PathBuf::from("cfg.txt"),
+            staged: true,
+            unstaged: true,
+            status: Some("UU".into()),
+            conflicted: true,
+            ..RepositoryFile::default()
+        };
+        let other_file = RepositoryFile {
+            path: PathBuf::from("other.txt"),
+            ..RepositoryFile::default()
+        };
+        let mut runtime = open_conflict_via_working_diff(
+            card,
+            "UU",
+            FileContent::Editable {
+                text: body.into(),
+                content_hash: blake3::hash(body.as_bytes()),
+                markdown: false,
+            },
+        );
+        runtime.files = FileListState::Ready(vec![cfg_file.clone(), other_file]);
+
+        // Switching to Diff explicitly and navigating away puts the Diff view
+        // on the Back stack; returning via Travel::Back must restore Diff
+        // rather than hijacking back into the Editor.
+        drop(runtime.update(RepositoryAction::ApplySourceSurface { card, diff: true }));
+        assert_eq!(runtime.source_surface, SourceSurface::Diff);
+
+        drop(runtime.update(RepositoryAction::OpenFile {
+            card,
+            path: PathBuf::from("other.txt"),
+        }));
+        let other_id = runtime.current_identity(card, PathBuf::from("other.txt"));
+        drop(runtime.update(RepositoryAction::FileLoaded {
+            identity: other_id,
+            result: Ok(LoadedFile {
+                source: PathBuf::from("other.txt"),
+                content: FileContent::Editable {
+                    text: "other\n".into(),
+                    content_hash: blake3::hash(b"other\n"),
+                    markdown: false,
+                },
+            }),
+        }));
+
+        drop(runtime.travel(card, Travel::Back));
+        assert!(
+            runtime.pending_conflict_open.is_none(),
+            "Travel::Back must not arm pending_conflict_open"
+        );
+        let cfg_id = runtime.current_identity(card, PathBuf::from("cfg.txt"));
+        drop(runtime.update(RepositoryAction::FileLoaded {
+            identity: cfg_id,
+            result: Ok(LoadedFile {
+                source: PathBuf::from("cfg.txt"),
+                content: FileContent::Editable {
+                    text: body.into(),
+                    content_hash: blake3::hash(body.as_bytes()),
+                    markdown: false,
+                },
+            }),
+        }));
+        assert_eq!(runtime.source_surface, SourceSurface::Diff);
+        assert!(runtime.pending_conflict_open.is_none());
+
+        // OpenWorkingDiff while travelling also must not arm pending_conflict_open.
+        runtime.trail.travelling = true;
+        drop(runtime.update(RepositoryAction::OpenWorkingDiff {
+            card,
+            file: cfg_file,
+            basis: DiffBasis::IndexToWorktree,
+        }));
+        runtime.trail.travelling = false;
+        assert!(runtime.pending_conflict_open.is_none());
+
+        // fail_file_open clears pending_conflict_open.
+        runtime.pending_conflict_open = Some(PathBuf::from("cfg.txt"));
+        let error = std::io::Error::new(std::io::ErrorKind::NotFound, "missing");
+        runtime.fail_file_open(card, PathBuf::from("cfg.txt"), &error);
+        assert!(runtime.pending_conflict_open.is_none());
     }
 }

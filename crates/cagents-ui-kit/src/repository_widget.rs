@@ -1508,6 +1508,14 @@ impl RepositoryAction {
                 | Self::ReadingDue { .. }
                 | Self::MarkdownDue { .. }
                 | Self::DiagramsRendered { .. }
+                // The comparison asks for its rows' heights on every frame
+                // until it has them, and draws the next frame to ask again.
+                | Self::MeasureDiffWrap { .. }
+                | Self::DiffWrapMeasured { .. }
+                | Self::DiffAnnotations { .. }
+                // The search field reports once that the keyboard left it,
+                // as for the dialog that took it.
+                | Self::FindInputFocus { focused: false, .. }
         )
     }
 }
@@ -3137,10 +3145,28 @@ struct SourceLineAnchor {
     /// How far into that line, in line heights.
     fraction: f64,
     horizontal: f32,
+    /// Land on the row that holds `line` itself rather than walking back over
+    /// preceding deletion rows, which can push a jumped-to line comment below
+    /// the viewport over a large deletion hunk.
+    exact: bool,
+}
+
+/// The gutter Shift-click anchor for an open line review comment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ReviewLineAnchor {
+    identity: AsyncIdentity,
+    basis: DiffBasis,
+    /// Non-extending anchor the comment started from: a single line for a
+    /// gutter click, or the full span for "Comment on selected lines" or a
+    /// restored multi-line draft.
+    origin: crate::pull_request_review::discussion::Anchor,
+    /// Latest range requested for the open composer, matched against the live
+    /// composer on sync so a closed or refused draft cannot stay anchored.
+    active: crate::pull_request_review::discussion::Anchor,
 }
 
 /// Scroll coordinates only: the selected document remains the sole live buffer.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 struct FileViewportAnchors {
     editor: text_editor::ScrollPosition,
     /// Whether the reader has moved the editor since it was last placed for
@@ -3148,7 +3174,26 @@ struct FileViewportAnchors {
     /// they do, entering Diff keeps the comparison's own place.
     editor_moved: bool,
     preview: f32,
+    /// The comparison `diff` belongs to. Diff anchors name model rows and
+    /// change indices of that comparison, so opening the same path on another
+    /// basis must not apply them.
+    diff_basis: Option<DiffBasis>,
     diff: [Option<DiffViewportAnchor>; 2],
+}
+
+impl FileViewportAnchors {
+    /// Discards diff anchors unless they belong to `basis`, leaving editor and
+    /// preview scroll coordinates intact.
+    fn retain_diff_for_basis(&mut self, basis: &DiffBasis) {
+        if self.diff_basis.as_ref() != Some(basis) {
+            self.clear_diff();
+        }
+    }
+
+    fn clear_diff(&mut self) {
+        self.diff_basis = None;
+        self.diff = [None; 2];
+    }
 }
 
 /// The files of a pull request that have a discussion or an open draft.
@@ -3610,16 +3655,15 @@ pub struct RepositoryRuntime {
     /// the current buffer place it: a stale working comparison's rows cannot
     /// name that line after edits above it.
     pending_diff_source: Option<SourceLineAnchor>,
+    /// A line asked to be shown by a review while the comparison is still
+    /// loading, held until its rows arrive.
+    pending_reviewed_line: Option<(crate::github::ReviewDiffSide, u64)>,
     /// Where the comparison of this file about to be opened starts.
     opens_at: Option<(PathBuf, DiffStart)>,
     /// Where the comparison on screen starts, until its rows exist.
     pending_start: Option<DiffStart>,
     diff_layout_revision: u64,
-    review_line_anchor: Option<(
-        AsyncIdentity,
-        DiffBasis,
-        crate::pull_request_review::discussion::Anchor,
-    )>,
+    review_line_anchor: Option<ReviewLineAnchor>,
     diff_horizontal: f32,
     /// Where the diff scrollable was last seen scrolled, written directly by
     /// `DiffScrollObserver` without emitting per-frame `DiffViewport` messages.
@@ -3669,6 +3713,9 @@ pub struct RepositoryRuntime {
     /// A line, and column on it, asked of a file still loading, as
     /// "path:line" in quick open names one. See [`Self::go_to_line_on_open`].
     pending_line: Option<(PathBuf, usize, Option<usize>)>,
+    /// A conflicted text file opened from Source Control, waiting to land in
+    /// the editor at its first conflict marker once its buffer loads.
+    pending_conflict_open: Option<PathBuf>,
     /// A match to show in the file still loading, and whether the reader goes
     /// to it.
     pending_match: Option<(PathBuf, Box<MatchTarget>, bool)>,
@@ -4467,6 +4514,7 @@ pub fn load_directory_listing(root: &Path, relative: &Path) -> Result<Vec<Reposi
     // links among its entries are still listed rather than followed.
     let root = std::fs::canonicalize(root).map_err(|error| error.to_string())?;
     let handle_root = crate::fs_safety::Root::open(&root).map_err(|error| error.to_string())?;
+    crate::editor::retained_save::interrupted::finish(&handle_root, relative);
     let (names, more) = crate::fs_safety::first_entries_beneath(&handle_root, relative, LIMIT)
         .map_err(|error| error.to_string())?;
     if more {

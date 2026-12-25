@@ -1066,6 +1066,10 @@ pub(super) fn last_success_label(value: Option<i64>) -> String {
 /// The mark a notice in place leads with.
 pub(super) const NOTICE_ICON_SIZE: u16 = 16;
 
+/// The narrowest width a notice's body keeps beside its action before the
+/// action moves beneath it.
+const NOTICE_MIN_BODY_WIDTH: f32 = 160.0;
+
 /// A notice in place: its mark, its words and its controls on a raised
 /// surface. The severity's colour is the mark's alone, so that a notice reads
 /// as text to be read and not as an alarm, and its controls look as they do
@@ -1086,14 +1090,20 @@ pub(super) fn notice_surface_with_footer<'a>(
     action: Option<Element<'a, Message>>,
     footer: Option<Element<'a, Message>>,
 ) -> Element<'a, Message> {
-    let mut children = vec![severity.mark(NOTICE_ICON_SIZE), body];
-    if let Some(action) = action {
-        children.push(action);
-    }
-    let row: Element<'a, Message> = widget::row::with_children(children)
-        .align_y(Alignment::Center)
-        .spacing(space::S)
-        .into();
+    let main: Element<'a, Message> = match action {
+        Some(action) => crate::ui_controls::labeled_controls(body, [action])
+            .min_label(NOTICE_MIN_BODY_WIDTH)
+            .label_gap(space::S)
+            .stacked_gap(space::XS)
+            .stacked_align(iced::alignment::Horizontal::Left)
+            .into(),
+        None => body,
+    };
+    let row: Element<'a, Message> =
+        widget::row::with_children(vec![severity.mark(NOTICE_ICON_SIZE), main])
+            .align_y(Alignment::Center)
+            .spacing(space::S)
+            .into();
     let content = match footer {
         // Aligned with the body, past the severity icon.
         Some(footer) => widget::column::with_children(vec![
@@ -1134,9 +1144,11 @@ pub(super) fn notice_surface_with_footer<'a>(
 /// Notice text the user has to read and often copy.
 ///
 /// Not `design::body`: notice bodies carry database paths, URLs and error
-/// strings, so they must be selectable, as the chat transcript's are.
+/// strings, so they must be selectable, as the chat transcript's are. Few
+/// notices have a Copy for them, so Tab stops on them too.
 pub(super) fn notice_body<'a>(text: impl Into<Cow<'a, str>> + 'a) -> Element<'a, Message> {
     widget::selectable_text(text)
+        .focus_stop(true)
         .size(design::TEXT_BODY)
         .wrapping(cosmic::iced::widget::text::Wrapping::WordOrGlyph)
         .width(Length::Fill)
@@ -1177,6 +1189,7 @@ pub(super) fn notice_detail<'a>(text: impl Into<Cow<'a, str>> + 'a) -> Element<'
 
 fn notice_detail_text<'a>(text: impl Into<Cow<'a, str>> + 'a) -> widget::SelectableText<'a> {
     widget::selectable_text(text)
+        .focus_stop(true)
         .size(design::TEXT_CAPTION)
         // Named, so that measuring it shapes the same glyphs.
         .font(cosmic::font::default())
@@ -1530,4 +1543,149 @@ pub(super) fn save_lane_view(
         .into(),
         action,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cosmic::iced::Size;
+    use cosmic::iced::advanced::{layout, widget::Tree};
+
+    fn lay_out(mut element: Element<'_, Message>, width: f32) -> layout::Node {
+        let renderer = crate::app::tests::headless_renderer();
+        let mut tree = Tree::new(&element);
+        element.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, Size::new(width, 2000.0)),
+        )
+    }
+
+    /// On narrow panes, a notice surface with wide actions stacks the action
+    /// beneath the body so the body stays legible; on wide panes and in the
+    /// bounded Notices popover with a compact Dismiss button, actions remain
+    /// inline beside the body.
+    #[test]
+    fn narrow_notice_surface_stacks_wide_action_and_keeps_inline_when_wide() {
+        let wide_action_notice = || {
+            let actions = vec![
+                notice_surface_quiet_action(
+                    "Scheduled",
+                    "Show what is scheduled",
+                    widget::Id::new("test.notice.scheduled"),
+                    Message::DismissAllNotices,
+                ),
+                notice_surface_action(
+                    "Check and continue",
+                    "Check and continue",
+                    widget::Id::new("test.notice.continue"),
+                    Message::DismissAllNotices,
+                ),
+            ];
+            notice_surface(
+                NoticeSeverity::Warning,
+                notice_body(
+                    "Stopped 2m ago. Some of its work may have finished first, so check what it did before relying on it.",
+                ),
+                Some(
+                    widget::row::with_children(actions)
+                        .spacing(space::XS)
+                        .align_y(Alignment::Center)
+                        .wrap()
+                        .into(),
+                ),
+            )
+        };
+
+        // Narrow 260px pane: action stacks beneath the body, aligned with it,
+        // and stays within the available width without crushing the body.
+        let narrow = lay_out(wide_action_notice(), 260.0);
+        let [narrow_icon, narrow_main] = narrow.children()[0].children() else {
+            panic!("expected icon and labeled_controls: {narrow:?}");
+        };
+        let [narrow_body, narrow_action] = narrow_main.children() else {
+            panic!("expected body and action: {narrow_main:?}");
+        };
+        let narrow_body = narrow_body.bounds();
+        let narrow_action = narrow_action.bounds();
+        assert!(
+            narrow_body.width >= 180.0 && narrow_body.height > 0.0,
+            "body must stay legible at 260px: {narrow_body:?}"
+        );
+        assert!(
+            narrow_action.y >= narrow_body.y + narrow_body.height,
+            "action must stack beneath body: body={narrow_body:?}, action={narrow_action:?}"
+        );
+        assert_eq!(narrow_action.x, 0.0);
+        assert!(
+            narrow_action.x + narrow_action.width <= narrow_main.bounds().width + 0.5,
+            "stacked action must stay within notice width: {narrow_action:?} in {:?}",
+            narrow_main.bounds()
+        );
+        assert!(
+            (narrow_icon.bounds().center_y() - narrow_main.bounds().center_y()).abs() < 0.5,
+            "icon remains vertically centered beside content"
+        );
+
+        // Wide 600px pane: body and action stay inline on one row.
+        let wide = lay_out(wide_action_notice(), 600.0);
+        let [_, wide_main] = wide.children()[0].children() else {
+            panic!("expected icon and labeled_controls: {wide:?}");
+        };
+        let [wide_body, wide_action] = wide_main.children() else {
+            panic!("expected body and action: {wide_main:?}");
+        };
+        let wide_body = wide_body.bounds();
+        let wide_action = wide_action.bounds();
+        assert!(
+            wide_body.width >= NOTICE_MIN_BODY_WIDTH && wide_body.height > 0.0,
+            "{wide_body:?}"
+        );
+        assert!(
+            wide_action.x >= wide_body.x + wide_body.width,
+            "action sits beside body when wide: body={wide_body:?}, action={wide_action:?}"
+        );
+        assert!(
+            (wide_body.center_y() - wide_action.center_y()).abs() < 0.5,
+            "inline body and action stay vertically centered: body={wide_body:?}, action={wide_action:?}"
+        );
+
+        // Multi-line notice with Dismiss inside the 408px Notices popover keeps
+        // Dismiss inline on the right (does not stack_if_shorter).
+        let popover_notice = notice_surface(
+            NoticeSeverity::Error,
+            widget::column::with_children(vec![
+                notice_body("Couldn't reopen the conversation."),
+                notice_surface_details(
+                    "The background service refused to reopen the conversation because its saved record names a worktree that is no longer there.",
+                ),
+            ])
+            .spacing(space::XS)
+            .width(Length::Fill)
+            .into(),
+            Some(notice_surface_quiet_action(
+                "Dismiss",
+                "Dismiss notice",
+                widget::Id::new("test.notice.dismiss"),
+                Message::DismissAllNotices,
+            )),
+        );
+        let popover = lay_out(popover_notice, 380.0);
+        let [_, popover_main] = popover.children()[0].children() else {
+            panic!("expected icon and labeled_controls: {popover:?}");
+        };
+        let [popover_body, popover_dismiss] = popover_main.children() else {
+            panic!("expected body and dismiss: {popover_main:?}");
+        };
+        let popover_body = popover_body.bounds();
+        let popover_dismiss = popover_dismiss.bounds();
+        assert!(
+            popover_body.width >= NOTICE_MIN_BODY_WIDTH,
+            "{popover_body:?}"
+        );
+        assert!(
+            popover_dismiss.x >= popover_body.x + popover_body.width,
+            "Dismiss stays inline beside multi-line notice in popover: body={popover_body:?}, dismiss={popover_dismiss:?}"
+        );
+    }
 }

@@ -215,6 +215,7 @@ impl SidebarProjectsProps {
             device: self.device.as_deref(),
             primary: false,
             known_pull_request: false,
+            unborn: false,
             steward: self.steward_queue,
         }
     }
@@ -5140,6 +5141,8 @@ pub struct WorktreeIndicators<'a> {
     pub dirty: Option<&'a str>,
     /// The count that label states.
     pub dirty_count: Option<u64>,
+    /// How many paths are unresolved conflicts.
+    pub conflicted: u64,
     pub pull_request: Option<&'a SidebarPullRequest>,
     pub pending_checks: bool,
 }
@@ -5153,6 +5156,10 @@ pub fn worktree_indicators(worktree: &SidebarWorktree) -> WorktreeIndicators<'_>
             .as_ref()
             .filter(|dirty| dirty.is_dirty())
             .map(dirty_count),
+        conflicted: worktree
+            .dirty
+            .as_ref()
+            .map_or(0, |dirty| u64::from(dirty.conflicted)),
         pull_request,
         pending_checks: pull_request.is_some_and(SidebarPullRequest::has_pending_checks),
     }
@@ -5384,6 +5391,7 @@ pub(super) fn worktree_view(
             ProjectMenus {
                 primary,
                 known_pull_request: worktree.pull_request().is_some(),
+                unborn: worktree.unborn,
                 ..menus
             },
             selection_count,

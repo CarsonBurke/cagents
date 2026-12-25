@@ -68,9 +68,8 @@ impl ControlClient {
         self.request_named_until(request, Instant::now() + crate::worktree_deletion::DEADLINE)
     }
 
-    /// One step of [`crate::worktree_creation`], as a window's own requests
+    /// One step of `crate::worktree_creation`, as a window's own requests
     /// carry it. `Ok(None)` from a daemon that predates it.
-    #[cfg(any(test, feature = "test-support"))]
     pub fn worktree_creation(
         &mut self,
         request: String,
@@ -304,6 +303,18 @@ impl ControlClient {
         request: crate::terminal_ipc::named::LimitWaits,
     ) -> Result<Option<crate::terminal_ipc::named::LimitWaitsReply>, ControlError> {
         self.request_named(request)
+    }
+
+    /// Asks what others gave the agent of a chat that still waits, and may
+    /// drop one of it; see [`crate::chat::waiting_work`]. `Ok(None)` from a
+    /// daemon that predates the question.
+    pub fn chat_waiting_work(
+        &mut self,
+        request: crate::chat::waiting_work::Request,
+    ) -> Result<Option<Vec<crate::chat::waiting_work::Entry>>, ControlError> {
+        Ok(self
+            .request_named(crate::terminal_ipc::named::ChatWaitingWork(request))?
+            .map(|reply| reply.0))
     }
 
     /// Asks the daemon to choose and reserve the account a native chat about
@@ -667,8 +678,8 @@ impl ControlClient {
     }
 
     /// What merging a pull request would do, or the merge itself, for the
-    /// person; see [`crate::github::merging`]. `Ok(None)` from a daemon that
-    /// can't merge, which is sent nothing.
+    /// person or an agent with Full approvals; see [`crate::github::merging`].
+    /// `Ok(None)` from a daemon that can't merge, which is sent nothing.
     pub fn merge_pull_request(
         &mut self,
         request: cagents_repository::github::merging::Request,
@@ -879,7 +890,7 @@ impl ControlClient {
         let request = NamedEnvelope::new(
             self.protocol,
             request_id,
-            self.proof.clone(),
+            self.run.proof.clone(),
             capability,
             request,
         )?;

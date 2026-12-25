@@ -122,6 +122,15 @@ Options:
   --relaunch-agents  With --restart-daemon, relaunch non-resumable agents into their resume picker
   --no-relaunch-agents  With --restart-daemon, refuse while agents are non-resumable
                      (without either, the installed CLI follows its Settings)
+  --set-aside-interrupted-update  Set aside an earlier update that was interrupted
+                     and go on, without asking; also one that the new
+                     version would finish itself; refuses while an agent
+                     that the new version can't take over may still be running;
+                     to end the background service of such an update after a
+                     restart, the installer still asks in a terminal
+  --ignore-running-agents  With --set-aside-interrupted-update, after a restart of this
+                     computer, also go on past programs that may be agents, and
+                     when the check for running agents fails
   --uninstall        Remove program files while preserving user data
   --purge            Uninstall and also remove cagents user data
   --help             Show this help
@@ -151,6 +160,8 @@ RELAUNCH_AGENTS=
 PREPARE_CANDIDATE=
 PREPARED_CANDIDATE=
 APPIMAGE_CURRENT=
+SET_ASIDE_UPDATE=0
+IGNORE_RUNNING_AGENTS=0
 
 while [ "$#" -gt 0 ]; do
     case $1 in
@@ -207,6 +218,14 @@ while [ "$#" -gt 0 ]; do
             ;;
         --require-empty-daemon)
             REQUIRE_EMPTY_DAEMON=1
+            shift
+            ;;
+        --set-aside-interrupted-update)
+            SET_ASIDE_UPDATE=1
+            shift
+            ;;
+        --ignore-running-agents)
+            IGNORE_RUNNING_AGENTS=1
             shift
             ;;
         --uninstall)
@@ -285,6 +304,11 @@ if [ -n "$SELECT_VERSION" ]; then
 fi
 [ "$REQUIRE_EMPTY_DAEMON" -eq 0 ] || [ "$RESTART_DAEMON" -eq 1 ] \
     || fail '--require-empty-daemon requires --restart-daemon'
+
+[ "$SET_ASIDE_UPDATE" -eq 0 ] || { [ "$STAGE_ONLY" -eq 0 ] && [ "$UNINSTALL" -eq 0 ]; } \
+    || fail '--set-aside-interrupted-update cannot be combined with staging or removal'
+[ "$IGNORE_RUNNING_AGENTS" -eq 0 ] || [ "$SET_ASIDE_UPDATE" -eq 1 ] \
+    || fail '--ignore-running-agents requires --set-aside-interrupted-update'
 
 [ "$RESTART_DAEMON" -eq 0 ] || [ "$UNINSTALL" -eq 0 ] \
     || fail '--restart-daemon cannot be combined with --uninstall or --purge'
@@ -1830,6 +1854,19 @@ elif supports_selected_guard "$CANDIDATE_COORDINATOR"; then
 else
     fail 'neither the installed CLI nor this release supports safe window coordination; install a current release first, then retry this version; installation was not changed'
 fi
+# Nothing has been changed yet. This release's own CLI asks in the terminal,
+# and refuses while anything could still use the interrupted update.
+settle_interrupted_update() {
+    if ! installer_tool "$CANDIDATE_COORDINATOR" daemon settle-interrupted-update --help >/dev/null 2>&1; then
+        [ "$SET_ASIDE_UPDATE" -eq 0 ] \
+            || fail 'this release cannot set an interrupted update aside; installation was not changed'
+        return 0
+    fi
+    set -- daemon settle-interrupted-update --prefix "$PREFIX"
+    [ "$SET_ASIDE_UPDATE" -eq 0 ] || set -- "$@" --yes
+    [ "$IGNORE_RUNNING_AGENTS" -eq 0 ] || set -- "$@" --ignore-running-agents
+    INTERRUPTED_UPDATE=$(installer_tool "$CANDIDATE_COORDINATOR" "$@") || exit 1
+}
 if [ -n "${CAGENTS_UI_UPDATE_GUARD_FD:-}" ]; then
     set -- verify-install-guard
     if [ "$STAGE_ONLY" -eq 1 ] || [ -n "$PREPARE_CANDIDATE" ]; then
@@ -1879,6 +1916,13 @@ else
         1) set -- "$@" --relaunch-agents ;;
         0) set -- "$@" --no-relaunch-agents ;;
     esac
+    # The installed coordinator can be older than the release it installs, so
+    # this release looks for an interrupted update before that one starts.
+    # An application's updater holds the fence and never gets here.
+    INTERRUPTED_UPDATE=
+    if [ "$STAGE_ONLY" -eq 0 ]; then
+        settle_interrupted_update
+    fi
     # Keep the downloaded assets until the coordinator finishes cancellation
     # and window relaunch. A signal interrupts wait, so retry it after forwarding.
     COORDINATOR_PID=
@@ -1910,6 +1954,9 @@ else
     done
     COORDINATOR_PID=
     trap 'exit 1' HUP INT TERM
+    if [ "$COORDINATOR_STATUS" -ne 0 ] && [ "$INTERRUPTED_UPDATE" = set-aside ]; then
+        printf '%s: %s\n' "$PROGRAM" 'the update that was interrupted before stays set aside; your chats are kept' >&2
+    fi
     exit "$COORDINATOR_STATUS"
 fi
 
@@ -2749,11 +2796,22 @@ if [ "$NEW_VERSION_EXISTING" -eq 1 ]; then
             shasum -a 256 -c --status "$DOWNLOAD_DIR/expected-hashes"
         fi
     ) || fail 'the prepared candidate contents changed'
+    # A staging run that failed or was cut short after recording its owner can
+    # leave that record in a tree that isn't selected, beside the marker of the
+    # run that unpacked it. It says who served then, and staging again records
+    # who serves now. A selected tree still routes by its record, so that one
+    # stays.
+    routing_abandoned=0
+    if { [ "$NEW_VERSION_RETAINED" -eq 1 ] || [ "$NEW_VERSION_PREPARED" -eq 1 ]; } \
+        && [ -z "$NEW_VERSION_LOCAL_RECEIPT" ] \
+        && [ "$APPIMAGE_FIRST_INSTALL" -eq 0 ] && ! [ "$PREFIX/current" -ef "$NEW_VERSION_DIR" ]; then
+        routing_abandoned=1
+    fi
     # Pass untrusted existing names as argv, not lines: a newline in an extra
     # name must not split it into two apparently valid archive members.
     find "$NEW_VERSION_DIR" -mindepth 1 -exec sh -c '
         prepared_root=$1 expected_root=$2 marker=$3 retained=$4 staged=$5
-        local_archive=$6 local_source=$7 appimage_first_install=$8 manifest=$9 owner_uid=$(id -u)
+        local_archive=$6 local_source=$7 transient_routing=$8 manifest=$9 owner_uid=$(id -u)
         shift 9
         for actual do
             member=${actual#"$prepared_root/"}
@@ -2766,7 +2824,7 @@ if [ "$NEW_VERSION_EXISTING" -eq 1 ]; then
                     [ "$(find "$actual" -maxdepth 0 -type f -uid "$owner_uid" -perm 0600 -links 1 -print)" = "$actual" ] || exit 1
                     continue ;;
                 .deferred-owner.json)
-                    [ -n "$local_archive" ] || [ "$appimage_first_install" -eq 1 ] || exit 1
+                    [ -n "$local_archive" ] || [ "$transient_routing" -eq 1 ] || exit 1
                     [ -f "$actual" ] && [ ! -L "$actual" ] || exit 1
                     continue ;;
             esac
@@ -2776,8 +2834,11 @@ if [ "$NEW_VERSION_EXISTING" -eq 1 ]; then
         "$( [ "$NEW_VERSION_PREPARED" -eq 0 ] || printf '%s' "$PREPARED_MARKER" )" \
         "$( [ "$NEW_VERSION_RETAINED" -eq 0 ] || printf '%s' "$RETAINED_MARKER" )" \
         "$( [ "$NEW_VERSION_LOCAL_STAGE" -eq 0 ] || printf '%s' "$LOCAL_CANDIDATE_MARKER" )" \
-        "$NEW_VERSION_LOCAL_RECEIPT" "$local_source" "$APPIMAGE_FIRST_INSTALL" "$PREPARED_MANIFEST" {} + \
+        "$NEW_VERSION_LOCAL_RECEIPT" "$local_source" "$((APPIMAGE_FIRST_INSTALL | routing_abandoned))" "$PREPARED_MANIFEST" {} + \
         || fail 'the prepared candidate contains unexpected entries'
+    if [ "$routing_abandoned" -eq 1 ] && [ "$CANDIDATE_MARKER_MISMATCH" -eq 0 ]; then
+        rm -f "$NEW_VERSION_DIR/.deferred-owner.json"
+    fi
     rm -rf "$INSTALL_STAGE"
 else
     if [ -n "$PREPARE_CANDIDATE" ]; then
@@ -2806,10 +2867,14 @@ else
         sync -f "$INSTALL_STAGE" || fail 'could not durably prepare the first AppImage installation'
         APPIMAGE_FIRST_INSTALL=1
         NEW_VERSION_RETAINED=1
-    elif [ "$STAGE_ONLY" -eq 0 ]; then
+    else
         # Publish retry metadata with the tree. An interruption after the
         # rename can then revalidate the archive and reuse the exact files.
         retained_marker_contents > "$INSTALL_STAGE/$TOP_LEVEL/$RETAINED_MARKER"
+        # Staging flushes its routing record to disk, so what allows a retry
+        # has to be there before it.
+        [ "$STAGE_ONLY" -eq 0 ] || sync -f "$INSTALL_STAGE" \
+            || fail 'could not durably prepare the staged update'
         NEW_VERSION_RETAINED=1
     fi
     NEW_VERSION_DIR=$PREFIX/versions/$VERSION
@@ -2836,6 +2901,26 @@ if [ -n "$PREPARE_CANDIDATE" ]; then
     TRANSACTION_COMMITTED=1
     printf 'Prepared cagents %s candidate at %s; running services and launchers were preserved.\n' \
         "$VERSION" "$NEW_VERSION_DIR"
+    # An installed version that would now ask, wait and maybe refuse is replaced
+    # at once instead. Its updater waits for this installer meanwhile.
+    if [ -n "${CAGENTS_UI_UPDATE_GUARD_FD:-}" ]; then
+        taken_over=0
+        installer_tool "$NEW_VERSION_DIR/bin/cagents" take-over-update "$PREPARE_CANDIDATE" \
+            || taken_over=$?
+        if [ "$taken_over" -ge 128 ]; then
+            # Something killed it. A second run goes on from there.
+            taken_over=0
+            installer_tool "$NEW_VERSION_DIR/bin/cagents" take-over-update "$PREPARE_CANDIDATE" \
+                || taken_over=$?
+        fi
+        [ "$taken_over" -lt 128 ] || fail 'the update was cut short; open cagents to start it again'
+        [ "$taken_over" -eq 0 ] || fail 'the update could not be finished'
+        if [ "$(readlink -f -- "$PREFIX/current")" = "$(readlink -f -- "$NEW_VERSION_DIR")" ]; then
+            # The launch fence is gone, so no version is pruned here.
+            rm -f "$NEW_VERSION_DIR/$PREPARED_MARKER" "$NEW_VERSION_DIR/$PREPARED_MANIFEST"
+            refresh_launcher_caches
+        fi
+    fi
     exit 0
 fi
 

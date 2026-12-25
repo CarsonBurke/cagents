@@ -2097,3 +2097,54 @@ fn codex_pane_allocation_preserves_external_endpoints_and_resume_identity() {
         .host_incarnation = "".into();
     assert!(!unrelated.owns_codex_listener());
 }
+
+#[test]
+fn displayed_field_keys_prefer_unique_short_labels_and_fall_back_to_ids() {
+    let field = |id: &str, label: &str| Field {
+        id: id.into(),
+        label: label.into(),
+        description: String::new(),
+        choices: Vec::new(),
+        multiple: false,
+        secret: false,
+        initial: String::new(),
+        choices_only: false,
+    };
+    let request = Request {
+        kind: RequestKind::Question,
+        id: "req-1".into(),
+        title: "Questions".into(),
+        description: String::new(),
+        fields: vec![
+            field("Which style should it use?", "Style"),
+            field("engine", "Engine"),
+            field("Which header?", "Area"),
+            field("Which footer?", "Area"),
+            field("a=b", "Equation"),
+            field("mode", "Mode"),
+            field("Which mode?", "Mode"),
+            field("Need a value?", "bad=label"),
+            field("Need another?", "bad\nlabel"),
+        ],
+        actions: Vec::new(),
+        subject: None,
+    };
+    let keys: Vec<(&str, bool)> = request
+        .displayed_field_keys()
+        .map(|(_, key, used_label)| (key, used_label))
+        .collect();
+    assert_eq!(
+        keys,
+        vec![
+            ("Style", true),
+            ("engine", false),
+            ("Which header?", false),
+            ("Which footer?", false),
+            ("Equation", true),
+            ("mode", false),
+            ("Which mode?", false),
+            ("Need a value?", false),
+            ("Need another?", false),
+        ]
+    );
+}

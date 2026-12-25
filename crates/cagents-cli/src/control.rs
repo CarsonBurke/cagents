@@ -35,6 +35,7 @@ mod automations;
 mod candidates;
 mod channels;
 mod chat;
+mod closing;
 mod commands;
 mod compact;
 mod completions;
@@ -316,6 +317,13 @@ impl AppError {
     }
 }
 
+fn error_exit_code(error: &AppError) -> ExitCode {
+    match error.kind {
+        "timeout" | "shutdown_timeout" => ExitCode::from(3),
+        _ => ExitCode::FAILURE,
+    }
+}
+
 /// Whether this invocation prints JSON, which human text is not part of.
 static JSON_OUTPUT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -483,7 +491,9 @@ where
     run_from_with_staged_lookup(arguments, |executable, recover| {
         #[cfg(target_os = "macos")]
         let mut progress = |message: &str| {
-            let _ = writeln!(io::stderr().lock(), "{message}");
+            if human_output() {
+                let _ = writeln!(io::stderr().lock(), "{message}");
+            }
         };
         cagents::install_guard::staged_owner_bin(
             executable,
@@ -492,6 +502,21 @@ where
             Some(cagents::install_guard::ReadyLaunch::Terminal(&mut progress)),
         )
     })
+}
+
+/// Whether the command line asks for JSON output before any `--` separator.
+/// `--fields` implies `--json`, so its usage errors are JSON too.
+fn arguments_want_json(arguments: &[OsString]) -> bool {
+    arguments
+        .iter()
+        .skip(1)
+        .take_while(|argument| argument.as_os_str() != OsStr::new("--"))
+        .any(|argument| {
+            let argument = argument.as_os_str();
+            argument == OsStr::new("--json")
+                || argument == OsStr::new("--fields")
+                || argument.as_encoded_bytes().starts_with(b"--fields=")
+        })
 }
 
 fn run_from_with_staged_lookup<I, T>(
@@ -503,13 +528,7 @@ where
     T: Into<OsString> + Clone,
 {
     let arguments = arguments.into_iter().map(Into::into).collect::<Vec<_>>();
-    // `--fields` implies `--json`, so its usage errors are JSON too.
-    let wants_json = arguments.iter().any(|argument| {
-        let argument = argument.as_os_str();
-        argument == OsStr::new("--json")
-            || argument == OsStr::new("--fields")
-            || argument.as_encoded_bytes().starts_with(b"--fields=")
-    });
+    let wants_json = arguments_want_json(&arguments);
     if let Err(error) = cagents::daemon::lease_handoff::initialize_inherited_lease() {
         emit_error(wants_json, &AppError::new("daemon_startup", error));
         return ExitCode::FAILURE;
@@ -552,7 +571,7 @@ where
             }
             Err(error) => {
                 emit_error(cli.global.json, &error);
-                ExitCode::FAILURE
+                error_exit_code(&error)
             }
         };
     }
@@ -580,7 +599,8 @@ where
     // When the local daemon confirms from kernel ancestry that this process
     // runs directly in an interactive shell the person opened (#7871), lift
     // user-only CLI refusals — while keeping daemon-lifecycle commands refused
-    // so a hosted shell cannot stop or upgrade the daemon hosting it.
+    // so a hosted shell cannot stop or upgrade the daemon hosting it. The saved
+    // Linear key is also open to an agent the daemon says has Full approvals.
     let hosted = std::env::var_os(cagents::agent_execution::AUTHORITY_ENV).is_some();
     let local = cli
         .global
@@ -595,6 +615,7 @@ where
             _ => None,
         }
         && !caller_is_person_in_shell()
+        && !(matches!(cli.command, TopCommand::Linear(_)) && caller_has_full_approvals())
     {
         emit_error(cli.global.json, &error);
         return ExitCode::FAILURE;
@@ -619,6 +640,7 @@ where
                 | DaemonCommand::VerifyUpdateCensus { .. }
                 | DaemonCommand::InspectUpdateRecovery { .. }
                 | DaemonCommand::InspectPendingUpdateRecovery { .. }
+                | DaemonCommand::SettleInterruptedUpdate { .. }
                 | DaemonCommand::RecoverUpdate { .. }
                 | DaemonCommand::ReopenUpdateWindows { .. }
                 | DaemonCommand::PrepareUpgrade { .. }
@@ -712,6 +734,7 @@ where
                     | DaemonCommand::RecoverUpdate { .. }
                     | DaemonCommand::ReopenUpdateWindows { .. }
                     | DaemonCommand::InspectPendingUpdateRecovery { .. }
+                    | DaemonCommand::SettleInterruptedUpdate { .. }
                     | DaemonCommand::InspectUpdateRecovery { .. }
                     | DaemonCommand::CaptureUpdateCensus { .. }
                     | DaemonCommand::VerifyUpdateCensus { .. }
@@ -755,7 +778,7 @@ where
             }
             Err(error) => {
                 emit_error(cli.global.json, &error);
-                ExitCode::FAILURE
+                error_exit_code(&error)
             }
         };
     }
@@ -773,7 +796,7 @@ where
             }
             Err(error) => {
                 emit_error(cli.global.json, &error);
-                ExitCode::FAILURE
+                error_exit_code(&error)
             }
         };
     }
@@ -803,37 +826,7 @@ where
             }
             Err(error) => {
                 emit_error(cli.global.json, &error);
-                ExitCode::FAILURE
-            }
-        };
-    }
-
-    if let TopCommand::Account {
-        command: command @ (AccountCommand::LoginHistory { .. } | AccountCommand::Forecasts),
-    } = &cli.command
-    {
-        let result = match (command, local) {
-            (AccountCommand::LoginHistory { named, account }, true) => {
-                accounts::login_history(named.as_ref().or(account.as_ref()).cloned())
-            }
-            (AccountCommand::LoginHistory { .. }, false) => Err(AppError::new(
-                "login_history_local_only",
-                "Sign-in history is local to this installation. Run this command on that device.",
-            )),
-            (_, true) => accounts::forecasts(),
-            (_, false) => Err(AppError::new(
-                "forecasts_local_only",
-                "Routing forecasts are local to this installation. Run this command on that device.",
-            )),
-        };
-        return match result {
-            Ok(output) => {
-                emit_success(cli.global.json, output);
-                ExitCode::SUCCESS
-            }
-            Err(error) => {
-                emit_error(cli.global.json, &error);
-                ExitCode::FAILURE
+                error_exit_code(&error)
             }
         };
     }
@@ -863,15 +856,45 @@ where
     let _output_policy =
         OutputPolicy(JSON_OUTPUT.swap(cli.global.json, std::sync::atomic::Ordering::Relaxed));
 
+    if let TopCommand::Account {
+        command: command @ (AccountCommand::LoginHistory { .. } | AccountCommand::Forecasts),
+    } = &cli.command
+    {
+        let result = match (command, local) {
+            (AccountCommand::LoginHistory { named, account }, true) => {
+                accounts::login_history(named.as_ref().or(account.as_ref()).cloned())
+            }
+            (AccountCommand::LoginHistory { .. }, false) => Err(AppError::new(
+                "login_history_local_only",
+                "Sign-in history is local to this installation. Run this command on that device.",
+            )),
+            (_, true) => accounts::forecasts(),
+            (_, false) => Err(AppError::new(
+                "forecasts_local_only",
+                "Routing forecasts are local to this installation. Run this command on that device.",
+            )),
+        };
+        return match result {
+            Ok(output) => {
+                emit_success(cli.global.json, output);
+                ExitCode::SUCCESS
+            }
+            Err(error) => {
+                emit_error(cli.global.json, &error);
+                error_exit_code(&error)
+            }
+        };
+    }
+
     // Local evidence must remain readable when a staged owner, backend, or
     // daemon cannot start. Do not select/prepare a device or follow a route.
     if matches!(cli.command, TopCommand::Diagnostics) {
-        if cli.global.device.is_some() {
+        if !local {
             emit_error(
                 cli.global.json,
                 &AppError::new(
                     "diagnostics_local_only",
-                    "Diagnostics inspect this device; omit --device",
+                    "Diagnostics inspect this device; omit --device or select local",
                 ),
             );
             return ExitCode::FAILURE;
@@ -883,7 +906,7 @@ where
             }
             Err(error) => {
                 emit_error(cli.global.json, &error);
-                ExitCode::FAILURE
+                error_exit_code(&error)
             }
         };
     }
@@ -915,7 +938,7 @@ where
             }
             Err(error) => {
                 emit_error(cli.global.json, &error);
-                ExitCode::FAILURE
+                error_exit_code(&error)
             }
         };
     }
@@ -928,7 +951,7 @@ where
             }
             Err(error) => {
                 emit_error(cli.global.json, &error);
-                ExitCode::FAILURE
+                error_exit_code(&error)
             }
         };
     }
@@ -959,7 +982,7 @@ where
             }
             Err(error) => {
                 emit_error(cli.global.json, &error);
-                ExitCode::FAILURE
+                error_exit_code(&error)
             }
         };
     }
@@ -1084,6 +1107,7 @@ where
                 start_work,
                 pair,
                 multiplex,
+                carry,
             },
     } = cli.command
     {
@@ -1105,9 +1129,12 @@ where
             })
         } else if multiplex {
             // Before anything that can wait on the daemon, so the computer
-            // that started this knows SSH got this far.
-            cagents::device::report_bridge_started();
-            cagents::device::serve_multiplexed()
+            // that started this knows SSH got this far. It knows already of a
+            // session that another version served until now.
+            if carry.is_none() {
+                cagents::device::report_bridge_started();
+            }
+            cagents::device::serve_multiplexed(carry)
         } else {
             // Before anything that can wait on the daemon, so the computer
             // that started this knows SSH got this far.
@@ -1186,7 +1213,7 @@ where
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
                 emit_error(cli.global.json, &error);
-                ExitCode::from(if error.kind == "timeout" { 3 } else { 1 })
+                error_exit_code(&error)
             }
         };
     }
@@ -1200,7 +1227,7 @@ where
         Err(mut error) => {
             device_handles::elsewhere(&mut error.message, &handles);
             emit_error(cli.global.json, &error);
-            ExitCode::from(if error.kind == "timeout" { 3 } else { 1 })
+            error_exit_code(&error)
         }
     }
 }
@@ -1244,7 +1271,10 @@ fn staged_command_requires_daemon(command: &TopCommand) -> bool {
 
 fn routes_to_staged_owner(command: &TopCommand) -> bool {
     #[cfg(target_os = "linux")]
-    if matches!(command, TopCommand::FinishUpdateHandoff) {
+    if matches!(
+        command,
+        TopCommand::FinishUpdateHandoff | TopCommand::TakeOverUpdate { .. }
+    ) {
         return false;
     }
     // `daemon upgrade` enters the served candidate's updater. An older owner's
@@ -1276,6 +1306,7 @@ fn routes_to_staged_owner(command: &TopCommand) -> bool {
                     | DaemonCommand::VerifyUpdateCensus { .. }
                     | DaemonCommand::InspectUpdateRecovery { .. }
                     | DaemonCommand::InspectPendingUpdateRecovery { .. }
+                    | DaemonCommand::SettleInterruptedUpdate { .. }
                     | DaemonCommand::RecoverUpdate { .. }
                 | DaemonCommand::ReopenUpdateWindows { .. }
                     | DaemonCommand::StopForRebuild { .. }
@@ -1286,6 +1317,12 @@ fn routes_to_staged_owner(command: &TopCommand) -> bool {
                     // one can archive a checkpoint that it can't decode.
                     | DaemonCommand::AbandonUpgrade { .. }
                     | DaemonCommand::Upgrade { .. }
+                    // It passes bytes to whichever daemon listens. As an
+                    // older one it would never learn of the next update.
+                    | DaemonCommand::Bridge {
+                        multiplex: true,
+                        ..
+                    }
                     | DaemonCommand::StoreSchema
                     | DaemonCommand::DowngradeStore { .. }
             }
@@ -1495,6 +1532,16 @@ fn execute_with_model_context(
                 command: "update.worker",
                 data: json!({ "job_id": job_id, "complete": true }),
                 human: "Application update complete".into(),
+            })
+        }
+        #[cfg(target_os = "linux")]
+        TopCommand::TakeOverUpdate { job_id } => {
+            let taken_over = cagents::update::take_over(&job_id)
+                .map_err(|error| AppError::new("update", error))?;
+            Ok(CommandOutput {
+                command: "update.take_over",
+                data: json!({ "job_id": job_id, "taken_over": taken_over }),
+                human: String::new(),
             })
         }
         #[cfg(target_os = "linux")]
@@ -1886,8 +1933,12 @@ fn handshake_reports_already_running(error: &io::Error) -> bool {
 
 /// Retained native conversations that the last daemon upgrade could not
 /// reattach and that have not since been reattached or closed, as structured
-/// data and a human warning. `None` when nothing needs attention.
+/// data and a human warning. `None` when nothing needs attention, and for
+/// another device, whose record this computer doesn't have.
 fn upgrade_attention() -> Option<(Value, String)> {
+    if cagents::device::is_remote() {
+        return None;
+    }
     let (evidence, conversations) = match cagents::upgrade::handoff::Store::existing() {
         Ok(None) => return None,
         Ok(Some(store)) => (Some(store.unattached_path()), store.unattached()),
@@ -2056,8 +2107,12 @@ fn execute_daemon(command: DaemonCommand) -> Result<CommandOutput, AppError> {
             let mut data = json!({ "instance": instance::NAME, "running": true, "socket": socket });
             // Installers discard a successful start's output, but a daemon that
             // came up without some retained conversations must still say so.
+            // Under --json, stdout already carries `upgrade_attention`, so
+            // stderr stays silent on success.
             if let Some((attention, warning)) = upgrade_attention() {
-                eprintln!("cagents: {warning}");
+                if human_output() {
+                    eprintln!("cagents: {warning}");
+                }
                 data["upgrade_attention"] = attention;
             }
             Ok(CommandOutput {
@@ -2199,6 +2254,25 @@ fn execute_daemon(command: DaemonCommand) -> Result<CommandOutput, AppError> {
                 data: json!({"reopened":true,"notes":notes}),
                 human: notes
                     .map_or_else(|| message.into(), |notes| format!("{message}\n\n{notes}")),
+            })
+        }
+        DaemonCommand::SettleInterruptedUpdate {
+            prefix,
+            yes,
+            ignore_running_agents,
+        } => {
+            let set_aside =
+                cagents::update::settle_for_installer(&prefix, yes, ignore_running_agents)
+                    .map_err(|error| AppError::new("interrupted_update", error))?;
+            Ok(CommandOutput {
+                command: "daemon.settle_interrupted_update",
+                data: json!({ "set_aside": set_aside }),
+                // The installer reads this. Nothing in the way says nothing.
+                human: if set_aside {
+                    "set-aside".into()
+                } else {
+                    String::new()
+                },
             })
         }
         DaemonCommand::VerifyUpdateLease => {
@@ -2694,11 +2768,9 @@ fn finish_daemon_stop(
                 return Ok(output);
             }
         };
-        if io::stderr().is_terminal() {
-            eprintln!(
-                "Shutdown accepted; waiting up to {} seconds for the background service to exit…",
-                timeout.as_secs()
-            );
+        if let Some(notice) = stop_wait_notice(human_output(), io::stderr().is_terminal(), timeout)
+        {
+            eprintln!("{notice}");
         }
         let stopped = target
             .wait(timeout)
@@ -2720,6 +2792,15 @@ fn finish_daemon_stop(
         );
     }
     Ok(output)
+}
+
+fn stop_wait_notice(human: bool, stderr_is_terminal: bool, timeout: Duration) -> Option<String> {
+    (human && stderr_is_terminal).then(|| {
+        format!(
+            "Shutdown accepted; waiting up to {} seconds for the background service to exit…",
+            timeout.as_secs()
+        )
+    })
 }
 
 fn shutdown_output(outcome: ShutdownOutcome) -> Result<CommandOutput, AppError> {
@@ -2982,8 +3063,13 @@ fn terminal_output(
     }
 }
 
-fn protocol_error(error: ControlError) -> AppError {
-    if let ControlError::Remote {
+fn protocol_error(mut error: ControlError) -> AppError {
+    let mut not_sent = false;
+    while let ControlError::NotSent(inner) = error {
+        not_sent = true;
+        error = *inner;
+    }
+    let mut app_error = if let ControlError::Remote {
         code,
         message,
         retryable,
@@ -2991,45 +3077,57 @@ fn protocol_error(error: ControlError) -> AppError {
         && let Some(refusal) =
             cagents::agent_execution::concurrency::LimitReached::recognize(message, *retryable)
     {
-        return limit_reached(*code, message.clone(), &refusal);
-    }
-    if matches!(error, ControlError::UnsupportedVersion { .. }) {
-        return daemon_connection_error(error);
-    }
-    let kind = match &error {
-        ControlError::WaitTimeout { .. }
-        | ControlError::SnapshotTimeout { .. }
-        | ControlError::TerminalListTimeout => "timeout",
-        ControlError::DeviceAccess(_) | ControlError::DeviceIdentity(_) => "permission_denied",
-        ControlError::Connect(_)
-        | ControlError::Configure(_)
-        | ControlError::Frame(_)
-        | ControlError::ConnectionClosed
-        | ControlError::ConnectionRejected { .. } => "connection",
-        _ => "protocol",
-    };
-    let details = match &error {
-        ControlError::Remote {
-            code, retryable, ..
-        }
-        | ControlError::ConnectionRejected {
-            code, retryable, ..
-        } => Some(json!({ "code": code, "retryable": retryable })),
-        ControlError::WaitTimeout { terminal_id, text } => {
-            Some(json!({ "terminal_id": terminal_id, "text": text }))
-        }
-        _ => None,
-    };
-    AppError {
-        kind,
-        message: match error {
-            ControlError::Remote { code, message, .. } => {
-                remote_display(code, &format::daemon_diagnostic(&message))
+        limit_reached(*code, message.clone(), &refusal)
+    } else if matches!(error, ControlError::UnsupportedVersion { .. }) {
+        daemon_connection_error(error)
+    } else {
+        let kind = if is_timeout_error(&error) {
+            "timeout"
+        } else {
+            match &error {
+                ControlError::DeviceAccess(_) | ControlError::DeviceIdentity(_) => {
+                    "permission_denied"
+                }
+                ControlError::Connect(_)
+                | ControlError::Configure(_)
+                | ControlError::Frame(_)
+                | ControlError::ConnectionClosed
+                | ControlError::ConnectionRejected { .. } => "connection",
+                _ => "protocol",
             }
-            error => error.to_string(),
-        },
-        details,
+        };
+        let details = match &error {
+            ControlError::Remote {
+                code, retryable, ..
+            }
+            | ControlError::ConnectionRejected {
+                code, retryable, ..
+            } => Some(json!({ "code": code, "retryable": retryable })),
+            ControlError::WaitTimeout { terminal_id, text } => {
+                Some(json!({ "terminal_id": terminal_id, "text": text }))
+            }
+            _ => None,
+        };
+        AppError {
+            kind,
+            message: match error {
+                ControlError::Remote { code, message, .. } => {
+                    remote_display(code, &format::daemon_diagnostic(&message))
+                }
+                error => error.to_string(),
+            },
+            details,
+        }
+    };
+    if not_sent {
+        match &mut app_error.details {
+            Some(Value::Object(map)) => {
+                map.insert("sent".into(), Value::Bool(false));
+            }
+            _ => app_error.details = Some(json!({ "sent": false })),
+        }
     }
+    app_error
 }
 
 /// A submission the daemon refused because the runs holding agent slots
@@ -3067,23 +3165,51 @@ fn caller_is_person_in_shell() -> bool {
 }
 
 fn local_daemon_confirms_person() -> bool {
+    local_daemon_for_hosted_caller().is_some_and(|client| {
+        client.supports(cagents::terminal_ipc::capabilities::Capability::PersonStanding)
+    })
+}
+
+/// Asks the local daemon, as [`caller_is_person_in_shell`] does, whether the
+/// agent this process belongs to has Full approvals on this computer. Only the
+/// daemon knows: it resolves the session's authority and reads its approvals.
+/// Any failure is a no.
+fn caller_has_full_approvals() -> bool {
+    local_daemon_for_hosted_caller()
+        .is_some_and(|client| has_full_approvals(client, Authority::from_environment()))
+}
+
+fn has_full_approvals(mut client: ControlClient, authority: Authority) -> bool {
+    client.authenticate(authority).is_ok() && confirm_shared_reach(&mut client).is_ok()
+}
+
+/// A connection to the local daemon that is already running, for a process
+/// that carries a session's authority.
+fn local_daemon_for_hosted_caller() -> Option<ControlClient> {
     let valid_authority = std::env::var_os(cagents::agent_execution::AUTHORITY_ENV)
         .and_then(|value| value.into_string().ok())
         .is_some_and(|value| !value.is_empty());
     if !valid_authority {
-        return false;
+        return None;
     }
-    let Ok(paths) = cagents::daemon::RuntimePaths::discover() else {
-        return false;
-    };
+    let paths = cagents::daemon::RuntimePaths::discover().ok()?;
     if !cagents::daemon::HostLease::is_held(&paths).unwrap_or(false) {
-        return false;
+        return None;
     }
     let deadline = Instant::now() + Duration::from_secs(2);
-    let Ok(client) = ControlClient::connect_before(&paths.socket, deadline) else {
-        return false;
-    };
-    client.supports(cagents::terminal_ipc::capabilities::Capability::PersonStanding)
+    ControlClient::connect_before(&paths.socket, deadline).ok()
+}
+
+/// Asks the daemon whether the caller `client` connected as may change more
+/// than its own sessions, as the person and an agent with Full approvals may.
+/// It is a quick read that only they get; anyone else is refused in the
+/// daemon's own words.
+fn confirm_shared_reach(client: &mut ControlClient) -> Result<(), ControlError> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    match client.request_with_deadline(ClientRequest::ChatCapacityInspect, deadline)? {
+        ServerResponse::ChatCapacity { .. } => Ok(()),
+        response => Err(unexpected_response("chat capacity", &response)),
+    }
 }
 
 /// The authority to present to the active daemon: when a command runs from the
@@ -3275,7 +3401,7 @@ fn channel_command_names_one(command: &ChannelCommand) -> bool {
     let named = |handle: &Option<Handle<ChannelId>>| matches!(handle, Some(Handle::Named(_)));
     match command {
         ChannelCommand::Move { to, .. } => named(to),
-        ChannelCommand::Close { channel_id } => matches!(channel_id, Handle::Named(_)),
+        ChannelCommand::Close { channel_id, .. } => matches!(channel_id, Handle::Named(_)),
         ChannelCommand::Rename { channel, .. } => named(channel),
         ChannelCommand::Order {
             channel,
@@ -3492,13 +3618,28 @@ fn project_output(
 /// project is read again. Without `--yes`, a channel that appeared is refused
 /// and named as if it had been there all along; with it, the close is retried,
 /// so the report still names exactly what went.
+///
+/// The project's chats and terminals stop first, as [`closing`] stops a
+/// channel's: the daemon would leave them running where nothing shows them.
 fn close_project(
     client: &mut ControlClient,
     repository: PathBuf,
     confirmed: bool,
 ) -> Result<CommandOutput, AppError> {
+    let mut closing = closing::Closing::new(effective_authority(), confirmed);
+    remove_project(client, &mut closing, repository, confirmed).map_err(|error| closing.told(error))
+}
+
+fn remove_project(
+    client: &mut ControlClient,
+    closing: &mut closing::Closing,
+    repository: PathBuf,
+    confirmed: bool,
+) -> Result<CommandOutput, AppError> {
+    use cagents::workspace_model::views::Scope;
+
     let mut attempt = 0;
-    let (project, channels) = loop {
+    let (project, channels, left) = loop {
         let model = client.read_workspace_model().map_err(protocol_error)?;
         let project = model.project(&repository).cloned();
         let mut channels = model
@@ -3512,27 +3653,59 @@ fn close_project(
             .iter()
             .filter(|channel| !channel.internal)
             .collect::<Vec<_>>();
-        if !shown.is_empty() && !confirmed {
-            let listed = shown
-                .iter()
-                .map(|channel| channel_line(channel))
-                .collect::<Vec<_>>()
-                .join("\n");
+        let closes = |scope: &Scope| match scope {
+            Scope::Channel(id) => channels.iter().any(|channel| channel.id == *id),
+            Scope::Worktree {
+                repository: owner, ..
+            } => *owner == repository,
+        };
+        // Sessions can only be in a view of the project.
+        let found = if channels.is_empty() && !model.views.iter().any(|view| closes(&view.scope)) {
+            closing::Found::default()
+        } else {
+            closing.find(client, &model, closes)?
+        };
+        found.may_stop("project")?;
+        let running = found.running();
+        if !confirmed && !(shown.is_empty() && running.is_empty()) {
+            let mut effects = Vec::new();
+            let mut listed = Vec::new();
+            let mut details = json!({ "channels": shown });
+            if !shown.is_empty() {
+                effects.push(format!(
+                    "deletes {} channel(s) in every window",
+                    shown.len()
+                ));
+                listed.extend(shown.iter().map(|channel| channel_line(channel)));
+            }
+            if !running.is_empty() {
+                effects.push(format!(
+                    "stops {} session(s) that may still be running in it",
+                    running.len()
+                ));
+                listed.push(closing::lines(&running));
+                details["sessions"] = json!(running);
+            }
             return Err(AppError {
                 kind: "confirmation",
                 message: format!(
-                    "closing `{}` deletes {} channel(s) in every window; pass --yes to confirm:\n{listed}",
+                    "closing `{}` {}; pass --yes to confirm:\n{}",
                     repository.display(),
-                    shown.len(),
+                    effects.join(" and "),
+                    listed.join("\n"),
                 ),
-                details: Some(json!({ "channels": shown })),
+                details: Some(details),
             });
+        }
+        if !found.stop.is_empty() {
+            closing.stop(client, found, "project")?;
+            continue;
         }
         match client.edit_workspace_model(ModelEdit::CloseConfirmedProject {
             repository: repository.clone(),
             channels: channels.iter().map(|channel| channel.id).collect(),
         }) {
-            Ok(_) => break (project, channels),
+            Ok(_) => break (project, channels, found.left),
             Err(ControlError::Remote {
                 code: ProtocolErrorCode::ViewConflict,
                 ..
@@ -3554,7 +3727,7 @@ fn close_project(
         )
         .collect::<Vec<_>>()
         .join("\n");
-    Ok(CommandOutput {
+    let mut output = CommandOutput {
         command: "project.close",
         data: json!({
             "repository": repository,
@@ -3563,7 +3736,9 @@ fn close_project(
             "channels": channels,
         }),
         human,
-    })
+    };
+    closing.report(&left, &mut output);
+    Ok(output)
 }
 
 /// One project per line: its checkout, which `project close` takes, and name.
@@ -3657,6 +3832,7 @@ enum ResolvedChannel {
     },
     Close {
         channel_id: ChannelId,
+        confirmed: bool,
     },
     Rename {
         channel: Option<ChannelId>,
@@ -3757,8 +3933,9 @@ impl ResolveChannel for ChannelCommand {
                     .transpose()?,
                 limit,
             },
-            Self::Close { channel_id } => ResolvedChannel::Close {
+            Self::Close { channel_id, yes } => ResolvedChannel::Close {
                 channel_id: id(channel_id)?,
+                confirmed: yes,
             },
             Self::Rename {
                 channel: Some(channel),
@@ -3876,7 +4053,11 @@ fn channel_output(
             let mut again = format!("{} channel list", format::program());
             if let Some(repository) = &filter {
                 again.push_str(" --repository ");
-                again.push_str(&format::shell_word(&repository.display().to_string()));
+                again.push_str(&format::shell_word(
+                    &cagents::workspace_model::primary_checkout(repository)
+                        .display()
+                        .to_string(),
+                ));
             }
             if let Some(ending) = budget::ending(omitted, ["channel", "channels"], &again) {
                 human.push('\n');
@@ -3898,16 +4079,10 @@ fn channel_output(
                 human,
             })
         }
-        ResolvedChannel::Close { channel_id } => {
-            client
-                .edit_workspace_model(ModelEdit::DeleteChannel { id: channel_id })
-                .map_err(protocol_error)?;
-            Ok(CommandOutput {
-                command: "channel.close",
-                data: json!({ "channel_id": channel_id, "closed": true }),
-                human: format!("closed {channel_id}"),
-            })
-        }
+        ResolvedChannel::Close {
+            channel_id,
+            confirmed,
+        } => closing::close_channel(client, effective_authority(), channel_id, confirmed),
     }
 }
 
@@ -3923,7 +4098,7 @@ fn channel_list_human(channels: &[&ModelChannel], width: usize) -> String {
             .map(|channel| {
                 [
                     channel.id.to_string(),
-                    format::location(&channel.repository, None),
+                    format::project_location(&channel.repository),
                     channel.title.clone(),
                     channel
                         .checkout

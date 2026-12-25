@@ -1751,7 +1751,7 @@ impl Cagents {
             controls: Vec::new(),
             revealed: None,
             wraps: false,
-            body: open.then(|| runtime.agents_view()),
+            body: open.then(|| runtime.agents_view(&|agent| self.closed_agent_reopens(agent))),
         })
     }
 
@@ -1867,16 +1867,10 @@ impl Cagents {
         });
         // Uncommitted changes are what source control lists; beside Files the
         // same figure would read as a number of files.
-        let (count, description) = match indicators {
-            Some(sidebar::WorktreeIndicators {
-                dirty: Some(dirty),
-                dirty_count: Some(count),
-                ..
-            }) if view == WorkspaceView::SourceControl => (
-                Some((count.to_string(), CountTone::Neutral)),
-                Some(dirty.to_owned()),
-            ),
-            _ => (None, None),
+        let (count, description) = if git && readable && view == WorkspaceView::SourceControl {
+            source_control_header_count(indicators, source)
+        } else {
+            (None, None)
         };
         let switch_to = |choice: WorkspaceView| {
             crate::ui_controls::icon_button(
@@ -2373,6 +2367,65 @@ impl Cagents {
             });
         }
         panes
+    }
+}
+
+/// The collapsed Source Control section header's badge and accessible
+/// description: keeps the numeric change count in the badge, colors it by
+/// severity for unresolved conflicts or in-progress Git operations, and
+/// carries the conflict and operation words in the accessible description.
+fn source_control_header_count(
+    indicators: Option<sidebar::WorktreeIndicators<'_>>,
+    source: Option<&sidebar::SourceControlModel>,
+) -> (Option<Count>, Option<String>) {
+    let ready =
+        source.filter(|source| matches!(source.data_state, sidebar::SidebarDataState::Ready));
+    let conflicts = ready.map_or_else(
+        || indicators.map_or(0, |indicators| indicators.conflicted),
+        |source| source.conflict_count() as u64,
+    );
+    let operation = ready.and_then(|source| source.operation.as_ref().map(|op| op.kind));
+    let dirty = indicators.and_then(|indicators| indicators.dirty);
+    let dirty_count = indicators.and_then(|indicators| indicators.dirty_count);
+
+    if conflicts > 0 {
+        let total = dirty_count.map_or(conflicts, |count| count.max(conflicts));
+        let mut parts = Vec::with_capacity(3);
+        if let Some(kind) = operation {
+            parts.push(kind.in_progress().to_owned());
+        }
+        if let Some(label) = sidebar::conflicts_label(conflicts) {
+            parts.push(label);
+        }
+        if let Some(dirty) = dirty
+            && dirty_count.is_some_and(|count| count > conflicts)
+        {
+            parts.push(dirty.to_owned());
+        }
+        return (
+            Some((total.to_string(), CountTone::Danger)),
+            Some(parts.join(", ")),
+        );
+    }
+
+    if let Some(kind) = operation {
+        let mut description = kind.in_progress().to_owned();
+        if let Some(dirty) = dirty {
+            description.push_str(", ");
+            description.push_str(dirty);
+        }
+        return (
+            Some((dirty_count.unwrap_or(0).to_string(), CountTone::Warning)),
+            Some(description),
+        );
+    }
+
+    match (dirty, dirty_count) {
+        (Some(dirty), Some(count)) => (
+            Some((count.to_string(), CountTone::Neutral)),
+            Some(dirty.to_owned()),
+        ),
+        _ => (None, None),
     }
 }
 
@@ -3220,5 +3273,257 @@ pub(super) mod tests {
             Some(section_chevron_id(card, Section::Workspace)),
             "disappearing focused grip must hand keyboard focus to its section's chevron"
         );
+    }
+
+    #[test]
+    fn collapsed_source_control_header_surfaces_conflicts_and_in_progress_operations() {
+        use crate::repository::{
+            ChangeArea, ChangeKind, ChangedPath, ConflictKind, DirtyState, InProgressOperation,
+            OperationKind,
+        };
+        use crate::sidebar::{SourceControlModel, test_support};
+
+        let mut app = crate::app::tests::context_inspector_test_app(true);
+        app.sidebar_model = test_support::panel_model();
+        app.sidebar_state = test_support::panel_state(&app.sidebar_model);
+        let card = app.workspace.focused().unwrap();
+        let CardKind::Terminal(session) = &mut app.card_state_mut(card).unwrap().kind else {
+            unreachable!("the test app's pane is a terminal")
+        };
+        session.launch.working_directory = "/repo/main".into();
+        app.open_pane_inspector_now(card);
+        app.pane_inspectors.set_workspace_folded(card, true);
+
+        // 1. Active merge with 2 conflicts and 5 other changes (7 total): keeps
+        // the numeric change count in the badge with Danger tone, announces
+        // operation + conflicts + total in the accessible label, and does not
+        // append attention text to the hover tooltip.
+        let mut merge_conflicts = test_support::snapshot();
+        merge_conflicts.status.dirty = DirtyState {
+            staged: 2,
+            unstaged: 3,
+            untracked: 0,
+            conflicted: 2,
+            submodule: 0,
+        };
+        merge_conflicts.status.entries = vec![
+            ChangedPath {
+                conflict: Some(ConflictKind::BothModified),
+                ..test_support::changed(
+                    test_support::repo_path("app.py"),
+                    ChangeArea::Conflict,
+                    ChangeKind::Unmerged,
+                    None,
+                )
+            },
+            ChangedPath {
+                conflict: Some(ConflictKind::BothModified),
+                ..test_support::changed(
+                    test_support::repo_path("lib.py"),
+                    ChangeArea::Conflict,
+                    ChangeKind::Unmerged,
+                    None,
+                )
+            },
+        ];
+        merge_conflicts.operation = Some(InProgressOperation {
+            kind: OperationKind::Merge,
+            pending_commit: true,
+            sequence: false,
+            subject: None,
+            progress: None,
+            message: Some("Merge branch 'main'".into()),
+        });
+        app.sidebar_model.projects[0].worktrees[0].apply_status(&merge_conflicts.status);
+        app.sidebar_model.source_control = Some(SourceControlModel::ready(
+            test_support::main_key(),
+            &merge_conflicts,
+        ));
+        let pane = app.workspace_pane(card, pull_request_ui::WorkScope::Focus, true);
+        assert_eq!(pane.count, Some(("7".into(), CountTone::Danger)));
+        assert_eq!(
+            pane.description.as_deref(),
+            Some("Merge in progress, 2 conflicts, 7 changes")
+        );
+        assert!(
+            pane.tip
+                .as_deref()
+                .is_none_or(|tip| !tip.contains("Merge in progress") && !tip.contains("conflict")),
+            "header hover tooltip must not repeat conflict/operation text: {:?}",
+            pane.tip
+        );
+        drop(pane);
+        let names = card_names(&app, card);
+        assert!(
+            names
+                .iter()
+                .any(|name| name.contains("collapsed, Merge in progress, 2 conflicts, 7 changes")),
+            "collapsed section toggle must announce active merge conflict: {names:?}"
+        );
+
+        // 2. Active merge where every dirty file is conflicted (1 total):
+        // keeps numeric "1" in Danger tone and omits redundant ", 1 change".
+        let mut single_conflict = test_support::snapshot();
+        single_conflict.status.dirty = DirtyState {
+            staged: 0,
+            unstaged: 0,
+            untracked: 0,
+            conflicted: 1,
+            submodule: 0,
+        };
+        single_conflict.status.entries = vec![ChangedPath {
+            conflict: Some(ConflictKind::BothModified),
+            ..test_support::changed(
+                test_support::repo_path("app.py"),
+                ChangeArea::Conflict,
+                ChangeKind::Unmerged,
+                None,
+            )
+        }];
+        single_conflict.operation = Some(InProgressOperation {
+            kind: OperationKind::Merge,
+            pending_commit: true,
+            sequence: false,
+            subject: None,
+            progress: None,
+            message: Some("Merge branch 'main'".into()),
+        });
+        app.sidebar_model.projects[0].worktrees[0].apply_status(&single_conflict.status);
+        app.sidebar_model.source_control = Some(SourceControlModel::ready(
+            test_support::main_key(),
+            &single_conflict,
+        ));
+        let pane = app.workspace_pane(card, pull_request_ui::WorkScope::Focus, true);
+        assert_eq!(pane.count, Some(("1".into(), CountTone::Danger)));
+        assert_eq!(
+            pane.description.as_deref(),
+            Some("Merge in progress, 1 conflict")
+        );
+        drop(pane);
+
+        // 3. In-progress rebase with 0 remaining conflicts and 0 dirty files
+        // (ready to continue): numeric warning badge and accessible
+        // announcement of the rebase, without repeating it in the tooltip.
+        let mut rebase_ready = test_support::snapshot();
+        rebase_ready.status.dirty = DirtyState::default();
+        rebase_ready.status.entries.clear();
+        rebase_ready.operation = Some(InProgressOperation {
+            kind: OperationKind::Rebase,
+            pending_commit: false,
+            sequence: true,
+            subject: Some("main".into()),
+            progress: Some((1, 2)),
+            message: None,
+        });
+        app.sidebar_model.projects[0].worktrees[0].apply_status(&rebase_ready.status);
+        app.sidebar_model.source_control = Some(SourceControlModel::ready(
+            test_support::main_key(),
+            &rebase_ready,
+        ));
+        let pane = app.workspace_pane(card, pull_request_ui::WorkScope::Focus, true);
+        assert_eq!(pane.count, Some(("0".into(), CountTone::Warning)));
+        assert_eq!(pane.description.as_deref(), Some("Rebase in progress"));
+        assert!(
+            pane.tip
+                .as_deref()
+                .is_none_or(|tip| !tip.contains("Rebase in progress")),
+            "header hover tooltip must not repeat operation text: {:?}",
+            pane.tip
+        );
+        drop(pane);
+        let names = card_names(&app, card);
+        assert!(
+            names
+                .iter()
+                .any(|name| name.contains("collapsed, Rebase in progress")),
+            "collapsed section toggle must announce in-progress rebase: {names:?}"
+        );
+
+        // 4. In-progress rebase with 0 conflicts and 2 dirty files: keeps
+        // numeric "2" in Warning tone.
+        let mut rebase_dirty = test_support::snapshot();
+        rebase_dirty.status.dirty = DirtyState {
+            staged: 1,
+            unstaged: 1,
+            untracked: 0,
+            conflicted: 0,
+            submodule: 0,
+        };
+        rebase_dirty.status.entries = vec![
+            test_support::changed(
+                test_support::repo_path("a.py"),
+                ChangeArea::Staged,
+                ChangeKind::Modified,
+                Some((1, 0)),
+            ),
+            test_support::changed(
+                test_support::repo_path("b.py"),
+                ChangeArea::Unstaged,
+                ChangeKind::Modified,
+                Some((2, 0)),
+            ),
+        ];
+        rebase_dirty.operation = Some(InProgressOperation {
+            kind: OperationKind::Rebase,
+            pending_commit: false,
+            sequence: true,
+            subject: Some("main".into()),
+            progress: Some((1, 2)),
+            message: None,
+        });
+        app.sidebar_model.projects[0].worktrees[0].apply_status(&rebase_dirty.status);
+        app.sidebar_model.source_control = Some(SourceControlModel::ready(
+            test_support::main_key(),
+            &rebase_dirty,
+        ));
+        let pane = app.workspace_pane(card, pull_request_ui::WorkScope::Focus, true);
+        assert_eq!(pane.count, Some(("2".into(), CountTone::Warning)));
+        assert_eq!(
+            pane.description.as_deref(),
+            Some("Rebase in progress, 2 changes")
+        );
+        drop(pane);
+
+        // 5. Ordinary single-file edit with no conflicts and no operation keeps
+        // the exact neutral count badge and change label.
+        let mut ordinary = test_support::snapshot();
+        ordinary.status.dirty = DirtyState {
+            staged: 0,
+            unstaged: 1,
+            untracked: 0,
+            conflicted: 0,
+            submodule: 0,
+        };
+        ordinary.status.entries = vec![test_support::changed(
+            test_support::repo_path("app.py"),
+            ChangeArea::Unstaged,
+            ChangeKind::Modified,
+            Some((2, 0)),
+        )];
+        ordinary.operation = None;
+        app.sidebar_model.projects[0].worktrees[0].apply_status(&ordinary.status);
+        app.sidebar_model.source_control = Some(SourceControlModel::ready(
+            test_support::main_key(),
+            &ordinary,
+        ));
+        let pane = app.workspace_pane(card, pull_request_ui::WorkScope::Focus, true);
+        assert_eq!(pane.count, Some(("1".into(), CountTone::Neutral)));
+        assert_eq!(pane.description.as_deref(), Some("1 change"));
+        drop(pane);
+
+        // 6. Conflict pluralization in the header description shares the
+        // grouped-thousands formatter used by the summary caption.
+        let (count, description) = source_control_header_count(
+            Some(sidebar::WorktreeIndicators {
+                dirty: Some("1000 changes"),
+                dirty_count: Some(1_000),
+                conflicted: 1_000,
+                pull_request: None,
+                pending_checks: false,
+            }),
+            None,
+        );
+        assert_eq!(count, Some(("1000".into(), CountTone::Danger)));
+        assert_eq!(description.as_deref(), Some("1,000 conflicts"));
     }
 }

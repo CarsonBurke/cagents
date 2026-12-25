@@ -1,9 +1,20 @@
 use super::*;
 
-fn transfer_row(children: Vec<Element<'_, Message>>) -> Element<'_, Message> {
-    widget::row::with_children(children)
+/// Minimum width reserved for an attachment transfer caption beside its
+/// controls before the controls move beneath it.
+const TRANSFER_MIN_LABEL_WIDTH: f32 = 160.0;
+
+fn transfer_row<'a>(
+    label: impl Into<Element<'a, Message>>,
+    controls: impl IntoIterator<Item = Element<'a, Message>>,
+) -> Element<'a, Message> {
+    crate::ui_controls::labeled_controls(label, controls)
+        .min_label(TRANSFER_MIN_LABEL_WIDTH)
         .spacing(step::GAP_S)
-        .align_y(Alignment::Center)
+        .label_gap(step::GAP_S)
+        .stacked_gap(space::XS)
+        .stacked_align(iced::alignment::Horizontal::Left)
+        .stack_if_shorter()
         .into()
 }
 
@@ -36,23 +47,30 @@ impl Runtime {
 
     pub(super) fn history_retry_view(&self, transitioning: bool) -> Option<Element<'_, Message>> {
         self.failed_history_seek()?;
-        let severity = crate::app::NoticeSeverity::Error;
-        let retry = widget::button::text("Retry")
-            .id(card_control_id(self.target.card, "retry-earlier-history"))
-            .name("Retry loading earlier history")
-            .class(crate::app::notice_surface_button())
-            .on_press_maybe(
-                (!transitioning && self.can_retry_history_seek())
-                    .then(|| action(Action::RetryEarlierHistory(self.target))),
-            );
+        let notice = if let Some(reason) = self.history_kept_back() {
+            crate::app::notice_surface(
+                crate::app::NoticeSeverity::Warning,
+                crate::app::notice_body(reason),
+                None,
+            )
+        } else {
+            let retry = widget::button::text("Retry")
+                .id(card_control_id(self.target.card, "retry-earlier-history"))
+                .name("Retry loading earlier history")
+                .class(crate::app::notice_surface_button())
+                .on_press_maybe(
+                    (!transitioning && self.can_retry_history_seek())
+                        .then(|| action(Action::RetryEarlierHistory(self.target))),
+                );
+            crate::app::notice_surface(
+                crate::app::NoticeSeverity::Error,
+                crate::app::notice_body("Could not load earlier history"),
+                Some(retry.into()),
+            )
+        };
         Some(
             widget::container(
-                widget::container(crate::app::notice_surface(
-                    severity,
-                    crate::app::notice_body("Could not load earlier history"),
-                    Some(retry.into()),
-                ))
-                .max_width(super::super::layout::READING_COLUMN),
+                widget::container(notice).max_width(super::super::layout::READING_COLUMN),
             )
             .padding(step::GAP_M)
             .center(Length::Fill)
@@ -135,14 +153,21 @@ impl Runtime {
         } else {
             "without stopping the turn."
         };
+        let others = self.turn_running() && self.waiting_work.outlasts_stop();
+        let (queued, messages) = if others {
+            ("Your queued messages", "your queued messages")
+        } else {
+            ("Queued messages", "queued messages")
+        };
         let queued = match (returns, self.can_send_now()) {
             (true, true) => Some(format!(
-                "Queued messages return to the composer. Send now delivers them {spared}"
+                "{queued} return to the composer. Send now delivers them {spared}"
             )),
-            (true, false) => Some("Queued messages return to the composer.".to_owned()),
-            (false, true) => Some(format!("Send now delivers queued messages {spared}")),
+            (true, false) => Some(format!("{queued} return to the composer.")),
+            (false, true) => Some(format!("Send now delivers {messages} {spared}")),
             (false, false) => None,
         };
+        let others = others.then(|| "What others sent stays queued.".to_owned());
         // Stop leaves the turn's background subagents at work where the
         // provider spares them; each has its own Stop.
         let running_on = self
@@ -178,7 +203,7 @@ impl Runtime {
                 .note("Unsent messages return to the composer.")
         }
         .shortcut("Escape");
-        let notes = [running_on, queued].into_iter().flatten();
+        let notes = [running_on, queued, others].into_iter().flatten();
         let tooltip = notes
             .filter(|_| !stopping)
             .fold(tooltip, crate::interaction::RichTip::note);
@@ -487,13 +512,13 @@ impl Runtime {
         if self.attachment_inserts.transfers.percent().is_none() {
             return Some(caption.into());
         }
-        Some(transfer_row(vec![
-            caption.width(Length::Fill).into(),
-            crate::ui_controls::button::quiet("Cancel")
+        Some(transfer_row(
+            caption.width(Length::Fill),
+            [crate::ui_controls::button::quiet("Cancel")
                 .compact()
                 .on_press(action(Action::CancelAttachmentTransfers(target)))
-                .into(),
-        ]))
+                .into()],
+        ))
     }
 
     fn unsent_attachments_row(&self, target: Target) -> Option<Element<'_, Message>> {
@@ -504,7 +529,7 @@ impl Runtime {
         } else {
             "Retry"
         };
-        Some(transfer_row(vec![
+        let label = widget::row::with_children(vec![
             crate::ui_controls::passive_icon(Icon::Warning, design::COMPACT_ICON_SIZE),
             design::caption(unsent.caption())
                 .live(Live::Polite)
@@ -512,15 +537,22 @@ impl Runtime {
                 .wrapping(iced::widget::text::Wrapping::Word)
                 .width(Length::Fill)
                 .into(),
-            crate::ui_controls::button::secondary(again)
-                .compact()
-                .on_press(action(Action::RetryUnsentAttachments(target)))
-                .into(),
-            crate::ui_controls::button::quiet("Discard")
-                .compact()
-                .on_press(action(Action::DiscardUnsentAttachments(target)))
-                .into(),
-        ]))
+        ])
+        .spacing(step::GAP_S)
+        .align_y(Alignment::Center);
+        Some(transfer_row(
+            label,
+            [
+                crate::ui_controls::button::secondary(again)
+                    .compact()
+                    .on_press(action(Action::RetryUnsentAttachments(target)))
+                    .into(),
+                crate::ui_controls::button::quiet("Discard")
+                    .compact()
+                    .on_press(action(Action::DiscardUnsentAttachments(target)))
+                    .into(),
+            ],
+        ))
     }
 
     /// The draft's images side by side, large enough to be recognized before
@@ -990,7 +1022,7 @@ impl Runtime {
             ))
             .id(card_control_id(target.card, COMPOSER_ROWS))
             .height(Length::Shrink),
-            design::component_base,
+            design::floating_fill,
         );
         let mut content: Vec<Element<'_, Message>> = Vec::new();
         if searchable {
@@ -1448,7 +1480,7 @@ impl Runtime {
                             design::scrollbar(),
                         ))
                         .height(Length::Shrink),
-                        design::component_base,
+                        design::floating_fill,
                     ))
                     .max_height(design::MODEL_POPUP_CEILING)
                     .into(),
@@ -1758,4 +1790,112 @@ pub(super) fn send_changes_control<'a>(
             .on_press(action(submit)),
         crate::interaction::RichTip::new("Ask for changes to the plan").shortcut(chord),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::chat_ui::test_support::{laid_out, mounted_chat};
+
+    /// On a narrow composer, unsent-attachment recovery buttons stack beneath
+    /// the warning instead of crushing the caption; on a wide composer, they
+    /// stay inline on one row.
+    #[test]
+    fn narrow_unsent_attachments_row_stacks_controls_instead_of_crushing_caption() {
+        let (mut app, target, _handle) = mounted_chat(&[]);
+        app.leave_attachment_unsent(target.card);
+        {
+            let runtime = app.chat_runtime_mut(target).expect("chat runtime");
+            let unsent = runtime
+                .attachment_inserts
+                .unsent
+                .as_mut()
+                .expect("unsent attachment");
+            unsent.reason = "The connection dropped.".into();
+            unsent.send = Some(PromptMode::Send);
+        }
+        let runtime = app.chat_runtime(target).expect("chat runtime");
+        let renderer = crate::app::tests::headless_renderer();
+        let lay_out = |width: f32| {
+            let mut element = runtime
+                .unsent_attachments_row(target)
+                .expect("unsent attachments row");
+            laid_out(&mut element, &renderer, iced::Size::new(width, 2000.0)).1
+        };
+
+        // Narrow 236px composer content width (260px pane minus padding).
+        let narrow = lay_out(236.0);
+        let [narrow_label, narrow_again, narrow_discard] = narrow.children() else {
+            panic!("expected label, Send again, Discard: {narrow:?}");
+        };
+        let [_, narrow_caption] = narrow_label.children() else {
+            panic!("expected icon and caption: {narrow_label:?}");
+        };
+        let narrow_label = narrow_label.bounds();
+        let narrow_caption = narrow_caption.bounds();
+        let narrow_again = narrow_again.bounds();
+        let narrow_discard = narrow_discard.bounds();
+        assert!(
+            narrow_caption.width >= 180.0 && narrow_caption.height > 0.0,
+            "warning caption must stay legible at 236px: {narrow_caption:?}"
+        );
+        assert!(
+            narrow_again.y >= narrow_label.y + narrow_label.height,
+            "Send again stacks beneath warning: label={narrow_label:?}, again={narrow_again:?}"
+        );
+        assert!(
+            narrow_discard.y >= narrow_label.y + narrow_label.height,
+            "Discard stacks beneath warning: label={narrow_label:?}, discard={narrow_discard:?}"
+        );
+        assert_eq!(narrow_again.x, 0.0);
+        assert!(
+            narrow_again.x + narrow_again.width <= 236.0 + 0.5,
+            "Send again stays within width: {narrow_again:?}"
+        );
+        assert!(
+            narrow_discard.x >= 0.0 && narrow_discard.x + narrow_discard.width <= 236.0 + 0.5,
+            "Discard stays within width: {narrow_discard:?}"
+        );
+        assert!(
+            narrow_discard.y >= narrow_again.y + narrow_again.height
+                || narrow_discard.x >= narrow_again.x + narrow_again.width,
+            "stacked buttons must not overlap: again={narrow_again:?}, discard={narrow_discard:?}"
+        );
+
+        // Wide 600px composer: warning and buttons stay inline on one row.
+        let wide = lay_out(600.0);
+        let [wide_label, wide_again, wide_discard] = wide.children() else {
+            panic!("expected label, Send again, Discard: {wide:?}");
+        };
+        let wide_label = wide_label.bounds();
+        let wide_again = wide_again.bounds();
+        let wide_discard = wide_discard.bounds();
+        assert!(
+            wide_label.width >= TRANSFER_MIN_LABEL_WIDTH && wide_label.height > 0.0,
+            "{wide_label:?}"
+        );
+        assert!(
+            wide_again.x >= wide_label.x + wide_label.width,
+            "Send again sits beside warning: label={wide_label:?}, again={wide_again:?}"
+        );
+        assert!(
+            wide_discard.x >= wide_again.x + wide_again.width,
+            "Discard sits beside Send again: again={wide_again:?}, discard={wide_discard:?}"
+        );
+        assert!(
+            wide_discard.x + wide_discard.width <= 600.0 + 0.5,
+            "{wide_discard:?}"
+        );
+        assert!(
+            (wide_label.center_y() - wide_again.center_y()).abs() < 0.5
+                && (wide_again.center_y() - wide_discard.center_y()).abs() < 0.5,
+            "wide row stays vertically centered: label={wide_label:?}, again={wide_again:?}, discard={wide_discard:?}"
+        );
+        assert!(
+            wide.size().height < narrow.size().height,
+            "wide single-row ({}) is shorter than narrow stacked ({})",
+            wide.size().height,
+            narrow.size().height
+        );
+    }
 }

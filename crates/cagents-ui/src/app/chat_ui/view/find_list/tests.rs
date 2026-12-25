@@ -1,6 +1,6 @@
 use super::*;
 use crate::app::chat_ui::test_support::{
-    a11y_nodes, centre, click, laid_out, mounted_chat, operated, said,
+    a11y_nodes, button_bounds, centre, click, laid_out, mounted_chat, operated, said,
 };
 use iced::advanced::{Layout, widget::Operation, widget::operation};
 use iced::mouse::Cursor;
@@ -52,6 +52,14 @@ impl Operation for Places {
 }
 
 fn view_in(runtime: &Runtime, size: iced::Size) -> Element<'_, Message> {
+    view_in_with_clearance(runtime, size, 0.0)
+}
+
+fn view_in_with_clearance(
+    runtime: &Runtime,
+    size: iced::Size,
+    transcript_clearance: f32,
+) -> Element<'_, Message> {
     runtime.view_with_resets(
         None,
         false,
@@ -61,7 +69,7 @@ fn view_in(runtime: &Runtime, size: iced::Size) -> Element<'_, Message> {
         &crate::settings::KeyboardShortcuts::default(),
         size.width,
         size.height,
-        0.0,
+        transcript_clearance,
         Place::default(),
         true,
         None,
@@ -70,6 +78,7 @@ fn view_in(runtime: &Runtime, size: iced::Size) -> Element<'_, Message> {
         None,
         true,
         None,
+        MissingCliAction::OpenAccounts,
         false,
         false,
         None,
@@ -352,4 +361,141 @@ fn rows_are_named_and_a_press_goes_to_one() {
         Message::ChatUi(Action::FindChoose(found, item))
             if *found == target && item == "prompt-11"
     )));
+}
+
+/// When Find is the top block beside the pane toggle, the bar and its results
+/// dropdown share the same left and right edges.
+#[test]
+fn find_bar_and_list_share_edges_with_transcript_clearance() {
+    let renderer = crate::app::tests::headless_renderer();
+    let (app, target, _handle) = searched(6);
+    let runtime = app.chat_runtime(target).unwrap();
+    let clearance = step::GAP_M + 38.0;
+    for width in [600.0, 900.0] {
+        let size = iced::Size::new(width, 900.0);
+        let mut element = view_in_with_clearance(runtime, size, clearance);
+        let (mut tree, node) = laid_out(&mut element, &renderer, size);
+        let places = operated(
+            &mut element,
+            &mut tree,
+            &node,
+            &renderer,
+            Places {
+                field: card_control_id(target.card, "chat-find"),
+                transcript: card_control_id(target.card, "chat-transcript"),
+                field_at: None,
+                transcript_at: None,
+            },
+        );
+        let field = places.field_at.expect("find field laid out");
+        let accessible =
+            element
+                .as_widget()
+                .a11y_nodes(Layout::new(&node), &tree, Cursor::Unavailable);
+        let close =
+            button_bounds(&accessible, "Close find and stay here").expect("find bar close button");
+        let listbox = a11y_nodes(&accessible)
+            .map(iced_accessibility::A11yNode::node)
+            .find(|node| node.role() == Role::ListBox)
+            .and_then(|node| node.bounds())
+            .expect("find results listbox");
+
+        let list_left = listbox.x0 as f32 - PADDING;
+        let list_right = listbox.x1 as f32 + PADDING;
+        assert!(
+            (field.x - list_left).abs() < 0.5,
+            "width={width}: bar left {} != list left {list_left}",
+            field.x
+        );
+        assert!(
+            (close.x1 as f32 - list_right).abs() < 0.5,
+            "width={width}: bar right {} != list right {list_right}",
+            close.x1
+        );
+        if width <= cagents_ui_transcript::chat_ui::layout::READING_COLUMN {
+            assert!(
+                width - list_right >= clearance - 0.5,
+                "width={width}: list right {list_right} did not clear {clearance}"
+            );
+        }
+    }
+}
+
+/// The author column sizes to the authors present in the listed matches, and
+/// is omitted when no listed match carries an author.
+#[test]
+fn author_column_fits_listed_authors_and_omits_when_absent() {
+    // Only Author::Person matches -> fits "You" instead of the provider label.
+    let items = [
+        said("prompt-0", chat::Role::User, "Look for needle here"),
+        said("answer-0", chat::Role::Assistant, "Nothing matching here"),
+    ];
+    let (mut app, target, _handle) = mounted_chat(&items);
+    drop(app.open_find(target));
+    drop(find_navigation::find_for_test(
+        &mut app,
+        target,
+        "needle".into(),
+    ));
+    let runtime = app.chat_runtime(target).unwrap();
+    let you = design::caption_width_bound("You");
+    let agent = design::caption_width_bound(runtime.find_author(Author::Agent));
+    assert_eq!(runtime.find_columns(900.0).author, Some(you));
+    assert!(
+        you < agent,
+        "You ({you}) should be narrower than agent ({agent})"
+    );
+    assert_eq!(runtime.find_columns(SIGNED - 1.0).author, None);
+
+    // Adding Author::Agent matches widens the column to the agent's label.
+    let (app, target, _handle) = searched(2);
+    let runtime = app.chat_runtime(target).unwrap();
+    let expected = you.max(design::caption_width_bound(
+        runtime.find_author(Author::Agent),
+    ));
+    assert_eq!(runtime.find_columns(900.0).author, Some(expected));
+
+    // When no listed match carries an author (e.g. an older daemon), the
+    // author column is omitted rather than reserving blank space.
+    let (mut app, target, _handle) =
+        mounted_chat(&[said("prompt-0", chat::Role::User, "Nothing matching")]);
+    drop(app.open_find(target));
+    drop(find_navigation::find_for_test(
+        &mut app,
+        target,
+        "needle".into(),
+    ));
+    let epoch = find_navigation::query_epoch_for_test(app.chat_runtime(target).unwrap());
+    let ask = find_navigation::whole::Ask {
+        from: chat::find::Start::Newest,
+        retry: false,
+        after: std::time::Duration::ZERO,
+    };
+    let found = chat::find::Found {
+        matches: vec![chat::find::Match {
+            item: "older-5".into(),
+            index: 5,
+            author: None,
+            ..chat::find::Match::default()
+        }],
+        start: 6,
+        end: 0,
+        next: chat::find::Place::default(),
+        known: None,
+        newest: None,
+        since: None,
+        done: true,
+        earlier: chat::find::Earlier::None,
+        words: false,
+    };
+    drop(app.handle_chat_ui(Action::FindWhole(
+        target,
+        epoch,
+        ask,
+        Some(Ok(Some(Box::new(found)))),
+    )));
+    let runtime = app.chat_runtime(target).unwrap();
+    assert_eq!(runtime.find_navigation.whole.len(), 1);
+    assert_eq!(runtime.find_columns(900.0).author, None);
+    assert!(runtime.find_list_view(900.0, 900.0).is_some());
 }

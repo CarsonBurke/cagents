@@ -211,6 +211,9 @@ pub(super) const PROTOCOL_EXIT_GRACE: Duration = Duration::from_millis(100);
 /// its own, saving its conversation, before it is stopped.
 const RESTART_EXIT_GRACE: Duration = Duration::from_secs(2);
 const PRESENT_INTERVAL: Duration = Duration::from_millis(50);
+/// How long earlier pages are read on for at a time, for a search or a reader
+/// on the way back.
+const READ_ON_SLICE: Duration = Duration::from_millis(20);
 /// Frames parsed per poll iteration: bounded so a provider flood cannot starve
 /// the stdin writer or queued UI commands.
 const FRAMES_PER_POLL: usize = 256;
@@ -415,6 +418,9 @@ pub enum Rejection {
 const RUN_BUSY: &str = "The provider is no longer idle for the accepted run";
 const COURIER_BUSY: &str = "The conversation is no longer idle for courier delivery, or the person's queued message goes first";
 const COURIER_NOT_STEERABLE: &str = "The conversation's turn no longer takes a message from another session, or what the person queued or must answer goes first";
+/// A helper has something of the input already: a daemon that stopped before
+/// it noted so gave it. [`Handle::already_taken`] says what.
+pub const ALREADY_TAKEN: &str = "The conversation already has part of this input";
 const COMPACT_UNSUPPORTED: &str = "This conversation does not support compaction";
 const COMPACTION_PENDING: &str = "A compaction request is still waiting for the provider";
 
@@ -1225,6 +1231,9 @@ struct Actor {
     published_commands: Vec<String>,
     published_error: Option<String>,
     last_present: Instant,
+    /// Whether [`READ_ON_SLICE`] ended before the pages did, so that the next
+    /// pass comes at once.
+    reads_on: bool,
     first_frame: bool,
     stdout_noise: Option<fn(&[u8]) -> EmbeddedFrame>,
     started: Instant,
