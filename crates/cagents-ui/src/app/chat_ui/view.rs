@@ -3990,10 +3990,16 @@ impl Cagents {
 
     pub(in crate::app) fn chat_view(&self, card: CardId) -> Element<'_, Message> {
         let in_box = self.quick_chat.card(card).is_some();
-        let trailing_clearance = if !in_box && self.pane_shows_inspector_toggle(card) {
-            crate::app::pane_inspector::TOGGLE_CLEARANCE
-        } else {
+        // The pane's own inspector toggle and split-view controls stay hidden
+        // at rest and fade in on top-band hover or keyboard focus, so resting
+        // transcripts and messages reserve no trailing gap. Only active
+        // transient top bars (Find bar, Image viewer toolbar) clear the corner
+        // pill so their right-edge buttons remain clickable.
+        let trailing_clearance = 0.0;
+        let transient_bar_clearance = if in_box {
             0.0
+        } else {
+            self.pane_corner_clearance(card)
         };
         if let Some(done) = self.unnamed_agent_view(card) {
             return done;
@@ -4003,6 +4009,11 @@ impl Cagents {
                 runtime.pending_admission_view(trailing_clearance, self.pending_pane(card))
             }
             Some(CardRuntime::Chat(runtime)) => {
+                let active_clearance = if runtime.find.is_some() || runtime.image_viewer.is_some() {
+                    transient_bar_clearance
+                } else {
+                    0.0
+                };
                 let place = self.chat_place(runtime);
                 let accounts = self.composer_accounts(runtime);
                 // A draft chooses among every provider it could start on,
@@ -4077,7 +4088,7 @@ impl Cagents {
                     } else {
                         self.body_height()
                     },
-                    trailing_clearance,
+                    active_clearance,
                     place,
                     !self.composer_covered(card),
                     accounts,

@@ -458,6 +458,7 @@ enum PaneMenuCommand {
     MoveToChannel,
     MoveToAnotherProject,
     MoveBack(crate::model::ProjectId),
+    PickSlotPane,
     OpenInChannel,
     RemoveFromWorkspace,
 }
@@ -533,6 +534,9 @@ impl widget::menu::Action for PaneMenu {
             PaneMenuCommand::CloseToRight => Action::CloseToRight(id),
             PaneMenuCommand::Close => return Message::CloseCard(id),
             PaneMenuCommand::EndChat => return Message::EndCard(id),
+            PaneMenuCommand::PickSlotPane => {
+                return Message::Slots(slots::Action::Pick(slots::Pick::Replace(id)));
+            }
             PaneMenuCommand::OpenInChannel => {
                 return Message::Slots(slots::Action::OpenInChannel(id));
             }
@@ -3676,6 +3680,11 @@ impl Cagents {
         // them all from here would end sessions this pane has nothing to do
         // with.
         if self.is_workspace_slot(id) {
+            entries.push(widget::menu::Item::Button(
+                "Choose another pane\u{2026}".into(),
+                Some(Icon::Repeat.handle()),
+                PaneMenu(id, PaneMenuCommand::PickSlotPane),
+            ));
             if let Some(label) = self.slot_home_label(id) {
                 entries.push(widget::menu::Item::Button(
                     label.into(),
