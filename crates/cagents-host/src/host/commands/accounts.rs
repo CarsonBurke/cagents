@@ -108,16 +108,19 @@ fn place(accounts: &AccountSelection, spec: &Spec, allowed: &Accounts) -> Placed
             placed.first = placed.among.first().cloned();
             let mut open = Vec::new();
             // One that isn't the login it was chosen as, or is on a key now,
-            // takes nothing over from the others. Chosen alone it still runs.
+            // takes nothing over from the others until it is signed in to again.
+            // Chosen alone it still runs.
             let alone = placed.among.len() == 1 && placed.refused.is_empty();
             let (replaced, chosen): (Vec<_>, Vec<_>) = placed
                 .among
                 .iter()
                 .cloned()
                 .partition(|account| !alone && accounts.replaced(account));
-            placed
-                .refused
-                .extend(replaced.iter().map(|account| (Some(account.id()), None)));
+            placed.refused.extend(
+                replaced
+                    .iter()
+                    .map(|account| (Some(account.id()), Some(AdmissionBlock::LoginNeeded))),
+            );
             // An account that is out still shows that the model is offered, so
             // the others don't start without it. Why that one is out helps more
             // than that they lack the model, so it is recorded first.
@@ -770,8 +773,6 @@ mod tests {
         );
     }
 
-    /// What `account` reported at `at`: its week `used`, and `spark` of what
-    /// that model has of its own, both back a day after `at`.
     /// `account` reported `status` at `at`, a day before its allowance is back,
     /// with `used` of it spent and `own` of what one model, Fable or Spark, has.
     fn measured(
@@ -943,7 +944,13 @@ mod tests {
             assert_eq!(alone.spec.account, Some(replaced.id()));
         }
         // Neither stands in for the other: one of them is billed for each use.
-        assert!(run(vec![another.id(), key.id()]).is_err());
+        assert_eq!(
+            run(vec![another.id(), key.id()]),
+            Err(RunError::LoginNeeded {
+                provider: Provider::Codex,
+                account: Some(another.id()),
+            })
+        );
     }
 
     /// Only the account that is out lists the command's model. The other one
