@@ -15,8 +15,16 @@
 /// even when the app opens hidden, behind a locked screen or on another space.
 /// Wayland reports no occlusion; its compositors withhold frame callbacks
 /// instead.
+///
+/// A window opened with `Settings::visible` off is withheld: it has its
+/// surface and its renderer, and draws nothing until the application shows it
+/// with `window::set_mode`. Wayland has no hidden windows, a window is on the
+/// screen from its first frame on, so not drawing is what keeps it off there.
+/// Shown, it draws first and appears with that frame.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Visibility {
+    withheld: bool,
+    shown_with_next_frame: bool,
     occluded: bool,
     hidden: bool,
     presented: bool,
@@ -57,9 +65,24 @@ impl Visibility {
         }
     }
 
-    /// Records that the window presented a frame.
-    pub fn presented(&mut self) {
+    /// Keeps a newly opened window from drawing until [`Self::show`].
+    pub fn withhold(&mut self) {
+        self.withheld = true;
+    }
+
+    /// Lets a withheld window draw. Returns whether it was withheld, and so
+    /// appears with its first frame rather than now.
+    pub fn show(&mut self) -> bool {
+        let was_withheld = std::mem::take(&mut self.withheld);
+        self.shown_with_next_frame |= was_withheld;
+        was_withheld
+    }
+
+    /// Records that the window presented a frame. Returns whether the
+    /// platform is to show the window now, with this first frame.
+    pub fn presented(&mut self) -> bool {
         self.presented = true;
+        std::mem::take(&mut self.shown_with_next_frame)
     }
 
     /// Whether either occlusion or window-manager hidden state currently
@@ -70,7 +93,7 @@ impl Visibility {
 
     /// Whether the window's next frame should be skipped.
     pub fn skips_frames(&self) -> bool {
-        self.is_obscured() && self.presented
+        self.withheld || (self.is_obscured() && self.presented)
     }
 
     /// Whether an application update leaves rebuilding the window's interface

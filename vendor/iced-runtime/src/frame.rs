@@ -35,6 +35,27 @@ pub fn observe(observer: fn(Frame)) {
     let _ = OBSERVER.set(observer);
 }
 
+thread_local! {
+    static AFTER_NEXT: RefCell<Vec<Box<dyn FnOnce()>>> =
+        const { RefCell::new(Vec::new()) };
+}
+
+/// Calls `then` once a shell that supports it has presented its next frame, on
+/// any window. Called while an application updates, that frame shows what the
+/// update changed. Both happen on the thread that runs the windows.
+pub fn after_next(then: impl FnOnce() + 'static) {
+    AFTER_NEXT.with_borrow_mut(|waiting| waiting.push(Box::new(then)));
+}
+
+/// Tells whoever waits with [`after_next`] that a frame was presented.
+pub fn presented() {
+    if AFTER_NEXT.with_borrow(|waiting| !waiting.is_empty()) {
+        for then in AFTER_NEXT.take() {
+            then();
+        }
+    }
+}
+
 /// Takes an event timestamp only while a frame observer is installed.
 pub fn timestamp() -> Option<Instant> {
     OBSERVER.get().map(|_| Instant::now())
