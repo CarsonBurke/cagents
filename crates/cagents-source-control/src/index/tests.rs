@@ -2118,3 +2118,115 @@ fn an_undo_that_ran_out_of_time_can_be_finished_later() {
     assert_eq!(restored.recovery, None, "{restored:?}");
     assert_eq!(there(), 2);
 }
+
+/// Runs Git for real, but stops it in the middle of `modified` and `deleted`,
+/// which has just been begun.
+struct StopsMidFile(std::path::PathBuf);
+
+impl ProcessExecutor for StopsMidFile {
+    fn execute(
+        &self,
+        command: &CommandSpec,
+        cancellation: &CancellationToken,
+    ) -> Result<ProcessOutput, ProcessFailure> {
+        let output = cagents::process::SystemProcessExecutor.execute(command, cancellation)?;
+        if command.arguments.iter().any(|given| given == "restore") {
+            fs::write(self.0.join("modified"), "commit").unwrap();
+            fs::write(self.0.join("deleted"), "").unwrap();
+            return exit(255, b"");
+        }
+        Ok(output)
+    }
+}
+
+#[test]
+fn undoing_a_discard_replaces_a_file_git_was_stopped_in_the_middle_of() {
+    let fixture = tempfile::tempdir().unwrap();
+    let worktree = fixture.path().join("checkout");
+    let mut request = mixed_changes(&worktree);
+    request.untracked.clear();
+    let service = RepositoryService::new("git", Arc::new(StopsMidFile(worktree.clone())));
+    let cancel = CancellationToken::new();
+    let discarded = Index::new(&service)
+        .discard_undoably(&request, &cancel)
+        .unwrap();
+    // Not the beginning of what Git writes, so it is someone's.
+    fs::write(worktree.join("gone/nested"), "come\n").unwrap();
+
+    let service = self::service();
+    let restored = Index::new(&service)
+        .restore_discarded(&worktree, None, &discarded.recovery.unwrap(), &cancel)
+        .unwrap();
+    let MutationOutcome::PartiallyApplied { paths, failures } = &restored.outcome else {
+        panic!("{restored:?}");
+    };
+    assert_eq!(paths.len(), 3, "{restored:?}");
+    assert!(
+        matches!(failures.as_slice(), [MutationFailure::Path { path: refused, .. }]
+            if *refused == path("gone/nested")),
+        "{failures:?}"
+    );
+    let modified = worktree.join("modified");
+    assert_eq!(fs::read(&modified).unwrap(), b"an hour of work\n");
+    assert_eq!(
+        fs::metadata(&modified).unwrap().mode() & 0o777,
+        0o711,
+        "the file keeps its own permissions"
+    );
+    assert!(!worktree.join("deleted").exists());
+    assert_eq!(fs::read(worktree.join("gone/nested")).unwrap(), b"come\n");
+}
+
+/// Git no longer has the text that is there, so it could be the only copy.
+#[test]
+fn a_cut_off_file_stays_once_the_index_holds_something_else() {
+    let fixture = tempfile::tempdir().unwrap();
+    let worktree = fixture.path().join("checkout");
+    let mut request = mixed_changes(&worktree);
+    request.untracked.clear();
+    request.tracked.truncate(1);
+    let service = RepositoryService::new("git", Arc::new(StopsMidFile(worktree.clone())));
+    let cancel = CancellationToken::new();
+    let discarded = Index::new(&service)
+        .discard_undoably(&request, &cancel)
+        .unwrap();
+    let modified = worktree.join("modified");
+    fs::write(&modified, "something else\n").unwrap();
+    git(&worktree, &["add", "modified"]);
+    fs::write(&modified, "commit").unwrap();
+
+    let service = self::service();
+    let restored = Index::new(&service)
+        .restore_discarded(&worktree, None, &discarded.recovery.unwrap(), &cancel)
+        .unwrap();
+    assert!(
+        matches!(restored.outcome, MutationOutcome::NotApplied { .. }),
+        "{restored:?}"
+    );
+    assert!(restored.recovery.is_some());
+    assert_eq!(fs::read(&modified).unwrap(), b"commit");
+}
+
+/// Git had written the whole file, so someone has shortened it since.
+#[test]
+fn undoing_a_finished_discard_leaves_a_file_that_was_shortened_since() {
+    let fixture = tempfile::tempdir().unwrap();
+    let worktree = fixture.path().join("checkout");
+    let mut request = mixed_changes(&worktree);
+    request.untracked.clear();
+    let service = service();
+    let index = Index::new(&service);
+    let cancel = CancellationToken::new();
+    let recovery = undoable(index.discard_undoably(&request, &cancel).unwrap());
+    fs::write(worktree.join("modified"), "commit").unwrap();
+
+    let restored = index
+        .restore_discarded(&worktree, None, &recovery, &cancel)
+        .unwrap();
+    assert!(
+        matches!(&restored.outcome, MutationOutcome::PartiallyApplied { paths, .. }
+            if paths.len() == 3),
+        "{restored:?}"
+    );
+    assert_eq!(fs::read(worktree.join("modified")).unwrap(), b"commit");
+}

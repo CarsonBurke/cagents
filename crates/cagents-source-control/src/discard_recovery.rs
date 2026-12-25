@@ -29,12 +29,15 @@ const RETENTION: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 const MANIFEST: &str = "original-paths";
 const PENDING: &str = "pending";
 const LEFT: &str = "left-by-git";
+/// Says that Git wrote every tracked file to its end. Without it, Git may have
+/// been stopped in the middle of one.
+const FINISHED: &str = "finished";
 /// Prefixes a checkout of what Git is about to write, only ever read back.
 const EXPORT: &str = "export-";
 /// Prefixes the file an undo took away from a slot's path to make room.
 const ASIDE: &str = "replaced-";
 /// What a batch holds besides one entry for each path.
-const RECORDS: usize = 3;
+const RECORDS: usize = 4;
 /// More copies than this are flushed together rather than one by one.
 #[cfg(target_os = "linux")]
 const FLUSH_TOGETHER: usize = 64;
@@ -561,6 +564,12 @@ impl Batch {
         fs_safety::sync_directory(&self.directory)
     }
 
+    /// Records that Git said it wrote every file. Losing this only makes undo
+    /// look closer at a file that changed since.
+    pub(super) fn git_finished(&self) {
+        let _ = fs_safety::open_or_create_within(&self.directory, OsStr::new(FINISHED), 0o600);
+    }
+
     /// Makes the copies [`Self::save`] took durable, before Git replaces the
     /// originals.
     fn flush(&self, positions: impl ExactSizeIterator<Item = usize>) -> io::Result<()> {
@@ -769,13 +778,36 @@ pub(super) fn fingerprint(root: &Root, path: &Path) -> io::Result<String> {
     if !metadata.is_file() {
         return Ok(NOT_A_FILE.into());
     }
+    let contents = fs_safety::open_beneath(root, path).map_err(io::Error::other)?;
+    file_fingerprint(&metadata, contents)
+}
+
+fn file_fingerprint(metadata: &Metadata, contents: impl Read) -> io::Result<String> {
     let mut hasher = blake3::Hasher::new();
-    hasher.update_reader(fs_safety::open_beneath(root, path).map_err(io::Error::other)?)?;
+    hasher.update_reader(contents)?;
     Ok(format!(
         "file:{:o}:{}",
         metadata.mode() & 0o100,
         hasher.finalize()
     ))
+}
+
+/// The [`fingerprint`] of the file at `path` when it is only the beginning of
+/// the one in `written`, as Git leaves it when stopped in the middle.
+pub(super) fn beginning(
+    written: &Root,
+    checkout: &Root,
+    path: &RepoPath,
+) -> io::Result<Option<String>> {
+    let path = path.as_path();
+    let there = fs_safety::metadata_beneath(checkout, path).map_err(io::Error::other)?;
+    let whole = fs_safety::open_beneath(written, path).map_err(io::Error::other)?;
+    let metadata = whole.metadata()?;
+    if !there.is_file() || there.len() >= metadata.len() {
+        return Ok(None);
+    }
+    let beginning = file_fingerprint(&metadata, whole.take(there.len()))?;
+    Ok((fingerprint(checkout, path)? == beginning).then_some(beginning))
 }
 
 /// Removes the folders above `path` that are now empty, never the checkout
@@ -1183,6 +1215,11 @@ fn retained_paths(batch: &Root, checkout: &Root) -> io::Result<Option<Vec<(OsStr
         }
     }
     Ok(Some(paths))
+}
+
+/// Whether Git wrote every tracked file of the batch to its end.
+pub(super) fn git_finished(batch: &Root) -> bool {
+    fs_safety::metadata_beneath(batch, Path::new(FINISHED)).is_ok()
 }
 
 /// What Git wrote at each tracked path of the batch, by slot. A path without
