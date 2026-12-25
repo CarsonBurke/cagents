@@ -1514,8 +1514,8 @@ pub(crate) mod tests {
                 .unwrap()
                 .chat_spawning
                 .hold(session.id, session.clone(), holder);
-            let refused =
-                removal::ensure_unoccupied(&host, Provider::Claude, &home, &[]).unwrap_err();
+            let account = Account::system(Provider::Claude);
+            let refused = removal::ensure_unoccupied(&host, &account, &home, &[]).unwrap_err();
             assert!(
                 refused.message.contains("still starting on this account"),
                 "{holder:?}: {refused:?}"
