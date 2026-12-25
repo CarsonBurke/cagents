@@ -287,12 +287,10 @@ impl Cagents {
                 }
             }
             if let Wake::Disconnected(error) = wake {
-                runtime
-                    .idle_resume
-                    .take_if(|(attempt_target, _)| *attempt_target == target);
                 runtime.set_disconnected(true);
                 runtime.error = Some(error);
                 runtime.side_question_lost();
+                self.end_idle_resume(target);
             }
             if let Some((name, source)) = current
                 .filter(|_| needs_name)
@@ -377,16 +375,9 @@ impl Cagents {
                 // queue outlives a provider that goes with the computer.
                 let restored_waiting = runtime.restore_exited_queue();
                 let queue_changed = before.queued_messages != runtime.snapshot.queued_messages;
-                let deferred_idle_resume = if runtime.snapshot.exited || runtime.disconnected {
-                    runtime
-                        .idle_resume
-                        .take_if(|(attempt_target, _)| *attempt_target == target);
-                    None
-                } else if runtime.snapshot.ready {
-                    runtime
-                        .idle_resume
-                        .take_if(|(attempt_target, _)| *attempt_target == target)
-                        .map(|(_, pending)| pending)
+                let ended = runtime.snapshot.exited || runtime.disconnected;
+                let deferred_idle_resume = if !ended && runtime.snapshot.ready {
+                    runtime.take_idle_resume(target)
                 } else {
                     None
                 };
@@ -417,6 +408,9 @@ impl Cagents {
                 let limited = runtime.usage_limit.is_some();
                 let session = runtime.session.clone();
                 let snapshot = handle.snapshot();
+                if ended {
+                    self.end_idle_resume(target);
+                }
                 // Pane names use the same bounded observation cache as
                 // channel names, including secondary conversations. Only
                 // the current primary may publish a channel suggestion.
@@ -558,9 +552,6 @@ impl Cagents {
                 {
                     return self.revert_chat_draft(target, Some(error));
                 }
-                runtime
-                    .idle_resume
-                    .take_if(|(attempt_target, _)| *attempt_target == target);
                 let pending_before_disconnect =
                     super::super::decision_inbox::pending_activity_before_disconnect(
                         runtime,
@@ -570,6 +561,7 @@ impl Cagents {
                 runtime.error = Some(error);
                 runtime.side_question_lost();
                 let session = runtime.session.clone();
+                self.end_idle_resume(target);
                 self.decision_inbox
                     .note_disconnected(session.id, pending_before_disconnect);
                 self.commit_chat_session(target.card, session);

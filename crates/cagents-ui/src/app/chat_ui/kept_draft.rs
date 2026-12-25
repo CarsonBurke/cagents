@@ -2597,6 +2597,14 @@ mod tests {
             assert_eq!(app.parked_chat_restart_blocker(), None, "{provider:?}");
             let origin = app.terminal_return_draft(terminal.id, None).unwrap();
             assert_eq!(app.chat_ui.kept_attachments[&origin].caption(), caption);
+            // A message on its way there is still waited for.
+            if let Some(parked) = app.chat_ui.parked.get_mut(&card) {
+                parked.send_waits = true;
+                assert_eq!(
+                    app.parked_chat_restart_blocker(),
+                    Some("Wait for your message to be sent first.")
+                );
+            }
         }
     }
 

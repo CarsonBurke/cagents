@@ -3185,7 +3185,7 @@ impl Cagents {
                     .card_state(*card)
                     .is_some_and(|state| matches!(state.kind, CardKind::Terminal(_)));
                 if in_terminal {
-                    runtime.transition_blocker()
+                    runtime.unfinished_blocker()
                 } else {
                     runtime.restart_blocker()
                 }
