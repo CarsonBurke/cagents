@@ -3432,7 +3432,7 @@ impl Cagents {
                             && runtime.snapshot.history.unfetched.unwrap_or(0) > 0;
                         let failed_provider_seek = pending.seeks()
                             && runtime.deferred_page == Some(HistoryNavigation::ContinueSeek);
-                        if failed_earlier_page || failed_provider_seek {
+                        if !starting && (failed_earlier_page || failed_provider_seek) {
                             runtime.earlier_page_failed = Some(error.clone());
                         }
                         if pending.page == Some(view::Page::Latest) {

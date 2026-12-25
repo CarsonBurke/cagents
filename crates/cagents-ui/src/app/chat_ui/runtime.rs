@@ -2171,6 +2171,7 @@ impl Runtime {
             // the old target, and would not find this runtime.
             self.restored_wait = None;
             self.commands.retarget();
+            self.find_navigation.retarget();
             self.end_colour_waits();
             self.selection_document.get_mut().retarget();
             self.file_suggestions.clear();

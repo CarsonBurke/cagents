@@ -23645,6 +23645,7 @@ fn resuming_or_sending_to_a_saved_chat_preempts_earlier_history_loading() {
     let handle = chat_runtime(&app, card).handle().unwrap().clone();
     publish(&mut app, target, &handle, |snapshot| {
         snapshot.has_earlier = true;
+        snapshot.history.unfetched = Some(10);
     });
     write(&mut app, card, "Keep this draft");
     drop(app.chat_send(target, Command::LoadEarlier, false));
@@ -23668,6 +23669,7 @@ fn resuming_or_sending_to_a_saved_chat_preempts_earlier_history_loading() {
         Err("Chat is closing".into()),
     )));
     let runtime = chat_runtime(&app, card);
+    assert_eq!(runtime.earlier_page_failed, None);
     assert_eq!(runtime.error, None);
     assert!(runtime.failures.is_empty());
 
@@ -23722,7 +23724,7 @@ fn resuming_or_sending_to_a_saved_chat_preempts_earlier_history_loading() {
     answer_start(
         &mut app,
         restoring,
-        Ok(Arc::new(ClientHandle::fixture(source.clone(), loading))),
+        Ok(Arc::new(ClientHandle::fixture(source, loading))),
     );
     let attempt = app
         .chat_ui

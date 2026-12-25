@@ -604,6 +604,14 @@ impl Whole {
             ..Self::default()
         };
     }
+    /// Forgets an in-flight daemon search addressed to an earlier target.
+    pub(super) fn retarget(&mut self) {
+        self.asked = None;
+    }
+    #[cfg(test)]
+    pub(super) fn has_asked(&self) -> bool {
+        self.asked.is_some()
+    }
     /// The reader moved on by themselves. A match that is gone still gives way
     /// to its neighbour.
     pub(super) fn stay(&mut self) {
