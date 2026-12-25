@@ -1446,6 +1446,11 @@ struct OneChat {
 
 impl OneChat {
     fn new() -> Self {
+        Self::with(SessionMode::Reuse, None)
+    }
+
+    /// One that runs `prompt`, or the fixture's own.
+    fn with(session_mode: SessionMode, prompt: Option<&str>) -> Self {
         use crate::{
             agent_execution::Destination,
             automations::{Definition, Occurrence, Schedule, SchedulePattern, When},
@@ -1460,7 +1465,7 @@ impl OneChat {
             &host,
             Definition {
                 name: "One chat fixture".into(),
-                prompt: request.prompt,
+                prompt: prompt.map_or(request.prompt, str::to_owned),
                 agent,
                 when: When::Schedule(Schedule {
                     pattern: SchedulePattern::Hourly { minute: 0 },
@@ -1468,7 +1473,7 @@ impl OneChat {
                 }),
                 builtin: None,
                 visibility: None,
-                session_mode: SessionMode::Reuse,
+                session_mode,
                 reuse_minutes: None,
                 account_chosen: false,
                 precheck: None,
@@ -1599,6 +1604,51 @@ fn soon(what: &str, mut done: impl FnMut() -> bool) {
         assert!(std::time::Instant::now() < deadline, "still not: {what}");
         std::thread::sleep(Duration::from_millis(10));
     }
+}
+
+/// A mode chosen in a run's chat can wait for what the run left running. The
+/// chat is busy until then rather than one that can't be closed, so the
+/// automation stays on and lets go of it later.
+#[test]
+fn an_automation_stays_on_while_a_mode_chosen_in_its_chat_waits() {
+    use crate::chat::Command;
+    if agent_execution::tests::isolated(
+        "host::automations::broker::tests::an_automation_stays_on_while_a_mode_chosen_in_its_chat_waits",
+    )
+    .is_some()
+    {
+        return;
+    }
+    let fixture = OneChat::with(SessionMode::Fresh, Some("LEAVE_DEV_SERVER"));
+    std::fs::write(fixture.root.join("refuse-unlaunched-bypass"), "").unwrap();
+    let run = fixture.succeed(200);
+    let id = fixture.chat_id(run.agent);
+    let chat = fixture.host.lock().unwrap().chats[&id].handle();
+    let choose = |mode: &str| {
+        chat.command(Command::SetPermissionMode { mode: mode.into() })
+            .unwrap()
+    };
+    choose("bypassPermissions");
+    soon("the mode waiting for the command", || {
+        chat.mode_wait().is_some()
+    });
+
+    let firing = fixture.firing(run.id);
+    // Past the few seconds in which a close may fail.
+    let now = service::now().unwrap() + 10_000;
+    assert!(
+        !fixture
+            .handle
+            .release_run(&fixture.host, &firing, now)
+            .unwrap()
+    );
+    let kept = fixture.saved();
+    assert!(kept.enabled && kept.blocked.is_none(), "{kept:?}");
+    assert_eq!(kept.active_firing, Some(firing.id));
+    assert!(!chat.is_completed());
+
+    choose("plan");
+    fixture.release(run.id);
 }
 
 /// A chat to go on in can lose its provider just after a run is done, before

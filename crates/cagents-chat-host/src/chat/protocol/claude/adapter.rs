@@ -75,19 +75,24 @@ impl Adapter for Claude {
     }
     fn stopped_continuity(&self) -> super::super::StoppedContinuity {
         // A failed restart may have confirmed its session on another frame.
-        // Keep the last complete overlay for a retry if only part was applied.
+        // Keep the last complete overlay for a retry if only part was applied,
+        // with the mode the person chose since, if Claude took one.
         let settings = if self.ready {
-            &self.settings
+            self.settings.clone()
         } else {
             let Some(prepared) = self.prepared_identity.as_ref() else {
                 return super::super::StoppedContinuity::None;
             };
-            &prepared.settings
+            let mut settings = prepared.settings.clone();
+            if let Some(mode) = &self.settings.permission_mode {
+                settings.permission_mode = Some(mode.clone());
+            }
+            settings
         };
         if settings.is_empty() {
             super::super::StoppedContinuity::None
         } else {
-            super::super::StoppedContinuity::Claude(settings.clone())
+            super::super::StoppedContinuity::Claude(settings)
         }
     }
     fn outcome_pending(&self) -> bool {
@@ -132,6 +137,11 @@ impl Adapter for Claude {
     }
     fn expire_outcome(&mut self, now: Instant) -> Option<Step> {
         if let Some(step) = self.expire_stranded_agent(now) {
+            return Some(step);
+        }
+        if self.bypass_awaited && self.change_given_up_at().is_some_and(|at| at <= now) {
+            let mut step = Step::default();
+            self.retire_permission_requests(&mut step);
             return Some(step);
         }
         if self.background_reported.is_some_and(|at| at <= now) {
@@ -735,9 +745,11 @@ impl Adapter for Claude {
                 if mode == BYPASS {
                     // Marked as the person's own choice, the one thing that
                     // may restart the process.
-                    return self.control(json!({
+                    let mut step = self.control(json!({
                         "subtype":"set_permission_mode", "mode":mode, (restart::CHOSEN):true,
-                    }));
+                    }))?;
+                    self.mode_chosen(&mode, &mut step);
+                    return Ok(step);
                 }
                 let mut step =
                     self.control(json!({"subtype":"set_permission_mode", "mode":mode}))?;
@@ -770,6 +782,12 @@ impl Adapter for Claude {
                 Ok(step)
             }
             Command::UpdatePermissionSettings { update } => {
+                const UNREPORTED: &str = "Claude hasn't reported its permission settings yet";
+                if !self.ready {
+                    // What a process that starts is still to be given would
+                    // replace the change.
+                    return Err(UNREPORTED.into());
+                }
                 let mut step = Step::default();
                 let asking = self.asking_permissions(&mut step);
                 let mut pending = self
@@ -786,6 +804,9 @@ impl Adapter for Claude {
                             && read.get("_cagents_deferred_update").is_none() =>
                     {
                         read["_cagents_deferred_update"] = json!(update);
+                        // The change gets its own time, not what is left of
+                        // the read's.
+                        self.permissions_asked = Some(Instant::now());
                         Ok(step)
                     }
                     Some(_) if asking => Err(
@@ -795,7 +816,7 @@ impl Adapter for Claude {
                         let settings = self
                             .permissions
                             .as_ref()
-                            .ok_or("Claude hasn't reported its permission settings yet")?
+                            .ok_or(UNREPORTED)?
                             .update(&update)?;
                         let change = self.ask_permissions(json!({"subtype":"apply_flag_settings", "settings":settings, "_cagents_permissions":true, "_cagents_permission_update":update}))?;
                         step.writes.extend(change.writes);

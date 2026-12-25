@@ -685,6 +685,13 @@ pub(super) fn permission_control(request: &Value) -> bool {
         || request["_cagents_permissions"].as_bool() == Some(true)
 }
 
+/// Whether `request` carries a change to the permission settings that is
+/// still to be confirmed.
+pub(super) fn permission_change(request: &Value) -> bool {
+    request.get("_cagents_permission_update").is_some()
+        || request.get("_cagents_deferred_update").is_some()
+}
+
 pub(super) fn interrupt_generation(request: &Value) -> Option<u64> {
     if request["subtype"] == "interrupt" {
         request["_cagents_turn"].as_u64()

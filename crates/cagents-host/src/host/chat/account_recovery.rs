@@ -209,10 +209,20 @@ impl MovingChat {
                 }
             })? {
             IdleCloseOutcome::Granted => {}
-            // Unready is still reporting, which changes what it shows.
-            IdleCloseOutcome::Changed | IdleCloseOutcome::Unready => {
-                return Err(outdated().not_admitted());
+            // A mode the person chose can wait long for its moment, so they
+            // hear what for rather than to look again.
+            IdleCloseOutcome::Changed => {
+                let refusal = self
+                    .original
+                    .handle
+                    .mode_wait()
+                    .map_or_else(outdated, |wait| {
+                        retryable_unavailable(format!("{wait} to switch accounts."))
+                    });
+                return Err(refusal.not_admitted());
             }
+            // Unready is still reporting, which changes what it shows.
+            IdleCloseOutcome::Unready => return Err(outdated().not_admitted()),
         }
         // Input waiting for the original learns that it is gone, rather than
         // waiting for its successor.

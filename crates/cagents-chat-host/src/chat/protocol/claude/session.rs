@@ -95,8 +95,8 @@ impl Claude {
     /// Claude. One unanswered past [`PERMISSION_READ_GRACE`] is retired, so a
     /// lost reply cannot hold the settings back for good; should it come
     /// after all, its request is no longer known and it is passed over.
-    /// A change the retired request carried is reported as unconfirmed in
-    /// `step`, rather than dropped unsaid.
+    /// A change goes on waiting while Claude has yet to answer for
+    /// [`BYPASS`], which must not be entered without it.
     pub(super) fn asking_permissions(&mut self, step: &mut Step) -> bool {
         if !self.controls.values().any(permission_control) {
             return false;
@@ -104,25 +104,29 @@ impl Claude {
         if self
             .permissions_asked
             .is_some_and(|at| at.elapsed() < PERMISSION_READ_GRACE)
+            || (self.bypass_asked() && self.controls.values().any(permission_change))
         {
             return true;
         }
-        let mut changed = false;
-        self.controls.retain(|_, request| {
-            let retired = permission_control(request);
-            changed |= retired
-                && (request.get("_cagents_permission_update").is_some()
-                    || request.get("_cagents_deferred_update").is_some());
-            !retired
-        });
+        self.retire_permission_requests(step);
+        false
+    }
+
+    /// Gives up on the answer to a permission settings read or change. A
+    /// change it carried is reported as unconfirmed in `step`, rather than
+    /// dropped unsaid.
+    pub(super) fn retire_permission_requests(&mut self, step: &mut Step) {
+        let changed = self.controls.values().any(permission_change);
+        self.controls
+            .retain(|_, request| !permission_control(request));
+        self.permissions_asked = None;
         if changed {
             step.events.push(Event::Error {
                 message: "Claude didn't confirm the permission settings change; the panel shows the settings it reports now".into(),
                 fatal: false,
             });
+            self.withdraw_unconfirmed(step);
         }
-        self.permissions_asked = None;
-        false
     }
 
     pub(super) fn ask_permissions(&mut self, request: Value) -> Result<Step, String> {
@@ -132,6 +136,11 @@ impl Claude {
     }
 
     pub(super) fn restore_next_setting(&mut self, step: &mut Step) -> Result<(), String> {
+        if self.restore_settings.is_empty() && self.chosen_mode_asked() {
+            // Nothing is sent before Claude answers for the mode it is to run
+            // in; see [`Self::chosen_mode_answered`].
+            return Ok(());
+        }
         if let Some(mut request) = self.restore_settings.pop_front() {
             request["_cagents_restore_setting"] = json!(true);
             step.writes.extend(self.control(request)?.writes);

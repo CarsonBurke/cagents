@@ -1380,6 +1380,11 @@ impl Actor {
                     let _ = reply.send(Ok(()));
                     continue;
                 }
+                ActorCommand::ModeWait(wait) => {
+                    let _ = wait.send(self.adapter.mode_wait());
+                    let _ = reply.send(Ok(()));
+                    continue;
+                }
             };
             if matches!(
                 command,
@@ -1729,12 +1734,10 @@ impl Actor {
             IdleClose::AccountSwitch(_) | IdleClose::Default
         ) && self.adapter.mode_pending()
         {
-            match self.adapter.mode_wait() {
-                Some(wait) => decline(format!("{wait}{IDLE_CLOSE_HELD}")),
-                // The conversation goes on in the mode it shows. The answer
-                // changes that, and the switch can be asked for from there.
-                None => Ok(IdleCloseOutcome::Changed),
-            }
+            // The conversation goes on in the mode it shows. The answer changes
+            // that, and the switch can be asked for from there. Whoever tells
+            // a person of this asks [`Handle::mode_wait`] what it waits for.
+            Ok(IdleCloseOutcome::Changed)
         } else if state.generation == request.generation
             && retirement
             && self.native_holder.is_some()

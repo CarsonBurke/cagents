@@ -12799,16 +12799,11 @@ fn an_account_switch_waits_for_the_permission_mode_just_chosen() {
             // What a retained chat's helper runs when the switch spares nothing.
             handle.try_close_if_idle(generation),
         ] {
-            match wait {
-                None => assert_eq!(answer.unwrap(), IdleCloseOutcome::Changed),
-                // That can last, so the person hears what it waits for.
-                Some(wait) => {
-                    let refusal = answer.unwrap_err();
-                    assert_eq!(refusal, format!("{wait} to let it close."));
-                    assert!(idle_close_left_open(&refusal));
-                }
-            }
+            // Busy, to an automation that lets go of its chat, rather than a
+            // failure, however long the wait is.
+            assert_eq!(answer.unwrap(), IdleCloseOutcome::Changed);
         }
+        assert_eq!(handle.mode_wait().unwrap().as_deref(), wait);
         assert!(!handle.is_completed());
         handle.close().unwrap();
     }

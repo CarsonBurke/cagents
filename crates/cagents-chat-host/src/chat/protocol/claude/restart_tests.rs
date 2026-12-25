@@ -463,7 +463,17 @@ fn a_task_that_only_watches_does_not_hold_the_switch() {
     let ended = end_turn(&mut adapter);
     assert!(notices(&ended).is_empty(), "{:?}", ended.events);
     assert!(adapter.mode_wait().is_none());
-    restarted(&mut adapter);
+    // It ends with the process, which the person hears as nobody asked them.
+    let restart = restarted(&mut adapter);
+    assert_eq!(
+        notices(&restart.initial),
+        ["The switch to YOLO ended something Claude was watching"]
+    );
+    assert!(
+        notice_bodies(&restart.initial.events)[0].contains("Ask Claude to watch it again"),
+        "{:?}",
+        restart.initial.events
+    );
 
     // Nor does it once the work beside it has ended.
     let mut adapter = asking();
@@ -523,6 +533,191 @@ fn approving_a_plan_in_an_asking_mode_withdraws_the_switch() {
         end_turn(&mut adapter);
         assert!(adapter.take_restart().is_none(), "{approval}");
     }
+}
+
+/// So does keeping it in planning, which says Claude stays in that mode.
+#[test]
+fn keeping_a_plan_in_planning_withdraws_the_switch() {
+    let mut adapter = asking();
+    let first = queue(&mut adapter, "first", PromptMode::Queue, true);
+    choose_bypass(&mut adapter);
+    cancelled(&mut adapter, &first);
+    adapter
+        .receive(
+            json!({"type":"control_request","request_id":"plan","request":{
+            "subtype":"can_use_tool","tool_name":"ExitPlanMode","tool_use_id":"plan-call",
+            "requires_user_interaction":true,"input":{"plan":"Plan"}}}),
+        )
+        .unwrap();
+    let kept = adapter
+        .answer("plan".into(), chat::DENY.into(), vec![])
+        .unwrap();
+    assert!(!adapter.mode_pending());
+    assert!(modes(&kept).is_empty(), "{:?}", kept.events);
+    assert!(
+        written(&kept).contains(&"first"),
+        "the queue waits for the new process no more"
+    );
+    end_turn(&mut adapter);
+    assert!(adapter.take_restart().is_none());
+}
+
+/// The bypass a new process is still to be asked for must not go out after a
+/// mode the person chose meanwhile, nor what they queued before Claude has
+/// answered for that mode.
+#[test]
+fn a_mode_chosen_while_the_new_process_starts_is_the_one_it_runs_in() {
+    let starting = || {
+        let mut adapter = asking();
+        adapter.settings.model = Some("opus".into());
+        let first = queue(&mut adapter, "first", PromptMode::Queue, true);
+        choose_bypass(&mut adapter);
+        cancelled(&mut adapter, &first);
+        end_turn(&mut adapter);
+        restarted(&mut adapter)
+    };
+    let launched = json!({"claude_code_version":"2.1.325","current_permission_mode":BYPASS});
+    // Before the process has answered at all, or between two settings.
+    for early in [true, false] {
+        for refused in [false, true] {
+            let mut restart = starting();
+            let start = restart.initial.writes[0].clone();
+            let adapter = restart.adapter.as_mut();
+            let chosen = early.then(|| choose(adapter, "auto"));
+            let started = answer(adapter, &start, launched.clone());
+            assert_eq!(written(&started), ["set_model"]);
+            let chosen = chosen.unwrap_or_else(|| choose(adapter, "auto")).writes[0].clone();
+            assert_eq!(chosen["request"]["mode"], "auto");
+            let model = answer(adapter, &started.writes[0], json!({}));
+            assert!(model.writes.is_empty(), "{early}: {:?}", model.writes);
+            assert!(adapter.initialization_pending());
+
+            let answered = if refused {
+                let refused = refuse(adapter, &chosen, "auto_unavailable", "Not on this plan");
+                assert_eq!(errors(&refused).len(), 1);
+                assert_eq!(written(&refused), ["set_permission_mode"]);
+                assert_eq!(
+                    refused.writes[0]["request"]["mode"], "manual",
+                    "rather than the one the process was launched in"
+                );
+                assert!(adapter.initialization_pending());
+                answer(adapter, &refused.writes[0], json!({}))
+            } else {
+                answer(adapter, &chosen, json!({}))
+            };
+            let mode = if refused { "manual" } else { "auto" };
+            assert_eq!(modes(&answered), [mode]);
+            assert_eq!(written(&answered), ["first"]);
+            assert!(!adapter.initialization_pending());
+            assert_eq!(reopens_in(adapter).as_deref(), Some(mode));
+        }
+    }
+
+    // One already on its way is followed by the person's, also when Claude
+    // Code refuses it.
+    for refused in [false, true] {
+        let mut restart = starting();
+        let start = restart.initial.writes[0].clone();
+        let adapter = restart.adapter.as_mut();
+        let started = answer(adapter, &start, launched.clone());
+        let bypass = answer(adapter, &started.writes[0], json!({}));
+        assert_eq!(bypass.writes[0]["request"]["mode"], BYPASS);
+        let plan = choose(adapter, "plan");
+        let answered = if refused {
+            refuse(adapter, &bypass.writes[0], "bypass_disabled", "Disabled")
+        } else {
+            answer(adapter, &bypass.writes[0], json!({}))
+        };
+        assert!(answered.writes.is_empty(), "{:?}", answered.writes);
+        assert!(adapter.initialization_pending());
+        let taken = answer(adapter, &plan.writes[0], json!({}));
+        assert_eq!(modes(&taken), ["plan"]);
+        assert_eq!(written(&taken), ["first"]);
+    }
+}
+
+fn deny_rule() -> Command {
+    Command::UpdatePermissionSettings {
+        update: chat::PermissionSettingsUpdate::AddRule {
+            behavior: chat::PermissionBehavior::Deny,
+            rule: "Read(.env)".into(),
+        },
+    }
+}
+
+fn reported_settings() -> super::super::claude_permissions::Snapshot {
+    super::super::claude_permissions::Snapshot::parse(&json!({"effective":{},"sources":[]}))
+        .unwrap()
+}
+
+/// The settings the new process is still to be given would replace the rule.
+#[test]
+fn a_rule_cannot_be_changed_while_the_new_process_starts() {
+    let mut adapter = at_rest();
+    adapter.permissions = Some(reported_settings());
+    choose_bypass(&mut adapter);
+    let mut restart = restarted(&mut adapter);
+    assert_eq!(
+        restart.adapter.command(deny_rule()).unwrap_err(),
+        "Claude hasn't reported its permission settings yet"
+    );
+    // Nor is it attached to a read made meanwhile.
+    restart
+        .adapter
+        .command(Command::RefreshPermissions)
+        .unwrap();
+    assert!(restart.adapter.command(deny_rule()).is_err());
+    open(&mut restart);
+    restart.adapter.command(deny_rule()).unwrap();
+}
+
+/// The new process would run actions unasked without the rule.
+#[test]
+fn a_rule_claude_does_not_confirm_withdraws_the_switch() {
+    let withdrawn = |adapter: &mut Claude, step: &Step| {
+        assert_eq!(notices(step), ["Claude did not switch to YOLO"]);
+        assert_eq!(errors(step).len(), 1);
+        assert!(!adapter.mode_pending());
+        assert!(adapter.take_restart().is_none());
+    };
+    let past = || Some(Instant::now() - PERMISSION_READ_GRACE - Duration::from_millis(1));
+
+    // Attached to a read, it gets its own time.
+    let mut adapter = at_rest();
+    adapter.command(Command::RefreshPermissions).unwrap();
+    let read = Instant::now() - PERMISSION_READ_GRACE / 2;
+    adapter.permissions_asked = Some(read);
+    assert!(adapter.command(deny_rule()).unwrap().writes.is_empty());
+    assert!(adapter.permissions_asked.unwrap() > read);
+    choose_bypass(&mut adapter);
+    assert!(adapter.take_restart().is_none());
+    adapter.permissions_asked = past();
+    assert!(
+        adapter.take_restart().is_none(),
+        "its time is over, but nobody has been told"
+    );
+    let now = Instant::now();
+    assert!(adapter.outcome_deadline().unwrap() <= now);
+    let step = adapter.expire_outcome(now).unwrap();
+    withdrawn(&mut adapter, &step);
+    assert!(adapter.expire_outcome(now).is_none());
+
+    // Looking at the settings again gives up on it as well.
+    let mut adapter = at_rest();
+    adapter.permissions = Some(reported_settings());
+    adapter.command(deny_rule()).unwrap();
+    choose_bypass(&mut adapter);
+    adapter.permissions_asked = past();
+    let step = adapter.command(Command::RefreshPermissions).unwrap();
+    withdrawn(&mut adapter, &step);
+
+    // A refusal leaves the process without the rule too.
+    let mut adapter = at_rest();
+    adapter.permissions = Some(reported_settings());
+    let change = adapter.command(deny_rule()).unwrap();
+    choose_bypass(&mut adapter);
+    let step = refuse(&mut adapter, &change.writes[0], "policy", "Not allowed");
+    withdrawn(&mut adapter, &step);
 }
 
 /// An answer that never comes holds the switch no longer than the next
@@ -620,13 +815,17 @@ fn a_restart_says_once_what_ended_with_the_process() {
         now,
         None,
     );
+    background(
+        &mut adapter,
+        json!([{"task_id":"m1","task_type":"local_bash","description":"Watch","ambient":true}]),
+    );
     choose_bypass(&mut adapter);
     end_turn(&mut adapter);
     let mut restart = restarted(&mut adapter);
     assert_eq!(
         notices(&restart.initial),
         [
-            "The switch to YOLO ended 2 scheduled prompts, what you allowed for the session and folders added with /add-dir"
+            "The switch to YOLO ended something Claude was watching, 2 scheduled prompts, what you allowed for the session and folders added with /add-dir"
         ]
     );
     let body = notice_bodies(&restart.initial.events)[0];

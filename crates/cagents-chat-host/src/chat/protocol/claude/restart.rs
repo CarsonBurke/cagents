@@ -109,13 +109,56 @@ impl Claude {
     }
 
     /// The person named `mode`, in the picker or in approving a plan. One this
-    /// process takes answers for an earlier choice of [`BYPASS`]. Whatever
-    /// lets them name a mode comes here.
+    /// process takes answers for an earlier choice of [`BYPASS`], and any for
+    /// the mode a process that starts was still to be asked for, which would
+    /// win by going out later. Whatever lets them name a mode comes here.
     pub(super) fn mode_chosen(&mut self, mode: &str, step: &mut Step) {
+        self.restore_settings
+            .retain(|request| request["subtype"] != "set_permission_mode");
         if mode != BYPASS {
-            self.withdraw_restart(step);
-            self.settle_restart_wait(step);
+            self.stay_in_mode(step);
         }
+    }
+
+    /// The person answered for [`BYPASS`], chosen before, by staying in the
+    /// mode shown or naming one this process takes.
+    pub(super) fn stay_in_mode(&mut self, step: &mut Step) {
+        self.withdraw_restart(step);
+        self.settle_restart_wait(step);
+    }
+
+    /// Whether Claude has yet to answer for a mode the person chose, rather
+    /// than one asked for again as the process starts.
+    pub(super) fn chosen_mode_asked(&self) -> bool {
+        self.controls.values().any(|request| {
+            request["subtype"] == "set_permission_mode"
+                && request["_cagents_restore_setting"] != true
+        })
+    }
+
+    /// Claude answered for a mode the person chose. A process that starts
+    /// takes messages only once it has, so none runs in the mode it was
+    /// launched in; one that refuses is asked for the mode the conversation
+    /// was in.
+    pub(super) fn chosen_mode_answered(
+        &mut self,
+        refused: bool,
+        step: &mut Step,
+    ) -> Result<(), String> {
+        if self.ready {
+            return Ok(());
+        }
+        if refused {
+            self.restore_previous_mode();
+        }
+        let starting = self.controls.values().any(|request| {
+            request["subtype"] == "initialize" || request["_cagents_restore_setting"] == true
+        });
+        if starting {
+            // Its answer goes on from here.
+            return Ok(());
+        }
+        self.restore_next_setting(step)
     }
 
     fn withdraw_restart(&mut self, step: &mut Step) {
@@ -298,11 +341,50 @@ impl Claude {
         }
     }
 
-    /// When a restart may go ahead without another frame: once
-    /// [`BACKGROUND_REPORT_GRACE`] is over, or an answer is given up on.
+    /// Whether Claude has yet to answer for the person's choice of [`BYPASS`].
+    pub(super) fn bypass_asked(&self) -> bool {
+        self.controls
+            .values()
+            .any(|request| request[CHOSEN] == true)
+    }
+
+    /// Takes the switch back over a permission settings change that failed or
+    /// went unanswered: the new process is given only what Claude confirmed,
+    /// so it would run actions unasked without, say, a rule that denies some.
+    pub(super) fn withdraw_unconfirmed(&mut self, step: &mut Step) {
+        if !self.bypass_awaited {
+            return;
+        }
+        let label = mode_label();
+        step.events.push(Event::Item(notice_item(
+            format!("restart-withdrawn:{}", uuid::Uuid::new_v4()),
+            &format!("Claude did not switch to {label}"),
+            format!("You changed the permission settings, and Claude did not confirm it. The new process this mode needs would have started without that change.\n\nThe conversation goes on in the mode it shows. Check the permission settings, then choose {label} again."),
+        )));
+        self.stay_in_mode(step);
+    }
+
+    /// When the switch is taken back for a permission settings change Claude
+    /// hasn't confirmed.
+    pub(super) fn change_given_up_at(&self) -> Option<Instant> {
+        self.controls
+            .values()
+            .any(permission_change)
+            .then_some(self.permissions_asked)
+            .flatten()
+            .map(|at| at + PERMISSION_READ_GRACE)
+    }
+
+    /// When a restart may go ahead without another frame, once
+    /// [`BACKGROUND_REPORT_GRACE`] is over or an answer is given up on, or is
+    /// taken back; see [`Self::change_given_up_at`].
     pub(super) fn restart_deadline(&self) -> Option<Instant> {
-        if !self.bypass_awaited || self.activity.is_busy() {
+        if !self.bypass_awaited {
             return None;
+        }
+        let change = self.change_given_up_at();
+        if self.activity.is_busy() {
+            return change;
         }
         let now = Instant::now();
         self.controls
@@ -310,14 +392,17 @@ impl Claude {
             .filter_map(|request| self.given_up_at(request))
             .filter(|at| *at > now)
             .chain(self.background_reported)
+            .chain(change)
             .min()
     }
 
     /// When the answer to `request`, which only asks, no longer counts, as
     /// the next such request would find. `None` for one that counts until it
-    /// comes.
+    /// comes, as a change does.
     fn given_up_at(&self, request: &Value) -> Option<Instant> {
-        if permission_control(request) {
+        if permission_change(request) {
+            None
+        } else if permission_control(request) {
             self.permissions_asked.map(|at| at + PERMISSION_READ_GRACE)
         } else if request.get(login::CHECKS).is_some() {
             self.login.check_given_up_at()
@@ -374,9 +459,7 @@ impl Claude {
     /// mode shown, and the one it would reopen in, stay as they were until
     /// that process confirms the new one.
     pub(super) fn restarted(&mut self) -> Result<super::super::ProviderRestart, String> {
-        // A settings change nobody confirmed says so before it goes.
         let mut left = Step::default();
-        self.asking_permissions(&mut left);
         self.controls.clear();
         // Nothing fallible follows it.
         let mut initial = self.handshake()?;
@@ -450,6 +533,16 @@ impl Claude {
         };
         let mut lost = Vec::new();
         let mut body = Vec::new();
+        // The switch doesn't wait for what only watches; see
+        // [`Self::restart_holders`].
+        if self
+            .background_level
+            .as_ref()
+            .is_some_and(|all| all.len() > self.level_activity.len())
+        {
+            lost.push("something Claude was watching".to_owned());
+            body.push("Ask Claude to watch it again if you still want that.".to_owned());
+        }
         if !prompts.is_empty() {
             lost.push(match prompts.len() {
                 1 => "a scheduled prompt".to_owned(),
@@ -682,6 +775,16 @@ impl Claude {
             &format!("Claude could not switch to {label}"),
             format!("Claude Code said: {error}\n\nThe conversation goes on in the mode it shows."),
         )));
+        self.restore_previous_mode();
+    }
+
+    /// Asks a process that starts for the mode the conversation was in,
+    /// unless the person has chosen one since: that one stands, taken or
+    /// still to be answered.
+    fn restore_previous_mode(&mut self) {
+        if self.settings.permission_mode.is_some() || self.chosen_mode_asked() {
+            return;
+        }
         let previous = self
             .prepared_identity
             .as_ref()

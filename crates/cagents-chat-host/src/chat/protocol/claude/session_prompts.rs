@@ -572,6 +572,9 @@ impl Claude {
             if let Some(mode) = approved {
                 self.permission_mode(&mode, true, &mut step);
                 self.mode_chosen(&mode, &mut step);
+            } else {
+                // Whoever keeps planning stays in plan mode.
+                self.stay_in_mode(&mut step);
             }
             self.retire(id, &mut step);
             return Ok(step);

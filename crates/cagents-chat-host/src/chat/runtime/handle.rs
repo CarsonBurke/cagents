@@ -682,6 +682,17 @@ impl Handle {
             Owner::Remote(remote) => remote.call("readiness", serde_json::Value::Null),
         }
     }
+    /// What a permission mode the person chose waits for, and what they can
+    /// do about it, where that can take long: it keeps the conversation from
+    /// closing, which a close only reports as [`IdleCloseOutcome::Changed`].
+    /// `None` as well where that can't be learned, as from an older helper.
+    pub fn mode_wait(&self) -> Option<String> {
+        match &self.0 {
+            Owner::Local(local) => local.mode_wait(),
+            Owner::Remote(remote) => remote.call("mode_wait", serde_json::Value::Null),
+        }
+        .unwrap_or_default()
+    }
     pub fn interrupt_run(&self, run: crate::model::RunId) -> Result<(), Rejection> {
         self.interrupt_for_daemon(Some(run))
     }

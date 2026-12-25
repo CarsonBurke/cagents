@@ -786,6 +786,7 @@ impl Claude {
                         if chosen {
                             self.await_bypass(&mut step)?;
                         }
+                        self.chosen_mode_answered(true, &mut step)?;
                         return Ok(step);
                     }
                     if restoring_settings && request["mode"] == BYPASS {
@@ -841,9 +842,7 @@ impl Claude {
                         // The panel keeps the settings last reported, which
                         // the next read replaces.
                         self.permissions_asked = None;
-                        let what = if request.get("_cagents_permission_update").is_some()
-                            || request.get("_cagents_deferred_update").is_some()
-                        {
+                        let what = if permission_change(&request) {
                             "Claude couldn't change its permission settings"
                         } else {
                             "Claude couldn't report its permission settings"
@@ -852,6 +851,9 @@ impl Claude {
                             message: format!("{what}: {}", string(response, "error")),
                             fatal: false,
                         });
+                        if permission_change(&request) {
+                            self.withdraw_unconfirmed(&mut step);
+                        }
                     } else if request["_cagents_automatic"] != true {
                         let what = if request["send_now"] == true {
                             "send now"
@@ -862,6 +864,9 @@ impl Claude {
                             message: format!("Claude {what}: {}", string(response, "error")),
                             fatal: string(&request, "subtype") == "initialize",
                         });
+                    }
+                    if string(&request, "subtype") == "set_permission_mode" {
+                        self.chosen_mode_answered(true, &mut step)?;
                     }
                 } else if string(response, "subtype") != "success" {
                     return Err("Unsupported Claude control response subtype".into());
@@ -942,6 +947,7 @@ impl Claude {
                                                 message,
                                                 fatal: false,
                                             });
+                                            self.withdraw_unconfirmed(&mut step);
                                         } else {
                                             let (key, value) = snapshot.flag_setting(&update);
                                             self.settings.flags.insert(key.into(), value);
@@ -966,10 +972,13 @@ impl Claude {
                                             let next = self.ask_permissions(json!({"subtype":"apply_flag_settings", "settings":settings, "_cagents_permissions":true, "_cagents_permission_update":update}))?;
                                             step.writes.extend(next.writes);
                                         }
-                                        Some(Err(message)) => step.events.push(Event::Error {
-                                            message,
-                                            fatal: false,
-                                        }),
+                                        Some(Err(message)) => {
+                                            step.events.push(Event::Error {
+                                                message,
+                                                fatal: false,
+                                            });
+                                            self.withdraw_unconfirmed(&mut step);
+                                        }
                                         None => {}
                                     }
                                 }
@@ -978,18 +987,18 @@ impl Claude {
                                     // example from a background settings-watcher refresh)
                                     // must not fatally tear down the live conversation.
                                     self.permissions_asked = None;
-                                    let what =
-                                        if request.get("_cagents_permission_update").is_some()
-                                            || request.get("_cagents_deferred_update").is_some()
-                                        {
-                                            "Claude couldn't change its permission settings"
-                                        } else {
-                                            "Claude couldn't report its permission settings"
-                                        };
+                                    let what = if permission_change(&request) {
+                                        "Claude couldn't change its permission settings"
+                                    } else {
+                                        "Claude couldn't report its permission settings"
+                                    };
                                     step.events.push(Event::Error {
                                         message: format!("{what}: {error}"),
                                         fatal: false,
                                     });
+                                    if permission_change(&request) {
+                                        self.withdraw_unconfirmed(&mut step);
+                                    }
                                 }
                             }
                         }
@@ -1034,6 +1043,7 @@ impl Claude {
                                 let event =
                                     self.progress(format!("Claude permission mode: {mode}"));
                                 step.events.push(event);
+                                self.chosen_mode_answered(false, &mut step)?;
                             }
                         }
                         "interrupt" if request["send_now"] == true => {

@@ -305,6 +305,11 @@ while IFS= read -r frame; do
         *'"subtype":"set_permission_mode"'*)
           mode=${frame#*'"mode":"'}
           printf '%s\n' "${mode%%'"'*}" >> "$HOME/../permission-modes"
+          # A process takes this mode only when launched for it.
+          if [ "${mode%%'"'*}" = bypassPermissions ] && [ -e "$HOME/../refuse-unlaunched-bypass" ]; then
+            printf '{"type":"control_response","response":{"subtype":"error","request_id":"%s","error":"not launched for it","error_code":"bypass_not_launched"}}\n' "$id"
+            continue
+          fi
           ;;
         # Report the context usage a test supplies.
         *'"subtype":"get_context_usage"'*)
@@ -526,6 +531,10 @@ while IFS= read -r frame; do
       case "$frame" in
         *START_DETACHED_WORK*)
           /usr/bin/setsid /bin/sh -c 'printf "%s\n" "$$" > "$1"; exec sleep 30' fixture "$HOME/../detached-pid" </dev/null >/dev/null 2>&1 &
+          ;;
+        # A command goes on in the background once the turn is over.
+        *LEAVE_DEV_SERVER*)
+          printf '{"type":"system","subtype":"background_tasks_changed","uuid":"dev-server","tasks":[{"task_id":"dev-server","task_type":"local_bash","description":"Dev server"}]}\n'
           ;;
         *BACKGROUND_PERMISSION*)
           # A background subagent asks, then the main turn ends without it.

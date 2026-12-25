@@ -1836,7 +1836,10 @@ fn legacy_initialize_retries_optional_suggestions_once_without_weakening_other_o
 /// the settings as they are, so the new read is not sent, and not refused.
 #[test]
 fn reading_permission_settings_again_while_a_read_or_change_is_unanswered_adds_nothing() {
-    let mut adapter = Claude::default();
+    let mut adapter = Claude {
+        ready: true,
+        ..Claude::default()
+    };
     let read = adapter.command(Command::RefreshPermissions).unwrap();
     assert_eq!(read.writes[0]["request"]["subtype"], "get_settings");
     let again = adapter.command(Command::RefreshPermissions).unwrap();
@@ -1883,7 +1886,10 @@ fn reading_permission_settings_again_while_a_read_or_change_is_unanswered_adds_n
 /// reply, should it come after all, changes nothing.
 #[test]
 fn an_unanswered_permission_settings_read_is_retired_after_its_grace() {
-    let mut adapter = Claude::default();
+    let mut adapter = Claude {
+        ready: true,
+        ..Claude::default()
+    };
     let lost = adapter.command(Command::RefreshPermissions).unwrap();
     adapter.permissions_asked =
         Some(Instant::now() - PERMISSION_READ_GRACE - Duration::from_millis(1));
@@ -1923,7 +1929,10 @@ fn an_unanswered_permission_settings_read_is_retired_after_its_grace() {
 /// for the panel and the next change, without holding later reads back.
 #[test]
 fn a_failed_permission_settings_read_keeps_the_last_reported_settings() {
-    let mut adapter = Claude::default();
+    let mut adapter = Claude {
+        ready: true,
+        ..Claude::default()
+    };
     let first = adapter.command(Command::RefreshPermissions).unwrap();
     adapter
         .receive(json!({"type":"control_response","response":{
@@ -1990,6 +1999,7 @@ fn a_malformed_permission_settings_read_is_non_fatal_and_keeps_the_last_reported
 #[test]
 fn permission_settings_changes_wait_for_provider_confirmation_and_preserve_reasoning() {
     let mut adapter = Claude {
+        ready: true,
         reasoning: Some("high".into()),
         ..Claude::default()
     };
@@ -2058,6 +2068,7 @@ fn permission_settings_changes_wait_for_provider_confirmation_and_preserve_reaso
 #[test]
 fn rejected_permission_settings_update_keeps_last_provider_confirmed_metadata() {
     let mut adapter = Claude {
+        ready: true,
         permissions: Some(
             super::super::claude_permissions::Snapshot::parse(
                 &json!({"effective":{},"sources":[]}),
@@ -2118,6 +2129,7 @@ fn silently_ignored_permission_edits_report_actual_metadata_and_actionable_error
         };
         let returned = json!({"effective":{},"sources":sources});
         let mut adapter = Claude {
+            ready: true,
             permissions: Some(
                 super::super::claude_permissions::Snapshot::parse(&returned).unwrap(),
             ),
