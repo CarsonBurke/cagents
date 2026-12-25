@@ -119,26 +119,42 @@ fn project_argument(value: PathBuf) -> Result<PathBuf, AppError> {
 
 const MAX_DEFINITION_BYTES: u64 = 2 * 1024 * 1024;
 
+/// A definition that can't be read, and where the shape it should have is.
+fn invalid_definition(kind: &'static str, entity: &str, error: impl std::fmt::Display) -> AppError {
+    AppError::new(
+        kind,
+        format!(
+            "{error}. `{} {entity} create --help` shows a definition",
+            format::program()
+        ),
+    )
+}
+
 /// A definition, whose agents may name their provider and surface as commands
 /// take them and listings print them, such as `codex`, besides `Codex`, as a
 /// definition is saved. Those names aren't aliases on the types themselves
-/// because the daemon's protocol records the types' names.
-fn parse_definition<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> serde_json::Result<T> {
-    let mut definition: Value = serde_json::from_slice(bytes)?;
-    let mut respelled = false;
+/// because the daemon's protocol records the types' names. `complete` fills in
+/// what a new definition may leave out.
+fn parse_definition<T: serde::de::DeserializeOwned>(
+    bytes: &[u8],
+    complete: impl FnOnce(&mut Value),
+) -> serde_json::Result<T> {
+    let given: Value = serde_json::from_slice(bytes)?;
+    let mut definition = given.clone();
     if let Some(agent) = definition.get_mut("agent") {
-        respelled |= saved_names(agent);
+        saved_names(agent);
     }
     if let Some(variants) = definition.get_mut("variants").and_then(Value::as_array_mut) {
         for variant in variants {
-            respelled |= saved_names(variant);
+            saved_names(variant);
         }
     }
-    if respelled {
-        serde_json::from_value(definition)
-    } else {
+    complete(&mut definition);
+    if definition == given {
         // Names the line of a mistake.
         serde_json::from_slice(bytes)
+    } else {
+        serde_json::from_value(definition)
     }
 }
 
@@ -197,9 +213,8 @@ fn unknown_field(given: &Value, known: &Value) -> Option<(Vec<String>, Vec<Strin
     }
 }
 
-/// Spells the provider and surface of `agent` as definitions are saved, and
-/// whether that changed anything.
-fn saved_names(agent: &mut Value) -> bool {
+/// Spells the provider and surface of `agent` as definitions are saved.
+fn saved_names(agent: &mut Value) {
     use cagents::{agent::Provider, agent_execution::Surface};
     let provider = agent["provider"].as_str().and_then(|name| match name {
         "antigravity" => Some(Provider::Antigravity),
@@ -218,7 +233,6 @@ fn saved_names(agent: &mut Value) -> bool {
     if let Some(surface) = surface {
         agent["surface"] = json!(surface);
     }
-    provider.is_some() || surface.is_some()
 }
 
 /// The bytes of the definition file at `path`, or of standard input.

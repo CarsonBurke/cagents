@@ -2730,6 +2730,19 @@ fn launch_recipe_fields_identify_a_serialized_recipe() {
     assert_eq!(fields, expected.iter().collect::<Vec<_>>());
 }
 
+/// The JSON of the definition the help of `cagents COMMAND` shows.
+pub(super) fn definition_in_help(command: &[&str]) -> String {
+    use clap::Parser;
+    let arguments = ["cagents"].iter().chain(command).chain(&["--help"]);
+    let Err(help) = Cli::try_parse_from(arguments) else {
+        panic!("--help prints the help");
+    };
+    let help = help.to_string();
+    let (_, from) = help.split_once("\n{\n").expect("a definition");
+    let (fields, _) = from.split_once("\n}\n").expect("its end");
+    format!("{{\n{fields}\n}}")
+}
+
 #[test]
 fn a_definition_takes_the_names_listings_print() {
     use cagents::automations::{Definition, builtin};
@@ -2748,7 +2761,7 @@ fn a_definition_takes_the_names_listings_print() {
     written["agent"]["provider"] = json!("codex");
     written["agent"]["surface"] = json!("chat");
     let read = |written: &Value| {
-        super::parse_definition::<Definition>(&serde_json::to_vec(written).unwrap())
+        super::parse_definition::<Definition>(&serde_json::to_vec(written).unwrap(), |_| {})
     };
     assert_eq!(read(&written).unwrap(), saved);
     for name in ["agy", "antigravity", "Antigravity"] {
