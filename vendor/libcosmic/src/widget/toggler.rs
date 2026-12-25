@@ -279,8 +279,11 @@ impl<'a, Message> Widget<Message, crate::Theme, crate::Renderer> for Toggler<'a,
                     shell.request_redraw();
                 }
             }
+            // cagents: a finger's place stays the window's inside a scrollable,
+            // which moves only the cursor into its content.
             Event::Touch(touch::Event::FingerPressed { id, position }) => {
-                if state.pressed.is_none() && layout.bounds().contains(*position) {
+                let position = *position + layout.virtual_offset();
+                if state.pressed.is_none() && layout.bounds().contains(position) {
                     state.pressed = Some(Press::Touch(*id));
                     shell.capture_event();
                 }
@@ -340,7 +343,10 @@ impl<'a, Message> Widget<Message, crate::Theme, crate::Renderer> for Toggler<'a,
                 if state.pressed == Some(Press::Touch(*id)) =>
             {
                 state.pressed = None;
-                if layout.bounds().contains(*position) {
+                if layout
+                    .bounds()
+                    .contains(*position + layout.virtual_offset())
+                {
                     shell.publish((on_toggle)(!self.is_toggled));
                     state.anim.changed(self.duration);
                     state.prev_toggled = !self.is_toggled;

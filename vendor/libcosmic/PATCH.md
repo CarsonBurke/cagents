@@ -45,6 +45,16 @@ it when nothing holds it. It now forgets only a press the window took away.
 `settings_widgets::tests::a_switch_keeps_the_keyboard_while_the_window_is_away`
 in `crates/cagents-ui-kit` covers it.
 
+# A tap reaches the switch under the finger in a scrolled page
+
+A scrollable moves the cursor into its content but leaves a touch event's
+position in the window's space, and `Toggler` compared that position with its
+bounds in the content. In a page that had been scrolled, a tap flipped a switch
+further up. It now adds the layout's virtual offset to the position.
+
+`settings_widgets::tests::a_tap_in_a_scrolled_page_reaches_the_control_under_it`
+in `crates/cagents-ui-kit` covers it.
+
 # Text input cursors stop blinking
 
 `TextInput` blinks with `iced_core::text::Blink` (see `vendor/iced-core`). Ten

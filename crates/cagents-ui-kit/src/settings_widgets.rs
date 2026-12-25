@@ -651,6 +651,114 @@ mod tests {
         assert_eq!(messages, [true]);
     }
 
+    /// A finger's place is the window's however far the page is scrolled.
+    #[test]
+    fn a_tap_in_a_scrolled_page_reaches_the_control_under_it() {
+        use iced::advanced::{
+            Layout, Shell, clipboard, layout, mouse,
+            widget::{Tree, operation::scrollable},
+        };
+        use iced::{Event, Point, Rectangle, Size, Vector, touch};
+        use iced_accessibility::accesskit::Role;
+
+        const SWITCHES: [&str; 8] = [
+            "First", "Second", "Third", "Fourth", "Fifth", "Sixth", "Seventh", "Eighth",
+        ];
+        let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+        let window = Rectangle::with_size(Size::new(400.0, 200.0));
+        let mut settings: Vec<_> = SWITCHES
+            .into_iter()
+            .map(|label| toggle(label, "", false, move |_| label))
+            .collect();
+        settings.push(choice(
+            "Code colors",
+            "",
+            vec!["Match app", "Nord"],
+            Some(0),
+            |_| "chosen",
+        ));
+        let mut page: Element<'_, &'static str> = widget::scrollable(
+            group("Editor", "", settings)
+                .view("Editor", "")
+                .expect("nothing is searched for"),
+        )
+        .id(content_id())
+        .height(Length::Fill)
+        .into();
+        let mut tree = Tree::new(&page);
+        let node = page.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, window.size()),
+        );
+        let layout = Layout::new(&node);
+        page.as_widget_mut().operate(
+            &mut tree,
+            layout,
+            &renderer,
+            &mut scrollable::scroll_to(
+                content_id(),
+                scrollable::AbsoluteOffset {
+                    x: None,
+                    y: Some(10_000.0),
+                },
+            ),
+        );
+        // Where each control is shown.
+        let shown = page
+            .as_widget()
+            .a11y_nodes(layout, &tree, mouse::Cursor::Unavailable);
+        let controls: Vec<_> = shown
+            .root()
+            .iter()
+            .chain(shown.children())
+            .map(|node| node.node())
+            .filter(|node| matches!(node.role(), Role::Switch | Role::ComboBox))
+            .filter_map(|node| {
+                let bounds = node.bounds()?;
+                let at = Point::new(
+                    ((bounds.x0 + bounds.x1) / 2.0) as f32,
+                    ((bounds.y0 + bounds.y1) / 2.0) as f32,
+                );
+                window
+                    .contains(at)
+                    .then(|| (node.role(), node.label().map(str::to_owned), at))
+            })
+            .collect();
+        assert!(controls.iter().any(|(role, ..)| *role == Role::Switch));
+        assert!(controls.iter().any(|(role, ..)| *role == Role::ComboBox));
+        for (role, label, position) in controls {
+            let mut messages = Vec::new();
+            let id = touch::Finger(1);
+            for event in [
+                touch::Event::FingerPressed { id, position },
+                touch::Event::FingerLifted { id, position },
+            ] {
+                page.as_widget_mut().update(
+                    &mut tree,
+                    &Event::Touch(event),
+                    layout,
+                    mouse::Cursor::Available(position),
+                    &renderer,
+                    &mut clipboard::Null,
+                    &mut Shell::new(&mut messages),
+                    &window,
+                );
+            }
+            let opened = page
+                .as_widget_mut()
+                .overlay(&mut tree, layout, &renderer, &window, Vector::ZERO)
+                .is_some();
+            assert_eq!(opened, role == Role::ComboBox, "{label:?}");
+            let switched: Vec<_> = (role == Role::Switch)
+                .then_some(label.as_deref())
+                .flatten()
+                .into_iter()
+                .collect();
+            assert_eq!(messages, switched);
+        }
+    }
+
     #[test]
     fn combined_editor_switches_keep_familiar_search_terms() {
         let settings = editor_options(
