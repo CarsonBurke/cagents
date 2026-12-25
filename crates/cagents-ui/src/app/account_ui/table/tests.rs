@@ -718,6 +718,53 @@ fn rows_sort_by_headroom_reset_or_name_with_unknowns_last() {
 }
 
 #[test]
+fn session_out_account_keeps_its_week_bar_and_sorts_behind_usable_accounts() {
+    let mut usable = account_with(Provider::Claude, 1, Some((0.2, 500)));
+    usable
+        .usage_for_test()
+        .snapshot
+        .as_mut()
+        .unwrap()
+        .windows
+        .push(UsageWindow {
+            key: "weekly".into(),
+            kind: account::WindowKind::Weekly,
+            label: "Weekly".into(),
+            used: 0.52,
+            resets_at: Some(500_000),
+            span_secs: Some(7 * 86_400),
+            binding: false,
+        });
+    let mut session_out = account_with(Provider::Claude, 2, Some((1.0, 500)));
+    let snapshot = session_out.usage_for_test().snapshot.as_mut().unwrap();
+    snapshot.windows.push(UsageWindow {
+        key: "weekly".into(),
+        kind: account::WindowKind::Weekly,
+        label: "Weekly".into(),
+        used: 0.38,
+        resets_at: Some(500_000),
+        span_secs: Some(7 * 86_400),
+        binding: false,
+    });
+    snapshot.status = UsageStatus::Limited;
+
+    let state = State {
+        accounts: vec![session_out, usable],
+        now_ms: 1_000,
+        ..State::default()
+    };
+    // Usable account (48% week) sorts ahead of session-blocked account (62% week).
+    let sorted: Vec<u128> = rows(&state, Provider::Claude, Sort::Headroom)
+        .iter()
+        .map(|row| row.account.registry_key().unwrap().as_u128())
+        .collect();
+    assert_eq!(sorted, [1, 2]);
+    // Session-out account with 62% week left keeps its meter bars rather than
+    // collapsing into a single "Out of usage" problem banner.
+    assert!(problem(&state, &state.accounts[0], state.now_ms).is_none());
+}
+
+#[test]
 fn a_figure_that_is_not_a_number_sorts_after_those_that_are() {
     let state = State {
         accounts: vec![

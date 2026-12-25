@@ -934,16 +934,17 @@ impl Cagents {
                 .width(Length::Fill)
                 .into(),
         );
+        let mut tags: Vec<Element<'a, Message>> = Vec::new();
         if current == Some(&account.id) {
             spoken.push("this chat".to_owned());
-            line.push(one_line("This chat").into());
+            tags.push(one_line("This chat").into());
         }
         if let Some((tag, why)) = self
             .starts_new_work(provider)
             .and_then(|starts| starts.tag(&account.id))
         {
             spoken.push(tag.to_owned());
-            line.push(crate::interaction::tooltip(one_line(tag), why));
+            tags.push(crate::interaction::tooltip(one_line(tag), why));
         }
         // Why, as the pane's caption says it, so the tag does not sit
         // unexplained above a forecast that runs the account out.
@@ -952,7 +953,7 @@ impl Cagents {
             .filter(|next| next.account == account.id)
         {
             spoken.push("most to spare".to_owned());
-            line.push(crate::interaction::tooltip(
+            tags.push(crate::interaction::tooltip(
                 one_line("Most to spare"),
                 next.caption(state.forecasts.accounts.get(&account.id)),
             ));
@@ -1000,10 +1001,29 @@ impl Cagents {
             .filter(|origin| *origin != name)
         {
             if has_shorter {
-                line.push(one_line(origin).into());
+                tags.push(one_line(origin).into());
             } else {
                 under.push(one_line(origin).into());
             }
+        }
+        if !tags.is_empty() {
+            let mut separated: Vec<Element<'a, Message>> = Vec::with_capacity(tags.len() * 2 - 1);
+            for (index, tag) in tags.into_iter().enumerate() {
+                if index > 0 {
+                    separated.push(
+                        one_line("·")
+                            .class(cosmic::theme::Text::Custom(design::muted_text))
+                            .into(),
+                    );
+                }
+                separated.push(tag);
+            }
+            line.push(
+                widget::row::with_children(separated)
+                    .spacing(space::XS)
+                    .align_y(Alignment::Center)
+                    .into(),
+            );
         }
         let columns = |items: Vec<Element<'a, Message>>| {
             widget::row::with_children(items)

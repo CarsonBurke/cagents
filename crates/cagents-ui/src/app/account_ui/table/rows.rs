@@ -282,7 +282,14 @@ pub(super) fn problem(state: &State, account: &AccountState, now: Millis) -> Opt
             busy: false,
         });
     }
-    if snapshot.summary_status(now) == UsageStatus::Limited {
+    // Keep showing the week and session meters when only the shorter limit
+    // ran out while the main week still has headroom; replace the row with an
+    // out-of-usage notice only when the leading week itself is spent or the
+    // provider refused work beyond what the meters explain.
+    let summary = snapshot.summary(now);
+    if summary.standing == UsageStatus::Limited
+        && (summary.limited_beyond || summary.lead.is_none_or(|window| window.used >= 1.0))
+    {
         return Some(Problem {
             icon: Icon::UsageLimit,
             text: if account::reports_usage_limits(account.account.provider) {
