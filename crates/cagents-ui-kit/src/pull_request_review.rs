@@ -5865,6 +5865,8 @@ pub struct ScriptedApi {
     /// Each comment on a pull request itself, with the pull request's ID.
     pub comments: std::sync::Mutex<Vec<(String, String)>>,
     pub comment_outcome: std::sync::Mutex<ReviewMutationOutcome<()>>,
+    /// Each edited review comment's ID, with its new text.
+    pub updates: std::sync::Mutex<Vec<(String, String)>>,
     pub discarded: std::sync::Mutex<Vec<String>>,
     pub merge_base: std::sync::Mutex<Option<String>>,
     pub merge_base_calls: std::sync::atomic::AtomicUsize,
@@ -5888,6 +5890,7 @@ impl ScriptedApi {
             replies: Default::default(),
             comments: Default::default(),
             comment_outcome: std::sync::Mutex::new(ReviewMutationOutcome::Applied(())),
+            updates: Default::default(),
             discarded: Default::default(),
             merge_base: Default::default(),
             merge_base_calls: Default::default(),
@@ -6051,12 +6054,18 @@ impl GitHubReviewApi for ScriptedApi {
     fn update_comment(
         &self,
         _repository: &GitHubRepoKey,
-        _comment_id: &str,
-        _body: &str,
+        comment_id: &str,
+        body: &str,
         _cancellation: &CancellationToken,
     ) -> Result<ReviewMutationOutcome<crate::github::PullRequestComment>, crate::github::GitHubError>
     {
-        unreachable!()
+        self.updates
+            .lock()
+            .unwrap()
+            .push((comment_id.to_owned(), body.to_owned()));
+        Ok(ReviewMutationOutcome::Applied(serde_json::from_value(serde_json::json!({
+            "id":comment_id, "body":body, "createdAt":"2026-01-01T00:00:00Z", "url":"https://github.com/o/r/pull/1#comment"
+        })).unwrap()))
     }
 
     fn delete_comment(
