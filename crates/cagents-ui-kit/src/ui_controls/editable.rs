@@ -1846,4 +1846,288 @@ mod tests {
             assert_eq!(focused(&mut view, &mut tree), Some(expected.clone()));
         }
     }
+
+    #[test]
+    fn held_keys_replay_in_order_into_one_line_text_input() {
+        use cosmic::iced::advanced::widget::operation;
+        use cosmic::iced::keyboard::{self, Key, Location, Modifiers, key};
+        use cosmic::iced::runtime::{UserInterface, user_interface::Cache};
+        use iced_winit::input_hold::InputHoldQueue;
+
+        #[derive(Clone, Debug, PartialEq, Eq)]
+        enum Msg {
+            Input(String),
+            Submit(String),
+        }
+
+        let char_press = |ch: &str, code: key::Code| {
+            Event::Keyboard(keyboard::Event::KeyPressed {
+                key: Key::Character(ch.into()),
+                modified_key: Key::Character(ch.into()),
+                physical_key: key::Physical::Code(code),
+                location: Location::Standard,
+                modifiers: Modifiers::empty(),
+                text: Some(ch.into()),
+                repeat: false,
+            })
+        };
+        let named_press = |named: key::Named, code: key::Code| {
+            Event::Keyboard(keyboard::Event::KeyPressed {
+                key: Key::Named(named),
+                modified_key: Key::Named(named),
+                physical_key: key::Physical::Code(code),
+                location: Location::Standard,
+                modifiers: Modifiers::empty(),
+                text: None,
+                repeat: false,
+            })
+        };
+        let command_press = |ch: &str, code: key::Code| {
+            Event::Keyboard(keyboard::Event::KeyPressed {
+                key: Key::Character(ch.into()),
+                modified_key: Key::Character(ch.into()),
+                physical_key: key::Physical::Code(code),
+                location: Location::Standard,
+                modifiers: Modifiers::COMMAND,
+                text: None,
+                repeat: false,
+            })
+        };
+
+        let replay_into_field =
+            |initial: &str, batches: Vec<Vec<Event>>| -> (String, Option<String>) {
+                let mut renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+                let win = iced_winit::core::window::Id::unique();
+                let field_id = Id::new("held-replay-one-line");
+                let bounds = Size::new(400.0, 60.0);
+                let mut value = initial.to_owned();
+                let mut submitted = None;
+
+                let build = |value: &str,
+                             cache: Cache,
+                             renderer: &mut Renderer|
+                 -> UserInterface<'static, Msg, Theme, Renderer> {
+                    UserInterface::build(
+                        Element::from(
+                            TextInput::new("Field", value.to_owned())
+                                .id(field_id.clone())
+                                .on_input(Msg::Input)
+                                .on_submit(Msg::Submit),
+                        ),
+                        bounds,
+                        cache,
+                        renderer,
+                    )
+                };
+
+                let mut ui = build(&value, Cache::new(), &mut renderer);
+                ui.operate(
+                    &renderer,
+                    &mut operation::focusable::focus::<()>(field_id.clone()),
+                );
+                ui.operate(
+                    &renderer,
+                    &mut operation::text_input::move_cursor_to_end::<()>(field_id.clone()),
+                );
+
+                // While the window stands still, hold every arriving event batch.
+                let mut hold = InputHoldQueue::default();
+                let mut observed = 0_usize;
+                for batch in batches {
+                    let mut raw: Vec<_> = batch.into_iter().map(|ev| (Some(win), ev)).collect();
+                    hold.hold_from(&mut raw, |_| mouse::Cursor::Unavailable, |_| observed += 1);
+                    assert!(raw.is_empty());
+                }
+                assert!(observed > 0);
+                assert_eq!(value, initial, "model stays frozen while held");
+
+                // Release and replay one event at a time, updating the model and
+                // rebuilding the view whenever an event produces messages.
+                while let Some(held) = hold.pop_next() {
+                    let mut messages = Vec::new();
+                    let _ = ui.update(
+                        std::slice::from_ref(&held.event),
+                        held.cursor,
+                        &mut renderer,
+                        &mut clipboard::Null,
+                        &mut messages,
+                    );
+                    if !messages.is_empty() {
+                        let cache = ui.into_cache();
+                        for message in messages {
+                            match message {
+                                Msg::Input(next) => value = next,
+                                Msg::Submit(next) => submitted = Some(next),
+                            }
+                        }
+                        ui = build(&value, cache, &mut renderer);
+                    }
+                }
+                (value, submitted)
+            };
+
+        // Typing "a", "b", "c" across separate turns keeps every key in order.
+        assert_eq!(
+            replay_into_field(
+                "old",
+                vec![
+                    vec![char_press("a", key::Code::KeyA)],
+                    vec![char_press("b", key::Code::KeyB)],
+                    vec![char_press("c", key::Code::KeyC)],
+                ],
+            ),
+            ("oldabc".to_owned(), None),
+        );
+
+        // Editing keys ("a", "b", Backspace, "c") compose in order -> "oldac".
+        assert_eq!(
+            replay_into_field(
+                "old",
+                vec![
+                    vec![char_press("a", key::Code::KeyA)],
+                    vec![char_press("b", key::Code::KeyB)],
+                    vec![named_press(key::Named::Backspace, key::Code::Backspace)],
+                    vec![char_press("c", key::Code::KeyC)],
+                ],
+            ),
+            ("oldac".to_owned(), None),
+        );
+
+        // Typing "a", "b", "c" then pressing Enter submits the full "oldabc".
+        assert_eq!(
+            replay_into_field(
+                "old",
+                vec![
+                    vec![char_press("a", key::Code::KeyA)],
+                    vec![char_press("b", key::Code::KeyB)],
+                    vec![char_press("c", key::Code::KeyC)],
+                    vec![named_press(key::Named::Enter, key::Code::Enter)],
+                ],
+            ),
+            ("oldabc".to_owned(), Some("oldabc".to_owned())),
+        );
+
+        // Select-all then typing replaces the old text cleanly.
+        assert_eq!(
+            replay_into_field(
+                "old",
+                vec![
+                    vec![
+                        Event::Keyboard(keyboard::Event::ModifiersChanged(Modifiers::COMMAND)),
+                        command_press("a", key::Code::KeyA),
+                    ],
+                    vec![
+                        Event::Keyboard(keyboard::Event::ModifiersChanged(Modifiers::empty())),
+                        char_press("x", key::Code::KeyX),
+                    ],
+                    vec![char_press("y", key::Code::KeyY)],
+                ],
+            ),
+            ("xy".to_owned(), None),
+        );
+    }
+
+    #[test]
+    fn held_keys_replay_in_order_into_iced_text_input() {
+        use cosmic::iced::advanced::widget::operation;
+        use cosmic::iced::keyboard::{self, Key, Location, Modifiers, key};
+        use cosmic::iced::runtime::{UserInterface, user_interface::Cache};
+        use iced_winit::input_hold::InputHoldQueue;
+
+        #[derive(Clone, Debug, PartialEq, Eq)]
+        enum Msg {
+            Input(String),
+            Submit,
+        }
+
+        let char_press = |ch: &str, code: key::Code| {
+            Event::Keyboard(keyboard::Event::KeyPressed {
+                key: Key::Character(ch.into()),
+                modified_key: Key::Character(ch.into()),
+                physical_key: key::Physical::Code(code),
+                location: Location::Standard,
+                modifiers: Modifiers::empty(),
+                text: Some(ch.into()),
+                repeat: false,
+            })
+        };
+        let enter_press = Event::Keyboard(keyboard::Event::KeyPressed {
+            key: Key::Named(key::Named::Enter),
+            modified_key: Key::Named(key::Named::Enter),
+            physical_key: key::Physical::Code(key::Code::Enter),
+            location: Location::Standard,
+            modifiers: Modifiers::empty(),
+            text: None,
+            repeat: false,
+        });
+
+        let mut renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+        let win = iced_winit::core::window::Id::unique();
+        let field_id = Id::new("held-replay-iced-text-input");
+        let bounds = Size::new(400.0, 60.0);
+        let mut value = "old".to_owned();
+        let mut submitted = None;
+
+        let build = |value: &str,
+                     cache: Cache,
+                     renderer: &mut Renderer|
+         -> UserInterface<'static, Msg, Theme, Renderer> {
+            UserInterface::build(
+                Element::from(
+                    cosmic::iced::widget::text_input::<Msg, Theme, Renderer>("Filter", value)
+                        .id(field_id.clone())
+                        .on_input(Msg::Input)
+                        .on_submit(Msg::Submit),
+                ),
+                bounds,
+                cache,
+                renderer,
+            )
+        };
+
+        let mut ui = build(&value, Cache::new(), &mut renderer);
+        ui.operate(
+            &renderer,
+            &mut operation::focusable::focus::<()>(field_id.clone()),
+        );
+        ui.operate(
+            &renderer,
+            &mut operation::text_input::move_cursor_to_end::<()>(field_id.clone()),
+        );
+
+        let mut hold = InputHoldQueue::default();
+        for event in [
+            char_press("a", key::Code::KeyA),
+            char_press("b", key::Code::KeyB),
+            char_press("c", key::Code::KeyC),
+            enter_press,
+        ] {
+            let mut raw = vec![(Some(win), event)];
+            hold.hold_from(&mut raw, |_| mouse::Cursor::Unavailable, |_| {});
+        }
+
+        while let Some(held) = hold.pop_next() {
+            let mut messages = Vec::new();
+            let _ = ui.update(
+                std::slice::from_ref(&held.event),
+                held.cursor,
+                &mut renderer,
+                &mut clipboard::Null,
+                &mut messages,
+            );
+            if !messages.is_empty() {
+                let cache = ui.into_cache();
+                for message in messages {
+                    match message {
+                        Msg::Input(next) => value = next,
+                        Msg::Submit => submitted = Some(value.clone()),
+                    }
+                }
+                ui = build(&value, cache, &mut renderer);
+            }
+        }
+
+        assert_eq!(value, "oldabc");
+        assert_eq!(submitted.as_deref(), Some("oldabc"));
+    }
 }

@@ -636,10 +636,34 @@ pub(super) fn enabled(
     } else {
         None
     };
-    let mut registry = registry.lock().unwrap_or_else(|p| p.into_inner());
-    if automation.definition.when.is_event() {
+    if automation.definition.when.answers_prompts() {
+        let waiting = super::prompts::waiting_prompts(host);
+        let waiting = if waiting.is_empty() {
+            Vec::new()
+        } else {
+            let projects = registry
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .projects()?;
+            waiting
+                .into_iter()
+                .map(|(session, directory, requests)| {
+                    crate::host::model::automation_prompts::WaitingSession {
+                        session,
+                        project: crate::project_location::place_among(&directory, &projects)
+                            .project,
+                        requests,
+                    }
+                })
+                .collect()
+        };
+        let mut registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+        registry.set_prompt_automation_enabled(id, revision, enabled, confirmed, &waiting, now)
+    } else if automation.definition.when.is_event() {
+        let mut registry = registry.lock().unwrap_or_else(|p| p.into_inner());
         registry.set_event_automation_enabled(id, revision, enabled, confirmed, now)
     } else {
+        let mut registry = registry.lock().unwrap_or_else(|p| p.into_inner());
         registry.set_automation_enabled(id, revision, next, confirmed, now)
     }
 }

@@ -584,14 +584,10 @@ mod tests {
             assert_eq!(messages, [Msg::Outer]);
         }
 
-        // Modified Escape and held key repeats do not clear, while Caps Lock
-        // alone does not block plain Escape.
-        for (modifiers, repeat) in [
-            (keyboard::Modifiers::SHIFT, false),
-            (keyboard::Modifiers::CTRL, false),
-            (keyboard::Modifiers::empty(), true),
-        ] {
-            let event = key_with(keyboard::key::Named::Escape, modifiers, repeat);
+        // Modified Escape does not clear, while Caps Lock alone does not block
+        // plain Escape.
+        for modifiers in [keyboard::Modifiers::SHIFT, keyboard::Modifiers::CTRL] {
+            let event = key_with(keyboard::key::Named::Escape, modifiers, false);
             let mut ui =
                 UserInterface::build(build("needle", true), size, Cache::new(), &mut renderer);
             ui.operate(
@@ -609,8 +605,36 @@ mod tests {
             assert_eq!(
                 messages,
                 [Msg::Outer],
-                "modifiers={modifiers:?}, repeat={repeat} must not clear"
+                "modifiers={modifiers:?} must not clear"
             );
+        }
+
+        // The press that clears never reaches the field, which takes the
+        // repeats of a key it didn't see go down without answering them. So an
+        // Escape held down clears once, and doesn't go on to the view around.
+        for query in ["needle", ""] {
+            let held = key_with(
+                keyboard::key::Named::Escape,
+                keyboard::Modifiers::empty(),
+                true,
+            );
+            let mut ui =
+                UserInterface::build(build(query, true), size, Cache::new(), &mut renderer);
+            ui.operate(
+                &renderer,
+                &mut operation::focusable::focus::<()>(id.clone()),
+            );
+            let mut messages = Vec::new();
+            let (_, statuses) = ui.update(
+                std::slice::from_ref(&held),
+                mouse::Cursor::Unavailable,
+                &mut renderer,
+                &mut clipboard::Null,
+                &mut messages,
+            );
+            assert!(messages.is_empty(), "query={query:?}: {messages:?}");
+            assert_eq!(statuses, [iced::event::Status::Captured]);
+            assert_eq!(focused_id(&mut ui, &renderer), Some(id.clone()));
         }
         {
             let caps_escape = key_with(

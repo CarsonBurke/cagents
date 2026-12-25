@@ -136,7 +136,7 @@ fn a_completed_update_shows_success_and_keeps_the_pane_notice() {
     };
     app.update_ui.job = Some(job.clone());
     job.phase = UpdatePhase::Complete;
-    job.message = "Update installed; saved windows reopened\n\nGemini could not reconnect.".into();
+    job.message = "Updated to cagents 0.2.3\n\nGemini could not reconnect.".into();
     for _ in 0..2 {
         drop(app.update_update_ui(Action::Polled(
             Some(job.id.clone()),
@@ -148,7 +148,10 @@ fn a_completed_update_shows_success_and_keeps_the_pane_notice() {
         panic!("expected one completion notice");
     };
     assert_eq!(entry.notice.message, "Updated to cagents 0.2.3");
-    assert_eq!(entry.notice.details.as_deref(), Some(job.message.as_str()));
+    assert_eq!(
+        entry.notice.details.as_deref(),
+        Some("Gemini could not reconnect.")
+    );
     assert_eq!(entry.repeats, 1);
     assert!(app.update_ui.failed().is_none());
 }
@@ -247,7 +250,7 @@ fn a_reopened_window_waits_out_an_older_workers_verification() {
     let mut app = open();
     let mut completed = finishing.clone();
     completed.phase = UpdatePhase::Complete;
-    completed.message = "Update installed; saved windows reopened".into();
+    completed.message = "Updated to cagents 0.2.4".into();
     drop(app.update_update_ui(Action::Polled(
         Some(finishing.id.clone()),
         Ok(Some(Box::new(completed))),
@@ -258,6 +261,7 @@ fn a_reopened_window_waits_out_an_older_workers_verification() {
         panic!("expected one completion notice");
     };
     assert_eq!(entry.notice.message, "Updated to cagents 0.2.4");
+    assert_eq!(entry.notice.details, None);
 
     // The verification never settled: the recorded failure is shown.
     let mut app = open();
@@ -2291,7 +2295,7 @@ fn census_and_lineage_dumps_render_as_concise_notices_with_on_demand_disclosure(
     let mut complete = job.clone();
     complete.phase = UpdatePhase::Complete;
     complete.message = format!(
-        "Update installed; saved windows reopened\n\n3 saved panes could not reconnect. {}",
+        "Updated to cagents 0.2.16\n\n3 saved panes could not reconnect. {}",
         "diagnostic line ".repeat(24)
     );
     let (complete_notice, record) = notice::present_update_complete(&complete);
@@ -2347,4 +2351,224 @@ fn census_and_lineage_dumps_render_as_concise_notices_with_on_demand_disclosure(
         "{}",
         presentation.notice.message
     );
+}
+
+fn stands(app: &mut Cagents, status: serde_json::Value) {
+    let status = serde_json::from_value(status).unwrap();
+    drop(app.update_update_ui(Action::Stands(Box::new(status))));
+}
+
+fn said(app: &Cagents) -> Vec<String> {
+    app.notices
+        .recent()
+        .map(|entry| entry.notice.message.clone())
+        .collect()
+}
+
+#[test]
+fn the_service_offers_one_button_and_a_press_shows_at_once() {
+    let mut app = crate::app::tests::context_inspector_test_app(true);
+    app.window_geometry.width = 1600.0;
+    stands(&mut app, serde_json::json!({"here": {"running": "0.2.20"}}));
+    assert!(!app.has_update_control());
+    assert!(app.update_summary().face.is_none());
+
+    let offer = serde_json::json!({
+        "here": {"running": "0.2.20"},
+        "offer": {"version": "0.2.21"},
+    });
+    stands(&mut app, offer.clone());
+    assert!(app.has_update_control());
+    let ids = custom_widget_ids(&mut app.view());
+    assert_eq!(
+        ids.iter()
+            .filter(|id| id.as_str() == WAITING_CONTROL_ID)
+            .count(),
+        1,
+        "{ids:?}"
+    );
+    let about = app.update_summary().face.expect("About says it too");
+    assert_eq!(about.stands, "0.2.21 is ready");
+    assert_eq!(about.offer.as_deref(), Some("0.2.21"));
+
+    drop(app.update_update_ui(Action::UpdateTo("0.2.21".into())));
+    let about = app.update_summary().face.unwrap();
+    assert_eq!(about.stands, "Updating to 0.2.21");
+    assert_eq!(about.offer, None, "one press is enough");
+
+    // It couldn't begin: the button is back, and says why it did nothing.
+    let pressed = crate::update::face::Button::Updating {
+        version: "0.2.21".into(),
+    };
+    drop(app.update_update_ui(Action::Answered {
+        pressed,
+        answer: Err("the disk is full".into()),
+    }));
+    let about = app.update_summary().face.unwrap();
+    assert_eq!(about.offer.as_deref(), Some("0.2.21"));
+    assert_eq!(said(&app), ["Couldn't update to 0.2.21"]);
+    drop(app.update_update_ui(Action::UpdateTo("0.2.21".into())));
+    assert!(said(&app).is_empty());
+}
+
+/// A release as this window's own check finds it.
+fn found(version: &str) -> UpdateState {
+    let digest = [0u8; 32];
+    let asset = |name| serde_json::json!({"name": name, "size": 1, "sha256": digest});
+    let release = serde_json::from_value(serde_json::json!({
+        "version": version,
+        "url": "https://example.invalid/release",
+        "metadata": digest,
+        "archive": asset("cagents.tar.zst"),
+        "checksums": asset("SHA256SUMS"),
+        "installer": asset("install.sh"),
+    }))
+    .unwrap();
+    UpdateState::Available { release }
+}
+
+#[test]
+fn a_window_leaves_the_offer_to_a_service_that_gets_versions_itself() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    app.settings.check_for_updates = true;
+    app.update_ui.service_gets_versions = true;
+    app.update_ui.result = Some(found("0.2.21"));
+    assert!(app.has_update_control(), "an older service has none to say");
+    assert!(app.checks_by_itself());
+
+    // It is still fetching, or the version didn't work here.
+    for here in [
+        serde_json::json!({"running": "0.2.20", "preparing": "0.2.21"}),
+        serde_json::json!({
+            "running": "0.2.20",
+            "went_back": {"version": "0.2.21", "reason": ""},
+        }),
+        serde_json::json!({"running": "0.2.20"}),
+    ] {
+        stands(&mut app, serde_json::json!({ "here": here }));
+        assert!(!app.has_update_control(), "{here}");
+        assert!(app.update_control().is_none(), "{here}");
+        let about = app.summarize_updates(false).face.expect("About says it");
+        assert_eq!((about.offer, about.check), (None, None), "{here}");
+    }
+    assert!(!app.checks_by_itself());
+    assert!(!app.about_check_due());
+
+    // What still offers the found one gets it from the service.
+    drop(app.update_update_ui(Action::Apply));
+    assert!(!app.update_ui.applying);
+    let about = app.summarize_updates(false).face.unwrap();
+    assert_eq!(about.stands, "Updating to 0.2.21");
+}
+
+#[test]
+fn a_person_looks_for_a_version_where_nothing_else_does() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    app.settings.check_for_updates = false;
+    app.update_ui.service_gets_versions = true;
+    let status = serde_json::json!({"here": {"running": "0.2.21", "back": "0.2.20"}});
+    stands(&mut app, status);
+    let about = app.summarize_updates(false).face.unwrap();
+    assert_eq!(about.stands, "Not checked yet");
+    assert_eq!(about.check, Some("Check for updates"));
+    assert_eq!(about.back.as_deref(), Some("0.2.20"));
+
+    drop(app.update_update_ui(Action::Checked(Ok(found("0.2.22")))));
+    let about = app.summarize_updates(false).face.unwrap();
+    assert_eq!(about.stands, "cagents 0.2.22 is available");
+    assert_eq!(about.offer.as_deref(), Some("0.2.22"));
+    assert_eq!(about.check, None);
+    assert!(about.notes.is_some());
+
+    drop(app.update_update_ui(Action::UpdateTo("0.2.22".into())));
+    let about = app.summarize_updates(false).face.unwrap();
+    assert_eq!(about.stands, "Updating to 0.2.22");
+    assert_eq!((about.offer, about.check), (None, None));
+
+    let status = serde_json::json!({"here": {"running": "0.2.22", "back": "0.2.21"}});
+    stands(&mut app, status);
+    let about = app.summarize_updates(false).face.unwrap();
+    assert_eq!(about.stands, "Up to date");
+    assert_eq!(
+        (about.offer, about.check),
+        (None, Some("Check for updates"))
+    );
+}
+
+#[test]
+fn about_goes_back_to_the_version_before() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let status = serde_json::json!({"here": {"running": "0.2.21", "back": "0.2.20"}});
+    stands(&mut app, status);
+    assert!(
+        !app.has_update_control(),
+        "the header only offers what is new"
+    );
+    let about = app.update_summary().face.unwrap();
+    assert_eq!(about.stands, "Up to date");
+    assert_eq!(about.back.as_deref(), Some("0.2.20"));
+
+    drop(app.update_update_ui(Action::GoBack("0.2.20".into())));
+    let about = app.update_summary().face.unwrap();
+    assert_eq!(about.stands, "Going back to 0.2.20");
+    assert_eq!(about.back, None, "one press is enough");
+
+    let pressed = crate::update::face::Button::GoingBack {
+        version: "0.2.20".into(),
+    };
+    drop(app.update_update_ui(Action::Answered {
+        pressed,
+        answer: Ok(Some(crate::update::direct::Answer::Failed(
+            "the disk is full".into(),
+        ))),
+    }));
+    assert_eq!(said(&app), ["Couldn't go back to 0.2.20"]);
+    let about = app.update_summary().face.unwrap();
+    assert_eq!(about.back.as_deref(), Some("0.2.20"));
+}
+
+#[test]
+fn an_update_is_told_once_and_again_when_every_computer_has_it() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let linked = |updated: Option<&str>, state: &str| {
+        serde_json::json!({
+            "here": {"running": "0.2.21", "updated": updated},
+            "computers": [{"name": "laptop", "state": state}],
+        })
+    };
+    stands(&mut app, linked(Some("0.2.20"), "asleep"));
+    assert_eq!(said(&app), ["Updated to 0.2.21"]);
+    let entry = app.notices.recent().next().unwrap();
+    assert_eq!(
+        entry.notice.details.as_deref(),
+        Some("laptop updates when it's back")
+    );
+    stands(&mut app, linked(None, "asleep"));
+    assert_eq!(said(&app), ["Updated to 0.2.21"]);
+    stands(&mut app, linked(None, "updated"));
+    assert_eq!(said(&app), ["Both computers run 0.2.21"]);
+
+    app.notices.clear();
+    stands(&mut app, linked(None, "asleep"));
+    stands(&mut app, linked(None, "updated"));
+    assert!(said(&app).is_empty(), "it is no news any more");
+}
+
+#[test]
+fn a_version_that_did_not_work_is_told_until_somebody_has_seen_it() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let back = serde_json::json!({
+        "here": {
+            "running": "0.2.20",
+            "went_back": {"version": "0.2.21", "reason": "It didn't start"},
+        },
+    });
+    stands(&mut app, back.clone());
+    let words = "cagents 0.2.21 didn't work here, so 0.2.20 is back. It didn't start";
+    assert_eq!(said(&app), [words]);
+    stands(&mut app, back);
+    assert_eq!(said(&app), [words]);
+    // Another window's person has closed it.
+    stands(&mut app, serde_json::json!({"here": {"running": "0.2.20"}}));
+    assert!(said(&app).is_empty());
 }

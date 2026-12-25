@@ -218,7 +218,7 @@ impl Composer {
     }
 
     /// The whole message, and where in it the words are.
-    fn joined(&self) -> (String, usize) {
+    pub fn joined(&self) -> (String, usize) {
         let words = self.content.text();
         if self.quotes.is_empty() {
             return (words, 0);

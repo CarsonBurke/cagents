@@ -1,24 +1,30 @@
 //! Discovery evidence for terminal holders. Only process identities go to disk;
 //! recipes and transient execution settings stay in the holder's memory.
 
+#[cfg(any(feature = "host", test, feature = "test-support"))]
 use serde::{Deserialize, Serialize};
 
 pub mod cleanup;
 
 pub use crate::daemon::holder_registry::{Process, Record};
+#[cfg(any(feature = "host", test, feature = "test-support"))]
 use crate::model::{BootId, TerminalId, TerminalSession};
 
+#[cfg(feature = "host")]
 pub fn directory() -> Result<std::path::PathBuf, String> {
     crate::daemon::holder_registry::directory(crate::daemon::holder_registry::Kind::Terminal)
 }
 
 pub use crate::daemon::holder_registry::socket;
+#[cfg(feature = "host")]
+pub use crate::daemon::holder_registry::{execution_record, typed};
 
+#[cfg(feature = "host")]
 pub fn evidence(socket: &std::path::Path) -> Result<Option<Record>, String> {
     crate::daemon::holder_registry::evidence(socket, crate::daemon::holder_registry::Kind::Terminal)
 }
 
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(all(feature = "host", any(test, feature = "test-support")))]
 pub fn discover(directory: &std::path::Path, boot: &BootId) -> Result<Vec<Record>, String> {
     crate::daemon::holder_registry::discover(
         directory,
@@ -27,6 +33,7 @@ pub fn discover(directory: &std::path::Path, boot: &BootId) -> Result<Vec<Record
     )
 }
 
+#[cfg(any(feature = "host", test, feature = "test-support"))]
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Recovery {
     pub source: TerminalSession,
@@ -42,7 +49,9 @@ pub struct Recovery {
     pub archived_history: Option<crate::upgrade::handoff::TerminalHistory>,
 }
 
+#[cfg(any(feature = "host", test, feature = "test-support"))]
 impl Recovery {
+    #[cfg(feature = "host")]
     pub fn compact_history(mut self) -> Result<Self, String> {
         if self.archived_history.is_none() && self.previous_sources.len() > 1 {
             let store = crate::upgrade::handoff::Store::discover()?;
@@ -57,6 +66,7 @@ impl Recovery {
         Ok(self)
     }
 
+    #[cfg(feature = "host")]
     pub fn transfer_history_from(mut self, current: &Self) -> Result<Self, String> {
         let Some(prior) = &current.archived_history else {
             return self.compact_history();
@@ -80,6 +90,7 @@ impl Recovery {
         Ok(self)
     }
 
+    #[cfg(feature = "host")]
     pub fn preserves_history(&self, current: &Self) -> Result<bool, String> {
         if let (Some(reference), Some(prior)) = (&self.archived_history, &current.archived_history)
         {
@@ -115,6 +126,7 @@ impl Recovery {
         }))
     }
 
+    #[cfg(feature = "host")]
     pub fn with_history(mut self) -> Result<Self, String> {
         if let Some(reference) = self.archived_history.take() {
             let store = crate::upgrade::handoff::Store::observe_existing()?
@@ -147,6 +159,7 @@ impl Recovery {
         Ok(self)
     }
 
+    #[cfg(feature = "host")]
     pub fn legacy_history(
         &self,
         record: &Record,
@@ -157,6 +170,7 @@ impl Recovery {
         )
     }
 
+    #[cfg(feature = "host")]
     pub fn bind_legacy_history(&self, record: &Record) -> Result<(), String> {
         crate::upgrade::handoff::Store::discover()?.write_holder_lineage_binding(
             record,

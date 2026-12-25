@@ -2912,7 +2912,9 @@ formatting and the protocol contract, before its suites start. Up to three more
 jobs start after it when the plan has more than one job's work, and no more than
 that, since everything the account runs shares its 20 hosted runners. The Daily
 script contracts workflow runs every suite once a day, for what the choice can't
-see, or by hand: `gh workflow run script-contracts-daily.yml`.
+see, or by hand: `gh workflow run script-contracts-daily.yml`. GitHub leaves out
+some of the runs it is to start each day, so the main build sentinel starts one
+of this workflow's or of macOS behavior's that is an hour late.
 
 The plan packs the suites by how long each took on a hosted runner, recorded
 in `scripts/script-contracts-durations.json`, and splits a suite longer than
@@ -3541,9 +3543,9 @@ itself, so bring its worktree up to date with `origin/main` first.
 
 It squash-merges the PR pinned to the head it checked (a REST merge with
 `sha=`), so a push made meanwhile can't land unseen. The squash message is the PR
-title with `(#1234)` and a `*` bullet per commit message, with AI attribution
-lines removed: a `…-by:` trailer whose value is Claude, Anthropic, OpenAI,
-Codex, ChatGPT, GPT or Copilot (`Co-Authored-By`, `Generated-by`,
+title with `(#1234)` and a `*` bullet for each commit `main` lacks, with AI
+attribution lines removed: a `…-by:` trailer whose value is Claude, Anthropic,
+OpenAI, Codex, ChatGPT, GPT or Copilot (`Co-Authored-By`, `Generated-by`,
 `Assisted-by`), an `AI-…:` trailer, a line that is only a "Generated with",
 "Made with" or similar footer naming one of them, with an optional emoji and
 link, and lines with `noreply@anthropic.com`, `noreply@openai.com` or
@@ -3778,7 +3780,9 @@ harness, it provides:
   reaches it except locale and terminal settings, `WGPU_BACKEND` (`gl` renders
   with the OpenGL fallback a machine without a working Vulkan driver gets, also
   through `--remote`; it is not remembered, so set it on every `start`,
-  `relaunch` and `open-window` of both sides), and where Cargo and rustup live. `claude` is the offline
+  `relaunch` and `open-window` of both sides), `CAGENTS_KEEPER` (`1` gives each
+  window a process that keeps it while its program is replaced; as little
+  remembered), and where Cargo and rustup live. `claude` is the offline
   [synthetic provider](chat-composer-fixture.md), the same file on both sides, and
   `gh` always fails unless `$CAGENTS_EVIDENCE_FIXTURE/home/.config/fixture-forge`
   exists, which makes it an offline, signed-in github.com with project avatars
@@ -4379,11 +4383,11 @@ scripts/smoke-package-upgrades
 ```
 
 The second command requires Bubblewrap and `dpkg`. It uses an unprivileged,
-networkless root filesystem with fixture executable processes, including an
-unlinked old executable. It installs, upgrades, and removes fixture Debian
-packages using the generated maintainer-script contract, checks
-mixed-generation interruption, and preserves unrelated files and fixture user
-data. It does not signal the host daemon or install anything on the host.
+networkless root filesystem with fixture executable processes. It installs,
+upgrades, and removes fixture Debian packages with the generated maintainer
+scripts, checks that an upgrade leaves a running service alone and a removal
+waits for it, and preserves unrelated files and fixture user data. It does not
+signal the host daemon or install anything on the host.
 
 ## Installing your checkout
 
@@ -4892,11 +4896,29 @@ scripts/prove-update --install RELEASE_DIR --feed FEED --windows --back
   nobody asks for anything in between. `--way update` asks the service to change
   while commands go on: typing, prompts and listings. It takes the `bin` folders of
   versions that know the question, which those up to 0.2.19 don't. `--strikes` then
-  kills one of the processes at another point of every switch.
+  kills one of the processes at another point of every switch, and with `--unasked`
+  no client is there that could start the service again: it has to come back by
+  itself, or within 2 s of the first client where the strike left no process.
+  `--installer` has another installer begin during every switch and keep services
+  from starting for 2 s, or as many as it says, up to 60; the held turns take that much
+  longer. The switch is asked for again when it
+  was put off for that, and fails when it gave up for another reason. Each line says
+  whether the installer was in the way, and a run in which it never was fails. With
+  `--install` it is at work before Update is pressed: no other version may serve before
+  it is done, the service has to go on by itself within 5 s of its end, and the command
+  that asked must not have failed. A release up to 0.2.19 has nothing it could hold up.
 - `--chats 80 --terminals 30 --providers codex,agy,muse,omp --other-chats 2` is a
   large workload, and `--past 1200` puts that many closed agents with their runs
   into the store.
 - `--rounds N` walks the route again, for many switches in a row.
+- `--flushes` counts what the service flushes to disk during a switch with `--way
+  update` (not `msync`), and how often it looks through all processes, with `strace`.
+  Some flushes run side by side, so their times add up to more than a client waits.
+  `strace` slows the switch, so no time limit applies, and a traced service takes
+  every caller for a sandboxed one.
+- `--steps` keeps how the old service let go and what each part of the new one's start
+  took, by their own account. With `--install`, for releases from 0.2.20 on, it starts
+  the installed service again, as only one that is started here writes `service.log`.
 - `--computers 3` links three private users, over an `ssh` of its own, and presses
   Update on the first.
 
@@ -4904,8 +4926,21 @@ It fails when a prompt, a terminal's line, an approval or a run is lost, doubled
 or stuck, when a chat's permission mode differs, when another version serves than
 was asked for, or when no chat was at work, and names each. Where commands go on
 during the switch, none may fail, and none may wait: 300 ms without a service that
-serves is the most, 2 s after a strike. Updates from 0.2.19 are timed without a
-limit. `--report FILE` keeps every number, `--keep` the private user's files.
+serves is the most, 2 s after a strike, and a command may take that much longer than
+twice what it took before. Updates from 0.2.19 are timed without a limit.
+`--report FILE` keeps every number, `--keep` the private user's files, with what the
+service said in `service.log` (`--way update` or `--steps`, up to a strike after
+which a client started it).
+
+`scripts/prove-network` presses Update on one of three linked private users, each
+with a release installed and a service of its own, and puts something in the way:
+a computer that sleeps or has no service, a new version that doesn't start here or
+there, and the way back. It takes two to three minutes for each of its scenarios,
+which `--help` lists.
+
+```sh
+scripts/prove-network --install RELEASE_DIR --feed FEED [SCENARIO ...]
+```
 
 ## Troubleshooting
 
@@ -5025,6 +5060,6 @@ included. It runs the libraries' tests, moves
 files to the Trash, detaches and reattaches a volume, and opens the window. The
 account can run five macOS jobs at once and releases need them, so don't start
 it for every pull request. The same script runs on any Mac:
-`scripts/test-macos system`, `daemon`, `ui` or `app`. A runner can't restart, sleep or be
+`scripts/test-macos system`, `daemon`, `service`, `ui` or `app`. A runner can't restart, sleep or be
 scrolled with a trackpad, so those still need a person at a Mac.
 

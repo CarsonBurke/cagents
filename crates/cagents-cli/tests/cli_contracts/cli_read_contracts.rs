@@ -77,7 +77,8 @@ impl Fixture {
             .env("XDG_CACHE_HOME", self.root.path().join("cache"))
             .env("PATH", "/usr/bin:/bin")
             .cwd(self.root.path())
-            .timeout(Duration::from_secs(15))
+            // Longer than a command waits for a daemon that is taking over.
+            .timeout(cagents::control::TAKEOVER + Duration::from_secs(25))
             .output_limits(64 * 1024, 64 * 1024)
             .arg("--json")
             .args(args.iter().copied())

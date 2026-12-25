@@ -827,12 +827,19 @@ impl Cagents {
             } else {
                 return None;
             }
-        } else if let Some((activity, count)) = disconnected_requests {
-            (DecisionStatus::NeedsRefresh, activity, count)
-        } else if let Some(activity) = self.decision_inbox.disconnected_activity(session) {
-            (DecisionStatus::NeedsRefresh, activity, 0)
         } else {
-            return None;
+            // It waits as it did while its connection is only a moment gone.
+            let status = if cards.iter().any(|card| self.chat_reconnects_quietly(*card)) {
+                DecisionStatus::Pending
+            } else {
+                DecisionStatus::NeedsRefresh
+            };
+            if let Some((activity, count)) = disconnected_requests {
+                (status, activity, count)
+            } else {
+                let activity = self.decision_inbox.disconnected_activity(session)?;
+                (status, activity, 0)
+            }
         };
 
         let card = self.representative_decision_card(&cards, focused, any_connected)?;
@@ -2998,6 +3005,29 @@ mod tests {
             app.chat_runtime(target).unwrap().next_command_for_test(),
             before_commands + 1
         );
+    }
+
+    /// A daemon that is replaced takes its chats' connections with it for a
+    /// moment. A decision goes on waiting through it, and needs a look only
+    /// once the chat isn't back.
+    #[test]
+    fn a_decision_waits_on_while_its_daemon_is_replaced() {
+        let mut app = super::super::tests::context_inspector_test_app(false);
+        let (card, target, _) = add_live_chat(&mut app, "asking");
+        drop(app.focus_workspace_card(card));
+        let approval = sample_request(RequestKind::Approval, "appr", "Allow Bash", "Run build");
+        publish_requests(&mut app, card, vec![approval]);
+        let handle = app.chat_runtime(target).unwrap().handle().cloned().unwrap();
+        handle.disconnect_for_test();
+        drop(app.update(Message::ChatUi(ChatAction::Wake(
+            target,
+            crate::chat::client::Wake::Disconnected("fixture: replaced".into()),
+        ))));
+        let decisions = app.sidebar_state.decisions();
+        assert_eq!((decisions.pending, decisions.needs_refresh), (1, 0));
+        app.chat_loss_shows_for_test(card);
+        let decisions = app.sidebar_state.decisions();
+        assert_eq!((decisions.pending, decisions.needs_refresh), (0, 1));
     }
 
     #[test]

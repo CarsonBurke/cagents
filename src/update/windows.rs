@@ -644,8 +644,8 @@ pub fn reopen(id: &str) -> Result<Option<String>, UpdateError> {
     receipt.save(&outcome)?;
     job.phase = UpdatePhase::Complete;
     job.message = match &notes {
-        Some(notes) => format!("Update installed; saved windows reopened after retry\n\n{notes}"),
-        None => "Update installed; saved windows reopened after retry".into(),
+        Some(notes) => format!("{}\n\n{notes}", updated(&job)),
+        None => updated(&job),
     };
     write_job(&state, &job)?;
     retention::remember_success(&state, id, &job.phase);

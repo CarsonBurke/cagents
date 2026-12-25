@@ -70,7 +70,8 @@ pub(super) fn merge(
             return Err(AppError::new(
                 "work_merge_unknown",
                 format!(
-                    "The answer was lost. It may have merged all the same: look on GitHub before you try again. {error}"
+                    "The answer was lost. It may have merged all the same: look on GitHub before you try again. ({})",
+                    error.told()
                 ),
             ));
         }

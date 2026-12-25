@@ -713,19 +713,44 @@ impl Cagents {
     }
 
     /// Deduplicated set of worktree keys required by open, visible inspectors
-    /// other than the window's primary bound worktree.
+    /// and mounted diff panes other than the window's primary bound worktree.
     pub(super) fn needed_secondary_inspector_keys(&self) -> HashSet<ActiveWorktreeKey> {
         let mut keys = HashSet::new();
         let primary = self.sidebar_state.active_worktree();
+        let active_channel_elsewhere = !self.slots_shown()
+            && self
+                .durable
+                .active_channel
+                .is_some_and(|channel| self.channel_elsewhere(channel));
+        let slot_channel_elsewhere = |card: CardId| {
+            self.slots_shown()
+                && channels_holding(&self.durable.channels, card)
+                    .next()
+                    .is_some_and(|channel| self.channel_elsewhere(channel.id))
+        };
         for (card, _) in self.workspace.mounted_visibility() {
-            if !self.pane_inspectors.is_visible(card)
-                || !self.workspace_open(card)
-                || self.card_elsewhere(card)
-            {
+            if self.card_elsewhere(card) {
                 continue;
             }
-            let scope = self.work_summary(card).scope;
-            if let Some(key) = self.pane_worktree_key(card, &scope)
+            if self.pane_inspectors.is_visible(card) && self.workspace_open(card) {
+                let scope = self.work_summary(card).scope;
+                if let Some(key) = self.pane_worktree_key(card, &scope)
+                    && primary != Some(&key)
+                {
+                    keys.insert(key);
+                }
+                continue;
+            }
+            if !active_channel_elsewhere
+                && !slot_channel_elsewhere(card)
+                && matches!(
+                    self.cards.get(&card),
+                    Some(CardRuntime::Repository(runtime)) if runtime.shows_diff()
+                )
+                && self.work_summary(card).scope == pull_request_ui::WorkScope::Focus
+                && let Some(directory) = self.inspected_directory(card)
+                && let Some(key) = self.sidebar_model.worktree_at(directory)
+                && !self.folder_scope(&key)
                 && primary != Some(&key)
             {
                 keys.insert(key);

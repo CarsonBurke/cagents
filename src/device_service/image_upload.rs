@@ -449,7 +449,8 @@ pub(super) fn part_failure(
         ));
     }
     match error {
-        ControlError::ConnectionClosed
+        ControlError::NotSent(_)
+        | ControlError::ConnectionClosed
         | ControlError::ConnectionRejected { .. }
         | ControlError::Frame(crate::terminal::ipc::FrameError::Io(_)) => SendError::Failed(
             format!("The connection to {device} ended while the {noun} was sent."),

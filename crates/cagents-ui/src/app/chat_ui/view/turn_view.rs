@@ -900,6 +900,9 @@ impl Runtime {
                 (&agent.id, &agent.kind, &agent.description, &agent.model).hash(&mut hasher);
                 self.hash_agent_state(agent, &mut hasher);
             }
+            for child in &self.activity.children {
+                (child.agent, &child.name, &child.task).hash(&mut hasher);
+            }
             // The client replaces its map whenever it learns an address, and a
             // new handle brings its own.
             std::sync::Arc::as_ptr(&self.agent_addresses).hash(&mut hasher);
@@ -1834,10 +1837,18 @@ impl Runtime {
                     QueueTiming::Leaving
                 } else if followup.restored == Some(update_held::Restored::Doubtful) {
                     QueueTiming::Check
+                } else if self.disconnected && followup.until_connected {
+                    QueueTiming::OnceConnected
                 } else if self.followups_stopped && !self.snapshot.busy {
                     QueueTiming::Held
                 } else if self.update_holds {
                     QueueTiming::AfterUpdate
+                } else if let Some(kind) = self.followups_wait_for_access(&self.snapshot) {
+                    if kind == chat::failure::FailureKind::NoAllowance {
+                        QueueTiming::WithUsage
+                    } else {
+                        QueueTiming::WithSignIn
+                    }
                 } else if self.goes_on_after_limit() {
                     QueueTiming::WithUsage
                 } else if self.provider_stopped() && !self.silently_parked() {
@@ -2057,7 +2068,9 @@ impl Runtime {
                 Some(
                     QueueTiming::AfterUpdate
                     | QueueTiming::WithUsage
+                    | QueueTiming::WithSignIn
                     | QueueTiming::OnceRunning
+                    | QueueTiming::OnceConnected
                     | QueueTiming::Held
                     | QueueTiming::Check,
                 ) => send_now != Some(chat::SendNow::Declined),
@@ -3178,6 +3191,17 @@ impl Runtime {
                 ),
                 show_surface,
             )
+        };
+        // The answer is kept on the computer the chat runs on.
+        let offered =
+            cagents::project_trust::payer::offered(item).filter(|_| !crate::device::is_remote());
+        let body = match offered {
+            Some((project, entry)) => {
+                let answer = Action::UseProjectPayer(project.to_owned(), entry.to_owned());
+                let offer = widget::button::link("Use it in this project");
+                widget::column::with_children([body, offer.on_press(action(answer)).into()]).into()
+            }
+            None => body,
         };
         widget::container(body)
             .max_width(design::READABLE_MEASURE)

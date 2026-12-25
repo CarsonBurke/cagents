@@ -440,6 +440,21 @@ fn reaper_allocation_failure_prevents_daemon_launch() {
     ));
 }
 
+/// A first start on a busy disk took 30 seconds and was reported as failed
+/// while the daemon went on starting.
+#[test]
+fn a_launched_daemon_has_longer_than_an_update_that_can_go_back() {
+    assert_eq!(
+        launched_daemon_timeout(STARTUP_BASE, false),
+        LAUNCHED_DAEMON_TIMEOUT
+    );
+    assert_eq!(launched_daemon_timeout(STARTUP_BASE, true), STARTUP_BASE);
+    let restoring = LAUNCHED_DAEMON_TIMEOUT * 2;
+    for updating in [false, true] {
+        assert_eq!(launched_daemon_timeout(restoring, updating), restoring);
+    }
+}
+
 #[test]
 fn failed_launch_releases_unused_reaper() {
     let (sender, receiver) = mpsc::sync_channel(1);
@@ -618,6 +633,39 @@ fn a_start_during_the_last_moments_of_a_stop_launches_again() {
     reap_handed_off_child(&receiver);
     // Still in its own scope: the scope launcher was not what failed.
     assert_eq!(attempts, [true, true]);
+}
+
+/// One that is launched while another holds the lease could only exit.
+#[test]
+fn a_daemon_that_holds_the_lease_without_answering_is_waited_for() {
+    let long = Duration::from_secs(10);
+    let directory = tempfile::tempdir().unwrap();
+    let socket = directory.path().join("daemon.sock");
+    let lease = hold_startup_lease(&socket);
+    assert!(matches!(
+        outwait_lease_holder(&socket, Duration::from_millis(50)),
+        Err(HostedTerminalStartError::HostReadyTimeout { .. })
+    ));
+
+    // It was starting.
+    let binding = socket.clone();
+    let starting = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(100));
+        let listener = crate::descriptor::bind(&binding).unwrap();
+        answer_ready_hello(&mut accept_connection(&listener));
+    });
+    let client = outwait_lease_holder(&socket, long).unwrap().unwrap();
+    assert_eq!(client.proof(), &proof("restored"));
+    starting.join().unwrap();
+    std::fs::remove_file(&socket).unwrap();
+
+    // It was ending.
+    let ending = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(100));
+        drop(lease);
+    });
+    assert!(outwait_lease_holder(&socket, long).unwrap().is_none());
+    ending.join().unwrap();
 }
 
 #[test]
@@ -1190,6 +1238,29 @@ fn installation(versions: &[(&str, Option<(u16, u16)>)]) -> (tempfile::TempDir, 
         }
     }
     (folder, root)
+}
+
+/// The installer holds the same fence the first time and over a version that
+/// works, which it goes back to.
+#[test]
+fn only_an_installation_with_another_version_can_go_back() {
+    use std::os::unix::fs::symlink;
+
+    let ours = crate::terminal_ipc::PROTOCOL_VERSION;
+    let (_folder, root) = installation(&[
+        ("0.2.20", Some((ours, ours))),
+        ("0.2.21", Some((ours, ours))),
+    ]);
+    let new = root.join("versions/0.2.21/bin/cagents");
+    symlink("versions/0.2.21", root.join("current")).unwrap();
+    assert!(!has_a_way_back(&new));
+    symlink("versions/0.2.20", root.join("previous")).unwrap();
+    assert!(has_a_way_back(&new));
+    // Tried before it is selected.
+    std::fs::remove_file(root.join("previous")).unwrap();
+    std::fs::remove_file(root.join("current")).unwrap();
+    symlink("versions/0.2.20", root.join("current")).unwrap();
+    assert!(has_a_way_back(&new));
 }
 
 #[test]

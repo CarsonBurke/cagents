@@ -1188,6 +1188,142 @@ fn unheld_corrupt_lock_recovers_without_parsing_metadata() {
     assert!(!paths.socket.exists());
 }
 
+#[test]
+fn unlinked_or_replaced_lock_inode_never_unlinks_stale_socket() {
+    #[cfg(target_os = "macos")]
+    if !isolated_handoff_coordinator() {
+        return;
+    }
+    let root = tempdir().unwrap();
+    let paths = paths(root.path().to_path_buf());
+    leave_stale_socket(&paths.socket);
+    let endpoint = fs::symlink_metadata(&paths.socket).unwrap();
+
+    // `daemon_pidfd_from_lock` with a renamed (replaced) lock inode must not
+    // unlink the current socket, whether another lock replaced it or not.
+    let replaced_backup = root.path().join("replaced.lock");
+    fs::write(&paths.lock, b"original").unwrap();
+    fs::set_permissions(&paths.lock, fs::Permissions::from_mode(PRIVATE_FILE_MODE)).unwrap();
+    let mut renamed_lock = File::open(&paths.lock).unwrap();
+    fs::rename(&paths.lock, &replaced_backup).unwrap();
+    fs::write(&paths.lock, b"replacement").unwrap();
+    fs::set_permissions(&paths.lock, fs::Permissions::from_mode(PRIVATE_FILE_MODE)).unwrap();
+
+    let pidfd = daemon_pidfd_from_lock(&mut renamed_lock, &paths).unwrap();
+    assert!(pidfd.is_none());
+    let after = fs::symlink_metadata(&paths.socket).unwrap();
+    assert_eq!((after.dev(), after.ino()), (endpoint.dev(), endpoint.ino()));
+    assert!(!HostLease::is_lock_held(&replaced_backup).unwrap());
+
+    fs::remove_file(&paths.lock).unwrap();
+    let pidfd = daemon_pidfd_from_lock(&mut renamed_lock, &paths).unwrap();
+    assert!(pidfd.is_none());
+    let after = fs::symlink_metadata(&paths.socket).unwrap();
+    assert_eq!((after.dev(), after.ino()), (endpoint.dev(), endpoint.ino()));
+    assert!(!HostLease::is_lock_held(&replaced_backup).unwrap());
+
+    // `open_daemon_pidfd_or_recover` and `remove_exited_owner_socket` with an
+    // unlinked lock inode must leave the socket untouched when the lock path is
+    // gone or has been recreated with a new inode.
+    fs::write(&paths.lock, b"unlinked").unwrap();
+    let unlinked_lock = File::open(&paths.lock).unwrap();
+    fs::remove_file(&paths.lock).unwrap();
+
+    let pidfd = open_daemon_pidfd_or_recover(&unlinked_lock, &paths, u32::MAX).unwrap();
+    assert!(pidfd.is_none());
+    let after = fs::symlink_metadata(&paths.socket).unwrap();
+    assert_eq!((after.dev(), after.ino()), (endpoint.dev(), endpoint.ino()));
+
+    remove_exited_owner_socket(&unlinked_lock, &paths).unwrap();
+    let after = fs::symlink_metadata(&paths.socket).unwrap();
+    assert_eq!((after.dev(), after.ino()), (endpoint.dev(), endpoint.ino()));
+
+    fs::write(&paths.lock, b"new-owner").unwrap();
+    assert_ne!(
+        unlinked_lock.metadata().unwrap().ino(),
+        fs::symlink_metadata(&paths.lock).unwrap().ino()
+    );
+    let pidfd = open_daemon_pidfd_or_recover(&unlinked_lock, &paths, u32::MAX).unwrap();
+    assert!(pidfd.is_none());
+    let after = fs::symlink_metadata(&paths.socket).unwrap();
+    assert_eq!((after.dev(), after.ino()), (endpoint.dev(), endpoint.ino()));
+
+    // When recovery fails on the current lock, the exclusive flock is still
+    // released before returning the error.
+    let current_lock = File::open(&paths.lock).unwrap();
+    fs::remove_file(&paths.socket).unwrap();
+    fs::write(&paths.socket, b"not-a-socket").unwrap();
+    assert!(matches!(
+        open_daemon_pidfd_or_recover(&current_lock, &paths, u32::MAX),
+        Err(PlatformError::UnsafeSocketPath { path }) if path == paths.socket
+    ));
+    assert!(!HostLease::is_held(&paths).unwrap());
+    drop(current_lock);
+}
+
+#[test]
+fn prepare_runtime_directory_handles_existing_concurrent_and_unsafe_paths() {
+    let root = tempdir().unwrap();
+
+    // Creating a fresh directory makes it private.
+    let created = root.path().join("fresh");
+    prepare_runtime_directory(&created).unwrap();
+    assert_eq!(mode(&created), PRIVATE_DIRECTORY_MODE);
+
+    // An already-existing directory owned by this user is tightened in place.
+    let existing = root.path().join("existing");
+    fs::create_dir(&existing).unwrap();
+    fs::set_permissions(&existing, fs::Permissions::from_mode(0o755)).unwrap();
+    prepare_runtime_directory(&existing).unwrap();
+    assert_eq!(mode(&existing), PRIVATE_DIRECTORY_MODE);
+
+    // Concurrent creation on the same missing directory tolerates AlreadyExists.
+    for index in 0..8 {
+        let shared = root.path().join(format!("concurrent-{index}"));
+        let barrier = std::sync::Barrier::new(4);
+        std::thread::scope(|scope| {
+            let mut workers = Vec::with_capacity(4);
+            for _ in 0..4 {
+                workers.push(scope.spawn(|| {
+                    barrier.wait();
+                    prepare_runtime_directory(&shared)
+                }));
+            }
+            for worker in workers {
+                worker.join().unwrap().unwrap();
+            }
+        });
+        assert_eq!(mode(&shared), PRIVATE_DIRECTORY_MODE);
+    }
+
+    // A symlink to a real directory is refused without touching the target.
+    let target = root.path().join("target");
+    fs::create_dir(&target).unwrap();
+    fs::set_permissions(&target, fs::Permissions::from_mode(0o755)).unwrap();
+    let linked = root.path().join("linked");
+    std::os::unix::fs::symlink(&target, &linked).unwrap();
+    assert!(matches!(
+        prepare_runtime_directory(&linked),
+        Err(PlatformError::UnsafeRuntimeDirectory { path }) if path == linked
+    ));
+    assert_eq!(mode(&target), 0o755);
+
+    // A dangling symlink and a regular file are also refused.
+    let dangling = root.path().join("dangling");
+    std::os::unix::fs::symlink(root.path().join("missing"), &dangling).unwrap();
+    assert!(matches!(
+        prepare_runtime_directory(&dangling),
+        Err(PlatformError::UnsafeRuntimeDirectory { path }) if path == dangling
+    ));
+    let regular = root.path().join("regular");
+    fs::write(&regular, b"untouched").unwrap();
+    assert!(matches!(
+        prepare_runtime_directory(&regular),
+        Err(PlatformError::UnsafeRuntimeDirectory { path }) if path == regular
+    ));
+    assert_eq!(fs::read(&regular).unwrap(), b"untouched");
+}
+
 #[cfg(feature = "host")]
 #[test]
 fn non_directory_runtime_path_and_mismatched_owners_are_rejected() {
@@ -1471,6 +1607,58 @@ fn rebuild_stop_recovers_unheld_corrupt_metadata_but_not_a_replaced_lock() {
     remove_exited_owner_socket(&named, &paths).unwrap();
     assert!(!paths.socket.exists());
     assert!(!HostLease::is_held(&paths).unwrap());
+}
+
+#[test]
+fn terminate_daemon_without_lock_protects_live_and_unowned_sockets() {
+    #[cfg(target_os = "macos")]
+    if !isolated_handoff_coordinator() {
+        return;
+    }
+    use std::time::Duration;
+
+    let root = tempdir().unwrap();
+    let paths = paths(root.path().to_path_buf());
+
+    // Neither lock nor socket exists: nothing to stop.
+    assert!(!terminate_daemon_at(&paths, Duration::from_secs(1)).unwrap());
+
+    // Missing lock with an inactive socket: never unlink without holding the
+    // current lock, so a concurrently starting daemon's socket cannot be lost.
+    leave_stale_socket(&paths.socket);
+    let stale_before = fs::symlink_metadata(&paths.socket).unwrap();
+    assert!(!terminate_daemon_at(&paths, Duration::from_secs(1)).unwrap());
+    let stale_after = fs::symlink_metadata(&paths.socket).unwrap();
+    assert_eq!(
+        (stale_after.dev(), stale_after.ino()),
+        (stale_before.dev(), stale_before.ino())
+    );
+    fs::remove_file(&paths.socket).unwrap();
+
+    // Missing lock with an actively listening socket: refuse rather than
+    // claiming no daemon is running or unlinking the live endpoint.
+    let live = crate::descriptor::bind(&paths.socket).unwrap();
+    let live_before = fs::symlink_metadata(&paths.socket).unwrap();
+    assert!(matches!(
+        terminate_daemon_at(&paths, Duration::from_secs(1)),
+        Err(PlatformError::AlreadyRunning { path }) if path == paths.socket
+    ));
+    let live_after = fs::symlink_metadata(&paths.socket).unwrap();
+    assert_eq!(
+        (live_after.dev(), live_after.ino()),
+        (live_before.dev(), live_before.ino())
+    );
+    assert!(std::os::unix::net::UnixStream::connect(&paths.socket).is_ok());
+    shut_down_test_listener(live);
+    fs::remove_file(&paths.socket).unwrap();
+
+    // Missing lock with a non-socket at the socket path: refuse and keep it.
+    fs::write(&paths.socket, b"untouched").unwrap();
+    assert!(matches!(
+        terminate_daemon_at(&paths, Duration::from_secs(1)),
+        Err(PlatformError::UnsafeSocketPath { path }) if path == paths.socket
+    ));
+    assert_eq!(fs::read(&paths.socket).unwrap(), b"untouched");
 }
 
 #[test]

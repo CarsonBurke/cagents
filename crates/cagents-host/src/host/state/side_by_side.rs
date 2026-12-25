@@ -1,7 +1,7 @@
 //! Restores several sessions at once.
 //!
-//! No window can connect until every session is back, and each spends most of
-//! its time waiting for its own helper or provider to answer.
+//! No window shows anything until every session is back, and each spends most
+//! of its time waiting for its own helper or provider to answer.
 
 use std::{
     convert::Infallible,
@@ -48,7 +48,7 @@ pub(super) fn try_each<T: Sync, R: Send, E: Send>(
                     .name("cagents-restore".into())
                     .spawn_scoped(scope, run)
                     .inspect_err(|error| {
-                        tracing::warn!(%error, "restoring fewer conversations at once");
+                        tracing::warn!(%error, "restoring fewer sessions at once");
                     })
                     .ok()
             })
