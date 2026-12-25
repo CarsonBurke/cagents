@@ -1334,6 +1334,84 @@ pub(super) mod tests {
         assert_eq!(app.palette.query(), Some("t"));
     }
 
+    /// Space held on a menu's Rename types nothing over the title while the
+    /// rename's surface opens. Once let go, a Space is typed as any letter is.
+    #[test]
+    fn a_space_held_on_a_menus_rename_keeps_the_title() {
+        use crate::app::tests::KeyPress;
+        use iced::advanced::{clipboard, mouse, widget::operation::focusable};
+        use iced::runtime::{UserInterface, user_interface::Cache};
+        use keyboard::key::Named;
+
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        struct Rename;
+        impl widget::menu::Action for Rename {
+            type Message = ();
+            fn message(&self) {}
+        }
+
+        let _surfaces = WithSurfaces::on();
+        let mut app = surface_app();
+        let row = widget::Id::new("channel");
+        let mut renderer = crate::app::tests::headless_renderer();
+        let mut menu = UserInterface::build(
+            crate::interaction::window_input(
+                crate::interaction::context_menu(
+                    widget::button::custom(iced::widget::Space::new().width(100).height(40))
+                        .id(row.clone())
+                        .on_press(()),
+                    widget::menu::items(
+                        &HashMap::new(),
+                        vec![widget::menu::Item::Button("Rename", None, Rename)],
+                    ),
+                ),
+                true,
+            ),
+            iced::Size::new(400.0, 400.0),
+            Cache::new(),
+            &mut renderer,
+        );
+        menu.operate(&renderer, &mut focusable::focus::<()>(row));
+        let mut chosen = Vec::new();
+        let mut send = |event| {
+            let _ = menu.update(
+                &[event],
+                mouse::Cursor::Available(iced::Point::new(390.0, 390.0)),
+                &mut renderer,
+                &mut clipboard::Null,
+                &mut chosen,
+            );
+            chosen.len()
+        };
+        let key = |press: KeyPress| iced::Event::Keyboard(press.event());
+        send(key(KeyPress::named(Named::ContextMenu)));
+        send(iced::Event::Window(window::Event::RedrawRequested(
+            std::time::Instant::now(),
+        )));
+        send(key(KeyPress::named(Named::ArrowDown)));
+        assert_eq!(send(key(KeyPress::character(" "))), 1, "Rename is chosen");
+
+        open_rename(&mut app);
+        show_overlay(&mut app);
+        let title = app.chrome_ui.rename_draft().map(str::to_owned);
+        assert!(title.as_ref().is_some_and(|title| !title.is_empty()));
+        assert_eq!(send(key(KeyPress::character(" ").repeat(true))), 1);
+        assert!(app.window_overlay_type_ahead(&typed(" ")).is_none());
+        assert_eq!(app.chrome_ui.rename_draft(), title.as_deref());
+
+        send(iced::Event::Keyboard(keyboard::Event::KeyReleased {
+            key: keyboard::Key::Character(" ".into()),
+            modified_key: keyboard::Key::Character(" ".into()),
+            physical_key: keyboard::key::Physical::Unidentified(
+                keyboard::key::NativeCode::Unidentified,
+            ),
+            location: keyboard::Location::Standard,
+            modifiers: keyboard::Modifiers::empty(),
+        }));
+        assert!(app.window_overlay_type_ahead(&typed(" ")).is_some());
+        assert_eq!(app.chrome_ui.rename_draft(), Some(" "));
+    }
+
     /// A palette command that opens a rename keeps the one surface, which
     /// shows the rename in the palette's place.
     #[test]
