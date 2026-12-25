@@ -19,7 +19,9 @@ agent, waits, and gets their results, an agent's message and a compaction, each
 worded for the model as Oh My Pi words it.
 `full-child-history` fills its live buffer before sending the saved transcript.
 `late-child-end` sends a saved reply before the live end of that same reply.
-`hold-for-update` keeps a turn active until the client aborts it.
+`hold-for-update` keeps a turn active until the client aborts it, or until
+`.config/fixture-omp-release-hold` exists in the fixture home, which the peer
+then removes.
 `yield-until-stop` emits a legacy nonterminal agent end, then acknowledges Stop
 without emitting a terminal event or prompt result.
 `refuse-while-working` starts an extension turn before refusing the prompt.
@@ -46,7 +48,9 @@ whose cursor is refused as busy and then stale before the replacement loads.
 new one.
 
 Run it through tests/fixtures/fixture-omp.sh, which checks that HOME is a
-marked fixture home. It writes nothing.
+marked fixture home. It writes nothing, unless `.config/fixture-omp-frames.log`
+exists there: each process then adds its arguments to that file, and every
+request it receives, as one JSON line each.
 """
 
 import json
@@ -62,7 +66,7 @@ for _fixture_parent in Path(__file__).resolve().parents:
     if (_fixture_parent / "scripts/fixture_home.py").is_file():
         sys.path.insert(0, str(_fixture_parent / "scripts"))
         break
-from fixture_home import require_fixture_home
+from fixture_home import open_fixture_write, require_fixture_home, unlink_fixture_file
 
 # The daemon keeps a child item's original when it exceeds the 64 KiB child
 # history budget, up to 1 MiB per original (crates/cagents-chat-host/src/chat/runtime/child_diagnostics.rs).
@@ -81,6 +85,8 @@ ROSTER_TASK = "Check the saved records."
 DELEGATED = {"Parser": "Check the parser", "Index": "Check the index"}
 EXTENSION_COMMAND = "wait-for-extension"
 EXTENSION_RELEASE = ".config/fixture-omp-release-extension"
+HOLD_RELEASE = ".config/fixture-omp-release-hold"
+FRAMES_LOG = ".config/fixture-omp-frames.log"
 ASYNC_COMMANDS = {"offline-custom": "custom", "offline-mcp": "mcp_prompt"}
 
 
@@ -297,6 +303,8 @@ class Peer:
                 self.answer(request)
                 self.send({"type": "prompt_result", "id": request["id"], "status": "error",
                            "agentInvoked": False, "error": {"message": reason}})
+            else:
+                threading.Thread(target=self.release_hold, args=(user,), daemon=True).start()
             return
         if prompt == "yield-until-stop":
             self.yielded = True
@@ -496,12 +504,28 @@ class Peer:
     def abort(self, request):
         self.yielded = False
         self.answer(request)
-        if self.held_turn is None:
-            return
-        user, self.held_turn = self.held_turn, None
-        reply = message("assistant", self.clock, "The fixture turn was interrupted.")
-        reply["stopReason"] = "aborted"
-        self.finish(user, reply)
+        with self.output:
+            if self.held_turn is None:
+                return
+            user, self.held_turn = self.held_turn, None
+            reply = message("assistant", self.clock, "The fixture turn was interrupted.")
+            reply["stopReason"] = "aborted"
+            self.finish(user, reply)
+
+    def release_hold(self, user):
+        """Finish the held turn once it is released, unless it ended before."""
+        release = self.home / HOLD_RELEASE
+        while not release.exists():
+            time.sleep(0.1)
+            if self.held_turn is not user:
+                return
+        with self.output:
+            if self.held_turn is not user:
+                return
+            self.held_turn = None
+            self.finish(user, message("assistant", self.clock, "The held turn finished."))
+        # A release ends this turn only: the next one waits for another.
+        unlink_fixture_file("HOME", release)
 
     def retry_worker(self):
         return {"id": RETRY_CHILD, "agent": "task", "description": "Retry worker",
@@ -683,11 +707,21 @@ def main(arguments):
                 (config / "fixture-omp-stale-roster").is_file(),
                 (config / "fixture-omp-same-timestamp").is_file(),
                 (config / "fixture-omp-history-retry").is_file(), home)
+    log = home / FRAMES_LOG
+    log = log if log.is_file() else None
+
+    def record(line):
+        if log is not None:
+            with open_fixture_write("HOME", log, "a") as frames:
+                frames.write(line + "\n")
+
+    record(json.dumps({"arguments": arguments}))
     peer.send({"type": "ready"})
     for line in sys.stdin:
         line = line.strip()
         if not line:
             continue
+        record(line)
         try:
             request = json.loads(line)
         except json.JSONDecodeError:
