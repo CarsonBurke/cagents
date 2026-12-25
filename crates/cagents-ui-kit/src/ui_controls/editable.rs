@@ -871,6 +871,30 @@ mod tests {
         assert_eq!(value, NAME);
     }
 
+    /// As in the text editor: every point of a word selects it alone, its
+    /// outer letters' outer halves too.
+    #[test]
+    fn a_double_click_in_a_field_takes_only_the_word_under_it() {
+        let mut words = Vec::new();
+        for x in (1..90).step_by(2).map(|x| x as f32) {
+            let mut value = "foo bar".to_owned();
+            let mut tree = typed_tree(&value);
+            let mut primary = PrimarySelection(String::new());
+            // A press too late to be the second of a double click is a first.
+            let doubled = (0..20).any(|_| {
+                for event in [pressed(mouse::Button::Left), released()] {
+                    typed(&mut value, false, &mut tree, &mut primary, x, event);
+                }
+                !primary.0.is_empty()
+            });
+            assert!(doubled, "at {x}");
+            if words.last() != Some(&primary.0) {
+                words.push(primary.0);
+            }
+        }
+        assert_eq!(words, ["foo", "bar"]);
+    }
+
     /// The desktop's clipboard, holding what was copied to it.
     #[derive(Default)]
     struct Copied(Vec<String>);

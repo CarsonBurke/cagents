@@ -1736,10 +1736,8 @@ pub fn update<'a, Message: Clone + 'static>(
                                     state.cursor.select_all(value);
                                 }
                             } else {
-                                state.cursor.select_range(
-                                    value.previous_start_of_word(position),
-                                    value.next_end_of_word(position),
-                                );
+                                let (start, end) = value.word_at(position);
+                                state.cursor.select_range(start, end);
                             }
                         }
                         state.dragging_state = Some(DraggingState::Selection);

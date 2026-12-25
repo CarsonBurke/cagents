@@ -354,3 +354,15 @@ cut, and Shift+Delete still deletes there.
 
 `shift_delete_and_ctrl_x_cut_the_selection_once_and_nothing_without_one` in
 `crates/cagents-ui-kit/src/ui_controls/editable.rs` covers it.
+
+# A double click takes one word in a text input
+
+A double click on the outer half of a word's first or last letter put the caret
+on the word's edge, and the selection then reached past that edge to the word
+beside it. `Value::word_at` now asks cosmic-text for the bounds it gives a word
+selection in a text editor, so a field and an editor select the same word (see
+`vendor/cosmic-text/LOCAL_CHANGES.md`). As there, punctuation is no word of its
+own. Moving and deleting by word are unchanged.
+
+`a_double_click_in_a_field_takes_only_the_word_under_it` in
+`crates/cagents-ui-kit/src/ui_controls/editable.rs` covers it.

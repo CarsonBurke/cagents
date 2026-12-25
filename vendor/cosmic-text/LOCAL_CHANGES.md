@@ -269,6 +269,10 @@ selection still takes both. Covered by `a_double_click_takes_only_the_word_under
 in cagents-ui-kit, for each of its two editors. Remove this patch when upstream
 keeps to the word.
 
+The two bounds are the public `word_selection_start` and `word_selection_end`,
+so that libcosmic's single-line `text_input`, which has no `Buffer` editor,
+selects the same word (see vendor/libcosmic/PATCH.md).
+
 A caret that reaches the word's edge therefore no longer takes the next word, so
 extending the selection has to start from that edge: `Action::Select` in
 vendor/iced-graphics does (see its README.cagents.md). Keep the two together.
