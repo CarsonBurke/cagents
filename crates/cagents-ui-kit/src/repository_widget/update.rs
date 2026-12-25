@@ -666,6 +666,12 @@ impl RepositoryRuntime {
                 let kept = matches!(&self.document, DocumentState::Loading { predecessor: Some(document) }
                     if matches!(&result, Ok(LoadedFile { source, content: FileContent::Editable { .. } })
                         if *source == document.source));
+                // Where the reader was in unsaved text is no place in the
+                // file's own, and is gone to once that text is back. A place
+                // asked for since comes before it.
+                let place = self.pending_editor_navigation.clone().filter(|_| {
+                    unsaved.is_some() && self.pending_line.is_none() && self.pending_match.is_none()
+                });
                 let task = self.update_inner(RepositoryAction::FileLoaded { identity, result });
                 if matches!(self.document, DocumentState::Failed { .. }) {
                     self.pending_line = line;
@@ -696,6 +702,14 @@ impl RepositoryRuntime {
                         }
                         self.push_lsp_edits(edits);
                         self.refresh_find_matches();
+                        self.pending_editor_navigation = place;
+                        if self.apply_pending_editor_navigation()
+                            && let DocumentState::Editable(document) = &mut self.document
+                        {
+                            document
+                                .content
+                                .restore_scroll_position(self.viewports.editor);
+                        }
                     }
                 }
                 if background {

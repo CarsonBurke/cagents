@@ -7,7 +7,12 @@
 //! until it is saved or given up, wherever the file itself is. Each running
 //! process has a directory of its own, held by a lock, so a copy whose process
 //! is gone is one nobody can save any more: opening its file again brings the
-//! text back, as edits the reader decides about.
+//! text back, as the unsaved edits it was.
+//!
+//! A copy follows its text closely and, handed to the system, outlives its
+//! process at once. Only what is on the disk itself outlives a power cut, and
+//! putting it there is slow, so that happens less often, beside the writing,
+//! and the last copy known to be there stays until the next one is.
 
 use std::{
     ffi::{OsStr, OsString},
@@ -18,15 +23,25 @@ use std::{
         fs::{DirBuilderExt, OpenOptionsExt},
     },
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, MutexGuard, OnceLock},
+    sync::{
+        Arc, Mutex, MutexGuard, OnceLock,
+        atomic::{AtomicU32, Ordering},
+    },
     time::{Duration, SystemTime},
 };
+
+use tokio::time::Instant;
 
 use super::MAX_EDITABLE_FILE_BYTES;
 use crate::repository_widget::text_editor::TextSnapshot;
 
 /// How long typing goes on between two copies of it.
-const COPY_INTERVAL: Duration = Duration::from_secs(2);
+const COPY_INTERVAL: Duration = Duration::from_millis(100);
+/// How many times as long as a copy took the next one waits, so that a large
+/// file's copies take little of the computer.
+const REST: u32 = 10;
+/// How long typing goes on between two copies put on the disk itself.
+const SYNC_INTERVAL: Duration = Duration::from_secs(2);
 /// How long at most a copy that failed, as on a full disk, waits to be tried
 /// again.
 const LONGEST_RETRY: Duration = Duration::from_secs(60);
@@ -69,17 +84,90 @@ impl Place {
         Self { device, path }
     }
 
-    /// What the names of every copy of this file start with. The version of
-    /// the file the copy is an edit of comes next.
-    fn copy_prefix(&self) -> String {
+    fn hash(&self) -> blake3::Hash {
         let mut name = blake3::Hasher::new();
         if let Some(device) = &self.device {
             // No path holds a zero byte, so none here reads as one there.
             name.update(device.as_bytes()).update(&[0]);
         }
         name.update(self.path.as_os_str().as_bytes());
-        format!("{}-", name.finalize().to_hex())
+        name.finalize()
     }
+}
+
+/// What the name of a copy says of the text in it.
+///
+/// Every version of the editor reads the place and the base, and that all of
+/// the file is the text. The copies of versions that have only one for each
+/// buffer end with something else that makes their name unique.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CopyName {
+    place: blake3::Hash,
+    base: blake3::Hash,
+    saving: Option<blake3::Hash>,
+    written: Option<Written>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Written {
+    /// Tells the whole text from one a power cut left in part.
+    check: String,
+    /// The buffer the text is from, among those of its process.
+    buffer: u32,
+    /// Counts the copies of that buffer.
+    number: u32,
+}
+
+impl CopyName {
+    fn of(copy: &Path) -> Option<Self> {
+        let mut parts = copy.file_name()?.to_str()?.split('-');
+        let mut hash = || blake3::Hash::from_hex(parts.next()?).ok();
+        let (place, base) = (hash()?, hash()?);
+        let written = |check: &str, buffer: &str, number: &str| {
+            Some(Written {
+                check: check.to_owned(),
+                buffer: buffer.parse().ok()?,
+                number: number.parse().ok()?,
+            })
+        };
+        let (saving, written) = match parts.collect::<Vec<_>>()[..] {
+            [check, buffer, number] => (None, Some(written(check, buffer, number)?)),
+            [saving, check, buffer, number] => (
+                Some(blake3::Hash::from_hex(saving).ok()?),
+                Some(written(check, buffer, number)?),
+            ),
+            _ => (None, None),
+        };
+        Some(Self {
+            place,
+            base,
+            saving,
+            written,
+        })
+    }
+}
+
+impl std::fmt::Display for CopyName {
+    fn fmt(&self, name: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(name, "{}-{}", self.place.to_hex(), self.base.to_hex())?;
+        if let Some(saving) = &self.saving {
+            write!(name, "-{}", saving.to_hex())?;
+        }
+        match &self.written {
+            Some(Written {
+                check,
+                buffer,
+                number,
+            }) => write!(name, "-{check}-{buffer}-{number}"),
+            None => Ok(()),
+        }
+    }
+}
+
+/// What [`Written::check`] is for `text`: half a hash, as a file's name has no
+/// room for another whole one.
+fn check(text: &str) -> String {
+    blake3::hash(text.as_bytes()).to_hex()[..32].to_owned()
 }
 
 /// The newest text a finished process left unsaved for the file at `place`.
@@ -92,19 +180,33 @@ pub(crate) fn find(place: &Place) -> Option<Recovered> {
 pub fn find_other_than(text: &str, place: &Place) -> Option<Recovered> {
     let found = find(place)?;
     if found.text == text {
-        remove(&found.copy);
+        found.copies.iter().for_each(|copy| remove(copy));
         return None;
     }
     Some(found)
 }
 
-/// Unsaved text found again, and the copy it was read from.
+/// Unsaved text found again, and the copies its buffer left.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Recovered {
     pub text: String,
     /// The version of the file the text was an edit of.
-    pub base: blake3::Hash,
-    copy: PathBuf,
+    base: blake3::Hash,
+    /// What a save under way was putting in the file while the text was
+    /// edited on.
+    saving: Option<blake3::Hash>,
+    /// The one the text was read from, and any earlier ones.
+    copies: Vec<PathBuf>,
+}
+
+impl Recovered {
+    /// The version of the file the text is an edit of, where the file now is
+    /// the version `now`.
+    pub fn base(&self, now: blake3::Hash) -> blake3::Hash {
+        self.saving
+            .filter(|saved| *saved == now)
+            .unwrap_or(self.base)
+    }
 }
 
 struct Store {
@@ -172,24 +274,18 @@ impl Store {
     }
 
     fn find(&self, place: &Place) -> Option<Recovered> {
-        let prefix = place.copy_prefix();
+        let place = place.hash();
         let mut found: Vec<_> = self
             .abandoned()
             .flat_map(|directory| copies(&directory))
             .filter_map(|(written, copy)| {
-                let base = copy
-                    .file_name()?
-                    .to_str()?
-                    .strip_prefix(&prefix)?
-                    .split_once('-')?
-                    .0;
-                let base = blake3::Hash::from_hex(base).ok()?;
-                Some((written, copy, base))
+                let name = CopyName::of(&copy).filter(|name| name.place == place)?;
+                Some((written, copy, name))
             })
             .collect();
         found.sort_unstable_by(|left, right| (right.0, &right.1).cmp(&(left.0, &left.1)));
-        // One that can't be read doesn't hide an older one that can.
-        found.into_iter().find_map(|(_, copy, base)| {
+        // One that can't be read, or isn't whole, doesn't hide an older one.
+        found.into_iter().find_map(|(_, copy, name)| {
             let mut text = String::new();
             File::open(&copy)
                 .and_then(|file| {
@@ -198,7 +294,17 @@ impl Store {
                 })
                 .inspect_err(|error| tracing::warn!(%error, "could not read an unsaved copy"))
                 .ok()?;
-            (text.len() as u64 <= MAX_EDITABLE_FILE_BYTES).then_some(Recovered { text, base, copy })
+            let whole = text.len() as u64 <= MAX_EDITABLE_FILE_BYTES
+                && name
+                    .written
+                    .as_ref()
+                    .is_none_or(|written| written.check == check(&text));
+            whole.then(|| Recovered {
+                text,
+                base: name.base,
+                saving: name.saving,
+                copies: copies_of_its_buffer(copy, &name),
+            })
         })
     }
 
@@ -228,6 +334,23 @@ impl Store {
             }
         }
     }
+}
+
+/// `copy` and the others its buffer left, wherever its file was then: all are
+/// settled with the newest, or an older one would come back after it.
+fn copies_of_its_buffer(copy: PathBuf, name: &CopyName) -> Vec<PathBuf> {
+    let (Some(written), Some(directory)) = (&name.written, copy.parent()) else {
+        return vec![copy];
+    };
+    copies(directory)
+        .into_iter()
+        .map(|(_, path)| path)
+        .filter(|path| {
+            CopyName::of(path)
+                .and_then(|other| other.written)
+                .is_some_and(|other| other.buffer == written.buffer)
+        })
+        .collect()
 }
 
 /// The finished copies in one process's directory, with when each was made.
@@ -283,6 +406,28 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 #[derive(Default)]
 pub struct UnsavedCopy(Arc<Mutex<Copy>>);
 
+/// What there is to keep of a buffer.
+pub struct Edits {
+    pub text: Text,
+    /// What a save that hasn't answered may have put in the file, which the
+    /// text is then an edit of.
+    pub saving: Option<Saving>,
+}
+
+pub enum Saving {
+    Text(Text),
+    Version(blake3::Hash),
+}
+
+impl Saving {
+    fn version(&self) -> blake3::Hash {
+        match self {
+            Self::Text(text) => blake3::hash(text.whole().as_bytes()),
+            Self::Version(version) => *version,
+        }
+    }
+}
+
 /// Text to keep, as its buffer hands it over.
 pub enum Text {
     /// Put together by whoever writes it.
@@ -301,6 +446,7 @@ impl Text {
 
 impl From<TextSnapshot> for Text {
     fn from(text: TextSnapshot) -> Self {
+        // Put together, it would stay so for as long as any buffer has it.
         Self::Snapshot(text.without_cached_text())
     }
 }
@@ -317,15 +463,56 @@ struct Copy {
     asked: Option<Asked>,
     /// The text to write next, and what it is a copy of, while a write is
     /// due or running.
-    next: Option<(Asked, Text)>,
+    next: Option<(Asked, Edits)>,
     writing: bool,
     /// Counts the times the copy was given up, so a write that was running
     /// meanwhile puts nothing back.
     cleared: u64,
+    /// This buffer's number in the names of its copies.
+    buffer: Option<u32>,
+    /// How many copies of it were written.
+    count: u32,
+    /// The newest copy.
     written: Option<PathBuf>,
-    /// The copy this text was recovered from, kept until this buffer has its
-    /// own.
-    recovered: Option<PathBuf>,
+    /// Whether the newest copy is still to be put on the disk itself.
+    sync_due: bool,
+    /// The copy being put there.
+    syncing: Option<PathBuf>,
+    /// The newest one that is there.
+    synced: Option<PathBuf>,
+    /// When the last one was, unless the next is to follow at once.
+    last_sync: Option<Instant>,
+    /// The copies this text was recovered from, kept until one of this
+    /// buffer's own is on the disk itself.
+    recovered: Vec<PathBuf>,
+}
+
+impl Copy {
+    /// Removes `older`, which another copy took the place of, unless it is
+    /// still needed for another reason.
+    fn retire(&self, older: Option<PathBuf>) {
+        let needed = [&self.written, &self.syncing, &self.synced];
+        if let Some(older) = older
+            && !needed.into_iter().flatten().any(|copy| *copy == older)
+        {
+            remove(&older);
+        }
+    }
+
+    /// The copy to put on the disk itself now, if it is time to.
+    fn next_sync(&mut self) -> Option<PathBuf> {
+        if !self.sync_due
+            || self.syncing.is_some()
+            || self
+                .last_sync
+                .is_some_and(|last| last.elapsed() < SYNC_INTERVAL)
+        {
+            return None;
+        }
+        self.sync_due = false;
+        self.syncing = self.written.clone();
+        self.syncing.clone()
+    }
 }
 
 /// One state of a buffer's text, and the file it belongs to, which can move
@@ -342,22 +529,22 @@ impl UnsavedCopy {
     /// The copy of a buffer whose text was just recovered.
     pub fn recovered(from: Recovered) -> Self {
         Self(Arc::new(Mutex::new(Copy {
-            recovered: Some(from.copy),
+            recovered: from.copies,
             ..Copy::default()
         })))
     }
 
-    /// Keeps `text`, the buffer of the file at `place` at `revision` made from
-    /// the version `base` of it, answering the work that writes it unless some
-    /// is under way already, which then takes this text.
-    pub fn keep<T: Into<Text>>(
+    /// Keeps `edits`, the buffer of the file at `place` at `revision` made from
+    /// the version `base` of it, answering the work that writes them unless
+    /// some is under way already, which then takes these.
+    pub fn keep(
         &self,
         place: Place,
         base: blake3::Hash,
         revision: u64,
-        text: impl FnOnce() -> T,
+        edits: impl FnOnce() -> Edits,
     ) -> Option<impl Future<Output = ()> + Send + 'static> {
-        self.keep_with(STORE.get()?, place, base, revision, || text().into())
+        self.keep_with(STORE.get()?, place, base, revision, edits)
     }
 
     fn keep_with(
@@ -366,7 +553,7 @@ impl UnsavedCopy {
         place: Place,
         base: blake3::Hash,
         revision: u64,
-        text: impl FnOnce() -> Text,
+        edits: impl FnOnce() -> Edits,
     ) -> Option<impl Future<Output = ()> + Send + 'static> {
         let asked = Asked {
             place,
@@ -377,8 +564,17 @@ impl UnsavedCopy {
         if copy.asked.as_ref() == Some(&asked) {
             return None;
         }
+        if copy
+            .asked
+            .as_ref()
+            .is_some_and(|last| last.place != asked.place)
+        {
+            // Until the next sync, an earlier copy says the text belongs to
+            // the file where it no longer is.
+            copy.last_sync = None;
+        }
         copy.asked = Some(asked.clone());
-        copy.next = Some((asked, text()));
+        copy.next = Some((asked, edits()));
         if std::mem::replace(&mut copy.writing, true) {
             return None;
         }
@@ -388,11 +584,12 @@ impl UnsavedCopy {
             let mut wait = COPY_INTERVAL;
             loop {
                 tokio::time::sleep(wait).await;
+                let began = Instant::now();
                 let writes = shared.clone();
                 let written = tokio::task::spawn_blocking(move || write_next(store, &writes)).await;
                 wait = match written {
-                    Ok(Turn::Done) => COPY_INTERVAL,
-                    Ok(Turn::Failed) => (wait * 2).min(LONGEST_RETRY),
+                    Ok(Turn::Done) => (began.elapsed() * REST).clamp(COPY_INTERVAL, SYNC_INTERVAL),
+                    Ok(Turn::Failed) => (wait * 2).clamp(SYNC_INTERVAL, LONGEST_RETRY),
                     Ok(Turn::NothingLeft) => break,
                     Err(error) => {
                         tracing::warn!(%error, "could not keep a copy of unsaved text");
@@ -403,6 +600,15 @@ impl UnsavedCopy {
                         break;
                     }
                 };
+                let sync = lock(&shared).next_sync();
+                if let Some(path) = sync {
+                    // On its own, as a busy disk can take seconds, and the
+                    // next copy doesn't wait for it.
+                    let syncs = shared.clone();
+                    drop(tokio::task::spawn_blocking(move || {
+                        sync_copy(&syncs, &path);
+                    }));
+                }
             }
         })
     }
@@ -413,12 +619,12 @@ impl UnsavedCopy {
         copy.asked = None;
         copy.next = None;
         copy.cleared += 1;
-        for path in [copy.written.take(), copy.recovered.take()]
-            .into_iter()
-            .flatten()
-        {
-            remove(&path);
-        }
+        copy.sync_due = false;
+        let mut copies = std::mem::take(&mut copy.recovered);
+        copies.extend(copy.written.take());
+        copies.extend(copy.syncing.take());
+        copies.extend(copy.synced.take());
+        copies.iter().for_each(|copy| remove(copy));
     }
 }
 
@@ -429,12 +635,13 @@ pub fn leave_for_test(directory: &Path, place: &Place, base: &str, text: &str) {
     let session = directory.join(uuid::Uuid::new_v4().to_string());
     DirBuilder::new().recursive(true).create(&session).unwrap();
     private_file(&session.join(LOCK)).unwrap();
-    let copy = session.join(format!(
-        "{}{}-1",
-        place.copy_prefix(),
-        blake3::hash(base.as_bytes()).to_hex()
-    ));
-    private_file(&copy)
+    let name = CopyName {
+        place: place.hash(),
+        base: blake3::hash(base.as_bytes()),
+        saving: None,
+        written: None,
+    };
+    private_file(&session.join(name.to_string()))
         .and_then(|mut copy| copy.write_all(text.as_bytes()))
         .unwrap();
 }
@@ -442,78 +649,123 @@ pub fn leave_for_test(directory: &Path, place: &Place, base: &str, text: &str) {
 /// What became of one turn at writing.
 #[derive(Debug, PartialEq, Eq)]
 enum Turn {
+    /// Wrote what there was, or only waits for the disk itself.
     Done,
     /// The text is still to be written.
     Failed,
     NothingLeft,
 }
 
-/// Puts all of `text` on disk in `directory`, not yet as anybody's copy.
+/// Puts all of `text` in `directory`, not yet as anybody's copy.
 fn write_unfinished(directory: &Path, text: &str) -> io::Result<PathBuf> {
     let path = directory.join(format!("{UNFINISHED}{}", uuid::Uuid::new_v4()));
-    let mut file = private_file(&path)?;
-    file.write_all(text.as_bytes())
-        .and_then(|()| file.sync_all())
+    private_file(&path)?
+        .write_all(text.as_bytes())
         .inspect_err(|_| remove(&path))?;
     Ok(path)
 }
 
 /// Writes the newest text asked for.
 fn write_next(store: &Store, shared: &Mutex<Copy>) -> Turn {
-    let (asked, text, cleared) = {
+    static BUFFERS: AtomicU32 = AtomicU32::new(0);
+    let (asked, edits, cleared, buffer, number) = {
         let mut copy = lock(shared);
-        let Some((asked, text)) = copy.next.take() else {
+        let Some((asked, edits)) = copy.next.take() else {
+            if copy.sync_due {
+                return Turn::Done;
+            }
             copy.writing = false;
             return Turn::NothingLeft;
         };
-        (asked, text, copy.cleared)
+        let buffer = *copy
+            .buffer
+            .get_or_insert_with(|| BUFFERS.fetch_add(1, Ordering::Relaxed));
+        copy.count = copy.count.wrapping_add(1);
+        (asked, edits, copy.cleared, buffer, copy.count)
     };
     // Written beside the last copy, which is only removed once this one is
     // whole and has its name: a crash at any point leaves one of them.
     let written = store.session().and_then(|directory| {
-        let unfinished = write_unfinished(&directory, &text.whole())?;
-        let path = directory.join(format!(
-            "{}{}-{}",
-            asked.place.copy_prefix(),
-            asked.base.to_hex(),
-            uuid::Uuid::new_v4()
-        ));
+        let text = edits.text.whole();
+        let name = CopyName {
+            place: asked.place.hash(),
+            base: asked.base,
+            saving: edits.saving.as_ref().map(Saving::version),
+            written: Some(Written {
+                check: check(&text),
+                buffer,
+                number,
+            }),
+        };
+        let unfinished = write_unfinished(&directory, &text)?;
+        let path = directory.join(name.to_string());
         fs::rename(&unfinished, &path).inspect_err(|_| remove(&unfinished))?;
-        // Not every filesystem can do this, and the copy is whole without it.
-        if let Err(error) = File::open(&directory).and_then(|directory| directory.sync_all()) {
-            tracing::debug!(%error, "could not sync the directory of unsaved copies");
-        }
         Ok(path)
     });
-    let path = match written {
-        Ok(path) => path,
+    let mut copy = lock(shared);
+    match written {
+        Ok(path) if copy.cleared != cleared => remove(&path),
+        Ok(path) => {
+            copy.sync_due = true;
+            let older = copy.written.replace(path);
+            copy.retire(older);
+        }
         Err(error) => {
             tracing::warn!(%error, "could not keep a copy of unsaved text");
-            let mut copy = lock(shared);
             if copy.cleared == cleared && copy.next.is_none() {
-                copy.next = Some((asked, text));
+                copy.next = Some((asked, edits));
             }
             return Turn::Failed;
         }
-    };
-    let mut copy = lock(shared);
-    if copy.cleared != cleared {
-        remove(&path);
-        return Turn::Done;
-    }
-    for older in [copy.written.replace(path), copy.recovered.take()]
-        .into_iter()
-        .flatten()
-    {
-        remove(&older);
     }
     Turn::Done
+}
+
+/// Puts the copy at `path` on the disk itself, and removes the ones that were
+/// kept until it is there.
+fn sync_copy(shared: &Mutex<Copy>, path: &Path) {
+    let synced = File::open(path).and_then(|copy| copy.sync_all());
+    // Not every filesystem can do this, and the copy is whole without it.
+    if let Some(Err(error)) = path
+        .parent()
+        .map(|directory| File::open(directory).and_then(|directory| directory.sync_all()))
+    {
+        tracing::debug!(%error, "could not sync the directory of unsaved copies");
+    }
+    let mut copy = lock(shared);
+    copy.last_sync = Some(Instant::now());
+    // Not the one any more once the text was saved or given up meanwhile.
+    let Some(path) = copy.syncing.take_if(|syncing| syncing.as_path() == path) else {
+        return;
+    };
+    match synced {
+        Ok(()) => {
+            let older = copy.synced.replace(path);
+            copy.retire(older);
+            for recovered in std::mem::take(&mut copy.recovered) {
+                remove(&recovered);
+            }
+        }
+        // Trying again says nothing: the system forgets what it could not
+        // write. The next copy is written afresh.
+        Err(error) => {
+            tracing::warn!(%error, "an unsaved copy might not survive a power cut");
+            copy.retire(Some(path));
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::repository_widget::text_editor::Content;
+
+    fn edits(text: &str) -> Edits {
+        Edits {
+            text: snapshot(text),
+            saving: None,
+        }
+    }
 
     fn snapshot(text: &str) -> Text {
         Content::<cosmic::Renderer>::with_text(text)
@@ -534,11 +786,32 @@ mod tests {
     }
 
     /// Asks for `text` to be kept and writes it, as the timer would.
-    fn keep(copy: &UnsavedCopy, store: &'static Store, file: &Place, revision: u64, text: &str) {
+    fn write(copy: &UnsavedCopy, store: &'static Store, file: &Place, revision: u64, text: &str) {
         let _work = copy.keep_with(store, file.clone(), version("base"), revision, || {
-            snapshot(text)
+            edits(text)
         });
         assert_eq!(write_next(store, &copy.0), Turn::Done);
+    }
+
+    /// Puts the newest copy on the disk itself, as the timer would in time.
+    fn sync(copy: &UnsavedCopy) {
+        let path = {
+            let mut copy = lock(&copy.0);
+            copy.last_sync = None;
+            copy.next_sync().expect("a copy to sync")
+        };
+        sync_copy(&copy.0, &path);
+    }
+
+    fn keep(copy: &UnsavedCopy, store: &'static Store, file: &Place, revision: u64, text: &str) {
+        write(copy, store, file, revision, text);
+        sync(copy);
+    }
+
+    /// The copy the text of `found` was read from.
+    fn newest(found: &Recovered) -> &Path {
+        let read = |copy: &&PathBuf| fs::read_to_string(copy).is_ok_and(|text| text == found.text);
+        found.copies.iter().find(read).unwrap()
     }
 
     /// Ends the process `store` stands for, which lets its lock go. A child
@@ -564,34 +837,88 @@ mod tests {
         end(before);
         let found = after.find(file).expect("the unsaved text");
         assert_eq!(found.text, "second");
-        assert_eq!(found.base, version("base"));
+        assert_eq!(found.base(version("something else")), version("base"));
+        assert_eq!(found.copies.len(), 1, "only the newest text is kept");
+        let [copy] = &found.copies[..] else {
+            unreachable!()
+        };
         // Files opened together look for theirs at the same time.
-        let looking = File::open(found.copy.with_file_name(LOCK)).unwrap();
+        let looking = File::open(copy.with_file_name(LOCK)).unwrap();
         looking.try_lock_shared().unwrap();
         assert_eq!(after.find(file).as_ref(), Some(&found));
         drop(looking);
         assert_eq!(after.find(&here("/project/other.txt")), None);
-        assert_eq!(
-            copies(found.copy.parent().unwrap()).len(),
-            1,
-            "only the newest text is kept"
-        );
-        let mode = std::os::unix::fs::PermissionsExt::mode(
-            &fs::metadata(&found.copy).unwrap().permissions(),
-        );
+        let mode =
+            std::os::unix::fs::PermissionsExt::mode(&fs::metadata(copy).unwrap().permissions());
         assert_eq!(mode & 0o077, 0, "nobody else reads it");
 
-        // The window that takes it over holds it until its own copy is
-        // written, and then only that one is left.
+        // The window that takes it over holds it until its own copy is on
+        // the disk itself, and then only that one is left.
         let recovered = UnsavedCopy::recovered(found.clone());
-        assert!(found.copy.exists());
-        keep(&recovered, after, file, 1, "second, and more");
-        assert!(!found.copy.exists());
+        write(&recovered, after, file, 1, "second, and more");
+        assert!(copy.exists());
+        sync(&recovered);
+        assert!(!copy.exists());
         end(after);
         let last = store(root.path()).find(file).unwrap();
         assert_eq!(last.text, "second, and more");
         recovered.clear();
         assert_eq!(store(root.path()).find(file), None);
+    }
+
+    /// Typing on, the newest text comes back after a kill. After a power cut,
+    /// which can take what was not on the disk itself, the last text that was
+    /// there does. Whichever is dealt with, no other one comes back later.
+    #[test]
+    fn the_newest_whole_text_comes_back_and_only_that() {
+        for cut in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let (before, after) = (store(root.path()), store(root.path()));
+            let file = &here("/project/notes.txt");
+            let copy = UnsavedCopy::default();
+            // The first one is synced at once, and the next in its time.
+            write(&copy, before, file, 1, "synced");
+            let first = lock(&copy.0).next_sync().unwrap();
+            sync_copy(&copy.0, &first);
+            write(&copy, before, file, 2, "typed on");
+            write(&copy, before, file, 3, "typed on further");
+            assert_eq!(write_next(before, &copy.0), Turn::Done, "a sync is due");
+            end(before);
+
+            let found = after.find(file).unwrap();
+            assert_eq!(found.text, "typed on further");
+            assert_eq!(found.copies.len(), 2);
+            let found = if cut {
+                fs::write(newest(&found), "typed").unwrap();
+                after.find(file).unwrap()
+            } else {
+                found
+            };
+            assert_eq!(found.text, if cut { "synced" } else { "typed on further" });
+            UnsavedCopy::recovered(found).clear();
+            assert_eq!(after.find(file), None);
+        }
+    }
+
+    /// Text typed on while it was being saved is an edit of whichever of the
+    /// two versions the file was left with.
+    #[test]
+    fn text_typed_during_a_save_is_an_edit_of_what_was_saved() {
+        let root = tempfile::tempdir().unwrap();
+        let (before, after) = (store(root.path()), store(root.path()));
+        let file = &here("/project/notes.txt");
+        let copy = UnsavedCopy::default();
+        let _work = copy.keep_with(before, file.clone(), version("base"), 1, || Edits {
+            text: snapshot("typed on"),
+            saving: Some(Saving::Text(snapshot("typed"))),
+        });
+        assert_eq!(write_next(before, &copy.0), Turn::Done);
+        end(before);
+        let found = after.find(file).unwrap();
+        assert_eq!(found.text, "typed on");
+        assert_eq!(found.base(version("base")), version("base"));
+        assert_eq!(found.base(version("typed")), version("typed"));
+        assert_eq!(found.base(version("an agent's")), version("base"));
     }
 
     /// Whatever a crash cut off, the last whole copy is what comes back.
@@ -603,15 +930,18 @@ mod tests {
         keep(&UnsavedCopy::default(), before, file, 1, "all of it");
         end(before);
         let whole = after.find(file).unwrap();
+        let copy = &whole.copies[0];
 
-        let unfinished = write_unfinished(whole.copy.parent().unwrap(), "all o").unwrap();
+        let unfinished = write_unfinished(copy.parent().unwrap(), "all o").unwrap();
         assert_eq!(after.find(file).as_ref(), Some(&whole));
 
-        // Newer and under its own name, but cut inside a letter.
-        let broken = whole.copy.with_file_name(format!(
-            "{}{}-1",
-            file.copy_prefix(),
-            version("base").to_hex()
+        // Newer and under a name as an older version gives it, but cut
+        // inside a letter.
+        let broken = copy.with_file_name(format!(
+            "{}-{}-{}",
+            file.hash().to_hex(),
+            version("base").to_hex(),
+            uuid::Uuid::new_v4()
         ));
         fs::write(&broken, [0xc3]).unwrap();
         File::options()
@@ -625,6 +955,9 @@ mod tests {
         after.prune();
         assert!(!unfinished.exists(), "nobody finishes it");
         assert_eq!(after.find(file).as_ref(), Some(&whole));
+
+        fs::write(&broken, "from an older version").unwrap();
+        assert_eq!(after.find(file).unwrap().text, "from an older version");
     }
 
     #[test]
@@ -633,9 +966,7 @@ mod tests {
         let (before, after) = (store(root.path()), store(root.path()));
         let file = &here("/project/notes.txt");
         let copy = UnsavedCopy::default();
-        let _work = copy.keep_with(before, file.clone(), version("base"), 1, || {
-            snapshot("typed")
-        });
+        let _work = copy.keep_with(before, file.clone(), version("base"), 1, || edits("typed"));
         assert!(
             copy.keep_with(before, file.clone(), version("base"), 1, || unreachable!(
                 "already asked for"
@@ -656,9 +987,7 @@ mod tests {
         // Something else stands where the copies go.
         fs::write(&before.directory, "").unwrap();
         let copy = UnsavedCopy::default();
-        let _work = copy.keep_with(before, file.clone(), version("base"), 1, || {
-            snapshot("typed")
-        });
+        let _work = copy.keep_with(before, file.clone(), version("base"), 1, || edits("typed"));
         assert_eq!(write_next(before, &copy.0), Turn::Failed);
         fs::remove_file(&before.directory).unwrap();
         assert_eq!(write_next(before, &copy.0), Turn::Done);
@@ -692,7 +1021,7 @@ mod tests {
         let found = after.find(old).unwrap();
         File::options()
             .write(true)
-            .open(&found.copy)
+            .open(newest(&found))
             .unwrap()
             .set_modified(SystemTime::now() - KEPT_FOR - Duration::from_secs(60))
             .unwrap();

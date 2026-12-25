@@ -287,8 +287,9 @@ impl State {
     /// Puts what a window that is gone left unsaved over the file just
     /// loaded.
     pub(super) fn recover_unsaved(&mut self, left: unsaved::Recovered) {
-        self.edited_older =
-            (left.base != blake3::hash(self.original.as_bytes())).then_some(left.base);
+        let now = blake3::hash(self.original.as_bytes());
+        let base = left.base(now);
+        self.edited_older = (base != now).then_some(base);
         self.content = text_editor::Content::with_text(&left.text);
         self.sync_content_dirty();
         self.unsaved_copy = UnsavedCopy::recovered(left);
@@ -323,7 +324,20 @@ impl State {
                 self.edited_older
                     .unwrap_or_else(|| blake3::hash(self.original.as_bytes())),
                 self.content_revision,
-                || self.content.text(),
+                || unsaved::Edits {
+                    text: self.content.text().into(),
+                    saving: match &self.pending {
+                        Some(Operation::Write { content, .. }) => {
+                            Some(blake3::hash(content.as_bytes()))
+                        }
+                        // One whose answer was lost may still have landed.
+                        _ => self
+                            .unconfirmed_save
+                            .as_ref()
+                            .and_then(|save| save.submissions.iter().next().copied()),
+                    }
+                    .map(unsaved::Saving::Version),
+                },
             )
             .map_or_else(Task::none, |writes| iced::Task::future(writes).discard())
     }

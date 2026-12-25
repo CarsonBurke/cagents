@@ -743,16 +743,6 @@ impl EditorDocument {
         })
     }
 
-    /// Whether the reader is only asked about text a window that is gone left
-    /// behind: the file is still the one that text was made from.
-    pub(super) fn recovered_over_its_own_file(&self) -> bool {
-        self.disk_version
-            .as_ref()
-            .is_some_and(|version| version.origin == DiskVersionOrigin::Recovered)
-            && self.older_than_file().is_none()
-            && !self.save_was_refused_for_newer()
-    }
-
     /// Whether the last save found the file changed. What it holds now may
     /// not have been read yet.
     pub(super) fn save_was_refused_for_newer(&self) -> bool {
@@ -800,18 +790,17 @@ impl EditorDocument {
     }
 
     /// Puts text a window that is gone never saved over the file just read,
-    /// as edits the reader decides about. Reported like
-    /// [`EditorDocument::step_history`].
+    /// as the unsaved edits it was, asking about it if the file has changed
+    /// since. Reported like [`EditorDocument::step_history`].
     pub(super) fn recover_unsaved(
         &mut self,
         recovered: crate::editor::unsaved::Recovered,
     ) -> Vec<Option<LspTextEdit>> {
-        let edits = self.carry_text_made_from(&recovered.text, recovered.base, true);
+        let base = recovered.base(self.disk_hash);
+        let edits = self.carry_text_made_from(&recovered.text, base, true);
         self.unsaved_copy = crate::editor::unsaved::UnsavedCopy::recovered(recovered);
         self.settle_unsaved_copy();
-        if self.dirty {
-            self.ask_about(DiskVersionOrigin::Recovered);
-        }
+        self.ask_if_older();
         edits
     }
 

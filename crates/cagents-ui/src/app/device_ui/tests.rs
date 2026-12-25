@@ -8025,6 +8025,32 @@ fn type_in_files_behind_a_worktree_form() {
     keep_files_edits(&mut app);
 }
 
+/// Text typed in Files while a save of it was on its way is an edit of what
+/// that save put on the device, and nothing to warn about.
+#[test]
+fn text_typed_in_files_during_a_save_goes_over_what_was_saved() {
+    let directory = std::path::Path::new("/remote/project");
+    let Some(_copies) = after_a_killed_window(
+        "app::device_ui::tests::text_typed_in_files_during_a_save_goes_over_what_was_saved",
+        || {
+            let mut app = super::super::tests::context_inspector_test_app(false);
+            read_in_files(&mut app, directory, "notes.txt", "alpha");
+            type_in_files(&mut app, '!');
+            drop(app.update_device(Action::Save));
+            type_in_files(&mut app, '?');
+            assert!(app.device_ui.saving());
+            keep_files_edits(&mut app);
+        },
+    ) else {
+        return;
+    };
+    let mut app = super::super::tests::context_inspector_test_app(false);
+    read_in_files(&mut app, directory, "notes.txt", "!alpha");
+    assert_eq!(app.device_ui.content.text(), "!?alpha");
+    assert!(app.device_ui.dirty());
+    assert_eq!(app.device_ui.edited_older, None);
+}
+
 /// Edits of an older version of the file say so until they are saved or
 /// discarded, also once the window that brought them back was killed too.
 #[test]
