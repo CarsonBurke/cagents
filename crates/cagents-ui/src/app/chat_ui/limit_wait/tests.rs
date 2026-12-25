@@ -197,6 +197,53 @@ fn a_press_is_answered_before_an_older_question() {
     assert_eq!(buttons, ["Try now", "Don’t continue"]);
 }
 
+/// The answer to a press is addressed to the pane it was pressed in. One that
+/// reconnects meanwhile asks anew, rather than waiting for it for good.
+#[test]
+fn a_press_the_chat_reconnected_during_does_not_hold_up_the_line() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let target = asked(&mut app);
+    let waiting = view(&app, target);
+    answer(&mut app, target, Ok(vec![waiting.clone()]));
+    drop(app.change_limit_wait(target, LimitWaitChange::Stop));
+    let pressed = chat_runtime(&app, target.card).limit_wait.asked.clone();
+
+    let moved = app.chat_ui.next_target(target.card);
+    app.chat_runtime_mut(target).unwrap().retarget(moved);
+    drop(app.handle_chat_ui(Action::LimitWaitRead(
+        target,
+        pressed.unwrap(),
+        Ok(Some(LimitWaitsReply { waits: Vec::new() })),
+    )));
+    assert!(!chat_runtime(&app, target.card).limit_wait.changing);
+    drop(app.ask_limit_wait(moved));
+    let ended = LimitWaitView {
+        state: LimitWaitState::Ended,
+        ..waiting
+    };
+    answer(&mut app, moved, Ok(vec![ended]));
+    let (words, buttons) = notice(&app, moved, NOW, 700.0).unwrap();
+    assert!(words.contains("won’t continue by itself"), "{words}");
+    assert_eq!(buttons, ["Continue by itself again"]);
+}
+
+/// Why a press was refused goes with the wait it was about.
+#[test]
+fn a_refusal_is_not_said_of_a_later_limit() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let target = asked(&mut app);
+    let waiting = view(&app, target);
+    drop(app.change_limit_wait(target, LimitWaitChange::Stop));
+    let refusal = "This chat is going on already.";
+    answer(&mut app, target, Err(refusal.into()));
+    answer(&mut app, target, Ok(Vec::new()));
+
+    drop(app.ask_limit_wait(target));
+    answer(&mut app, target, Ok(vec![waiting]));
+    let (words, _) = notice(&app, target, NOW, 700.0).unwrap();
+    assert!(!words.contains(refusal), "{words}");
+}
+
 /// A chat with one message queued, whose stopped turn the person had finished.
 fn queued_behind_start(app: &mut Cagents) -> Target {
     let card = live_chat(app, Some("stopped"));
