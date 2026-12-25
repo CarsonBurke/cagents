@@ -42,7 +42,7 @@ struct Entry {
 }
 
 /// The most one listing of a repository's files may take.
-const LISTING_LIMIT: usize = 64 * 1024 * 1024;
+pub(crate) const LISTING_LIMIT: usize = 64 * 1024 * 1024;
 
 /// How often a drop is tried while others change the list.
 const DROPS: usize = 3;
@@ -126,7 +126,7 @@ fn submodules(listed: &[u8]) -> impl Iterator<Item = RepoPath> {
 }
 
 /// The submodules in what `ls-files --stage -z` or `ls-tree -z` lists.
-fn listed_submodules(listed: &[u8]) -> impl Iterator<Item = RepoPath> {
+pub(crate) fn listed_submodules(listed: &[u8]) -> impl Iterator<Item = RepoPath> {
     listed
         .split(|byte| *byte == 0)
         .filter_map(|entry| entry.strip_prefix(b"160000 "))
@@ -136,7 +136,7 @@ fn listed_submodules(listed: &[u8]) -> impl Iterator<Item = RepoPath> {
         })
 }
 
-fn repository_in_the_way(doing: &str, repository: impl fmt::Display) -> String {
+pub(crate) fn repository_in_the_way(doing: &str, repository: impl fmt::Display) -> String {
     format!("{doing} could delete {repository}, a Git repository of its own. Move it away first.")
 }
 

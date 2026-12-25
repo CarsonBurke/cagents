@@ -1,5 +1,6 @@
 //! Commits and stopped Git operations for local and device checkouts.
 
+use crate::replaced_folders;
 use cagents::{
     repository::{
         CancellationToken, CommandSpec, CommitOutcome, CommitRequest, HeadState, MutationFailure,
@@ -66,6 +67,13 @@ impl<'a, E: ProcessExecutor> HistoryMutations<'a, E> {
         if let Some(refusal) = self.operation_refusal(worktree, expected, cancellation)? {
             return Ok(refusal);
         }
+        let files =
+            replaced_folders::put_back_by_abort(self.repository, worktree, expected, cancellation)?;
+        if let Some(refusal) =
+            replaced_folders::refusal(self.repository, worktree, "Aborting", &files, cancellation)?
+        {
+            return Ok(refusal);
+        }
         let command = self
             .repository
             .git_mutation(worktree, [expected.command(), "--abort"]);
@@ -121,6 +129,21 @@ impl<'a, E: ProcessExecutor> HistoryMutations<'a, E> {
                     },
                 });
             }
+        }
+        let files = replaced_folders::written_by_later_steps(
+            self.repository,
+            worktree,
+            expected,
+            cancellation,
+        )?;
+        if let Some(refusal) = replaced_folders::refusal(
+            self.repository,
+            worktree,
+            "Continuing",
+            &files,
+            cancellation,
+        )? {
+            return Ok(refusal);
         }
         // The message goes to the first commit Git opens an editor for,
         // which is this step's only when something is staged for it. With
@@ -197,6 +220,17 @@ impl<'a, E: ProcessExecutor> HistoryMutations<'a, E> {
                         .into(),
                 },
             });
+        }
+        let files = replaced_folders::written_by_later_steps(
+            self.repository,
+            worktree,
+            expected,
+            cancellation,
+        )?;
+        if let Some(refusal) =
+            replaced_folders::refusal(self.repository, worktree, "Skipping", &files, cancellation)?
+        {
+            return Ok(refusal);
         }
         let command = self
             .repository
