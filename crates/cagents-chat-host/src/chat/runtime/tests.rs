@@ -1648,7 +1648,7 @@ fn update_readiness_fences_a_prompt_whose_caller_stopped_waiting() {
                     mode: super::super::PromptMode::Send,
                 },
             },
-            reply,
+            CommandReply::plain(reply),
         ))
         .unwrap();
     handle.wake();
@@ -1661,7 +1661,7 @@ fn update_readiness_fences_a_prompt_whose_caller_stopped_waiting() {
         .commands
         .send(CommandRequest::Actor(
             ActorCommand::CheckUpdateReadiness(result),
-            reply,
+            CommandReply::plain(reply),
         ))
         .unwrap();
     handle.wake();
@@ -2642,7 +2642,7 @@ fn queued_interrupt_rechecks_background_tasks_at_provider_dispatch() {
                 by_agent: false,
                 command: Command::Compact,
             },
-            reply,
+            CommandReply::plain(reply),
         ))
         .unwrap();
     handle.wake();
@@ -2661,7 +2661,7 @@ fn queued_interrupt_rechecks_background_tasks_at_provider_dispatch() {
                 including_subagents: false,
                 by_owner: true,
             },
-            reply,
+            CommandReply::plain(reply),
         ))
         .unwrap();
     handle.wake();
@@ -8116,6 +8116,91 @@ for line in sys.stdin:
         assert_eq!(state, State::Failed, "{prompt}");
         assert_eq!(handle.snapshot(None).unwrap().usage.output_tokens, 19);
         assert_eq!(result.usage.output_tokens, expected_usage, "{prompt}");
+    }
+}
+
+/// End chat stops the prompt itself. One that hasn't started can't once its
+/// provider has ended, so closing doesn't wait to see whether it does.
+#[test]
+fn ending_an_omp_chat_does_not_wait_for_a_stopped_prompt_to_start() {
+    use crate::agent_execution::{State, Update as ExecutionUpdate};
+    use crate::model::RunId;
+
+    for (image, stopped_first) in [(false, false), (true, false), (true, true)] {
+        let (send, receive) = crossbeam_channel::unbounded();
+        let run = RunId::new();
+        let (directory, handle) = omp_pipe(
+            r#"import json
+import sys
+
+def send(frame):
+    print(json.dumps(frame), flush=True)
+
+send({"type": "ready"})
+for line in sys.stdin:
+    request = json.loads(line)
+    command = request["type"]
+    data = {}
+    if command == "get_state":
+        data = {"sessionId": "f13a9c71-2175-43dc-ab54-6cc7246ab6bd"}
+    elif command == "get_messages_page":
+        data = {"messages": [], "nextCursor": None}
+    send({"type": "response", "command": command, "id": request["id"],
+          "success": True, "data": data})
+"#,
+            None,
+            move |update| {
+                if let Update::Execution {
+                    run: finished,
+                    update: ExecutionUpdate::Finished { state, result },
+                } = update
+                    && finished == run
+                {
+                    let _ = send.send((state, result.diagnostic));
+                }
+            },
+        );
+        until(&handle, |snapshot| snapshot.ready);
+        let attachments = if image {
+            let path = directory.path().join("screenshot.png");
+            std::fs::write(
+                &path,
+                crate::chat::attachment_assets::fixture_bytes("screenshot"),
+            )
+            .unwrap();
+            vec![super::super::Attachment::file(path)]
+        } else {
+            Vec::new()
+        };
+        handle
+            .command_for_run(
+                run,
+                Command::Prompt {
+                    text: "Look at this".into(),
+                    attachments,
+                    mode: crate::chat::PromptMode::Send,
+                },
+            )
+            .unwrap();
+        until(&handle, |snapshot| snapshot.busy);
+        if stopped_first {
+            handle.command(Command::Interrupt).unwrap();
+            until(&handle, |snapshot| {
+                snapshot.detail == crate::chat::TURN_STOPPING
+            });
+        }
+        let closing = Instant::now();
+        handle.close().unwrap();
+        let took = closing.elapsed();
+        assert_eq!(handle.failure(), None);
+        // The shortest wait for a stopped prompt to start is five seconds.
+        assert!(took < Duration::from_secs(5), "closing took {took:?}");
+        assert_eq!(
+            receive
+                .recv_timeout(crate::test_timing::EVENTUALLY)
+                .unwrap(),
+            (State::Cancelled, None)
+        );
     }
 }
 

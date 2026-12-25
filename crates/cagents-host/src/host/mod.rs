@@ -617,13 +617,14 @@ const SUCCESSOR_PATIENCE: Duration = Duration::from_secs(10);
 
 fn wait_for_daemon_admission<T>(
     mut acquire: impl FnMut() -> io::Result<T>,
-    is_successor: bool,
+    waits_for_updates: bool,
     patience: Duration,
     mut may_wait: impl FnMut() -> bool,
 ) -> io::Result<T> {
     // A starting daemon, a worktree removal, or a starting window can hold the
     // launch fence briefly before the daemon lease is taken. Wait those out
-    // instead of exiting early, while failing at once when an update holds it.
+    // instead of exiting early. Only a daemon whose supervisor would start it
+    // again waits for an update too; the others fail at once.
     let deadline = Instant::now() + patience;
     loop {
         match acquire() {
@@ -631,7 +632,7 @@ fn wait_for_daemon_admission<T>(
                 if error.kind() == io::ErrorKind::WouldBlock
                     && Instant::now() < deadline
                     && !daemon::termination_requested()
-                    && (is_successor
+                    && (waits_for_updates
                         || (!crate::instance::is_update_in_progress(&error) && may_wait())) =>
             {
                 thread::sleep(Duration::from_millis(20));
@@ -661,7 +662,11 @@ pub unsafe fn prepare_daemon_admission(
     };
     let admission = wait_for_daemon_admission(
         acquire,
-        supervision.successor().is_some(),
+        // An update that ended the supervisor with the daemon before this one
+        // waits for the place this one has.
+        supervision
+            .successor()
+            .is_some_and(supervisor::Successor::has_supervisor),
         SUCCESSOR_PATIENCE,
         crate::instance::admission_may_wait_for_fence,
     )?;
@@ -1661,6 +1666,7 @@ fn initialize_serving_host(
         .unwrap_or_else(|p| p.into_inner())
         .proof_handle();
     crate::lineage_birth::open_instance_epoch(&proof.boot_id, first_this_boot);
+    daemon::settle_boot_epoch(&paths.directory);
     // Before anything is launched or adopted: sessions launched through this
     // entry by an earlier daemon now run the CLI that speaks this protocol.
     if let Err(error) = crate::agent_execution::bundled::publish_serving_cli(&paths.directory) {
@@ -1827,7 +1833,6 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
     };
     #[cfg(not(target_os = "macos"))]
     let proof = daemon::new_host_session_proof()?;
-    let first_this_boot = paths.is_unserved();
     let acquire_runtime = |inherited| {
         #[cfg(target_os = "macos")]
         if let Some(ready) = &ready_admission {
@@ -1850,6 +1855,7 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
         Some(place) => place.acquire(&paths, &proof)?,
         None => acquire_runtime(admission.lease.take())?,
     };
+    let first_this_boot = lease.first_this_boot();
     steps::done("lease");
     // The lease excludes daemons only in this runtime directory. Before this
     // daemon restores, publishes or saves anything, it also claims the saved
@@ -2109,6 +2115,7 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
             Vec::new()
         };
         let line = host.services().supervisor();
+        let expected_before = kept::expected_before();
         let expected = supervision
             .successor()
             .and_then(supervisor::Successor::expects);
@@ -2124,7 +2131,7 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
                 }),
                 kept: Box::new({
                     let line = Arc::clone(&line);
-                    move || kept::stays(&line)
+                    move || kept::stays(&line, expected_before.clone())
                 }),
             },
         );

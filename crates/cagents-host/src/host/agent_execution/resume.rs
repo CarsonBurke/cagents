@@ -545,12 +545,18 @@ pub(super) fn resume(
     )?;
     let registry = registry(host)?;
     let retry_initial = |mut resumed: Resumed| {
-        if retry_refused_initial_prompt(host, &registry, authority, &caller_origin, resumed.session)
-            .is_err()
-        {
+        if let Err(reason) = retry_refused_initial_prompt(
+            host,
+            &registry,
+            authority,
+            &caller_origin,
+            resumed.session,
+        ) {
             add_note(
                 &mut resumed.note,
-                "The conversation reopened, but its original prompt could not be submitted.".into(),
+                format!(
+                    "The conversation reopened, but its original prompt could not be submitted: {reason}"
+                ),
             );
         }
         resumed

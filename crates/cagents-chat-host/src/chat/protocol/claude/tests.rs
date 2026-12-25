@@ -240,7 +240,7 @@ fn saved_untyped_blocks_are_skipped_but_live_frames_stay_strict() {
     let record = HistoryRecord {
         steered: false,
         stop_markers: Vec::new(),
-        stopped_by_update: false,
+        stop_notice: None,
         stopped_tools: HashSet::new(),
         unavailable_results: HashSet::new(),
         frame: frame(content),
@@ -7753,7 +7753,7 @@ fn saved_instructions_without_their_call_load_nowhere() {
     let call = HistoryRecord {
         steered: false,
         stop_markers: Vec::new(),
-        stopped_by_update: false,
+        stop_notice: None,
         stopped_tools: HashSet::new(),
         unavailable_results: HashSet::new(),
         frame: json!({"type":"assistant","uuid":"call","message":{"id":"msg-call","role":"assistant","content":[{"type":"tool_use","id":"toolu_skill","name":"Skill","input":{"skill":"release-notes"}}]}}),
@@ -7764,7 +7764,7 @@ fn saved_instructions_without_their_call_load_nowhere() {
     let instructions = HistoryRecord {
         steered: false,
         stop_markers: Vec::new(),
-        stopped_by_update: false,
+        stop_notice: None,
         stopped_tools: HashSet::new(),
         unavailable_results: HashSet::new(),
         frame: json!({"type":"user","uuid":"instructions","isMeta":true,"sourceToolUseID":"toolu_skill","message":{"role":"user","content":[{"type":"text","text":SKILL_BODY}]}}),
@@ -13163,7 +13163,7 @@ fn history_notification_rendering_does_not_settle_live_owners() {
     let record = HistoryRecord {
         steered: false,
         stop_markers: Vec::new(),
-        stopped_by_update: false,
+        stop_notice: None,
         stopped_tools: HashSet::new(),
         unavailable_results: HashSet::new(),
         frame: frame.clone(),
@@ -19512,10 +19512,27 @@ fn a_saved_stop_says_whether_an_update_or_the_person_made_it() {
         ]
     );
 
+    // A reply noted as making way for a Send now says that instead, and only
+    // that one.
+    let made_way = StopReceipt {
+        id: "theirs-later".into(),
+        anchors: Vec::new(),
+        made_way: true,
+    };
+    assert_eq!(
+        stops(&frames, vec![made_way]),
+        [
+            shown("theirs:0", chat::STOPPED_NOTICE),
+            shown("update:0", chat::STOPPED_BY_UPDATE_NOTICE),
+            shown("theirs-later:0", chat::CUT_SHORT_NOTICE),
+        ]
+    );
+
     // Nothing says when a stop only cagents recorded was made.
     let receipt = StopReceipt {
         id: "saved:stopped".into(),
         anchors: vec!["answer".into()],
+        made_way: false,
     };
     assert_eq!(
         stops(&[prompt("updated"), answer], vec![receipt]),
@@ -19561,6 +19578,7 @@ fn a_provider_stop_record_replaces_only_its_own_fallback_on_replay() {
             vec![StopReceipt {
                 id: "fallback:stopped".into(),
                 anchors: vec!["call-carrier".into()],
+                made_way: false,
             }],
         )
         .unwrap();
@@ -19643,6 +19661,7 @@ fn a_saved_stop_settles_only_its_tools_across_older_pages() {
                 } else {
                     vec!["refusal-carrier".into(), "call-carrier".into()]
                 },
+                made_way: false,
             }],
         )
         .unwrap();
@@ -19789,6 +19808,7 @@ fn a_saved_stop_follows_results_across_task_notices_but_not_message_forks() {
                 vec![StopReceipt {
                     id: "saved:stop".into(),
                     anchors: vec!["missing-live-refusal".into(), "call-carrier".into()],
+                    made_way: false,
                 }],
             )
             .unwrap();
@@ -19940,6 +19960,7 @@ fn a_saved_stop_respects_a_scheduled_turn_boundary_and_sibling_branch() {
         vec![StopReceipt {
             id: "saved:stopped".into(),
             anchors: vec!["stopped".into(), "timer".into()],
+            made_way: false,
         }],
     )
     .unwrap();
@@ -20005,6 +20026,7 @@ fn a_saved_stop_keeps_an_agent_start_in_a_later_turn() {
                 vec![StopReceipt {
                     id: "saved:stop".into(),
                     anchors: vec!["call".into()],
+                    made_way: false,
                 }],
                 "call",
             )
@@ -20560,18 +20582,30 @@ fn exact_activity_allows_idle_recovery_before_claude_confirms_start() {
 }
 
 #[test]
-fn only_an_accepted_reader_stop_labels_claudes_idle_without_a_result() {
-    use crate::chat::runtime::history_test::HistoryHarness;
+fn an_accepted_stop_cancels_the_turn_claude_goes_idle_in_without_a_result() {
+    use crate::{
+        agent_execution::ProviderEvent, chat::runtime::history_test::HistoryHarness, model::RunId,
+        notifications::Kind,
+    };
 
-    for accepted in [false, true] {
+    // The person's Stop refused and accepted, and one of the daemon's own.
+    for (reader, accepted) in [(true, false), (true, true), (false, true)] {
         let mut adapter = Claude {
             ready: true,
             async_input: true,
             ..Default::default()
         };
         let mut live = HistoryHarness::default();
+        let run = RunId::new();
         let sent = adapter
-            .send_prompt("Check the report".into(), Vec::new(), PromptMode::Send)
+            .command_for_run(
+                run,
+                Command::Prompt {
+                    text: "Check the report".into(),
+                    attachments: Vec::new(),
+                    mode: PromptMode::Send,
+                },
+            )
             .unwrap();
         let id = sent.writes[0]["uuid"].clone();
         live.apply_step(sent);
@@ -20583,7 +20617,12 @@ fn only_an_accepted_reader_stop_labels_claudes_idle_without_a_result() {
                 .unwrap(),
         );
 
-        let stop = adapter.interrupt_by_reader().unwrap();
+        let stop = if reader {
+            adapter.interrupt_by_reader()
+        } else {
+            adapter.command(Command::Interrupt)
+        }
+        .unwrap();
         let request = stop.writes[0]["request_id"].as_str().unwrap().to_owned();
         live.apply_step(stop);
         let response = if accepted {
@@ -20601,14 +20640,46 @@ fn only_an_accepted_reader_stop_labels_claudes_idle_without_a_result() {
                 }))
                 .unwrap(),
         );
-        live.apply_step(
-            adapter
-                .expire_outcome(adapter.outcome_deadline().unwrap())
-                .unwrap(),
+        let ended = adapter
+            .expire_outcome(adapter.outcome_deadline().unwrap())
+            .unwrap();
+        let outcome = if accepted {
+            Kind::Cancelled
+        } else {
+            Kind::Interrupted
+        };
+        assert!(ended.events.contains(&Event::Execution {
+            run,
+            event: ProviderEvent::Finished { outcome },
+        }));
+        // A run cannot end before what it did is settled.
+        let settled = Event::Execution {
+            run,
+            event: ProviderEvent::Settled,
+        };
+        assert_eq!(ended.events.contains(&settled), accepted);
+        assert!(
+            !accepted
+                || !ended
+                    .events
+                    .iter()
+                    .any(|event| matches!(event, Event::Error { .. }))
         );
+        live.apply_step(ended);
 
-        assert_eq!(live.detail, chat::TURN_OUTCOME_UNKNOWN);
-        assert_eq!(live.unknown_turn_stopped_by_reader, accepted);
+        let detail = if accepted {
+            chat::TURN_INTERRUPTED
+        } else {
+            chat::TURN_OUTCOME_UNKNOWN
+        };
+        assert_eq!(live.detail, detail);
+        assert!(!live.unknown_turn_stopped_by_reader);
+        let notices = live
+            .items
+            .iter()
+            .filter(|item| item.id.ends_with(":stopped"))
+            .count();
+        assert_eq!(notices, usize::from(accepted));
     }
 }
 
@@ -24716,6 +24787,7 @@ fn a_reopened_stop_follows_the_steer_it_came_after() {
         vec![StopReceipt {
             id: "saved-stop".into(),
             anchors: vec!["steer".into(), "work".into(), "prompt".into()],
+            made_way: false,
         }],
     )
     .unwrap();

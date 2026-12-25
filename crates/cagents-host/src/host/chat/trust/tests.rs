@@ -1017,7 +1017,7 @@ fn a_mode_somebody_picked_stands_in_a_project_that_is_off() {
         assert_eq!(given(), held);
         assert_eq!(says().contains(row), provider == Provider::Codex);
 
-        let before = chats.pick_mode(conversation, mode);
+        let before = chats.pick_mode(session.id, conversation, mode);
         assert_eq!(given(), mode);
         // The chat isn't known to be in it before it was seen in it.
         assert_eq!(says().contains(row), provider == Provider::Codex);

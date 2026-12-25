@@ -1188,6 +1188,7 @@ pub(crate) struct HostLock {
     lifecycle: SharedLifecycle,
     device_id: SharedDeviceId,
     turn: Option<DaemonTurn>,
+    claim_epoch: uuid::Uuid,
 }
 
 impl HostLock {
@@ -1232,6 +1233,7 @@ impl HostLock {
         let lifecycle = state.lifecycle.clone();
         let device_id = state.device_id.clone();
         let turn = state.turn;
+        let claim_epoch = state.claim_epoch;
         Self {
             state: Arc::new(super::lock::HostMutex::new(state)),
             leaf_watch,
@@ -1275,6 +1277,7 @@ impl HostLock {
             lifecycle,
             device_id,
             turn,
+            claim_epoch,
         }
     }
 
@@ -1355,6 +1358,10 @@ impl HostLock {
 
     pub(in crate::host) fn turn(&self) -> Option<DaemonTurn> {
         self.turn
+    }
+
+    pub(in crate::host) fn claim_epoch(&self) -> uuid::Uuid {
+        self.claim_epoch
     }
 
     pub(in crate::host) fn run(&self) -> DaemonRun {
@@ -2124,6 +2131,7 @@ pub(crate) struct HostState {
     /// made per-frame allocation scale with the number of attached views.
     proof: Arc<HostSessionProof>,
     turn: Option<DaemonTurn>,
+    claim_epoch: uuid::Uuid,
     pub(super) leaf_watch: Arc<super::lock::LeafWatchSet>,
     pub(super) device_id: SharedDeviceId,
     /// Where this daemon allocates each Codex conversation's own listener.
@@ -2525,6 +2533,7 @@ impl HostState {
             worktree_restores: Default::default(),
             proof,
             turn,
+            claim_epoch: uuid::Uuid::new_v4(),
             device_id: SharedDeviceId::new(Arc::clone(&leaf_watch)),
             codex_listeners: super::chat::SharedCodexListenerRoots::new(
                 super::chat::CodexListenerRoots::at(std::env::temp_dir()),

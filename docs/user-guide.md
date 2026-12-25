@@ -71,9 +71,10 @@ are listed there too, if there are any.
   To open the project itself then, use the Worktrees pane: the row with the house
   for a repository, or **Project folder** for a folder without Git. The Files
   panel lists children as you expand directories; Git actions appear only for Git
-  projects. Folder projects survive restarts. If you later run `git init`,
-  remove and reopen the project to enable Git features; existing open folder
-  projects keep their identity and channels. `cagents project open PATH` and
+  projects. Folder projects survive restarts. After `git init` in the
+  folder, the open project gains its Git features in place, keeping its name,
+  position, channels and panes. If that `.git` is deleted, it is a plain folder
+  again until one returns. `cagents project open PATH` and
   `cagents channel spawn --repository PATH` accept the same folders.
 
 ### Trust a project in chats
@@ -746,6 +747,15 @@ Threads whose lines are unavailable,
 including non-text files, also appear above the file so their replies and
 resolution controls remain reachable.
 
+**Ask about this** beside **Reply** puts the discussion, with its file and
+lines, in the message box of an open chat that works on the pull request. With
+none, it goes to the chat this window began for that pull request, or to a new
+one, and a notice says which. It is quoted as
+[lines you ask about](#images-and-diffs-in-the-editor) are, for you to send. Of
+a long discussion, the first comment and the newest of the first 100 are quoted.
+HTML comments and invisible characters are left out; open the quote to read
+exactly what is sent.
+
 **Review** opens a popover with an optional pull request comment and
 **Comment**, **Approve**, or **Request changes**; once you have pending
 comments the button becomes **Finish review** with their count. Save or cancel
@@ -762,6 +772,8 @@ Press **Merge** on an open pull request's page, or on its Work row in the
 inspector. The page shows what stands against merging: a reviewer who asked for
 changes, and whether commits came since, and checks that failed or are still
 running. When GitHub hasn't said whether it can be merged, the page says that.
+**Ask about these** under the failed checks quotes their results and links in
+the same way. It doesn't fetch their logs.
 
 Merging asks first. The question names the branch, the commit and everything
 that stands against it, and shows the commit message, which you can edit. Lines
@@ -1759,6 +1771,12 @@ automation on. If the chat's agent stops by itself after a run, the next run
 opens the same chat again. If it can't after five tries, that run fails without
 sending anything, and the one after it starts a new chat.
 
+If the chat's agent crashes in the middle of a run, that run fails, its prompt
+isn't sent again, and the automation stays on. The next run opens the same chat
+again in the same way. After two such runs in a row the automation pauses, since
+the chat itself may be what makes its agent crash. End that chat, then enable the
+automation again: its next run starts a new chat.
+
 Subagents that a run with a chat of its own leaves at work when it ends may go on for
 up to six hours. Until they are done, the run says that its subagents are still at
 work, and its notification waits. The chat closes about a minute later, so the agent
@@ -1876,8 +1894,9 @@ turn, never types a secret, and can leave a prompt for you, with a note. It is g
 prompt with the chat's title, the first message you wrote there and the latest
 four, and the last dozen entries of the conversation. Your own messages count
 as your instructions, so what you ruled out there stays ruled out; long ones
-are shortened, and it is told where. Lines you ask about from a diff and words
-you quote from the conversation are marked as quoted, not as yours. Text you
+are shortened, and it is told where. Lines you ask about from a diff, a pull
+request's discussions and failed checks, and words you quote from the
+conversation are marked as quoted, not as yours. Text you
 paste or drop into a message yourself counts as yours, because cagents can't
 tell it from what you type. Everything else, such as an agent's
 replies, the output of tools, and tasks and messages from other agents and
@@ -2059,9 +2078,10 @@ or a note you type, asks for it in the palette first.
 
 Once started, the palette shows where the run went, as agent, account and
 model, with why that account was chosen, and **Open agent** focuses the new
-agent's pane. A command the background service cannot start says why, with the way out it
-offers: open the project it needs, wait for the run already going, sign in,
-or run on the account whose usage resets soonest.
+agent's pane. Its tab is named after the command and what it runs on, such as
+"Review · PR #48". A command the background service cannot start says why, with
+the way out it offers: open the project it needs, wait for the run already
+going, sign in, or run on the account whose usage resets soonest.
 
 **New command…** and **Manage commands** in the palette open the **Commands**
 view of the Automations pane. There you write a command's name, instructions
@@ -2320,13 +2340,15 @@ the moment an alert is sent can lose or repeat it.
   back. In a split diff a row counts with both its lines. A new or deleted file
   is staged whole. **Stage this change** and **Revert this change** take the
   whole change that the lines are part of.
-- **Ask about these lines** puts the selected lines, and where they
-  are, in the message box of a chat: the one whose change you are looking at, else one
-  known to have worked on that branch or pull request, else one you used in the same
-  folder, or a new one. The status bar says while the chat is being found. If you go
-  to another pane meanwhile, nothing is added and a notice says so. The lines stand
-  folded above what you write: press them to read them, and **×** or Delete to take
-  them off. Several can go in one message. Nothing is sent until you send it.
+- **Ask about these lines** puts the selected lines, and where they are, in the
+  message box of a chat: the one whose change you are looking at, else one known
+  to have worked on that branch or pull request, else one you used in the same
+  folder, or a new one. Lines of a pull request go to the chat this window began
+  for it, or to a new one. The status bar says while the chat is being found. If
+  you go to another pane meanwhile, nothing is added and a notice says so. The
+  lines stand folded above what you write: press them to read them, and **×** or
+  Delete to take them off. Several can go in one message. Nothing is sent until
+  you send it.
 - Unchanged diff regions fold by default, with context around each change.
   Expand a region from either end or reveal it entirely. Editor settings can
   turn off **Hide unchanged lines in diffs**.
@@ -2610,10 +2632,14 @@ ahead of the rest. Its context menu copies it, and hovering its text shows
 more of it. Two or more messages sit under a heading that folds them, numbered
 in the order they go; where some go at the next step and others the next turn,
 each says which instead. **Send now** hands what is waiting to the agent before
-the turn ends, where the agent can take it early. While it is offered, the
+the turn ends, where the provider can take it early. While it is offered, the
 send key does the same when nothing is typed or attached and no request waits
-for your answer. If Claude Code doesn't answer within half a minute, the queue
-says **not taken yet, try again**; trying again never sends a message twice.
+for your answer. If that cuts a reply short, the reply ends with **This reply
+was cut short for your next message**. If Claude Code doesn't answer within
+half a minute, the queue says **not taken yet, try again**; trying again never
+sends a message twice. Messages still being sent after 30 seconds say **Not
+gone yet**. Try **Stop**, or `Esc` if you have a draft: it asks the agent to
+end the turn and give them back, which takes the agent's answer.
 
 Revising a waiting message means taking it back. The message leaves the queue
 and returns to the composer with its attachments, ahead of anything typed

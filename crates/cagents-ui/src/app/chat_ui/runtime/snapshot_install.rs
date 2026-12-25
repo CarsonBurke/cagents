@@ -120,6 +120,7 @@ impl Runtime {
         // number it first appeared with for as long as it stays listed.
         self.child_ordinals.observe(&snapshot.subagents);
         self.observe_stopped_followups(&snapshot);
+        self.time_send_now(&snapshot);
         self.observe_access_failure(&snapshot);
         self.reveal_draft(&snapshot);
         self.follow_placed_offer(&snapshot);

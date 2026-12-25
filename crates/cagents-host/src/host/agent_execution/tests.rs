@@ -422,6 +422,11 @@ while IFS= read -r frame; do
       [ ! -e "$HOME/../out-of-usage" ] || frame="$frame USAGE_LIMIT"
       # Read the prompt, then exit cleanly without a result.
       [ ! -e "$HOME/../exit-before-result" ] || exit 0
+      # Says something, then crashes in the middle of the turn.
+      if [ -e "$HOME/../crash-mid-turn" ]; then
+        printf '{"type":"assistant","uuid":"half-%s","message":{"id":"half-%s","role":"assistant","content":[{"type":"text","text":"HALF_OF_THE_WORK"}],"usage":{"input_tokens":7,"output_tokens":3}}}\n' "$n" "$n"
+        exit 3
+      fi
       case "$frame" in
         *'"/compact"'*)
           if [ -e "$HOME/../compact-provider" ]; then
@@ -612,6 +617,12 @@ while IFS= read -r frame; do
         *ASK_PERMISSION*)
           held=1
           printf '{"type":"control_request","request_id":"permission-%s","request":{"subtype":"can_use_tool","tool_name":"Bash","tool_use_id":"tool-%s","input":{"command":"true"}}}\n' "$n" "$n"
+          continue
+          ;;
+        # One that can be answered for the rest of the session.
+        *ASK_LASTING*)
+          held=1
+          printf '{"type":"control_request","request_id":"lasting-%s","request":{"subtype":"can_use_tool","tool_name":"Bash","tool_use_id":"tool-%s","input":{"command":"true"},"permission_suggestions":[{"type":"addRules","behavior":"allow","destination":"localSettings","rules":[{"toolName":"Bash","ruleContent":"true"}]}]}}\n' "$n" "$n"
           continue
           ;;
         *ASK_PLAN*)

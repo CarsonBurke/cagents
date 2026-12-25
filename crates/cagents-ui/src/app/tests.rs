@@ -20749,15 +20749,7 @@ fn a_folder_s_section_saved_closed_opens_on_the_first_press() {
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path().canonicalize().unwrap().join("directory");
     std::fs::create_dir(&root).unwrap();
-    let loaded = load_project(
-        &root,
-        None,
-        CancellationToken::default(),
-        true,
-        None,
-        |_| None,
-    )
-    .unwrap();
+    let loaded = load_project(&root, None, CancellationToken::default(), true, None).unwrap();
     let project = loaded.project.id;
     let mut app = context_inspector_test_app(false);
     app.repository_load.generations.insert(project, 1);
@@ -20778,15 +20770,7 @@ fn folder_projects_select_a_directory_scope_and_keep_their_mode_on_refresh() {
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path().canonicalize().unwrap().join("directory");
     std::fs::create_dir(&root).unwrap();
-    let loaded = load_project(
-        &root,
-        None,
-        CancellationToken::default(),
-        true,
-        None,
-        |_| None,
-    )
-    .unwrap();
+    let loaded = load_project(&root, None, CancellationToken::default(), true, None).unwrap();
     assert_eq!(loaded.project.kind, ProjectKind::Folder);
     assert!(loaded.repository.is_none());
     assert!(loaded.worktrees.is_empty());
@@ -20827,31 +20811,19 @@ fn folder_projects_select_a_directory_scope_and_keep_their_mode_on_refresh() {
     std::fs::write(root.join(".git/HEAD"), "invalid ref\n").unwrap();
     let alias = directory.path().join("alias");
     std::os::unix::fs::symlink(&root, &alias).unwrap();
-    let refreshed = load_project(
+    let refreshed = repository_load::load_known_project(
         &alias,
-        Some(project),
+        &alias,
+        project,
         CancellationToken::default(),
         true,
         None,
-        |canonical| {
-            assert_eq!(canonical, root);
-            Some(ProjectKind::Folder)
-        },
+        &[(root.clone(), ProjectKind::Folder)],
     )
     .unwrap();
     assert_eq!(refreshed.project.kind, ProjectKind::Folder);
     assert_eq!(refreshed.project.repository, root);
-    assert!(
-        load_project(
-            &root,
-            None,
-            CancellationToken::default(),
-            true,
-            None,
-            |_| None
-        )
-        .is_err()
-    );
+    assert!(load_project(&root, None, CancellationToken::default(), true, None).is_err());
 }
 
 #[test]
@@ -23751,6 +23723,18 @@ fn a_closed_project_names_its_permissions_instead_of_git() {
         picked(&inside),
         reloaded(&metadata),
         reloaded(&project),
+        // One opened as a folder before Git was set up in it keeps that key.
+        repository_load::load_known_project(
+            &project,
+            &project,
+            ProjectId::default(),
+            CancellationToken::default(),
+            false,
+            Some(ProjectKind::Git),
+            &[(project.clone(), ProjectKind::Git)],
+        )
+        .err()
+        .unwrap(),
     ];
     for closed in [&locked, &metadata] {
         std::fs::set_permissions(closed, std::fs::Permissions::from_mode(0o700)).unwrap();

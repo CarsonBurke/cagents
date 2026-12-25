@@ -52,6 +52,9 @@ impl Fetch for Rc<Server> {
     }
 
     fn small(&self, path: &str, _: u64) -> Result<Vec<u8>, FetchError> {
+        if self.away.get() {
+            return Err(FetchError::Offline("nobody answers".into()));
+        }
         if path == STATUS
             && let Some(meanwhile) = self.meanwhile.take()
         {
@@ -225,6 +228,10 @@ impl World {
     pub(crate) fn pieces(&self, version: &str, change: impl FnOnce(&mut Vec<u8>)) {
         let path = format!("download/v{version}/cagents-{version}-{TARGET}.pieces");
         change(self.server.files.borrow_mut().get_mut(&path).unwrap());
+    }
+
+    pub(crate) fn offline(&self, away: bool) {
+        self.server.away.set(away);
     }
 
     fn prepare(&self) -> Result<Option<Tree>> {
