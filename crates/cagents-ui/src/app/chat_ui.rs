@@ -4496,8 +4496,11 @@ pub(super) struct Runtime {
     composer_actions: bool,
     /// The `+` menu's search, cleared each time the menu opens.
     composer_actions_query: String,
+    /// The control of the row the arrows marked in the `+` menu's search.
+    /// Until they do, its first row that can be pressed is the marked one.
+    composer_marked: Option<widget::Id>,
     /// Whether the `+` menu's search has the keyboard, so Enter there takes
-    /// the menu's first row and that row shows the key.
+    /// the marked row and that row shows the key.
     composer_search_focused: bool,
     /// The permission mode plan mode replaced, which leaving it restores.
     mode_before_plan: Option<String>,
@@ -4935,6 +4938,10 @@ pub(super) const PERMISSION_RESOLVE_CONTROL: &str = "chat-permission-resolve";
 pub(super) const COMPOSER_SEARCH: &str = "chat-actions-search";
 /// What the open `+` menu, or its fork chooser, holds.
 const COMPOSER_MENU: &str = "chat-actions-menu";
+/// The `+` menu's rows, which scroll beneath its search.
+const COMPOSER_ROWS: &str = "chat-actions-rows";
+/// Those rows as the list box its search controls.
+const COMPOSER_OPTIONS: &str = "chat-actions-options";
 /// The way from the fork chooser back to the `+` menu.
 const FORK_BACK_CONTROL: &str = "chat-fork-back";
 /// The permission mode in which a provider plans before it changes anything.

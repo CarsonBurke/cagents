@@ -838,18 +838,21 @@ impl Runtime {
         let target = self.target;
         let snapshot = &self.snapshot;
         let entries = self.composer_menu(transitioning);
-        // Enter in the search takes the first entry that can be pressed, so
-        // while the search has the keyboard that row shows the key. Once the
+        let controls = self.composer_menu_controls(&entries);
+        // Enter in the search takes the row it marks, which Up and Down move,
+        // so while the search has the keyboard that row shows the key. Once the
         // keyboard moves into the rows, the row it is on is filled and Enter
         // takes that one instead; without a search it opens there.
         let searchable = self.composer_menu_searchable();
         let chosen = (searchable && self.composer_search_focused)
-            .then(|| entries.iter().position(|(_, enabled)| *enabled))
+            .then(|| self.composer_menu_choice(&entries, &controls))
             .flatten();
+        let marked = chosen.map(|index| controls[index].clone());
         let rows: Vec<Element<'_, Message>> = entries
             .into_iter()
+            .zip(controls)
             .enumerate()
-            .map(|(index, (entry, enabled))| match entry {
+            .map(|(index, ((entry, enabled), control))| match entry {
                 MenuEntry::Row(row) => {
                     let enabled = enabled && !(waiting_for_workspace && row == ComposerRow::Fork);
                     let pressed = enabled.then(|| action(self.composer_row_action(row)));
@@ -928,10 +931,10 @@ impl Runtime {
                     };
                     let lead = MenuLead::Column(Some(icon));
                     let mut button = menu_row(lead, label.clone(), description, None, current)
-                        .id(card_control_id(target.card, row.id()))
+                        .id(control)
                         .on_press_maybe(pressed);
                     button = button.name(name.map_or(label, Cow::Borrowed));
-                    button.into()
+                    Element::from(button)
                 }
                 MenuEntry::Named(name) => {
                     let insertion = name.insertion.clone().into_owned();
@@ -946,39 +949,58 @@ impl Runtime {
                         },
                     )
                         .name(format!("{kind}: {}", name.label()))
+                        .id(control)
                         .on_press_maybe(
                             enabled.then(|| action(Action::ComposerName(target, insertion))),
                         )
                         .into()
                 }
             })
+            .enumerate()
+            .map(|(index, row)| {
+                crate::ui_controls::listbox::option(row, chosen == Some(index))
+            })
             .collect();
         let empty = rows.is_empty();
         // The rows scroll beneath the search field inside the popover.
         let list = crate::interaction::overflow_fade_y(
-            widget::scrollable(crate::ui_controls::pointer_moves_focus(
-                widget::column::with_children(rows)
-                    .padding(design::with_vertical_rail(iced::Padding::ZERO)),
+            widget::scrollable(crate::ui_controls::listbox::listbox(
+                crate::ui_controls::pointer_moves_focus(
+                    widget::column::with_children(rows)
+                        .padding(design::with_vertical_rail(iced::Padding::ZERO)),
+                ),
+                card_option_id(target.card, COMPOSER_OPTIONS),
+                "Actions, commands and skills",
             ))
+            .id(card_control_id(target.card, COMPOSER_ROWS))
             .height(Length::Shrink),
             design::component_base,
         );
         let mut content: Vec<Element<'_, Message>> = Vec::new();
         if searchable {
-            content.push(
-                crate::ui_controls::field::search(
-                    "Search actions, commands and skills",
-                    self.composer_actions_query.as_str(),
-                )
-                .id(card_control_id(target.card, COMPOSER_SEARCH))
-                .width(Length::Fill)
-                .on_input(move |query| action(Action::ComposerActionsQuery(target, query)))
-                .on_focus(action(Action::ComposerSearchFocus(target, true)))
-                .on_unfocus(action(Action::ComposerSearchFocus(target, false)))
-                // Enter takes the first match that can be pressed.
-                .on_submit(move |_| action(Action::ComposerActionsSubmit(target)))
-                .into(),
-            );
+            let search = crate::ui_controls::field::search(
+                "Search actions, commands and skills",
+                self.composer_actions_query.as_str(),
+            )
+            .id(card_control_id(target.card, COMPOSER_SEARCH))
+            .width(Length::Fill)
+            .on_input(move |query| action(Action::ComposerActionsQuery(target, query)))
+            .on_focus(action(Action::ComposerSearchFocus(target, true)))
+            .on_unfocus(action(Action::ComposerSearchFocus(target, false)))
+            // The keyboard stays here while the arrows move the mark, so
+            // the search names the marked row to a screen reader.
+            .combobox(card_option_id(target.card, COMPOSER_OPTIONS), marked)
+            .on_submit(move |_| action(Action::ComposerActionsSubmit(target)));
+            content.push(crate::interaction::focused_key(search, move |event| {
+                let keyboard::Event::KeyPressed { key, modifiers, .. } = event else {
+                    return None;
+                };
+                match MenuKey::of(key, *modifiers)? {
+                    MenuKey::Down => Some(action(Action::ComposerActionsStep(target, false))),
+                    MenuKey::Up => Some(action(Action::ComposerActionsStep(target, true))),
+                    _ => None,
+                }
+            }));
         }
         if empty {
             content.push(

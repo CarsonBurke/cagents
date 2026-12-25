@@ -14961,6 +14961,53 @@ fn switching_review_and_fork_popover_keeps_the_composer_visible_at_600px() {
     }
 }
 
+/// The keyboard stays in the `+` menu's search while the arrows mark a row,
+/// so the search names that row to a screen reader.
+#[test]
+fn the_composer_menu_search_names_the_marked_row_to_assistive_technologies() {
+    use iced_accessibility::{
+        A11yId, IdEq,
+        accesskit::{NodeId, Role},
+    };
+    let renderer = crate::app::tests::headless_renderer();
+    let (mut runtime, _handle) = frame_cost::live_runtime(&[]);
+    let snapshot = Arc::make_mut(&mut runtime.snapshot);
+    snapshot.ready = true;
+    snapshot.commands = ["/review", "/status"]
+        .map(|name| chat::SlashCommand {
+            name: name.into(),
+            description: String::new(),
+        })
+        .into();
+    runtime.composer_actions = true;
+    runtime.composer_search_focused = true;
+    let row = runtime
+        .step_composer_menu(false, false)
+        .expect("a second row to mark");
+    let marked = {
+        let entries = runtime.composer_menu(false);
+        runtime.composer_menu_controls(&entries)[row].clone()
+    };
+    let marked = NodeId::from(A11yId::from(marked));
+    let mut menu = runtime.composer_menu_view(false, false);
+    let (tree, node) = laid_out(&mut menu, &renderer, iced::Size::new(500.0, 600.0));
+    let accessible = menu.as_widget().a11y_nodes(
+        iced::advanced::Layout::new(&node),
+        &tree,
+        iced::mouse::Cursor::Unavailable,
+    );
+    let search = a11y_nodes(&accessible)
+        .find(|node| node.node().role() == Role::EditableComboBox)
+        .expect("the search reads as a combo box");
+    assert_eq!(search.node().active_descendant(), Some(marked));
+    let id = A11yId::from(marked);
+    let option = a11y_nodes(&accessible)
+        .find(|node| IdEq::eq(node.id(), &id))
+        .expect("the marked row is in the tree");
+    assert_eq!(option.node().role(), Role::ListBoxOption);
+    assert_eq!(option.node().is_selected(), Some(true));
+}
+
 /// The composer is one row, `+ | draft | send | stop`, at every width.
 /// Send is offered only for a draft, and a busy conversation always
 /// offers Stop after it.

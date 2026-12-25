@@ -2670,6 +2670,7 @@ impl Cagents {
                     runtime.branch_picker = false;
                     if open {
                         runtime.composer_actions_query.clear();
+                        runtime.composer_marked = None;
                     }
                     // Opening starts the keyboard in the search, when there
                     // is one; see below.
@@ -2704,6 +2705,8 @@ impl Cagents {
             Action::ComposerActionsQuery(target, query) => {
                 if let Some(runtime) = self.chat_runtime_mut(target) {
                     runtime.composer_actions_query = query;
+                    // What it finds is led by its first row again.
+                    runtime.composer_marked = None;
                     // Typing there says the search has the keyboard, which
                     // Shift+Tab back into it does not report.
                     runtime.composer_search_focused = true;
@@ -2714,6 +2717,17 @@ impl Cagents {
                     runtime.composer_search_focused = focused;
                 }
             }
+            Action::ComposerActionsStep(target, backwards) => {
+                let transitioning = self.chat_ui.phases.contains_key(&target.card);
+                let Some(runtime) = self.chat_runtime_mut(target) else {
+                    return Task::none();
+                };
+                // The arrow says the search has the keyboard, as typing does.
+                runtime.composer_search_focused = true;
+                if let Some(row) = runtime.step_composer_menu(transitioning, backwards) {
+                    return view::reveal_composer_row(target, row);
+                }
+            }
             Action::ComposerActionsSubmit(target) => {
                 let transitioning = self.chat_ui.phases.contains_key(&target.card);
                 let Some(CardRuntime::Chat(runtime)) = self.cards.get(&target.card) else {
@@ -2722,10 +2736,11 @@ impl Cagents {
                 if runtime.target != target || !runtime.composer_actions {
                     return Task::none();
                 }
+                let entries = runtime.composer_menu(transitioning);
+                let controls = runtime.composer_menu_controls(&entries);
                 let Some((chosen, refocus)) = runtime
-                    .composer_menu(transitioning)
-                    .into_iter()
-                    .find(|(_, enabled)| *enabled)
+                    .composer_menu_choice(&entries, &controls)
+                    .and_then(|marked| entries.into_iter().nth(marked))
                     .map(|(entry, _)| match entry {
                         MenuEntry::Row(row) => (
                             runtime.composer_row_action(row),

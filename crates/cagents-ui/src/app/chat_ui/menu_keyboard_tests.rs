@@ -167,6 +167,65 @@ fn a_composer_menu_row_pressed_with_enter_returns_the_keyboard_to_the_draft() {
     );
 }
 
+/// Down in the menu's search marks the next row that can be pressed, which
+/// Enter then takes and a screen reader is told of. The keyboard stays in the
+/// search, and what is typed there starts from the first match again.
+#[test]
+fn the_arrows_in_the_composer_menu_choose_what_enter_takes() {
+    let (mut app, card) = draft(Provider::Claude);
+    let actions = card_control_id(card, "chat-actions");
+    let search = card_control_id(card, COMPOSER_SEARCH);
+    let mut keyboard = Keyboard::new(&mut app);
+    let marked = |app: &Cagents| {
+        let runtime = chat_runtime(app, card);
+        let entries = runtime.composer_menu(false);
+        let controls = runtime.composer_menu_controls(&entries);
+        controls[runtime.composer_menu_choice(&entries, &controls).unwrap()].clone()
+    };
+    let [first, second, last] = {
+        let runtime = chat_runtime(keyboard.app, card);
+        let entries = runtime.composer_menu(false);
+        let mut rows = runtime
+            .composer_menu_controls(&entries)
+            .into_iter()
+            .zip(&entries)
+            .filter_map(|(control, (_, enabled))| enabled.then_some(control));
+        [
+            rows.next().unwrap(),
+            rows.next().unwrap(),
+            rows.next_back().unwrap(),
+        ]
+    };
+    assert_eq!(first, card_control_id(card, ComposerRow::Attach.id()));
+    assert_eq!(second, card_control_id(card, ComposerRow::Plan.id()));
+
+    keyboard.click(&actions);
+    assert_eq!(keyboard.focused(), Some(search.clone()));
+    assert_eq!(marked(keyboard.app), first);
+    keyboard.press(Named::ArrowUp);
+    assert_eq!(marked(keyboard.app), last, "around the end");
+    keyboard.press(Named::ArrowDown);
+    keyboard.press(Named::ArrowDown);
+    assert_eq!(marked(keyboard.app), second);
+    let target = chat_runtime(keyboard.app, card).target;
+    keyboard.update(Message::ChatUi(Action::ComposerActionsQuery(
+        target,
+        String::new(),
+    )));
+    assert_eq!(marked(keyboard.app), first);
+    keyboard.press(Named::ArrowDown);
+    assert_eq!(keyboard.focused(), Some(search));
+
+    keyboard.press(Named::Enter);
+    let runtime = chat_runtime(keyboard.app, card);
+    assert!(!runtime.composer_actions);
+    assert_eq!(runtime.chosen_permission_mode(), Some(PLAN_MODE));
+    assert_eq!(
+        keyboard.focused(),
+        Some(card_control_id(card, "chat-composer"))
+    );
+}
+
 /// Fork's chooser takes the place of the row that opened it, and Back puts
 /// the row in the chooser's place: each time the keyboard goes along.
 #[test]

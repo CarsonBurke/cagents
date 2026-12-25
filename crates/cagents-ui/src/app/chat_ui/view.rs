@@ -2833,6 +2833,17 @@ pub(super) fn completion_scroll(target: Target, offset: f32) -> Task<Message> {
         },
     )
 }
+
+/// Scrolls the `+` menu's list so its `row` is in view.
+pub(super) fn reveal_composer_row(target: Target, row: usize) -> Task<Message> {
+    crate::interaction::reveal_list_selection(
+        card_control_id(target.card, COMPOSER_ROWS),
+        row,
+        COMPLETION_ROW,
+        0.0,
+    )
+}
+
 /// Which end of the loaded window a history request is extending.
 ///
 /// A conversation is paged in both directions - earlier, and back to the

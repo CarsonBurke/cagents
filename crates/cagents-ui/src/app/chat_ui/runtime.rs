@@ -2128,6 +2128,7 @@ impl Runtime {
             parked_queue: Vec::new(),
             composer_actions: false,
             composer_actions_query: String::new(),
+            composer_marked: None,
             composer_search_focused: false,
             mode_before_plan: None,
             mode_to_remember: None,
@@ -3101,6 +3102,71 @@ impl Runtime {
                     .map(|name| (MenuEntry::Named(name), names)),
             )
             .collect()
+    }
+
+    /// The controls of the `+` menu's `entries`, each the same node in every
+    /// snapshot: its search names the marked one as its active descendant. A
+    /// provider that lists a name twice gets a node for each row.
+    pub(super) fn composer_menu_controls(
+        &self,
+        entries: &[(MenuEntry<'_>, bool)],
+    ) -> Vec<widget::Id> {
+        let mut seen = HashMap::<&str, usize>::new();
+        entries
+            .iter()
+            .map(|(entry, _)| {
+                let control = match entry {
+                    MenuEntry::Row(row) => Cow::Borrowed(row.id()),
+                    MenuEntry::Named(name) => {
+                        let nth = seen.entry(&*name.insertion).or_insert(0);
+                        *nth += 1;
+                        Cow::Owned(format!("chat-actions-name-{nth}-{}", name.insertion))
+                    }
+                };
+                card_option_id(self.target.card, &control)
+            })
+            .collect()
+    }
+
+    /// Which of the `+` menu's `entries` its search marks, for Enter to take:
+    /// the one the arrows left it on, or else the first that can be pressed.
+    pub(super) fn composer_menu_choice(
+        &self,
+        entries: &[(MenuEntry<'_>, bool)],
+        controls: &[widget::Id],
+    ) -> Option<usize> {
+        self.composer_marked
+            .as_ref()
+            .and_then(|marked| controls.iter().position(|control| control == marked))
+            .filter(|index| entries[*index].1)
+            .or_else(|| entries.iter().position(|(_, enabled)| *enabled))
+    }
+
+    /// Marks the next of the `+` menu's rows that can be pressed, or the
+    /// previous one, wrapping around, and says which row it is.
+    pub(super) fn step_composer_menu(
+        &mut self,
+        transitioning: bool,
+        backwards: bool,
+    ) -> Option<usize> {
+        let (row, control) = {
+            let entries = self.composer_menu(transitioning);
+            let controls = self.composer_menu_controls(&entries);
+            let marked = self.composer_menu_choice(&entries, &controls)?;
+            let count = entries.len();
+            let row = (1..=count)
+                .map(|step| {
+                    if backwards {
+                        (marked + count - step) % count
+                    } else {
+                        (marked + step) % count
+                    }
+                })
+                .find(|row| entries[*row].1)?;
+            (row, controls[row].clone())
+        };
+        self.composer_marked = Some(control);
+        Some(row)
     }
 
     /// Names `insertion` in the draft as a word of its own, through the same
