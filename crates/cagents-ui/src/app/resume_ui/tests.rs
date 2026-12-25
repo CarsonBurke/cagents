@@ -3899,30 +3899,51 @@ fn a_chat_is_opened_at_the_words_said_in_it() {
         search.words_said(&app.resume_ui.rows[0])
     };
     assert_eq!(words(&app), None);
-    for (query, line, opens_at) in [
+    let line = "The marmalade clause fails";
+    let (first, last) = ("Here the marmalade is missing", "and a clause is left over");
+    for (query, lines, together, opens_at) in [
         (
             "Marmalade  clause",
-            "The marmalade clause fails",
+            vec![line],
+            true,
             Some("Marmalade clause"),
         ),
         (
             "clause marmalade",
-            "The marmalade clause fails",
+            vec![line],
+            true,
             Some("clause marmalade"),
         ),
+        // Lines of one long message, then of two messages.
         (
-            "port marmalade",
-            "The marmalade clause fails",
+            "marmalade clause",
+            vec![first, last],
+            true,
+            Some("marmalade clause"),
+        ),
+        (
+            "marmalade clause",
+            vec![first, last],
+            false,
             Some("marmalade"),
         ),
-        ("port rewrite", "The marmalade clause fails", None),
-        ("claude", "The marmalade clause fails", None),
+        ("port marmalade", vec![line], false, Some("marmalade")),
+        ("port rewrite", vec![line], false, None),
+        ("claude", vec![line], false, None),
     ] {
         let _ = app.update_resume(Action::Query(query.into()));
-        let count = query.split_whitespace().count();
-        let told = said_in(&app, "Port a rewrite", count.try_into().unwrap(), line);
+        let mut told = said_in(&app, "Port a rewrite", 0, "");
+        told.whole = false;
+        told.together = together;
+        told.passages = lines
+            .iter()
+            .map(|&text| Passage {
+                by_reader: false,
+                text: text.into(),
+            })
+            .collect();
         hears(&mut app, vec![told], false);
-        assert_eq!(words(&app).as_deref(), opens_at, "{query}");
+        assert_eq!(words(&app).as_deref(), opens_at, "{query} in {lines:?}");
     }
 }
 

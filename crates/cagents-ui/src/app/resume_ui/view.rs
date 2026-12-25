@@ -975,13 +975,24 @@ impl<'a> Search<'a> {
     pub(super) fn words_said(&self, row: &Row) -> Option<String> {
         let said = self.said(row);
         let (index, _) = self.query.passage_of(&row.keys, &said, &[], ROW_LEAD)?;
-        let message = said[index].to_lowercase();
-        let words: Vec<_> = self
-            .text
-            .split_whitespace()
-            .filter(|word| message.contains(&word.to_lowercase()))
-            .collect();
-        (!words.is_empty()).then(|| words.join(" "))
+        let words: Vec<_> = self.text.split_whitespace().collect();
+        let has = |message: &str| {
+            let message = message.to_lowercase();
+            let words = words.iter().copied();
+            words
+                .filter(|word| message.contains(&word.to_lowercase()))
+                .collect::<Vec<_>>()
+        };
+        // Of a long message only the lines around its words are told, so
+        // whether it has them all is told beside them.
+        let looked_for = if self.heard.told(row, &self.query).together
+            || said.iter().any(|message| has(message).len() == words.len())
+        {
+            words.clone()
+        } else {
+            has(said[index])
+        };
+        (!looked_for.is_empty()).then(|| looked_for.join(" "))
     }
 
     /// The messages known of `row`.

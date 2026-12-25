@@ -1581,7 +1581,8 @@ impl Cagents {
             Action::Close => {
                 self.close_resume();
                 // A reopen still waiting for its channel is abandoned with
-                // the picker.
+                // the picker, and so is where it was to open.
+                self.resume_ui.destination = None;
                 self.resume_ui.loading = false;
                 self.resume_ui.generation = self.resume_ui.generation.wrapping_add(1);
                 self.focus_after_dialog()
@@ -4034,7 +4035,6 @@ impl Cagents {
 
     fn resume_error(&mut self, error: &str) {
         self.resume_ui.error = Some(error.into());
-        self.resume_ui.destination = None;
         if !self.resume_ui.open {
             self.status = Some(TransientNotice::error(Raised::Asked, error));
         }
