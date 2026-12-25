@@ -1537,7 +1537,10 @@ impl Claude {
                 let message = self.login.report(error, &content_text(&message["content"]));
                 if child.is_none() {
                     self.login.said(Some(&message));
-                    if !history && let Some(kind) = blocking_turn_failure(&message) {
+                    if !history
+                        && frame["isReplay"] != true
+                        && let Some(kind) = blocking_turn_failure(&message)
+                    {
                         let hold_result = if kind == chat::failure::FailureKind::Authentication {
                             self.turn_sign_in_failed = true;
                             self.hold_queue_for_sign_in(step)

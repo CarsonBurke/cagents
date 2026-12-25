@@ -343,7 +343,7 @@ impl Claude {
         }
         self.held_state = BufferedState::NextTurn;
         if busy {
-            self.release_held(step);
+            self.release_reader_held(step);
             return;
         }
         match self.send_held_now() {

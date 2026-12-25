@@ -467,9 +467,19 @@ impl Claude {
         self.suggestion_turn = None;
         step.events.push(Event::PromptSuggestionCleared);
         if mode == PromptMode::Queue && route != PromptRoute::WireQueue {
+            let held_before = self.holds_for_reader();
             let input = QueuedInput::new(id, text, attachments, chat::QueueDelivery::NextTurn);
             if self.held.is_empty() {
-                self.held_state = if self.restart_takes_queue() {
+                self.held_state = if self.held_state == BufferedState::ForReader {
+                    BufferedState::ForReader
+                } else if self.turn_sign_in_failed
+                    || self
+                        .submissions
+                        .values()
+                        .any(|submission| submission.hold == Some(Hold::ForSignIn))
+                {
+                    BufferedState::ForSignIn
+                } else if self.restart_takes_queue() {
                     BufferedState::ForRestart
                 } else {
                     BufferedState::NextTurn
@@ -480,6 +490,7 @@ impl Claude {
                 bytes: deferred_bytes,
                 seen_by_provider: false,
             });
+            self.publish_hold_change(held_before, &mut step);
             step.events.push(self.queue_listing());
             step.prompt_queued = true;
             return Ok(step);
@@ -551,6 +562,9 @@ impl Claude {
             self.turn_carriers.observe(&id);
             self.turn_prompt = Some(id.clone());
             self.turn_prompt_received = false;
+            self.turn_prompt_queued = false;
+            self.turn_sign_in_failed = false;
+            self.autonomous_turn = false;
             self.turn_start.submit(id);
             self.status(true, WORKING, &mut step);
         }

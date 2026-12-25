@@ -1701,3 +1701,70 @@ fn trailing_idle_while_queued_turn_reserved_keeps_busy_and_login_recovered_syncs
         Event::Capabilities(capabilities) if !capabilities.queue_holds
     )));
 }
+
+#[test]
+fn replayed_auth_error_and_queued_prompt_start_signals_do_not_poison_turns() {
+    // Replayed assistant auth error on resume must not set turn_sign_in_failed
+    // or hold queued prompts on the next turn's result.
+    let mut adapter = ready_idle();
+    adapter
+        .receive(json!({
+            "type": "assistant",
+            "uuid": "replayed-auth",
+            "isReplay": true,
+            "error": "authentication_failed",
+            "message": {
+                "id": "replayed-auth",
+                "role": "assistant",
+                "model": "<synthetic>",
+                "content": [{"type": "text", "text": "Not logged in · Please run /login"}]
+            }
+        }))
+        .unwrap();
+    assert!(!adapter.turn_sign_in_failed);
+    send(&mut adapter, "Fresh turn");
+    queue(&mut adapter, "P1", PromptMode::Queue, true);
+    end_turn(&mut adapter);
+    assert_eq!(adapter.held_state, BufferedState::NextTurn);
+    assert!(adapter.queued_turn_pending());
+
+    // `user` echo clears `turn_prompt_queued` so an untagged `result` finishes cleanly.
+    let mut adapter = ready_idle();
+    let step = send(&mut adapter, "Echoed turn");
+    let id = string(&step.writes[0], "uuid").to_owned();
+    queue(&mut adapter, "P1", PromptMode::Queue, true);
+    lifecycle(&mut adapter, &id, "queued");
+    assert!(adapter.turn_prompt_queued);
+    adapter
+        .receive(json!({
+            "type": "user",
+            "uuid": id,
+            "message": {"role": "user", "content": "Echoed turn"},
+        }))
+        .unwrap();
+    assert!(!adapter.turn_prompt_queued);
+    end_turn(&mut adapter);
+    assert!(adapter.turn_prompt.is_none());
+    assert!(adapter.queued_turn_pending());
+
+    // `session_state_changed: running` with matching `command_uuid` also clears
+    // `turn_prompt_queued` so the turn's own untagged `result` finishes cleanly.
+    let mut adapter = ready_idle();
+    let step = send(&mut adapter, "Running turn");
+    let id = string(&step.writes[0], "uuid").to_owned();
+    queue(&mut adapter, "P1", PromptMode::Queue, true);
+    lifecycle(&mut adapter, &id, "queued");
+    assert!(adapter.turn_prompt_queued);
+    adapter
+        .receive(json!({
+            "type": "system",
+            "subtype": "session_state_changed",
+            "command_uuid": id,
+            "state": "running",
+        }))
+        .unwrap();
+    assert!(!adapter.turn_prompt_queued);
+    end_turn(&mut adapter);
+    assert!(adapter.turn_prompt.is_none());
+    assert!(adapter.queued_turn_pending());
+}

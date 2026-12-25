@@ -3641,6 +3641,8 @@ impl Claude {
                 let exact_command = self.is_turn_prompt(frame["command_uuid"].as_str());
                 if state != "idle" && exact_command {
                     self.turn_prompt_received = true;
+                    self.turn_prompt_queued = false;
+                    self.autonomous_turn = false;
                     if let Some(id) = frame["command_uuid"].as_str() {
                         self.confirm_staged_prompt(id);
                     }
@@ -3676,6 +3678,8 @@ impl Claude {
                 step.events.push(Event::Waiting(state == "requires_action"));
                 match state {
                     "idle" => {
+                        self.autonomous_turn = false;
+                        self.turn_sign_in_failed = false;
                         let detail = if self.ended_interrupted {
                             chat::TURN_INTERRUPTED
                         } else {

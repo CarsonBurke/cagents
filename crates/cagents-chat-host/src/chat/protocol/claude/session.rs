@@ -1178,8 +1178,10 @@ impl Claude {
         if self.interruption == Some(StopProgress::Accepted { reader: true }) {
             step.events.push(Event::ReaderStopAccepted);
         }
+        let turn_sign_in_failed = self.turn_sign_in_failed;
         if self.turn_is_user_prompt
-            && (self.held_state == BufferedState::ForSignIn
+            && (turn_sign_in_failed
+                || self.held_state == BufferedState::ForSignIn
                 || self
                     .submissions
                     .values()
@@ -1194,7 +1196,13 @@ impl Claude {
             "Claude is idle".into(),
             &mut step,
         );
-        if !self.held.is_empty() && self.held_state == BufferedState::NextTurn {
+        if turn_sign_in_failed
+            && !self.held.is_empty()
+            && self.held_state != BufferedState::ForReader
+        {
+            self.held_state = BufferedState::ForSignIn;
+            self.publish_held(&mut step);
+        } else if !self.held.is_empty() && self.held_state == BufferedState::NextTurn {
             self.held_state = BufferedState::ForReader;
             self.publish_held(&mut step);
         }
@@ -1583,6 +1591,8 @@ impl Claude {
                 .filter(|id| self.is_turn_prompt(Some(id)))
             {
                 self.turn_prompt_received = true;
+                self.turn_prompt_queued = false;
+                self.autonomous_turn = false;
                 self.confirm_staged_prompt(id);
             }
             self.idle_result = None;

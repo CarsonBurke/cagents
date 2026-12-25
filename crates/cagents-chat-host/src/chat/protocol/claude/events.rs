@@ -1133,6 +1133,7 @@ impl Claude {
                     {
                         if self.is_turn_prompt(Some(id)) {
                             self.turn_prompt_received = true;
+                            self.turn_prompt_queued = false;
                             self.confirm_staged_prompt(id);
                             self.autonomous_turn = false;
                         }

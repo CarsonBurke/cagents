@@ -292,13 +292,17 @@ impl Adapter for Claude {
             return Err("Claude has no queued turn to prepare".into());
         }
         self.activity.set_reserved(false);
-        if self.turn_start.is_started() || self.activity.is_busy() {
-            return Ok(Step::default());
-        }
         let mut step = Step::default();
+        if self.turn_start.is_started() || self.activity.is_busy() {
+            let held = self.holds_for_reader();
+            self.publish_hold_change(held, &mut step);
+            return Ok(step);
+        }
         if self.has_next_turn_buffered() {
             self.start_next_buffered(&mut step);
         } else {
+            let held = self.holds_for_reader();
+            self.publish_hold_change(held, &mut step);
             self.status(false, "Claude turn complete", &mut step);
         }
         Ok(step)
