@@ -286,6 +286,95 @@ fn an_agents_page_is_titled_for_its_agent() {
 }
 
 #[test]
+fn browser_agent_indicator_resolves_owner_provider_and_open_session() {
+    let (mut app, card, browser) = app_with_agent_page(BrowserControl::Agent);
+    let owner_lineage = app.workspace_model.browser_agents[0].lineage.0;
+    let dir = tempfile::tempdir().unwrap();
+    let owner_session = crate::chat::fresh_session(
+        Provider::Codex,
+        owner_lineage,
+        dir.path().to_path_buf(),
+        &crate::account::Account::system(Provider::Codex),
+    )
+    .unwrap();
+    let owner_card = CardState {
+        id: CardId::new(),
+        kind: CardKind::Chat(owner_session),
+        ..super::super::tests::terminal_card_state()
+    };
+    let owner_card_id = owner_card.id;
+    Arc::make_mut(&mut app.durable).cards.push(owner_card);
+
+    let agent = app.browser_agent(browser).unwrap();
+    assert_eq!(
+        app.browser_agent_owner(agent),
+        (Some(Provider::Codex), Some((owner_card_id, false)))
+    );
+    assert!(app.browser_agent_indicator(card, browser).is_some());
+
+    // A pane hidden while its close settles must not remain a click target.
+    app.terminal_close_state.hidden.insert(owner_card_id);
+    let agent = app.browser_agent(browser).unwrap();
+    assert_eq!(app.browser_agent_owner(agent), (None, None));
+    app.terminal_close_state.hidden.remove(&owner_card_id);
+
+    // Relaunched terminals match via `predecessor` and resolve live activity.
+    let mut terminal_card = super::super::tests::terminal_card_state();
+    let terminal_card_id = terminal_card.id;
+    if let CardKind::Terminal(session) = &mut terminal_card.kind {
+        session.predecessor = Some(owner_lineage);
+    }
+    {
+        let durable = Arc::make_mut(&mut app.durable);
+        durable.cards.retain(|c| c.id != owner_card_id);
+        durable.cards.push(terminal_card);
+    }
+    app.sidebar_state.set_card_activity(
+        terminal_card_id,
+        crate::agent::Activity::new(Provider::Antigravity, crate::agent::ActivityState::Working),
+    );
+    let agent = app.browser_agent(browser).unwrap();
+    assert_eq!(
+        app.browser_agent_owner(agent),
+        (Some(Provider::Antigravity), Some((terminal_card_id, true)))
+    );
+
+    // FocusOwner obeys modal and save navigation gates.
+    let focus_msg = Message::BrowserAgent(Action::FocusOwner(terminal_card_id));
+    assert!(super::super::routing::user_workspace_message_blocked_while_modal(&focus_msg));
+    assert!(super::super::routing::workspace_navigation_blocked_during_save(&focus_msg));
+
+    // Tooltip avoids repeating a provider already stated by the agent's name.
+    assert_eq!(
+        browser_agent_owner_tip("Ada", Some((owner_card_id, false)), Some(Provider::Codex))
+            .as_deref(),
+        Some("Opens its Codex chat")
+    );
+    assert_eq!(
+        browser_agent_owner_tip("Codex", Some((owner_card_id, false)), Some(Provider::Codex))
+            .as_deref(),
+        Some("Opens its chat")
+    );
+    assert_eq!(
+        browser_agent_owner_tip(
+            "Codex chat",
+            Some((owner_card_id, false)),
+            Some(Provider::Codex)
+        )
+        .as_deref(),
+        Some("Opens its chat")
+    );
+    assert_eq!(
+        browser_agent_owner_tip("Codex chat", None, Some(Provider::Codex)),
+        None
+    );
+    assert_eq!(
+        browser_agent_owner_tip("Ada", None, Some(Provider::Codex)).as_deref(),
+        Some("Codex")
+    );
+}
+
+#[test]
 fn a_hand_over_is_asked_for_once_and_never_for_an_ended_page() {
     let (mut app, _, browser) = app_with_agent_page(BrowserControl::Agent);
     drop(app.update_browser_agent(Action::SetControl {
