@@ -210,6 +210,8 @@ impl Cagents {
         // Opening a folder for anything else forgets a chat waiting for one.
         self.chat_ui.awaiting_folder = None;
         self.start_ui.clone = None;
+        // It is no longer to be opened from its tab.
+        self.resolve_notice(NoticeKey::Terminal(card, TerminalTopic::Runtime));
         // One to look at first keeps its pane, which says why.
         self.start_ui.opened_clone = (end == CloneEnd::Cloned).then_some(card);
         self.repository_load_task(folder, None, true)
@@ -234,7 +236,8 @@ impl Cagents {
         };
         if end == CloneEnd::Cloned {
             self.start_ui.cloned = Some(card);
-        } else if self.workspace.visibility(card) != Some(VisibilityClass::Visible) {
+        }
+        if self.workspace.visibility(card) != Some(VisibilityClass::Visible) {
             self.status = Some(terminal_notices::clone_notice(card, &name, end));
         }
     }

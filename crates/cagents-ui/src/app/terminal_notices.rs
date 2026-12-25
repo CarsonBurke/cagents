@@ -246,23 +246,26 @@ pub(super) fn install_notice(card: CardId, provider: crate::agent::Provider) -> 
     .with_key(key(card, TerminalTopic::Runtime))
 }
 
-/// Says so of a clone that didn't work, or whose terminal has something to
-/// read first, while its tab is out of view.
+/// Says how a clone went while its tab is out of view.
 pub(super) fn clone_notice(
     card: CardId,
     name: &str,
     end: super::start_ui::clone::CloneEnd,
 ) -> TransientNotice {
-    let notice = if end == super::start_ui::clone::CloneEnd::LookFirst {
-        TransientNotice::warning(
+    use super::start_ui::clone::CloneEnd;
+    let notice = match end {
+        CloneEnd::Cloned => TransientNotice::success(
+            Raised::Asked,
+            format!("Cloned {name}. Open it from its tab."),
+        ),
+        CloneEnd::LookFirst => TransientNotice::warning(
             Raised::Asked,
             format!("{name} is in its folder. Look at its tab before you open it."),
-        )
-    } else {
-        TransientNotice::error(
+        ),
+        CloneEnd::Failed => TransientNotice::error(
             Raised::Asked,
             format!("{name} wasn't cloned. Try again from its tab."),
-        )
+        ),
     };
     notice.with_key(key(card, TerminalTopic::Runtime))
 }

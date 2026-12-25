@@ -347,7 +347,7 @@ fn a_refused_address_opens_nothing_and_is_not_repeated() {
     let (buttons, texts) = page(&app);
     assert!(buttons.contains(&"Clone".to_owned()), "{buttons:?}");
     assert!(
-        texts.contains(&"Remove the password or token from the address.".to_owned()),
+        texts.contains(&"Remove what comes before the @ in the address.".to_owned()),
         "{texts:?}"
     );
     assert!(!format!("{:?}", app.start_ui).contains("hunter2"));
@@ -372,10 +372,43 @@ fn a_clone_runs_in_its_own_terminal() {
         crate::clone_recipe::folder(&session.launch),
         Some(Path::new("/srv/code/repository"))
     );
+    // What was typed at Git's own question stays out of any file.
+    assert_eq!(session.transcript_path, None);
     // A copy of its tab would clone over the first.
     let panes = app.workspace.order().count();
     let _ = app.duplicate_pane(source);
     assert_eq!(app.workspace.order().count(), panes);
+}
+
+/// The login shell names itself and its folder, before and after the end,
+/// which isn't what either tab is for.
+#[test]
+fn an_install_and_a_clone_keep_their_names() {
+    let mut app = app_with(&[(Provider::Codex, UsageStatus::Ok)]);
+    let clone = press_clone(&mut app);
+    let _ = app.update(Message::AccountUi(account_ui::Action::Install(
+        Provider::Claude,
+    )));
+    let install = app.workspace.focused().expect("the install's terminal");
+    drop(app.finish_terminal_start(install));
+    for (card, title) in [
+        (clone, "Clone repository".to_owned()),
+        (
+            install,
+            format!("Install {}", install::name(Provider::Claude)),
+        ),
+    ] {
+        assert!(!app.apply_reported_title(card, "fish · home".into()));
+        app.retire_ended_terminal(card, 1, None, false);
+        assert!(!app.apply_reported_title(card, "bash · home".into()));
+        let state = app.card_state(card).expect("its card");
+        assert_eq!(app.card_automatic_title(state), title);
+    }
+
+    // An ordinary terminal still goes by what it reports.
+    let mut app = context_inspector_test_app(true);
+    let terminal = app.workspace.focused().expect("a terminal");
+    assert!(app.apply_reported_title(terminal, "fish · src".into()));
 }
 
 /// Only one that worked opens by itself. One to look at first offers it, and
@@ -428,25 +461,35 @@ fn a_clone_opens_once() {
     assert!(!end_clone(&mut app, card, 0, None));
 }
 
-/// Someone who has gone elsewhere stays there, and hears only of a failure.
+/// Someone who has gone elsewhere stays there, and hears how it went.
 #[test]
 fn a_clone_does_not_take_a_reader_who_left_it() {
     for (code, notice) in [
-        (0, None),
-        (1, Some("repository wasn't cloned. Try again from its tab.")),
+        (0, "Cloned repository. Open it from its tab."),
+        (1, "repository wasn't cloned. Try again from its tab."),
         (
             3,
-            Some("repository is in its folder. Look at its tab before you open it."),
+            "repository is in its folder. Look at its tab before you open it.",
         ),
     ] {
         let mut app = app_with(&[(Provider::Codex, UsageStatus::Ok)]);
         let card = press_clone(&mut app);
         let _ = app.workspace.remove_cards(&HashSet::from([card]));
         assert!(!end_clone(&mut app, card, code, None));
+        app.report_status_notice();
+        let key = NoticeKey::Terminal(card, TerminalTopic::Runtime);
         assert_eq!(
-            app.status.as_ref().map(|status| status.message.as_str()),
-            notice
+            app.notices
+                .entries
+                .iter()
+                .filter(|entry| entry.notice.key.as_ref() == Some(&key))
+                .map(|entry| entry.notice.message.as_str())
+                .collect::<Vec<_>>(),
+            [notice]
         );
+        // Opened from its tab, it no longer asks for that.
+        let _ = app.open_clone(card);
+        assert_eq!(app.notices.has(key), code == 1);
     }
 }
 

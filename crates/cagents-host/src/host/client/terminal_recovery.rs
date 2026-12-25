@@ -151,10 +151,10 @@ pub(super) fn answer(
             };
             // Replay is a new process on this device. An older descriptor
             // may have no archive even though the new worker can record one.
-            let transcript = if crate::account::login::is_sign_in(&recipe) {
-                None
-            } else {
+            let transcript = if crate::terminal::records_output(&recipe) {
                 crate::terminal::transcript_path(id)
+            } else {
+                None
             };
             let replacement = recovery::replacement_session(source, id, recipe, transcript);
             let spawn = match open.capture.as_ref() {

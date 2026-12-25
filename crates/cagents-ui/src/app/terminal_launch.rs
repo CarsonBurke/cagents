@@ -310,14 +310,12 @@ pub(super) fn fresh_terminal_relaunch(
     })
 }
 
-/// Where a new, relaunched or cloned terminal records its output: nowhere
-/// for a provider sign-in, whose screen can carry a pasted authorization
-/// code.
+/// Where a new, relaunched or duplicated terminal records its output, if it
+/// may (see [`crate::terminal::records_output`]).
 pub(super) fn transcript_path_for(recipe: &LaunchRecipe, id: TerminalId) -> Option<PathBuf> {
-    if crate::account::login::is_sign_in(recipe) {
-        return None;
-    }
-    terminal_transcript_path(id)
+    crate::terminal::records_output(recipe)
+        .then(|| terminal_transcript_path(id))
+        .flatten()
 }
 
 /// An initial recovered pane can only subscribe to an exact issued owner.
@@ -825,7 +823,7 @@ pub(super) fn open_terminal(
         TerminalStartMode::Spawn(recipe) => {
             if endpoint.is_remote()
                 && session.transcript_path.is_none()
-                && !crate::account::login::is_sign_in(&recipe)
+                && crate::terminal::records_output(&recipe)
             {
                 let mut client = crate::control::ControlClient::connect(&socket)
                     .map_err(|error| error.reason())?;

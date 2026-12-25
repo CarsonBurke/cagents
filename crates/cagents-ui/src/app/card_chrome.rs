@@ -190,14 +190,16 @@ impl Cagents {
     /// Storing it would blank the card header, the card's accessible name and
     /// the window title all at once, so the card keeps the name it already had.
     ///
-    /// A sign-in keeps the name it was opened with, which says what it is for;
-    /// its program would only name itself and where it runs.
+    /// A sign-in, an install and a clone keep the name they were opened with,
+    /// which says what they are for; what runs there would only name itself,
+    /// or the shell it was started from, and a folder.
     pub(super) fn apply_reported_title(&mut self, id: CardId, title: String) -> bool {
         if self.card_signs_in_to(id).is_some()
             || self.shared_views.reopening.is_some()
-            || self
-                .card_state(id)
-                .is_some_and(|card| self.managed_agent_title(card).is_some())
+            || self.card_state(id).is_some_and(|card| {
+                matches!(&card.kind, CardKind::Terminal(session) if runs_errand(&session.launch))
+                    || self.managed_agent_title(card).is_some()
+            })
         {
             return false;
         }
