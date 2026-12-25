@@ -3748,6 +3748,12 @@ mod tests {
         assert_eq!(app.stop_notices().len(), 1);
         drop(app.handle_chat_ui(Action::KeepRunningParkedStop(source.id)));
         assert!(app.chat_ui.background_closes[&target].parked);
+        let told = app.status.take().expect("the person hears why");
+        assert!(
+            told.message.ends_with("is already being stopped."),
+            "{}",
+            told.message
+        );
         drop(app.handle_chat_ui(Action::DismissParkedStop(source.id)));
         assert!(app.chat_ui.background_closes[&target].parked);
         assert_eq!(saved(&app), receipt);
