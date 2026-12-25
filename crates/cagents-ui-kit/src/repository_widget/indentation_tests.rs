@@ -66,6 +66,41 @@ fn tab_inserts_the_indentation_the_file_uses() {
 }
 
 #[test]
+fn tab_starts_a_makefile_recipe_with_a_tab() {
+    let aligned = "SRCS = a.c \\\n    b.c\nall:\n";
+    for (name, text) in [
+        ("Makefile", "all:\n"),
+        ("GNUmakefile", "all:\n"),
+        ("rules.mk", "all:\n"),
+        // A list aligned with spaces says nothing about recipes.
+        ("Makefile", aligned),
+        ("Makefile", "SRCS = a.c \\\n    b.c\nx:\n\ty\nall:\n"),
+    ] {
+        let card = CardId::new();
+        let (mut runtime, _) = RepositoryRuntime::open_fixture(card, name, text);
+        let DocumentState::Editable(document) = &mut runtime.document else {
+            panic!("editable fixture");
+        };
+        place(document, at(text.lines().count(), 0), None);
+        drop(runtime.update(RepositoryAction::EditorAction {
+            card,
+            action: Action::Edit(Edit::Indent),
+        }));
+        assert_eq!(buffer(&runtime), format!("{text}\t"), "{name}");
+    }
+
+    // The EditorConfig is the reader's own word for it.
+    let mut spaces = document("Makefile", "all:\n");
+    spaces.set_editorconfig(EditorConfig {
+        style: Some(Style::Spaces),
+        ..EditorConfig::default()
+    });
+    place(&mut spaces, at(1, 0), None);
+    edit(&mut spaces, Edit::Indent);
+    assert_eq!(spaces.content.text(), "all:\n    ");
+}
+
+#[test]
 fn shift_tab_outdents_the_caret_line_with_the_caret_anywhere() {
     for (column, expected) in [(0, 0), (2, 0), (6, 2), (8, 4), (12, 8)] {
         let mut document = document("a.rs", NESTED);

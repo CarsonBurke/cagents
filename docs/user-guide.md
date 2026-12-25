@@ -1875,6 +1875,7 @@ the moment an alert is sent can lose or repeat it.
 
 - **Tab** and **Shift+Tab** indent and outdent the selected lines, and **Enter**
   keeps the indentation, in the style the file or its `.editorconfig` uses.
+  In a Makefile that is tabs unless the `.editorconfig` says otherwise.
 - An opening bracket or quote brings its closing one, or goes around the
   selection. Turn off **Close brackets and quotes** in Settings to type both.
   The bracket beside the caret and the one it pairs with are outlined.
