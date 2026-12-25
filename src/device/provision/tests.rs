@@ -20,6 +20,10 @@ impl Build for Fake {
             .clone()
             .map(|version| (version, "cagents-ui".into())))
     }
+
+    fn unpacked_kib(&self) -> io::Result<u64> {
+        Ok(200 * 1024)
+    }
 }
 
 const OURS: Fake = Fake {
@@ -55,7 +59,7 @@ fn installed(current: &str) -> Remote {
             wanted_staged_beside: None,
         }),
         protocol: Some(PROTOCOL_VERSION - 2),
-        signed_release_updates: false,
+        ..Remote::default()
     }
 }
 
@@ -318,6 +322,82 @@ fn a_device_without_cagents_gets_a_first_install() {
     )
     .unwrap();
     assert_eq!(linked.note, None);
+}
+
+/// A device without cagents, whose other answers are `answers`.
+fn bare(answers: &str) -> Remote {
+    Remote::parse(&format!(
+        "os=Linux\narch=x86_64\nglibc=glibc 2.41\nhome=/home/user\ndefault_prefix=/home/user/.local/share/cagents-install\n{answers}"
+    ))
+}
+
+/// Whoever adds the device learns it before the wait for a transfer.
+#[test]
+fn an_install_that_could_not_work_is_refused_before_sending() {
+    let blocked = |answers: &str| {
+        let remote = bare(answers);
+        let planned = plan(&device("cagents"), &OURS, &remote, &Daemon::Stopped);
+        match install_refused(&remote, &planned) {
+            Some(Check::Install { blocked }) => blocked.unwrap(),
+            other => panic!("{answers}: {other:?}, {planned:?}"),
+        }
+    };
+    let root = blocked("uid=0\nno_runtime=1\nanswered=1\nfree_kib=1");
+    assert!(root.reason.contains("as root"), "{root}");
+    assert!(root.reason.contains("ordinary account"), "{root}");
+    assert_eq!(root.command, None);
+
+    let systemd = blocked("uid=1000\nno_runtime=1\nsystemd=1");
+    assert!(systemd.reason.contains("can't start"), "{systemd}");
+    assert_eq!(
+        systemd.command.as_deref(),
+        Some(r#"sudo loginctl enable-linger "$(id -un)""#)
+    );
+    let other = blocked("uid=1000\nno_runtime=1");
+    assert!(other.reason.contains("elogind"), "{other}");
+    assert_eq!(other.command, None);
+
+    let full = blocked("uid=1000\nfree_kib=102400");
+    assert!(full.reason.contains("takes 200 MB"), "{full}");
+    assert!(full.reason.contains("has 100 MB left"), "{full}");
+}
+
+#[test]
+fn what_a_device_did_not_say_refuses_nothing() {
+    for answers in [
+        "",
+        "uid=\nanswered=1\nfree_kib=",
+        "uid=what\nfree_kib=-",
+        "uid=1000\nfree_kib=204800",
+    ] {
+        let planned = plan(&device("cagents"), &OURS, &bare(answers), &Daemon::Stopped);
+        assert!(
+            matches!(
+                planned,
+                Ok(Plan {
+                    action: Action::Install { upgrade: false, .. },
+                    ..
+                })
+            ),
+            "{answers}: {planned:?}"
+        );
+    }
+    // One whose cagents answers has what that needs to run.
+    let mut running = installed("0.2.4+local.old");
+    running.no_runtime = true;
+    assert!(matches!(
+        action(&running, &older()),
+        Action::Install { upgrade: true, .. }
+    ));
+    // The installer turns root and a full disk down for an update too.
+    running.free_kib = Some(1);
+    assert!(refusal(&OURS, &running, &older()).contains("Free some space"));
+    running.uid = Some(0);
+    assert!(refusal(&OURS, &running, &older()).contains("as root"));
+    // One that needs nothing sent is left alone.
+    let mut current = installed(OURS.version);
+    current.uid = Some(0);
+    assert!(matches!(action(&current, &older()), Action::Upgrade { .. }));
 }
 
 /// The refusal reaches a window as what stops an install, rather than as a
@@ -587,6 +667,48 @@ fn the_device_shell_reports_its_installation() {
     fs::remove_file(prefix.join("current")).unwrap();
     let missing = probe("/nonexistent/cagents", system);
     assert_eq!((missing.resolved, missing.installation), (None, None));
+    // The disk is asked about before its folder is there.
+    fs::remove_dir_all(&prefix).unwrap();
+    let fresh = probe("cagents", system);
+    assert_eq!(fresh.uid, Some(unsafe { libc::geteuid() }));
+    assert!(fresh.free_kib.is_some());
+}
+
+/// A check that hangs is given up, and costs only its own answer once the
+/// rest was given.
+#[test]
+fn a_device_has_a_limited_time_to_say_what_it_runs() {
+    let probe = |answer: &str| {
+        let root = tempfile::tempdir().unwrap();
+        let session = session(root.path(), answer);
+        Remote::probe_within(
+            &session,
+            &device("cagents"),
+            OURS.version,
+            Duration::from_secs(1),
+        )
+    };
+    let answered = "cat >/dev/null; printf 'os=Linux\\narch=x86_64\\nuid=1000\\nanswered=1\\n'";
+    let remote = probe(&format!("{answered}; exec sleep 60")).unwrap();
+    assert_eq!((remote.uid, remote.free_kib), (Some(1000), None));
+    let error = probe("printf 'os=Linux\\n'; exec sleep 60").unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    assert!(error.to_string().contains("build-host"), "{error}");
+    // A failure of SSH's own still says why.
+    let error = probe(&format!("{answered}; echo denied >&2; exit 255")).unwrap_err();
+    assert!(error.to_string().contains("denied"), "{error}");
+}
+
+/// Asking for more would refuse a device its installer accepts.
+#[test]
+fn the_space_asked_for_is_what_the_installer_asks_for() {
+    let root = tempfile::tempdir().unwrap();
+    fs::create_dir(root.path().join("bin")).unwrap();
+    fs::write(root.path().join("bin/cagents"), vec![0; 4097]).unwrap();
+    fs::write(root.path().join("bin/empty"), "").unwrap();
+    fs::write(root.path().join(STAGED_MARKER), "left out").unwrap();
+    // The top folder, bin, a file of two blocks and an empty one.
+    assert_eq!(unpacked_kib(root.path()).unwrap(), 4 + 4 + 12 + 4);
 }
 
 fn listed(archive: &[u8]) -> Vec<(String, u32, Vec<u8>)> {

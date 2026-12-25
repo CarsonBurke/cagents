@@ -284,7 +284,14 @@ and reconnects when it finishes. A device window shows this in place of its
 connection banner; a switch or new window that failed shows it in the window you
 started from, one device at a time. When this computer cannot update the
 device, such as one whose cagents was not installed with `install.sh`, the
-banner says why instead of offering to.
+banner says why instead of offering to. Once you have put that right,
+**Try again** checks the device again.
+
+Before anything is sent, the device is asked whether cagents can run there. It
+is refused when SSH signs in as root, when the account has no folder for running
+programs (see `XDG_RUNTIME_DIR` above), and when the disk has too little space.
+A device that doesn't answer one of these isn't refused for it. The questions
+have 60 seconds.
 
 ## Links to a device's localhost
 
@@ -365,7 +372,7 @@ finish first. `--check` reports what would happen
 without changing the device. It succeeds also when it finds that an install or
 update can't be done from here, so a script must check with `--json` that
 `blocked` is null. Otherwise `blocked` is the reason, and `install_command` is what
-to run on a Mac that needs the installer first.
+to run on the device first, when there is such a command.
 
 An update started from a window can be cancelled while it checks, sends and
 unpacks. The device keeps running its old version, and the temporary folder is

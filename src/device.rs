@@ -2916,7 +2916,7 @@ fn bridge_runtime_directory(base: &std::path::Path, uid: u32) -> io::Result<Path
         io::Error::new(
             error.kind(),
             format!(
-                "XDG_RUNTIME_DIR is missing and {} is unavailable: {error}",
+                "cagents can't start there: signing in over SSH gives the account no folder for running programs (XDG_RUNTIME_DIR isn't set, and {}: {error})",
                 directory.display()
             ),
         )

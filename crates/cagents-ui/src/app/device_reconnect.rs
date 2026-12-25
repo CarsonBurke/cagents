@@ -610,6 +610,8 @@ impl cosmic::Application for Reconnect {
                             (!self.opening_here).then_some(ReconnectMessage::StartUpdateWhenIdle)
                         }),
                         beneath: true,
+                        // This screen has its own beneath.
+                        again: None,
                     },
                     None,
                     (self.cancel.stage(), Some(ReconnectMessage::CancelUpdate)),

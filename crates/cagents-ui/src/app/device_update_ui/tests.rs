@@ -416,6 +416,66 @@ fn an_update_this_computer_cannot_send_is_never_started() {
     assert!(app.device_update_ui.run.is_none());
 }
 
+/// A device whose fix is made on it is asked again from the same strip.
+#[test]
+fn a_device_that_cannot_be_sent_cagents_is_checked_again_when_asked() {
+    let mut app = app();
+    let refused = |reason: &str| Some(Blocked::from(reason.to_owned()));
+    let checked = |need, blocked| {
+        Ok(Checked {
+            need,
+            blocked,
+            note: None,
+        })
+    };
+    let _ = app.update_device_update(Action::Offer {
+        device: "box".into(),
+        need: Need::Install,
+        blocked: refused("You sign in to box as root."),
+        replace: true,
+    });
+    let _ = app.update_device_update(Action::CheckAgain("other".into()));
+    assert_eq!(app.device_update_ui.checking, None);
+    let _ = app.update_device_update(Action::CheckAgain("box".into()));
+    assert_eq!(app.device_update_ui.checking.as_deref(), Some("box"));
+    assert!(app.device_update_banner().is_some());
+
+    // One that couldn't be asked keeps the reason and can be tried again.
+    let _ = app.update_device_update(Action::CheckedAgain(
+        "box".into(),
+        Err("It is offline.".into()),
+    ));
+    assert_eq!(app.device_update_ui.checking, None);
+    let blocked = |app: &Cagents| app.device_update_ui.offer.as_ref().unwrap().blocked.clone();
+    assert_eq!(blocked(&app), refused("You sign in to box as root."));
+    assert!(app.status.is_some());
+
+    let _ = app.update_device_update(Action::CheckAgain("box".into()));
+    let _ = app.update_device_update(Action::CheckedAgain(
+        "box".into(),
+        checked(Some(Need::Install), refused("Free some space there.")),
+    ));
+    assert_eq!(blocked(&app), refused("Free some space there."));
+
+    let _ = app.update_device_update(Action::CheckAgain("box".into()));
+    let _ = app.update_device_update(Action::CheckedAgain(
+        "box".into(),
+        checked(Some(Need::Install), None),
+    ));
+    assert_eq!(blocked(&app), None, "it can be installed now");
+
+    // An answer nobody waits for any more changes nothing.
+    let _ = app.update_device_update(Action::CheckedAgain(
+        "box".into(),
+        checked(Some(Need::Install), refused("late")),
+    ));
+    assert_eq!(blocked(&app), None);
+    // One that has cagents by now isn't offered it.
+    app.device_update_ui.checking = Some("box".into());
+    let _ = app.update_device_update(Action::CheckedAgain("box".into(), checked(None, None)));
+    assert_eq!(app.device_update_ui.offer, None);
+}
+
 #[test]
 fn a_running_update_cannot_be_dismissed_or_started_twice() {
     let mut app = app();

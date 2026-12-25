@@ -12,7 +12,7 @@ use std::{
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc::RecvTimeoutError},
     time::{Duration, Instant},
 };
 
@@ -1036,6 +1036,15 @@ struct Remote {
     signed_release_updates: bool,
     /// What `daemon protocol-version` of the device's CLI printed.
     protocol: Option<u16>,
+    /// The number of the account SSH signs in to.
+    uid: Option<u32>,
+    /// That account has no folder for its running programs, which cagents
+    /// can't start without.
+    no_runtime: bool,
+    /// The device runs systemd, which can make that folder.
+    systemd: bool,
+    /// The space left where cagents is, or would be, installed.
+    free_kib: Option<u64>,
 }
 
 /// An `install.sh` installation on the device.
@@ -1119,7 +1128,29 @@ if [ -n "$resolved" ]; then
         field signed_release_updates 1
     fi
 fi
+uid=$(id -u 2>/dev/null) || uid=
+field uid "$uid"
+if [ "$os" = Linux ] && [ -n "$uid" ] && [ -z "${XDG_RUNTIME_DIR+set}" ] &&
+    [ ! -e "/run/user/$uid" ]
+then
+    field no_runtime 1
+    [ ! -d /run/systemd/system ] || field systemd 1
+fi
+# A disk that doesn't answer hangs what comes next, which can go unsaid.
+field answered 1
+case $prefix in
+    /*)
+        directory=$prefix
+        while [ -n "$directory" ] && [ ! -d "$directory" ]; do
+            directory=${directory%/*}
+        done
+        field free_kib "$(LC_ALL=C df -Pk "${directory:-/}" 2>/dev/null | LC_ALL=C awk 'NR == 2 { print $4 }')"
+        ;;
+esac
 "#;
+
+/// How long the device has to answer [`PROBE`], signing in included.
+const PROBE_WITHIN: Duration = Duration::from_secs(60);
 
 fn probe_script(executable: &str, wanted: &str) -> String {
     format!(
@@ -1160,11 +1191,37 @@ impl Remote {
     }
 
     fn probe(session: &Session, device: &Device, wanted: &str) -> io::Result<Self> {
-        let output = session.script(&probe_script(&device.executable, wanted))?;
-        if !output.status.success() {
-            return Err(session.failure("inspect", &output));
+        Self::probe_within(session, device, wanted, PROBE_WITHIN)
+    }
+
+    fn probe_within(
+        session: &Session,
+        device: &Device,
+        wanted: &str,
+        limit: Duration,
+    ) -> io::Result<Self> {
+        let script = probe_script(&device.executable, wanted);
+        let output = session.script_within(&script, Some(limit))?;
+        let answer = String::from_utf8_lossy(&output.stdout);
+        if output.status.success() {
+            return Ok(Self::parse(&answer));
         }
-        Ok(Self::parse(&String::from_utf8_lossy(&output.stdout)))
+        // Only the time limit ends SSH itself. What was said by then is
+        // enough once everything that must be known was.
+        if output.status.code().is_none() {
+            if answer.lines().any(|line| line == "answered=1") {
+                return Ok(Self::parse(&answer));
+            }
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!(
+                    "{} didn't say what it runs within {} seconds.",
+                    session.name,
+                    limit.as_secs()
+                ),
+            ));
+        }
+        Err(session.failure("inspect", &output))
     }
 
     fn parse(text: &str) -> Self {
@@ -1189,6 +1246,10 @@ impl Remote {
                 "resolved" => remote.resolved = some(value),
                 "protocol" => remote.protocol = value.trim().parse().ok(),
                 "signed_release_updates" => remote.signed_release_updates = value == "1",
+                "uid" => remote.uid = value.parse().ok(),
+                "no_runtime" => remote.no_runtime = value == "1",
+                "systemd" => remote.systemd = value == "1",
+                "free_kib" => remote.free_kib = value.parse().ok(),
                 "prefix" => {
                     installation = Some(Installation {
                         prefix: value.to_owned(),
@@ -1247,6 +1308,8 @@ trait Build {
     fn version(&self) -> &str;
     fn can_send_linux(&self) -> bool;
     fn required_glibc(&self) -> io::Result<Option<(Vec<u32>, String)>>;
+    /// The space its files take once they are unpacked.
+    fn unpacked_kib(&self) -> io::Result<u64>;
 }
 
 impl Build for Local {
@@ -1259,6 +1322,10 @@ impl Build for Local {
 
     fn required_glibc(&self) -> io::Result<Option<(Vec<u32>, String)>> {
         Local::required_glibc(self)
+    }
+
+    fn unpacked_kib(&self) -> io::Result<u64> {
+        unpacked_kib(&self.root)
     }
 }
 
@@ -1388,6 +1455,7 @@ fn plan(
         .then(|| unreachable_note(device, &installed_link));
     let Some(resolved) = &remote.resolved else {
         // Nothing to hand over from: an ordinary first install.
+        refuse_doomed_install(device, local, remote, false)?;
         return Ok(Plan {
             action: Action::Install {
                 prefix: remote.default_prefix.clone(),
@@ -1418,6 +1486,7 @@ fn plan(
             cli: format!("{prefix}/versions/{version}/bin/cagents"),
         }
     } else {
+        refuse_doomed_install(device, local, remote, matches!(daemon, Daemon::Speaks(_)))?;
         Action::Install {
             prefix: prefix.clone(),
             upgrade: true,
@@ -1427,6 +1496,66 @@ fn plan(
         action,
         note: path_note,
     })
+}
+
+/// Refuses to send a build that the device's installer would turn down, or
+/// whose daemon couldn't start there. `runs` is whether one runs there now.
+/// What the device didn't say refuses nothing: the installer looks again.
+fn refuse_doomed_install(
+    device: &Device,
+    local: &dyn Build,
+    remote: &Remote,
+    runs: bool,
+) -> io::Result<()> {
+    let name = &device.name;
+    let refuse = |reason: String, command: Option<&str>| {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            Blocked {
+                reason,
+                command: command.map(str::to_owned),
+            },
+        ))
+    };
+    if remote.uid == Some(0) {
+        return refuse(
+            format!(
+                "You sign in to {name} as root, and cagents runs only in an ordinary account. Make one on {name} that accepts your SSH key, if there is none, and use that account in the address of {name}."
+            ),
+            None,
+        );
+    }
+    if remote.no_runtime && !runs {
+        return if remote.systemd {
+            refuse(
+                format!(
+                    "cagents can't start on {name}: signing in over SSH gives your account no folder for running programs there. Run this on {name} to have one from now on:"
+                ),
+                Some(r#"sudo loginctl enable-linger "$(id -un)""#),
+            )
+        } else {
+            refuse(
+                format!(
+                    "cagents can't start on {name}: your account has no folder for running programs there, as {name} doesn't use systemd. Set up elogind on {name}, which makes one when you sign in over SSH."
+                ),
+                None,
+            )
+        };
+    }
+    if let Some(free) = remote.free_kib {
+        let needed = local.unpacked_kib()?;
+        if free < needed {
+            return refuse(
+                format!(
+                    "cagents takes {} MB on {name}, and the disk it goes on has {} MB left. Free some space there.",
+                    needed.div_ceil(1024),
+                    free / 1024
+                ),
+                None,
+            );
+        }
+    }
+    Ok(())
 }
 
 /// Whether a first install will be reachable through this profile.
@@ -1627,7 +1756,18 @@ impl Session {
     /// Runs `script` in the device's POSIX shell; the login shell may not be
     /// one. A cancellation ends it.
     fn script(&self, script: &str) -> io::Result<std::process::Output> {
-        let (written, output) = self.run("sh -s", |stdin| stdin.write_all(script.as_bytes()))?;
+        self.script_within(script, None)
+    }
+
+    /// Runs `script` as [`Self::script`] does, and ends SSH once `limit` has
+    /// passed. What the device printed by then is returned.
+    fn script_within(
+        &self,
+        script: &str,
+        limit: Option<Duration>,
+    ) -> io::Result<std::process::Output> {
+        let (written, output) =
+            self.run("sh -s", limit, |stdin| stdin.write_all(script.as_bytes()))?;
         // A command that failed says why; that its input closed doesn't.
         if output.status.success() {
             written?;
@@ -1636,10 +1776,12 @@ impl Session {
     }
 
     /// Runs `remote`, feeding it what `write` writes, and returns how that
-    /// went beside its output. A cancellation ends it.
+    /// went beside its output. A cancellation ends it, and so does `limit`,
+    /// counted from when all was written.
     fn run(
         &self,
         remote: &str,
+        limit: Option<Duration>,
         write: impl FnOnce(&mut dyn Write) -> io::Result<()>,
     ) -> io::Result<(io::Result<()>, std::process::Output)> {
         self.update.check()?;
@@ -1660,9 +1802,20 @@ impl Session {
         // Its lock is taken only once it has closed both, so a cancellation
         // never waits for it.
         let read = std::thread::scope(|scope| {
+            let (reading, over) = std::sync::mpsc::channel::<()>();
+            if let Some(limit) = limit {
+                let child = &child;
+                scope.spawn(move || {
+                    if over.recv_timeout(limit) == Err(RecvTimeoutError::Timeout) {
+                        let _ = lock(child).kill();
+                    }
+                });
+            }
             let errors = scope.spawn(|| stderr.read_to_end(&mut output.1));
             let read = stdout.read_to_end(&mut output.0);
-            read.and(errors.join().expect("read SSH's errors"))
+            let errors = errors.join().expect("read SSH's errors");
+            drop(reading);
+            read.and(errors)
         });
         let status = lock(&child).wait()?;
         read?;
@@ -1715,6 +1868,7 @@ impl Session {
     ) -> io::Result<()> {
         let (written, output) = self.run(
             &format!("sh -c 'umask 077 && cat > \"$1\"' sh {}", quote(path)),
+            None,
             write,
         )?;
         if !output.status.success() {
@@ -2207,6 +2361,31 @@ fn tree_size(root: &Path) -> io::Result<u64> {
         }
     }
     members(root)?.iter().map(|member| walk(member)).sum()
+}
+
+/// The space install.sh's own check asks for the archive of `root`: whole
+/// 4 KiB blocks, and one more, for each entry.
+fn unpacked_kib(root: &Path) -> io::Result<u64> {
+    const fn entry(size: u64) -> u64 {
+        (size.div_ceil(4096) + 1) * 4
+    }
+    fn walk(path: &Path) -> io::Result<u64> {
+        let metadata = fs::symlink_metadata(path)?;
+        if !metadata.is_dir() {
+            return Ok(entry(metadata.len()));
+        }
+        let mut total = entry(0);
+        for child in fs::read_dir(path)? {
+            total += walk(&child?.path())?;
+        }
+        Ok(total)
+    }
+    let members = members(root)?;
+    Ok(entry(0)
+        + members
+            .iter()
+            .map(|member| walk(member))
+            .sum::<io::Result<u64>>()?)
 }
 
 /// Writes `root` as the release archive layout, `top/bin/…`, gzip

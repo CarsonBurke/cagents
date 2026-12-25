@@ -15,6 +15,9 @@ pub(super) struct State {
     offer: Option<Offer>,
     run: Option<Run>,
     release: Release,
+    /// The device asked again whether what stopped this computer sending it
+    /// cagents still does.
+    checking: Option<String>,
 }
 
 /// Whether this device window's daemon, which it can use, is worth updating.
@@ -295,6 +298,10 @@ pub enum Action {
     /// This window's device runs a cagents it can't use, and this computer
     /// can't update it.
     Blocked(Blocked),
+    /// Ask a device that can't be sent cagents whether it now can.
+    CheckAgain(String),
+    /// What it said, or why it couldn't be asked.
+    CheckedAgain(String, Result<Checked, String>),
     Start(String),
     /// Start it, and have the device let its chats finish their turns first.
     StartWhenIdle(String),
@@ -420,7 +427,7 @@ impl Cagents {
                     .await
                     .map(|(version, blocked)| Action::Behind(version, blocked)),
                 Question::Update(_) => {
-                    let Checked { need, blocked, .. } = check_update().await?;
+                    let Checked { need, blocked, .. } = check_this_device().await?;
                     matches!(need, Some(Need::Update(_)))
                         .then_some(blocked)
                         .flatten()
@@ -487,6 +494,90 @@ impl Cagents {
         }))
     }
 
+    fn check_device_update_again(&mut self, device: String) -> Task<Message> {
+        if self.device_update_running().is_some()
+            || self.device_update_ui.checking.is_some()
+            || !self
+                .device_update_subject()
+                .is_some_and(|subject| subject.device == device && subject.blocked.is_some())
+        {
+            return Task::none();
+        }
+        self.device_update_ui.checking = Some(device.clone());
+        cosmic::iced::Task::future(async move {
+            let checked = check_update(device.clone()).await;
+            cosmic::Action::App(Message::DeviceUpdate(Action::CheckedAgain(device, checked)))
+        })
+    }
+
+    fn device_update_checked_again(
+        &mut self,
+        device: String,
+        checked: Result<Checked, String>,
+    ) -> Task<Message> {
+        let state = &mut self.device_update_ui;
+        if state.checking.take_if(|asked| *asked == device).is_none() {
+            return Task::none();
+        }
+        let checked = match checked {
+            Ok(checked) => checked,
+            Err(error) => {
+                // What stopped it may well still do.
+                self.status = Some(TransientNotice::warning(
+                    Raised::Asked,
+                    format!("Couldn't check {device}. {error}"),
+                ));
+                return Task::none();
+            }
+        };
+        if let Some(offer) = state.offer.as_mut().filter(|offer| offer.device == device) {
+            return match checked.need {
+                // One that is only behind works as it is.
+                Some(need) if !matches!(need, Need::Behind(_)) => {
+                    offer.need = need;
+                    offer.blocked = checked.blocked;
+                    Task::none()
+                }
+                _ => self.reopen_offered_device(&device),
+            };
+        }
+        if crate::device::selected().is_some_and(|selected| selected.name == device) {
+            state.release.blocked = checked.blocked;
+            state.release.older = match checked.need {
+                Some(Need::Behind(version)) => Some(version),
+                _ => None,
+            };
+        }
+        Task::none()
+    }
+
+    /// Drops the offer for `device`, which can be used now, and opens it as
+    /// was asked when that failed.
+    fn reopen_offered_device(&mut self, device: &str) -> Task<Message> {
+        let Some(replace) = self
+            .device_update_ui
+            .offer
+            .take_if(|offer| offer.device == device)
+            .and_then(|offer| offer.retry_replace)
+        else {
+            return Task::none();
+        };
+        let Some(index) = self
+            .device_ui
+            .devices
+            .iter()
+            .position(|name| *name == device)
+        else {
+            return Task::none();
+        };
+        self.report_status_notice();
+        self.update_device(if replace {
+            device_ui::Action::Device(index)
+        } else {
+            device_ui::Action::OpenDeviceWindow(index)
+        })
+    }
+
     pub(super) fn update_device_update(&mut self, action: Action) -> Task<Message> {
         match action {
             Action::Offer {
@@ -536,6 +627,10 @@ impl Cagents {
                     self.device_update_ui.release.blocked = Some(blocked);
                 }
                 Task::none()
+            }
+            Action::CheckAgain(device) => self.check_device_update_again(device),
+            Action::CheckedAgain(device, checked) => {
+                self.device_update_checked_again(device, checked)
             }
             Action::Start(device) => self.start_device_update(device, false),
             Action::StartWhenIdle(device) => self.start_device_update(device, true),
@@ -598,30 +693,7 @@ impl Cagents {
                         });
                         // A device window reconnects on its own once the
                         // daemon answers; a failed open is tried again.
-                        let Some(offer) = self
-                            .device_update_ui
-                            .offer
-                            .take_if(|offer| offer.device == run.device)
-                        else {
-                            return reread;
-                        };
-                        let Some(replace) = offer.retry_replace else {
-                            return reread;
-                        };
-                        let Some(index) = self
-                            .device_ui
-                            .devices
-                            .iter()
-                            .position(|name| *name == offer.device)
-                        else {
-                            return reread;
-                        };
-                        self.report_status_notice();
-                        let reopen = self.update_device(if replace {
-                            device_ui::Action::Device(index)
-                        } else {
-                            device_ui::Action::OpenDeviceWindow(index)
-                        });
+                        let reopen = self.reopen_offered_device(&run.device);
                         Task::batch([reread, reopen])
                     }
                     Err(failure) => {
@@ -644,6 +716,7 @@ impl Cagents {
                     state.release.dismissed = true;
                 }
                 state.run = None;
+                state.checking = None;
                 Task::none()
             }
         }
@@ -663,6 +736,7 @@ impl Cagents {
         let enabled = !self.modal_is_open();
         let running = matches!(status, Some(RunStatus::Running(_)));
         let startable = enabled && self.device_update_running().is_none();
+        let checking = self.device_update_ui.checking.as_deref();
         Some(strip(
             device,
             &subject.need,
@@ -675,6 +749,17 @@ impl Cagents {
                         .then(|| Message::DeviceUpdate(Action::StartWhenIdle(device.to_owned())))
                 }),
                 beneath: false,
+                again: subject.blocked.is_some().then(|| {
+                    if checking == Some(device) {
+                        Again::Asked
+                    } else {
+                        Again::Offered(
+                            (startable && checking.is_none()).then(|| {
+                                Message::DeviceUpdate(Action::CheckAgain(device.to_owned()))
+                            }),
+                        )
+                    }
+                }),
             },
             ((subject.offer || matches!(subject.need, Need::Behind(_))) && !running)
                 .then_some(enabled.then_some(Message::DeviceUpdate(Action::Dismiss))),
@@ -695,6 +780,17 @@ pub(super) struct Start<M> {
     /// Whether two buttons go beneath the text, where they would leave too
     /// little room beside it.
     pub beneath: bool,
+    /// How to ask again about a device that can't be sent cagents, where
+    /// nothing beside the strip does.
+    pub again: Option<Again<M>>,
+}
+
+/// Asking a device again whether it can be sent cagents now.
+pub(super) enum Again<M> {
+    /// Enabled when it holds a message.
+    Offered(Option<M>),
+    /// It was asked, and has yet to answer.
+    Asked,
 }
 
 /// Says which side is older, or that `device` has no cagents, and offers to
@@ -716,6 +812,7 @@ pub(super) fn strip<'a, M: Clone + 'static>(
         now: start,
         when_idle,
         beneath,
+        again,
     } = start;
     let ours = crate::terminal_ipc::PROTOCOL_VERSION;
     let installing = *need == Need::Install;
@@ -906,6 +1003,22 @@ pub(super) fn strip<'a, M: Clone + 'static>(
                 .into(),
         );
     }
+    if !running
+        && blocked.is_some()
+        && let Some(again) = again
+    {
+        let (press, asked) = match again {
+            Again::Offered(press) => (press, false),
+            Again::Asked => (None, true),
+        };
+        buttons.push(
+            crate::ui_controls::button::primary("Try again")
+                .instead("Checking…", asked)
+                .name(format!("Check {device} again"))
+                .on_press_maybe(press)
+                .into(),
+        );
+    }
     if running && matches!(cancelling, CancelStage::Offered | CancelStage::Asked) {
         let asked = cancelling == CancelStage::Asked;
         buttons.push(
@@ -967,7 +1080,7 @@ async fn read_release() -> Option<(String, Option<Blocked>)> {
     if !crate::device::provision::is_older_release(&version, crate::version()) {
         return None;
     }
-    let Checked { need, blocked, .. } = check_update().await?;
+    let Checked { need, blocked, .. } = check_this_device().await?;
     match need {
         Some(Need::Behind(version)) => Some((version, blocked)),
         _ => None,
@@ -975,15 +1088,23 @@ async fn read_release() -> Option<(String, Option<Blocked>)> {
 }
 
 /// What an update of this window's device would do, when it can be told.
-async fn check_update() -> Option<Checked> {
-    let device = crate::device::selected()?.name.as_str();
-    let (_, output) = tokio::task::spawn_blocking(move || {
-        device_ui::cli_json(&["device", "update", device, "--check"])
+async fn check_this_device() -> Option<Checked> {
+    let device = crate::device::selected()?.name.clone();
+    check_update(device).await.ok()
+}
+
+/// What an update of `device` would do, or why it couldn't be asked.
+async fn check_update(device: String) -> Result<Checked, String> {
+    let output = tokio::task::spawn_blocking(move || {
+        device_ui::cli_json(&["device", "update", &device, "--check"])
     })
     .await
-    .ok()?
-    .ok()?;
-    checked(&output)
+    .map_err(|error| error.to_string())?
+    .map_err(|error| error.to_string())?
+    .1;
+    checked(&output).ok_or_else(|| {
+        error_message(&output).unwrap_or_else(|| "The check stopped without saying why.".to_owned())
+    })
 }
 
 async fn served_release() -> Option<String> {
@@ -1254,11 +1375,12 @@ fn note(data: &serde_json::Value) -> Option<String> {
 
 /// What `device update --check` printed, when it inspected the device: what
 /// the device needs, if anything, and what the person should act on.
-pub(super) struct Checked {
-    pub need: Option<Need>,
+#[derive(Clone, Debug)]
+pub struct Checked {
+    pub(super) need: Option<Need>,
     /// Why this computer can't send its cagents there, when it can't.
-    pub blocked: Option<Blocked>,
-    pub note: Option<String>,
+    pub(super) blocked: Option<Blocked>,
+    pub(super) note: Option<String>,
 }
 
 /// Reads what `device update --check` printed, or `None` when it could not
