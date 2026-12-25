@@ -84,6 +84,112 @@ fn terminal_io_nested_under_an_ordinary_admission_does_not_wait_for_a_queued_wri
     assert!(exclusive.recv_timeout(Duration::from_secs(5)).unwrap());
 }
 
+/// A handshake on its own thread, which reports what it read.
+fn handshake(gate: &Arc<ControlGate>, committed: &Arc<AtomicBool>) -> mpsc::Receiver<bool> {
+    let (sender, receiver) = mpsc::channel();
+    let (gate, committed) = (Arc::clone(gate), Arc::clone(committed));
+    thread::spawn(move || {
+        let _ = sender.send(gate.settled(|| committed.load(Ordering::SeqCst)));
+    });
+    receiver
+}
+
+#[test]
+fn a_handshake_passes_a_queued_exclusive_request_and_holds_nothing() {
+    let gate = Arc::new(ControlGate::default());
+    let slow = gate.shared();
+    let exclusive = waiting_exclusive(&gate, Duration::from_secs(30));
+
+    let read = handshake(&gate, &Arc::default());
+    assert!(
+        !read
+            .recv_timeout(Duration::from_secs(5))
+            .expect("a handshake waited for an exclusive request that was only queued")
+    );
+    assert_eq!(gate.counts().shared, 1, "a handshake counted as a holder");
+    assert!(gate.try_shared().is_none(), "ordinary requests still yield");
+
+    drop(slow);
+    assert!(exclusive.recv_timeout(Duration::from_secs(5)).unwrap());
+}
+
+#[test]
+fn overlapping_handshakes_do_not_keep_a_queued_exclusive_request_out() {
+    // Windows that all reconnect at once overlap without a gap. Were they
+    // holders, the gate would not empty for the queued request.
+    let gate = Arc::new(ControlGate::default());
+    let running = Arc::new(AtomicBool::new(true));
+    let slow = gate.shared();
+    let exclusive = waiting_exclusive(&gate, Duration::from_secs(30));
+    let (reading, started) = mpsc::channel();
+    let windows = (0..4)
+        .map(|_| {
+            let (gate, running, reading) =
+                (Arc::clone(&gate), Arc::clone(&running), reading.clone());
+            thread::spawn(move || {
+                gate.settled(|| ());
+                let _ = reading.send(());
+                while running.load(Ordering::Relaxed) {
+                    gate.settled(|| ());
+                    thread::sleep(Duration::from_millis(1));
+                }
+            })
+        })
+        .collect::<Vec<_>>();
+    for _ in 0..4 {
+        started
+            .recv_timeout(Duration::from_secs(5))
+            .expect("a handshake waited for a queued request");
+    }
+    assert_eq!(gate.counts().shared, 1);
+    drop(slow);
+    let admitted = exclusive.recv_timeout(Duration::from_secs(10));
+    running.store(false, Ordering::Relaxed);
+    for window in windows {
+        window.join().unwrap();
+    }
+    assert!(
+        matches!(admitted, Ok(true)),
+        "handshakes kept the queued request out: {admitted:?}"
+    );
+}
+
+#[test]
+fn a_handshake_sees_what_the_exclusive_holder_committed() {
+    let gate = Arc::new(ControlGate::default());
+    let committed = Arc::new(AtomicBool::new(false));
+    let exclusive = gate.exclusive();
+    let read = handshake(&gate, &committed);
+    assert_eq!(
+        read.recv_timeout(Duration::from_millis(50)),
+        Err(mpsc::RecvTimeoutError::Timeout),
+        "a handshake answered while a shutdown could still commit"
+    );
+    committed.store(true, Ordering::SeqCst);
+    drop(exclusive);
+    assert!(
+        read.recv_timeout(Duration::from_secs(5))
+            .expect("a handshake stayed out after the exclusive holder left")
+    );
+}
+
+#[test]
+fn a_handshake_does_not_wait_once_ordinary_exit_reserves_the_gate() {
+    let gate = ControlGate::default();
+    let admitted = gate.shared();
+    assert!(gate.exit_exclusive(true).is_none());
+    assert!(gate.settled(|| true));
+    drop(admitted);
+    assert!(gate.settled(|| true), "the empty gate is the exit's");
+
+    let gate = ControlGate::default();
+    let exclusive = gate.exclusive();
+    assert!(gate.exit_exclusive(true).is_none());
+    assert!(gate.settled(|| true));
+    drop(exclusive);
+    assert!(gate.exit_exclusive(true).is_some());
+}
+
 #[test]
 fn an_exclusive_holder_excludes_terminal_io_until_it_leaves() {
     // Exclusion itself is the predicate on the counts; the waiter below only
