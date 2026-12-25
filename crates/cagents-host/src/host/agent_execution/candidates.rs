@@ -1,8 +1,10 @@
 //! Candidate actions that need an authenticated or hosted session.
 
 use super::{SharedHost, caller, registry};
+use crate::host::candidates::{Reviewer, SentFeedback};
 use crate::host::chat::Availability;
 use crate::host::model::Registry;
+use crate::host::unfinished::Who;
 use crate::{
     account::AccountId,
     agent::{ActivityState, Provider},
@@ -250,9 +252,12 @@ fn session_surface(host: &SharedHost, id: TerminalId) -> Option<Surface> {
         .then_some(Surface::Terminal)
 }
 
+/// Leaves the feedback with the authoring session, as the person's own words
+/// or as a message from the agent it is `by`.
 pub(in crate::host) fn deliver_author(
     host: &SharedHost,
     author: &Author,
+    by: Option<Reviewer>,
     feedback_id: Uuid,
     text: String,
 ) -> Result<FeedbackDelivery, String> {
@@ -263,10 +268,20 @@ pub(in crate::host) fn deliver_author(
     };
     outgoing.validate()?;
     let stops = crate::host::unfinished::stops(host);
+    let sender = by.and_then(|agent| super::directory::live_session(host, agent.session));
     let registry = registry(host)?;
+    let from = by.map_or_else(Party::user, |agent| Party {
+        lineage: Some(agent.lineage),
+        session: Some(agent.session),
+        title: sender.and_then(|live| {
+            live.shown_name(&registry.lock().unwrap_or_else(|p| p.into_inner()))
+                .filter(|title| !title.is_empty())
+        }),
+        device: None,
+    });
     let message = Message {
         id: MessageId::from_uuid(feedback_id),
-        from: Party::user(),
+        from,
         to: Party {
             lineage: Some(author.lineage),
             session: Some(author.session),
@@ -281,7 +296,8 @@ pub(in crate::host) fn deliver_author(
     };
     {
         let store = registry.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(delivery) = previous_author_feedback(&store, author, message.id, &message.body)?
+        if let Some(delivery) =
+            previous_author_feedback(&store, author, by, message.id, &message.body)?
         {
             return Ok(delivery);
         }
@@ -309,15 +325,22 @@ pub(in crate::host) fn deliver_author(
                 .into(),
         );
     };
-    if surface == Surface::Chat {
+    let wrote = match by {
+        None => Some((session, Who::Person)),
+        Some(_) => super::mailbox::writes(&store, &starter(by), &message.from, author.lineage)?,
+    };
+    if by.is_none() && surface == Surface::Chat {
         // A native conversation takes the person's text as their own prompt.
         store.post_exact_user_message(&message, session)?;
     } else {
-        // A terminal agent reads its inbox, as with `cagents send`.
+        // A terminal agent reads its inbox, as with `cagents send`, and an
+        // agent's message says whose it is wherever it arrives.
         store.post_message(&message)?;
     }
     drop(store);
-    crate::host::unfinished::wrote(host, session, crate::host::unfinished::Who::Person, stops);
+    if let Some((session, who)) = wrote {
+        crate::host::unfinished::wrote(host, session, who, stops);
+    }
     super::mailbox::wake(host);
     Ok(FeedbackDelivery::Sent {
         message: message.id,
@@ -329,13 +352,14 @@ pub(in crate::host) fn deliver_author(
 pub(in crate::host) fn previous_author_feedback(
     store: &Registry,
     author: &Author,
+    by: Option<Reviewer>,
     id: MessageId,
     text: &str,
 ) -> Result<Option<FeedbackDelivery>, String> {
     let Some(posted) = store.message(id)? else {
         return Ok(None);
     };
-    if posted.from.lineage.is_some()
+    if posted.from.lineage != by.map(|agent| agent.lineage)
         || posted.to.lineage != Some(author.lineage)
         || !same_feedback(&posted.body, text)
     {
@@ -362,11 +386,19 @@ fn feedback_key(candidate: &Candidate, feedback_id: Uuid) -> String {
     format!("cagents-candidate-feedback:{}:{feedback_id}", candidate.id)
 }
 
-/// The user may retry after the daemon accepted a run, even if the worktree,
+/// Who the session started for feedback belongs to.
+fn starter(by: Option<Reviewer>) -> Origin {
+    by.map_or(Origin::User, |agent| Origin::Child {
+        parent: agent.lineage,
+    })
+}
+
+/// The sender may retry after the daemon accepted a run, even if the worktree,
 /// installed providers or configured accounts have since changed.
 pub(in crate::host) fn previous_new_feedback(
     host: &SharedHost,
     candidate: &Candidate,
+    by: Option<Reviewer>,
     feedback_id: Uuid,
     text: &str,
     provider: Option<Provider>,
@@ -374,7 +406,7 @@ pub(in crate::host) fn previous_new_feedback(
 ) -> Result<Option<FeedbackDelivery>, String> {
     let registry = registry(host)?;
     let store = registry.lock().unwrap_or_else(|p| p.into_inner());
-    let origin = Origin::User;
+    let origin = starter(by);
     let Some(request) = store.submitted_request(&origin, &feedback_key(candidate, feedback_id))?
     else {
         return Ok(None);
@@ -400,7 +432,7 @@ pub(in crate::host) fn deliver_new(
     host: &SharedHost,
     candidate: &Candidate,
     channel: ChannelId,
-    feedback_id: Uuid,
+    sent: &SentFeedback<'_>,
     text: String,
     provider: Option<Provider>,
     account: Option<AccountId>,
@@ -422,22 +454,24 @@ pub(in crate::host) fn deliver_new(
         name: None,
         destination: Destination::New(spec.clone()),
         prompt: text,
-        idempotency_key: feedback_key(candidate, feedback_id),
+        idempotency_key: feedback_key(candidate, sent.id),
     };
-    match super::start_new(
-        host,
-        &Authority::default(),
-        &request,
-        &spec,
-        super::Unnamed::Chosen,
-    ) {
+    // An agent's is its own, within its permission mode.
+    let person = Authority::default();
+    let authority = if sent.by.is_some() {
+        sent.authority
+    } else {
+        &person
+    };
+    match super::start_new(host, authority, &request, &spec, super::Unnamed::Chosen) {
         Ok(started) => Ok(delivery(started.accepted)),
         // Durable acceptance can precede a dispatch error. Keep its receipt
         // so a retry never starts a second session for the same feedback.
         Err(error) => previous_new_feedback(
             host,
             candidate,
-            feedback_id,
+            sent.by,
+            sent.id,
             &request.prompt,
             provider,
             account.as_ref(),

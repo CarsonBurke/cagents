@@ -106,7 +106,7 @@ pane JSON, in `pending_chat_admissions`, and in `.final` receipts.
 | Closed-pane history (resume, reopen, identity fences) | daemon | yes | `workspace-model.sqlite3` |
 | Chat drafts and draft attachments | daemon | yes | `workspace-model.sqlite3` |
 | Feedback on candidates, what was typed for saved commands and commit messages, until sent (`unsent_text`) | window | no | window store |
-| Filed candidates, and what the person did with the Work board's items: comments, last look | daemon | yes | `candidates.sqlite3` |
+| Filed candidates, comments on the Work board's items, and when the person last looked at them | daemon | yes | `candidates.sqlite3` |
 | What every conversation used: counts by quarter of an hour, model, directory and account | daemon | yes | `usage.sqlite3` |
 | What was said in every conversation the providers keep, for searching | daemon | yes | `messages.sqlite3`, in the cache directory |
 | Which chats are at work, what stopped ones left unfinished, whose last turn failed, and which of those the person marked as done | daemon | yes | `chats.sqlite3` |
@@ -833,6 +833,19 @@ stores, so an old copy can never feed a later upgrade or seed.
   `chat::Request::subject` is stored only in JSON (settled permission prompts,
   final chat snapshots), and its `Command::RevisePlan` is never stored, so 325
   reads a store 326 wrote.
+- What agents with Full approvals write in `candidates.sqlite3` needs no step
+  either; that store stays at version 1. `candidate_feedback_agents` holds the
+  lineage and session of the agent that sent a feedback event, and
+  `item_comments.by_session` the session whose words a comment has. Without
+  them, both are the person's. A daemon from before them ignores both, so after
+  going back a release:
+  - An agent's feedback reads as the person's. Where it didn't arrive, the app
+    offers "Try again", which posts the agent's words as the person's own prompt.
+  - A comment of an agent's that is reworded keeps that agent's session. It
+    isn't shown there, but the comment reads as the agent's again after the
+    next update, with words the person wrote.
+  - A steward queue item's `queued_by`, in its JSON, is skipped, and dropped
+    when a waiting item is marked again. The item then reads as the person's.
 - The wire changes (scope revisions on edits, `ReadWorkspaceView`, draft
   edits) bump `PROTOCOL_VERSION`. Window and daemon versions are a matched set,
   so the in-app update performs a full daemon upgrade, with its existing

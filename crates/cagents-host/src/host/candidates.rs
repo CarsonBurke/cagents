@@ -34,7 +34,13 @@ use crate::{
     workspace_model::ModelEdit,
 };
 
-use super::{agent_execution, client, model::Registry, state::SharedHost, workspace};
+use super::{
+    agent_execution::{self, terminals::Act},
+    client,
+    model::Registry,
+    state::SharedHost,
+    workspace,
+};
 
 #[derive(Clone)]
 pub(super) struct Handle(Arc<Inner>);
@@ -100,7 +106,7 @@ impl Handle {
         Self::at(&dirs.data_dir().join("candidates.sqlite3"))
     }
 
-    fn at(path: &Path) -> Result<Self, String> {
+    pub(super) fn at(path: &Path) -> Result<Self, String> {
         let store = store::Store::open(path)?;
         let initial_revision = store.revision();
         Ok(Self(Arc::new(Inner {
@@ -269,6 +275,7 @@ impl Handle {
                     return Ok::<(), String>(());
                 };
                 let event = self.store().feedback_event(sequence)?;
+                let by = self.store().feedback_agent(sequence)?;
                 let EventKind::Feedback {
                     id: feedback_id,
                     feedback,
@@ -288,7 +295,7 @@ impl Handle {
                             let message = MessageId::from_uuid(*feedback_id);
                             let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
                             agent_execution::candidates::previous_author_feedback(
-                                &registry, author, message, &text,
+                                &registry, author, by, message, &text,
                             )?
                         } else {
                             None
@@ -298,6 +305,7 @@ impl Handle {
                         agent_execution::candidates::previous_new_feedback(
                             host,
                             &candidate,
+                            by,
                             *feedback_id,
                             &text,
                             *provider,
@@ -386,6 +394,10 @@ impl Handle {
                         }
                     }
                 }
+                let agents = self
+                    .store()
+                    .feedback_agents(&page.events)
+                    .map_err(invalid)?;
                 // A launch can be accepted while it still has no provider
                 // session. Resolve the managed agent on read to follow it.
                 let registry = agent_execution::registry(host).ok();
@@ -395,6 +407,9 @@ impl Handle {
                 for event in &mut page.events {
                     if let Some(registry) = &registry {
                         project_feedback(registry, event);
+                    }
+                    if let Some(by) = agents.get(&event.sequence) {
+                        name_feedback_agent(event, *by);
                     }
                     if let EventKind::SessionLinked {
                         agent: Some(agent),
@@ -482,7 +497,8 @@ impl Handle {
         client::ensure_control_open(host)?;
         let actor = actor(host, &authority)?;
         let closing = matches!(request, Request::Discard { .. } | Request::Promote { .. });
-        let candidate = match request {
+        let act = self.unsigned_act(actor, &request);
+        let result = match request {
             Request::Update {
                 id,
                 title,
@@ -542,10 +558,11 @@ impl Handle {
                 })
             }
             Request::EnsureChannel { id } => {
-                actor.require_user().map_err(permission_denied)?;
+                actor.require_reviewer().map_err(permission_denied)?;
                 let _pending = self.reserve_handoff(id)?;
                 let candidate = self.store().candidate(id).map_err(invalid)?;
-                self.channel(host, &candidate).map_err(invalid)?;
+                self.channel(host, &candidate, actor.agent())
+                    .map_err(invalid)?;
                 self.store().candidate(id)
             }
             Request::Feedback {
@@ -554,10 +571,15 @@ impl Handle {
                 feedback,
                 destination,
             } => {
-                actor.require_user().map_err(permission_denied)?;
+                actor.require_reviewer().map_err(permission_denied)?;
                 let _pending = self.reserve_handoff(id)?;
+                let sent = SentFeedback {
+                    id: feedback_id,
+                    by: actor.agent(),
+                    authority: &authority,
+                };
                 return self
-                    .feedback(host, id, feedback_id, feedback, destination)
+                    .feedback(host, id, &sent, feedback, destination)
                     .map(Response::Feedback)
                     .map_err(invalid);
             }
@@ -569,7 +591,11 @@ impl Handle {
             | Request::Queue { .. }
             | Request::FinishStewarding { .. } => unreachable!("handled above"),
         }
-        .map_err(invalid)?;
+        .map_err(invalid);
+        if let Some(act) = act {
+            act.end_with(&result);
+        }
+        let candidate = result?;
         drop(_admitted);
         let candidate = if closing {
             self.observe(host, &candidate);
@@ -578,6 +604,24 @@ impl Handle {
             candidate
         };
         Ok(read_candidate(host, candidate))
+    }
+
+    /// What the daemon's log says of a change to a candidate that isn't the
+    /// agent's own: the timeline says that it happened, but not by whom.
+    fn unsigned_act(&self, actor: Actor, request: &Request) -> Option<Act> {
+        let Actor::Full { lineage, .. } = actor else {
+            return None;
+        };
+        let (name, id) = match request {
+            Request::Update { id, .. } => ("update_candidate", *id),
+            Request::Discard { id } => ("discard_candidate", *id),
+            Request::Promote { id, .. } => ("promote_candidate", *id),
+            Request::EnsureChannel { id } => ("open_candidate_channel", *id),
+            _ => return None,
+        };
+        let candidate = self.store().candidate(id);
+        let own = candidate.is_ok_and(|candidate| actor.require_authorship(&candidate).is_ok());
+        (!own).then(|| Act::by(Some(lineage), name, id.to_string()))
     }
 
     fn edit_as_participant(
@@ -876,24 +920,31 @@ impl Handle {
         &self,
         host: &SharedHost,
         id: CandidateId,
-        feedback_id: Uuid,
+        sent: &SentFeedback<'_>,
         feedback: Feedback,
         destination: FeedbackDestination,
     ) -> Result<FeedbackReceipt, String> {
-        if feedback_id.is_nil() {
+        if sent.id.is_nil() {
             return Err("Use a nonempty feedback ID".into());
         }
         let candidate = self.store().candidate(id)?;
+        if let (Some(by), Some(author), FeedbackDestination::Author) =
+            (sent.by, &candidate.author, &destination)
+            && by.lineage == author.lineage
+        {
+            return Err(OWN_CANDIDATE.into());
+        }
         let text = feedback_text(&candidate, &feedback)?;
         let event = self.store().begin_feedback(
             id,
-            feedback_id,
+            sent.id,
             EventKind::Feedback {
-                id: feedback_id,
+                id: sent.id,
                 feedback,
                 destination: destination.clone(),
                 delivery: FeedbackDelivery::Pending,
             },
+            sent.by,
         )?;
         if let EventKind::Feedback {
             delivery:
@@ -912,10 +963,12 @@ impl Handle {
                 .as_ref()
                 .ok_or_else(|| "The candidate has no authoring session".to_owned())
                 .and_then(|author| {
-                    agent_execution::candidates::deliver_author(host, author, feedback_id, text)
+                    agent_execution::candidates::deliver_author(
+                        host, author, sent.by, sent.id, text,
+                    )
                 }),
             FeedbackDestination::NewSession { provider, account } => {
-                self.deliver_new(host, &candidate, feedback_id, text, provider, account)
+                self.deliver_new(host, &candidate, sent, text, provider, account)
             }
         };
         let delivery = result.unwrap_or_else(FeedbackDelivery::Failed);
@@ -936,7 +989,7 @@ impl Handle {
         &self,
         host: &SharedHost,
         candidate: &Candidate,
-        feedback_id: Uuid,
+        sent: &SentFeedback<'_>,
         text: String,
         provider: Option<crate::agent::Provider>,
         account: Option<crate::account::AccountId>,
@@ -944,7 +997,8 @@ impl Handle {
         if let Some(delivery) = agent_execution::candidates::previous_new_feedback(
             host,
             candidate,
-            feedback_id,
+            sent.by,
+            sent.id,
             &text,
             provider,
             account.as_ref(),
@@ -952,16 +1006,10 @@ impl Handle {
             return Ok(delivery);
         }
         git::check_worktree_branch(&candidate.project, &candidate.worktree, &candidate.branch)?;
-        let channel = self.channel(host, candidate)?;
+        let channel = self.channel(host, candidate, sent.by)?;
         let candidate = self.store().candidate(candidate.id)?;
         agent_execution::candidates::deliver_new(
-            host,
-            &candidate,
-            channel,
-            feedback_id,
-            text,
-            provider,
-            account,
+            host, &candidate, channel, sent, text, provider, account,
         )
     }
 
@@ -977,7 +1025,14 @@ impl Handle {
         Ok(Handoff { handle: self, id })
     }
 
-    fn channel(&self, host: &SharedHost, candidate: &Candidate) -> Result<ChannelId, String> {
+    /// The candidate's channel, opened `by` an agent or the person if it has
+    /// none.
+    fn channel(
+        &self,
+        host: &SharedHost,
+        candidate: &Candidate,
+        by: Option<Reviewer>,
+    ) -> Result<ChannelId, String> {
         let registry = agent_execution::registry(host)?;
         let reservation = self.store().candidate(candidate.id)?.channel;
         let (project_open, usable) = {
@@ -1025,7 +1080,11 @@ impl Handle {
                 id: channel,
                 repository: candidate.project.clone(),
                 title: candidate.title.clone(),
-                title_source: ChannelTitleSource::Manual,
+                title_source: if by.is_some() {
+                    ChannelTitleSource::Agent
+                } else {
+                    ChannelTitleSource::Manual
+                },
                 checkout: Some(candidate.worktree.clone()),
             })?;
             // Advance the revision after CreateChannel commits so watchers are
@@ -1094,9 +1153,32 @@ struct Creation {
     base_branch: Option<String>,
 }
 
+/// The agent that reviews a candidate in place of the person, as whose doing
+/// that is recorded and delivered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Reviewer {
+    pub(super) lineage: Lineage,
+    pub(super) session: TerminalId,
+}
+
+/// Feedback as it is handed over: its ID, which a retry repeats, and who sent
+/// it.
+pub(super) struct SentFeedback<'a> {
+    pub(super) id: Uuid,
+    /// `None` for the person.
+    pub(super) by: Option<Reviewer>,
+    pub(super) authority: &'a Authority,
+}
+
 #[derive(Clone, Copy)]
 enum Actor {
     User,
+    /// A session on this computer whose approvals are Full now. It changes
+    /// what the person may, as itself.
+    Full {
+        lineage: Lineage,
+        session: TerminalId,
+    },
     Session {
         lineage: Lineage,
         session: TerminalId,
@@ -1122,6 +1204,15 @@ fn actor(host: &SharedHost, authority: &Authority) -> Result<Actor, ProtocolErro
         {
             Ok(Actor::User)
         }
+        // One whose approvals can't be read keeps to its own candidates.
+        (Origin::Child { parent }, Some(session))
+            if agent_execution::terminals::full_agent(host, authority).unwrap_or(false) =>
+        {
+            Ok(Actor::Full {
+                lineage: parent,
+                session,
+            })
+        }
         (Origin::Child { parent }, Some(session)) => Ok(Actor::Session {
             lineage: parent,
             session,
@@ -1136,38 +1227,66 @@ fn permission_denied(message: impl Into<String>) -> ProtocolError {
     ProtocolError::new(ProtocolErrorCode::PermissionDenied, message, false)
 }
 
-const PARTICIPANT_REQUIRED: &str =
-    "Only the person, the candidate author, or a session in its channel can make this change";
+const PARTICIPANT_REQUIRED: &str = "Only the person, an agent with Full approvals, the candidate author, or a session in its channel can make this change";
+
+const OWN_CANDIDATE: &str = "That candidate is your own. Comment on it with `cagents candidates comment`, or send the feedback to a new session.";
 
 impl Actor {
     fn session(self) -> Option<TerminalId> {
         match self {
             Self::User => None,
-            Self::Session { session, .. } => Some(session),
+            Self::Full { session, .. } | Self::Session { session, .. } => Some(session),
         }
     }
 
+    /// The agent to record, or `None` for the person.
+    fn agent(self) -> Option<Reviewer> {
+        match self {
+            Self::User => None,
+            Self::Full { lineage, session } | Self::Session { lineage, session } => {
+                Some(Reviewer { lineage, session })
+            }
+        }
+    }
+
+    /// For what the person has seen, which no agent says in their place.
     fn require_user(self) -> Result<(), String> {
         match self {
             Self::User => Ok(()),
-            Self::Session { .. } => Err("Only the person can make this candidate change".into()),
+            Self::Full { .. } | Self::Session { .. } => {
+                Err(agent_execution::terminals::Guardrail::Attention.refusal())
+            }
+        }
+    }
+
+    /// For reviewing work and settling it.
+    fn require_reviewer(self) -> Result<(), String> {
+        match self {
+            Self::User | Self::Full { .. } => Ok(()),
+            Self::Session { .. } => Err(
+                "Only the person and agents with Full approvals can review a candidate. Comment on one you work on with `cagents candidates comment`, or message its author with `cagents send`."
+                    .into(),
+            ),
         }
     }
 
     fn require_author(self, candidate: &Candidate) -> Result<(), String> {
         match self {
-            Self::User => Ok(()),
-            Self::Session { lineage, .. }
-                if candidate
-                    .author
-                    .as_ref()
-                    .is_some_and(|author| author.lineage == lineage) =>
-            {
-                Ok(())
-            }
-            Self::Session { .. } => {
-                Err("Only the candidate author or the person can make this change".into())
-            }
+            Self::User | Self::Full { .. } => Ok(()),
+            Self::Session { .. } => self.require_authorship(candidate),
+        }
+    }
+
+    /// Whether the candidate is the session's own work.
+    fn require_authorship(self, candidate: &Candidate) -> Result<(), String> {
+        let author = candidate.author.as_ref().map(|author| author.lineage);
+        if self
+            .agent()
+            .is_some_and(|agent| author == Some(agent.lineage))
+        {
+            Ok(())
+        } else {
+            Err("Only the candidate author, the person or an agent with Full approvals can make this change".into())
         }
     }
 
@@ -1363,6 +1482,53 @@ fn project_feedback(registry: &Registry, event: &mut Event) {
             tracing::debug!(%message, %error, "could not read candidate feedback delivery");
         }
     }
+}
+
+/// Shows feedback that `by` sent as that session's words. An event's feedback
+/// is the person's to everything that reads one, older apps included.
+fn name_feedback_agent(event: &mut Event, by: Reviewer) {
+    let EventKind::Feedback {
+        feedback,
+        destination,
+        delivery,
+        ..
+    } = &event.kind
+    else {
+        return;
+    };
+    let mut text = match destination {
+        FeedbackDestination::Author => "Feedback for the author",
+        FeedbackDestination::NewSession { .. } => "Feedback for a new session",
+    }
+    .to_owned();
+    if let FeedbackDelivery::Failed(reason) | FeedbackDelivery::FailedToStart { reason, .. } =
+        delivery
+    {
+        text.push_str(", which didn't arrive: ");
+        text.push_str(reason);
+    }
+    match feedback {
+        Feedback::Comment(comment) => {
+            text.push_str("\n\n");
+            text.push_str(comment);
+        }
+        Feedback::Review(comments) => {
+            for comment in comments {
+                write!(
+                    text,
+                    "\n\n`{}:{}`\n\n{}",
+                    comment.file.display(),
+                    comment.line,
+                    comment.text
+                )
+                .expect("writing to a string cannot fail");
+            }
+        }
+    }
+    event.kind = EventKind::Comment {
+        session: Some(by.session),
+        text,
+    };
 }
 
 fn transition(

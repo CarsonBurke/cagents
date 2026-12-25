@@ -36,7 +36,7 @@ pub(super) struct Subject {
 /// Who answers for a removal.
 #[derive(Clone, Copy)]
 pub(super) enum Care<'a> {
-    /// A person who saw its plan.
+    /// The person, or an agent with Full approvals, who saw its plan.
     Accepted,
     /// Nobody: this must still allow it once nothing new can start in the
     /// worktree, and Git's own check for changed and untracked files has to

@@ -1352,7 +1352,7 @@ impl Handle {
         }
     }
 
-    /// The person merged `key` here, as `merged`, which every conversation
+    /// `key` was merged here, as `merged`, which every conversation
     /// that lists it now says.
     pub(super) fn conversation_pull_request_merged(
         &self,

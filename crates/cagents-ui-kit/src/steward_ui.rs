@@ -412,7 +412,10 @@ pub fn tip(entry: &Entry, landing: Option<Landing>) -> RichTip<'static> {
         (_, None) => None,
     };
     let mut tip = RichTip::new(entry.mode.label());
-    for note in taken.into_iter().chain(entry.note.clone()) {
+    let by_agent = entry
+        .queued_by
+        .map(|_| "An agent put it in the queue".to_owned());
+    for note in taken.into_iter().chain(entry.note.clone()).chain(by_agent) {
         tip = tip.note(note);
     }
     tip
@@ -613,6 +616,7 @@ pub(crate) mod test_support {
             mode: Mode::Soft,
             state,
             queued_at_unix_ms: 1,
+            queued_by: None,
             finished_at_unix_ms: ended.then_some(2),
             automation: Some(Taker {
                 id: Uuid::nil(),
@@ -869,6 +873,11 @@ mod tests {
         assert_eq!(
             tip(&waits, None).plain(),
             "Steward and merge\nNo automation that is on takes the queue"
+        );
+        waits.queued_by = Some(Uuid::nil().into());
+        assert_eq!(
+            tip(&waits, None).plain(),
+            "Steward and merge\nNo automation that is on takes the queue\nAn agent put it in the queue"
         );
         let mut failed = entry(branch("two"), State::Failed);
         failed.note = Some("Its worktree is gone".into());

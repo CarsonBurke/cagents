@@ -33,8 +33,30 @@ pub(super) fn show(
     project: Option<PathBuf>,
     context: &ServiceRequestContext,
 ) -> Result<CommandOutput, AppError> {
-    let mut daemon = Daemon::connect(context, false)?;
-    let subject = match Subject::parse(subject) {
+    let shown = read(
+        &mut Daemon::connect(context, false)?,
+        Subject::parse(subject),
+        project,
+        context,
+    )?;
+    let now_ms = cagents::chat::now_ms().unwrap_or_default();
+    Ok(format::listing_output(
+        "work.show",
+        shown,
+        human_output(),
+        |shown| show_human(&shown, &format::program(), budget::line_width(), now_ms),
+        |shown| show_json(&shown, now_ms),
+    ))
+}
+
+/// What the daemon says of `subject`, in the project a command covers.
+pub(super) fn read(
+    daemon: &mut Daemon,
+    subject: Subject,
+    project: Option<PathBuf>,
+    context: &ServiceRequestContext,
+) -> Result<Shown, AppError> {
+    let subject = match subject {
         Subject::Card(name) => Subject::Card(item_argument(name)),
         pull_request => pull_request,
     };
@@ -42,7 +64,7 @@ pub(super) fn show(
         None if names_its_project(&subject) => Scope::All,
         project => daemon.scope(project)?,
     };
-    let shown = daemon
+    daemon
         .client
         .work_show(
             context.authority.clone(),
@@ -55,15 +77,7 @@ pub(super) fn show(
                 "unsupported",
                 "The running cagents background service predates `cagents work show`. Restart cagents to update it.",
             )
-        })?;
-    let now_ms = cagents::chat::now_ms().unwrap_or_default();
-    Ok(format::listing_output(
-        "work.show",
-        shown,
-        human_output(),
-        |shown| show_human(&shown, &format::program(), budget::line_width(), now_ms),
-        |shown| show_json(&shown, now_ms),
-    ))
+        })
 }
 
 /// Whether `subject` says which repository or worktree it is, wherever this

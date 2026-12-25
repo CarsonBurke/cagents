@@ -1,7 +1,7 @@
 //! Serves [`crate::worktree_creation::Request`] to a window on another
 //! computer.
 
-use super::super::agent_execution::terminals::{Guardrail, admit_person_only};
+use super::super::agent_execution::terminals::{Act, admit_person_or_full, folder_name};
 use super::*;
 use crate::{
     device_service::{self, GitOperation},
@@ -38,7 +38,9 @@ fn root(request: &Request) -> &Path {
         Request::Project { repository }
         | Request::Branches { repository }
         | Request::Compare { repository, .. } => repository,
-        Request::Trust { primary, .. } | Request::PrepareSetup { primary, .. } => primary,
+        Request::Trust { primary, .. }
+        | Request::Untrust { primary }
+        | Request::PrepareSetup { primary, .. } => primary,
         Request::Resolve { input, .. } => &input.repository,
         Request::Start { request, .. } => &request.repository,
         Request::PreparePullRequest(target) => &target.repository,
@@ -60,13 +62,25 @@ pub(super) fn answer(
         |message: String| ProtocolError::new(ProtocolErrorCode::InvalidRequest, message, false);
     let request = Request::decode(request).map_err(refused)?;
     let baseline = baseline(&request, root(&request));
+    // Changes what a project may run in each new worktree.
+    let approves = match &request {
+        Request::Trust { .. } => Some("trust_worktree_setup"),
+        Request::Untrust { .. } => Some("untrust_worktree_setup"),
+        _ => None,
+    };
     {
         let gate = control_gate(host);
         let _shared = gate.shared();
-        admit_shared_request(host, client_id, &baseline)?;
-    }
-    if matches!(request, Request::Trust { .. }) {
-        admit_person_only(host, client_id, Guardrail::WorktreeSetup)?;
+        if approves.is_some() {
+            // As `admit_shared_request`, but logged as what it is, below.
+            ensure_request_open(host, &baseline)?;
+            ensure_startup_recovery_request(host, &baseline)?;
+            admit_person_or_full(host, client_id)?;
+            crate::host::account_lifecycle::admit(host, &baseline)?;
+            crate::host::worktree_removal::admit(host, &baseline)?;
+        } else {
+            admit_shared_request(host, client_id, &baseline)?;
+        }
     }
     // Git can take minutes, which must not hold the fence that shutdown and
     // upgrades take. A running creation refuses those itself.
@@ -114,8 +128,14 @@ pub(super) fn answer(
         }
         // Runs to its end without its window, since half of it would be left
         // for a person to sort out.
-        Request::Trust { .. } | Request::ReconcilePullRequest(_) => {
-            carry_out(request, &CancellationToken::new())
+        Request::Trust { .. } | Request::Untrust { .. } | Request::ReconcilePullRequest(_) => {
+            let act =
+                approves.map(|name| Act::begin(host, client_id, name, folder_name(root(&request))));
+            let answer = carry_out(request, &CancellationToken::new());
+            if let Some(act) = act {
+                act.end_with(&answer);
+            }
+            answer
         }
         Request::Project { .. }
         | Request::Branches { .. }
@@ -156,6 +176,9 @@ fn carry_out(request: Request, cancel: &CancellationToken) -> Result<Reply, Stri
             .map(|(ahead, behind)| Reply::Compared { ahead, behind }),
         Request::Trust { primary, plan } => {
             worktree_creation::trust(&primary, &plan, cancel).map(|()| Reply::Trusted)
+        }
+        Request::Untrust { primary } => {
+            worktree_creation::untrust(&primary, cancel).map(|revoked| Reply::Untrusted { revoked })
         }
         Request::Resolve { mut input, consent } => {
             // The window can't say where this computer keeps its worktrees.
