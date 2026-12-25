@@ -110,9 +110,9 @@ pub enum AgentCommand {
         /// whole run ID: `wait AGENT` follows the last waiting run.
         #[arg(long)]
         interrupt: bool,
-        /// After inspecting the chat, acknowledge the uncertain outcome
-        /// of its interrupted run and start a new run. Takes the run's ID, or
-        /// at least four characters of it, as `agent list` shows it.
+        /// Go on only if this is the run that was interrupted. Without it, the
+        /// prompt goes on from whichever run was. Takes the run's ID, or at
+        /// least four characters of it, as `agent list` shows it.
         #[arg(long, value_name = "RUN", conflicts_with = "interrupt", value_parser = parse_run_prefix)]
         acknowledge_interrupted: Option<String>,
         #[command(flatten)]

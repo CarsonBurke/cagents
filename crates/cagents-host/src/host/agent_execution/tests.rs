@@ -13231,8 +13231,8 @@ fn a_daemon_lost_while_the_update_holds_the_next_prompt_keeps_the_queue() {
 }
 
 #[test]
-fn an_acknowledged_interruption_continues_as_an_owned_agent_run() {
-    if isolated("an_acknowledged_interruption_continues_as_an_owned_agent_run").is_some() {
+fn an_owners_prompt_goes_on_from_an_interrupted_run() {
+    if isolated("an_owners_prompt_goes_on_from_an_interrupted_run").is_some() {
         return;
     }
     let (host, request, path) = fixture();
@@ -13278,28 +13278,28 @@ fn an_acknowledged_interruption_continues_as_an_owned_agent_run() {
         )
         .map(|reply| reply.0)
     };
-    let refused = call(Operation::Prompt {
+    let refused = call(Operation::ContinueInterrupted {
         request: follow_up.clone(),
-        interrupt: false,
+        interrupted: RunId::new(),
     })
     .unwrap_err();
     assert_eq!(
         refused.code,
         crate::terminal_ipc::ProtocolErrorCode::InvalidRequest
     );
-    assert!(
-        refused
-            .message
-            .contains(&format!("--acknowledge-interrupted {}", interrupted.id))
-    );
+    assert!(refused.message.contains(&interrupted.id.to_string()));
     assert_eq!(prompts(path.parent().unwrap()), 1);
 
-    let continuation = Operation::ContinueInterrupted {
-        request: follow_up,
+    let named = Operation::ContinueInterrupted {
+        request: follow_up.clone(),
         interrupted: interrupted.id,
     };
+    let plain = Operation::Prompt {
+        request: follow_up,
+        interrupt: false,
+    };
     let crate::terminal_ipc::ServerResponse::Agent(Reply::Prompted { accepted, .. }) =
-        call(continuation.clone()).unwrap()
+        call(plain.clone()).unwrap()
     else {
         panic!("expected a tracked prompt receipt");
     };
@@ -13307,14 +13307,17 @@ fn an_acknowledged_interruption_continues_as_an_owned_agent_run() {
     let continued = settled(&host, accepted.run.id);
     assert_eq!(continued.state, State::Succeeded);
     assert_ne!(continued.id, interrupted.id);
-    let crate::terminal_ipc::ServerResponse::Agent(Reply::Prompted {
-        accepted: retried, ..
-    }) = call(continuation).unwrap()
-    else {
-        panic!("expected the original tracked prompt receipt");
-    };
-    assert!(!retried.created);
-    assert_eq!(retried.run, continued);
+    // A retry finds that run, whether or not it names the interrupted one.
+    for retry in [plain, named] {
+        let crate::terminal_ipc::ServerResponse::Agent(Reply::Prompted {
+            accepted: retried, ..
+        }) = call(retry).unwrap()
+        else {
+            panic!("expected the original tracked prompt receipt");
+        };
+        assert!(!retried.created);
+        assert_eq!(retried.run, continued);
+    }
     let refused = call(Operation::CloseInterrupted {
         agent,
         interrupted: interrupted.id,

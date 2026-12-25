@@ -986,7 +986,10 @@ fn follow_up_key(session: Option<TerminalId>, login_retry: bool, key: String) ->
 }
 
 /// Accepts `request` and starts it. A follow-up that could not start is
-/// still accepted, and its run records why; the error says so too.
+/// still accepted, and its run records why; the error says so too. One from
+/// the agent's owner goes on from a run that was interrupted without proof of
+/// its outcome, as the person's next message in the conversation does.
+/// `acknowledge_interrupted` names that run when the caller knows it.
 fn accept_with_acknowledgment(
     host: &SharedHost,
     authority: &Authority,
@@ -1020,18 +1023,25 @@ fn accept_with_acknowledgment(
         return Err(AcceptanceError::UpdateInProgress);
     }
     let registry = registry(host)?;
-    let previous = {
+    let (previous, acknowledge_interrupted) = {
         let store = registry.lock().unwrap_or_else(|p| p.into_inner());
         let previous = match acknowledge_interrupted {
             Some(run) => store.previous_agent_continuation(&origin, &request, run)?,
             None => store.previous_agent_acceptance(&origin, &request)?,
         };
+        // A sign-in retry repeats the agent's first task, which no
+        // interrupted run comes before.
+        let acknowledge_interrupted = match acknowledge_interrupted {
+            None if previous.is_none() && login_retry.is_none() => {
+                store.unacknowledged_interruption(agent)?
+            }
+            given => given,
+        };
         if previous.is_none() {
-            // Report the interruption before handing pending messages to the
-            // provider.
+            // Refuse before handing pending messages to the provider.
             store.validate_agent_follow_up(&origin, agent, acknowledge_interrupted)?;
         }
-        previous
+        (previous, acknowledge_interrupted)
     };
     if let Some(previous) = previous {
         // A retry can start its waiting run, but the original request alone
@@ -1064,7 +1074,9 @@ fn accept_with_acknowledgment(
             {
                 retry.require_current(host, &store, &origin)?;
             }
-            if interrupt {
+            // Nothing waits ahead of a prompt that goes on from an
+            // interrupted run.
+            if interrupt && acknowledge_interrupted.is_none() {
                 store.submit_agent_next(&origin, &request, now())
             } else {
                 store.submit_agent_with_spec(
