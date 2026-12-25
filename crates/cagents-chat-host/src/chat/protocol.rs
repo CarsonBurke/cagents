@@ -1248,6 +1248,11 @@ pub trait Adapter: Send {
     fn compaction_pending(&self) -> bool {
         false
     }
+    /// A queue operation or listing still awaits the provider's reply, so the
+    /// conversation's queue state is not yet settled for readiness checks.
+    fn queue_pending(&self) -> bool {
+        false
+    }
     /// The provider has yet to answer a stop that can still reach a turn it
     /// began by itself. What is sent meanwhile could join that turn and end
     /// with it, so it waits.

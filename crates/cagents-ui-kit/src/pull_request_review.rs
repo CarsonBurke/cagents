@@ -1157,7 +1157,8 @@ impl State {
         if restores {
             self.claim_drafts(&snapshot.viewer);
         }
-        self.restore_selection = snapshot.selected.clone();
+        let cached_selection = snapshot.selected;
+        self.restore_selection = cached_selection.clone();
         self.seen = viewed::Seen::restored(&snapshot.viewer, &snapshot.viewed_at);
         // The row the review was opened from may have come without it.
         if let Some(target) = &mut self.target
@@ -1196,7 +1197,12 @@ impl State {
             .collect();
         self.rebuild_rows();
         self.load = LoadState::Ready;
+        let dirty_before_land = self.cache_dirty;
         self.land();
+        // Restoring the selection already saved in the cache does not dirty it.
+        if !dirty_before_land && self.selected == cached_selection {
+            self.cache_dirty = false;
+        }
     }
 
     /// What the cache is to hold of this review, once it is known whose it
@@ -5577,6 +5583,7 @@ impl<'a> BrowserRow<'a> {
                     None => format!("Review pull request #{number} {title}"),
                 })
                 .selected(selected)
+                .current(selected)
                 .padding([space::XS, space::S])
                 .width(Length::Fill)
                 .on_press_maybe(on_press),

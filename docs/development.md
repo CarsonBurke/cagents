@@ -3035,13 +3035,30 @@ operation's shared request and reply types in the client, daemon and fixture.
 Record one framed request and reply in
 `tests/fixtures/wire-formats/capabilities/<feature>.json` and verify the
 bytes in Rust. An operation with several kinds of request or reply records one
-of each, as `requests` or `responses`. Exercise the operation with and without a successful
+of each, as `requests` or `responses`. List it in
+`src/terminal/ipc/wire_contract/tests/operations.rs`, which records the shape of
+its request and reply types in `tests/fixtures/wire-formats/operations/` with
+`CAGENTS_RECORD_WIRE_FORMAT=1` and refuses a later change. Exercise the operation with and without a successful
 negotiation. Give an incompatible revision its own name and recording.
 Additive features leave `PROTOCOL_VERSION`, the numeric snapshots,
 `proven_at` and the update-source lists alone.
 
-A breaking change to the baseline, or a release that deliberately establishes
-a new baseline, takes a fresh `PROTOCOL_VERSION`. Run
+Between two releases the newer side speaks the older one's number. A daemon
+serves every client from `OLDEST_PROTOCOL` on in the client's. A daemon that
+refuses a newer greeting says its own number and reads another greeting on the
+same connection, and a client that still speaks that number greets once more in
+it (`Greeting` in `src/terminal/ipc/client_session.rs`) and goes on in it, so
+use the connection's number (`ControlClient::protocol`, `FrameCodec::protocol`)
+rather than `PROTOCOL_VERSION` for whatever is sent on a connection. A request,
+reply or notification is only ever added by name, never as a variant of a
+baseline enum. A field added to a baseline type is left out for an
+older peer and read as absent from one (`OMITTED_FIELDS` and `DECODED_WITHOUT`
+in `src/terminal/ipc/wire_contract.rs`), and a variant added to a nested enum is
+sent to it as one it knows. `every_protocol_in_the_range_is_read_in_both_directions`
+checks this. A named operation's payload is the same in every protocol. Raise
+`OLDEST_PROTOCOL` along with `PROTOCOL_VERSION` only while no release speaks it.
+
+A change to the baseline takes a fresh `PROTOCOL_VERSION`. Run
 `scripts/check-protocol-contract --record`, record the numeric wire format,
 re-prove older clients, and qualify or retire the previous baseline. Preserve
 recordings required by the published and qualified update sources. When

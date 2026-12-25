@@ -1,0 +1,101 @@
+{
+  "client": {
+    "Container": "cagents::terminal::ipc::named::ChatContinueOn"
+  },
+  "server": {
+    "Container": "cagents::terminal::ipc::named::ChatContinueOnReply"
+  },
+  "containers": {
+    "cagents::account::AccountId": {
+      "Newtype": "Str"
+    },
+    "cagents::terminal::ipc::named::ChatContinueOn": {
+      "Struct": [
+        [
+          "chat",
+          "Bytes"
+        ],
+        [
+          "account",
+          {
+            "Container": "cagents::account::AccountId"
+          }
+        ]
+      ]
+    },
+    "cagents::terminal::ipc::named::ChatContinueOnReply": {
+      "Enum": [
+        [
+          "Continued",
+          "Unit"
+        ],
+        [
+          "Moved",
+          {
+            "Newtype": {
+              "Container": "cagents::terminal::ipc::named::Unsaved"
+            }
+          }
+        ],
+        [
+          "Withdrawn",
+          {
+            "Struct": [
+              [
+                "moved",
+                "Bool"
+              ]
+            ]
+          }
+        ],
+        [
+          "Stayed",
+          {
+            "Struct": [
+              [
+                "unsaved",
+                {
+                  "Container": "cagents::terminal::ipc::named::Unsaved"
+                }
+              ],
+              [
+                "why",
+                {
+                  "Option": "Str"
+                }
+              ]
+            ]
+          }
+        ]
+      ]
+    },
+    "cagents::terminal::ipc::named::LastMessage": {
+      "Enum": [
+        [
+          "Missing",
+          "Unit"
+        ],
+        [
+          "Unknown",
+          "Unit"
+        ]
+      ]
+    },
+    "cagents::terminal::ipc::named::Unsaved": {
+      "Struct": [
+        [
+          "known",
+          {
+            "Container": "cagents::terminal::ipc::named::LastMessage"
+          }
+        ],
+        [
+          "messages",
+          {
+            "Seq": "Str"
+          }
+        ]
+      ]
+    }
+  }
+}
