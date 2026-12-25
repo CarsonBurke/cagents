@@ -93,6 +93,11 @@ changes.
 Named windows are scoped to their device; the internal `device-` namespace is reserved.
 
 Settings such as Appearance, Editor, and Keyboard are saved on this computer.
+What the device's own daemon reads is set in cagents on the device, or in its
+[`settings.toml`](configuration.md), and shows **Chosen on DEVICE** here: where
+new worktrees go, trust, when work is stale, deleting finished worktrees,
+crediting cagents, sending problems back, reopening chats and agents, and the
+notice about a merged worktree that still has your files.
 Under **Settings → Accounts**, provider switches and usage display are also
 local preferences. Provider availability, default accounts, and sign-ins
 belong to the device named in the window. **Open Accounts** shows that device's
@@ -257,7 +262,10 @@ When the connection is
 lost, as when this computer sleeps or changes network, a banner says so, and
 open terminals and chats reconnect by themselves once the device answers. Chats
 and terminals rejoin only what still runs there; otherwise a chat keeps
-**Reconnect** and a terminal **Retry**. Startup failures identify the selected device and include
+**Reconnect** and a terminal **Retry**. When this computer wakes, a window asks
+the device at once whether their connection still works, and tries another
+after three seconds without an answer. One that does answer is kept, with
+everything under way on it. Startup failures identify the selected device and include
 SSH diagnostics. When SSH itself cannot reach the device (no answer within its
 15-second connect timeout, a name that does not resolve, a refused login), the
 window or command says so after that one attempt, with SSH's reason. A device
