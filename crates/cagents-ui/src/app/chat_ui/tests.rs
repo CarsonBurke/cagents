@@ -10776,16 +10776,10 @@ fn a_send_cancelled_after_its_switch_went_ahead_keeps_the_move_and_the_message()
     }
 }
 
-/// Escape in the message input, which keeps the keyboard while it is read
-/// only during the wait, cancels the send as the Cancel beside it does.
-#[test]
-fn escape_in_the_waiting_message_input_cancels_the_send() {
+/// What Escape in `card`'s message input asks for.
+fn escape_in_message_input(app: &Cagents, card: CardId) -> Vec<Message> {
     use iced::advanced::{clipboard, widget::operation::focusable};
     use iced::runtime::user_interface::{Cache, UserInterface};
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let (card, target) = limited_automatic_chat(&mut app, "Keep this message");
-    drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Send))));
-    assert!(app.chat_account_move_pending(card));
     let mut renderer = crate::app::tests::headless_renderer();
     let mut ui = UserInterface::build(
         app.chat_view(card),
@@ -10808,7 +10802,40 @@ fn escape_in_the_waiting_message_input_cancels_the_send() {
         &mut clipboard::Null,
         &mut messages,
     );
-    drop(ui);
+    messages
+}
+
+/// The Escape that closes a dialog over a waiting send brings the keyboard back
+/// to the message input. Pressed twice, it doesn't cancel the send as well.
+#[test]
+fn a_second_escape_after_a_dialog_leaves_the_waiting_send() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let (card, target) = limited_automatic_chat(&mut app, "Keep this message");
+    drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Send))));
+    assert!(app.chat_account_move_pending(card));
+    let cancels = |messages: &[Message]| {
+        messages
+            .iter()
+            .any(|message| matches!(message, Message::ChatUi(Action::CancelAutomaticSend(_))))
+    };
+    chat_runtime(&app, card).rest_composer_keys();
+    let messages = escape_in_message_input(&app, card);
+    assert!(!cancels(&messages), "{messages:?}");
+
+    chat_runtime(&app, card).composer_rests.set(None);
+    let messages = escape_in_message_input(&app, card);
+    assert!(cancels(&messages), "{messages:?}");
+}
+
+/// Escape in the message input, which keeps the keyboard while it is read
+/// only during the wait, cancels the send as the Cancel beside it does.
+#[test]
+fn escape_in_the_waiting_message_input_cancels_the_send() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let (card, target) = limited_automatic_chat(&mut app, "Keep this message");
+    drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Send))));
+    assert!(app.chat_account_move_pending(card));
+    let messages = escape_in_message_input(&app, card);
     assert!(
         messages
             .iter()
