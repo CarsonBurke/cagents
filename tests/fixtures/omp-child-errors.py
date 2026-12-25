@@ -193,7 +193,8 @@ class Peer:
                           "timestamp": written(item["timestamp"]), "message": item})
             parent = entry
         lines.append({"type": "compaction", "id": "compacted", "parentId": parent,
-                      "timestamp": written(self.clock), "summary": summary})
+                      "timestamp": written(self.clock), "summary": summary,
+                      "firstKeptEntryId": f"entry-{len(saved) - 6}", "tokensBefore": 100000})
         sessions = self.home / ".omp/agent/sessions/fixture"
         sessions.mkdir(parents=True, exist_ok=True)
         self.session_file = sessions / f"{self.session}.jsonl"
