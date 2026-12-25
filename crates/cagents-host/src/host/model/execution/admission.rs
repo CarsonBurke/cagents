@@ -428,7 +428,6 @@ impl Registry {
             started_ms: None,
             finished_ms: None,
             provider_key: None,
-            cut: None,
             result: ResultSummary {
                 diagnostic: waits_for_slot.then(|| WAITS_FOR_SLOT.into()),
                 ..Default::default()

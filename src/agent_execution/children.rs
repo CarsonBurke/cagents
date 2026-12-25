@@ -139,7 +139,6 @@ mod tests {
             started_ms: Some(11),
             finished_ms: Some(12),
             provider_key: None,
-            cut: None,
             result: ResultSummary {
                 text: "é".repeat(REPORT_PREVIEW_BYTES),
                 truncated: false,

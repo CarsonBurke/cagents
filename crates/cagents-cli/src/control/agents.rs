@@ -3016,10 +3016,6 @@ impl ObservedStatus {
                 "\nThe provider is working."
             });
         }
-        if let Some(cut) = &run.cut {
-            lines.push('\n');
-            lines.push_str(&cut_line(cut, run.state, &cagents::moment::Calendar::now()));
-        }
         if let Some(diagnostic) = &run.result.diagnostic {
             lines.push('\n');
             lines.push_str(diagnostic);
@@ -3044,27 +3040,6 @@ impl ObservedStatus {
             }
         }
         lines
-    }
-}
-
-/// That a run was cut off and cagents had it go on without being asked.
-fn cut_line(
-    cut: &cagents::agent_execution::CutOff,
-    state: State,
-    calendar: &cagents::moment::Calendar,
-) -> String {
-    let attempt = format!(
-        "attempt {} of {}",
-        cut.times,
-        cagents::agent_execution::MOST_CUTS
-    );
-    match cut.went_on_ms.and_then(cagents::moment::timestamp_ms) {
-        Some(at) => format!(
-            "It was cut off, and cagents had it go on by itself at {} ({attempt}).",
-            calendar.dated(at)
-        ),
-        None if state.is_terminal() => "It was cut off and didn't go on.".into(),
-        None => format!("It was cut off and goes on by itself soon ({attempt})."),
     }
 }
 

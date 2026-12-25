@@ -451,7 +451,6 @@ fn an_archived_automation_does_not_block_worktree_removal() {
         started_ms: Some(2),
         finished_ms: Some(3),
         provider_key: Some("fixture-turn".into()),
-        cut: None,
         result: Default::default(),
     };
     let request = Submit {
