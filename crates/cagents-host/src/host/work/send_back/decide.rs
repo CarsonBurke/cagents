@@ -103,13 +103,16 @@ pub(super) fn reading(pull_request: &PullRequest, objections: Option<&[Objection
             .as_ref()
             .is_some_and(|state| matches!(state.0.as_str(), "PENDING" | "EXPECTED"))
         && checks
-            .values()
+            .iter()
             .all(|check| !matches!(check.work_state(), None | Some(CheckState::Pending)));
     // By a problem's key, how the check's newest run for each event fared.
     let mut fared = BTreeMap::<String, BTreeSet<Option<CheckState>>>::new();
-    for ((workflow, name, _), check) in checks {
-        let problem = Problem::Check { workflow, name };
+    for check in checks {
         let state = check.work_state();
+        let problem = Problem::Check {
+            workflow: check.workflow,
+            name: check.name,
+        };
         fared.entry(problem.key()).or_default().insert(state);
         // Those that wait for a person's approval, or that GitHub gave up on,
         // say nothing of the change.
@@ -148,33 +151,16 @@ pub(super) fn reading(pull_request: &PullRequest, objections: Option<&[Objection
     reading
 }
 
-/// The last started run of each check, by its workflow, its name and the event
-/// that started it. A run for a push doesn't stand for a pull request's: each
-/// can check different things.
-fn newest(checks: Vec<PullRequestCheck>) -> BTreeMap<(String, String, String), PullRequestCheck> {
-    let mut newest = BTreeMap::<_, PullRequestCheck>::new();
-    for check in checks {
-        let key = (
-            check.workflow.clone(),
-            check.name.clone(),
-            check.event.clone(),
-        );
-        // GitHub writes every time in UTC, so their text orders them. One
-        // that still runs has yet to say how the check fares now.
-        let order = |check: &PullRequestCheck| {
-            (
-                check.work_state() == Some(CheckState::Pending),
-                check.started_at.clone(),
-            )
-        };
-        if newest
-            .get(&key)
-            .is_none_or(|known| order(known) <= order(&check))
-        {
-            newest.insert(key, check);
-        }
-    }
-    newest
+/// The last started run of each check for each event.
+fn newest(checks: Vec<PullRequestCheck>) -> Vec<PullRequestCheck> {
+    // GitHub writes every time in UTC, so their text orders them. One that
+    // still runs has yet to say how the check fares now.
+    PullRequestCheck::newest_runs(checks, |check| {
+        (
+            check.work_state() == Some(CheckState::Pending),
+            check.started_at.clone(),
+        )
+    })
 }
 
 /// What to do about a pull request.

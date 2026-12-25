@@ -557,10 +557,33 @@ pub struct PullRequestCheck {
 }
 
 impl PullRequestCheck {
+    /// What this is a run of: the workflow, the check's name and the event. A
+    /// run for a push doesn't stand for a pull request's, as each can check
+    /// different things.
+    fn run_of(&self) -> (&str, &str, &str) {
+        (&self.workflow, &self.name, &self.event)
+    }
+
+    /// The last by `order` of the runs of each check of one commit for each
+    /// event, sorted by workflow, name and event. Of equals, the last listed.
+    pub fn newest_runs<O: Ord>(checks: Vec<Self>, order: impl Fn(&Self) -> O) -> Vec<Self> {
+        let mut newest = BTreeMap::<_, Self>::new();
+        for check in checks {
+            let (workflow, name, event) = check.run_of();
+            let run_of = (workflow.to_owned(), name.to_owned(), event.to_owned());
+            if newest
+                .get(&run_of)
+                .is_none_or(|known| order(known) <= order(&check))
+            {
+                newest.insert(run_of, check);
+            }
+        }
+        newest.into_values().collect()
+    }
+
     /// Whether this is a later run of `cancelled`, a check that was. One that
     /// failed counts however often it runs again, and one that was skipped ran
-    /// nothing in its place. Nor does a run for another event, such as a push,
-    /// stand for a pull request's: each can check different things.
+    /// nothing in its place.
     fn replaces(&self, cancelled: &Self) -> bool {
         // When they finished doesn't order them: an older run can outlast a
         // newer one that was cancelled.
@@ -573,9 +596,7 @@ impl PullRequestCheck {
         cancelled.state.0 == "CANCELLED"
             && !matches!(self.state.0.as_str(), "CANCELLED" | "SKIPPED")
             && !self.workflow.is_empty()
-            && self.workflow == cancelled.workflow
-            && self.event == cancelled.event
-            && self.name == cancelled.name
+            && self.run_of() == cancelled.run_of()
             && later
     }
 
