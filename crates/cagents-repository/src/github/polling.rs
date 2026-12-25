@@ -250,15 +250,31 @@ pub fn rate_limit_for(host: &str, resource: &str) -> Option<RateLimit> {
     with_resource(resource, || rate_limit(host))
 }
 
-fn record_transient_failure(budget: &mut Budget, host: &str) {
+/// How many seconds a host that couldn't be connected to is left. The read
+/// cost it nothing, and nothing says when the network is back but the next.
+const UNCONNECTED_WAIT: u64 = 60;
+
+/// Backs off after a failure in which the host asked for no pause: for longer
+/// after each in a row, but not where it was never reached (`unconnected`).
+fn record_transient_failure(budget: &mut Budget, host: &str, unconnected: bool) {
     if !budget.rate_limited || budget.due <= now() {
-        let delay = 30u64.saturating_mul(1u64 << budget.failures.saturating_sub(1).min(6));
+        let delay = if unconnected {
+            UNCONNECTED_WAIT
+        } else {
+            30u64.saturating_mul(1u64 << budget.failures.saturating_sub(1).min(6))
+        };
         // A per-host/time offset staggers windows recovering together.
         let jitter = host
             .bytes()
             .fold(now(), |n, b| n.wrapping_mul(31).wrapping_add(b as u64))
             % 11;
-        budget.due = now().saturating_add(delay.min(1800) + jitter);
+        let due = now().saturating_add(delay.min(1800) + jitter);
+        // What the host's own errors asked for still stands.
+        budget.due = if unconnected {
+            budget.due.max(due)
+        } else {
+            due
+        };
         budget.rate_limited = false;
     }
 }
@@ -279,15 +295,16 @@ pub fn failed(host: &str, error: &GitHubError) {
     }
     let mut budgets = BUDGETS.lock().unwrap_or_else(|e| e.into_inner());
     let budget = budgets.entry(budget_key(host)).or_default();
+    let unconnected = rate_limit.is_none() && is_connection_failure(&error.reported_detail());
     // A missing or signed-out gh never reached the host, and the person may
     // set it up at any moment: look again soon however often it was missing.
-    if !GitHubAvailability::from_error(error.clone()).needs_setup() {
+    if !unconnected && !GitHubAvailability::from_error(error.clone()).needs_setup() {
         budget.failures = budget.failures.saturating_add(1);
     }
     if let Some(limit) = rate_limit {
         budget.pause(limit);
     } else {
-        record_transient_failure(budget, host);
+        record_transient_failure(budget, host, unconnected);
     }
 }
 
@@ -298,7 +315,7 @@ pub fn failed_scoped(host: &str) {
     let mut budgets = BUDGETS.lock().unwrap_or_else(|e| e.into_inner());
     let budget = budgets.entry(budget_key(host)).or_default();
     budget.failures = budget.failures.saturating_add(1);
-    record_transient_failure(budget, host);
+    record_transient_failure(budget, host, false);
 }
 
 /// Waits out a rate limit a gh elsewhere met for `host`, such as a device's,
@@ -1064,6 +1081,43 @@ Retry-After: 120
         BUDGETS.lock().unwrap().remove(host);
     }
 
+    /// A night offline leaves nothing to wait out once the network is back.
+    #[test]
+    fn a_host_out_of_reach_is_tried_again_every_minute() {
+        let host = "polling-unconnected-test.invalid";
+        let failure = |stderr: &str| {
+            GitHubError::Process(ProcessFailure {
+                kind: ProcessFailureKind::Exit,
+                program: "gh".into(),
+                exit_code: Some(1),
+                signal: None,
+                stdout: vec![],
+                stderr: stderr.into(),
+                message: "gh exited with status 1".into(),
+                started: true,
+            })
+        };
+        let wait = || BUDGETS.lock().unwrap().get(host).unwrap().due - now();
+        for _ in 0..40 {
+            failed(
+                host,
+                &failure(
+                    "error connecting to api.github.com\ncheck your internet connection or https://githubstatus.com\n",
+                ),
+            );
+            assert!(!ready(host, false));
+            assert!(ready(host, true));
+            assert!(wait() <= UNCONNECTED_WAIT + 10);
+        }
+        for _ in 0..40 {
+            failed(host, &failure("gh: Bad Gateway (HTTP 502)\n"));
+        }
+        assert!(wait() > 1000);
+        failed(host, &failure("error connecting to api.github.com\n"));
+        assert!(wait() > 1000);
+        BUDGETS.lock().unwrap().remove(host);
+    }
+
     #[test]
     fn cancelled_process_leaves_new_and_existing_host_budgets_unchanged() {
         let host = "polling-cancelled-process-test.invalid";
@@ -1174,6 +1228,145 @@ Retry-After: 120
             )
             .unwrap();
         assert!(ready(&repository.host, false));
+    }
+
+    #[test]
+    fn applied_mutations_clear_transient_backoff_without_clearing_rate_limits() {
+        struct Scripted(Mutex<VecDeque<ProcessOutput>>);
+        impl ProcessExecutor for Scripted {
+            fn execute(
+                &self,
+                _: &CommandSpec,
+                _: &CancellationToken,
+            ) -> Result<ProcessOutput, ProcessFailure> {
+                Ok(self
+                    .0
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .expect("scripted mutation output"))
+            }
+        }
+        let ok = |stdout: Vec<u8>| ProcessOutput {
+            success: true,
+            exit_code: Some(0),
+            signal: None,
+            stdout,
+            stderr: Vec::new(),
+        };
+        let host = "polling-mutation-recover.invalid";
+        let repository = GitHubRepoKey::new(host, None, "owner", "repo").unwrap();
+        let key = PullRequestKey::new(repository.clone(), 7).unwrap();
+        let reset = now() + 600;
+        let executor = Arc::new(Scripted(Mutex::new(VecDeque::from([
+            ok(br#"{"data":{"test":{"ok":true}}}"#.to_vec()),
+            ok(br#"{"data":{"test":{"ok":true}}}"#.to_vec()),
+            ok(format!(
+                "HTTP/2.0 200 OK\r\nX-RateLimit-Remaining: 0\r\nX-RateLimit-Resource: graphql\r\nX-RateLimit-Reset: {reset}\r\n\r\n{{\"data\":{{\"test\":{{\"ok\":true}}}}}}"
+            )
+            .into_bytes()),
+            ok(br#"{"id":42}"#.to_vec()),
+            ok(br#"{"data":{"f0":{"clientMutationId":null}}}"#.to_vec()),
+        ]))));
+        let service = GitHubService::new("gh", executor);
+        let cancellation = CancellationToken::new();
+        with_scope("mutation-recover-account", || {
+            // 1. A clean GraphQL mutation clears transient backoff.
+            failed(host, &GitHubError::Inspection("offline".into()));
+            assert!(!ready(host, false));
+            assert!(matches!(
+                service.mutate(
+                    &repository,
+                    "mutation{test}",
+                    vec![],
+                    "/test",
+                    &cancellation
+                ),
+                Ok(ReviewMutationOutcome::Applied(_))
+            ));
+            assert!(ready(host, false));
+
+            // 2. Clearing transient backoff preserves an unrelated core rate limit.
+            with_resource("core", || {
+                failed(
+                    host,
+                    &GitHubError::RateLimited {
+                        limit: RateLimit::primary("core", reset),
+                    },
+                );
+            });
+            failed(host, &GitHubError::Inspection("offline".into()));
+            assert!(!ready(host, false));
+            assert!(rate_limit_for(host, "core").is_some());
+            assert!(matches!(
+                service.mutate(
+                    &repository,
+                    "mutation{test}",
+                    vec![],
+                    "/test",
+                    &cancellation
+                ),
+                Ok(ReviewMutationOutcome::Applied(_))
+            ));
+            assert!(ready(host, false));
+            assert!(rate_limit_for(host, "core").is_some());
+            assert!(with_resource("core", || !ready(host, true)));
+            BUDGETS.lock().unwrap().remove(&budget_key(host));
+
+            // 3. A mutation whose response exhausts GraphQL quota keeps that limit.
+            assert!(matches!(
+                service.mutate(
+                    &repository,
+                    "mutation{test}",
+                    vec![],
+                    "/test",
+                    &cancellation
+                ),
+                Ok(ReviewMutationOutcome::Applied(_))
+            ));
+            assert_eq!(rate_limit(host).map(|limit| limit.retry_at), Some(reset));
+            assert!(!ready(host, true));
+
+            // 4. A clean REST single-comment mutation clears transient backoff
+            // while preserving the active GraphQL primary rate limit.
+            failed(host, &GitHubError::Inspection("offline".into()));
+            assert!(with_resource("core", || !ready(host, false)));
+            assert!(matches!(
+                service.post_single_review_comment(
+                    &key,
+                    &"a".repeat(40),
+                    &AddReviewThreadRequest {
+                        review_id: "unused".into(),
+                        path: "file.rs".into(),
+                        subject: ReviewThreadSubject::File,
+                        body: "A comment".into(),
+                    },
+                    &cancellation,
+                ),
+                Ok(ReviewMutationOutcome::Applied(()))
+            ));
+            assert!(with_resource("core", || ready(host, false)));
+            assert_eq!(rate_limit(host).map(|limit| limit.retry_at), Some(reset));
+            assert!(!ready(host, true));
+            BUDGETS.lock().unwrap().remove(&budget_key(host));
+
+            // 5. A clean batched viewed mutation also clears transient backoff.
+            failed(host, &GitHubError::Inspection("offline".into()));
+            assert!(!ready(host, false));
+            let results = service.viewed_batch(
+                &repository,
+                "PR_1",
+                &["file.rs".into()],
+                true,
+                &cancellation,
+            );
+            assert!(matches!(
+                results.as_slice(),
+                [(_, Ok(ReviewMutationOutcome::Applied(())))]
+            ));
+            assert!(ready(host, false));
+            BUDGETS.lock().unwrap().remove(&budget_key(host));
+        });
     }
 
     /// What a pull request says of a rate limit isn't GitHub refusing a read:

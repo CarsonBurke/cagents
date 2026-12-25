@@ -1,8 +1,8 @@
-//! `cagents work steward`: what the person marked for their automations to
-//! work through; see [`cagents::candidates::steward`].
+//! `cagents work steward`: what is marked for the person's automations to work
+//! through; see [`cagents::candidates::steward`].
 
 use super::{
-    super::format::{abbreviation, hint, plain, prefix, program, relative_time},
+    super::format::{MIN_ABBREVIATION, abbreviation, hint, plain, prefix, program, relative_time},
     comments::{item_name, named},
     *,
 };
@@ -11,6 +11,7 @@ use cagents::{
         items::ItemRef,
         steward::{Entry, Mode, Queue, Request as QueueRequest, State, same_pull_request},
     },
+    model::id_prefix,
     work::{branch_display, branch_name},
 };
 use std::fmt::Write as _;
@@ -96,7 +97,8 @@ impl Daemon {
 }
 
 /// The one entry `name` stands for: by its branch, its worktree's path, its
-/// pull request's number or address, or the start of its ID.
+/// pull request's number or address, or its ID as the listing
+/// shortens it.
 fn entry<'a>(queue: &'a Queue, name: &str) -> Result<&'a Entry, AppError> {
     let is_named = |entry: &&Entry| {
         let its_own = match &entry.item.key {
@@ -110,14 +112,17 @@ fn entry<'a>(queue: &'a Queue, name: &str) -> Result<&'a Entry, AppError> {
         });
         its_own || its_pull_request
     };
-    // An ID is only looked at when nothing is called that.
+    // An ID is only looked at when nothing is called that, and only by as much
+    // of it as the listing prints: a pull request that has left the queue can
+    // have a number of four digits or more.
     let mut found: Vec<_> = queue.entries.iter().filter(is_named).collect();
-    if found.is_empty() && !name.is_empty() {
-        let id = name.to_ascii_lowercase();
+    if found.is_empty()
+        && let Some(prefix) = id_prefix(name).filter(|id| id.len() >= MIN_ABBREVIATION)
+    {
         found = queue
             .entries
             .iter()
-            .filter(|entry| entry.id.to_string().starts_with(&id))
+            .filter(|entry| entry.id.to_string().starts_with(&prefix))
             .collect();
     }
     match found[..] {
@@ -153,13 +158,15 @@ fn human(queue: &Queue, now_ms: u64) -> String {
             }
             state => state.label().to_owned(),
         };
-        let at = entry.finished_at_unix_ms.unwrap_or(entry.queued_at_unix_ms);
+        let when = match entry.finished_at_unix_ms {
+            Some(at) => format!("finished {}", relative_time(at, now_ms)),
+            None => format!("queued {}", relative_time(entry.queued_at_unix_ms, now_ms)),
+        };
         let _ = writeln!(
             out,
-            "{}  {state}  {}  {}  {}",
+            "{}  {state}  {}  {when}  {}",
             prefix(id, digits),
             entry.mode.label(),
-            relative_time(at, now_ms),
             plain(&item_name(&entry.item)),
         );
         let taker = match (&entry.automation, entry.state) {
@@ -176,30 +183,60 @@ fn human(queue: &Queue, now_ms: u64) -> String {
             }
             (None, _) => None,
         };
-        for line in taker.iter().chain(&entry.note) {
+        let by = entry
+            .queued_by
+            .map(|session| format!("Queued by session {session}"));
+        for line in by.iter().chain(&taker).chain(&entry.note) {
             let _ = writeln!(out, "    {}", plain(line));
         }
     }
     out.truncate(out.trim_end().len());
-    if let Some(steps) = answer_steps(queue) {
+    if let Some(steps) = next_steps(queue) {
         out.push('\n');
         out.push_str(&steps);
     }
     out
 }
 
-/// How to answer each run that waits for the person. A run that ended needing
-/// something has nothing left to answer.
-fn answer_steps(queue: &Queue) -> Option<String> {
-    let steps: Vec<_> = queue
-        .entries
-        .iter()
-        .filter(|entry| entry.state == State::NeedsMe && entry.is_held())
-        .filter_map(|entry| {
-            let command = format!("{} agent requests {}", program(), entry.agent?);
-            Some((command, format!("lists what {} asks", work_name(entry))))
-        })
-        .collect();
+/// How to answer a run that waits for the person, or inspect one that failed
+/// or ended needing them.
+fn next_steps(queue: &Queue) -> Option<String> {
+    let program = program();
+    let mut steps = Vec::new();
+    for entry in &queue.entries {
+        match entry.state {
+            State::NeedsMe if entry.is_held() => {
+                let name = work_name(entry);
+                if let Some(agent) = entry.agent {
+                    steps.push((
+                        format!("{program} agent requests {agent}"),
+                        format!("lists what {name} asks"),
+                    ));
+                } else if let Some(firing) = entry.firing {
+                    steps.push((
+                        format!("{program} automation run {firing}"),
+                        format!("shows {name}'s run"),
+                    ));
+                }
+            }
+            State::Failed | State::NeedsMe => {
+                let name = work_name(entry);
+                if let Some(firing) = entry.firing {
+                    steps.push((
+                        format!("{program} automation run {firing}"),
+                        format!("shows {name}'s run"),
+                    ));
+                }
+                if let Some(agent) = entry.agent {
+                    steps.push((
+                        format!("{program} transcript {agent}"),
+                        format!("reads {name}'s chat"),
+                    ));
+                }
+            }
+            State::Queued | State::Running | State::Done => {}
+        }
+    }
     let steps: Vec<_> = steps
         .iter()
         .map(|(command, does)| (command, does.as_str()))
@@ -232,6 +269,7 @@ mod tests {
             mode: Mode::Soft,
             state: State::Queued,
             queued_at_unix_ms: 0,
+            queued_by: None,
             finished_at_unix_ms: None,
             automation: None,
             firing: None,
@@ -256,7 +294,11 @@ mod tests {
         let found = |name: &str| entry(&queue, name).map(|entry| entry.id.as_u128() >> 120);
         assert_eq!(found("fix").unwrap(), 1);
         assert_eq!(found("https://github.com/Me/app/pull/7/").unwrap(), 1);
-        assert_eq!(found("02").unwrap(), 2);
+        assert_eq!(found("02000000").unwrap(), 2);
+        // The start of an entry's ID, but as likely a pull request that left.
+        for number in ["1", "02", "0200", "#0200"] {
+            assert!(found(number).is_err(), "{number}");
+        }
         assert!(found("7").is_err(), "two projects have a 7");
         assert!(found("other").is_err());
         assert!(found("").is_err());
@@ -281,6 +323,15 @@ mod tests {
         assert!(lines[4].contains("Failed"), "{shown}");
         assert_eq!(lines[5], "    Its branch was gone before its turn");
         assert_eq!(human(&Queue::default(), 0), "The steward queue is empty");
+        assert!(!shown.contains("Queued by"), "{shown}");
+
+        let session = Uuid::from_u128(9);
+        queue.entries[0].queued_by = Some(session.into());
+        let shown = human(&queue, 60_000);
+        assert_eq!(
+            shown.lines().nth(1).unwrap(),
+            format!("    Queued by session {session}")
+        );
     }
 
     #[test]
@@ -308,6 +359,95 @@ mod tests {
         queue.entries.truncate(1);
         queue.entries[0].finished_at_unix_ms = Some(1);
         let shown = human(&queue, 60_000);
-        assert!(!shown.contains("hint:"), "{shown}");
+        assert!(!shown.contains("agent requests"), "{shown}");
+        assert!(
+            shown.ends_with(&format!(
+                "\nhint: `cagents automation run {}` shows fix's run; \
+                 `cagents transcript {agent}` reads fix's chat",
+                Uuid::nil(),
+            )),
+            "{shown}"
+        );
+    }
+
+    #[test]
+    fn timestamps_say_whether_an_entry_was_queued_or_finished() {
+        let mut queue = queue();
+        queue.entries[0].queued_at_unix_ms = 0;
+        queue.entries[1].state = State::Running;
+        queue.entries[1].queued_at_unix_ms = 60_000;
+        queue.entries[2].state = State::Done;
+        queue.entries[2].queued_at_unix_ms = 0;
+        queue.entries[2].finished_at_unix_ms = Some(90_000);
+
+        let shown = human(&queue, 120_000);
+        let lines: Vec<_> = shown.lines().collect();
+        assert!(
+            lines[0].contains("1. Queued  Steward  queued 2 min ago  "),
+            "{shown}"
+        );
+        assert!(
+            lines[2].contains("Running  Steward  queued 1 min ago  "),
+            "{shown}"
+        );
+        assert!(
+            lines[3].contains("Finished  Steward  finished 30 sec ago  "),
+            "{shown}"
+        );
+    }
+
+    #[test]
+    fn failed_and_settled_entries_hint_how_to_inspect_their_run_and_chat() {
+        let firing = Uuid::from_u128(0x10);
+        let agent = Uuid::from_u128(0x20);
+
+        // Failed before starting an agent: only the firing can be inspected.
+        let mut queue = Queue {
+            entries: vec![queued(1 << 120, "fix", None)],
+        };
+        queue.entries[0].state = State::Failed;
+        queue.entries[0].firing = Some(firing);
+        queue.entries[0].finished_at_unix_ms = Some(30_000);
+        let shown = human(&queue, 60_000);
+        assert!(
+            shown.ends_with(&format!(
+                "\nhint: `cagents automation run {firing}` shows fix's run"
+            )),
+            "{shown}"
+        );
+        assert!(!shown.contains("transcript"), "{shown}");
+
+        // Failed after starting an agent: both the run and the chat can be read.
+        queue.entries[0].agent = Some(agent.into());
+        let shown = human(&queue, 60_000);
+        assert!(
+            shown.ends_with(&format!(
+                "\nhint: `cagents automation run {firing}` shows fix's run; \
+                 `cagents transcript {agent}` reads fix's chat"
+            )),
+            "{shown}"
+        );
+
+        // Settled NeedsMe whose firing left history: only its chat can be read.
+        queue.entries[0].state = State::NeedsMe;
+        queue.entries[0].firing = None;
+        let shown = human(&queue, 60_000);
+        assert!(
+            shown.ends_with(&format!(
+                "\nhint: `cagents transcript {agent}` reads fix's chat"
+            )),
+            "{shown}"
+        );
+        assert!(!shown.contains("agent requests"), "{shown}");
+        assert!(!shown.contains("automation run"), "{shown}");
+
+        // Done entries and entries without a run or agent emit no hint.
+        queue.entries[0].state = State::Done;
+        queue.entries[0].firing = Some(firing);
+        assert!(!human(&queue, 60_000).contains("hint:"));
+        queue.entries[0].state = State::Failed;
+        queue.entries[0].firing = None;
+        queue.entries[0].agent = None;
+        assert!(!human(&queue, 60_000).contains("hint:"));
     }
 }

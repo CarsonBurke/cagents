@@ -1,7 +1,16 @@
 //! Explicit, account-bound reset attempts. No path here retries a consume.
-use super::super::resets::{ConsumeOutcome, ConsumeStatus, ResetActor, may_act_for};
+use super::super::resets::{ConsumeOutcome, ConsumeStatus, ResetActor, may_act_for, unrefilled};
 use super::*;
 use crate::digest::sha256_hex;
+
+/// Claude's weekly session reset, whose request carries no key.
+const SESSION_RESET: &str = "juniper_tide";
+
+const ALREADY_APPLIED: &str = "The original reset was already applied.";
+
+/// How long after a reset was sent a reading may still show it unspent. A
+/// provider can take a few minutes to show what a reset did.
+const SETTLING: u64 = 10 * 60_000;
 
 pub async fn consume(
     account: Account,
@@ -51,6 +60,14 @@ pub async fn consume(
             return unsent(prior, "Another reset attempt is still being checked", None);
         }
     };
+    // Accounts signed in to the same login share its resets, so only one may
+    // act on what was read of them. Always taken after the account's lock.
+    let _login_lock = match login_lock(&directory, account.provider, &expected) {
+        Ok(lock) => lock,
+        Err(_) => {
+            return unsent(prior, "Another reset attempt is still being checked", None);
+        }
+    };
     // Another request using this key may have recorded it while we looked
     // up the executable. Check again under the lock before requiring credit.
     let prior = if prior {
@@ -61,33 +78,54 @@ pub async fn consume(
             Err(message) => return ConsumeOutcome::unavailable(message),
         }
     };
-    let before = match run(account.clone(), cache.clone(), true).await {
-        Outcome::Answered {
-            identity: Some(identity),
-            snapshot,
-            ..
-        } if may_act_for(Some(&identity), Some(&expected)) => *snapshot,
-        Outcome::Answered { .. } => {
-            return unsent(
-                prior,
-                "This account's login changed; refresh and confirm again",
-                None,
-            );
+    let load = || reset_transport::Client::load(&account, &program, search.as_deref());
+    let mut recent = (!prior)
+        .then(|| recent_reading(&account, &reset_id, &expected, cache.as_ref()))
+        .flatten();
+    let mut client = None;
+    if recent.is_some() && account.provider == Provider::Claude {
+        // A check also refreshes a token that has run out.
+        match load().await {
+            Ok(loaded) => client = Some(loaded),
+            Err(_) => recent = None,
         }
-        _ => {
-            return unsent(
-                prior,
-                "Usage could not be refreshed; no new reset request was sent",
-                None,
-            );
+    }
+    let checked = recent.is_none();
+    let before = if let Some(recent) = recent {
+        recent
+    } else {
+        match run(account.clone(), cache.clone(), true).await {
+            Outcome::Answered {
+                identity: Some(identity),
+                snapshot,
+                ..
+            } if may_act_for(Some(&identity), Some(&expected)) => *snapshot,
+            Outcome::Answered { .. } => {
+                return unsent(
+                    prior,
+                    "This account's login changed; refresh and confirm again",
+                    None,
+                );
+            }
+            _ => {
+                return unsent(
+                    prior,
+                    "Usage could not be refreshed; no new reset request was sent",
+                    None,
+                );
+            }
         }
     };
     let reset = before.resets.iter().find(|reset| reset.id == reset_id);
     // A reset this check read as usable can be spent whatever else it could
-    // not read. Any other is unknown, which is neither gone nor spendable.
+    // not read. Any other is unknown, which is neither gone nor spendable,
+    // also where an earlier check found it usable.
+    let usable = reset.is_some_and(|reset| {
+        reset.is_available((now_ms() / 1000) as i64) && !(checked && reset.read_at.is_some())
+    });
     if !prior
+        && !usable
         && let Some(reason) = &before.resets_unread
-        && !reset.is_some_and(|reset| reset.is_available((now_ms() / 1000) as i64))
     {
         return ConsumeOutcome {
             status: ConsumeStatus::Unavailable,
@@ -104,23 +142,42 @@ pub async fn consume(
             Some(before),
         );
     }
-    if !prior && !reset.is_some_and(|reset| reset.is_available((now_ms() / 1000) as i64)) {
+    if !prior && !usable {
         return ConsumeOutcome {
             status: ConsumeStatus::NoCredit,
             message: Some("This reset is no longer available; usage has been refreshed".into()),
             snapshot: Some(before),
         };
     }
-    if prior && reset_id == "juniper_tide" {
+    if prior && reset_id == SESSION_RESET {
         return ConsumeOutcome { status: ConsumeStatus::Unconfirmed,
             message: Some("This session reset was already submitted. Claude cannot safely retry it; usage has been refreshed".into()), snapshot: Some(before) };
     }
+    let cleared: Vec<_> = reset
+        .map(|reset| {
+            before
+                .windows
+                .iter()
+                .filter(|window| reset.clears(window))
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default();
     // Preparing Claude's client verifies the recorded organization and login
     // again after the ordinary CLI probe may have refreshed its bearer.
     let claude = if account.provider == Provider::Claude {
-        match reset_transport::Client::load(&account, &program, search.as_deref()).await {
+        let loaded = match client {
+            Some(client) => Ok(client),
+            None => load().await,
+        };
+        match loaded {
             Ok(client) => {
                 if let Err(message) = client.verify_identity(&expected).await {
+                    let message = if prior {
+                        message
+                    } else {
+                        format!("This account couldn't be verified, so none was used. {message}")
+                    };
                     return unsent(prior, message, None);
                 }
                 Some(client)
@@ -132,8 +189,12 @@ pub async fn consume(
     } else {
         None
     };
+    let sending = now_ms();
+    if let Err(message) = record_sent(account.provider, &expected, sending) {
+        return unsent(prior, message, Some(before));
+    }
     let replay = match write_attempt(&binding) {
-        Ok(false) if reset_id == "juniper_tide" => {
+        Ok(false) if reset_id == SESSION_RESET => {
             return ConsumeOutcome {
                 status: ConsumeStatus::Unconfirmed,
                 message: Some(
@@ -154,16 +215,17 @@ pub async fn consume(
                 .consume(&reset_id, &idempotency_key)
                 .await
                 .map(|body| claude_result(&body, replay)),
-            Provider::Codex => codex_consume(
-                &account,
-                &program,
-                search.as_deref(),
-                &reset_id,
-                &idempotency_key,
-                &expected,
-            )
-            .await
-            .map(|status| (status, None)),
+            Provider::Codex => {
+                codex_consume(
+                    &account,
+                    &program,
+                    search.as_deref(),
+                    &reset_id,
+                    &idempotency_key,
+                    &expected,
+                )
+                .await
+            }
             _ => Ok((ConsumeStatus::Unavailable, None)),
         }
     })
@@ -182,6 +244,19 @@ pub async fn consume(
             "Hosted usage reset request settled"
         );
     }
+    if let Some(cache) = &cache {
+        // Before the check below, which may fail and keep what is known. A
+        // repeated request may be the first to arrive, unless the provider
+        // says that the reset was applied before.
+        let already = replay && status == ConsumeStatus::Reset && detail.is_some();
+        let sent_at = match first_sent(&binding) {
+            Some(first) if already => first,
+            first => first.unwrap_or(0).max(sending),
+        };
+        if let Err(error) = cache.settle_reset(&expected, &reset_id, status, sent_at) {
+            tracing::debug!(%error, "a sent reset could not be recorded in the usage cache");
+        }
+    }
     // Always observe the provider after submission, even after a disconnect.
     // Percentages are never optimistically cleared from the consume reply.
     let refreshed = run(account.clone(), cache, true).await;
@@ -193,11 +268,18 @@ pub async fn consume(
         } if may_act_for(Some(&identity), Some(&expected)) => Some(*snapshot),
         _ => None,
     };
+    // The provider can confirm a reset minutes before its figures show it.
+    let behind = status == ConsumeStatus::Reset
+        && snapshot
+            .as_ref()
+            .is_none_or(|after| !unrefilled(&cleared, &after.windows).is_empty());
     let message = match (detail, status, snapshot.is_some()) {
+        (Some(detail), _, _) if behind => Some(detail.to_owned()),
         (Some(detail), _, true) => Some(format!("{detail} Usage refreshed.")),
         (Some(detail), _, false) => Some(format!("{detail} Current usage could not be refreshed.")),
         (None, ConsumeStatus::Unconfirmed, true) => Some("The reset result is unconfirmed. Usage has been refreshed; retry only with the same reset and idempotency key".into()),
         (None, ConsumeStatus::Unconfirmed, false) => Some("The reset result and refreshed usage are unconfirmed. Retry only with the same reset and idempotency key".into()),
+        (None, ConsumeStatus::Reset, false) => None,
         (None, _, false) => Some("The provider answered, but refreshed usage could not be read".into()),
         (None, ConsumeStatus::NoCredit, true) => Some("This reset is no longer available; usage has been refreshed".into()),
         (None, ConsumeStatus::NotLimited, true) => Some("No eligible window needs a reset".into()),
@@ -209,6 +291,43 @@ pub async fn consume(
         message,
         snapshot,
     }
+}
+
+/// The account's last reading, where it is enough to send `reset_id` without
+/// another check: read moments ago for the login the person confirmed, and
+/// showing the reset usable. The provider still decides, and the attempt's
+/// key keeps it from spending two.
+fn recent_reading(
+    account: &Account,
+    reset_id: &str,
+    expected: &Identity,
+    cache: Option<&Cache>,
+) -> Option<UsageSnapshot> {
+    // Without a key, only a check made just before guards against a second.
+    if reset_id == SESSION_RESET {
+        return None;
+    }
+    let entry = cache?.load(now_ms()).remove(&account.cache_key()?)?;
+    let sent_at = last_sent(account.provider, Some(expected));
+    vouches_for(&entry, reset_id, expected, sent_at, now_ms()).then_some(entry.snapshot)
+}
+
+/// Whether `entry` shows `reset_id` usable in a reading taken moments before
+/// `now`, and well after this login last sent a reset, at `sent_at`. A limit
+/// due to refill by itself since then leaves less for the reset to clear.
+fn vouches_for(entry: &Entry, reset_id: &str, expected: &Identity, sent_at: u64, now: u64) -> bool {
+    may_act_for(entry.identity.as_ref(), Some(expected))
+        && entry.snapshot.resets.iter().any(|reset| {
+            reset.id == reset_id
+                && reset.is_available((now / 1000) as i64)
+                && reset.read_recently(entry.inventory_observed_at, now)
+                && reset
+                    .last_read(entry.inventory_observed_at)
+                    .is_some_and(|at| at > sent_at.saturating_add(SETTLING))
+                && !entry.snapshot.windows.iter().any(|window| {
+                    reset.clears(window) && window.reset_ms().is_some_and(|at| at <= now)
+                })
+        })
 }
 
 fn unsent(
@@ -252,10 +371,7 @@ pub(super) fn claude_result(body: &Value, replay: bool) -> (ConsumeStatus, Optio
                     .iter()
                     .any(|scope| scope.as_str().is_some_and(|scope| !scope.is_empty()))
             }) {
-                (
-                    ConsumeStatus::Reset,
-                    Some("The original reset was already applied."),
-                )
+                (ConsumeStatus::Reset, Some(ALREADY_APPLIED))
             } else {
                 (
                     ConsumeStatus::NoCredit,
@@ -284,7 +400,7 @@ pub(super) async fn codex_consume(
     reset_id: &str,
     key: &str,
     expected: &Identity,
-) -> Result<ConsumeStatus, String> {
+) -> Result<(ConsumeStatus, Option<&'static str>), String> {
     let mut session = Session::spawn_codex(account, program, search).await?;
     let result = async {
         session.send(&json!({"id":1,"method":"initialize","params":{"clientInfo":{"name":"cagents","version":env!("CARGO_PKG_VERSION")}}})).await?;
@@ -293,16 +409,17 @@ pub(super) async fn codex_consume(
         session.send(&json!({"id":2,"method":"account/read","params":{}})).await?;
         let identity = codex_response(&mut session, 2).await?.map_err(|_| "Codex could not read this login")?;
         let identity = super::super::codex::parse_account(&identity).map_err(|_| "Codex's login is unavailable")?;
-        if !may_act_for(Some(&identity), Some(expected)) { return Ok(ConsumeStatus::Unavailable); }
+        if !may_act_for(Some(&identity), Some(expected)) { return Ok((ConsumeStatus::Unavailable, None)); }
         let mut params = json!({"idempotencyKey":key});
         if reset_id != "codex/next" { params["creditId"] = reset_id.into(); }
         session.send(&json!({"id":3,"method":"account/rateLimitResetCredit/consume","params":params})).await?;
         let response = codex_response(&mut session, 3).await?.map_err(|_| "Codex could not confirm this reset")?;
         Ok(match response["outcome"].as_str() {
-            Some("reset" | "alreadyRedeemed") => ConsumeStatus::Reset,
-            Some("nothingToReset") => ConsumeStatus::NotLimited,
-            Some("noCredit") => ConsumeStatus::NoCredit,
-            _ => ConsumeStatus::Unconfirmed,
+            Some("reset") => (ConsumeStatus::Reset, None),
+            Some("alreadyRedeemed") => (ConsumeStatus::Reset, Some(ALREADY_APPLIED)),
+            Some("nothingToReset") => (ConsumeStatus::NotLimited, None),
+            Some("noCredit") => (ConsumeStatus::NoCredit, None),
+            _ => (ConsumeStatus::Unconfirmed, None),
         })
     }.await;
     after_close(result, session.close()).await
@@ -358,6 +475,93 @@ fn binding(
         },
     }
 }
+
+/// What names a login's files here. Every account signed in to it shares
+/// them, as they share its resets. An organization is not always known, so it
+/// is left out.
+fn login_digest(provider: Provider, identity: &Identity) -> Option<String> {
+    let email = identity
+        .email
+        .as_deref()
+        .map(str::trim)
+        .filter(|email| !email.is_empty())?;
+    Some(sha256_hex(
+        format!("{}\n{}", provider.executable(), email.to_lowercase()).as_bytes(),
+    ))
+}
+
+/// Keeps another account of the same login from sending a reset meanwhile.
+/// Fails at once while one is.
+pub(super) fn login_lock(
+    directory: &Path,
+    provider: Provider,
+    identity: &Identity,
+) -> io::Result<crate::instance::OwnedLock> {
+    let login = login_digest(provider, identity)
+        .ok_or_else(|| io::Error::other("The login has no address"))?;
+    crate::instance::owned_lock(
+        &directory.join(format!("{login}.lock")),
+        libc::LOCK_EX | libc::LOCK_NB,
+    )
+}
+
+/// Where this login's last sent reset is dated.
+fn sent_path(provider: Provider, identity: &Identity) -> Option<PathBuf> {
+    let login = login_digest(provider, identity)?;
+    let directory = crate::instance::project_dirs()?
+        .data_local_dir()
+        .join("reset-attempts");
+    Some(directory.join(format!("{login}.sent")))
+}
+
+/// When this login last sent a reset, in Unix milliseconds: 0 where it never
+/// did, and `u64::MAX`, so that no reading counts as later, where that can't
+/// be told.
+fn last_sent(provider: Provider, identity: Option<&Identity>) -> u64 {
+    identity
+        .and_then(|identity| sent_path(provider, identity))
+        .map_or(u64::MAX, |path| read_sent(&path))
+}
+
+fn read_sent(path: &Path) -> u64 {
+    use std::os::unix::fs::FileExt;
+
+    let mut bytes = [0; 8];
+    match crate::secure_file::open_existing_private_file_readonly(path)
+        .and_then(|file| file.read_exact_at(&mut bytes, 0))
+    {
+        Ok(()) => u64::from_le_bytes(bytes),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => 0,
+        Err(_) => u64::MAX,
+    }
+}
+
+/// Dates a request about to be sent, a repeated one too. Written first, so
+/// that no reading from before it can pass for one from after it.
+pub(super) fn record_sent(provider: Provider, identity: &Identity, now: u64) -> Result<(), String> {
+    let path = sent_path(provider, identity).ok_or("Reset attempt storage is unavailable")?;
+    write_sent(&path, now).map_err(|_| "The reset attempt could not be recorded".into())
+}
+
+fn write_sent(path: &Path, now: u64) -> io::Result<()> {
+    use std::os::unix::fs::{FileExt, OpenOptionsExt};
+
+    let parent = path
+        .parent()
+        .ok_or_else(|| io::Error::other("Reset attempt storage is unavailable"))?;
+    crate::secure_file::prepare_private_directory(parent)?;
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    file.write_all_at(&now.to_le_bytes(), 0)?;
+    file.sync_all()?;
+    std::fs::File::open(parent)?.sync_all()
+}
+
 fn read_attempt(binding: &Binding) -> Result<bool, String> {
     match crate::secure_file::open_existing_private_file_readonly(&binding.path) {
         Ok(file) => {
@@ -383,6 +587,16 @@ fn read_attempt(binding: &Binding) -> Result<bool, String> {
         Err(_) => Err("The previous reset attempt cannot be read".into()),
     }
 }
+/// When this attempt was first sent, in Unix milliseconds. Its record is
+/// written just before and never again.
+fn first_sent(binding: &Binding) -> Option<u64> {
+    let written = std::fs::symlink_metadata(&binding.path)
+        .and_then(|metadata| metadata.modified())
+        .ok()?;
+    let since = written.duration_since(std::time::UNIX_EPOCH).ok()?;
+    u64::try_from(since.as_millis()).ok()
+}
+
 fn write_attempt(binding: &Binding) -> Result<bool, String> {
     use std::{io::Write, os::unix::fs::OpenOptionsExt};
     let parent = binding
@@ -452,6 +666,144 @@ mod tests {
             assert!(detail.unwrap().contains("already used"));
         }
     }
+
+    #[test]
+    fn only_a_recent_reading_of_the_same_login_that_shows_the_reset_usable_is_enough() {
+        const NOW: u64 = 1_800_000_000_000;
+        let login = |email: &str| Identity {
+            email: Some(email.into()),
+            organization: Some("fixture".into()),
+            ..Identity::default()
+        };
+        let expected = login("fixture@example.test");
+        let entry = |change: &dyn Fn(&mut Entry)| {
+            let mut snapshot = UsageSnapshot::state(UsageStatus::Limited, "", NOW);
+            snapshot.resets.push(super::super::super::UsageReset {
+                id: "weekly".into(),
+                kind: super::super::super::ResetKind::Granted,
+                scopes: vec![super::super::super::ResetScope::AccountWeekly],
+                available_count: 1,
+                expires_at: Some((NOW / 1000) as i64 + 60),
+                usable: true,
+                unused_limit_hold: None,
+                restriction: None,
+                claude_usage: None,
+                read_at: None,
+            });
+            let mut entry = Entry {
+                identity: Some(expected.clone()),
+                snapshot,
+                inventory_observed_at: Some(NOW - 5 * 60_000),
+            };
+            change(&mut entry);
+            entry
+        };
+        let weekly_resets_at = |entry: &mut Entry, at: u64| {
+            entry
+                .snapshot
+                .windows
+                .push(super::super::super::UsageWindow {
+                    key: "weekly_all".into(),
+                    kind: super::super::super::WindowKind::Weekly,
+                    label: "Weekly".into(),
+                    used: 1.0,
+                    resets_at: Some((at / 1000) as i64),
+                    span_secs: None,
+                    binding: true,
+                });
+        };
+        let vouches = |sent_at, change: &dyn Fn(&mut Entry)| {
+            vouches_for(&entry(change), "weekly", &expected, sent_at, NOW)
+        };
+        assert!(vouches(0, &|_| ()));
+        assert!(vouches(NOW - 60 * 60_000, &|_| ()));
+        assert!(vouches(0, &|entry| weekly_resets_at(entry, NOW + 60_000)));
+        // Sent after the reading, just before it, or at an unknown time.
+        for sent_at in [NOW - 60_000, NOW - 6 * 60_000, u64::MAX] {
+            assert!(!vouches(sent_at, &|_| ()), "{sent_at}");
+        }
+        // A failed check since then leaves the reading as good as it was.
+        assert!(vouches(0, &|entry| {
+            entry.snapshot.resets[0].read_at = Some(NOW - 5 * 60_000);
+            entry.inventory_observed_at = Some(NOW);
+        }));
+        let refused: [(&str, &dyn Fn(&mut Entry)); 10] = [
+            ("old", &|entry| {
+                entry.inventory_observed_at = Some(NOW - 10 * 60_000);
+            }),
+            ("old, though a failed check followed", &|entry| {
+                entry.snapshot.resets[0].read_at = Some(NOW - 10 * 60_000);
+                entry.inventory_observed_at = Some(NOW);
+            }),
+            ("undated", &|entry| entry.inventory_observed_at = None),
+            ("from the future", &|entry| {
+                entry.inventory_observed_at = Some(NOW + 60_000);
+            }),
+            ("spent", &|entry| {
+                entry.snapshot.resets[0].available_count = 0
+            }),
+            ("expired", &|entry| {
+                entry.snapshot.resets[0].expires_at = Some((NOW / 1000) as i64);
+            }),
+            ("not usable", &|entry| {
+                entry.snapshot.resets[0].usable = false
+            }),
+            ("unrecognized scope", &|entry| {
+                entry.snapshot.resets[0].scopes.clear();
+            }),
+            ("its limit refilled by itself since", &|entry| {
+                weekly_resets_at(entry, NOW - 60_000);
+            }),
+            ("another login", &|entry| {
+                entry.identity = Some(login("other@example.test"));
+            }),
+        ];
+        for (why, change) in refused {
+            assert!(!vouches(0, change), "{why}");
+        }
+        assert!(!vouches_for(&entry(&|_| ()), "other", &expected, 0, NOW));
+    }
+
+    #[test]
+    fn accounts_of_one_login_send_one_reset_at_a_time() {
+        let root = tempfile::tempdir().unwrap();
+        let login = |email: &str, organization: Option<&str>| Identity {
+            email: Some(email.into()),
+            organization: organization.map(Into::into),
+            ..Identity::default()
+        };
+        let lock = |provider, identity: Identity| login_lock(root.path(), provider, &identity);
+        let held = lock(
+            Provider::Claude,
+            login("fixture@example.test", Some("fixture")),
+        )
+        .unwrap();
+        let again = || lock(Provider::Claude, login(" Fixture@Example.test", None));
+        assert!(again().is_err());
+        assert!(lock(Provider::Claude, login("other@example.test", None)).is_ok());
+        assert!(lock(Provider::Codex, login("fixture@example.test", None)).is_ok());
+        drop(held);
+        assert!(again().is_ok());
+        assert!(lock(Provider::Claude, Identity::default()).is_err());
+    }
+
+    #[test]
+    fn a_sent_reset_is_dated_and_an_unreadable_date_is_not_never() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root
+            .path()
+            .canonicalize()
+            .unwrap()
+            .join("reset-attempts/login.sent");
+        assert_eq!(read_sent(&path), 0);
+        for at in [5, 1_800_000_000_000] {
+            write_sent(&path, at).unwrap();
+            assert_eq!(read_sent(&path), at);
+        }
+        std::fs::write(&path, "").unwrap();
+        assert_eq!(read_sent(&path), u64::MAX);
+    }
+
     #[test]
     fn reset_attempt_preserves_the_original_authenticated_actor_during_recovery() {
         let root = tempfile::tempdir().unwrap();

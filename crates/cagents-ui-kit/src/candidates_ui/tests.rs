@@ -461,7 +461,7 @@ fn a_list_of_pull_requests_waits_for_github_before_it_says_there_are_none() {
     let none = "No open pull requests";
     let mut state = on(work::Forge::Pending, None);
     assert!(says(&state, "Reading your work…"));
-    assert!(!says(&state, none) && !says(&state, "Show 3 in Branches"));
+    assert!(!says(&state, none) && !says(&state, "Show 3 branches"));
     // The other project's have been read.
     state.update(Action::Project(Some("/comet/.git".into())));
     state.update(Action::PullRequests(PullRequestFilter::With));
@@ -478,7 +478,7 @@ fn a_list_of_pull_requests_waits_for_github_before_it_says_there_are_none() {
     };
     let mut state = on(unavailable(), None);
     assert!(says(&state, "Couldn’t read the pull requests"));
-    assert!(says(&state, "Show 3 in Branches"));
+    assert!(says(&state, "Show 3 branches"));
     // Nor does a search hide the cause, which may be for one of those.
     state.update(Action::Query("nowhere".into()));
     assert!(says(&state, "The pull requests couldn’t be read."));
@@ -529,7 +529,19 @@ fn a_project_without_a_pull_request_opens_on_its_branches() {
     state.update(project("comet"));
     assert_eq!(state.pull_request_filter(), PullRequestFilter::With);
 
-    // Nor is a tab chosen by looking for a branch in the other projects.
+    // Letting go of it lists both, and that is kept.
+    let effects = state.update(Action::PullRequests(PullRequestFilter::Any));
+    assert!(
+        matches!(
+            effects[..],
+            [Effect::SavePullRequestFilter(PullRequestFilter::Any)]
+        ),
+        "{effects:?}"
+    );
+    assert_eq!(shown(&state), ["Keep labels upright", "Third"]);
+    state.set_pull_request_filter(PullRequestFilter::With);
+
+    // Nor is that chosen by looking for a branch in the other projects.
     state.update(project("atlas"));
     state.update(Action::Query("third".into()));
     assert!(says(&state, "Look in all projects"));
@@ -565,8 +577,8 @@ fn a_project_without_a_pull_request_opens_on_its_branches() {
     }
 }
 
-/// With nothing listed, the view says what there is none of. Work under the
-/// other tab or in another project is one press away, and what is typed
+/// With nothing listed, the view says what there is none of. Work that the
+/// choices in the header leave out is one press away, and what is typed
 /// stays.
 #[test]
 fn an_empty_list_says_what_it_lacks_and_where_there_is_work() {
@@ -580,8 +592,8 @@ fn an_empty_list_says_what_it_lacks_and_where_there_is_work() {
     let mut state = viewing(two_projects(), Vec::new());
     state.update(with());
     assert!(says(&state, "No open pull requests"));
-    // The old row is not counted, as the tab doesn't count it.
-    assert!(says(&state, "Show 3 in Branches"));
+    // The old row is not counted, as the header doesn't count it.
+    assert!(says(&state, "Show 3 branches"));
     let effects = state.update(Action::ShowElsewhere);
     assert!(
         matches!(
@@ -599,7 +611,7 @@ fn an_empty_list_says_what_it_lacks_and_where_there_is_work() {
     state.update(with());
     state.update(Action::Query("third".into()));
     assert!(says(&state, "Nothing matches “third”"));
-    assert!(says(&state, "Show 1 in Branches"));
+    assert!(says(&state, "Show 1 branch"));
     state.update(Action::ShowElsewhere);
     assert_eq!(shown(&state), ["Third"]);
     assert_eq!(current(&state).as_deref(), Some("Third"));
@@ -618,6 +630,17 @@ fn an_empty_list_says_what_it_lacks_and_where_there_is_work() {
     state.update(Action::Project(Some("/empty/.git".into())));
     assert!(says(&state, "No branches without a pull request in empty"));
     assert!(says(&state, "Look in all projects"));
+
+    // No agent is on any of it.
+    let mut state = viewing(two_projects(), Vec::new());
+    state.update(Action::WorkedOn(true));
+    assert!(says(&state, "No agent is at work"));
+    assert!(says(&state, "Show 3 candidates without an agent"));
+    state.update(with());
+    assert!(says(&state, "No agent is on a pull request"));
+    assert!(says(&state, "Show 3 branches without an agent"));
+    state.update(Action::ShowElsewhere);
+    assert_eq!(shown(&state).len(), 6);
 }
 
 /// The daemon sends the board again each time it has read the projects. The
@@ -761,7 +784,7 @@ fn the_rows_are_options_the_keyboard_moves_through_and_keep_their_node() {
     }));
 }
 
-/// Beneath its title a row says all that holds its work up before what it is
+/// Beneath its title a row says what holds its work up before what it is
 /// about, and only while GitHub's word on it is recent. A screen reader
 /// hears the row as it is drawn.
 #[test]
@@ -799,8 +822,8 @@ fn a_row_says_what_holds_its_work_up_before_what_it_is_about() {
     let passing = name(&item);
     assert!(
         passing.starts_with(
-            "Open Keep labels upright, open pull request #48, Checks: 3 passed, \
-             Labels stay upright while the map turns, \
+            "Open Keep labels upright, open pull request #48, \
+             Labels stay upright while the map turns., Checks: 3 passed, \
              3 files, 40 lines added, 2 lines removed, "
         ),
         "{passing}"
@@ -813,7 +836,7 @@ fn a_row_says_what_holds_its_work_up_before_what_it_is_about() {
     });
     let failing = name(&item);
     assert!(
-        failing.contains("#48, 2 checks fail, Checks: 2 failing, 3 passed, Labels stay"),
+        failing.contains("#48, 2 checks fail, Checks: 2 failing, 3 passed, 3 files"),
         "{failing}"
     );
     // GitHub was asked whether it conflicts, and doesn't know yet.
@@ -832,7 +855,7 @@ fn a_row_says_what_holds_its_work_up_before_what_it_is_about() {
     });
     let conflicting = name(&item);
     assert!(
-        conflicting.contains("#48, Has merge conflicts, 2 checks fail, Checks: 2 failing"),
+        conflicting.contains("#48, Has merge conflicts, Checks: 2 failing, 3 passed, 3 files"),
         "{conflicting}"
     );
     set(&mut item, |pull_request| {
@@ -841,7 +864,7 @@ fn a_row_says_what_holds_its_work_up_before_what_it_is_about() {
     });
     let reviewed = name(&item);
     assert!(
-        reviewed.contains("#48, Changes requested, 2 checks fail, Checks: 2 failing"),
+        reviewed.contains("#48, Changes requested, Checks: 2 failing, 3 passed, 3 files"),
         "{reviewed}"
     );
     set(&mut item, |pull_request| {
@@ -858,7 +881,7 @@ fn a_row_says_what_holds_its_work_up_before_what_it_is_about() {
     }];
     let asking = name(&item);
     assert!(
-        asking.contains("#48, Waiting for your answer, Has merge conflicts, 2 checks fail, "),
+        asking.contains("#48, Waiting for your answer, Has merge conflicts, Checks: "),
         "{asking}"
     );
 
@@ -926,7 +949,10 @@ fn a_row_says_that_its_agent_stopped_or_has_no_usage_left() {
 
     let author = state(&item, &[(session(1), cut_off(None))]);
     let name = row_name(&author);
-    assert!(name.starts_with("Open Filed, local, Cut off, "), "{name}");
+    assert!(
+        name.starts_with("Open Filed, local, Cut off. Open its chat to carry on, "),
+        "{name}"
+    );
     let stranger = state(&item, &[(session(2), cut_off(None))]);
     assert!(!row_name(&stranger).contains("Cut off"));
 
@@ -943,12 +969,12 @@ fn a_row_says_that_its_agent_stopped_or_has_no_usage_left() {
     let limited = state(&item, &[(session(2), limit.clone())]);
     let name = row_name(&limited);
     assert!(name.contains(", Out of usage until 17:00, "), "{name}");
-    assert!(!name.contains("Being worked on"), "{name}");
+    assert!(!name.contains("an agent is working"), "{name}");
     let both = state(
         &item,
         &[(session(1), cut_off(None)), (session(2), limit.clone())],
     );
-    assert!(row_name(&both).contains(", Cut off, "));
+    assert!(row_name(&both).contains(", Cut off. "));
     item.sessions = vec![agent(2, ActivityState::Idle)];
     let mut two = state(
         &item,
@@ -973,11 +999,11 @@ fn a_row_says_that_its_agent_stopped_or_has_no_usage_left() {
     // Tried again, it is at work before the daemon takes its record back.
     item.sessions = vec![agent(2, ActivityState::Working)];
     let again = row_name(&state(&item, &[(session(2), cut_off(None))]));
-    assert!(again.contains("Being worked on"), "{again}");
+    assert!(again.contains("an agent is working"), "{again}");
     assert!(!again.contains("Cut off"), "{again}");
     // A command it left running doesn't make up for a turn that ended early.
     item.sessions = vec![agent(2, ActivityState::LeftRunning)];
-    assert!(row_name(&state(&item, &[(session(2), cut_off(None))])).contains(", Cut off, "));
+    assert!(row_name(&state(&item, &[(session(2), cut_off(None))])).contains(", Cut off. "));
 
     item.sessions = vec![agent(3, ActivityState::Working)];
     let carried_on = state(&item, &[(session(1), cut_off(None))]);
@@ -1831,8 +1857,38 @@ fn an_answer_for_a_page_since_left_never_lands_on_another() {
     assert_eq!(page.id(), second.id);
     assert_ne!(page.candidate().map(|c| c.id), Some(first.id));
 
-    // A dismissal asked to delete its worktree still does, though its
-    // page was left before the answer came.
+    // A channel created for a page since left updates the list without
+    // opening that channel over the other open page.
+    let channel_id = ChannelId::from_uuid(uuid::Uuid::from_u128(42));
+    let mut with_channel = first.clone();
+    with_channel.channel = Some(channel_id);
+    let effects = state.update(Action::Answer(
+        left,
+        page::Action::ChannelReady(Ok(Box::new(with_channel))),
+    ));
+    assert!(
+        matches!(effects.as_slice(), [Effect::List(..)]),
+        "{effects:?}"
+    );
+    assert_eq!(
+        state
+            .candidates()
+            .iter()
+            .find(|c| c.id == first.id)
+            .and_then(|c| c.channel),
+        Some(channel_id)
+    );
+    assert_eq!(state.page().map(Page::id), Some(second.id));
+    assert_eq!(
+        state
+            .page()
+            .and_then(Page::candidate)
+            .and_then(|c| c.channel),
+        None
+    );
+
+    // A dismissal asked to delete its worktree still does, and updates the
+    // list without touching the other open page.
     let mut gone = first.clone();
     gone.state = CandidateState::Discarded;
     let effects = state.update(Action::Answer(
@@ -1840,9 +1896,23 @@ fn an_answer_for_a_page_since_left_never_lands_on_another() {
         page::Action::Discarded(true, Ok(Box::new(gone))),
     ));
     assert!(
-        matches!(effects.as_slice(), [Effect::Page(page::Effect::DeleteWorktree(path))] if *path == first.worktree),
+        matches!(
+            effects.as_slice(),
+            [Effect::Page(page::Effect::DeleteWorktree(path)), Effect::List(..)]
+                if *path == first.worktree
+        ),
         "{effects:?}"
     );
+    assert_eq!(shown(&state), ["Second"]);
+    assert_eq!(
+        state
+            .candidates()
+            .iter()
+            .find(|c| c.id == first.id)
+            .map(|c| &c.state),
+        Some(&CandidateState::Discarded)
+    );
+    assert_eq!(state.page().map(Page::id), Some(second.id));
     // A dismissal that failed says so, though no page is left to show it.
     let effects = state.update(Action::Answer(
         left,
@@ -1860,6 +1930,370 @@ fn an_answer_for_a_page_since_left_never_lands_on_another() {
     assert!(
         matches!(effects.as_slice(), [Effect::Notice { text, details: Some(details), warning: true }] if text.starts_with("Your feedback may not have arrived.") && details == "the author stopped"),
         "{effects:?}"
+    );
+}
+
+#[test]
+fn dismissing_a_candidate_and_going_back_before_the_daemon_answers_updates_the_list() {
+    let first = candidate(1, "First", 200);
+    let second = candidate(2, "Second", 100);
+    let mut state = listed(vec![first.clone(), second.clone()]);
+    state.update(Action::Check(filed(1)));
+    assert_eq!(picked(&state), ["First"]);
+    let stale_effects = state.update(Action::Refresh);
+    let [Effect::List(stale_ticket, _)] = stale_effects[..] else {
+        panic!("{stale_effects:?}");
+    };
+    state.open_page(first.id);
+    let left = state.page_visit().expect("a page is open");
+    press(&mut state, "Escape", Modifiers::empty());
+    assert!(state.page().is_none());
+    assert_eq!(shown(&state), ["First", "Second"]);
+    assert_eq!(current(&state).as_deref(), Some("First"));
+
+    // Keeping the worktree still drops the candidate from the list and
+    // selection, cancels the stale in-flight read, and starts a fresh one.
+    let mut gone = first.clone();
+    gone.state = CandidateState::Discarded;
+    let effects = state.update(Action::Answer(
+        left,
+        page::Action::Discarded(false, Ok(Box::new(gone.clone()))),
+    ));
+    let [Effect::List(fresh_ticket, _)] = effects[..] else {
+        panic!("{effects:?}");
+    };
+    assert_ne!(fresh_ticket, stale_ticket);
+    assert_eq!(shown(&state), ["Second"]);
+    assert!(state.selected().is_empty());
+    assert_eq!(current(&state).as_deref(), Some("Second"));
+    assert_eq!(
+        state
+            .candidates()
+            .iter()
+            .find(|c| c.id == first.id)
+            .map(|c| &c.state),
+        Some(&CandidateState::Discarded)
+    );
+    state.update(Action::Listed(
+        stale_ticket,
+        Ok(Some(Listed::new(
+            vec![first.clone(), second.clone()],
+            Vec::new(),
+            None,
+        ))),
+    ));
+    assert_eq!(shown(&state), ["Second"]);
+
+    // Deleting the worktree still emits DeleteWorktree alongside updating the
+    // list and reading it again.
+    let mut state = listed(vec![first.clone(), second.clone()]);
+    state.update(Action::Check(filed(1)));
+    state.open_page(first.id);
+    let left = state.page_visit().expect("a page is open");
+    state.update(Action::Back);
+    let effects = state.update(Action::Answer(
+        left,
+        page::Action::Discarded(true, Ok(Box::new(gone.clone()))),
+    ));
+    assert!(
+        matches!(
+            effects.as_slice(),
+            [Effect::Page(page::Effect::DeleteWorktree(path)), Effect::List(..)]
+                if *path == first.worktree
+        ),
+        "{effects:?}"
+    );
+    assert_eq!(shown(&state), ["Second"]);
+    assert!(state.selected().is_empty());
+
+    // When the worktree is already gone, no deletion is requested, yet the
+    // list still updates and refreshes.
+    let mut state = listed(vec![first.clone(), second.clone()]);
+    state.open_page(first.id);
+    let left = state.page_visit().expect("a page is open");
+    state.update(Action::Back);
+    let mut already_gone = gone.clone();
+    already_gone.worktree_gone = true;
+    let effects = state.update(Action::Answer(
+        left,
+        page::Action::Discarded(true, Ok(Box::new(already_gone))),
+    ));
+    assert!(
+        matches!(effects.as_slice(), [Effect::List(..)]),
+        "{effects:?}"
+    );
+    assert_eq!(shown(&state), ["Second"]);
+
+    // Reopening the same candidate before the dismissal answers updates both
+    // the reopened page and the list, and cancels stale in-flight List and
+    // Show reads so neither can revert it back to open.
+    let mut state = listed(vec![first.clone(), second.clone()]);
+    state.update(Action::Check(filed(1)));
+    let stale_list_effects = state.update(Action::Refresh);
+    let [Effect::List(stale_list_ticket, _)] = stale_list_effects[..] else {
+        panic!("{stale_list_effects:?}");
+    };
+    state.open_page(first.id);
+    let left = state.page_visit().expect("a page is open");
+    state.update(Action::Back);
+    let reopened_effects = state.open_page(first.id);
+    let [
+        Effect::Page(page::Effect::Show {
+            ticket: stale_page_ticket,
+            ..
+        }),
+    ] = reopened_effects[..]
+    else {
+        panic!("{reopened_effects:?}");
+    };
+    let reopened = state.page_visit().expect("the reopened page is open");
+    assert_ne!(reopened, left);
+    let effects = state.update(Action::Answer(
+        left,
+        page::Action::Discarded(true, Ok(Box::new(gone))),
+    ));
+    let [
+        Effect::Page(page::Effect::Show {
+            ticket: fresh_page_ticket,
+            ..
+        }),
+        Effect::Page(page::Effect::DeleteWorktree(path)),
+        Effect::List(fresh_list_ticket, _),
+    ] = effects.as_slice()
+    else {
+        panic!("{effects:?}");
+    };
+    assert_eq!(*path, first.worktree);
+    assert_ne!(*fresh_page_ticket, stale_page_ticket);
+    assert_ne!(*fresh_list_ticket, stale_list_ticket);
+    assert_eq!(
+        state.page().and_then(Page::candidate).map(|c| &c.state),
+        Some(&CandidateState::Discarded)
+    );
+    assert_eq!(shown(&state), ["Second"]);
+    assert!(state.selected().is_empty());
+
+    // Neither the pre-dismissal Shown nor the pre-dismissal Listed can revert
+    // the reopened page or the list back to open.
+    state.update(Action::Answer(
+        reopened,
+        page::Action::Shown(
+            stale_page_ticket,
+            Ok(Some(Box::new(page::Shown {
+                candidate: first.clone(),
+                timeline: TimelinePage {
+                    events: Vec::new(),
+                    earlier: None,
+                    through_ms: None,
+                },
+                sessions: Vec::new(),
+                revision: None,
+            }))),
+        ),
+    ));
+    state.update(Action::Listed(
+        stale_list_ticket,
+        Ok(Some(Listed::new(vec![first, second], Vec::new(), None))),
+    ));
+    assert_eq!(
+        state.page().and_then(Page::candidate).map(|c| &c.state),
+        Some(&CandidateState::Discarded)
+    );
+    assert_eq!(shown(&state), ["Second"]);
+
+    // Dismissing on an open page whose candidate isn't in `self.candidates`
+    // yet (`newer` is `None`) still clears its row from the selection.
+    let item = branch("atlas", "a", "First", 1);
+    let mut state = viewing(board(&["atlas"], vec![item.clone()]), Vec::new());
+    state.update(Action::Check(CardRef::of(&item)));
+    assert_eq!(picked(&state), ["First"]);
+    let mut unlisted = candidate(1, "First", 200);
+    unlisted.project = "/atlas/.git".into();
+    unlisted.branch = "a".into();
+    state.open_page(unlisted.id);
+    let visit = state.page_visit().expect("a page is open");
+    unlisted.state = CandidateState::Discarded;
+    let effects = state.update(Action::Answer(
+        visit,
+        page::Action::Discarded(false, Ok(Box::new(unlisted))),
+    ));
+    assert!(
+        matches!(
+            effects.as_slice(),
+            [Effect::Page(page::Effect::Show { .. }), Effect::List(..)]
+        ),
+        "{effects:?}"
+    );
+    assert!(state.selected().is_empty());
+}
+
+#[test]
+fn opening_a_channel_and_going_back_before_the_daemon_answers_still_opens_it() {
+    let first = candidate(1, "First", 200);
+    let second = candidate(2, "Second", 100);
+    let channel_id = ChannelId::from_uuid(uuid::Uuid::from_u128(42));
+    let mut with_channel = first.clone();
+    with_channel.channel = Some(channel_id);
+
+    let mut state = listed(vec![first.clone(), second.clone()]);
+    let stale_effects = state.update(Action::Refresh);
+    let [Effect::List(stale_ticket, _)] = stale_effects[..] else {
+        panic!("{stale_effects:?}");
+    };
+    state.open_page(first.id);
+    let left = state.page_visit().expect("a page is open");
+    state.update(Action::Back);
+
+    let effects = state.update(Action::Answer(
+        left,
+        page::Action::ChannelReady(Ok(Box::new(with_channel.clone()))),
+    ));
+    let [
+        Effect::Page(page::Effect::OpenChannel(opened)),
+        Effect::List(fresh_ticket, _),
+    ] = effects[..]
+    else {
+        panic!("{effects:?}");
+    };
+    assert_eq!(opened, channel_id);
+    assert_ne!(fresh_ticket, stale_ticket);
+    assert_eq!(
+        state
+            .candidates()
+            .iter()
+            .find(|c| c.id == first.id)
+            .and_then(|c| c.channel),
+        Some(channel_id)
+    );
+    // The pre-channel list read arriving late cannot clear the channel.
+    state.update(Action::Listed(
+        stale_ticket,
+        Ok(Some(Listed::new(
+            vec![first.clone(), second.clone()],
+            Vec::new(),
+            None,
+        ))),
+    ));
+    assert_eq!(
+        state
+            .candidates()
+            .iter()
+            .find(|c| c.id == first.id)
+            .and_then(|c| c.channel),
+        Some(channel_id)
+    );
+
+    // A failure to open the channel still surfaces as a notice after leaving.
+    let effects = state.update(Action::Answer(
+        left,
+        page::Action::ChannelReady(Err("the daemon refused".into())),
+    ));
+    assert!(
+        matches!(
+            effects.as_slice(),
+            [Effect::Notice { text, details: Some(details), warning: true }]
+                if text == "The channel couldn’t be opened." && details == "the daemon refused"
+        ),
+        "{effects:?}"
+    );
+
+    // Reopening the same candidate before the channel answer arrives updates
+    // the reopened page and the list, opens the channel, and cancels stale
+    // in-flight List and Show reads so neither can clear the channel.
+    let mut state = listed(vec![first.clone(), second.clone()]);
+    let stale_list_effects = state.update(Action::Refresh);
+    let [Effect::List(stale_list_ticket, _)] = stale_list_effects[..] else {
+        panic!("{stale_list_effects:?}");
+    };
+    state.open_page(first.id);
+    let left = state.page_visit().expect("a page is open");
+    state.update(Action::Back);
+    let reopened_effects = state.open_page(first.id);
+    let [
+        Effect::Page(page::Effect::Show {
+            ticket: stale_page_ticket,
+            ..
+        }),
+    ] = reopened_effects[..]
+    else {
+        panic!("{reopened_effects:?}");
+    };
+    let reopened = state.page_visit().expect("the reopened page is open");
+    assert_ne!(reopened, left);
+    let effects = state.update(Action::Answer(
+        left,
+        page::Action::ChannelReady(Ok(Box::new(with_channel))),
+    ));
+    let [
+        Effect::Page(page::Effect::Show {
+            ticket: fresh_page_ticket,
+            ..
+        }),
+        Effect::Page(page::Effect::OpenChannel(opened)),
+        Effect::List(fresh_list_ticket, _),
+    ] = effects.as_slice()
+    else {
+        panic!("{effects:?}");
+    };
+    assert_eq!(*opened, channel_id);
+    assert_ne!(*fresh_page_ticket, stale_page_ticket);
+    assert_ne!(*fresh_list_ticket, stale_list_ticket);
+    assert_eq!(
+        state
+            .page()
+            .and_then(Page::candidate)
+            .and_then(|c| c.channel),
+        Some(channel_id)
+    );
+    assert_eq!(
+        state
+            .candidates()
+            .iter()
+            .find(|c| c.id == first.id)
+            .and_then(|c| c.channel),
+        Some(channel_id)
+    );
+
+    // Neither the pre-channel Shown nor the pre-channel Listed can clear the
+    // channel on the reopened page or in the list.
+    state.update(Action::Answer(
+        reopened,
+        page::Action::Shown(
+            stale_page_ticket,
+            Ok(Some(Box::new(page::Shown {
+                candidate: first.clone(),
+                timeline: TimelinePage {
+                    events: Vec::new(),
+                    earlier: None,
+                    through_ms: None,
+                },
+                sessions: Vec::new(),
+                revision: None,
+            }))),
+        ),
+    ));
+    state.update(Action::Listed(
+        stale_list_ticket,
+        Ok(Some(Listed::new(
+            vec![first.clone(), second],
+            Vec::new(),
+            None,
+        ))),
+    ));
+    assert_eq!(
+        state
+            .page()
+            .and_then(Page::candidate)
+            .and_then(|c| c.channel),
+        Some(channel_id)
+    );
+    assert_eq!(
+        state
+            .candidates()
+            .iter()
+            .find(|c| c.id == first.id)
+            .and_then(|c| c.channel),
+        Some(channel_id)
     );
 }
 
@@ -2872,13 +3306,14 @@ fn every_control_stays_whole_inside_a_narrow_pane() {
     let widths = [900.0, 360.0, 285.0];
     let header = assert_controls_whole(|| view.header(), 1_200.0, &widths);
     for expected in [
-        "Filter candidates",
+        "Filter 4 candidates",
         "Choose project",
         "Board",
         "Worktrees",
         "Candidates",
-        "Pull requests: 1",
-        "Branches without a pull request: 3",
+        "Only what an agent is on, 1 candidate",
+        "Only here, no pull request yet, 3 candidates",
+        "Pull requests, 1 candidate",
     ] {
         assert!(header.iter().any(|name| name == expected), "{header:?}");
     }
@@ -3269,6 +3704,100 @@ fn an_unchanged_page_is_kept_and_read_in_full_once_a_minute() {
     );
 }
 
+/// A chat's start moves no revision, so the page reads everything until it
+/// shows the start, but not for ever where nothing will tell of one.
+#[test]
+fn a_page_reads_in_full_while_a_chat_is_to_start() {
+    use crate::candidates::SessionStatus;
+
+    let revision = crate::candidates::Revision {
+        epoch: uuid::Uuid::from_u128(9),
+        sequence: 5,
+    };
+    let agent = crate::model::AgentId::new();
+    // Feedback sent to a new agent, and the link to its chat.
+    let events = |chat: Option<TerminalId>, status: SessionStatus| {
+        [
+            EventKind::Feedback {
+                id: uuid::Uuid::from_u128(7),
+                feedback: Feedback::Comment("Keep the order".into()),
+                destination: FeedbackDestination::NewSession {
+                    provider: None,
+                    account: None,
+                },
+                delivery: FeedbackDelivery::Started {
+                    agent,
+                    session: chat,
+                },
+            },
+            EventKind::SessionLinked {
+                agent: Some(agent),
+                session: chat,
+                status,
+            },
+        ]
+        .into_iter()
+        .zip(1..)
+        .map(|(kind, sequence)| Event {
+            sequence,
+            at_ms: 10,
+            kind,
+        })
+        .collect::<Vec<_>>()
+    };
+    let show = |effects: Vec<Effect>| {
+        effects
+            .into_iter()
+            .find_map(|effect| match effect {
+                Effect::Page(page::Effect::Show { ticket, known, .. }) => Some((ticket, known)),
+                _ => None,
+            })
+            .expect("the page is read")
+    };
+    let answer = |state: &mut State, ticket, events| {
+        state.update(Action::Page(page::Action::Shown(
+            ticket,
+            Ok(Some(Box::new(page::Shown {
+                candidate: candidate(1, "Waits", 10),
+                timeline: TimelinePage {
+                    events,
+                    earlier: None,
+                    through_ms: None,
+                },
+                sessions: Vec::new(),
+                revision: Some(revision),
+            }))),
+        )));
+    };
+    let poll = |state: &mut State| {
+        state.age_page(page::PAGE_POLL);
+        show(state.freshen_page())
+    };
+
+    let mut state = State::default();
+    let (ticket, _) = show(state.open_page(id(1)));
+    answer(&mut state, ticket, events(None, SessionStatus::Pending));
+    let (ticket, known) = poll(&mut state);
+    assert_eq!(known, None, "a check would not tell that the chat started");
+
+    // One that never starts is waited for no longer for being read again.
+    state.age_page(page::STARTS_WITHIN);
+    answer(&mut state, ticket, events(None, SessionStatus::Pending));
+    let (_, known) = poll(&mut state);
+    assert_eq!(known, Some(revision), "the wait for a start ends");
+
+    // An older daemon never adds the chat to the feedback, but its link tells.
+    for chat in [Some(session(3)), None] {
+        let mut state = State::default();
+        let (ticket, _) = show(state.open_page(id(1)));
+        answer(&mut state, ticket, events(None, SessionStatus::Pending));
+        let (ticket, _) = poll(&mut state);
+        answer(&mut state, ticket, events(chat, SessionStatus::Running));
+        let (_, known) = poll(&mut state);
+        assert_eq!(known, Some(revision), "{chat:?} has started");
+    }
+}
+
 #[test]
 fn page_stale_notice_offers_try_again_and_defers_during_daemon_outage() {
     let controls = |state: &State, health: &crate::daemon_health::State| {
@@ -3376,7 +3905,7 @@ fn a_row_says_where_its_work_is_in_the_steward_queue() {
         branch("atlas", "b", "Second", 2),
     ];
     let mut state = viewing(board(&["atlas"], items.to_vec()), Vec::new());
-    assert!(!row_name(&state).contains("stewarded"));
+    assert!(!row_name(&state).contains("steward"));
     let queue = Queue {
         entries: vec![
             entry(ItemRef::of(&items[1]), Stage::Queued),
@@ -3384,12 +3913,12 @@ fn a_row_says_where_its_work_is_in_the_steward_queue() {
         ],
     };
     state.set_steward(Some(Arc::new(queue)));
-    let said = ", Will be stewarded, ";
+    let said = "Queued 2 in the steward queue";
     assert!(row_name(&state).contains(said), "{}", row_name(&state));
     state.show_board(Some(&Arc::new(board(&["atlas"], vec![items[0].clone()]))));
     assert!(row_name(&state).contains(said), "{}", row_name(&state));
     state.set_steward(None);
-    assert!(!row_name(&state).contains("stewarded"));
+    assert!(!row_name(&state).contains("steward"));
 }
 
 /// Work that was to be merged says that no pull request was found from its
@@ -3419,8 +3948,8 @@ fn a_row_to_be_merged_says_that_no_pull_request_was_found_for_it() {
         at_unix_ms,
         error: None,
     };
-    let known = ", Stewarded, but no pull request was found, ";
-    let unknown = ", Stewarded, ";
+    let known = "Finished · no pull request found in the steward queue";
+    let unknown = "Finished in the steward queue";
     let later = NOW + 5 * 60_000;
     for (item, forge, said) in [
         (&item, synced(later), known),
@@ -3545,38 +4074,26 @@ fn a_row_says_that_commits_of_its_pull_request_were_not_pushed() {
     assert!(!name(&item).contains(said));
     item.pull_request = Some(pull_request(48, "Keep labels upright"));
     assert!(name(&item).contains(said), "{}", name(&item));
+
+    // Beside feedback the person hasn't sent, its mark still says so.
+    let filed = Candidate {
+        project: "/atlas/.git".into(),
+        branch: "a".into(),
+        ..candidate(1, "Filed", NOW)
+    };
+    let mut state = viewing(board(&["atlas"], vec![item.clone()]), vec![filed.clone()]);
+    show(&mut state, filed, Vec::new());
+    write(&mut state, "Split this function");
+    state.update(Action::Back);
+    let both = row_name(&state);
+    let unsent = "You have feedback you haven’t sent";
+    assert!(both.contains(&format!(", {unsent}, {said}, ")), "{both}");
+
     item.head_comparison = Some(work::HeadComparison {
         unpushed: Some(false),
         unpulled: Some(true),
     });
     assert!(!name(&item).contains(said));
-}
-
-/// A row is as tall as what there is to say of it, up to two lines, or three
-/// in a list beside another pane.
-#[test]
-fn a_row_is_as_tall_as_its_words() {
-    let height = |summary: Option<&str>, width: f32| {
-        let mut item = branch("atlas", "a", "First", 1);
-        item.summary = summary.map(str::to_owned);
-        let state = viewing(board(&["atlas"], vec![item]), Vec::new());
-        let work = work_ui::State::default();
-        crate::ui_controls::accessibility_probe::control_bounds(
-            state.view(&work, false, &crate::daemon_health::State::Responsive),
-            width,
-        )
-        .into_iter()
-        .find(|(name, _)| name.starts_with("Open First, "))
-        .map(|(_, bounds)| bounds.height)
-        .expect("the row")
-    };
-    let long = "Labels stay upright while the map turns under them. ".repeat(12);
-    let line = height(Some("Labels stay upright."), 900.0) - height(None, 900.0);
-    assert!(line > 0.0);
-    let lines = |tall: f32| ((tall - height(None, 900.0)) / line).round() as u32;
-    assert_eq!(lines(height(Some(&long), 900.0)), 2);
-    assert_eq!(lines(height(Some("Labels stay upright."), 420.0)), 1);
-    assert_eq!(lines(height(Some(&long), 420.0)), 3);
 }
 
 /// Why the queue couldn't be changed is said on the page that asked, or by

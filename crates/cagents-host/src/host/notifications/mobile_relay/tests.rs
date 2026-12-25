@@ -692,3 +692,66 @@ fn settings_watch_wakes_for_initial_creation_and_atomic_opt_out() {
     changes.recv_timeout(Duration::from_secs(20)).unwrap();
     assert!(!Settings::load(&config).unwrap().enabled);
 }
+
+#[test]
+fn a_new_daemon_alerts_for_what_the_last_one_had_yet_to() {
+    let mut fixture = Fixture::new();
+    let settings = fixture.settings.clone();
+    let covered_path = fixture._root.path().join("phone-relay.json");
+    let now = Instant::now();
+    let never = |_| panic!("unexpected delivery");
+    assert_eq!(load_covered(&covered_path), None);
+    fixture.record(Kind::Waiting); // what there was when alerts were turned on
+    let mut delivery = Delivery::default();
+    delivery
+        .poll(|| now, &mut fixture.journal, &settings, never)
+        .unwrap();
+    let waiting = fixture.record(Kind::Waiting);
+    delivery
+        .poll(|| now, &mut fixture.journal, &settings, never)
+        .unwrap();
+    save_covered(&covered_path, delivery.through);
+
+    // The daemon is killed before the alert goes.
+    let restarted = || Delivery {
+        resume: load_covered(&covered_path),
+        ..Delivery::default()
+    };
+    let mut delivery = restarted();
+    assert!(delivery.resume.is_some());
+    for _ in 0..2 {
+        delivery
+            .poll(|| now, &mut fixture.journal, &settings, never)
+            .unwrap();
+    }
+    let sent = Cell::new(None);
+    delivery
+        .poll(
+            || now + COALESCE,
+            &mut fixture.journal,
+            &settings,
+            |alert| {
+                sent.set(alert.click);
+                Ok(())
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        sent.take(),
+        Some(format!(
+            "cagents://conversation/{}",
+            waiting.event.source_session.unwrap()
+        ))
+    );
+    save_covered(&covered_path, delivery.through);
+
+    // Another start has nothing left to send.
+    let mut delivery = restarted();
+    for at in [now, now, now + COALESCE] {
+        delivery
+            .poll(|| at, &mut fixture.journal, &settings, never)
+            .unwrap();
+    }
+    save_covered(&covered_path, None);
+    assert_eq!(load_covered(&covered_path), None);
+}

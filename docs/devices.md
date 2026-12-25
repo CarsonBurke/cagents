@@ -53,6 +53,23 @@ name keeps its connection: saving the same name with another host or executable
 is refused. The file holds at most 64 devices and 64 KiB, and a save that would
 exceed either is refused. Windows saving at the same time each keep their device.
 
+Once a device has connected, its ID is saved with its profile as `device_id`, and
+also in `device-bindings.json` in the same directory, so that another computer
+answering at the same address is refused. When the two files give a device
+different IDs, as after editing or syncing only one of them, that device is
+refused until they agree. It stays in the list, your other devices work as
+before, and cagents changes neither ID. Give the device the same ID in both
+files, or remove its name from both and connect to it again as a new device.
+
+A mistake in one device's entry costs only that device: a missing or unusable
+`host`, `executable` or `device_id`, or an ID in `device-bindings.json` that
+isn't one or is there twice. The device stays in the list and is refused with
+what is wrong and which file to correct, and `cagents device list` shows the
+same. Saving other devices keeps what you typed. When the mistake can't be put
+down to one device, none can be used until it is corrected: a file that can't be
+read, a name in either file that can't be used, a device without a name, or two
+devices with the same name in `devices.json`. The message says where it is.
+
 A profile can also have a `carrier`, whose `kind` says what the connection runs
 over. Without one, or with `{"kind": "ssh"}`, it is SSH to `host`. SSH is the only
 kind this version connects with: a profile a newer version saved for another kind
@@ -89,15 +106,22 @@ device user's home directory. Hover for cores and load average, memory and swap
 in gigabytes, and disk use of its capacity. A device that isn't reporting shows
 empty rings and a dash. The daemon reads these only while a window is
 watching, every two seconds, and sends a reading only when a shown figure
-changes.
+changes. A window stops watching while its status bar is off, or while the
+desktop reports the window hidden, such as when it is minimized; not every
+desktop reports that. Back in view, it shows its last figures until new ones
+arrive, and only then says whether the disk filled up meanwhile.
 Named windows are scoped to their device; the internal `device-` namespace is reserved.
 
 Settings such as Appearance, Editor, and Keyboard are saved on this computer.
 What the device's own daemon reads is set in cagents on the device, or in its
 [`settings.toml`](configuration.md), and shows **Chosen on DEVICE** here: where
-new worktrees go, trust, when work is stale, deleting finished worktrees,
-crediting cagents, sending problems back, reopening chats and agents, and the
-notice about a merged worktree that still has your files.
+new worktrees go, when work is stale, deleting finished worktrees, crediting
+cagents, sending problems back, reopening chats and agents, and the notice
+about a merged worktree that still has your files.
+**Settings → Projects → Trust** is the exception: it shows and changes which
+projects the device's chats [trust](user-guide.md#trust-a-project-in-chats). If
+the device can't be reached, or runs a cagents too old to be asked, it says so,
+and **Chosen on DEVICE**.
 Under **Settings → Accounts**, provider switches and usage display are also
 local preferences. Provider availability, default accounts, and sign-ins
 belong to the device named in the window. **Open Accounts** shows that device's
@@ -203,13 +227,28 @@ shared connection: it ends 3 minutes after its last session, or once its
 keepalives find the device gone. When a session through it stops answering,
 or does not reach the device within 8 seconds, new sessions start a fresh
 shared connection, and the old one ends by itself. If your SSH configuration
-sets `ControlMaster` or `ControlPath` for the device, as `ssh -G` resolves it,
-these sessions add no control options and use your own multiplexing instead.
+sets `ControlPath` for the device, as `ssh -G` resolves it, and your own shared
+connection is open there, new sessions go through that instead. They never
+start it, since closing a window would then end your own SSH sessions over it;
+while it is closed they use cagents' shared connection.
 The shared connection carries as many sessions as the device's sshd allows
 (`MaxSessions`, 10 by default); each window holds one or two and each command
 one while it runs. A session beyond that limit is refused by the connection
 and SSH connects it on its own, as before; raise `MaxSessions` on the device
 to share more.
+
+A session outlasts an update of the device. Its background service is replaced
+behind it, and what the window opens next reaches the new one. The device's end
+of the session then becomes the installed cagents too, with its connections
+open. It stays the version it was while the installed one can't take a session
+over, as 0.2.19 and older can't, and works with either. Such an older end starts
+no background service: where none runs, it has the window connect again, which
+starts the installed one.
+
+This covers the connection to the device itself. With `ProxyJump`, SSH
+connects to the jump host in a process of its own, by your configuration for
+that host, and cagents' options don't reach it: with `ControlMaster auto`
+there, that connection can still become your shared one to the jump host.
 
 When a dial finds a device unreachable over the network (the connection timed
 out or was refused, no route, or a name that does not resolve), every window
@@ -237,7 +276,8 @@ command exits, and one left behind by a crash ends a minute after its last
 stream. Each transport carries eight streams, below sshd's default
 `MaxSessions` of 10; a lower server limit still works, with the refused streams
 connecting separately. Where SSH cannot share a connection, each stream
-connects separately under your own configuration, as before.
+connects separately under your own configuration, and again never starts your
+shared connection.
 
 Closing the window doesn't stop the device's terminals and agents, but the
 device itself may. A Linux computer stops an account's programs, the background
@@ -374,6 +414,20 @@ interrupted and resumed after the update. Add `--wait-for-idle` to let them
 finish first. `--check` reports what would happen
 without changing the device.
 
+An update started from a window can be cancelled while it checks, sends and
+unpacks. The device keeps running its old version, and the temporary folder is
+removed, or named when it can't be. A new version that was already unpacked
+stays beside the old one, so the next update needn't send it. Closing the
+window cancels too. Once the device takes over, or a first install starts to
+unpack, the update can't be cancelled.
+
+From the handover on, the device installs the update by itself. If the
+connection is lost then, cagents looks for the device for up to two minutes and
+says how the update ended. When it can't be reached, or is already being updated,
+the window offers **Check again**, which only looks and starts nothing. A device
+that can be reached but whose cagents is too old to say offers **Try again**. It
+refuses a second update while one is running.
+
 A device this computer can already use is updated too when it runs an older
 release; a different build of the same release stays as it is. Its window
 offers that update above the workspace, and works without it. If the device runs a newer protocol,
@@ -417,8 +471,12 @@ Choose a device from the bottom-right device menu to switch the current window.
 The replacement connects successfully before the current client closes; daemon
 jobs continue. Save or discard editor changes and automation drafts before
 switching. If you have unsaved work when the connection finishes, the device
-opens in a separate window. Save your work and select **Finish switching** in
-the original window, or choose **Keep both windows**. Each device row also has
+opens in a separate window, which says that the original one is still open and
+why, with **Show it** to go there. Save your work and select **Finish switching**
+in the original window, or choose **Keep both windows**. If changes to the sidebar, such
+as a channel's new name, haven't reached the device you leave, cagents names them and
+asks before it connects: **Switch anyway** loses them, and **Don't switch yet** keeps
+the window, which goes on sending them. Each device row also has
 an open-in-a-new-window button for opening a device alongside your current window.
 
 Choosing a device for a new chat keeps both windows open. Choosing again from
@@ -446,8 +504,8 @@ available here until it is saved or discarded.
 ## Agents on a device
 
 An agent running in cagents on this computer can start and drive agents on a
-saved device, once you allow it. Link the device and allow agents from a system
-terminal outside cagents:
+saved device, once you allow it. Link the device and allow agents yourself, from
+a system terminal outside cagents or, on Linux, a shell you opened in cagents:
 
 ```console
 cagents device link build-host --allow-agents
@@ -464,7 +522,31 @@ cagents agent close build-host:AGENT
 
 `build-host:AGENT` is short for `--device build-host` with `AGENT`, wherever
 `send`, `ask`, `transcript`, `compact`, `resume` or `agent` takes a session, agent
-or run. Without either, it is looked up on this computer only.
+or run. Without either, it is looked up on this computer only. If nothing here has
+that name or ID, the refusal gives the handle to use for each linked device that
+lists it, and a device is never chosen for you.
+
+Allowing agents on a device also gives this computer the list of its sessions:
+`cagents ls --all` shows them beside the ones here, each with its device and a
+handle such as `build-host:7c0fba49` that those commands take. The device
+decides what the list says: each session's ID, provider, state, title, project
+name, whether it is a terminal, and whether it is a person's, one of this
+computer's agents or somebody else's, but not where it works or whose agent
+another computer's is. A title can quote a chat's first prompt. The list leaves
+out the agents of automations that answer permission prompts, whose titles
+quote other sessions' requests. A plain shell on the device is listed by its
+full ID alone, as `cagents --device build-host terminal snapshot ID` takes it.
+
+Your own commands need no link. With `--device`, a command acts on the device
+as you when you run it in a system terminal outside cagents, or type it in an
+interactive shell you opened in cagents with no agent CLI between, as [on this
+computer](agent-execution.md). This computer's daemon decides that from the
+command's process tree, on Linux only. An agent's command, one from a process
+that left the shell's process tree, one the daemon can't confirm, and every
+command typed in cagents on macOS count as a session's, and need a link that
+allows agents. `send`, `ask`, `reply` and `inbox` are always the session's in a
+cagents terminal, since mail comes back to it, and stopping or restarting a
+daemon still takes a system terminal.
 
 On the device, the session has a session's scope: it may start, message, wait
 for and close its own agents and terminals there, and message other sessions.
@@ -485,12 +567,31 @@ there as you. An agent it starts on the device is a session of that device, so
 it may use the device's own links to further devices if a person there allowed
 them.
 
+A prompt it gives one of those agents later, with `agent send`, reaches the
+agent and its chat as that session's message, `sent from` this computer, never
+as something you wrote. The device calls this computer what the link does, and
+**another computer** once it has forgotten the link. A chat still run by a
+background process from an earlier version of cagents, which could not show
+that, does not get the prompt: the run fails and says so. `cagents send` still
+reaches it, and `agent send` does once the chat has been reopened. A device
+whose own cagents is from an earlier version would show the prompt as yours,
+so `agent send` from a session here is refused before anything is sent, until
+you update it with `cagents device update`. What you send yourself from a
+terminal outside cagents still goes. A shell you open inside cagents counts as
+its session here: the same refusal applies, and an updated device shows what
+you send from it as that session's message.
+
+A session here can start an agent on the device with a saved command, but can't
+run one on an agent that already exists there: a command's prompt doesn't say
+who sent it. `agent send` gives that agent a prompt instead.
+
 Mail comes back on its own. The replies a session gets from the device's
 agents and sessions, and the `send parent` messages its agents there send it,
 arrive in the session here as soon as they are sent, as messages from this
 computer's own sessions do: in a chat as its next prompt, or in a
 terminal through its hook or `cagents inbox`. A chat sees each marked
-`sent from build-host`. The session answers with `cagents reply`, as it would
+`sent from build-host`, and `cagents inbox` names the device before the
+sender's title. The session answers with `cagents reply`, as it would
 anything else, and its reply goes to the device at once. `cagents reply
 --wait` waits for the answer as it does between sessions here, and an agent on
 the device can wait for this session's answer while this computer is
@@ -507,16 +608,32 @@ device stays out of reach, and at once when you link or allow it again. Denying 
 the connection; a computer the device forgets can no longer collect its mail
 there.
 
+The list of the device's sessions comes down the same connection as it changes,
+at most every two seconds, and only a connection the link's key proved is given
+it. This computer's daemon keeps it in memory, never on disk, and drops it as
+soon as agents are denied, the device is linked again or unlinked, or the
+connection fails; `ls --all` then says which device it could not list. A device
+that hangs or loses its network without closing the connection can stay listed
+as it last was for two to three minutes, until the connection times out. The
+daemon cuts and strips the titles and names it receives, whatever the device
+sent, and names the device as its link does. It gives the list to this
+computer's own sessions and people. A computer linked to this one can't ask for
+it, but an agent its sessions start here is a session of this computer and can,
+as it can use the links here. A device whose cagents predates the list still
+relays mail, and the listing says to update it.
+
 | Command | What it does |
 | --- | --- |
 | `cagents device list` | Saved devices, whether each is linked, whether agents here may use it, and each mail relay's link state (`connected`, `connecting`, `backing off (<reason>)`, or `waiting for update`). |
-| `cagents device link NAME [--allow-agents]` | Links a saved device. Linking again replaces its key; the agents sessions here started on the device stay theirs. |
-| `cagents device allow-agents NAME` | Lets sessions on this computer use a linked device. |
+| `cagents device link NAME [--allow-agents]` | Links a saved device; with `--allow-agents`, also does what `allow-agents` does. Linking again replaces its key; the agents sessions here started on the device stay theirs. |
+| `cagents device allow-agents NAME` | Lets sessions on this computer use a linked device and list the sessions running there, whose titles can quote a first prompt. |
 | `cagents device deny-agents NAME` | Stops them. Agents they already started there keep running. |
 | `cagents device unlink NAME` | Forgets the link here and on the device. |
 
-Only a person may link, allow, deny or unlink: the CLI refuses these commands
-in a cagents session, so an agent cannot grant itself a device through cagents.
+Only a person may link, allow, deny or unlink: in cagents, the CLI takes these
+commands only from a shell where [your own commands](#agents-on-a-device) act as
+you, and refuses them from anything else there, so an agent cannot grant itself
+a device through cagents.
 Like every session scope, this is cagents' own interface, not an
 operating-system sandbox: an agent with a shell and your SSH keys can already
 act as you on the device. A session that tries a device it may not use is told

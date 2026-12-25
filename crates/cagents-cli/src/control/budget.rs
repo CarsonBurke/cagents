@@ -107,8 +107,24 @@ pub(super) fn fitted_table<const N: usize>(
     width: usize,
     empty: &str,
 ) -> String {
-    use unicode_width::UnicodeWidthStr;
     let kept = super::format::columns_in_use(&rows);
+    fitted_table_of(headers, rows, kept, fit, width, empty)
+}
+
+/// Like [`fitted_table`], keeping only the columns `kept` marks so several
+/// tables in one listing share the same columns.
+pub(super) fn fitted_table_of<const N: usize>(
+    headers: [&str; N],
+    rows: Vec<[String; N]>,
+    kept: [bool; N],
+    fit: Fit<'_>,
+    width: usize,
+    empty: &str,
+) -> String {
+    use unicode_width::UnicodeWidthStr;
+    if rows.is_empty() {
+        return empty.into();
+    }
     let mut rows: Vec<[String; N]> = rows
         .into_iter()
         .map(|row| row.map(|cell| super::format::plain(&cell)))
@@ -132,8 +148,13 @@ pub(super) fn fitted_table<const N: usize>(
         .copied()
         .filter(|&index| index != fit.flex && kept[index])
         .collect();
-    let excess =
-        (others(&rows) + MIN_FLEX_WIDTH.min(column(&rows, fit.flex))).saturating_sub(width);
+    let flex_min = if kept[fit.flex] {
+        MIN_FLEX_WIDTH.min(column(&rows, fit.flex))
+    } else {
+        0
+    };
+    let excess = (others(&rows).saturating_sub(if kept[fit.flex] { 0 } else { 2 }) + flex_min)
+        .saturating_sub(width);
     if excess > 0 && !paths.is_empty() {
         // The widest a path may be so the paths give up `excess` columns
         // between them, the widest giving way first.
@@ -156,9 +177,11 @@ pub(super) fn fitted_table<const N: usize>(
             }
         }
     }
-    let room = width.saturating_sub(others(&rows)).max(MIN_FLEX_WIDTH);
-    for row in &mut rows {
-        row[fit.flex] = super::format::clip(&row[fit.flex], room);
+    if kept[fit.flex] {
+        let room = width.saturating_sub(others(&rows)).max(MIN_FLEX_WIDTH);
+        for row in &mut rows {
+            row[fit.flex] = super::format::clip(&row[fit.flex], room);
+        }
     }
     super::format::table_of(headers, rows, kept, empty)
 }

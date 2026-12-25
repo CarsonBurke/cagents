@@ -12,6 +12,7 @@
 //! and the value even where it repeats the listing's.
 use serde::Serialize;
 use serde_json::{Map, Value};
+use std::collections::HashSet;
 
 /// How much a row states.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -129,18 +130,29 @@ pub(super) fn seconds(milliseconds: u64) -> u64 {
     milliseconds / 1000
 }
 
-/// Complete `rows` with only the `fields` named, each stated: a field a
+fn unique_fields(fields: &[String]) -> Vec<&str> {
+    let mut seen = HashSet::with_capacity(fields.len());
+    fields
+        .iter()
+        .map(String::as_str)
+        .filter(|field| seen.insert(*field))
+        .collect()
+}
+
+/// Complete `rows` with only the `fields` named, each stated once: a field a
 /// row's kind does not carry reads `null`.
 pub(super) fn select(rows: Vec<Value>, fields: &[String]) -> Vec<Value> {
+    let unique = unique_fields(fields);
     rows.into_iter()
         .map(|row| {
             let Value::Object(mut row) = row else {
                 return row;
             };
             Value::Object(
-                fields
+                unique
                     .iter()
-                    .map(|field| (field.clone(), row.remove(field).unwrap_or(Value::Null)))
+                    .copied()
+                    .map(|field| (field.to_owned(), row.remove(field).unwrap_or(Value::Null)))
                     .collect(),
             )
         })
@@ -218,5 +230,70 @@ mod tests {
                 json!({"state": null, "id": "b"})
             ]
         );
+    }
+
+    #[test]
+    fn duplicate_selected_fields_keep_their_values() {
+        let rows = vec![
+            json!({
+                "id": "a",
+                "state": "idle",
+                "pinned": false,
+                "count": 0,
+                "title": null,
+                "extra": "ignored",
+            }),
+            json!({"id": "b", "title": "y"}),
+        ];
+        assert_eq!(
+            select(rows.clone(), &["id".into(), "id".into()]),
+            vec![json!({"id": "a"}), json!({"id": "b"})]
+        );
+        assert_eq!(
+            select(
+                rows,
+                &[
+                    "id".into(),
+                    "state".into(),
+                    "id".into(),
+                    "pinned".into(),
+                    "pinned".into(),
+                    "count".into(),
+                    "count".into(),
+                    "title".into(),
+                    "title".into(),
+                    "missing".into(),
+                    "missing".into(),
+                ],
+            ),
+            vec![
+                json!({
+                    "id": "a",
+                    "state": "idle",
+                    "pinned": false,
+                    "count": 0,
+                    "title": null,
+                    "missing": null,
+                }),
+                json!({
+                    "id": "b",
+                    "state": null,
+                    "pinned": null,
+                    "count": null,
+                    "title": "y",
+                    "missing": null,
+                }),
+            ]
+        );
+    }
+
+    #[test]
+    fn unique_fields_keeps_first_seen_order() {
+        let fields: Vec<String> = ["state", "id", "state", "title", "id"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(unique_fields(&fields), ["state", "id", "title"]);
+        assert!(unique_fields(&[]).is_empty());
     }
 }
