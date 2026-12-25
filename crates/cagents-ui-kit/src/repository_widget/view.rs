@@ -2230,7 +2230,7 @@ fn disk_notice<'a>(
                 } else {
                     "Recovered unsaved edits"
                 },
-                "The editor closed before these edits were saved, and the file has changed since. Compare shows how they differ. Keep mine replaces the newer file; Reload takes it, and you can undo that.",
+                "The editor closed before these edits were safely saved, and the file on disk is another version. Compare shows how they differ. Keep mine replaces the file on disk; Reload takes it, and you can undo that.",
             ),
             (DiskVersionOrigin::Undone, true) => (
                 "Older than the file on disk",

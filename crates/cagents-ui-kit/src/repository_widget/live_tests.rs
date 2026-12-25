@@ -968,6 +968,11 @@ async fn text_of_an_unconfirmed_save_is_kept() {
         let expected = if confirmed { "text" } else { "mine" };
         assert_eq!(runtime.editor_text().as_deref(), Some(expected));
         assert_eq!(runtime.has_save_conflict(), !confirmed);
+        // The file is the older one here, so nothing calls it newer.
+        assert_eq!(
+            runtime.newer_on_disk(),
+            (!confirmed).then_some(OTHER_ON_DISK)
+        );
 
         // The save lasted after all.
         write("mine", -60);
