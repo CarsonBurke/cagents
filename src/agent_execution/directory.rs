@@ -303,7 +303,9 @@ impl Shown {
                 ActivityState::LeftRunning | ActivityState::Scheduled
             );
         match known {
-            Standing::Limited => Some(Self::Limited),
+            // What it asks comes first: the person can act on that now, and it
+            // waits for them with usage or without.
+            Standing::Limited if !reported.waits_on_user() => Some(Self::Limited),
             Standing::Failed(failure) if turn_over => Some(Self::Failed(failure)),
             Standing::Starting if nothing_reported => Some(Self::Starting),
             Standing::Stopping if reported == ActivityState::Working => Some(Self::Stopping),
@@ -319,13 +321,14 @@ impl Shown {
 }
 
 impl Member {
-    /// What the session is doing, as a listing names it: a usage limit or an
-    /// exit outranks the activity the provider last reported, and so does
+    /// What the session is doing, as a listing names it: what it waits for the
+    /// person to do comes first, as everywhere, and then a usage limit or an
+    /// exit outranks the activity the provider last reported, as does
     /// whatever else the daemon knows that makes that activity untrue. One
     /// that exited is named by what stopped it, where the daemon knows. A live
     /// terminal with no observed agent has none to name.
     pub fn shown(&self) -> Option<Shown> {
-        if self.limit.is_some() {
+        if self.limit.is_some() && (self.exited || !self.waits_on_user()) {
             Some(Shown::Limited)
         } else if self.exited {
             Some(match self.standing {

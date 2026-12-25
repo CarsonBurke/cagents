@@ -798,6 +798,7 @@ fn lineage_context_keeps_the_frozen_entry_wire_layout_and_reports_cli_json() {
 #[test]
 fn listing_json_states_each_fact_once() {
     let mut first = live(entry());
+    first.session.state = ActivityState::Idle;
     first.account = Some(account(0.74, false));
     first.limit = Some(UsageLimit {
         summary: "Claude weekly limit reached".into(),
@@ -933,6 +934,7 @@ fn account(remaining: f32, stale: bool) -> SessionAccount {
 #[test]
 fn a_limited_session_reads_limited_with_its_reset_and_account() {
     let mut member = live(entry());
+    member.session.state = ActivityState::Idle;
     member.failure = Some("Claude weekly limit reached · resets 3pm".into());
     member.limit = Some(UsageLimit {
         summary: "Claude weekly limit reached".into(),
@@ -973,6 +975,14 @@ fn a_limited_session_reads_limited_with_its_reset_and_account() {
     assert_eq!(value["account"]["id"], "claude/system");
     assert_eq!(value["account"]["remaining"][0]["remaining_fraction"], 0.0);
     assert_eq!(value["id"], json!(member.session.id));
+
+    // What the person can act on comes first, with the limit beside it.
+    member.session.state = ActivityState::Waiting;
+    assert_eq!(session_json(&member, 0)["state"], "Waiting");
+    let human = list_wide(std::iter::once(Row::from(&member)), 3600 * 1000);
+    let row = human.lines().nth(1).unwrap();
+    assert!(row.contains(" waiting  work "), "{row}");
+    assert!(row.contains("stopped, resets in 2 hr"), "{row}");
 
     // Without a dated reading, the provider's own words date the reset.
     member.limit.as_mut().unwrap().resets_at = None;

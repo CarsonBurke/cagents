@@ -212,8 +212,8 @@ impl ScopeRollup {
             self.pending_requests += 1;
         }
         let shown = member.shown();
-        // As the listing names each, except that one waiting on the user is
-        // counted so even while a limit stops it.
+        // As the listing names each: one waiting on the user is waiting even
+        // while a limit stops it.
         if is_waiting(member) && !member.exited {
             self.waiting_sessions += 1;
         } else {
@@ -924,6 +924,48 @@ mod tests {
                 agent(ActivityState::Unknown, None),
             ],
         };
+        // What the person can act on is named before a limit, whether the
+        // provider asked it or knows nothing of it.
+        let limit = limited.limit.clone();
+        for (state, standing, named) in [
+            (ActivityState::Idle, Some(Standing::Limited), Shown::Limited),
+            (
+                ActivityState::Working,
+                Some(Standing::Limited),
+                Shown::Limited,
+            ),
+            (
+                ActivityState::Idle,
+                Some(Standing::Approval),
+                Shown::Reported(ActivityState::Approval),
+            ),
+            (
+                ActivityState::Approval,
+                Some(Standing::Approval),
+                Shown::Reported(ActivityState::Approval),
+            ),
+            (
+                ActivityState::Question,
+                Some(Standing::Limited),
+                Shown::Reported(ActivityState::Question),
+            ),
+            (
+                ActivityState::Question,
+                None,
+                Shown::Reported(ActivityState::Question),
+            ),
+        ] {
+            let mut held = agent(state, standing);
+            for limit in [limit.clone(), None] {
+                held.limit = limit;
+                assert_eq!(held.shown(), Some(named), "{state:?} {standing:?}");
+            }
+        }
+        // Nothing is left to hear an answer.
+        let mut gone = agent(ActivityState::Question, None);
+        gone.limit = limit;
+        gone.exited = true;
+        assert_eq!(gone.shown(), Some(Shown::Limited));
         // Each is counted once: one that asks something waits on the user first.
         let mut asks = limited.clone();
         asks.session.state = ActivityState::Approval;
