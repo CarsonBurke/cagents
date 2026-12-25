@@ -5963,7 +5963,9 @@ fn a_codex_agent_goes_on_after_a_reboot() {
     std::fs::write(home.join("fixture-turn.json"), works.to_string()).unwrap();
     let cut = agent.submit("Build it");
     let state = |run| agent.registry(|registry| registry.agent_run(run).unwrap().state);
-    eventually("the turn beginning", || state(cut) == RunState::Running);
+    eventually("the turn beginning", || {
+        state(cut) == RunState::Running && agent.codex_turns() == 3
+    });
     let waits = agent.submit("Then test it");
     assert_eq!(state(waits), RunState::Accepted);
     std::fs::write(home.join("fixture-turn.json"), answers).unwrap();
@@ -10286,7 +10288,13 @@ fn an_owed_mode_never_undoes_a_newer_narrower_one() {
     assert_eq!(handle.permission_mode().as_deref(), Some("manual"));
     let conversation = place(&chat.host, successor).unwrap().name;
     let modes = chat.host.services().owed_modes();
-    // It allows more, so the chat may go on there without it.
+    // It allows more, so the chat may go on there without it. The look after that
+    // notes which mode it has, so that another one counts as chosen there.
+    eventually("the chat going on without it", || {
+        chat.scan();
+        owed_mode(&chat.host, successor, &handle).is_none()
+    });
+    assert_eq!(owed_mode(&chat.host, successor, &handle), None);
     assert_eq!(modes.kept(&conversation).as_deref(), Some("acceptEdits"));
     {
         // Nothing gives it the older one meanwhile.
@@ -11295,6 +11303,14 @@ fn a_fork_gets_its_mode_before_its_goal_goes_on() {
         goes_on_with_less(&chat.host, &place, &handle).as_deref(),
         Some(chat::failure::FORK_WITH_LESS)
     );
+    // Codex takes no other mode while a turn of the goal runs.
+    eventually("the goal being done", || {
+        handle.snapshot(None).is_some_and(|shown| {
+            shown.items.iter().any(|item| {
+                matches!(&item.content, chat::ItemContent::Text { text, .. } if text == "Goal done.")
+            })
+        })
+    });
     chat.choose_mode(id, "workspaceWrite");
     assert_eq!(goes_on_with_less(&chat.host, &place, &handle), None);
 }
