@@ -519,6 +519,7 @@ impl Runtime {
                 Card {
                     file: File {
                         path: turn::shown_path(tally.path, directory).into_owned(),
+                        full_path: turn::full_path(tally.path, directory),
                         change,
                         counts,
                         lines,
@@ -1201,6 +1202,40 @@ mod tests {
         assert_eq!(
             runtime.turn_edits_estimate(turn),
             edit_card::estimate(1, 0) + edit_card::estimate(0, 0) + step::GAP_S
+        );
+    }
+
+    #[test]
+    fn edit_cards_carry_full_absolute_paths_for_shortened_and_relative_edits() {
+        let runtime = exchange(vec![edit(
+            "e1",
+            ToolStatus::Succeeded,
+            &[
+                (
+                    "/project/src/auth.rs",
+                    ChangeKind::Updated,
+                    "@@ -1 +1 @@\n-a\n+b\n",
+                ),
+                ("src/new.rs", ChangeKind::Added, "@@ -0,0 +1 @@\n+x\n"),
+                (
+                    "/etc/hosts",
+                    ChangeKind::Updated,
+                    "@@ -1 +1 @@\n-old\n+new\n",
+                ),
+            ],
+        )]);
+        let Edits { files, .. } = runtime.turn_edits(&runtime.turns[0]);
+        let paths: Vec<_> = files
+            .iter()
+            .map(|card| (card.file.path.as_str(), card.file.full_path.as_deref()))
+            .collect();
+        assert_eq!(
+            paths,
+            [
+                ("src/auth.rs", Some("/project/src/auth.rs")),
+                ("src/new.rs", Some("/project/src/new.rs")),
+                ("/etc/hosts", Some("/etc/hosts")),
+            ]
         );
     }
 }
