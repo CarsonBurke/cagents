@@ -448,6 +448,8 @@ JOBS = (
                        "scripts/fixture_home.py", *REHEARSAL_FIXTURES,
                        "tests/fixtures/lib/fixture-home.sh",
                        ".github/workflows/release-canary.yml")),
+        Suite("qualify tested main", "tests/qualify_main.py",
+              sources=(".github/workflows/qualify-main.yml",)),
         Suite("update status", "tests/release_status.py",
               sources=("scripts/release-status", "scripts/release-metadata", "scripts/script_loader.py",
                        "scripts/release-actions", "scripts/release-github-tags.sh", "scripts/publish-release",
