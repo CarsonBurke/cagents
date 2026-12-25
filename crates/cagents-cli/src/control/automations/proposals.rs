@@ -7,7 +7,7 @@ use cagents::{
     },
     automations::{MAX_HISTORY_PAGE, Proposal, ProposalState, When, cadence},
     chat::permission_mode,
-    hidden_text::{NOTE, reveal, reveal_line},
+    hidden_text::{NOTE, reveal, reveal_command, reveal_line},
 };
 use std::cell::Cell;
 use uuid::Uuid;
@@ -141,7 +141,7 @@ fn list_from(daemon: &mut impl Daemon) -> Result<CommandOutput, AppError> {
                     proposal.id.to_string(),
                     proposal.revision.to_string(),
                     one_line(&proposal.name, &written_out),
-                    exact(
+                    one_line(
                         &super::super::format::project_location(&proposal.repository),
                         &written_out,
                     ),
@@ -311,22 +311,12 @@ fn decided(proposal: &Proposal, message: String) -> AppError {
     }
 }
 
-/// `text` an agent wrote, as one line that can't redraw the terminal, its
-/// spaces kept as a path needs. Sets `written_out` where it held what doesn't
-/// show.
-fn exact(text: &str, written_out: &Cell<bool>) -> String {
+/// `text` an agent wrote, as one line that can't redraw the terminal or pass
+/// for the next. Sets `written_out` where something in it had to be.
+fn one_line(text: &str, written_out: &Cell<bool>) -> String {
     let shown = reveal_line(text);
     written_out.set(written_out.get() || shown.is_some());
     shown.unwrap_or_else(|| text.to_owned())
-}
-
-/// [`exact`] with each run of spaces as one, so padding can't push the end of
-/// a name out of sight.
-fn one_line(text: &str, written_out: &Cell<bool>) -> String {
-    exact(text, written_out)
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
 }
 
 /// Who reads a request, when, and how many columns they have.
@@ -337,19 +327,18 @@ struct View {
 }
 
 /// All that approving `proposal` would allow. An agent wrote most of it, so
-/// what could redraw the terminal is escaped rather than printed or dropped,
-/// and no line of it wraps to where a fact begins.
+/// what could redraw the terminal is written out rather than dropped, and no
+/// line of it wraps to where a fact begins.
 fn proposal_human(proposal: &Proposal, asker: &str, account: &str, view: &View) -> String {
     let definition = &proposal.definition;
     let agent = &definition.agent;
     let written_out = Cell::new(false);
-    let path = |label: &str, value: &str| {
+    let fact = |label: &str, value: &str| {
         super::super::budget::folded(
-            &format!("{label}: {}", exact(value, &written_out)),
+            &format!("{label}: {}", one_line(value, &written_out)),
             view.width,
         )
     };
-    let fact = |label: &str, value: &str| path(label, &one_line(value, &written_out));
     let state = match proposal.state {
         ProposalState::Pending if view.by_agent => "Waiting for the user's answer".to_owned(),
         ProposalState::Pending => "Waiting for your answer".into(),
@@ -365,7 +354,7 @@ fn proposal_human(proposal: &Proposal, asker: &str, account: &str, view: &View) 
             format!("Worktree {}", super::super::format::location(path, None))
         }
         Some(Placement::Channel(id)) => match &proposal.channel_title {
-            Some(title) => format!("Channel {}", one_line(title, &written_out)),
+            Some(title) => format!("Channel {title}"),
             None => format!("Channel {id}"),
         },
         None => "A new channel named after it".into(),
@@ -409,24 +398,28 @@ fn proposal_human(proposal: &Proposal, asker: &str, account: &str, view: &View) 
             agent.reasoning_effort.as_deref().unwrap_or(default),
         ),
         fact("Permissions", &permissions),
-        path(
+        fact(
             "Project",
             &super::super::format::project_location(&agent.target.repository),
         ),
-        path(
+        fact(
             "Directory",
             &super::super::format::location(&agent.target.directory, None),
         ),
-        path("Shown in", &place),
+        fact("Shown in", &place),
     ];
-    let mut quote = |heading: String, text: &str| {
+    let mut quote = |heading: String, text: &str, shown: Option<String>| {
         lines.push(heading);
-        let shown = reveal(text);
         written_out.set(written_out.get() || shown.is_some());
-        lines.extend(shown.as_deref().unwrap_or(text).lines().map(|line| {
-            super::super::budget::folded(&format!("  {}", printable(line)), view.width)
-        }));
+        lines.extend(
+            shown
+                .as_deref()
+                .unwrap_or(text)
+                .lines()
+                .map(|line| super::super::budget::folded(&format!("  {line}"), view.width)),
+        );
     };
+    // Above the instructions, whose free text could pass for a command.
     if let Some(precheck) = &definition.precheck {
         quote(
             format!(
@@ -434,9 +427,14 @@ fn proposal_human(proposal: &Proposal, asker: &str, account: &str, view: &View) 
                 precheck.timeout_seconds
             ),
             &precheck.command,
+            reveal_command(&precheck.command),
         );
     }
-    quote("Instructions:".into(), &definition.prompt);
+    quote(
+        "Instructions:".into(),
+        &definition.prompt,
+        reveal(&definition.prompt),
+    );
     if written_out.get() {
         lines.insert(1, super::super::budget::folded(NOTE, view.width));
     }

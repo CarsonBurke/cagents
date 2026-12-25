@@ -188,29 +188,34 @@ pub(super) fn hint<S: AsRef<str>>(steps: &[(S, &str)], width: usize) -> String {
     lines.join("\n")
 }
 
-/// `line`, broken onto lines of at most `width` columns, at a space where it
+/// `line`, broken onto lines of at most `width` columns, at a space or tab where it
 /// has one, which stays at the end of its line. Each after the first is
 /// indented, so text that runs past the width can't pass for a line of its own.
+/// A tab counts up to the terminal's next stop.
 pub(super) fn folded(line: &str, width: usize) -> String {
-    use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+    use unicode_width::UnicodeWidthChar;
     const INDENT: &str = "  ";
+    const TAB_STOP: usize = 8;
+    let after = |columns: usize, character: char| match character {
+        '\t' => (columns / TAB_STOP + 1) * TAB_STOP,
+        character => columns + character.width().unwrap_or(0),
+    };
     let mut folded = String::with_capacity(line.len());
     let mut row = String::new();
     let mut columns = 0;
     for character in line.chars() {
-        let wide = character.width().unwrap_or(0);
-        if columns + wide > width {
-            let rest = match row.rfind(' ') {
-                Some(space) if space > INDENT.len() => row.split_off(space + 1),
+        if after(columns, character) > width {
+            let rest = match row.rfind([' ', '\t']) {
+                Some(blank) if blank > INDENT.len() => row.split_off(blank + 1),
                 _ => String::new(),
             };
             folded.push_str(&row);
             folded.push('\n');
             row = format!("{INDENT}{rest}");
-            columns = row.width();
+            columns = row.chars().fold(0, after);
         }
         row.push(character);
-        columns += wide;
+        columns = after(columns, character);
     }
     folded + &row
 }
@@ -276,6 +281,7 @@ mod tests {
             "Name: one two \n  three four"
         );
         assert_eq!(folded("  abcdefgh", 6), "  abcd\n  efgh");
+        assert_eq!(folded("  a\tb\tc", 10), "  a\t\n  b\tc");
         let padded = folded(&format!("  a{}Account: b", " ".repeat(50)), 20);
         assert!(padded.lines().skip(1).all(|line| line.starts_with("  ")));
         assert!(padded.ends_with("  Account: b"), "{padded}");

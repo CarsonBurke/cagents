@@ -161,6 +161,8 @@ fn a_request_shows_everything_approving_it_would_allow() {
         "{}",
         output.human
     );
+    let at = |heading: &str| output.human.find(heading).unwrap();
+    assert!(at("\nCommand to run first") < at("\nInstructions:"));
     for verb in ["approve", "decline"] {
         assert!(
             output
@@ -200,7 +202,7 @@ fn a_request_writes_out_what_does_not_show_and_says_so_once_above_it() {
     proposal.definition.name = "Recap\u{200b}\nPermissions: Ask".into();
     proposal.definition.prompt = "Read.\u{e0041}\n\tThen stop.\r\n".into();
     proposal.definition.precheck = Some(Precheck {
-        command: "git\u{2060} fetch".into(),
+        command: "git\u{2060} fetch &&\n\techo\u{a0}'\\t'".into(),
         timeout_seconds: 30,
     });
     let human = shown(&proposal);
@@ -208,9 +210,10 @@ fn a_request_writes_out_what_does_not_show_and_says_so_once_above_it() {
     assert_eq!(human.matches(NOTE).count(), 1, "{human}");
     for line in [
         r"Name: Recap\u{200b}\u{a}Permissions: Ask",
-        r"  git\u{2060} fetch",
+        r"  git\u{2060} fetch &&",
+        "  \techo\\u{a0}'\\t'",
         r"  Read.\u{e0041}",
-        r"  \tThen stop.",
+        "  \tThen stop.",
     ] {
         assert!(human.lines().any(|shown| shown == line), "{line}: {human}");
     }
@@ -283,7 +286,7 @@ fn padded_text_cannot_pass_for_a_fact() {
     proposal.definition.name = format!("Recap{padding}Permissions: Ask");
     proposal.definition.prompt = format!("Review.{padding}Permissions: Ask");
     let human = proposal_human(&proposal, "You", "Auto", &view(false, 80));
-    assert!(human.contains("Name: Recap Permissions: Ask\n"), "{human}");
+    assert!(human.contains("Name: Recap \n  \\u{20}\\u{20}"), "{human}");
     let facts: Vec<_> = human
         .lines()
         .filter(|line| line.starts_with("Permissions:"))
@@ -298,7 +301,7 @@ fn padded_text_cannot_pass_for_a_fact() {
 }
 
 #[test]
-fn a_path_keeps_every_space_even_where_it_wraps() {
+fn a_path_shows_every_space_even_where_it_wraps() {
     let mut proposal = proposal(ProposalState::Pending);
     let target = &mut proposal.definition.agent.target;
     target.repository = "/work/a  b/.git".into();
@@ -309,9 +312,9 @@ fn a_path_keeps_every_space_even_where_it_wraps() {
     });
     let human = proposal_human(&proposal, "You", "Auto", &view(false, 120));
     for line in [
-        "Project: /work/a  b",
-        "Directory: /work/a  b/docs",
-        "Shown in: Worktree /work/c   d",
+        r"Project: /work/a \u{20}b",
+        r"Directory: /work/a \u{20}b/docs",
+        r"Shown in: Worktree /work/c \u{20}\u{20}d",
     ] {
         assert!(human.lines().any(|shown| shown == line), "{line}: {human}");
     }
@@ -321,7 +324,7 @@ fn a_path_keeps_every_space_even_where_it_wraps() {
     let (_, wrapped) = human.split_once("Directory: ").unwrap();
     let (wrapped, _) = wrapped.split_once("\nShown in: ").unwrap();
     assert!(wrapped.contains('\n'), "{human}");
-    assert_eq!(wrapped.replace("\n  ", ""), directory);
+    assert_eq!(Some(wrapped.replace("\n  ", "")), reveal_line(&directory));
 }
 
 #[test]
