@@ -762,6 +762,7 @@ impl Runtime {
             dark,
             self.syntax_theme,
             self.failure_ui.revision,
+            self.edits_messages(),
         )
             .hash(&mut hasher);
         for incident in &self.failure_ui.incidents {
@@ -2066,6 +2067,13 @@ impl Runtime {
                 Action::Copy(self.target, self.row_target(item), CopyPart::Text)
             },
         )];
+        if self.offers_edit(item) {
+            controls.push(small_icon(
+                Icon::Edit,
+                "Edit in new chat",
+                Action::EditInNewChat(self.target, self.row_target(item)),
+            ));
+        }
         // What the copy did, beside the Copy that made it. It stands in for
         // the timestamp until it lapses.
         if let Some(said) = state.said() {

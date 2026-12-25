@@ -326,7 +326,7 @@ mod launch;
 #[allow(unused_imports)]
 use launch::*;
 pub use launch::{
-    ANTIGRAVITY_BYPASS, Launch, acp_permission_mode, apply_acp_permission_mode,
+    ANTIGRAVITY_BYPASS, Launch, acp_permission_mode, apply_acp_permission_mode, apply_claude_model,
     apply_claude_permission_mode, apply_native_permission_mode, apply_terminal_permission_mode,
     clear_claude_permission_mode,
 };
@@ -1469,6 +1469,21 @@ pub struct Snapshot {
         skip_serializing_if = "crate::terminal_ipc::before_background_work"
     )]
     pub left_running: crate::agent::background::Tasks,
+    /// The last [`Command::BranchBefore`] that started no conversation, which
+    /// is its asker's to be told and no failure of this one.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::terminal_ipc::before_branches_before"
+    )]
+    pub unbranched: Option<Unbranched>,
+}
+
+/// Why a conversation wasn't branched; see [`Snapshot::unbranched`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Unbranched {
+    /// Tells it from an earlier one that failed for the same reason.
+    pub attempt: u32,
+    pub reason: String,
 }
 
 impl Serialize for Snapshot {
@@ -1480,36 +1495,39 @@ impl Serialize for Snapshot {
 impl<'de> Deserialize<'de> for Snapshot {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         use crate::terminal_ipc::{
-            ACP_REASONING_OBSERVATIONS, BACKGROUND_WORK, COMPACTION_STATUS, HISTORY_EXTENTS,
-            PLAN_TURN, PROVIDER_PARKING, READER_STOP_ATTRIBUTION, SCHEDULES, SEND_QUEUED_NOW,
-            WithoutTrailing, decoding_before,
+            ACP_REASONING_OBSERVATIONS, BACKGROUND_WORK, BRANCHES_BEFORE, COMPACTION_STATUS,
+            HISTORY_EXTENTS, PLAN_TURN, PROVIDER_PARKING, READER_STOP_ATTRIBUTION, SCHEDULES,
+            SEND_QUEUED_NOW, WithoutTrailing, decoding_before,
         };
 
         if decoding_before(SEND_QUEUED_NOW) {
-            return Self::deserialize(WithoutTrailing::new(deserializer, 9));
+            return Self::deserialize(WithoutTrailing::new(deserializer, 10));
         }
         if decoding_before(ACP_REASONING_OBSERVATIONS) {
-            return Self::deserialize(WithoutTrailing::new(deserializer, 8));
+            return Self::deserialize(WithoutTrailing::new(deserializer, 9));
         }
         if decoding_before(HISTORY_EXTENTS) {
-            return Self::deserialize(WithoutTrailing::new(deserializer, 7));
+            return Self::deserialize(WithoutTrailing::new(deserializer, 8));
         }
         if decoding_before(SCHEDULES) {
-            return Self::deserialize(WithoutTrailing::new(deserializer, 6));
+            return Self::deserialize(WithoutTrailing::new(deserializer, 7));
         }
         if decoding_before(PROVIDER_PARKING) {
-            return Self::deserialize(WithoutTrailing::new(deserializer, 5));
+            return Self::deserialize(WithoutTrailing::new(deserializer, 6));
         }
         if decoding_before(READER_STOP_ATTRIBUTION) {
-            return Self::deserialize(WithoutTrailing::new(deserializer, 4));
+            return Self::deserialize(WithoutTrailing::new(deserializer, 5));
         }
         if decoding_before(COMPACTION_STATUS) {
-            return Self::deserialize(WithoutTrailing::new(deserializer, 3));
+            return Self::deserialize(WithoutTrailing::new(deserializer, 4));
         }
         if decoding_before(PLAN_TURN) {
-            return Self::deserialize(WithoutTrailing::new(deserializer, 2));
+            return Self::deserialize(WithoutTrailing::new(deserializer, 3));
         }
         if decoding_before(BACKGROUND_WORK) {
+            return Self::deserialize(WithoutTrailing::new(deserializer, 2));
+        }
+        if decoding_before(BRANCHES_BEFORE) {
             return Self::deserialize(WithoutTrailing::new(deserializer, 1));
         }
         Self::deserialize(deserializer)
@@ -2291,6 +2309,7 @@ impl Command {
             | Self::StartQueued { .. }
             | Self::SetInterruptMode { .. }
             | Self::Branch { .. }
+            | Self::BranchBefore { .. }
             | Self::SendQueuedNow => true,
             // Showing another part of the conversation, or reading what is
             // known about it.
@@ -2327,6 +2346,7 @@ impl Command {
                 | Self::Slash { .. }
                 | Self::Compact
                 | Self::Branch { .. }
+                | Self::BranchBefore { .. }
                 | Self::ListBranches
                 | Self::SetModel { .. }
                 | Self::SetFastMode { .. }
@@ -2386,6 +2406,7 @@ impl Command {
             | Self::Slash { .. }
             | Self::StartQueued { .. }
             | Self::Branch { .. }
+            | Self::BranchBefore { .. }
             | Self::RunScheduled { .. } => true,
             Self::Interrupt
             | Self::StopSubagent { .. }
@@ -2435,6 +2456,7 @@ impl Command {
             | Self::Slash { .. }
             | Self::StartQueued { .. }
             | Self::Branch { .. }
+            | Self::BranchBefore { .. }
             | Self::Interrupt
             | Self::StopSubagent { .. }
             | Self::SetModel { .. }
@@ -2464,6 +2486,9 @@ impl Command {
 /// The refusal of a schedule command by a provider cagents keeps no
 /// schedule for.
 pub const SCHEDULE_UNOWNED: &str = "cagents keeps no schedule for this conversation";
+
+/// The refusal of [`Command::BranchBefore`] by a provider that can't do it.
+pub const BRANCHES_ELSEWHERE: &str = "This chat can't start a new one from an earlier message";
 
 /// The refusal of a plan's changes by a conversation with no such plan.
 pub const NO_PLAN: &str = "There is no plan here waiting to be changed";
@@ -2595,6 +2620,16 @@ pub enum Command {
         request_id: String,
         text: String,
         attachments: Vec<Attachment>,
+    },
+    /// Starts a conversation of its own, called `name`, that holds what came
+    /// before the reader's message `item` and nothing from it on, for the
+    /// reader to send another in its place. This one stays as it is. Carried
+    /// only where [`Capabilities::branches_before`] says so; the new one is
+    /// named in [`Snapshot::forked`], or [`Snapshot::unbranched`] says why
+    /// there is none.
+    BranchBefore {
+        item: String,
+        name: String,
     },
 }
 
@@ -4190,6 +4225,13 @@ pub struct Capabilities {
         skip_serializing_if = "crate::terminal_ipc::before_owned_schedules"
     )]
     pub stops_schedule: bool,
+    /// Whether [`Command::BranchBefore`] is carried: the provider can copy
+    /// the conversation up to one of the reader's messages into another.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::terminal_ipc::before_branches_before"
+    )]
+    pub branches_before: bool,
 }
 
 /// Omit capabilities appended after the recipient's protocol version.
@@ -4203,18 +4245,21 @@ impl Serialize for Capabilities {
 impl<'de> Deserialize<'de> for Capabilities {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         if crate::terminal_ipc::decoding_before(crate::terminal_ipc::SEND_QUEUED_NOW) {
-            return Self::deserialize(crate::terminal_ipc::WithoutTrailing::new(deserializer, 5));
+            return Self::deserialize(crate::terminal_ipc::WithoutTrailing::new(deserializer, 6));
         }
         if crate::terminal_ipc::decoding_before(crate::terminal_ipc::QUEUE_HOLDS) {
-            return Self::deserialize(crate::terminal_ipc::WithoutTrailing::new(deserializer, 4));
+            return Self::deserialize(crate::terminal_ipc::WithoutTrailing::new(deserializer, 5));
         }
         if crate::terminal_ipc::decoding_before(crate::terminal_ipc::SIDE_QUESTIONS) {
-            return Self::deserialize(crate::terminal_ipc::WithoutTrailing::new(deserializer, 3));
+            return Self::deserialize(crate::terminal_ipc::WithoutTrailing::new(deserializer, 4));
         }
         if crate::terminal_ipc::decoding_before(crate::terminal_ipc::IMAGE_REFUSAL) {
-            return Self::deserialize(crate::terminal_ipc::WithoutTrailing::new(deserializer, 2));
+            return Self::deserialize(crate::terminal_ipc::WithoutTrailing::new(deserializer, 3));
         }
         if crate::terminal_ipc::decoding_before(crate::terminal_ipc::OWNED_SCHEDULES) {
+            return Self::deserialize(crate::terminal_ipc::WithoutTrailing::new(deserializer, 2));
+        }
+        if crate::terminal_ipc::decoding_before(crate::terminal_ipc::BRANCHES_BEFORE) {
             return Self::deserialize(crate::terminal_ipc::WithoutTrailing::new(deserializer, 1));
         }
         Self::deserialize(deserializer)
@@ -4618,6 +4663,10 @@ pub enum Event {
     InterruptMode(String),
     BranchPoints(Vec<BranchPoint>),
     Forked(String),
+    /// [`Command::BranchBefore`] started no conversation, for this reason.
+    #[cfg(feature = "host")]
+    #[serde(skip)]
+    Unbranched(String),
     /// How the provider addresses a subagent, which it says only once the
     /// agent has started.
     AgentAddress(AgentAddress),

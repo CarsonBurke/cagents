@@ -26,6 +26,8 @@ mod spill;
 mod terminal_output;
 
 pub use acp::AntigravityTranscriptHome;
+pub use claude::branch::Branch;
+pub(in crate::chat) use claude::branch::FAILED as BRANCH_FAILED;
 
 #[derive(Default)]
 pub struct HostedTranscriptSessions {
@@ -1222,6 +1224,11 @@ pub trait Adapter: Send {
     /// `Err` withdraws the request, saying why, and leaves the running
     /// process as it was.
     fn take_restart(&mut self) -> Option<Result<ProviderRestart, String>> {
+        None
+    }
+    /// A copy of the conversation the last command asked for, which the actor
+    /// has made beside it.
+    fn take_branch(&mut self) -> Option<Branch> {
         None
     }
     /// Whether `frame`, one of this adapter's queued writes, is a request it

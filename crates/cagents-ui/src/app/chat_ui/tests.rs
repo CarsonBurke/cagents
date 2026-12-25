@@ -22154,6 +22154,266 @@ fn finish_parked_resume(app: &mut Cagents, card: CardId, ready: bool) -> Arc<Cli
     handle
 }
 
+const EDITED_MESSAGE: &str = "aaaaaaaa-0000-4000-8000-000000000003:0";
+
+/// A parked Claude chat with two exchanges, whose messages can be edited in a
+/// new chat.
+fn editable_claude_chat() -> (Cagents, CardId, Target) {
+    let (mut app, card, target) = parked_claude_chat();
+    let snapshot = Arc::make_mut(&mut app.chat_runtime_mut(target).unwrap().snapshot);
+    snapshot.capabilities.branches_before = true;
+    snapshot.has_earlier = false;
+    snapshot.items = vec![
+        item(
+            "aaaaaaaa-0000-4000-8000-000000000001:0",
+            chat::Role::User,
+            text("First"),
+        ),
+        item(
+            "aaaaaaaa-0000-4000-8000-000000000002:0",
+            chat::Role::Assistant,
+            text("Done."),
+        ),
+        item(EDITED_MESSAGE, chat::Role::User, text("Make it blue")),
+        item(
+            "aaaaaaaa-0000-4000-8000-000000000004:0",
+            chat::Role::Assistant,
+            text("It is blue."),
+        ),
+    ];
+    (app, card, target)
+}
+
+#[test]
+fn an_earlier_message_is_edited_in_a_chat_from_before_it() {
+    let (mut app, card, target) = editable_claude_chat();
+    drop(app.handle_chat_ui(Action::EditInNewChat(target, EDITED_MESSAGE.into())));
+    let _live = finish_parked_resume(&mut app, card, true);
+    let runtime = chat_runtime(&app, card);
+    assert!(runtime.fork_requested, "the woken chat asks for the copy");
+    assert_eq!(
+        runtime.composer_note(),
+        Some("Starting a new chat from before this message…")
+    );
+    assert!(!runtime.commands.is_idle());
+    let target = runtime.target;
+    let mut fork = runtime.session.clone();
+
+    // Pressed again before the copy is there, it is still the one copy.
+    drop(app.handle_chat_ui(Action::EditInNewChat(target, EDITED_MESSAGE.into())));
+    assert_eq!(
+        chat_runtime(&app, card).composer_note(),
+        Some("A new chat is already starting from this one.")
+    );
+
+    fork.id = TerminalId::new();
+    fork.proof = None;
+    fork.launch.session_id = Some("22222222-2222-4222-8222-222222222222".into());
+    drop(app.place_chat_fork(target, fork.clone()));
+    let copy = app
+        .durable
+        .cards
+        .iter()
+        .find(|state| matches!(&state.kind, CardKind::Chat(session) if session.id == fork.id))
+        .expect("the copy opens beside the chat")
+        .id;
+    assert_eq!(app.chat_ui.drafts[&copy], "Make it blue");
+    assert!(!app.chat_ui.editing.contains_key(&card));
+    assert_eq!(chat_runtime(&app, card).composer.text().trim(), "");
+}
+
+/// Has `card`'s running chat acknowledge that it was asked for the copy that
+/// takes an edited message.
+fn acknowledge_edited_copy(app: &mut Cagents, card: CardId) -> Target {
+    let runtime = chat_runtime(app, card);
+    let target = runtime.target;
+    assert!(runtime.fork_requested);
+    let id = runtime
+        .commands
+        .iter()
+        .next()
+        .expect("the copy is asked for")
+        .id;
+    drop(app.handle_chat_ui(Action::CommandFinished(target, id, Ok(()))));
+    target
+}
+
+/// The copy runs with what the chat may do now, not with what it was launched
+/// with: permissions the person turned off stay off.
+#[test]
+fn an_edited_copy_keeps_the_permissions_and_model_chosen_since_the_launch() {
+    let (mut app, card, target) = editable_claude_chat();
+    drop(app.handle_chat_ui(Action::EditInNewChat(target, EDITED_MESSAGE.into())));
+    let Some(Phase::Starting(attempt)) = app.chat_ui.phases.get_mut(&card) else {
+        panic!("the parked chat wakes");
+    };
+    let launched = &mut attempt.session.launch.recipe.arguments;
+    launched.extend(["--dangerously-skip-permissions", "--model", "opus"].map(String::from));
+    let live = finish_parked_resume(&mut app, card, true);
+    let target = acknowledge_edited_copy(&mut app, card);
+
+    // Something else going wrong meanwhile is not the copy's failure.
+    let mut snapshot = (*live.snapshot()).clone();
+    snapshot.generation += 1;
+    snapshot.permission_mode = Some("plan".into());
+    snapshot.selected_model = Some("claude-sonnet".into());
+    snapshot.reasoning = Some("high".into());
+    snapshot.error = Some("Another matter".into());
+    live.publish_snapshot_for_test(snapshot.clone());
+    drop(app.handle_chat_ui(Action::Wake(target, Wake::Changed)));
+    assert!(chat_runtime(&app, card).fork_requested);
+
+    let copied = "22222222-2222-4222-8222-222222222222";
+    snapshot.generation += 1;
+    snapshot.forked = Some(copied.into());
+    live.publish_snapshot_for_test(snapshot);
+    drop(app.handle_chat_ui(Action::Wake(target, Wake::Changed)));
+    let copy = app
+        .durable
+        .cards
+        .iter()
+        .find_map(|state| match &state.kind {
+            CardKind::Chat(session) if session.launch.session_id.as_deref() == Some(copied) => {
+                Some(session)
+            }
+            _ => None,
+        })
+        .expect("the copy opens");
+    let arguments = &copy.launch.recipe.arguments;
+    for chosen in [
+        ["--permission-mode", "plan"],
+        ["--model", "claude-sonnet"],
+        ["--effort", "high"],
+    ] {
+        assert!(
+            arguments.windows(2).any(|pair| pair == chosen),
+            "{chosen:?}"
+        );
+    }
+    assert!(
+        !arguments
+            .iter()
+            .any(|argument| argument.contains("skip-permissions"))
+    );
+    assert!(!arguments.iter().any(|argument| argument == "opus"));
+}
+
+#[test]
+fn a_copy_that_fails_again_for_the_same_reason_says_so_again() {
+    let (mut app, card, target) = editable_claude_chat();
+    drop(app.handle_chat_ui(Action::EditInNewChat(target, EDITED_MESSAGE.into())));
+    let live = finish_parked_resume(&mut app, card, true);
+    for attempt in 1..=2 {
+        let target = acknowledge_edited_copy(&mut app, card);
+        let mut snapshot = (*live.snapshot()).clone();
+        snapshot.generation += 1;
+        snapshot.unbranched = Some(chat::Unbranched {
+            attempt,
+            reason: "It couldn't be copied.".into(),
+        });
+        live.publish_snapshot_for_test(snapshot);
+        drop(app.handle_chat_ui(Action::Wake(target, Wake::Changed)));
+        let runtime = chat_runtime(&app, card);
+        assert!(!runtime.fork_requested);
+        assert_eq!(runtime.composer_note(), Some("It couldn't be copied."));
+        assert!(runtime.error.is_none());
+        assert!(!app.chat_ui.editing.contains_key(&card));
+        drop(app.handle_chat_ui(Action::EditInNewChat(target, EDITED_MESSAGE.into())));
+    }
+}
+
+/// Nothing came before the first message, so no provider is asked anything.
+#[test]
+fn the_first_message_is_edited_in_a_chat_not_yet_started() {
+    let (mut app, card, target) = editable_claude_chat();
+    let snapshot = Arc::make_mut(&mut app.chat_runtime_mut(target).unwrap().snapshot);
+    snapshot.permission_mode = Some("plan".into());
+    let before: HashSet<_> = app.durable.cards.iter().map(|state| state.id).collect();
+    drop(app.handle_chat_ui(Action::EditInNewChat(
+        target,
+        "aaaaaaaa-0000-4000-8000-000000000001:0".into(),
+    )));
+    let draft = app
+        .durable
+        .cards
+        .iter()
+        .map(|state| state.id)
+        .find(|id| !before.contains(id))
+        .expect("a new chat opens");
+    let runtime = chat_runtime(&app, draft);
+    assert!(runtime.is_draft());
+    assert_eq!(runtime.composer.text().trim(), "First");
+    assert_eq!(
+        runtime.snapshot.selected_model.as_deref(),
+        Some("claude-sonnet")
+    );
+    assert_ne!(runtime.session.id, chat_runtime(&app, card).session.id);
+    assert!(
+        runtime
+            .session
+            .launch
+            .recipe
+            .arguments
+            .ends_with(&["--permission-mode".into(), "plan".into()])
+    );
+    assert!(app.chat_ui.attempt(card).is_none(), "the chat stays parked");
+}
+
+#[test]
+fn a_message_is_not_edited_while_the_chat_works_or_without_all_of_it() {
+    let (mut app, card, target) = editable_claude_chat();
+    {
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        for item in &runtime.snapshot.items {
+            assert_eq!(runtime.offers_edit(item), item.role == chat::Role::User);
+        }
+        let snapshot = Arc::make_mut(&mut runtime.snapshot);
+        snapshot.items.insert(
+            3,
+            item(
+                "aaaaaaaa-0000-4000-8000-000000000003:1",
+                chat::Role::User,
+                ItemContent::Image {
+                    path: String::new(),
+                    description: "notes.pdf".into(),
+                    reference: None,
+                    steered: false,
+                },
+            ),
+        );
+    }
+    drop(app.handle_chat_ui(Action::EditInNewChat(target, EDITED_MESSAGE.into())));
+    assert!(
+        chat_runtime(&app, card)
+            .composer_note()
+            .is_some_and(|note| note.contains("no longer has all of that message"))
+    );
+    assert!(app.chat_ui.attempt(card).is_none());
+
+    let snapshot = Arc::make_mut(&mut app.chat_runtime_mut(target).unwrap().snapshot);
+    snapshot.items.remove(3);
+    snapshot.exited = false;
+    snapshot.provider_parked = false;
+    snapshot.ready = true;
+    snapshot.busy = true;
+    drop(app.handle_chat_ui(Action::EditInNewChat(target, EDITED_MESSAGE.into())));
+    let runtime = chat_runtime(&app, card);
+    assert!(
+        runtime
+            .composer_note()
+            .is_some_and(|note| note.contains("Wait for Claude to finish"))
+    );
+    assert!(runtime.commands.is_idle());
+    assert!(!app.chat_ui.editing.contains_key(&card));
+
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    Arc::make_mut(&mut runtime.snapshot)
+        .capabilities
+        .branches_before = false;
+    let item = runtime.snapshot.items[2].clone();
+    assert!(!runtime.offers_edit(&item));
+}
+
 /// A chat that was resumed and then asks something is one that needs the
 /// person, as one that never stopped is.
 #[test]

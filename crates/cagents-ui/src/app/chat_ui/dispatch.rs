@@ -2238,12 +2238,23 @@ impl Cagents {
                 return self.follow_into_history(target, sought);
             }
             Action::Command(target, command) => {
-                if matches!(command, Command::Branch { .. })
-                    && self.chat_fork_target(target.card) != Some(target)
-                {
-                    return Task::none();
+                let forks = matches!(
+                    command,
+                    Command::Branch { .. } | Command::BranchBefore { .. }
+                );
+                let edits = matches!(command, Command::BranchBefore { .. });
+                if forks {
+                    let ready = if edits {
+                        self.chat_edit_target(target.card)
+                    } else {
+                        self.chat_ui.editing.remove(&target.card);
+                        self.chat_fork_target(target.card)
+                    };
+                    if ready != Some(target) {
+                        return Task::none();
+                    }
                 }
-                if matches!(command, Command::Compact | Command::Branch { .. })
+                if (forks || command == Command::Compact)
                     && let Some(runtime) = self.chat_runtime_mut(target)
                 {
                     runtime.close_footer_menus();
@@ -2272,7 +2283,7 @@ impl Cagents {
                         return Task::none();
                     }
                 }
-                if matches!(command, Command::Branch { .. })
+                if forks
                     && let Some(runtime) = self.chat_runtime_mut(target)
                     && runtime.commands.is_idle()
                     && !runtime.turn_under_way()
@@ -2280,6 +2291,10 @@ impl Cagents {
                     runtime.branch_picker = false;
                     runtime.fork_requested = true;
                     runtime.fork_seen = runtime.snapshot.forked.clone();
+                    runtime.copying = Default::default();
+                    if edits {
+                        runtime.copy_asked();
+                    }
                 }
                 // Stopped from the keyboard, focus moves to the control
                 // just before Stop, which stays, rather than being lost with
@@ -3240,6 +3255,13 @@ impl Cagents {
                         self.persist();
                         None
                     }
+                    // The conversation it was asked of goes on as it was.
+                    (Err(error), None) if pending.starts_edited() => {
+                        runtime.fork_requested = false;
+                        runtime.note_attempt(error);
+                        self.chat_ui.editing.remove(&target.card);
+                        None
+                    }
                     (Err(error), None) if is_stale_pagination_edge_error(pending.page, &error) => {
                         runtime.page_request = None;
                         runtime.earlier_asked = None;
@@ -3660,6 +3682,7 @@ impl Cagents {
                     return self.close_pane_inspector_overlay(target.card);
                 }
             }
+            Action::EditInNewChat(target, row) => return self.edit_in_new_chat(target, &row),
             Action::CopyMessage(target, id, source) => {
                 return self.start_message_copy(target, id, None, source);
             }

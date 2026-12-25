@@ -295,6 +295,7 @@ impl Claude {
             queue_holds: self.holds_for_reader(),
             side_questions: self.side_questions,
             stops_schedule: self.owned_schedule,
+            branches_before: !self.history_only && self.transcripts.is_some(),
             ..Capabilities::default()
         }
     }

@@ -2614,6 +2614,15 @@ starts before it, with that message as a draft to edit. For OMP the same menu
 also says when it reads messages you send while it works: **Reads messages at
 its next step** or **Reads messages when it's done**. Press it to change that.
 
+In a Claude chat, point at a message you sent and press **Edit in new chat**
+beside **Copy**. A new chat opens with everything that came before that message,
+and the message, with its images and files, in its message box to change and send.
+It has the model and permissions this chat has now. The chat you were in stays as
+it is. Files the agent changed since are not changed back. Wait until Claude has
+finished first; only the chat's first message can be edited while it works. A
+message you added while Claude was working, one of only images, or one too long
+for cagents to keep whole can't be edited this way.
+
 Child agent tabs show isolated transcripts and lifecycle status for all three
 providers. Codex child approvals remain explicit and are labeled as child
 requests. OMP child activity is read-only: its installed RPC API has no child

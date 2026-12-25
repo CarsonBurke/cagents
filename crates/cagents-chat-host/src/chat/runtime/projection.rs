@@ -312,6 +312,13 @@ pub(super) fn apply_projected_event(
         Event::InterruptMode(mode) => state.interrupt_mode = Some(mode),
         Event::BranchPoints(points) => state.branch_points = points,
         Event::Forked(id) => state.forked = Some(id),
+        Event::Unbranched(reason) => {
+            let last = state.unbranched.as_ref().map_or(0, |last| last.attempt);
+            state.unbranched = Some(crate::chat::Unbranched {
+                attempt: last.wrapping_add(1),
+                reason,
+            });
+        }
         Event::Reset { reason } => {
             state.parent_turn_active = false;
             state.turn_confirmed = false;

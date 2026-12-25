@@ -278,6 +278,35 @@ pub fn clear_claude_permission_mode(recipe: &mut LaunchRecipe) {
     recipe.arguments = arguments;
 }
 
+/// Has Claude Code start on `model` at `effort` in place of what `recipe`
+/// names. Its own default model, and no effort, are named by leaving them out.
+pub fn apply_claude_model(recipe: &mut LaunchRecipe, model: &str, effort: Option<&str>) {
+    use super::fresh::{ArgumentArity, claude_arity};
+    let mut arguments = Vec::with_capacity(recipe.arguments.len() + 4);
+    let mut original = std::mem::take(&mut recipe.arguments).into_iter();
+    while let Some(argument) = original.next() {
+        let flag = argument
+            .split_once('=')
+            .map_or(argument.as_str(), |(flag, _)| flag);
+        let chosen = matches!(flag, "--model" | "--effort");
+        // An option's value is never read as one of these itself.
+        let value = (claude_arity(&argument) == Some(ArgumentArity::Value))
+            .then(|| original.next())
+            .flatten();
+        if !chosen {
+            arguments.push(argument);
+            arguments.extend(value);
+        }
+    }
+    if model != "default" {
+        arguments.extend(["--model".into(), model.into()]);
+    }
+    if let Some(effort) = effort {
+        arguments.extend(["--effort".into(), effort.into()]);
+    }
+    recipe.arguments = arguments;
+}
+
 /// Apply a native chat's mode to a terminal launch, or check the recorded
 /// mode when the chat has yet to report one.
 pub fn apply_terminal_permission_mode(
@@ -533,4 +562,43 @@ pub(super) fn named_acp_permission_modes(
         }
         None
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_claude_launch_takes_the_model_and_effort_chosen_since() {
+        let launched = |arguments: &[&str]| LaunchRecipe {
+            arguments: arguments.iter().map(|&argument| argument.into()).collect(),
+            program: "claude".into(),
+            working_directory: "/tmp".into(),
+            environment: Default::default(),
+            unset_environment: Default::default(),
+        };
+        let mut recipe = launched(&[
+            "--system-prompt",
+            "--model",
+            "--model=opus",
+            "--effort",
+            "low",
+            "--chrome",
+        ]);
+        apply_claude_model(&mut recipe, "sonnet", Some("high"));
+        assert_eq!(
+            recipe.arguments,
+            [
+                "--system-prompt",
+                "--model",
+                "--chrome",
+                "--model",
+                "sonnet",
+                "--effort",
+                "high"
+            ]
+        );
+        apply_claude_model(&mut recipe, "default", None);
+        assert_eq!(recipe.arguments, ["--system-prompt", "--model", "--chrome"]);
+    }
 }

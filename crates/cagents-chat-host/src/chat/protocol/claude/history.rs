@@ -85,7 +85,7 @@ impl History {
         Self::transcript(config, cwd, id).map(drop)
     }
 
-    fn transcript(
+    pub(super) fn transcript(
         config: &Path,
         cwd: &Path,
         id: &str,

@@ -638,6 +638,7 @@ impl Adapter for Claude {
             | Command::SetInterruptMode { .. }
             | Command::ListBranches
             | Command::Branch { .. } => Err("This operation is not supported by Claude".into()),
+            Command::BranchBefore { item, name } => self.branch_before(&item, &name),
             Command::Answer {
                 request_id,
                 action,
@@ -834,6 +835,9 @@ impl Adapter for Claude {
                 })
             }
         }
+    }
+    fn take_branch(&mut self) -> Option<branch::Branch> {
+        self.branch.take()
     }
     fn expendable_write(&self, frame: &Value) -> bool {
         frame["type"] == "control_request"

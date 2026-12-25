@@ -4,8 +4,8 @@ use std::{collections::BTreeSet, path::PathBuf};
 
 use super::{
     ACP_REASONING_OBSERVATIONS, AGENT_NAMES, ANTIGRAVITY_AND_MUSE, AUTOMATION_MERGES,
-    AUTOMATION_STEWARD, AUTOMATION_TRIGGERS, BACKGROUND_WORK, BROWSER_AGENTS, CHANNEL_CHECKOUT,
-    CHECK_READS, CHOICES_ONLY, COMPACTION_STATUS, CONVERSATION_ISSUES,
+    AUTOMATION_STEWARD, AUTOMATION_TRIGGERS, BACKGROUND_WORK, BRANCHES_BEFORE, BROWSER_AGENTS,
+    CHANNEL_CHECKOUT, CHECK_READS, CHOICES_ONLY, COMPACTION_STATUS, CONVERSATION_ISSUES,
     CONVERSATION_PULL_REQUEST_FILES, CONVERSATION_TAKING, DRAFT_MODEL_IN_LAUNCH, ENDED_TOOL_STATUS,
     FILE_OPENS, HISTORY_EXTENTS, IMAGE_REFUSAL, IMAGE_STEERS, INTERNAL_CHANNELS, KEPT_SCHEDULES,
     MERGED_WORKTREE_NOTICES, NOT_RESUMED_NOTICES, OWNED_SCHEDULES, PATCH_LINE_ORIGIN,
@@ -182,6 +182,12 @@ const OMITTED_FIELDS: &[(&str, &[&str], u16)] = &[
         &["stops_schedule"],
         OWNED_SCHEDULES,
     ),
+    (
+        "cagents::chat::Capabilities",
+        &["branches_before"],
+        BRANCHES_BEFORE,
+    ),
+    ("cagents::chat::Snapshot", &["unbranched"], BRANCHES_BEFORE),
     (
         "cagents::chat::schedule::Schedule",
         &["paused"],
@@ -438,6 +444,12 @@ const DECODED_WITHOUT: &[(&str, &[&str], u16)] = &[
         &["stops_schedule"],
         OWNED_SCHEDULES,
     ),
+    (
+        "cagents::chat::Capabilities",
+        &["branches_before"],
+        BRANCHES_BEFORE,
+    ),
+    ("cagents::chat::Snapshot", &["unbranched"], BRANCHES_BEFORE),
     (
         "cagents::chat::schedule::Schedule",
         &["paused"],

@@ -30,6 +30,7 @@ use std::{
 };
 #[cfg(test)]
 use std::{os::unix::process::CommandExt, process::Command as Process};
+mod branching;
 mod change_file;
 mod child_diagnostics;
 mod child_excerpt;
@@ -1162,6 +1163,7 @@ struct Actor {
     /// What was too large for a waiting request to carry.
     change_files: change_file::ChangeFiles,
     login_probe: Option<login_probe::Probe>,
+    branching: Option<branching::Branching>,
     dirty: bool,
     activity: ActivityState,
     /// What was last published beside `activity`.

@@ -321,6 +321,7 @@ impl Adapter for Omp {
                 request["entryId"] = id.ok_or("Choose the prompt to branch before")?.into();
                 step.writes.push(request);
             }
+            Command::BranchBefore { .. } => return Err(crate::chat::BRANCHES_ELSEWHERE.into()),
             Command::Answer{request_id,action,answers} => {
                 let request=self.requests.get(&request_id).ok_or("This OMP request is no longer pending.")?;
                 let response=if action=="cancel" {json!({"type":"extension_ui_response","id":request_id,"cancelled":true})}

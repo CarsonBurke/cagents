@@ -110,6 +110,11 @@ pub(super) struct PendingCommand {
 }
 
 impl PendingCommand {
+    /// Whether this asks for the chat that takes an edited message.
+    pub(super) fn starts_edited(&self) -> bool {
+        matches!(self.repeat, Some(Command::BranchBefore { .. }))
+    }
+
     pub(super) fn new(id: u64, command: &Command) -> Self {
         let text = match command {
             Command::Prompt { text, .. } if !text.trim().is_empty() => Some(text.clone()),

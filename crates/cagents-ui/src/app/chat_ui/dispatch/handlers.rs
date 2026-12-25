@@ -388,6 +388,7 @@ impl Cagents {
                 } else {
                     None
                 };
+                let edit_failed = runtime.settle_failed_copy();
                 let fork = if runtime.fork_requested && runtime.snapshot.forked != runtime.fork_seen
                 {
                     runtime.fork_requested = false;
@@ -400,6 +401,7 @@ impl Cagents {
                         fork.terminal = None;
                         fork.launch.session_id = Some(id.clone());
                         fork.launch.recipe = fork.launch.terminal_recipe()?;
+                        runtime.keep_choices(&mut fork);
                         Some(fork)
                     })
                 } else {
@@ -415,6 +417,9 @@ impl Cagents {
                 let limited = runtime.usage_limit.is_some();
                 let session = runtime.session.clone();
                 let snapshot = handle.snapshot();
+                if edit_failed {
+                    self.chat_ui.editing.remove(&target.card);
+                }
                 // Pane names use the same bounded observation cache as
                 // channel names, including secondary conversations. Only
                 // the current primary may publish a channel suggestion.
