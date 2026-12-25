@@ -598,10 +598,11 @@ impl Page {
                     widget::scrollable(widget::container(timeline).padding(
                         design::with_vertical_rail(Padding::from([space::M, space::L])),
                     ))
-                    .anchor_bottom()
                     .direction(iced::widget::scrollable::Direction::Vertical(
                         design::scrollbar(),
                     ))
+                    // After the direction, which starts out anchored to the top.
+                    .anchor_bottom()
                     .width(Length::Fill)
                     .height(Length::Fill),
                 ),
