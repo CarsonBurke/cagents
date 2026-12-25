@@ -621,8 +621,19 @@ pub enum Action {
         find_navigation::whole::Ask,
         Option<Result<Option<Box<chat::find::Found>>, String>>,
     ),
+    /// Goes on toward the turn that filed a candidate, by the ticket of the
+    /// press that asked, with what the daemon said of where it is.
+    SeekFiledTurn(u64, Option<Result<Option<Box<chat::find::Found>>, String>>),
     /// The first and last item on screen, where a search starts from.
     FindFrom(Target, Option<(String, String)>),
+    /// Where the person's own message beyond the loaded window is, by the
+    /// reader's intent it was looked for with.
+    OwnMessage(
+        Target,
+        u64,
+        chat::find::Side,
+        Result<Option<Box<chat::find::Found>>, String>,
+    ),
     FindTryAgain(Target),
     FindHighlight(Target, u64),
     FindHighlighted(
@@ -889,6 +900,7 @@ impl Action {
             | Self::FindGroups(target, ..)
             | Self::FindWhole(target, ..)
             | Self::FindFrom(target, ..)
+            | Self::OwnMessage(target, ..)
             | Self::FindRoomChanged(target, ..)
             | Self::FindRoomSettled(target)
             | Self::FindHighlight(target, ..)
@@ -925,7 +937,10 @@ impl Action {
             | Self::ChatCloseAcknowledgementsFinished { .. }
             | Self::RetryChatCloseAcknowledgements(..)
             | Self::UpdateRecoveryAnswered(..)
-            | Self::UpdateRecoveryDue => {
+            | Self::UpdateRecoveryDue
+            // Each step only looks whether the turn is there yet, or scrolls to
+            // it.
+            | Self::SeekFiledTurn(..) => {
                 Some(LocalScope::Visible)
             }
             _ => None,
@@ -1193,7 +1208,9 @@ impl Action {
             Self::FindRetry(..) => "FindRetry",
             Self::FindGroups(..) => "FindGroups",
             Self::FindWhole(..) => "FindWhole",
+            Self::SeekFiledTurn(..) => "SeekFiledTurn",
             Self::FindFrom(..) => "FindFrom",
+            Self::OwnMessage(..) => "OwnMessage",
             Self::FindTryAgain(..) => "FindTryAgain",
             Self::FindHighlight(..) => "FindHighlight",
             Self::FindHighlighted(..) => "FindHighlighted",
@@ -1307,7 +1324,9 @@ impl Action {
                 | Self::FindAvailable
                 | Self::FindGroups(..)
                 | Self::FindWhole(..)
+                | Self::SeekFiledTurn(..)
                 | Self::FindFrom(..)
+                | Self::OwnMessage(..)
                 // The sensor reports a size once.
                 | Self::FindRoomChanged(..)
                 | Self::FindRoomSettled(..)
@@ -1558,6 +1577,39 @@ impl Action {
             | Self::ModelQuery(target, _)
             | Self::AccountQuery(target, _)
             | Self::ModelRail(target, _) => Some(*target),
+            Self::Answer(submission) => Some(submission.target),
+            _ => None,
+        }
+    }
+
+    /// The chat whose draft the person changes with this, or whose request
+    /// they answer.
+    pub(super) fn writes_or_answers(&self) -> Option<Target> {
+        match self {
+            Self::Composer(target, action) if action.is_edit() => Some(*target),
+            Self::ComposerUndo(target, _)
+            | Self::HistoryOlder(target)
+            | Self::HistoryNewer(target)
+            | Self::AppendProviderDraft(target)
+            | Self::AcceptSuggestion(target, _)
+            | Self::Complete(target, _, _)
+            | Self::Attach(target)
+            | Self::Paste(target)
+            | Self::Dropped(target, _)
+            | Self::RemoveAttachment(target, ..)
+            | Self::Quote(target, _)
+            | Self::RemoveQuote(target, ..)
+            | Self::Field(target, _, _, _)
+            | Self::Choice(target, _, _, _)
+            | Self::DenialNote(target, _, _)
+            | Self::CloseDenialNote(target, _)
+            | Self::RefuseRequest(target, _)
+            | Self::AskForChangesWithDraft(target)
+            | Self::ComposerName(target, _)
+            | Self::TakeBackQueued(target, _)
+            | Self::TakeBackAllQueued(target)
+            | Self::Dictate(target)
+            | Self::DictationDiscard(target) => Some(*target),
             Self::Answer(submission) => Some(submission.target),
             _ => None,
         }

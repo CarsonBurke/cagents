@@ -30,8 +30,10 @@ pub(super) fn schedule_phrase(pattern: &SchedulePattern) -> String {
     }
 }
 
+/// `checkout` is the main checkout of the project `automation` runs in.
 pub(super) fn launch_description<'a>(
     automation: &'a Automation,
+    checkout: &std::path::Path,
     mut accounts: impl Iterator<Item = &'a AccountChoice>,
     calendar: &Calendar,
     now: bool,
@@ -46,7 +48,6 @@ pub(super) fn launch_description<'a>(
             }),
     };
     let agent = &definition.agent;
-    let checkout = crate::workspace_model::primary_checkout(&agent.target.repository);
     let directory = crate::ui_controls::display_path(&agent.target.directory);
     let place = if checkout == agent.target.directory {
         directory

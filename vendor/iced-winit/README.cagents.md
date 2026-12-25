@@ -214,6 +214,14 @@ focus has moved to it, so no key typed meanwhile is lost. `platform_specific::po
 application whether the shell bound xdg_wm_base, and so can show popups at
 all. Remove this when the pinned dependency offers equivalent routing.
 
+A screen reader hears focus only from the surface that says it is focused, so
+a popup the toplevel's keys are routed to says so in the toplevel's stead for
+as long as either has the platform's keyboard (`a11y::HostFocus`,
+`Control::RoutesKeyboard`), and the last of several does. Without that a
+reader stayed on the control behind a dialog or the command palette. In a
+tree, an open list inside a modal dialog holds the reader's focus rather than
+the dialog (`modal_focus`).
+
 The runner drops the application's `run_instance` future when it completes and
 then ignores further events, including those `process_event` delivers to
 itself while polling. An event delivered between that completion and the event

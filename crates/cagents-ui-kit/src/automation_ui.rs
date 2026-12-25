@@ -1660,6 +1660,8 @@ pub struct State {
     unlisted_accounts: BTreeSet<AccountId>,
     /// Providers turned off in the settings, which the editor does not offer.
     turned_off: BTreeSet<Provider>,
+    /// The main checkouts that their project's key doesn't name, by that key.
+    main_checkouts: HashMap<std::path::PathBuf, std::path::PathBuf>,
     /// Pending proposals waiting for approval, counted on the pane's tabs.
     pending_requests: PendingRequests,
     /// The automations the system paused that the user hasn't looked at
@@ -2104,6 +2106,22 @@ impl State {
     /// offers for an automation that does not already run on one.
     pub fn set_turned_off(&mut self, turned_off: BTreeSet<Provider>) {
         self.turned_off = turned_off;
+    }
+
+    /// The main checkouts kept apart from the Git directory that keys their
+    /// project, by that key.
+    pub fn set_main_checkouts(
+        &mut self,
+        main_checkouts: HashMap<std::path::PathBuf, std::path::PathBuf>,
+    ) {
+        self.main_checkouts = main_checkouts;
+    }
+
+    fn main_checkout<'a>(&'a self, repository: &'a std::path::Path) -> &'a std::path::Path {
+        self.main_checkouts.get(repository).map_or_else(
+            || crate::workspace_model::primary_checkout(repository),
+            |checkout| checkout.as_path(),
+        )
     }
 
     fn clear_error(&mut self) {
@@ -4651,6 +4669,9 @@ impl State {
                     } else {
                         launch_description(
                             &confirmation.automation,
+                            self.main_checkout(
+                                &confirmation.automation.definition.agent.target.repository,
+                            ),
                             self.accounts.iter().chain(&self.archived_accounts),
                             calendar,
                             question == Question::RunAutomationNow,
@@ -5079,6 +5100,7 @@ impl State {
                         if open {
                             content = content.push(launch_description(
                                 selected,
+                                self.main_checkout(&selected.definition.agent.target.repository),
                                 self.accounts.iter().chain(&self.archived_accounts),
                                 calendar,
                                 false,

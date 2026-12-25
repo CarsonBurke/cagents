@@ -360,6 +360,135 @@ fn the_reviewers_reuse_time_carries_over_when_added_or_brought_up_to_date() {
     }
 }
 
+/// The fixture host with only a `--separate-git-dir` project open, whose
+/// checkout nothing names, and its built-ins added at the key: that key, and
+/// the checkout.
+fn seeded_at_a_git_directory() -> (SharedHost, PathBuf, PathBuf) {
+    use crate::{model::ProjectKind, workspace_model::ModelEdit};
+    let (host, _, path) = crate::host::agent_execution::tests::fixture();
+    let root = path.parent().unwrap().canonicalize().unwrap();
+    git(
+        &root,
+        &["init", "--template=", "--separate-git-dir", "kept", "work"],
+    );
+    let (key, checkout) = (root.join("kept"), root.join("work"));
+    {
+        let registry = agent_execution::registry(&host).unwrap();
+        let mut registry = registry.lock().unwrap();
+        for project in registry.projects().unwrap() {
+            registry
+                .apply(&ModelEdit::CloseProject {
+                    repository: project.repository,
+                })
+                .unwrap();
+        }
+        registry
+            .apply(&ModelEdit::OpenProject {
+                repository: key.clone(),
+                name: "work".into(),
+                kind: ProjectKind::Git,
+            })
+            .unwrap();
+    }
+    assert!(seed_from(&host, None));
+    (host, key, checkout)
+}
+
+fn git(directory: &Path, arguments: &[&str]) {
+    let output = std::process::Command::new("git")
+        .current_dir(directory)
+        .args(arguments)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn reviewer(host: &SharedHost) -> crate::automations::Automation {
+    let (id, _) = seeded_reviewer(host).unwrap();
+    agent_execution::registry(host)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .automation(id)
+        .unwrap()
+}
+
+/// Moving an automation pauses it for new consent, so one saved at a Git
+/// directory moves only when the person chooses another place.
+#[test]
+fn an_edit_of_something_else_keeps_an_automation_at_a_git_directory() {
+    if crate::host::agent_execution::tests::isolated(
+        "host::automations::builtins::tests::an_edit_of_something_else_keeps_an_automation_at_a_git_directory",
+    )
+    .is_some()
+    {
+        return;
+    }
+    let (host, key, checkout) = seeded_at_a_git_directory();
+    let added = reviewer(&host);
+    let target = added.definition.agent.target.clone();
+    assert_eq!(target.directory, key);
+    agent_execution::registry(&host)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .set_event_automation_enabled(added.id, added.revision, true, true, 1)
+        .unwrap();
+    // From here on, the checkout can be found.
+    git(&checkout, &["config", "core.worktree", "../work"]);
+
+    // Brought up to date from an earlier release's default.
+    let first = builtin::default_at(PERMISSION_REVIEWER, 1, target.clone()).unwrap();
+    service::edit(&host, added.id, reviewer(&host).revision, first).unwrap();
+    assert_eq!(reviewer(&host).definition.builtin.unwrap().version, 1);
+    assert!(seed_from(&host, None));
+    let upgraded = reviewer(&host);
+    assert_eq!(
+        upgraded.definition.builtin.as_ref().unwrap().version,
+        builtin::latest(PERMISSION_REVIEWER).unwrap()
+    );
+    assert!(upgraded.enabled);
+    assert_eq!(upgraded.definition.agent.target, target);
+
+    let mut definition = upgraded.definition;
+    definition.name = "Answers prompts".into();
+    let renamed = service::edit(&host, added.id, upgraded.revision, definition).unwrap();
+    assert_eq!(renamed.definition.name, "Answers prompts");
+    assert!(renamed.enabled);
+    assert_eq!(renamed.definition.agent.target, target);
+
+    // Choosing the main checkout moves it, for the person to enable again.
+    let mut definition = renamed.definition;
+    definition.agent.target.directory = checkout.clone();
+    let moved = service::edit(&host, added.id, renamed.revision, definition).unwrap();
+    assert_eq!(moved.definition.agent.target.directory, checkout);
+    assert!(!moved.enabled);
+}
+
+#[test]
+fn a_built_in_added_at_a_git_directory_is_not_enabled_without_its_checkout() {
+    if crate::host::agent_execution::tests::isolated(
+        "host::automations::builtins::tests::a_built_in_added_at_a_git_directory_is_not_enabled_without_its_checkout",
+    )
+    .is_some()
+    {
+        return;
+    }
+    let (host, key, _) = seeded_at_a_git_directory();
+    let added = reviewer(&host);
+    assert_eq!(added.definition.agent.target.directory, key);
+    assert!(!added.enabled);
+    assert_eq!(
+        service::enabled(&host, added.id, added.revision, true, true).unwrap_err(),
+        crate::project_location::NO_MAIN_CHECKOUT
+    );
+    assert!(!reviewer(&host).enabled);
+}
+
 /// An update may have just handed the Permission reviewer's conversation to
 /// this daemon. Closing it records that first, with the lineage the update's
 /// census check needs, in the evidence the update reads; a conversation no

@@ -100,6 +100,12 @@ impl SidebarState {
         self.nav.lists_panes(project)
     }
 
+    /// What the list draws under `project`'s heading besides its channels,
+    /// and so whether pressing the heading has anything to fold.
+    pub fn listed_under(&self, project: &SidebarProject) -> navigation::Listed {
+        self.nav.listed_under(project)
+    }
+
     /// Whether any project's pane rows may be drawn, and so which of them
     /// is current matters to the list.
     pub(super) fn draws_pane_rows(&self) -> bool {
@@ -2360,6 +2366,7 @@ impl SidebarState {
         // carries to another one, where it would act on what is not shown.
         self.git_confirmation = None;
         self.panel_selection = None;
+        self.change_selection = None;
         true
     }
 
@@ -2697,6 +2704,10 @@ impl SidebarState {
             SidebarAction::ChangePage { scope, page, .. } => {
                 self.change_pages.insert(*scope, *page);
             }
+            SidebarAction::ClearPickedChanges { key } => {
+                self.change_selection
+                    .take_if(|selection| selection.is_in(key));
+            }
             SidebarAction::RequestDiscard { key, request } => {
                 self.discard = Some(DiscardConfirmation {
                     key: key.clone(),
@@ -2838,6 +2849,8 @@ impl SidebarState {
             | SidebarAction::SkipOperation { .. }
             | SidebarAction::UndoDiscard { .. }
             | SidebarAction::ChangeGroup { .. }
+            | SidebarAction::SelectChanges { .. }
+            | SidebarAction::ChangePicked { .. }
             | SidebarAction::Unstage { .. }
             | SidebarAction::Commit { .. }
             | SidebarAction::CommitAll { .. }

@@ -2482,8 +2482,8 @@ impl Codex {
                 for question in array(params, "questions")? {
                     // Answers go back by question id, so two with one id can't
                     // both be answered. Refusing them keeps the session.
-                    let asked = string(question, "id")?;
-                    if fields.iter().any(|field| field.id == asked) {
+                    let id = string(question, "id")?;
+                    if fields.iter().any(|field| field.id == id) {
                         step.writes.push(json!({"id":frame["id"],"error":{
                             "code":-32602,"message":"Two questions have the same id"
                         }}));
