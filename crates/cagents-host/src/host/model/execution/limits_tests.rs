@@ -1257,9 +1257,14 @@ fn a_cut_off_session_goes_on_until_its_run_ends_or_a_person_takes_over() {
             (run.agent, chat(&registry, run.id))
         };
         let going_on = |registry: &Registry| registry.cut_off_sessions_going_on().unwrap();
+        let waits = |registry: &Registry| {
+            let runs = registry.cut_off_runs_going_on().unwrap();
+            runs.iter().map(|cut| cut.waits).collect::<Vec<_>>()
+        };
         assert!(going_on(&registry).is_empty(), "{case}");
         registry.interrupt_unproven_agent_runs(6).unwrap();
         assert_eq!(going_on(&registry), BTreeSet::from([cut]), "{case}");
+        assert_eq!(waits(&registry), [true], "{case}");
         if case == "taken over" {
             registry.claim_agent_interaction(agent, None).unwrap();
             assert!(going_on(&registry).is_empty());
@@ -1279,6 +1284,7 @@ fn a_cut_off_session_goes_on_until_its_run_ends_or_a_person_takes_over() {
         if case == "ends" {
             start(&mut registry, run, 8);
             assert_eq!(going_on(&registry), BTreeSet::from([cut]));
+            assert_eq!(waits(&registry), [false], "it is under way");
         }
         let revision = registry.agent_run(run).unwrap().revision;
         let state = if case == "ends" {

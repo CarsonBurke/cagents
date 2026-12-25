@@ -734,6 +734,8 @@ impl Claude {
                 context_result_window,
                 context_usage_stale,
                 history,
+                // The rest of the file is read on whichever process runs.
+                history_rest,
                 history_error,
                 history_only,
                 forced_history,

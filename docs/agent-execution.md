@@ -218,9 +218,11 @@ with its `session`, `provider`, `title`, `agent` and the `failure` that stopped
 it, and `data.in_app_only`, how many more only their panes in the app can
 reopen. `agent close` still retires a stopped agent.
 
+`agent status`, `agent wait` and `agent close` take several agents.
+
 Every command takes an agent by its exact name, or an agent or run by its whole ID or a unique prefix of one, at least four characters long, matched against the caller's open agents and their latest runs; an ambiguous prefix fails and names the candidates. An agent handle stands for its latest run, and a run handle for its agent. A whole ID outside that list is passed on as an agent, or to `wait` as an older run. The ID of an agent's session, as `cagents ls` lists it, names the agent too. Names resolve without case sensitivity and take precedence over ID prefixes. People read eight-character IDs; JSON always carries whole ones.
 
-Human output is compact: one line per agent, and a run's state followed by the last 400 lines of its result (`--tail N`, or `--full`). Lines before those that show a picture in Markdown are printed too, up to eight. `--json` before `agent` selects the regular CLI envelope. Spawn/send return `data.agent`, `data.run`, `data.created`, and `data.idempotency_key`, plus `data.timed_out` with `--wait`; status returns `data.agent`, `data.run`, and `data.timed_out`; wait always returns `data.results` (each with `agent`, `run`, and `outcome`), `data.timed_out`, `data.ended_by`, and the aggregate `data.outcome`; list returns `data.agents`, a compact row per agent: its `id`, `name`, `provider`, `model`, `account`, lowercase `state`, `taken_over` where a person took the agent over after its run was interrupted, latest `run`, `project` name, `directory`, `channel` or `worktree`, hosted `session` and `console` IDs, `stopped` where work was cut off, `background` where an agent left a command running or will go on by itself (the STILL GOING column in the text; `data.background_unknown` is true when the sessions could not be listed), and `created_at` in Unix seconds, leaving out what an agent lacks, such as a name or model it was not given. There `id` is the agent's ID and `session` its session's, where a session listing's `id` is the session's and `agent` the agent's. `agent status` prints an agent's whole record, its hosted session's and console's launch recipes included, though no recipe includes its `environment`, whose values can be credentials. `agent list --fields name,state,run` returns only those fields of each row, stating every field named; requests, answer, and interrupt return `data.requests`, the requests still pending; `agent requests` without an agent returns `data.agents` instead, each with its `agent` and `requests`, or the `error` that kept them from being read.
+Human output is compact: one line per agent, and a run's state followed by the last 400 lines of its result (`--tail N`, or `--full`). Lines before those that show a picture in Markdown are printed too, up to eight. `--json` before `agent` selects the regular CLI envelope. Spawn/send return `data.agent`, `data.run`, `data.created`, and `data.idempotency_key`, plus `data.timed_out` with `--wait`; status returns `data.agent`, `data.run`, and `data.timed_out`, or one such entry per agent in `data.agents` when several are named; wait always returns `data.results` (each with `agent`, `run`, and `outcome`), `data.timed_out`, `data.ended_by`, and the aggregate `data.outcome`; list returns `data.agents`, a compact row per agent: its `id`, `name`, `provider`, `model`, `account`, lowercase `state`, `taken_over` where a person took the agent over after its run was interrupted, latest `run`, `project` name, `directory`, `channel` or `worktree`, hosted `session` and `console` IDs, `stopped` where work was cut off, `background` where an agent left a command running or will go on by itself (the STILL GOING column in the text; `data.background_unknown` is true when the sessions could not be listed), and `created_at` in Unix seconds, leaving out what an agent lacks, such as a name or model it was not given. There `id` is the agent's ID and `session` its session's, where a session listing's `id` is the session's and `agent` the agent's. `agent status` prints an agent's whole record, its hosted session's and console's launch recipes included, though no recipe includes its `environment`, whose values can be credentials. `agent list --fields name,state,run` returns only those fields of each row, stating every field named; requests, answer, and interrupt return `data.requests`, the requests still pending; `agent requests` without an agent returns `data.agents` instead, each with its `agent` and `requests`, or the `error` that kept them from being read.
 
 An agent can start another turn on its own after its last run ends. While that
 turn is active, `list` reports the agent's current state. `status` and `wait`
@@ -510,13 +512,21 @@ couldn't do another way; it only stopped legitimate work, such as a lead agent
 arranging its workers' panes and channels. Such a session may also change
 other sessions and the shared workspace: move, rename, resize and close their
 panes, terminals and channels, and use the daemon's other workspace, file and
-lifecycle requests. Its permission is read again on every request, so a
-session whose mode is lowered loses this at once. Each such change is written
-to the daemon log with the agent's lineage, and a request that names an
-authority must carry the session's own, so commands, candidates, messages and
-account resets record the agent rather than the person. A linked computer's
-session keeps the lineage rule whatever its permission, since it does not run
-as this computer's user.
+lifecycle requests. It may merge a pull request (`cagents work merge`), remove
+a worktree and bring it back (`cagents work rm`, `cagents work restore`) and
+approve a project's worktree setup commands (`cagents work setup trust`), each
+with the checks the person gets. Its permission is read again on every
+request, so a session whose mode is lowered loses this at once. Each such
+change is written to the daemon log with the agent's lineage, and a request
+that names an authority must carry the session's own, so commands, candidates,
+messages and account resets record the agent rather than the person. A merge,
+a removal, a restore and an approval are logged once each, when they are over,
+with the pull request, worktree or project and whether it was done, refused or
+unknown. The CLI also lets it change the saved Linear key once the daemon
+confirms its permission; the key is in the desktop keyring, not the daemon, so
+the log doesn't name that change. A linked computer's session keeps the
+lineage rule whatever its permission, since it does not run as this computer's
+user.
 
 Some requests stay the person's even for a session with Full permission. They
 are consent guardrails, not security boundaries: an unsandboxed agent could
@@ -544,8 +554,7 @@ from taking the person's decision or voice. They are:
 - reporting where the person is watching or what they have seen, such as
   notification presence and acknowledgement, which decides whether a request
   for their decision reaches them, and sending them test notifications;
-- reviewing a candidate and giving the go-ahead to land it;
-- accepting what removing a worktree from the Work board would lose.
+- reviewing a candidate and giving the go-ahead to land it.
 
 Each refusal says which, and what to do instead. Browser panes keep their own
 rules: an agent moves one only while its lineage controls it. It closes one,

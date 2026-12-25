@@ -184,17 +184,19 @@ fn list_lines(panes: &[BrowserPane], agent: bool) -> String {
         .iter()
         .map(|pane| {
             let browser = short(pane.browser);
+            let owner = format::visible(&pane.owner);
             match pane.control {
                 BrowserControl::Agent => format!(
-                    "{browser}  {}  {}  ({}'s)",
-                    pane.url, pane.title, pane.owner
+                    "{browser}  {}  {}  ({owner}'s)",
+                    pane.url,
+                    format::visible(&pane.title)
                 ),
                 // The daemon doesn't say what the person's page shows.
                 BrowserControl::Person => {
-                    format!("{browser}  (taken over by the person from {})", pane.owner)
+                    format!("{browser}  (taken over by the person from {owner})")
                 }
                 BrowserControl::Ended => {
-                    format!("{browser}  (the person's; {} closed)", pane.owner)
+                    format!("{browser}  (the person's; {owner} closed)")
                 }
             }
         })
@@ -334,6 +336,19 @@ mod tests {
             format!(
                 "{}  (taken over by the person from scout)",
                 short(panes[1].browser)
+            )
+        );
+    }
+
+    #[test]
+    fn a_page_title_takes_one_line() {
+        let mut page = pane(BrowserControl::Agent);
+        page.title = "Release\nnotes\t 1.2".into();
+        assert_eq!(
+            list_lines(&[page.clone()], true),
+            format!(
+                "{}  https://example.com/  Release notes 1.2  (scout's)",
+                short(page.browser)
             )
         );
     }

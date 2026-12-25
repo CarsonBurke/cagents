@@ -304,7 +304,7 @@ impl Step {
                 Act::Inbox { waits: false } => ("Checked", "the inbox".into()),
                 Act::Inbox { waits: true } => ("Waited for", "a message".into()),
                 Act::Agents => ("Listed", "its agents".into()),
-                Act::Status { agent } => ("Checked on", name(agent)),
+                Act::Status { agents } => ("Checked on", names(agents)),
                 // Codex names the agents waited on only once the wait ends.
                 Act::Wait { agents } if agents.is_empty() => ("Waited for", "agents".into()),
                 Act::Wait { agents } => ("Waited for", names(agents)),

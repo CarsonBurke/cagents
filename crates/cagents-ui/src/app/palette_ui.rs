@@ -773,33 +773,10 @@ fn command_icon(command: Command) -> crate::ui_controls::Icon {
     }
 }
 
-/// The palette's and the rename field's card. A `Card`'s fill is
-/// translucent, which let the pane beneath show through the overlay's text, so
-/// the same fill is laid over the window's own here.
+/// The shared elevated card surface for floating overlays (command palette,
+/// shortcut recorder, command runner, rename dialog, and quick chat).
 pub(super) fn overlay_card() -> cosmic::theme::Container<'static> {
-    cosmic::theme::Container::custom(|theme| {
-        let window: iced::Color = theme.cosmic().bg_color().into();
-        let component = &theme.current_container().component;
-        let fill: iced::Color = component.base.into();
-        let over = |under: f32, above: f32| under + (above - under) * fill.a;
-        widget::container::Style {
-            background: Some(iced::Background::Color(iced::Color {
-                r: over(window.r, fill.r),
-                g: over(window.g, fill.g),
-                b: over(window.b, fill.b),
-                a: 1.0,
-            })),
-            text_color: Some(component.on.into()),
-            icon_color: Some(component.on.into()),
-            border: iced::Border {
-                color: design::component_rule(theme),
-                width: design::BORDER_WIDTH,
-                radius: design::RADIUS_M.into(),
-            },
-            shadow: design::ELEVATION,
-            ..Default::default()
-        }
-    })
+    design::elevated()
 }
 
 /// A result row: filled when it is the selection, more faintly under the
@@ -2973,7 +2950,7 @@ impl Cagents {
                         widget::scrollable(rows)
                             .id(widget::Id::new("palette.commands"))
                             .height(Length::Shrink),
-                        design::component_base,
+                        design::floating_fill,
                     ))
                     .max_height(RESULTS_HEIGHT),
                     &self.palette.results,
@@ -2982,6 +2959,7 @@ impl Cagents {
                 ),
             );
         }
+        column.push(design::horizontal_rule());
         // The reason a result was refused stands over the keys, both on the
         // field glyph's column.
         fn foot(line: Element<'_, Message>) -> Element<'_, Message> {

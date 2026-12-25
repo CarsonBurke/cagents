@@ -995,9 +995,9 @@ impl Operation for WorkSentBack {
     type Reply = WorkSentBackReply;
 }
 
-/// Asks about merging a pull request, or merges it, for the person; see
-/// [`crate::github::merging`]. No agent may, whatever its approvals. JSON, so
-/// a reason added later is refused by name rather than misread.
+/// Asks about merging a pull request, or merges it, for the person or an agent
+/// with Full approvals; see [`crate::github::merging`]. JSON, so a reason added
+/// later is refused by name rather than misread.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MergePullRequest(
     #[serde(with = "automation_reply_json")] pub cagents_repository::github::merging::Request,
@@ -2087,6 +2087,7 @@ mod tests {
             }],
             unchecked: Vec::new(),
             settled: Vec::new(),
+            waiting: Vec::new(),
         });
         let mut frames = serde_json::Map::new();
         frames.insert("feature".into(), ChatUnfinished::CAPABILITY.name().into());

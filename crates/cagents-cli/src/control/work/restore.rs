@@ -8,17 +8,7 @@ pub(super) fn restore(
     project: Option<PathBuf>,
     context: &ServiceRequestContext,
 ) -> Result<CommandOutput, AppError> {
-    if context.hosted_agent() {
-        return Err(AppError::new(
-            "work_restore_user_only",
-            format!(
-                "Only the person can bring back a removed worktree. Ask them to run `{} work restore {}`",
-                super::super::format::program(),
-                super::super::format::shell_word(name),
-            ),
-        ));
-    }
-    let mut daemon = Daemon::connect(context, false)?;
+    let mut daemon = Daemon::connect_to_change(context)?;
     // The name says which project it is in, wherever this runs.
     let scope = match project {
         Some(project) => daemon.scope(Some(project))?,

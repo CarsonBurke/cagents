@@ -3084,7 +3084,7 @@ impl<E: ProcessExecutor + Send + Sync> GitHubReviewApi for GitHubService<E> {
         head: &str,
         cancellation: &CancellationToken,
     ) -> Result<String, GitHubError> {
-        key.validate()?;
+        key.validate_plain()?;
         validate_review_oid(base)?;
         validate_review_oid(head)?;
         let endpoint = format!(

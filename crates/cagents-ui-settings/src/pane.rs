@@ -97,6 +97,8 @@ pub struct UpdateSummary {
     pub status: String,
     /// Whether `status` reports a failed check or update.
     pub failed: bool,
+    /// Whether a notice reported that failure.
+    pub noticed: bool,
     /// The check button's label, when the page offers one: only to recover
     /// from a failure, or to check while automatic checks are off.
     pub check_label: Option<&'static str>,
@@ -257,6 +259,11 @@ fn step_value(value: f32) -> String {
     value.trim_end_matches('0').trim_end_matches('.').to_owned()
 }
 
+/// The part of a number's stepper that `part` names.
+fn stepper_button(field: SettingsField, part: &str) -> widget::Id {
+    widget::Id::new(format!("settings.step.{part}.{field:?}"))
+}
+
 /// A number changed a step at a time, shown as `show` words it. A saved value
 /// outside the steps is shown as it is and kept until it is changed.
 fn setting_stepper<'a>(
@@ -280,32 +287,77 @@ fn setting_stepper<'a>(
     };
     // Resetting shows only once there is something to reset, in room kept
     // for it, so the other buttons never move.
-    let reset: Element<'a, Action> = if current == default {
+    let changed = current != default;
+    let reset: Element<'a, Action> = if changed {
+        ui_controls::icon_button(Icon::Undo, format!("Reset {label}"))
+            .id(stepper_button(field, "reset"))
+            .on_press(change(default))
+            .into()
+    } else {
         iced::widget::Space::new()
             .width(design::PRIMARY_CONTROL_SIZE)
             .into()
-    } else {
-        ui_controls::icon_button(Icon::Undo, format!("Reset {label}"))
-            .on_press(change(default))
+    };
+    // A button stays under the keyboard as the last step disables it, and
+    // says why it is.
+    let step_button = |icon: Icon,
+                       part: &str,
+                       title: String,
+                       next: Option<f32>,
+                       end: &'static str|
+     -> Element<'a, Action> {
+        let tip: interaction::TipBody<'a> = if next.is_some() {
+            title.into()
+        } else {
+            interaction::RichTip::new(title).note(end).into()
+        };
+        ui_controls::icon_button(icon, tip)
+            .id(stepper_button(field, part))
+            .focus_stop()
+            .on_press_maybe(next.map(change))
             .into()
     };
+    let shown = show(current);
+    // The keyboard is on a button as the value changes.
+    let said = interaction::said_on_change(
+        stepper_button(field, "value"),
+        Some(format!("{label}, {shown}")),
+    );
     let control = widget::row::with_children(vec![
         reset,
-        ui_controls::icon_button(Icon::Minus, format!("Decrease {label}"))
-            .on_press_maybe((current > min).then(|| change(current - step)))
-            .into(),
-        widget::container(design::body(show(current)))
-            .center_x(72)
-            .center_y(design::PRIMARY_CONTROL_SIZE)
-            .into(),
-        ui_controls::icon_button(Icon::Plus, format!("Increase {label}"))
-            .on_press_maybe((current < max).then(|| change(current + step)))
-            .into(),
+        step_button(
+            Icon::Minus,
+            "decrease",
+            format!("Decrease {label}"),
+            (current > min).then_some(current - step),
+            "Already at its lowest",
+        ),
+        widget::container(widget::row::with_children(vec![
+            design::body(shown).into(),
+            said,
+        ]))
+        .center_x(72)
+        .center_y(design::PRIMARY_CONTROL_SIZE)
+        .into(),
+        step_button(
+            Icon::Plus,
+            "increase",
+            format!("Increase {label}"),
+            (current < max).then_some(current + step),
+            "Already at its highest",
+        ),
     ])
     .spacing(space::XS)
     .align_y(Alignment::Center)
-    .width(Length::Shrink)
-    .into();
+    .width(Length::Shrink);
+    // Reset goes once pressed, and hands the keyboard to the button beside it.
+    let control = interaction::focus_fallbacks(
+        control,
+        vec![(
+            changed.then(|| stepper_button(field, "reset")),
+            stepper_button(field, "decrease"),
+        )],
+    );
     setting_field(label, detail, control)
 }
 
@@ -448,7 +500,7 @@ fn trust_settings<'a>(
         settings.push(
             setting_field(
                 "Trusted projects",
-                "New chats leave out what a project you turn off brings, even if you trusted it in the provider. Muse, Antigravity and Oh My Pi can still run some of it.",
+                "New chats leave out what a project you turn off brings, even if you trusted it in the agent. Muse, Antigravity and Oh My Pi can still run some of it.",
                 widget::column::with_children(switches)
                     .spacing(space::S)
                     .into(),
@@ -665,6 +717,8 @@ pub struct DictationSettings<'a> {
     pub downloading: Option<(&'static str, u64, u64)>,
     /// Why the last download or removal failed.
     pub problem: Option<&'a str>,
+    /// The models whose own last download or removal failed.
+    pub failed: &'a [&'static str],
 }
 
 fn settings_category_controls<'a>(
@@ -794,7 +848,17 @@ fn settings_category_controls<'a>(
             } else {
                 status.into()
             };
-            let mut update_row: Vec<Element<'a, Action>> = vec![status];
+            // Where updates stand as the page opens, and the answer to Check
+            // for updates, unless a notice says it.
+            let said = interaction::said(
+                widget::Id::new("settings.updates.status"),
+                (!updates.noticed).then(|| updates.status.clone()),
+            );
+            let mut update_row: Vec<Element<'a, Action>> = vec![
+                widget::row::with_children(vec![status, said])
+                    .width(Length::Fill)
+                    .into(),
+            ];
             if let Some((url, _)) = &updates.installer {
                 update_row.push(release_notes_button(url));
                 update_row.push(
@@ -1740,6 +1804,11 @@ fn settings_icon(name: Icon) -> widget::icon::Icon {
     name.handle().icon().size(16)
 }
 
+/// A page's row in the rail.
+fn category_row(item: SettingsCategory) -> widget::Id {
+    widget::Id::new(format!("settings.category.{item:?}"))
+}
+
 fn category_button<'a>(
     item: SettingsCategory,
     selected: bool,
@@ -1747,6 +1816,7 @@ fn category_button<'a>(
 ) -> Element<'a, Action> {
     let mut row = ui_controls::list_row(Some(category_icon(item)), item.label())
         .selected(selected)
+        .id(category_row(item))
         .on_press(Action::SelectSettingsCategory(item));
     if refused {
         // Points back to a refused value from wherever the user went next.
@@ -1916,7 +1986,11 @@ fn settings_layout<'a>(
                     // Results come from every page, so none is marked as the
                     // one being read.
                     SettingsCategory::listed().map(|item| {
-                        category_button(item, !searching && item == category, refused(item))
+                        interaction::keyboard_list_row(category_button(
+                            item,
+                            !searching && item == category,
+                            refused(item),
+                        ))
                     }),
                 )
                 .spacing(space::XXS)
@@ -1933,7 +2007,11 @@ fn settings_layout<'a>(
         .class(cosmic::style::iced::Scrollable::Minimal)
         .width(Length::Fill)
         .height(Length::Fill);
-        let categories = interaction::overflow_fade_y(categories, design::base);
+        // Around the scrolling, so that the arrows scroll to the row they reach.
+        let categories = interaction::keyboard_list(
+            interaction::overflow_fade_y(categories, design::base),
+            true,
+        );
         widget::column::with_children(vec![
             widget::container(search)
                 .padding(design::list::edge_padding(space::M, 0.0))
@@ -2215,6 +2293,28 @@ fn dictation_group<'a>(
                 None if installed => format!("Downloaded, {size} MB"),
                 None => format!("{size} MB to download"),
             };
+            // What a screen reader is told, without the figures, which change
+            // with every megabyte.
+            let state = if downloading.is_some() {
+                "Downloading"
+            } else {
+                status.as_str()
+            };
+            let described = format!("{}. {state}", model.languages);
+            // The keyboard is on the command, or elsewhere by the time a
+            // download ends or is cancelled. Why one failed is said beneath
+            // the models, so that model says nothing until it is tried again.
+            let said = interaction::said_on_change(
+                widget::Id::new(format!("settings.dictation.{}", model.id)),
+                if downloading.is_some() {
+                    Some(format!("Downloading {}", model.name))
+                } else if installed {
+                    Some(format!("{} is downloaded", model.name))
+                } else {
+                    (!dictation.failed.contains(&model.id))
+                        .then(|| format!("{} isn’t downloaded", model.name))
+                },
+            );
             let marker: Element<'a, Action> = if selected {
                 settings_icon(Icon::Check).into()
             } else {
@@ -2235,6 +2335,7 @@ fn dictation_group<'a>(
                 .align_y(Alignment::Center),
             )
             .name(model.name)
+            .description(described)
             .class(sidebar::sidebar_button_style(selected))
             .selected(selected)
             .padding([space::XS, space::S])
@@ -2273,9 +2374,11 @@ fn dictation_group<'a>(
                         .into(),
                 }
             };
-            widget::row::with_children(vec![choice.into(), command])
+            let row = widget::row::with_children(vec![choice.into(), command])
                 .spacing(space::S)
-                .align_y(Alignment::Center)
+                .align_y(Alignment::Center);
+            widget::column::with_children(vec![row.into(), said])
+                .width(Length::Fill)
                 .into()
         })
         .collect();
@@ -3318,6 +3421,7 @@ mod keyboard_table_tests {
             updates: UpdateSummary {
                 status: String::new(),
                 failed: false,
+                noticed: false,
                 check_label: None,
                 open_log: false,
                 can_check: false,
@@ -3447,7 +3551,7 @@ mod keyboard_table_tests {
         assert!(says(known(false, None, None), "chats on amd start without"));
         assert!(says(
             known(false, None, None),
-            "unless you already trusted the project in the provider"
+            "unless you already trusted the project in the agent"
         ));
         assert!(says(known(false, None, None), "New chats on amd leave out"));
         assert!(says(known(false, Some("Not saved."), None), "Not saved."));
@@ -3716,6 +3820,7 @@ mod keyboard_table_tests {
                 installed: &[v2],
                 downloading: None,
                 problem: None,
+                failed: &[],
             },
         );
         let download = find(&idle, "Download Parakeet TDT 0.6B v3");
@@ -3730,6 +3835,7 @@ mod keyboard_table_tests {
                 installed: &[],
                 downloading: Some((v3, 10, 100)),
                 problem: None,
+                failed: &[],
             },
         );
         assert!(find(&busy, "Cancel downloading Parakeet TDT 0.6B v3").enabled);
@@ -4840,6 +4946,267 @@ mod keyboard_table_tests {
         );
     }
 
+    /// What `page` says to a screen reader by itself, drawn over what `tree`
+    /// had before, and once what changed has stayed.
+    fn said(
+        tree: &mut iced::advanced::widget::Tree,
+        page: &mut Element<'_, Action>,
+    ) -> Vec<String> {
+        use iced::advanced::{Layout, Shell, clipboard, layout, mouse};
+        let renderer = ui_controls::accessibility_probe::headless_renderer();
+        let size = iced::Size::new(900.0, 4000.0);
+        tree.diff(page.as_widget_mut());
+        let node = page.as_widget_mut().layout(
+            tree,
+            &renderer,
+            &layout::Limits::new(iced::Size::ZERO, size),
+        );
+        let now = std::time::Instant::now();
+        for frame in [now, now + std::time::Duration::from_secs(1)] {
+            page.as_widget_mut().update(
+                tree,
+                &iced::Event::Window(iced::window::Event::RedrawRequested(frame)),
+                Layout::new(&node),
+                mouse::Cursor::Unavailable,
+                &renderer,
+                &mut clipboard::Null,
+                &mut Shell::new(&mut Vec::new()),
+                &iced::Rectangle::with_size(size),
+            );
+        }
+        let nodes =
+            page.as_widget()
+                .a11y_nodes(Layout::new(&node), tree, mouse::Cursor::Unavailable);
+        nodes
+            .root()
+            .iter()
+            .chain(nodes.children())
+            .map(|node| node.node())
+            .filter(|node| node.live().is_some())
+            .filter_map(|node| node.label().map(ToOwned::to_owned))
+            .collect()
+    }
+
+    /// A number's value is said as it changes, not as its page opens. Its
+    /// buttons keep the keyboard: Reset hands it on as it goes, and a step
+    /// that reaches the end leaves it where it was.
+    #[test]
+    fn a_stepped_number_is_said_and_keeps_the_keyboard() {
+        let field = SettingsField::TerminalFontSize;
+        let invalid = HashMap::new();
+        let context = test_context(&invalid, DictationSettings::default());
+        let drafts = ["9", "8", "14"].map(|size| SettingsDraft {
+            terminal_font_size: size.to_owned(),
+            ..SettingsDraft::from_settings(&AppSettings::default())
+        });
+        let [small, smallest, default] = &drafts;
+        let page = |draft| settings_layout(SettingsCategory::Terminal, draft, "", &context, 900.0);
+        let mut tree = iced::advanced::widget::Tree::new(page(small).as_widget());
+        let mut after = |draft, focus: Option<&str>| {
+            let mut page = page(draft);
+            let heard = said(&mut tree, &mut page);
+            let focus = focus.map(|part| stepper_button(field, part));
+            (heard, keyboard_after(&mut tree, &mut page, focus))
+        };
+        let label = field.label();
+        let decrease = || vec![Some(stepper_button(field, "decrease"))];
+        assert_eq!(after(small, Some("decrease")), (Vec::new(), decrease()));
+        assert_eq!(
+            after(smallest, None),
+            (vec![format!("{label}, 8 px")], decrease())
+        );
+        assert_eq!(
+            after(smallest, Some("reset")).1,
+            [Some(stepper_button(field, "reset"))]
+        );
+        assert_eq!(
+            after(default, None),
+            (vec![format!("{label}, 14 px")], decrease())
+        );
+    }
+
+    /// The arrow keys walk the pages in the rail, as in the app's other lists.
+    #[test]
+    fn the_arrow_keys_walk_the_settings_pages() {
+        use iced::advanced::{Layout, Shell, clipboard, layout, mouse, widget::Tree};
+        use iced::keyboard::{self, key::Named};
+        let renderer = ui_controls::accessibility_probe::headless_renderer();
+        let draft = SettingsDraft::from_settings(&AppSettings::default());
+        let invalid = HashMap::new();
+        let context = test_context(&invalid, DictationSettings::default());
+        let pages: Vec<_> = SettingsCategory::listed().collect();
+        let mut page = settings_layout(pages[0], &draft, "", &context, 900.0);
+        let mut tree = Tree::new(page.as_widget());
+        keyboard_after(&mut tree, &mut page, Some(category_row(pages[0])));
+        for (key, reached) in [
+            (Named::ArrowDown, pages[1]),
+            (Named::End, pages[pages.len() - 1]),
+            (Named::ArrowUp, pages[pages.len() - 2]),
+            (Named::Home, pages[0]),
+        ] {
+            let bounds = iced::Rectangle::with_size(iced::Size::new(900.0, 700.0));
+            let node = page.as_widget_mut().layout(
+                &mut tree,
+                &renderer,
+                &layout::Limits::new(iced::Size::ZERO, bounds.size()),
+            );
+            page.as_widget_mut().update(
+                &mut tree,
+                &iced::Event::Keyboard(keyboard::Event::KeyPressed {
+                    key: keyboard::Key::Named(key),
+                    modified_key: keyboard::Key::Named(key),
+                    physical_key: keyboard::key::Physical::Unidentified(
+                        keyboard::key::NativeCode::Unidentified,
+                    ),
+                    location: keyboard::Location::Standard,
+                    modifiers: keyboard::Modifiers::empty(),
+                    text: None,
+                    repeat: false,
+                }),
+                Layout::new(&node),
+                mouse::Cursor::Unavailable,
+                &renderer,
+                &mut clipboard::Null,
+                &mut Shell::new(&mut Vec::new()),
+                &bounds,
+            );
+            assert_eq!(
+                keyboard_after(&mut tree, &mut page, None),
+                [Some(category_row(reached))],
+                "{key:?}"
+            );
+        }
+    }
+
+    /// A model says its languages and where it stands, and the start and end
+    /// of its download, cancelled or not, but not each megabyte of it.
+    #[test]
+    fn a_dictation_model_says_where_it_stands() {
+        const MODEL: &str = "parakeet-tdt-0.6b-v3";
+        const NAME: &str = "Parakeet TDT 0.6B v3";
+        const OTHER: &str = "parakeet-tdt-0.6b-v2";
+        const OTHER_NAME: &str = "Parakeet TDT 0.6B v2";
+        let draft = SettingsDraft::from_settings(&AppSettings::default());
+        let invalid = HashMap::new();
+        let dictation = |installed, downloading| DictationSettings {
+            available: true,
+            installed,
+            downloading,
+            problem: None,
+            failed: &[],
+        };
+        let without = || vec![format!("{NAME} isn’t downloaded")];
+        let page = |dictation| {
+            let context = test_context(&invalid, dictation);
+            settings_layout(SettingsCategory::NativeChat, &draft, "", &context, 900.0)
+        };
+        let mut tree = iced::advanced::widget::Tree::new(page(dictation(&[], None)).as_widget());
+        let started = format!("Downloading {NAME}");
+        for (state, heard) in [
+            (dictation(&[], None), vec![]),
+            (
+                dictation(&[], Some((MODEL, 10, 100))),
+                vec![started.clone()],
+            ),
+            (
+                dictation(&[], Some((MODEL, 90, 100))),
+                vec![started.clone()],
+            ),
+            // Cancelled.
+            (dictation(&[], None), without()),
+            (dictation(&[], Some((MODEL, 10, 100))), vec![started]),
+            (
+                dictation(&[MODEL], None),
+                vec![format!("{NAME} is downloaded")],
+            ),
+            // Removed.
+            (dictation(&[], None), without()),
+        ] {
+            assert_eq!(said(&mut tree, &mut page(state)), heard);
+        }
+
+        // Why one failed is said beneath the models. Neither that nor another
+        // try, of it or of the other model, makes a model speak that nothing
+        // happened to.
+        let failing = |downloading, problem, failed| DictationSettings {
+            available: true,
+            installed: &[],
+            downloading,
+            problem,
+            failed,
+        };
+        let why = Some("The speech model did not download: no network.");
+        let mut tree = iced::advanced::widget::Tree::new(page(dictation(&[], None)).as_widget());
+        for (state, heard) in [
+            (
+                failing(Some((MODEL, 10, 100)), None, &[]),
+                vec![format!("Downloading {NAME}")],
+            ),
+            (failing(None, why, &[MODEL]), vec![]),
+            (
+                failing(Some((MODEL, 10, 100)), None, &[]),
+                vec![format!("Downloading {NAME}")],
+            ),
+            (failing(None, why, &[MODEL]), vec![]),
+            (
+                failing(Some((OTHER, 10, 100)), None, &[MODEL]),
+                vec![format!("Downloading {OTHER_NAME}")],
+            ),
+            (failing(None, why, &[MODEL, OTHER]), vec![]),
+        ] {
+            let mut words = said(&mut tree, &mut page(state));
+            words.retain(|words| words.contains("Parakeet"));
+            assert_eq!(words, heard);
+        }
+
+        let described = |downloading| {
+            let controls = announced(
+                SettingsCategory::NativeChat,
+                "",
+                dictation(&[], downloading),
+            );
+            // The text in the button has its name, but no description.
+            controls
+                .into_iter()
+                .filter(|control| control.name == NAME)
+                .find_map(|control| control.description)
+                .expect("the model's button")
+        };
+        assert!(described(None).ends_with(" MB to download"));
+        assert!(described(Some((MODEL, 10, 100))).ends_with(". Downloading"));
+    }
+
+    /// About says where updates stand as it opens. Checking for them leaves
+    /// the keyboard on its button, so the answer is said too, unless a notice
+    /// says it.
+    #[test]
+    fn the_answer_to_an_update_check_is_said() {
+        let draft = SettingsDraft::from_settings(&AppSettings::default());
+        let invalid = HashMap::new();
+        let page = |status: &str, failed, noticed| {
+            let mut context = test_context(&invalid, DictationSettings::default());
+            context.updates.status = status.to_owned();
+            context.updates.failed = failed;
+            context.updates.noticed = noticed;
+            settings_layout(SettingsCategory::About, &draft, "", &context, 900.0)
+        };
+        let mut tree =
+            iced::advanced::widget::Tree::new(page("Not checked yet", false, false).as_widget());
+        for (status, failed, noticed) in [
+            ("Not checked yet", false, false),
+            ("cagents is up to date", false, false),
+            ("Could not check for updates", true, false),
+            ("Could not check for updates", true, true),
+        ] {
+            let heard: &[&str] = if noticed { &[] } else { &[status] };
+            assert_eq!(
+                said(&mut tree, &mut page(status, failed, noticed)),
+                heard,
+                "{status}, noticed: {noticed}"
+            );
+        }
+    }
+
     /// The message above the page moves no control's focus to another.
     #[test]
     fn a_failed_save_leaves_the_keyboard_where_it_is() {
@@ -4923,5 +5290,95 @@ mod keyboard_table_tests {
 
         let page = read(SettingsCategory::General, "", &none, 420.0);
         assert!(menu(&page, "Settings page"));
+    }
+
+    /// Trust descriptions use the canonical `docs/words.md` term ("agent")
+    /// instead of "provider", while Settings search still matches old words
+    /// like "provider" and "sessions".
+    #[test]
+    fn trust_descriptions_use_agent_and_search_still_matches_old_words() {
+        let draft = SettingsDraft::from_settings(&AppSettings::default());
+        let projects = || {
+            vec![ProjectAnswer {
+                project: "/work/example".into(),
+                name: "example".into(),
+                trusted: false,
+                off_with: None,
+            }]
+        };
+        let here = laid_out_group(settings_group(
+            "Trust",
+            "",
+            Trust::Here(projects()).settings(&draft),
+        ))
+        .1;
+        assert!(
+            here.iter().any(|(text, _)| text.contains(
+                "unless you already trusted the project in the agent. In a terminal, the agent asks you itself."
+            )),
+            "{here:?}"
+        );
+        assert!(
+            here.iter()
+                .any(|(text, _)| text.contains("even if you trusted it in the agent.")),
+            "{here:?}"
+        );
+        assert!(
+            !here
+                .iter()
+                .any(|(text, _)| text.to_ascii_lowercase().contains("provider")),
+            "{here:?}"
+        );
+
+        let remote = laid_out_group(device_trust(DeviceAnswers::Known {
+            automatic: false,
+            projects: projects(),
+            saving: false,
+            automatic_error: None,
+            projects_error: None,
+        }))
+        .1;
+        assert!(
+            remote.iter().any(|(text, _)| text.contains(
+                "unless you already trusted the project in the agent. In a terminal, the agent asks you itself."
+            )),
+            "{remote:?}"
+        );
+        assert!(
+            remote.iter().any(|(text, _)| text.contains(
+                "New chats on amd leave out what a project you turn off brings, even if you trusted it in the agent."
+            )),
+            "{remote:?}"
+        );
+        assert!(
+            !remote
+                .iter()
+                .any(|(text, _)| text.to_ascii_lowercase().contains("provider")),
+            "{remote:?}"
+        );
+
+        let reset = reset_trust_detail("amd", true);
+        assert!(
+            reset.contains("unless you already trusted the project in the agent."),
+            "{reset}"
+        );
+        assert!(!reset.to_ascii_lowercase().contains("provider"), "{reset}");
+
+        for (query, field) in [
+            (
+                "provider",
+                SettingsField::UseProvider(agent::Provider::Codex),
+            ),
+            ("sessions", SettingsField::ResumeSessionsAfterReboot),
+        ] {
+            let found = announced(SettingsCategory::About, query, DictationSettings::default());
+            assert!(
+                found
+                    .iter()
+                    .any(|control| control.name.contains(field.label())),
+                "{query:?} no longer finds {:?}: {found:#?}",
+                field.label()
+            );
+        }
     }
 }
