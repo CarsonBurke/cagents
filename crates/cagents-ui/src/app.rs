@@ -2816,6 +2816,7 @@ fn spawn_browser(
             ),
             load_state: None,
             title: None,
+            stepping: None,
             document: None,
             find: None,
             zoom: cagents_browser::zoom::FULL,

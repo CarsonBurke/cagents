@@ -122,6 +122,9 @@ pub(super) struct BrowserRuntime {
     /// [`browser_view::reports_typing`]: super::browser_view::reports_typing
     pub(super) typing: Option<ChromeControl>,
     pub(super) address_error: bool,
+    /// The history entry the pane was last sent back or forward to, until its
+    /// browser reports being there: see [`Cagents::carry_history_step`].
+    pub(super) stepping: Option<usize>,
     /// The pointer's shape over the page, from engines that report it.
     pub(super) cursor: Option<cosmic::iced::mouse::Interaction>,
     pub(super) load_state: Option<String>,
