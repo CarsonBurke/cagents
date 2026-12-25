@@ -234,7 +234,10 @@ that name nothing above themselves) is the `cagents-os` package in
 the same `host` and `ui` features as the shared library. Editing the shared
 library no longer recompiles that layer. The record and evidence identifiers
 (`WorkspaceId`, `OperationId`, `BootId` and the rest that `model` re-exports)
-are the `cagents-ids` package in `crates/cagents-ids`, beside it. GitHub and
+are the `cagents-ids` package in `crates/cagents-ids`, beside it. The
+installation on disk (its versions, moving to the next one, going back and
+deleting old ones) is the `cagents-install` package in
+`crates/cagents-install`, reached as `crate::install`. GitHub and
 repository state that names nothing in the shared library (`github_identity`,
 `github_status`, `worktree_content` and their helpers) is the
 `cagents-repository` package in `crates/cagents-repository`, also re-exported
@@ -1246,7 +1249,7 @@ set starts a new count. Other outside-code stops preserve the count.
 
 The sentinel also reads GitHub's own runs on `main`, which test what landed but
 tell nobody when they fail. For each of the Rust, Rust compile, Script contracts,
-Script contracts, more, Mobile app, Deploy website to GitHub Pages and macOS behavior
+Daily script contracts, Mobile app, Deploy website to GitHub Pages and macOS behavior
 workflows whose newest finished run failed, it keeps an issue titled **Main GitHub sentinel:
 WORKFLOW failed**, with a link to the run, the commits since the last run that
 passed, the jobs and steps that failed, and their failed tests or errors. Under
@@ -2665,7 +2668,7 @@ command; `--clippy` also lints the lane once they pass
 `os`, `os-host` and `os-ui` run the operating-system layer's (`-p cagents-os`)
 without features, under `host` and under `ui`. `repository` and `repository-host` run the
 GitHub and repository package's (`-p cagents-repository`) without features and
-under `host`.
+under `host`, and `install` the installation's on disk (`-p cagents-install`).
 The `host` lane runs the daemon's tests (`-p cagents-host`), `chat-host` the
 native chat's (`-p cagents-chat-host`), `terminal-host` the terminal worker's
 (`-p cagents-terminal-host`), and
@@ -2845,6 +2848,13 @@ started again: the command names the run and how it ended, with the
 are cancelled if none of their lanes had started and the new request names them
 all. Read the result from the run; `scripts/land-pr` doesn't look at it.
 
+The jobs branches ask for take turns on 12 of the account's 20 runners. GitHub
+gives a free one to any job that waits, not to the one that has waited longest, so
+`main`'s lanes would otherwise wait among all of them. The command puts each lane
+where the fewest such jobs run or wait, in a concurrency group, and says how many go
+first. A branch cut before this has its lanes tested without a place, until you merge
+`main` into it.
+
 Some tests pass without checking anything when a tool they need is missing. The
 workflow installs those the lanes are known to need, including fish as the login
 shell. Nothing else tests `main` in these lanes, so a run of `main` fails when a
@@ -2855,8 +2865,8 @@ print `skipped: ` and the reason, and add its tool to the workflow.
 A failed job's summary names the compiler errors and failed tests. Its
 `rust-LANE-ATTEMPT` artifact, kept for three days, holds the whole logs and
 `verdict.json`, whose fields `scripts/rust-ci --help` describes. The jobs have a
-read-only token and no secrets. They wait only for a runner, which they share with
-releases, Pages and the script contracts.
+read-only token and no secrets. Those of `main` wait only for a runner, which they
+share with releases, Pages and the script contracts.
 
 A lane starts from what `main`'s last run of it built, so Cargo compiles only what
 changed since. Each run of `main` keeps its target directory as an artifact for
@@ -2873,30 +2883,34 @@ artifacts and run the lane again.
 #### Script contracts
 
 GitHub's script contracts run the Python suites listed in
-`scripts/script-contracts` on every push to `main`, and on no pull request. As
+`scripts/script-contracts` on pushes to `main`, and on no pull request. As
 with the Rust lanes, a started run finishes and one queued run covers every push
 made meanwhile. Every job checks out the pushed commit, so the suite list and
-the files it tests always come from the same tree. There are at most six jobs,
-since everything the account runs shares its 20 hosted runners. Each job works
-out the same plan and runs its own part, five suites at once. The first, in
-`script-contracts.yml`, also makes the source checks: it refuses missing,
-symlinked or unlisted suites, scripts a suite loads undeclared and shell syntax
-errors, then checks formatting and the protocol contract, before its suites
-start. The others are in
-`script-contracts-more.yml`; one that the plan doesn't need ends as soon as it
-has planned.
+the files it tests always come from the same tree. A push runs the suites that
+[what changed](#which-suites-a-change-runs) since the last run that passed can
+affect, usually a few seconds' worth. The first job plans them, five at once in
+each job, and makes the source checks: it refuses missing, symlinked or unlisted
+suites, scripts a suite loads undeclared and shell syntax errors, then checks
+formatting and the protocol contract, before its suites start. Up to three more
+jobs start after it when the plan has more than one job's work, and no more than
+that, since everything the account runs shares its 20 hosted runners. The Daily
+script contracts workflow runs every suite once a day, for what the choice can't
+see, or by hand: `gh workflow run script-contracts-daily.yml`.
 
 The plan packs the suites by how long each took on a hosted runner, recorded
 in `scripts/script-contracts-durations.json`, and splits a suite longer than
 `SHARD_SECONDS` into shards that partition its tests, each with its own
-recorded duration, so a full run takes about as long as its slowest job. A
-suite shares its runner with four others, which may be its own shards, so its
+recorded duration, so a full run takes about as long as its first job and the
+slowest of the others. A suite shares its runner with four others, which may be its own shards, so its
 tests must keep files, ports and home directories in places of their own, and
 must not count processes or files that they did not make.
 
-Every push to `main` runs every suite. `plan --base REF` lists the ones a branch's
-change can affect, for running before it lands: those whose own file it changes,
-and those that declare a changed file. A suite declares the files it
+##### Which suites a change runs
+
+`plan --base REF` lists the suites a branch's change can affect, for running
+before it lands: those whose own file it changes, and those that declare a
+changed file. `main` chooses alike, by what changed since the commit that last
+passed; the plan step's log names it. A suite declares the files it
 tests or reads as `sources`, or as `reads` globs when there are too many to
 list. A check that only looks through the whole tree, such as the credential
 guard, gives it as `scans`, which select the suite but don't count as declaring
@@ -2912,8 +2926,8 @@ to or starts a tracked file that it doesn't declare, wherever it runs, and names
 the file. What this can't see is a file that a program started by the suite
 reads, one that Git reads from the repository's history, one the suite only
 lists or checks for, and a script it starts by a relative path other than as the
-program or its first operand, or without `subprocess`. `plan --base` leaves the
-suite out for a change to such a file alone. When a suite starts a script that loads another,
+program or its first operand, or without `subprocess`. A change to such a file
+alone leaves the suite out until the day's run of them all. When a suite starts a script that loads another,
 declare both. `verify` refuses a glob that matches no file.
 
 `verify` also names the scripts that a suite loads undeclared, without running
@@ -2955,7 +2969,7 @@ A new `tests/` file that imports `unittest` must be added to a group, or to
 `UNSCHEDULED` when CI deliberately does not run it; `verify` refuses it
 otherwise. A suite without a recorded duration plans as a short one. When
 suites are added or their running time changes much, record the durations of
-a full run, such as a `main` push's, and commit the file. Given several runs'
+a full run, such as a Daily script contracts run's, and commit the file. Given several runs'
 logs, it averages them, since a hosted runner's speed varies by a tenth or
 more from run to run:
 
@@ -4516,8 +4530,8 @@ first. `scale-seed.json` records the counts and seeding time.
 Use `--queue-behind N` to rehearse work waiting behind a running turn. Once
 the seed is verified, it sends `chat-alpha`, whose first turn is still running,
 N prompts with `agent send` and, after the first of them, one message with
-`send`. Each holds a unique token. The daemon holds at most eight prompts and
-messages behind a run, so N is at most 7, or 6 with `--send-while-draining`. `--send-while-draining` also sends
+`send`. Each holds a unique token. The daemon holds at most 64 prompts and
+messages behind a run, so N is at most 63, or 62 with `--send-while-draining`. `--send-while-draining` also sends
 one prompt the first time the confirmed update waits for turns to finish,
 which the update must hold for NEW. The update waits only for conversations it
 replaces, not for the carried Claude chat, so give it one to wait for, such as
@@ -4581,6 +4595,26 @@ two things:
   interrupted, and the same run is still running after the update.
 
 All three options record what they found in `records/after/carried.json`.
+
+Four options change a person's work while the confirmed update is under way.
+Each opens its own chats and terminals after the baseline record, so the
+comparison ignores them, and what they found is in `during-update.json`:
+
+- `--close-while-waiting` closes a listed chat and terminal and renames another
+  chat while the update waits for turns to finish. It must not ask again. It
+  needs `--upgrade-arg=--wait-for-idle` and a Codex turn that lasts, such as
+  `--codex-pause 90`.
+- `--terminals-in-handover` has a terminal exit by itself as the daemon is
+  handed over, and opens another as soon as a daemon accepts it. The update
+  must still be verified.
+- `--kill-holder-in-handover` kills a terminal's holder, and so its program, at
+  that moment. The update must be recorded unverified and name the terminal.
+  Such an update has failed, so the run reports `Outcome: FAIL`; the Notes say
+  that it was recorded as it must be.
+- `--confirm-twice` replaces the private holder directory with a file once the
+  confirmed inventory is saved, as `--uncarryable` does, and restores it when
+  the update asks again. Confirmed again, the same update must complete. It
+  rehearses NEW's worker, so it can't be combined with `--feed`.
 
 `--unsent-text` types a sentence into the seeded Claude chat in the main window
 and another into the seeded Codex chat in the second one, and sends neither.
@@ -4714,7 +4748,10 @@ once the windows are ready.
 A failed Prepared update retains its original census and selected target.
 Use the exact `daemon recover-update --checkpoint ... --yes` command printed by
 that target; an old `current` executable cannot recover Prepared. A retry must
-resolve the retained job before capturing a fresh source inventory.
+resolve the retained job before capturing a fresh source inventory. The daemon
+that recovered starts no courier, schedules, automations or Work board, so that
+nothing begins a turn before the recovery is verified; `cagents daemon restart`
+afterwards starts them, as the recovery's report says.
 
 A partial recovery claim with no settled outcome is intentionally not retryable.
 The claim may have transferred owner custody before the process exited; it is

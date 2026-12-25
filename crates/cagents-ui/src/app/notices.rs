@@ -98,6 +98,9 @@ pub(super) enum NoticeKey {
     WorktreeDelete(crate::model::WorktreeId),
     /// Fetching into this exact worktree identity.
     GitFetch(ActiveWorktreeKey),
+    /// Staging or unstaging in this exact worktree identity, which worked.
+    /// The next one withdraws it, so that its own result is announced too.
+    GitIndex(ActiveWorktreeKey),
     /// Pulling into this exact worktree identity.
     GitPull(ActiveWorktreeKey),
     /// Returning this chat to a terminal, or saving that it did.
@@ -140,6 +143,9 @@ pub(super) enum NoticeKey {
     /// Browser profile storing cookies without a system keyring, said once.
     #[cfg(target_os = "linux")]
     BrowserKeyring,
+    /// Taking this page over from its agent. The page becoming the person's,
+    /// or its agent going, withdraws it.
+    BrowserTakeOver(crate::model::BrowserId),
     /// Saving the reservation for this already running terminal.
     TerminalSave(CardId, TerminalId),
     /// Starting or restoring the terminal in this card.
@@ -149,6 +155,9 @@ pub(super) enum NoticeKey {
     /// Sending a pasted image or dropped files to a terminal's device: one
     /// key per transfer, so the first to finish withdraws only its own.
     TerminalTransfer(uuid::Uuid),
+    /// Creating a pull request: one key per submission, so the first to be
+    /// answered withdraws only its own.
+    PullRequestCreation(uuid::Uuid),
     /// An incoming shared change held behind this editor's unsaved work.
     SharedEditorChange(CardId),
     /// A locally closed worktree pane whose shared close can be retried.
@@ -160,6 +169,9 @@ pub(super) enum NoticeKey {
     TerminalRelease,
     /// Putting the conversations that lost their connection back on it.
     ChatReattach,
+    /// Saving this window for an update that is about to install, which the
+    /// update letting it go again withdraws, or that it couldn't be.
+    UpdatePreparation,
     /// A window whose first startup could not verify its recovered workspace.
     StartupRecovery,
     /// Saved panes that still need attention after the window opens.
@@ -171,8 +183,9 @@ pub(super) enum NoticeKey {
     /// A slot the workspace has no room for, past Panes side by side.
     SlotLimit,
     WindowCloseSave,
-    /// A confirmed update waiting for this window to be ready. The window
-    /// getting ready, or the update ending, withdraws it.
+    /// An update waiting for this window to be ready, or for its review to be
+    /// answered here once it is. The window getting ready, or the update
+    /// ending, withdraws it.
     UpdateWaiting,
     /// A job whose update could not be verified.
     UpdateVerification(String),
@@ -188,6 +201,9 @@ pub(super) enum NoticeKey {
     /// Opening the image the app stores itself with this digest, read
     /// from the device, in another app.
     StoredImageOpen(String),
+    /// Recreating the worktree at this path, which the device didn't answer.
+    /// Reading its project again says how it went.
+    DeviceRecreate(PathBuf),
     /// Worktrees deleted with nothing left to bring back. The report of the
     /// next one names them all, so it takes this one's place.
     WorktreesDeleted,
@@ -195,6 +211,13 @@ pub(super) enum NoticeKey {
     WorktreeRestore(uuid::Uuid),
     /// Reviewing a merged checkout before removing it.
     MergedWorktree(crate::model::WorktreeId),
+    /// The window in this slot, which a switch to this one left open. It
+    /// closing, or its person keeping both, withdraws this.
+    WindowStillOpen(String),
+    /// Switching this window to another device, or opening a device's window,
+    /// which couldn't be done. What stood in the way being over withdraws
+    /// this, and so does trying again.
+    DeviceSwitch,
     /// The device's home disk is almost full, said once until it has room.
     DiskNearlyFull,
     /// Preparing to check out the pull request reviewed in this card.
@@ -213,9 +236,15 @@ pub(super) enum NoticeKey {
     GitStatus(ProjectId),
     /// Queuing the work of the worktree at this path for stewarding.
     StewardWorktree(PathBuf),
+    /// Finding the session that a link names by this ID or start of one.
+    /// Opening the link again replaces what became of it.
+    SessionLink(String),
     /// The pane that last left the channel this window shows, and the way to
     /// it or back.
     PaneMoved,
+    /// Closing this chat with something unsent, which was kept. The chat
+    /// taking that back withdraws it.
+    KeptDraft(CardId),
 }
 
 impl NoticeKey {
@@ -781,6 +810,18 @@ pub(super) fn damaged_window_notice(kept: &std::path::Path) -> TransientNotice {
     ))
 }
 
+/// This window opened without the panes it showed last, because it stopped
+/// each time it opened with them.
+pub(super) fn keeps_stopping_notice() -> TransientNotice {
+    TransientNotice::warning(
+        Raised::Background,
+        "cagents kept stopping as it opened, so it didn't show your last panes this time.",
+    )
+    .with_details(
+        "Nothing is lost: open them again from the sidebar. If cagents stops again right after you open one, that pane may be the cause.",
+    )
+}
+
 /// The background service replaced its damaged registry, as `report` has it.
 pub(super) fn damaged_registry_notice(report: &crate::damaged_database::Report) -> TransientNotice {
     use crate::damaged_database::Loss;
@@ -828,7 +869,7 @@ pub(super) fn device_layouts_restore_notice(unread: usize) -> Option<TransientNo
 pub(super) fn chat_return_unsaved_notice(card: CardId) -> TransientNotice {
     TransientNotice::error(Raised::Background, "A chat's move to a terminal is not saved")
         .with_details(
-            "The terminal keeps running in this pane, but the change is not saved. If saving does not recover, close the pane: that ends the terminal and clears this notice.",
+            "The terminal is still running. Leave this pane open until cagents can save again; Notices says what is stopping it.",
         )
         .with_key(NoticeKey::ChatReturn(card))
 }
@@ -886,7 +927,7 @@ impl TransientNotice {
     /// work still under way.
     fn lifetime(&self) -> Option<Duration> {
         (self.severity == NoticeSeverity::Success && !self.kept).then_some(match self.key {
-            Some(NoticeKey::PaneMoved) => NOTICE_OFFER_LIFETIME,
+            Some(NoticeKey::PaneMoved | NoticeKey::KeptDraft(_)) => NOTICE_OFFER_LIFETIME,
             _ => NOTICE_SUCCESS_LIFETIME,
         })
     }
@@ -1025,6 +1066,10 @@ pub(super) fn last_success_label(value: Option<i64>) -> String {
 /// The mark a notice in place leads with.
 pub(super) const NOTICE_ICON_SIZE: u16 = 16;
 
+/// The narrowest width a notice's body keeps beside its action before the
+/// action moves beneath it.
+const NOTICE_MIN_BODY_WIDTH: f32 = 160.0;
+
 /// A notice in place: its mark, its words and its controls on a raised
 /// surface. The severity's colour is the mark's alone, so that a notice reads
 /// as text to be read and not as an alarm, and its controls look as they do
@@ -1045,14 +1090,20 @@ pub(super) fn notice_surface_with_footer<'a>(
     action: Option<Element<'a, Message>>,
     footer: Option<Element<'a, Message>>,
 ) -> Element<'a, Message> {
-    let mut children = vec![severity.mark(NOTICE_ICON_SIZE), body];
-    if let Some(action) = action {
-        children.push(action);
-    }
-    let row: Element<'a, Message> = widget::row::with_children(children)
-        .align_y(Alignment::Center)
-        .spacing(space::S)
-        .into();
+    let main: Element<'a, Message> = match action {
+        Some(action) => crate::ui_controls::labeled_controls(body, [action])
+            .min_label(NOTICE_MIN_BODY_WIDTH)
+            .label_gap(space::S)
+            .stacked_gap(space::XS)
+            .stacked_align(iced::alignment::Horizontal::Left)
+            .into(),
+        None => body,
+    };
+    let row: Element<'a, Message> =
+        widget::row::with_children(vec![severity.mark(NOTICE_ICON_SIZE), main])
+            .align_y(Alignment::Center)
+            .spacing(space::S)
+            .into();
     let content = match footer {
         // Aligned with the body, past the severity icon.
         Some(footer) => widget::column::with_children(vec![
@@ -1093,9 +1144,11 @@ pub(super) fn notice_surface_with_footer<'a>(
 /// Notice text the user has to read and often copy.
 ///
 /// Not `design::body`: notice bodies carry database paths, URLs and error
-/// strings, so they must be selectable, as the chat transcript's are.
+/// strings, so they must be selectable, as the chat transcript's are. Few
+/// notices have a Copy for them, so Tab stops on them too.
 pub(super) fn notice_body<'a>(text: impl Into<Cow<'a, str>> + 'a) -> Element<'a, Message> {
     widget::selectable_text(text)
+        .focus_stop(true)
         .size(design::TEXT_BODY)
         .wrapping(cosmic::iced::widget::text::Wrapping::WordOrGlyph)
         .width(Length::Fill)
@@ -1136,6 +1189,7 @@ pub(super) fn notice_detail<'a>(text: impl Into<Cow<'a, str>> + 'a) -> Element<'
 
 fn notice_detail_text<'a>(text: impl Into<Cow<'a, str>> + 'a) -> widget::SelectableText<'a> {
     widget::selectable_text(text)
+        .focus_stop(true)
         .size(design::TEXT_CAPTION)
         // Named, so that measuring it shapes the same glyphs.
         .font(cosmic::font::default())
@@ -1402,7 +1456,13 @@ pub(super) fn save_lane_view(
                 "Database: {path}\nFirst failure: {} · Attempts: {attempts}\nLast saved: {last_success}",
                 unix_time_label(*first_failed_at_unix_ms),
             ),
-            "Automatic retries are still running; cagents remains usable.".into(),
+            match category {
+                crate::session::SaveFailureCategory::DiskFull => {
+                    "Free up some space. cagents keeps trying to save."
+                }
+                _ => "cagents keeps trying to save. Leave this window open until it has.",
+            }
+            .into(),
             None,
         ),
         SessionSaveHealth::RetryExhausted {
@@ -1466,7 +1526,7 @@ pub(super) fn save_lane_view(
             NoticeSeverity::Error,
             "Changes in this window can't be saved".to_owned(),
             format!("Database: {path}\nLast saved: {last_success}"),
-            "Keep cagents open if you need the running terminals, then restart it to save again."
+            "Copy anything you haven't sent or saved, then restart cagents. Your chats and terminals keep running."
                 .into(),
             None,
         ),
@@ -1483,4 +1543,149 @@ pub(super) fn save_lane_view(
         .into(),
         action,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cosmic::iced::Size;
+    use cosmic::iced::advanced::{layout, widget::Tree};
+
+    fn lay_out(mut element: Element<'_, Message>, width: f32) -> layout::Node {
+        let renderer = crate::app::tests::headless_renderer();
+        let mut tree = Tree::new(&element);
+        element.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, Size::new(width, 2000.0)),
+        )
+    }
+
+    /// On narrow panes, a notice surface with wide actions stacks the action
+    /// beneath the body so the body stays legible; on wide panes and in the
+    /// bounded Notices popover with a compact Dismiss button, actions remain
+    /// inline beside the body.
+    #[test]
+    fn narrow_notice_surface_stacks_wide_action_and_keeps_inline_when_wide() {
+        let wide_action_notice = || {
+            let actions = vec![
+                notice_surface_quiet_action(
+                    "Scheduled",
+                    "Show what is scheduled",
+                    widget::Id::new("test.notice.scheduled"),
+                    Message::DismissAllNotices,
+                ),
+                notice_surface_action(
+                    "Check and continue",
+                    "Check and continue",
+                    widget::Id::new("test.notice.continue"),
+                    Message::DismissAllNotices,
+                ),
+            ];
+            notice_surface(
+                NoticeSeverity::Warning,
+                notice_body(
+                    "Stopped 2m ago. Some of its work may have finished first, so check what it did before relying on it.",
+                ),
+                Some(
+                    widget::row::with_children(actions)
+                        .spacing(space::XS)
+                        .align_y(Alignment::Center)
+                        .wrap()
+                        .into(),
+                ),
+            )
+        };
+
+        // Narrow 260px pane: action stacks beneath the body, aligned with it,
+        // and stays within the available width without crushing the body.
+        let narrow = lay_out(wide_action_notice(), 260.0);
+        let [narrow_icon, narrow_main] = &narrow.children()[0].children()[..] else {
+            panic!("expected icon and labeled_controls: {narrow:?}");
+        };
+        let [narrow_body, narrow_action] = &narrow_main.children()[..] else {
+            panic!("expected body and action: {narrow_main:?}");
+        };
+        let narrow_body = narrow_body.bounds();
+        let narrow_action = narrow_action.bounds();
+        assert!(
+            narrow_body.width >= 180.0 && narrow_body.height > 0.0,
+            "body must stay legible at 260px: {narrow_body:?}"
+        );
+        assert!(
+            narrow_action.y >= narrow_body.y + narrow_body.height,
+            "action must stack beneath body: body={narrow_body:?}, action={narrow_action:?}"
+        );
+        assert_eq!(narrow_action.x, 0.0);
+        assert!(
+            narrow_action.x + narrow_action.width <= narrow_main.bounds().width + 0.5,
+            "stacked action must stay within notice width: {narrow_action:?} in {:?}",
+            narrow_main.bounds()
+        );
+        assert!(
+            (narrow_icon.bounds().center_y() - narrow_main.bounds().center_y()).abs() < 0.5,
+            "icon remains vertically centered beside content"
+        );
+
+        // Wide 600px pane: body and action stay inline on one row.
+        let wide = lay_out(wide_action_notice(), 600.0);
+        let [_, wide_main] = &wide.children()[0].children()[..] else {
+            panic!("expected icon and labeled_controls: {wide:?}");
+        };
+        let [wide_body, wide_action] = &wide_main.children()[..] else {
+            panic!("expected body and action: {wide_main:?}");
+        };
+        let wide_body = wide_body.bounds();
+        let wide_action = wide_action.bounds();
+        assert!(
+            wide_body.width >= NOTICE_MIN_BODY_WIDTH && wide_body.height > 0.0,
+            "{wide_body:?}"
+        );
+        assert!(
+            wide_action.x >= wide_body.x + wide_body.width,
+            "action sits beside body when wide: body={wide_body:?}, action={wide_action:?}"
+        );
+        assert!(
+            (wide_body.center_y() - wide_action.center_y()).abs() < 0.5,
+            "inline body and action stay vertically centered: body={wide_body:?}, action={wide_action:?}"
+        );
+
+        // Multi-line notice with Dismiss inside the 408px Notices popover keeps
+        // Dismiss inline on the right (does not stack_if_shorter).
+        let popover_notice = notice_surface(
+            NoticeSeverity::Error,
+            widget::column::with_children(vec![
+                notice_body("Couldn't reopen the conversation."),
+                notice_surface_details(
+                    "The background service refused to reopen the conversation because its saved record names a worktree that is no longer there.",
+                ),
+            ])
+            .spacing(space::XS)
+            .width(Length::Fill)
+            .into(),
+            Some(notice_surface_quiet_action(
+                "Dismiss",
+                "Dismiss notice",
+                widget::Id::new("test.notice.dismiss"),
+                Message::DismissAllNotices,
+            )),
+        );
+        let popover = lay_out(popover_notice, 380.0);
+        let [_, popover_main] = &popover.children()[0].children()[..] else {
+            panic!("expected icon and labeled_controls: {popover:?}");
+        };
+        let [popover_body, popover_dismiss] = &popover_main.children()[..] else {
+            panic!("expected body and dismiss: {popover_main:?}");
+        };
+        let popover_body = popover_body.bounds();
+        let popover_dismiss = popover_dismiss.bounds();
+        assert!(
+            popover_body.width >= NOTICE_MIN_BODY_WIDTH,
+            "{popover_body:?}"
+        );
+        assert!(
+            popover_dismiss.x >= popover_body.x + popover_body.width,
+            "Dismiss stays inline beside multi-line notice in popover: body={popover_body:?}, dismiss={popover_dismiss:?}"
+        );
+    }
 }

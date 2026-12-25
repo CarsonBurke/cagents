@@ -72,10 +72,11 @@ pub fn base(theme: &Theme) -> Color {
     theme.current_container().base.into()
 }
 
-/// The fill of a component surface on the pane: an [`elevated`] popover or a
-/// `Card` container.
+/// The fill of a `Card` container on the pane. Floating [`elevated`] popovers
+/// and overlays use [`floating_fill`] instead.
 ///
 /// [`elevated`]: crate::design::elevated
+/// [`floating_fill`]: crate::design::floating_fill
 pub fn component_base(theme: &Theme) -> Color {
     theme.current_container().component.base.into()
 }
@@ -1226,6 +1227,10 @@ mod tests {
         for (name, theme) in every_theme() {
             let ink: Color = theme.current_container().on.into();
             let floating = crate::design::floating_fill(&theme);
+            assert!(
+                (floating.a - 1.0).abs() < 1e-6,
+                "{name}: floating_fill must be opaque so overflow fades do not bleed through: {floating:?}"
+            );
             if !theme.cosmic().is_dark {
                 assert!(
                     luminance(floating) >= luminance(base(&theme)),
@@ -1309,6 +1314,25 @@ mod tests {
                     1.05 <= disabled && disabled < rest && rest < hovered && hovered < pressed,
                     "{name} on {place}: {shown:?}"
                 );
+            }
+        }
+    }
+
+    /// A radio button's ring is all there is of one that isn't chosen, so it
+    /// has to be found on the card a question is asked on, and on the row
+    /// under the pointer there.
+    #[test]
+    fn an_unchosen_ring_is_found_on_a_card_in_every_theme() {
+        for (name, theme) in every_theme() {
+            let card = raised(&theme);
+            let ink: Color = theme.current_container().on.into();
+            let ring = faint_color(&theme);
+            for (place, ground) in [
+                ("a card", card),
+                ("a hovered row", mix(card, ink, HOVERED_TINT)),
+            ] {
+                let ratio = contrast(ring, ground);
+                assert!(ratio >= CONTROL_CONTRAST, "{name} on {place}: {ratio}");
             }
         }
     }

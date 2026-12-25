@@ -167,7 +167,7 @@ fn composite(under: iced::Color, over: iced::Color) -> iced::Color {
 
 /// The panel's background, which the scrolled list and the footer fade into.
 pub(super) fn panel_color(theme: &Theme) -> iced::Color {
-    theme.current_container().component.base.into()
+    design::floating_fill(theme)
 }
 
 /// A row's background: the panel's, under the selected row's accent tint

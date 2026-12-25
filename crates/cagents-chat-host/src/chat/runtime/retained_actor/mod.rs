@@ -18,4 +18,5 @@ mod fixture_refusal;
 #[cfg(any(test, feature = "test-support"))]
 pub use final_snapshot::fixture as receipt_fixture;
 pub(super) mod journal;
+mod reading;
 pub(super) mod transport;

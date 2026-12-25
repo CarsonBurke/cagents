@@ -94,7 +94,7 @@ pub(super) async fn answer<T>(
 
 impl Phase {
     /// Whether this is a start that stands in the line and has begun nothing.
-    fn waits_in_line(&self) -> bool {
+    pub(super) fn waits_in_line(&self) -> bool {
         matches!(self, Self::Starting(attempt)
             if attempt.behind.as_ref().is_some_and(Behind::waits))
     }
@@ -373,6 +373,7 @@ mod tests {
             let (mut app, card, session) = window_with_a_hidden_chat();
             let start = app.start_chat(card, session, chat::Intent::Restore, None, false);
             assert!(!app.chat_ui.transition_pending(), "the window can close");
+            assert!(!app.chat_ui.holds_window_close(), "the window can close");
             if closed_elsewhere {
                 app.shared_chat_detach(card);
             } else {

@@ -1509,10 +1509,14 @@ impl Cagents {
             .iter()
             .take_while(|id| **id != chat)
             .any(|id| {
-                self.sidebar_state.card_activity(*id).is_some()
-                    && self.card_state(*id).is_some_and(|card| {
-                        card.existence.is_open() && matches!(card.kind, CardKind::Terminal(_))
-                    })
+                self.card_state(*id).is_some_and(|card| {
+                    card.existence.is_open()
+                        && matches!(&card.kind, CardKind::Terminal(session)
+                            if self.sidebar_state.card_activity(*id).is_some()
+                                || (crate::agent_execution::console_agent(&session.launch)
+                                    .is_some()
+                                    && super::standing::terminal_occupied(session)))
+                })
             })
     }
 
@@ -1803,12 +1807,25 @@ impl Cagents {
                 }
                 // Going to the channel already open goes back to the pane
                 // last chosen there, not one the pointer crossed on its way
-                // to the sidebar. Callers going to a pane of their own focus
-                // it themselves, so only this plain open does this.
+                // to the sidebar, and reveals it if it was scrolled out of
+                // view so it can mount and take the keyboard. Callers going
+                // to a pane of their own focus it themselves, so only this
+                // plain open does this.
+                let pane_visible = |workspace: &Workspace, card| {
+                    if workspace.viewport_width() > 0.0 {
+                        workspace.visibility(card) == Some(VisibilityClass::Visible)
+                    } else {
+                        workspace
+                            .visibility(card)
+                            .is_some_and(VisibilityClass::is_mounted)
+                    }
+                };
                 let back = match self.remembered_focus() {
                     Some(card)
-                        if self.durable.active_channel == Some(id)
-                            && self.workspace.focused() != Some(card) =>
+                        if shown
+                            && (self.workspace.focused() != Some(card)
+                                || (!self.workspace_inputs_blocked()
+                                    && !pane_visible(&self.workspace, card))) =>
                     {
                         self.focus_workspace_card(card)
                     }
@@ -3283,12 +3300,16 @@ impl Cagents {
         // The keyboard asked for this on the channel's own row, which is on
         // its way out, so it goes on to the row beside it. Leaving the channel
         // that is shown takes it to the one shown instead.
-        let next_row = (requested_here
-            && successor.is_none()
-            && !crate::interaction::pointer_pressed_last())
-        .then(|| self.sidebar_row_beside(started.iter().map(|(id, ..)| *id)))
-        .flatten()
-        .map(|next| sidebar::hand_on_from_channels(started.iter().map(|(id, ..)| *id), next));
+        let next_row = if requested_here && successor.is_none() {
+            let leaving = started
+                .iter()
+                .map(|(id, ..)| sidebar::SelectionRow::Channel(*id))
+                .collect::<Vec<_>>();
+            let beside = self.sidebar_row_beside(&leaving);
+            Self::hand_on_from_sidebar_rows(leaving, beside)
+        } else {
+            Task::none()
+        };
         self.refresh_sidebar_channels();
         let leave = match successor {
             Some((project_id, successor)) if requested_here => {
@@ -3319,7 +3340,7 @@ impl Cagents {
         for id in closing {
             tasks.push(self.close_deleted_channel_sessions(id));
         }
-        tasks.extend(next_row.map(|task| task.map(cosmic::Action::App)));
+        tasks.push(next_row);
         Task::batch(tasks)
     }
 
@@ -4101,7 +4122,7 @@ impl Cagents {
             self.channel_ui.emptied.retain(|emptied| emptied.id != id);
         }
         let mut freed_utility = false;
-        let mut kept = super::chat_ui::KeptWork::default();
+        let mut kept = Vec::new();
         for card in channel.cards {
             // A utility pane outlives the channel it was visiting: it leaves
             // with no channel, which every worktree strip shows, and opening
@@ -4159,7 +4180,7 @@ impl Cagents {
                     .card_state(card)
                     .is_some_and(|state| state.existence.is_open())
                 {
-                    kept = kept.max(self.keep_unsent_on_close(card));
+                    kept.push((card, self.keep_unsent_on_close(card)));
                 }
                 self.chat_discard(card);
             }
@@ -4168,7 +4189,7 @@ impl Cagents {
                 state.existence = super::project_ui::removed_existence(removal.reason());
             }
         }
-        self.report_kept_chat_work(kept);
+        self.report_kept_chat_work(&kept);
         if retained_scope.is_some() {
             self.status = Some(TransientNotice::warning(
                 Raised::Background,

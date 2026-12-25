@@ -241,6 +241,7 @@ impl Cagents {
             restore_warnings: Vec::new(),
             unread_device_layouts: 0,
             damaged_copy: None,
+            keeps_stopping: false,
             settings_problem: None,
         }
     }

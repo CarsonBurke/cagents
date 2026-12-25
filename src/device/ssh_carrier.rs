@@ -20,12 +20,12 @@ impl Carrier for SshCarrier {
     fn admit(
         &self,
         device: &Device,
-        no_start: bool,
+        unattended: bool,
         waiting_since: Option<SystemTime>,
     ) -> Admission {
         Destination::of(&device.host).map_or(Admission::Start(Plan::default()), |destination| {
             destination.admission(
-                no_start,
+                unattended,
                 waiting_since,
                 shared_ssh::leads_shared_masters,
                 SystemTime::now(),
@@ -102,7 +102,7 @@ pub(super) fn remote_command(device: &Device, no_start: bool) -> String {
     format!("/bin/sh -c {} cagents {command}", quote(&script))
 }
 
-#[cfg(all(test, not(any(feature = "host", feature = "ui"))))]
+#[cfg(test)]
 pub(super) fn spawn_link(command: Command) -> io::Result<Link> {
     spawn_shared_link(command, Plan::default())
 }

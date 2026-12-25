@@ -60,6 +60,17 @@ fn socket_peer_identity_uses_the_kernel_effective_uid() {
 }
 
 #[cfg(all(feature = "host", target_os = "linux"))]
+#[test]
+fn a_socket_peer_is_named_as_a_holder_records_its_process() {
+    let (_client, server) = UnixStream::pair().unwrap();
+    let peer = peer_credentials(&server).unwrap();
+    assert_eq!(
+        peer_process(&server, peer).unwrap(),
+        holder_registry::Process::read(std::process::id() as i32).unwrap()
+    );
+}
+
+#[cfg(all(feature = "host", target_os = "linux"))]
 struct FixturePredecessor(std::process::Child);
 
 #[cfg(all(feature = "host", target_os = "linux"))]
@@ -136,7 +147,11 @@ fn crashed_daemon_copies(
     );
     // Keep the PID pinned by the unreaped child for both the recorded
     // owner check and the kernel's row for its surviving flock.
-    write_lock_owner_bytes(&lock, &lock_owner_bytes(pid, &proof()).unwrap()).unwrap();
+    write_lock_owner_bytes(
+        &lock,
+        &lock_owner_bytes(pid, &proof(), DaemonTurn::FIRST).unwrap(),
+    )
+    .unwrap();
     // An earlier refusal leaves the previous copies' socket behind.
     let _ = fs::remove_file(&paths.socket);
     (lock, crate::descriptor::bind(&paths.socket).unwrap(), owner)
@@ -321,7 +336,7 @@ fn a_crashed_daemons_forked_copies_delay_its_successor_instead_of_refusing_it() 
     let row = fixture_lock_row(&lock);
     write_lock_owner_bytes(
         &lock,
-        &lock_owner_bytes(std::process::id(), &proof()).unwrap(),
+        &lock_owner_bytes(std::process::id(), &proof(), DaemonTurn::FIRST).unwrap(),
     )
     .unwrap();
     refused_at_once(&paths, &row);
@@ -886,9 +901,35 @@ fn child_exec_seals_inherited_assets_without_closing_standard_output() {
     assert_eq!(output.stdout, b"ready");
 }
 
-#[cfg(feature = "host")]
 fn mode(path: &Path) -> u32 {
     fs::symlink_metadata(path).unwrap().permissions().mode() & 0o777
+}
+
+/// `cagents daemon abandon-upgrade` can be the first thing to run after a
+/// reboot, which clears the runtime directory.
+#[test]
+fn maintenance_needs_no_daemon_to_have_started_since_a_reboot() {
+    let root = tempdir().unwrap();
+    let paths = paths(root.path().join("runtime"));
+    let lease = HostLease::acquire_for_maintenance(&paths).unwrap();
+    assert_eq!(mode(&paths.directory), 0o700);
+    assert_eq!(mode(&paths.lock), 0o600);
+    assert_eq!(fs::read(&paths.lock).unwrap(), b"", "it names no daemon");
+    assert!(HostLease::is_held(&paths).unwrap());
+    assert!(matches!(
+        HostLease::acquire_for_maintenance(&paths),
+        Err(PlatformError::AlreadyRunning { .. })
+    ));
+    drop(lease);
+
+    // It follows no link in the directory's place.
+    let target = root.path().join("target");
+    fs::rename(&paths.directory, &target).unwrap();
+    std::os::unix::fs::symlink(&target, &paths.directory).unwrap();
+    assert!(matches!(
+        HostLease::acquire_for_maintenance(&paths),
+        Err(PlatformError::UnsafeRuntimeDirectory { path }) if path == paths.directory
+    ));
 }
 
 #[cfg(feature = "host")]
@@ -1042,6 +1083,47 @@ fn existing_runtime_and_lock_paths_are_made_private() {
 
     assert_eq!(mode(&paths.directory), PRIVATE_DIRECTORY_MODE);
     assert_eq!(mode(&paths.lock), PRIVATE_FILE_MODE);
+    drop(lease);
+}
+
+#[cfg(feature = "host")]
+#[test]
+fn each_daemon_of_a_boot_takes_the_next_turn() {
+    let root = tempdir().unwrap();
+    let paths = paths(root.path().join("runtime"));
+    let turn = |proof: &HostSessionProof| {
+        let lease = HostLease::acquire(&paths, proof).unwrap();
+        lease.turn().unwrap().to_string()
+    };
+    assert_eq!(turn(&proof()), "1");
+    assert_eq!(turn(&proof()), "2");
+    let successor = HostSessionProof {
+        host_incarnation: HostIncarnation::new("successor"),
+        ..proof()
+    };
+    assert_eq!(turn(&successor), "3");
+
+    // Nothing here tells of an earlier turn in the same boot.
+    let next_boot = HostSessionProof {
+        boot_id: BootId::new("next boot"),
+        ..proof()
+    };
+    assert_eq!(turn(&next_boot), "1");
+    let names_no_turn = serde_json::json!({"pid": 1, "proof": next_boot});
+    for record in [&names_no_turn.to_string(), "{\"pid\":1,\"pro", ""] {
+        fs::write(&paths.lock, record).unwrap();
+        assert_eq!(turn(&next_boot), "1");
+    }
+
+    // A daemon that knows no turns still reads who holds the lease.
+    #[derive(Deserialize)]
+    struct Before {
+        pid: u32,
+        proof: HostSessionProof,
+    }
+    let lease = HostLease::acquire(&paths, &next_boot).unwrap();
+    let before: Before = serde_json::from_slice(&fs::read(&paths.lock).unwrap()).unwrap();
+    assert_eq!((before.pid, before.proof), (std::process::id(), next_boot));
     drop(lease);
 }
 

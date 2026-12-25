@@ -134,7 +134,31 @@ pub(super) fn sigils(snapshot: &Snapshot) -> Vec<char> {
 }
 
 pub(super) fn candidates<'a>(snapshot: &'a Snapshot, token: &Token) -> Vec<Candidate<'a>> {
-    completion::candidates(&snapshot.skills, token, || commands(snapshot))
+    completion::candidates(
+        &snapshot.skills,
+        token,
+        |name| other_names(snapshot, name),
+        || commands(snapshot),
+    )
+}
+
+/// What else a command is found by: `/permissions`, which chooses a chat's
+/// mode, by the name of the mode Claude Code calls Don't ask, and by that.
+fn other_names(snapshot: &Snapshot, name: &str) -> &'static [&'static str] {
+    if name == PERMISSIONS_COMMAND && offers_allowed_only(snapshot) {
+        &["Allowed actions only", "Don't ask"]
+    } else {
+        &[]
+    }
+}
+
+/// Whether the chat can be put in the mode Claude Code calls Don't ask.
+pub(super) fn offers_allowed_only(snapshot: &Snapshot) -> bool {
+    snapshot
+        .capabilities
+        .permission_modes
+        .iter()
+        .any(|mode| mode == "dontAsk")
 }
 
 fn commands(snapshot: &Snapshot) -> impl Iterator<Item = (&str, &str)> {
@@ -218,6 +242,49 @@ mod tests {
                 ("btw", "Ask a quick question that stays out of the chat"),
             ]
         );
+    }
+
+    /// `/permissions` is where a mode is chosen, so the names of the mode
+    /// Claude Code calls Don't ask lead to it: in a draft, and in the `+`
+    /// menu's search, which takes spaces and apostrophes too.
+    #[test]
+    fn a_permission_mode_s_names_find_the_permissions_command() {
+        let found = |modes: &[&str], query: &str| {
+            let snapshot = Snapshot {
+                capabilities: Capabilities {
+                    permission_modes: modes.iter().map(|mode| (*mode).into()).collect(),
+                    ..Capabilities::default()
+                },
+                ..Snapshot::default()
+            };
+            let token = Token {
+                line: 0,
+                start: 0,
+                end: 1 + query.len(),
+                sigil: COMMAND_SIGIL,
+                query: query.into(),
+                tail: String::new(),
+                leading: true,
+            };
+            candidates(&snapshot, &token)
+                .into_iter()
+                .map(|row| row.insertion.into_owned())
+                .collect::<Vec<_>>()
+        };
+        let label = crate::chat::permission_mode::label(crate::agent::Provider::Claude, "dontAsk");
+        for query in [
+            label,
+            "allowed",
+            "dontAsk",
+            "dontask",
+            "dont-ask",
+            "don't ask",
+            "don’t ask",
+        ] {
+            assert_eq!(found(&["manual", "dontAsk"], query), ["/permissions"]);
+            // A chat without the mode has nowhere to lead.
+            assert!(found(&["readOnly", "yolo"], query).is_empty(), "{query}");
+        }
     }
 
     #[test]

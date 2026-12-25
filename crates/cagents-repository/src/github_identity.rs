@@ -65,6 +65,34 @@ impl GitHubRepoKey {
         }
     }
 
+    /// Whether the host, owner and name hold only the characters GitHub allows
+    /// in them, and no more of them. A valid key can hold others, such as
+    /// spaces and quotes, which text for a shell or an agent must not take
+    /// from it.
+    pub fn is_plain(&self) -> bool {
+        self.validate_plain().is_ok()
+    }
+
+    /// Ensures the host, owner and name hold only the characters GitHub allows
+    /// in them, so they are safe to interpolate into REST API paths and URLs.
+    pub fn validate_plain(&self) -> Result<(), GitHubValidationError> {
+        self.validate()?;
+        if !plain_component(&self.host) {
+            return Err(GitHubValidationError::InvalidHost(self.host.clone()));
+        }
+        if !plain_component(&self.owner)
+            || self.owner.len() > 39
+            || !plain_component(&self.name)
+            || self.name.len() > 100
+        {
+            return Err(GitHubValidationError::InvalidRepository {
+                owner: self.owner.clone(),
+                name: self.name.clone(),
+            });
+        }
+        Ok(())
+    }
+
     /// The address of pull request `number`'s page.
     pub fn pull_request_url(&self, number: u64) -> String {
         format!(
@@ -102,6 +130,12 @@ fn valid_repo_component(value: &str) -> bool {
         && !value
             .bytes()
             .any(|byte| byte.is_ascii_control() || byte == 0)
+}
+
+fn plain_component(value: &str) -> bool {
+    value
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -207,6 +241,15 @@ impl PullRequestKey {
 
     pub fn validate(&self) -> Result<(), GitHubValidationError> {
         self.repository.validate()?;
+        if self.number == 0 {
+            Err(GitHubValidationError::InvalidPullRequestNumber)
+        } else {
+            Ok(())
+        }
+    }
+
+    pub fn validate_plain(&self) -> Result<(), GitHubValidationError> {
+        self.repository.validate_plain()?;
         if self.number == 0 {
             Err(GitHubValidationError::InvalidPullRequestNumber)
         } else {
@@ -388,5 +431,55 @@ mod tests {
         ] {
             assert!(PullRequestKey::from_url(url).is_err(), "{url}");
         }
+    }
+
+    #[test]
+    fn plain_validation_accepts_github_characters_and_rejects_url_metacharacters() {
+        for (host, port, owner, name) in [
+            ("github.com", None, "Owner", "Repo"),
+            ("GHE.EXAMPLE", Some(8443), "Org_1.2-3", "Repo_4.5-6"),
+            ("github.com", None, "octo-org", ".github"),
+            ("github.com", None, "A0_.-z9", "Z9-._a0.git"),
+        ] {
+            let key = GitHubRepoKey::new(host, port, owner, name).unwrap();
+            assert!(key.is_plain(), "{key:?}");
+            assert_eq!(key.validate_plain(), Ok(()));
+        }
+        for (owner, name) in [
+            ("owner", "repo?foo=bar"),
+            ("owner?foo=bar", "repo"),
+            ("owner", "repo#frag"),
+            ("owner#frag", "repo"),
+            ("owner", "repo%2f.."),
+            ("owner%20name", "repo"),
+            ("owner", "repo name"),
+            ("owner name", "repo"),
+            ("owner", "repo/extra"),
+            ("owner/extra", "repo"),
+            (".", "repo"),
+            ("..", "repo"),
+            ("owner", "."),
+            ("owner", ".."),
+            ("", "repo"),
+            ("owner", ""),
+        ] {
+            let plain = GitHubRepoKey::new("github.com", None, owner, name)
+                .and_then(|key| key.validate_plain());
+            assert!(plain.is_err(), "{owner}/{name}");
+        }
+        let long_owner = "a".repeat(40);
+        assert!(
+            GitHubRepoKey::new("github.com", None, long_owner, "repo")
+                .unwrap()
+                .validate_plain()
+                .is_err()
+        );
+        let long_name = "a".repeat(101);
+        assert!(
+            GitHubRepoKey::new("github.com", None, "owner", long_name)
+                .unwrap()
+                .validate_plain()
+                .is_err()
+        );
     }
 }

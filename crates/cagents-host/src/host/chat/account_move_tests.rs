@@ -53,7 +53,12 @@ struct Idle {
     /// Ends by writing to the history, and to the other account's copy as
     /// another process would, when it is given both.
     ending: Option<(PathBuf, PathBuf)>,
+    /// Holds back the mode chosen last, as background work holds one that
+    /// needs a new process.
+    waits: bool,
 }
+
+const WAIT: &str = "Claude waits for its background work. Choose another mode";
 
 impl Drop for Idle {
     fn drop(&mut self) {
@@ -80,6 +85,7 @@ impl Adapter for Idle {
         match command {
             Command::SetModel { .. } => {}
             Command::SetPermissionMode { mode } => {
+                self.waits = mode == "bypassPermissions";
                 return Ok(Step {
                     events: vec![Event::PermissionMode(Some(mode))],
                     ..Step::default()
@@ -118,6 +124,12 @@ impl Adapter for Idle {
             ..Step::default()
         })
     }
+    fn mode_pending(&self) -> bool {
+        self.waits
+    }
+    fn mode_wait(&self) -> Option<String> {
+        self.waits.then(|| WAIT.to_owned())
+    }
     fn receive(&mut self, _: Value) -> Result<Step, String> {
         Ok(Step {
             events: vec![
@@ -155,6 +167,7 @@ fn open(host: &SharedHost, session: &Session, ending: Option<(PathBuf, PathBuf)>
         Box::new(Idle {
             conversation,
             ending,
+            waits: false,
         }),
         initial,
         store,
@@ -307,6 +320,41 @@ done
             _kept: (CloseOnDrop(handle.clone()), directory),
             handle,
         }
+    }
+
+    /// The same for a Codex conversation, whose rollout starts with `meta`
+    /// besides naming the thread.
+    fn of_codex(meta: Value) -> Self {
+        let mut chat = Self::new(false);
+        for (session, home) in [
+            (&mut chat.source, &chat.original_home),
+            (&mut chat.replacement, &chat.alternate_home),
+        ] {
+            session.id = TerminalId::new();
+            session.launch.provider = Provider::Codex;
+            let environment = &mut session.launch.recipe.environment;
+            environment.remove("CLAUDE_CONFIG_DIR");
+            environment.insert("CODEX_HOME".into(), home.to_str().unwrap().into());
+        }
+        let history = PathBuf::from("sessions/2026/12/20")
+            .join(format!("rollout-2026-12-20T10-00-00-{CONVERSATION}.jsonl"));
+        chat.transcript = chat.original_home.join(&history);
+        chat.moved = chat.alternate_home.join(&history);
+        let mut payload = json!({"id": CONVERSATION, "history_mode": "paginated"});
+        payload
+            .as_object_mut()
+            .unwrap()
+            .extend(meta.as_object().unwrap().clone());
+        std::fs::create_dir_all(chat.transcript.parent().unwrap()).unwrap();
+        std::fs::write(
+            &chat.transcript,
+            format!("{}\n", json!({"type": "session_meta", "payload": payload})),
+        )
+        .unwrap();
+        chat.handle = open(&chat.host, &chat.source, None);
+        chat._kept.0 = CloseOnDrop(chat.handle.clone());
+        chat.generation = chat.handle.snapshot(None).unwrap().generation;
+        chat
     }
 
     /// The person picks `mode` in the original, then sends from what it shows.
@@ -777,6 +825,25 @@ fn a_move_that_is_refused_leaves_the_permission_mode_to_the_original() {
     assert_eq!(chat.handle.permission_mode().as_deref(), Some("manual"));
 }
 
+/// A mode that waits for background work can wait long, so the refusal names
+/// what it waits for and what lets the move go through.
+#[test]
+fn a_move_refused_for_a_mode_that_waits_says_what_it_waits_for() {
+    let mut chat = AccountMove::new(false);
+    chat.choose_mode("bypassPermissions");
+    let (response, steps) = chat.run(|_| {});
+    assert_eq!(steps, STEPS[..2]);
+    let refusal = response.unwrap_err();
+    assert_eq!(refusal.code, ProtocolErrorCode::NotAdmitted);
+    assert!(refusal.message.contains(WAIT), "{refusal:?}");
+    chat.assert_untouched();
+
+    chat.choose_mode("manual");
+    let (response, steps) = chat.run(|_| {});
+    assert_eq!(steps, STEPS);
+    chat.assert_moved(response);
+}
+
 /// Starts a turn that stays open.
 fn work(handle: &Handle) {
     handle
@@ -917,6 +984,32 @@ fn a_change_just_before_the_close_leaves_the_original_to_be_asked_again() {
     let (response, steps) = chat.run(|_| {});
     assert_eq!(steps, STEPS);
     chat.assert_moved(response);
+}
+
+/// Codex would go on without what another file holds and say nothing, so the
+/// move is refused while the original still runs.
+#[test]
+fn a_move_leaves_a_codex_conversation_whose_history_is_not_all_in_one_file() {
+    let whole = AccountMove::of_codex(json!({}));
+    let revision = whole.transcript.with_file_name(format!(
+        "rollout-2026-12-20T11-00-00-{CONVERSATION}_{}.jsonl",
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::copy(&whole.transcript, revision).unwrap();
+    let branch = AccountMove::of_codex(json!({"history_base": {
+        "thread_id": uuid::Uuid::new_v4(), "end_ordinal_exclusive": 2, "end_byte_offset": 100
+    }}));
+    for chat in [whole, branch] {
+        let (response, steps) = chat.run(|_| {});
+        assert_eq!(steps, [Reached::Staging]);
+        let refused = response.unwrap_err();
+        assert_eq!(refused.code, ProtocolErrorCode::NotAdmitted, "{refused:?}");
+        assert!(
+            refused.message.contains("stays on its original account"),
+            "{refused:?}"
+        );
+        chat.assert_untouched();
+    }
 }
 
 /// Two windows can ask for the same move.

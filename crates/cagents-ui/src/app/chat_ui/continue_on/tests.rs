@@ -122,6 +122,41 @@ fn a_move_that_did_not_begin_says_so_unless_it_was_cancelled() {
     }
 }
 
+/// An answer comes once, so what is open over the chat, or an update being
+/// prepared, holds what the person does there and never the answer.
+#[test]
+fn how_a_move_ended_is_heard_whatever_is_open() {
+    let open: [fn(&mut Cagents, CardId); 4] = [
+        |app, _| app.settings_ui.reset_confirm = true,
+        |app, _| drop(app.update_chrome(chrome_ui::Action::ToggleNewTab)),
+        |app, card| drop(app.update_chrome(chrome_ui::Action::Rename(card))),
+        |app, _| app.window_exit.update_prepared = true,
+    ];
+    for open in open {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let (card, target) = limited_automatic_chat(&mut app, "Kept");
+        keep_account(&mut app, target);
+        let (other, _) = others(&app).remove(0);
+        drop(app.handle_chat_ui(Action::ContinueOn(target, other)));
+        open(&mut app, card);
+        let covered = (app.modal_is_open(), app.chrome_ui.is_open());
+
+        let typed = text_editor::Action::Edit(text_editor::Edit::Insert('x'));
+        drop(app.update(Message::ChatUi(Action::Composer(target, typed))));
+        assert_eq!(chat_runtime(&app, card).composer.text().trim_end(), "Kept");
+
+        let reply = ChatContinueOnReply::Withdrawn { moved: false };
+        drop(app.update(Message::ChatUi(Action::ContinuedOn(card, Ok(reply)))));
+        assert!(app.chat_ui.continuing_on.is_empty());
+        assert_eq!(chat_runtime(&app, card).composer_note(), Some(STAYS));
+        assert_eq!(
+            (app.modal_is_open(), app.chrome_ui.is_open()),
+            covered,
+            "what was open stays open"
+        );
+    }
+}
+
 /// A chat between two processes has no composer to say it at. It waits for
 /// one, rather than being said of whichever chat is in front.
 #[test]

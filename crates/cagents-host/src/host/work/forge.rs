@@ -16,7 +16,7 @@ use super::{removal::several_repositories, scan::ForgeHints};
 use crate::{
     github::{
         GitHubError, GitHubRepoKey, GitHubService, ProbeOutcome, ProbeState as Probe, PullRequest,
-        issues_probe_path,
+        RemoteValue, issues_probe_path,
     },
     repository::{CancellationToken, RemoteRecord, RepositoryService},
     work::Read,
@@ -601,6 +601,7 @@ fn unsettled_merges(pull_requests: &[PullRequest]) -> BTreeMap<u64, u8> {
 /// Whether GitHub is still working out if a pull request merges cleanly.
 fn merge_unsettled(pull_request: &PullRequest) -> bool {
     pull_request.state.0 == "OPEN"
+        && pull_request.merges_cleanly().is_none()
         && pull_request
             .mergeable
             .as_ref()
@@ -611,11 +612,13 @@ fn merge_unsettled(pull_request: &PullRequest) -> bool {
 /// GitHub works it out again.
 fn keep_merge(found: &mut PullRequest, held: &PullRequest) {
     if merge_unsettled(found)
-        && held.merges_cleanly().is_some()
         && held.number == found.number
         && held.head_ref_oid == found.head_ref_oid
+        && let Some(clean) = held.merges_cleanly()
     {
-        found.mergeable.clone_from(&held.mergeable);
+        found.mergeable = Some(RemoteValue(
+            if clean { "MERGEABLE" } else { "CONFLICTING" }.into(),
+        ));
     }
 }
 
@@ -1495,10 +1498,7 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
-    use crate::{
-        github::RemoteValue,
-        repository::{CommandSpec, ProcessExecutor, ProcessFailure, ProcessOutput},
-    };
+    use crate::repository::{CommandSpec, ProcessExecutor, ProcessFailure, ProcessOutput};
 
     fn pull_request(
         number: u64,
@@ -1688,10 +1688,7 @@ mod tests {
             let open = &snapshot.others[&format!("open-{number}")];
             assert_eq!(open.check_summaries().len(), 2);
             // Of its description, only what a card says is kept.
-            assert_eq!(
-                open.summary.as_deref(),
-                Some("What it does. The rest of it.")
-            );
+            assert_eq!(open.summary.as_deref(), Some("What it does."));
             assert_eq!(open.body, None);
         }
         // Finished ones stand however long; the open ones and the branch
@@ -2716,6 +2713,38 @@ mod tests {
         // So it does for commits just pushed.
         let pushed = [(1, "b", "UNKNOWN"), (2, "a", "UNKNOWN")];
         assert!(read(&pushed, Some(&listing)).merges_settling());
+    }
+
+    #[test]
+    fn dirty_merge_state_is_not_clobbered_by_stale_mergeable_and_survives_unknown() {
+        let with_state = |mergeable: Option<&str>, merge_state: Option<&str>| {
+            let mut pr = pull_request(7, "feature", "a", "OPEN", FIRST);
+            pr.mergeable = mergeable.map(|state| RemoteValue(state.into()));
+            pr.merge_state_status = merge_state.map(|state| RemoteValue(state.into()));
+            pr
+        };
+
+        // A fresh (UNKNOWN, DIRTY) answer is already settled as conflicting and
+        // must not be overwritten by a previously held MERGEABLE answer.
+        let previously_clean = with_state(Some("MERGEABLE"), Some("CLEAN"));
+        let mut newly_dirty = with_state(Some("UNKNOWN"), Some("DIRTY"));
+        assert!(!merge_unsettled(&newly_dirty));
+        keep_merge(&mut newly_dirty, &previously_clean);
+        assert_eq!(newly_dirty.merges_cleanly(), Some(false));
+
+        // Conversely, a held (UNKNOWN, DIRTY) conflict is preserved when a
+        // subsequent poll returns an unsettled mergeability on the same commit,
+        // without clobbering the newer merge_state_status.
+        for next_merge_state in [None, Some("UNKNOWN"), Some("CLEAN")] {
+            let mut unsettled = with_state(Some("UNKNOWN"), next_merge_state);
+            assert!(merge_unsettled(&unsettled));
+            keep_merge(&mut unsettled, &newly_dirty);
+            assert_eq!(unsettled.merges_cleanly(), Some(false));
+            assert_eq!(
+                unsettled.merge_state_status.as_ref().map(|s| s.0.as_str()),
+                next_merge_state
+            );
+        }
     }
 
     #[test]

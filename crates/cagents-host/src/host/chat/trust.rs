@@ -1,51 +1,127 @@
 //! Applies the person's choice about trusting projects to a chat's provider
-//! process; see [`crate::project_trust`]. A launch never fails over it: when
-//! the choice can't be read, the chat starts as its provider would start it.
+//! process; see [`crate::project_trust`].
+//!
+//! A project the person turned off starts without what it brings, whoever
+//! starts the chat and whatever the provider's own record says. cagents'
+//! settings that can't be read may hold such a no, so they count as one for
+//! every project, and the chat says that this is why. Any other project the
+//! provider has an answer for is left to it, and one that can't be told
+//! starts untrusted. A start fails over it in two cases only: the project is
+//! off, and what it forbids can't be kept, or it is on in a folder that is
+//! off, and that folder's MCP servers can't be left out.
 
 use super::*;
 use crate::{
     agent_execution::Origin,
     chat::{
-        DeliveryKind, Item, ItemContent, Role,
+        Item,
         protocol::{Adapter, ProcessSpec, TransportSpec},
     },
-    project_trust::{self, Decision, Place},
-    settings::{AppSettings, FileRead},
+    project_trust::{self, CodexFallback, Decision, Place},
+    settings::AppSettings,
+    workspace_model::ModelProject,
 };
 use std::path::Path;
 
-/// The row that says what is off in a chat of an untrusted project. A chat
-/// has one, whichever process shows it.
-const NOTICE: &str = "cagents-project-not-trusted";
+pub(in crate::host) use project_trust::readable;
+
+/// Muse's option to trust the folder it starts in.
+const TRUST_WORKSPACE: &str = "--trust-workspace";
 
 /// Trusts the project of the chat `session` for the process `spec` starts, or
-/// returns the row that says what stays off without it.
+/// not. Returns the row that says what stays off, or couldn't be read. An
+/// error is for the person, whose message the refused start leaves unsent.
 pub(super) fn apply(
     host: &SharedHost,
     session: &Session,
     managed: bool,
     spec: &mut ProcessSpec,
     adapter: &mut dyn Adapter,
-) -> Option<Item> {
-    let settings = || {
-        crate::instance::settings_path()
-            .and_then(|path| readable(crate::settings::read_file(&path)))
-    };
-    apply_with(host, session, managed, settings, spec, adapter)
+) -> Result<Option<Item>, String> {
+    apply_with(host, session, managed, own_settings, spec, adapter)
 }
 
-/// The settings read, unless what they say about trust can't be used. A value
-/// that can't be must not turn into the default, which trusts.
-fn readable(read: FileRead) -> Option<AppSettings> {
-    if let Some(problem) = &read.problem
-        && ["trust_projects_in_chats", "project_trust"]
-            .iter()
-            .any(|name| problem.hides(name))
-    {
-        tracing::warn!(details = %problem.details, "Cannot read whether to trust projects");
-        return None;
+/// cagents' own settings, `None` where they can't be read.
+fn own_settings() -> Option<AppSettings> {
+    crate::instance::settings_path().and_then(|path| readable(crate::settings::read_file(&path)))
+}
+
+/// `mode`, which the conversation of `launch` had in an earlier process, or
+/// as much of it as its project leaves a chat where that is off: nobody
+/// chooses a mode that is only given back. The caller doesn't hold the
+/// registry.
+pub(in crate::host) fn mode_within_limits(
+    host: &SharedHost,
+    launch: &chat::Launch,
+    mode: String,
+) -> String {
+    mode_within(host, launch, own_settings().as_ref(), mode)
+}
+
+fn mode_within(
+    host: &SharedHost,
+    launch: &chat::Launch,
+    settings: Option<&AppSettings>,
+    mode: String,
+) -> String {
+    if !matches!(launch.provider, Provider::Claude | Provider::Codex) {
+        return mode;
     }
-    Some(read.settings.unwrap_or_default())
+    let mut spec = ProcessSpec::from(&launch.recipe);
+    let registry = super::super::agent_execution::registry(host).ok();
+    let kept = registry.is_some();
+    let registered = registry.and_then(|registry| {
+        let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+        registry.projects().ok()
+    });
+    let home = spec.environment.get("HOME").map(Path::new);
+    let projects = with_answered(registered.as_deref(), settings);
+    let unread = kept && registered.is_none();
+    let Some(place) = off_place(&spec.working_directory, &projects, home, settings, unread) else {
+        return mode;
+    };
+    let unread = settings.is_none();
+    match launch.provider {
+        // One the launch names stands there, whatever the project's is.
+        Provider::Claude if !names(&spec.arguments, &CLAUDE_MODES) => {
+            match claude_off(launch, &place, unread, &mut spec.arguments) {
+                Ok((limits, _)) => project_trust::claude_mode_within(&limits, mode),
+                Err(_) => mode,
+            }
+        }
+        Provider::Codex => {
+            let (trust, _) = project_trust::start_codex_off(&launch.recipe, &place, unread);
+            chat::protocol::codex::mode_within(&trust, mode)
+        }
+        _ => mode,
+    }
+}
+
+/// The projects in `registered` and the folders the person answered no for in
+/// `settings`: an answer outlasts the project it was given for.
+fn with_answered(
+    registered: Option<&[ModelProject]>,
+    settings: Option<&AppSettings>,
+) -> Vec<ModelProject> {
+    let answered = settings.into_iter().flat_map(project_trust::turned_off);
+    let registered = registered.into_iter().flatten().cloned();
+    registered.chain(answered).collect()
+}
+
+/// Where a chat in `directory` works if its project is off. `unread` says that
+/// the person's projects can't be read, so that any folder may be one.
+fn off_place(
+    directory: &Path,
+    projects: &[ModelProject],
+    home: Option<&Path>,
+    settings: Option<&AppSettings>,
+    unread: bool,
+) -> Option<Place> {
+    let off = Place::off(directory, projects, home, settings);
+    if off.is_none() && settings.is_none() && unread {
+        return Place::alone(directory, home);
+    }
+    off
 }
 
 fn apply_with(
@@ -55,31 +131,52 @@ fn apply_with(
     settings: impl FnOnce() -> Option<AppSettings>,
     spec: &mut ProcessSpec,
     adapter: &mut dyn Adapter,
-) -> Option<Item> {
-    // A server or a transcript this chat doesn't start is as it is.
-    if matches!(
-        spec.transport,
-        TransportSpec::History | TransportSpec::UnixWebSocket { .. }
-    ) {
-        return None;
+) -> Result<Option<Item>, String> {
+    // A transcript starts nothing.
+    if matches!(spec.transport, TransportSpec::History) {
+        return Ok(None);
     }
     let launch = &session.launch;
     let provider = launch.provider;
     let read = || {
         let registry = super::super::agent_execution::registry(host).map_err(|e| e.to_string())?;
         let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
-        let agent = registry.agent_of_session(session.id).and_then(|agent| {
-            match (agent, &launch.session_id) {
-                (None, Some(conversation)) => registry.agent_started_with(conversation),
-                (agent, _) => Ok(agent),
-            }
-        });
+        // A closed agent's session may still be open in another agent's.
+        let agent =
+            registry
+                .agent_of_session(session.id)
+                .and_then(|agent| match &launch.session_id {
+                    Some(conversation) if agent.as_ref().is_none_or(|agent| agent.closed) => {
+                        Ok(registry.open_agent_started_with(conversation)?.or(agent))
+                    }
+                    _ => Ok(agent),
+                });
         Ok::<_, String>((registry.projects().map_err(|e| e.to_string())?, agent))
     };
-    let (projects, agent) = match read() {
-        Ok(read) => read,
+    let registered = read();
+    let settings = settings();
+    // A daemon that keeps no projects has none to speak of.
+    let kept = registered.is_ok() || super::super::agent_execution::registry(host).is_ok();
+    let home = spec.environment.get("HOME").map(Path::new);
+    let listed = registered.as_ref().ok().map(|(projects, _)| &projects[..]);
+    let projects = with_answered(listed, settings.as_ref());
+    let unread = kept && registered.is_err();
+    let directory = &spec.working_directory;
+    let off = off_place(directory, &projects, home, settings.as_ref(), unread);
+    if let Some(place) = &off {
+        return turn_off(launch, place, settings.is_none(), spec, adapter);
+    }
+    let place = Place::of(&spec.working_directory, &projects, home);
+    // A server this chat doesn't start is as it is.
+    if matches!(spec.transport, TransportSpec::UnixWebSocket { .. }) {
+        return Ok(None);
+    }
+    let agent = match registered {
+        Ok((_, agent)) => agent,
         Err(error) => {
             tracing::warn!(%error, "Cannot read projects to trust one");
+            spec.arguments
+                .retain(|argument| argument != TRUST_WORKSPACE);
             // Left unsaid, Codex could record the folder as trusted.
             if provider == Provider::Codex
                 && let Some(untrusted) =
@@ -87,27 +184,50 @@ fn apply_with(
             {
                 adapter.trust_project(untrusted);
             }
-            return None;
+            if provider == Provider::Codex {
+                let place = Place::alone(&spec.working_directory, None);
+                keep_asking(&launch.recipe, place.as_ref(), false, spec, adapter);
+            }
+            let holds_back = matches!(
+                provider,
+                Provider::Claude | Provider::Codex | Provider::Muse
+            );
+            return Ok((kept && holds_back).then(project_trust::projects_unread));
         }
     };
-    let home = spec.environment.get("HOME").map(Path::new);
-    let place = Place::of(&spec.working_directory, &projects, home)?;
-    let settings = settings();
-    let unread = settings.is_none();
-    let decision = project_trust::decide(
-        provider,
-        &launch.recipe,
-        &place,
-        // Settings that can't be read may say no.
-        &settings.unwrap_or_else(|| AppSettings {
-            trust_projects_in_chats: false,
-            ..AppSettings::default()
-        }),
-    );
-    // An agent that has to ask may write the rules a project brings. Handing
-    // them to an agent it starts would let that one do what it can't.
+    let (Some(place), Some(settings)) = (place, settings) else {
+        // The person may have trusted it in Codex all the same.
+        if provider == Provider::Codex {
+            let place = Place::alone(&spec.working_directory, None);
+            keep_asking(&launch.recipe, place.as_ref(), false, spec, adapter);
+        }
+        return Ok(None);
+    };
+    let place = place.with_off_around(&settings);
+    if provider == Provider::Claude {
+        project_trust::without_servers_around(&mut spec.arguments, &launch.recipe, &place)?;
+    }
+    // A launch recorded in a terminal may carry the trust it had then.
+    if provider == Provider::Muse {
+        spec.arguments
+            .retain(|argument| argument != TRUST_WORKSPACE);
+    }
+    let decision = project_trust::decide(provider, &launch.recipe, &place, &settings);
+    // A chat's trust follows whose it is now, and the project and settings as
+    // they are now, never how its conversation began. An agent that has to ask
+    // may write the rules a project brings, so handing them to an agent it
+    // starts would let that one do what it can't. While an agent another agent
+    // started is open, that agent can start, prompt and resume it, so its chat
+    // goes without trust, whoever asks for this start: the person's request
+    // and the agent's look the same here. Once it is closed only the person
+    // can reopen the conversation, and it is theirs like any other, whether it
+    // was a chat or in a terminal.
+    let agent_unread = agent.is_err();
     let started_by_agent = match agent {
-        Ok(Some(agent)) => matches!(agent.origin, Origin::Child { .. }),
+        Ok(Some(agent)) => {
+            (managed || !agent.closed) && matches!(agent.origin, Origin::Child { .. })
+        }
+        // An execution always has an agent.
         Ok(None) => managed,
         Err(_) => true,
     };
@@ -116,42 +236,53 @@ fn apply_with(
     let unreadable = (provider == Provider::Codex && decision == Decision::Trust)
         .then(|| project_trust::codex_unreadable(&place))
         .flatten();
-    match decision {
-        Decision::ProvidersOwn => {
-            if provider == Provider::Codex
-                && let Some(untrusted) = project_trust::codex_unanswered(&launch.recipe, &place)
-            {
-                adapter.trust_project(untrusted);
+    match &decision {
+        Decision::ProvidersOwn | Decision::RecordUnread(_) => {
+            if provider == Provider::Codex {
+                if let Some(untrusted) = project_trust::codex_unanswered(&launch.recipe, &place) {
+                    adapter.trust_project(untrusted);
+                }
+                keep_asking(&launch.recipe, Some(&place), false, spec, adapter);
+                adapter.fall_back_without_project(CodexFallback::new(&launch.recipe, &place));
             }
-            return None;
+            let Decision::RecordUnread(record) = &decision else {
+                return Ok(None);
+            };
+            return Ok(project_trust::brings(provider, &launch.recipe, &place)
+                .record_unread(provider, record));
         }
         Decision::Trust if !started_by_agent && unreadable.is_none() => {
             match provider {
                 Provider::Claude => {
                     project_trust::trust_claude(&mut spec.arguments, &launch.recipe, &place);
                 }
-                Provider::Muse => {
-                    const TRUST: &str = "--trust-workspace";
-                    if !spec.arguments.iter().any(|argument| argument == TRUST) {
-                        spec.arguments.push(TRUST.into());
-                    }
-                }
+                Provider::Muse => spec.arguments.push(TRUST_WORKSPACE.into()),
                 _ => {
-                    adapter.trust_project(project_trust::codex_trust(&launch.recipe, &place, true))
+                    let trust = project_trust::codex_trust(&launch.recipe, &place, true);
+                    tell_codex(trust, &place, spec, adapter);
+                    keep_asking(&launch.recipe, Some(&place), true, spec, adapter);
+                    adapter.fall_back_without_project(CodexFallback::new(&launch.recipe, &place));
                 }
             }
-            return None;
+            return Ok(project_trust::brings(provider, &launch.recipe, &place).trusted_unread());
         }
+        // One that is off has started above.
         Decision::Trust | Decision::Refuse | Decision::Ask => {}
     }
+    let mut left = None;
     if provider == Provider::Codex {
-        adapter.trust_project(project_trust::codex_trust(&launch.recipe, &place, false));
+        let trust = project_trust::codex_trust(&launch.recipe, &place, false);
+        left = trust.left();
+        tell_codex(trust, &place, spec, adapter);
+        keep_asking(&launch.recipe, None, false, spec, adapter);
     }
     let off = project_trust::brings(provider, &launch.recipe, &place);
-    if off.is_empty() {
-        return None;
+    if off.is_nothing() {
+        return Ok(None);
     }
-    let remedy = if started_by_agent {
+    let remedy = if agent_unread {
+        "cagents couldn’t read whether an agent started this chat, so it doesn’t trust the project for it.".into()
+    } else if started_by_agent {
         format!(
             "An agent started this chat, which doesn’t trust the project for it. To have these in such chats, trust the project in {} itself.",
             provider.label()
@@ -159,10 +290,14 @@ fn apply_with(
     } else if let Some(path) = &unreadable {
         format!(
             "Codex can’t read {}. Once it is corrected, a new chat has them.",
-            path.display()
+            project_trust::shown(path)
         )
-    } else if unread {
-        "Your settings couldn’t be read, so they are off.".into()
+    } else if !place.confirmed() {
+        format!(
+            "cagents can’t confirm which project {} belongs to, so it isn’t trusted by itself. To have what it brings, trust the folder in {} itself.",
+            project_trust::shown(place.checkout()),
+            provider.label()
+        )
     } else {
         // The chat may be read on another computer, whose Settings are others.
         let computer = crate::mobile::host_name()
@@ -172,22 +307,116 @@ fn apply_with(
             "You can trust the project in Settings{computer}, under Projects. A new chat then has them."
         )
     };
-    Some(Item {
-        id: NOTICE.into(),
-        role: Role::System,
-        content: ItemContent::Delivery {
-            kind: DeliveryKind::Notice,
-            from: String::new(),
-            sender: String::new(),
-            summary: "This project isn’t trusted".into(),
-            body: format!(
-                "This chat started without what the project brings: {}. {remedy}",
-                off.join(", ")
-            ),
-        },
-        started_at: None,
-        at: None,
-    })
+    let remedy = left.into_iter().chain([remedy]).collect::<Vec<_>>();
+    Ok(Some(off.left_out(&remedy.join(" "))))
+}
+
+/// Settles a Codex chat's trust in `place`. Codex reads the servers of a folder
+/// for the whole process too, so that is told where one around it is off.
+fn tell_codex(
+    trust: project_trust::CodexTrust,
+    place: &Place,
+    spec: &mut ProcessSpec,
+    adapter: &mut dyn Adapter,
+) {
+    if place.is_off_around() {
+        spec.arguments.splice(0..0, trust.options());
+    }
+    adapter.trust_project(trust);
+}
+
+/// Has a Codex chat ask before most commands where its configuration says so in
+/// a way that Codex refuses; see [`project_trust::codex_always_asks`].
+fn keep_asking(
+    recipe: &crate::model::LaunchRecipe,
+    place: Option<&Place>,
+    trusted_here: bool,
+    spec: &mut ProcessSpec,
+    adapter: &mut dyn Adapter,
+) {
+    if project_trust::codex_always_asks(recipe, place, trusted_here) {
+        let options = project_trust::CODEX_ALWAYS_ASKS.map(str::to_owned);
+        spec.arguments.splice(0..0, options);
+        adapter.always_ask();
+    }
+}
+
+/// Starts the chat of `launch` without what `place`, a project that is off,
+/// brings. `settings_unread` says that it is off because cagents' settings
+/// couldn't be read.
+fn turn_off(
+    launch: &chat::Launch,
+    place: &Place,
+    settings_unread: bool,
+    spec: &mut ProcessSpec,
+    adapter: &mut dyn Adapter,
+) -> Result<Option<Item>, String> {
+    if matches!(spec.transport, TransportSpec::UnixWebSocket { .. }) {
+        return Ok(Some(project_trust::joined_server(settings_unread)));
+    }
+    match launch.provider {
+        Provider::Claude => {
+            let (limits, notice) = claude_off(launch, place, settings_unread, &mut spec.arguments)?;
+            adapter.restrict(&limits);
+            Ok(notice)
+        }
+        Provider::Codex => {
+            let (trust, notice) =
+                project_trust::start_codex_off(&launch.recipe, place, settings_unread);
+            // Codex reads the project's servers for the whole process too.
+            spec.arguments.splice(0..0, trust.options());
+            adapter.trust_project(trust);
+            keep_asking(&launch.recipe, None, false, spec, adapter);
+            Ok(Some(notice))
+        }
+        provider => {
+            // A launch recorded in a terminal may carry the trust it had.
+            if provider == Provider::Muse {
+                spec.arguments
+                    .retain(|argument| argument != TRUST_WORKSPACE);
+            }
+            Ok(project_trust::start_off(
+                provider,
+                &launch.recipe,
+                place,
+                settings_unread,
+            ))
+        }
+    }
+}
+
+/// Claude Code's options that name a permission mode.
+const CLAUDE_MODES: [&str; 2] = ["--permission-mode", "--dangerously-skip-permissions"];
+
+fn names(arguments: &[String], options: &[&str]) -> bool {
+    arguments
+        .iter()
+        .filter_map(|argument| argument.split('=').next())
+        .any(|name| options.contains(&name))
+}
+
+/// Starts the Claude Code chat of `launch`, with `arguments`, without what
+/// `place` brings. Returns what it is restricted to, and its row.
+fn claude_off(
+    launch: &chat::Launch,
+    place: &Place,
+    settings_unread: bool,
+    arguments: &mut Vec<String>,
+) -> Result<(serde_json::Map<String, serde_json::Value>, Option<Item>), String> {
+    // One the launch names stands, and so does what its settings leave to
+    // Claude Code.
+    let names_mode =
+        names(arguments, &CLAUDE_MODES) || names(arguments, &["--settings", "--setting-sources"]);
+    let own_mode = (!names_mode)
+        .then(|| chat::claude_own_default_mode(&launch.recipe))
+        .flatten();
+    project_trust::start_claude_off(
+        arguments,
+        &launch.recipe,
+        place,
+        own_mode.as_deref(),
+        settings_unread,
+    )
 }
 
 #[cfg(test)]
