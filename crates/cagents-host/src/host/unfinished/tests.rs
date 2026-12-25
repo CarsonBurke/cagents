@@ -643,7 +643,7 @@ fn the_latest_exchange_outlives_the_daemon() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("chats.sqlite3");
     let chat = session(None).id;
-    let latest = crate::chat::latest::Latest {
+    let latest = Latest {
         asked: "Rank the results".into(),
         said: "Recency wins.".into(),
         started_at: Some(1),
