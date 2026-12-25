@@ -4912,7 +4912,9 @@ scripts/prove-update --install RELEASE_DIR --feed FEED --windows --back
   Some flushes run side by side, so their times add up to more than a client waits.
   `strace` slows the switch, so no time limit applies, and a traced service takes
   every caller for a sandboxed one.
-- `--steps` keeps what each part of the new version's start took, by its own account.
+- `--steps` keeps how the old service let go and what each part of the new one's start
+  took, by their own account. With `--install`, for releases from 0.2.20 on, it starts
+  the installed service again, as only one that is started here writes `service.log`.
 - `--computers 3` links three private users, over an `ssh` of its own, and presses
   Update on the first.
 
@@ -4923,8 +4925,8 @@ during the switch, none may fail, and none may wait: 300 ms without a service th
 serves is the most, 2 s after a strike, and a command may take that much longer than
 twice what it took before. Updates from 0.2.19 are timed without a limit.
 `--report FILE` keeps every number, `--keep` the private user's files, with what the
-service said in `service.log` (`--way update`, up to a strike after which a client
-started it).
+service said in `service.log` (`--way update` or `--steps`, up to a strike after
+which a client started it).
 
 `scripts/prove-network` presses Update on one of three linked private users, each
 with a release installed and a service of its own, and puts something in the way:

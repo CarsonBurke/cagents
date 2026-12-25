@@ -64,6 +64,8 @@ QUEUE_FULL = re.compile(r"already has \d+ prompts waiting")
 USABLE_MS = 2000
 # How long a new version is on trial: `TRIAL` in crates/cagents-host/src/supervisor.rs.
 TRIAL_SECONDS = 60.0
+# A first start flushes to the disk about a hundred times, which took 30 s on a very busy one.
+START_SECONDS = 120.0
 
 
 def parse_versions(values):
@@ -492,13 +494,17 @@ def typing_issues(lines, answered, unanswered):
 
 
 def start_steps(said):
-    """What each part of the last start took in milliseconds, by the line in which a service says that it is over.
+    """What each part of the last start took in milliseconds, by the line in which a service says that it is over,
+    and what the service before it says of how it let go.
 
     None if no service has said so, or not what each part took."""
-    starts = [line for line in said.splitlines(keepends=True) if "cagents daemon is ready" in line]
+    lines = said.splitlines(keepends=True)
+    starts = [line for line in lines if "cagents daemon is ready" in line]
     if not starts or not (parts := re.search(r'parts_ms="([^"]+)".*\n', starts[-1])):
         return None
+    parting = [line for line in lines if "let go for the daemon that takes this one's place" in line]
     return {
+        **({"let_go": {name: int(it) for name, it in re.findall(r"\b([a-z_]+)=(\d+)", parting[-1])}} if parting else {}),
         **{name: int(took) for name, took in re.findall(r"\b(answering_ms|ready_ms)=(\d+)", starts[-1])},
         "parts_ms": {name: float(took) for name, took in (part.rsplit(" ", 1) for part in parts[1].split(", "))},
     }
@@ -988,18 +994,22 @@ class Proof(torture.TortureRun):
         if self.options.past:
             self.past = add_past(self.workspace_db_path, self.options.past)
 
+    def keeps_log(self):
+        """Whether the first service is started here, with a log. It isn't running yet once this has been asked."""
+        return self.options.way == "update"
+
     def start_daemon(self, **options):
         folder = self.runtime_subdir
-        if self.options.way == "update" and not self.root_is_prepared and not self.legs:
+        if not self.legs and self.keeps_log():
             # Whoever comes after it writes where it does, except one that a client starts after a strike.
             with open(self.root / "service.log", "ab") as log:
                 subprocess.Popen([str(self.daemon_bin)], env={**self.env(), "CAGENTS_LOCAL_DEBUG": "1"},
                                  stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=log,
                                  start_new_session=True)
-            deadline = time.monotonic() + 30.0
+            deadline = time.monotonic() + START_SECONDS
             while b"cagents daemon is ready" not in (self.root / "service.log").read_bytes():
                 if time.monotonic() > deadline:
-                    raise RuntimeError("the service was not ready within 30 s")
+                    raise RuntimeError(f"the service was not ready within {START_SECONDS:.0f} s")
                 time.sleep(0.05)
         pid = super().start_daemon(**options)
         if folder is not None and folder != self.runtime_subdir:
@@ -1381,6 +1391,7 @@ class InstalledProof(Proof):
             self.rehearse_in(root, "feed", options.feed)  # before the service starts, which reads it by itself
             self.rehearse_in(root, "install", options.install, old, f"{options.install}/install.sh")
         except BaseException:
+            torture.end_root_processes(Path(root))  # an installer that gave up may have started a service all the same
             if not options.keep:
                 shutil.rmtree(root, ignore_errors=True)
             raise
@@ -1432,6 +1443,12 @@ class InstalledProof(Proof):
         muse = self.root / "config/muse"
         if muse.is_dir():  # this user keeps settings below its home
             shutil.copytree(muse, self.home / ".config/muse", dirs_exist_ok=True)
+
+    def keeps_log(self):
+        if not self.options.steps:
+            return False
+        self.cli("daemon", "stop", timeout=60.0)  # the installer's writes none
+        return True
 
     def run_on(self, version):
         super().run_on(version)
@@ -1735,7 +1752,8 @@ def build_parser():
                         help="count what the service flushes to disk during each switch, and how often it looks "
                              "through all processes; strace slows it, so its times don't count (--way update)")
     parser.add_argument("--steps", action="store_true",
-                        help="note what each part of the new version's start took (--way update)")
+                        help="note how the old service let go and what each part of the new one's start took (--way "
+                             "update, or --install of a release from 0.2.20 on: earlier ones have an installer start it)")
     parser.add_argument("--rounds", type=int, default=1, help="walk the route this many times (default: 1)")
     parser.add_argument("--profile", choices=sorted(torture.PROFILES), default="full")
     parser.add_argument("--terminals", type=int)
@@ -1772,8 +1790,8 @@ def main(argv=None):
         parser.error("--flushes are counted with --way update, and without --strikes")
     if options.flushes and (why := flushes.cant_trace()):
         parser.error(f"--flushes: {why}")
-    if options.steps and (options.way != "update" or options.strikes or options.install):
-        parser.error("--steps goes with a --route, --way update and without --strikes")
+    if options.steps and (options.way != "update" and not options.install or options.strikes):
+        parser.error("--steps goes with --way update or --install, and without --strikes")
     if options.unasked and not options.strikes:
         parser.error("--unasked goes with --strikes")
     if options.installer and (options.way != "update" or options.strikes):

@@ -1226,6 +1226,14 @@ def signal_owned_process(proc, sig, root):
         os.close(fd)
 
 
+def end_root_processes(root):
+    """End whatever still runs in this root, first politely."""
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        for proc in discover_root_processes(root):
+            signal_owned_process(proc, sig, root)
+        time.sleep(0.3)
+
+
 # ---------------------------------------------------------------------------
 # Torture Runner
 # ---------------------------------------------------------------------------
@@ -1456,6 +1464,8 @@ class TortureRun:
             ("curl", '#!/bin/sh\necho "curl: (7) torture fixture has no network access" >&2\nexit 7\n'),
             ("gh", '#!/bin/sh\necho "gh: torture fixture has no GitHub access" >&2\nexit 1\n'),
         ):
+            if stub_name == "curl" and self.root_is_prepared:
+                continue  # it has one that reads its release feed, and nothing else
             stub = self.root / "bin" / stub_name
             with atomic_fixture_write("TORTURE_BIN", stub) as stream:
                 stream.write(body)
@@ -3626,10 +3636,7 @@ class TortureRun:
                 "processes",
                 f"leftover processes after clean close+stop: {[(p['pid'], p['state'], p['argv'][:3]) for p in left]}",
             )
-            for sig in (signal.SIGTERM, signal.SIGKILL):
-                for proc in discover_root_processes(self.root):
-                    signal_owned_process(proc, sig, self.root)
-                time.sleep(0.3)
+            end_root_processes(self.root)
 
         # Check systemd transient scopes recorded during this run are no longer populated.
         populated_scopes = []
