@@ -1697,6 +1697,7 @@ impl Cagents {
                 let owners_before = self.account_ui.discovery_owners();
                 let was_ready = self.account_ui.registry_ready;
                 let mut migration = Task::none();
+                let mut recovery = Task::none();
                 match loaded.registry {
                     Ok(mut registry) => {
                         let projects = self
@@ -1714,7 +1715,7 @@ impl Cagents {
                             );
                         }
                         self.account_ui.set_registry(registry);
-                        self.recover_logins();
+                        recovery = self.recover_logins();
                     }
                     Err(error) if current_discovery => {
                         let message = if self.account_ui.registry_ready {
@@ -1753,7 +1754,13 @@ impl Cagents {
                 } else {
                     Task::none()
                 };
-                Task::batch([follow_up, migration, drafts, self.refresh_forecasts()])
+                Task::batch([
+                    follow_up,
+                    migration,
+                    recovery,
+                    drafts,
+                    self.refresh_forecasts(),
+                ])
             }
             Action::Located {
                 generation,
@@ -2206,6 +2213,10 @@ impl Cagents {
                     self.tell_left_out(key, &left_out);
                 }
                 task
+            }
+            Action::LoginLeftOut { key, left_out } => {
+                self.tell_left_out(key, &left_out);
+                Task::none()
             }
             Action::LoginTick => self.check_logins(),
             Action::LoginRefusedBusy(key) => {
@@ -3324,11 +3335,13 @@ impl Cagents {
     /// Takes up the sign-ins an earlier run left pending: one whose terminal
     /// this window restored carries on as if nothing happened, and one old
     /// enough that no window can still be running it is asked who it signed
-    /// in as, which registers or deletes it.
-    pub(super) fn recover_logins(&mut self) {
+    /// in as, which registers or deletes it. One that carries on says again
+    /// what its account was made without, which the reader may have missed.
+    pub(super) fn recover_logins(&mut self) -> Task<Message> {
         let Some(homes) = self.account_ui.homes.clone() else {
-            return;
+            return Task::none();
         };
+        let mut restored_homes = Vec::new();
         let now = now_ms();
         let pending: Vec<registry::Pending> = self.account_ui.registry.pending().to_vec();
         for pending in pending {
@@ -3344,6 +3357,9 @@ impl Cagents {
             let restored = self.sign_in_card(pending.provider, &home).is_some();
             if !restored && now.saturating_sub(pending.started_at) < RECOVER_AFTER {
                 continue;
+            }
+            if restored {
+                restored_homes.push((pending.provider, pending.key, home.clone()));
             }
             self.account_ui.logins.push(Login {
                 provider: pending.provider,
@@ -3361,6 +3377,15 @@ impl Cagents {
                 discard_cancelled_code: false,
             });
         }
+        // A device keeps its accounts' files to itself.
+        if crate::device::is_remote() {
+            return Task::none();
+        }
+        Task::batch(
+            restored_homes
+                .into_iter()
+                .map(|(provider, key, home)| read_left_out(provider, key, home)),
+        )
     }
 
     /// Links an existing provider home without copying, signing out, or
@@ -3582,10 +3607,7 @@ impl Cagents {
                     None => create(),
                 }
                 .map_err(|error| format!("Its home could not be created and recorded: {error}"))?;
-                let left_out = account::home::left_out(provider, system.as_deref(), &home)
-                    .into_iter()
-                    .map(str::to_owned)
-                    .collect::<Vec<_>>();
+                let left_out = left_out_names(provider, system.as_deref(), &home);
                 Ok((left_out, (key, home, program, search_path)))
             })
             .await
@@ -3619,25 +3641,18 @@ impl Cagents {
         else {
             return;
         };
-        let (copied, account) = match login.provider {
-            // Every other account of theirs reads the one file.
-            Provider::Codex => (
-                "This account has its own copy of your Codex configuration",
-                "it",
-            ),
-            _ => ("Your Claude settings were copied", "the account"),
-        };
         let kinds = account::home::kinds_left_out(left_out);
-        self.status = Some(
-            TransientNotice::success(
-                Raised::Asked,
-                format!(
-                    "{copied} without {kinds} ({}), so {account} uses the sign-in you choose.",
-                    left_out.join(", ")
-                ),
-            )
-            .until_dismissed(),
-        );
+        let names = left_out.join(", ");
+        let message = match login.provider {
+            // Their other accounts go on reading the one file.
+            Provider::Codex => format!(
+                "This account has its own copy of your Codex configuration without {kinds} ({names}), so it uses the sign-in you choose. Later changes to your config.toml don't reach the copy."
+            ),
+            _ => format!(
+                "Your Claude settings were copied without {kinds} ({names}), so the account uses the sign-in you choose."
+            ),
+        };
+        self.status = Some(TransientNotice::success(Raised::Asked, message).until_dismissed());
     }
 
     pub(super) fn open_account_login(
