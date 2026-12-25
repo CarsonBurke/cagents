@@ -1086,9 +1086,7 @@ fn clients_are_answered_while_sessions_are_taken_up() {
     let restoring = |rpc: &mut Rpc| {
         matches!(
             rpc.request(ClientRequest::StartupState).unwrap(),
-            ServerResponse::StartupState {
-                state: crate::terminal_ipc::StartupState::Restoring { .. }
-            }
+            ServerResponse::StartupState(crate::terminal_ipc::StartupState::Restoring { .. })
         )
     };
     assert!(restoring(&mut rpc));
