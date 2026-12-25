@@ -208,6 +208,9 @@ pub(super) const PROTOCOL_EXIT_GRACE: Duration = Duration::from_millis(100);
 /// its own, saving its conversation, before it is stopped.
 const RESTART_EXIT_GRACE: Duration = Duration::from_secs(2);
 const PRESENT_INTERVAL: Duration = Duration::from_millis(50);
+/// How long earlier pages are read on for at a time, for a search or a reader
+/// on the way back.
+const READ_ON_SLICE: Duration = Duration::from_millis(20);
 /// Frames parsed per poll iteration: bounded so a provider flood cannot starve
 /// the stdin writer or queued UI commands.
 const FRAMES_PER_POLL: usize = 256;
@@ -1194,6 +1197,9 @@ struct Actor {
     published_commands: Vec<String>,
     published_error: Option<String>,
     last_present: Instant,
+    /// Whether [`READ_ON_SLICE`] ended before the pages did, so that the next
+    /// pass comes at once.
+    reads_on: bool,
     first_frame: bool,
     stdout_noise: Option<fn(&[u8]) -> EmbeddedFrame>,
     started: Instant,

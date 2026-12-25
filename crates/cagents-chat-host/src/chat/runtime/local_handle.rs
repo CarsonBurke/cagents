@@ -491,6 +491,7 @@ impl LocalHandle {
                     published_commands: Vec::new(),
                     published_error: None,
                     last_present: Instant::now(),
+                    reads_on: false,
                     first_frame: false,
                     stdout_noise: spec.stdout_noise,
                     started: Instant::now(),
