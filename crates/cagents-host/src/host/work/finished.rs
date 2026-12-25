@@ -431,6 +431,10 @@ impl Handle {
             return Err(stays);
         }
         let inspection = plan.inspection;
+        // A person who asks for this sees the list. Here nobody does.
+        if let Some(reason) = removal::handmade(path, &inspection, cancellation) {
+            return Err(Stays::Lasting(reason));
+        }
         if inspection.branch.is_none() || inspection.branch != subject.item.branch {
             return Err(Stays::Lasting("another branch is checked out in it".into()));
         }

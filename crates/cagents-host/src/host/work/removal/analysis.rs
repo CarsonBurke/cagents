@@ -527,7 +527,7 @@ fn without_generated<'a>(root: &Path, listing: &'a [u8]) -> Vec<&'a [u8]> {
 /// Whether the `.gitignore` in `directory` ignores everything there and says
 /// nothing else, as tools write it. Reads a line as Git does, which takes one
 /// carriage return and then spaces off its end, but no tab.
-fn ignores_all(directory: &Path) -> bool {
+pub(super) fn ignores_all(directory: &Path) -> bool {
     /// More than a comment and the one pattern.
     const LONGEST: u64 = 4096;
     let file = directory.join(".gitignore");

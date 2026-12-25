@@ -1459,12 +1459,20 @@ A worktree goes only if all of this holds:
 - `cagents work rm --landed` would remove it: there are no uncommitted changes,
   untracked files, stashed changes or ignored files outside folders that tools
   recreate
+- something in each ignored folder named `build`, `coverage`, `dist` or `target`
+  shows that a tool made it, such as `CACHEDIR.TAG`, compiled files, source maps
+  or a coverage report, and no file directly in it is of a kind people write,
+  such as `.md`, `.py` or `.env`. Your own files deeper in such a folder, or of
+  other kinds, aren't noticed once a tool has built there
 
 Its branch always stays, so `git worktree add` brings the worktree back. Commits
 you had moved away from there are kept in a snapshot if nothing else holds them;
 `cagents work snapshots` lists it. Files
 in folders that tools recreate, such as `node_modules`, `build` or `dist`, are
-not kept.
+not kept. If a project's build folders keep its worktrees and you never put
+anything of your own there, set
+[its list of such folders](configuration.md#merged-worktree-notices-and-ignored-files):
+the folders you list go by their name alone.
 
 The daemon looks every 10 minutes and deletes one worktree at a time, with a
 rest after each. One that changed lately isn't read again until its day is up.

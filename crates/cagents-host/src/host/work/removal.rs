@@ -6,6 +6,7 @@ mod analysis;
 mod branch;
 mod clearing;
 pub(in crate::host) mod deletion;
+mod generated;
 mod landing;
 pub(in crate::host) mod restore;
 
@@ -13,6 +14,7 @@ use std::path::{Path, PathBuf};
 
 use analysis::ContentError;
 pub(super) use clearing::Stays;
+pub(super) use generated::handmade;
 
 use super::{Handle, SharedHost, agent_execution};
 use crate::{

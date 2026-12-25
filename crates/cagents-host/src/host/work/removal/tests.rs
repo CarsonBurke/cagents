@@ -480,6 +480,26 @@ fn a_finished_worktree_goes_only_if_nothing_would_miss_it() {
     std::fs::remove_file(&note).unwrap();
     // A scan may have seen it, and taken it for work done just now.
     fixture.refresh();
+    // Only a person who looks may let a folder go for its name alone.
+    let build = landed.join("build");
+    std::fs::create_dir(&build).unwrap();
+    std::fs::write(build.join("poster"), "a person's\n").unwrap();
+    let error = stays(3, "nothing shows that a tool made build/");
+    assert!(matches!(error, Stays::Lasting(_)));
+    std::fs::write(build.join("CACHEDIR.TAG"), "").unwrap();
+    std::fs::write(build.join("notes.md"), "a person's\n").unwrap();
+    stays(3, "build/notes.md may be somebody's own file");
+    // Which folders are disposable in this clone, somebody decided.
+    let disposable = "cagents.cleanupDisposableDirectories";
+    let config = |arguments: &[&str]| {
+        let mut command = vec!["config", "--local"];
+        command.extend(arguments);
+        git(&fixture.repository, &command)
+    };
+    config(&[disposable, r#"["build"]"#]);
+    stays(2, "no longer allowed");
+    config(&["--unset", disposable]);
+    std::fs::remove_file(build.join("notes.md")).unwrap();
 
     let removed = remove(3).unwrap();
     assert_eq!(removed.path, landed);
