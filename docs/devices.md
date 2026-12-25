@@ -323,13 +323,15 @@ computer has a second clone of the repository among its projects, open or closed
 when a clone is shallow, and when the address or the history can't be read for
 certain, such as over an SSH jump host. A submodule is never joined.
 
-A project there that has no `origin`, or an address on no listed forge, counts as
-a second clone if it shares a first commit, and also if that can't be told. If such
-a project is a shallow clone, or its history can't be read, nothing on that
-computer is joined by itself, even once you close the project. Fetch its whole
-history (`git fetch --unshallow`), or join projects yourself. A project that shares
-a first commit also counts as a second clone if its address is another name from
-the same owner, which can be the one from before a rename.
+A project there that has no `origin`, or an address that is on no listed forge or
+can't be read for certain, counts as a second clone if it shares a first commit,
+and also if that can't be told. If such a project is a shallow clone, or its
+history can't be read, nothing on that computer is joined by itself, even once you
+close the project. If a shallow clone has a remote, fetch its whole history with
+`git fetch --unshallow REMOTE`. Otherwise, join projects yourself. A project that
+shares a first commit also counts as a second clone if its address is another name
+from the same owner, which can be the one from before a rename. So does one whose
+history can't be read.
 
 Each computer reads its own repositories, asks no server, and tells this window
 only which repository each project is, with the first commits where they decide
