@@ -2279,7 +2279,7 @@ fn finish_claude_probe(
             )),
             // Most likely the service, not the account: retried with
             // backoff while the figures already on screen stay.
-            None => Err("Claude Code could not read usage just now"),
+            None => Err(super::claude::USAGE_UNREAD),
         },
     };
     let mut snapshot = match read {
@@ -2567,7 +2567,7 @@ fn finish_codex_probe(result: Result<CodexSession, String>) -> Result<Probed, Fa
                 "This version of Codex does not report usage",
                 observed_at,
             )),
-            None => Err("Codex could not read usage just now"),
+            None => Err(super::codex::USAGE_UNREAD),
         },
     };
     let mut snapshot = match read {
