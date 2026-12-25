@@ -598,6 +598,7 @@ impl Cagents {
                 save,
                 settings_matter,
                 store: session.operation_store(),
+                carried: self.carried.barrier(),
                 hold: Arc::clone(hold),
                 opening: succession.opening.clone(),
                 host: host.speaker.clone(),

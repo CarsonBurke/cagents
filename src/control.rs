@@ -382,6 +382,7 @@ enum RequestDeadline {
     TerminalList(Instant),
     TerminalAttachment(Instant),
     WindowObservation(Instant),
+    DeviceProof(Instant),
     #[cfg(feature = "ui")]
     DeviceRead(Instant),
 }
@@ -3685,7 +3686,9 @@ impl ControlClient {
         // A proof's own requests are part of renewal.
         if !matches!(
             request,
-            ClientRequest::PeerChallenge | ClientRequest::PeerAuthenticate { .. }
+            ClientRequest::PeerChallenge
+                | ClientRequest::PeerAuthenticate { .. }
+                | ClientRequest::SignDeviceChallenge { .. }
         ) {
             self.renew_device_peer(sign, deadline)?;
         }
@@ -3773,7 +3776,7 @@ impl ControlClient {
         // absorbs events for every terminal already in terminal_streams.
         match deadline {
             Some(deadline) => {
-                self.request_until(request, None, RequestDeadline::TerminalList(deadline))
+                self.request_until(request, None, RequestDeadline::DeviceProof(deadline))
             }
             None => self.request_strict(request),
         }
@@ -4169,19 +4172,41 @@ impl ControlClient {
             return Err(error);
         }
         let proof_deadline = match deadline {
-            Some(RequestDeadline::TerminalAttachment(deadline)) => Some(deadline),
+            Some(
+                RequestDeadline::Request(deadline) | RequestDeadline::TerminalAttachment(deadline),
+            ) => Some(deadline),
             _ => inventory_deadline.or(window_deadline).or(device_deadline),
         };
         let request = self
             .for_device_with(request, sign_here, proof_deadline)
-            .map_err(|error| timeout().unwrap_or(error))?;
+            .map_err(|error| {
+                if let Some(expired) = timeout() {
+                    return expired;
+                }
+                if is_timeout_error(&error) {
+                    #[cfg(feature = "ui")]
+                    if device_deadline.is_some() {
+                        return ControlError::DeviceReadTimeout;
+                    }
+                    if inventory_deadline.is_some() {
+                        return ControlError::TerminalListTimeout;
+                    }
+                    if window_deadline.is_some() {
+                        return ControlError::WindowObservationTimeout;
+                    }
+                }
+                error
+            })?;
         let await_approval = matches!(deadline, Some(RequestDeadline::AwaitApproval));
+        #[cfg(feature = "ui")]
+        let device_proof = matches!(deadline, Some(RequestDeadline::DeviceProof(_)));
         let (deadline, list_limited) = match deadline {
             None | Some(RequestDeadline::AwaitApproval) => (None, false),
             Some(
                 RequestDeadline::Request(deadline)
                 | RequestDeadline::TerminalAttachment(deadline)
-                | RequestDeadline::WindowObservation(deadline),
+                | RequestDeadline::WindowObservation(deadline)
+                | RequestDeadline::DeviceProof(deadline),
             ) => (Some(deadline), false),
             #[cfg(feature = "ui")]
             Some(RequestDeadline::DeviceRead(deadline)) => (Some(deadline), false),
@@ -4214,6 +4239,7 @@ impl ControlClient {
             });
         #[cfg(feature = "ui")]
         if !matches!(result, Err(ControlError::DeviceReadTimeout))
+            && !(device_proof && result.as_ref().is_err_and(is_timeout_error))
             && !self
                 .given_up
                 .as_ref()

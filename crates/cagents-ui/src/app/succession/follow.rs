@@ -252,18 +252,29 @@ mod tests {
         }
     }
 
-    /// The first service a window meets counts like any later one: the menu
-    /// opens the program of whichever version it was made for.
     #[test]
     fn a_window_belongs_to_the_version_of_its_service() {
         let versions = Versions::of(&["1", "2"]);
         let mut following = Following::new(Some(versions.tree("1")), None);
-        assert!(following.meets(&versions.service("2", 10)));
-        assert_eq!(following.wanted(), Some(&versions.wanted("2", 10)));
+        assert!(!following.meets(&versions.service("1", 10)));
+        assert_eq!(following.wanted(), None);
 
-        let mut at_home = Following::new(Some(versions.tree("1")), None);
-        assert!(!at_home.meets(&versions.service("1", 10)));
-        assert_eq!(at_home.wanted(), None);
+        assert!(following.meets(&versions.service("2", 11)));
+        assert_eq!(following.wanted(), Some(&versions.wanted("2", 11)));
+    }
+
+    /// The menu starts the program `current` names, which stays the version
+    /// before until the new service was healthy for a minute.
+    #[test]
+    fn a_window_opened_before_current_moves_goes_to_the_first_service_it_meets() {
+        let versions = Versions::of(&["old", "new"]);
+        std::os::unix::fs::symlink("old", versions.tree("current")).unwrap();
+        let program = versions.tree("current").join("bin/cagents-ui");
+        let own = program.canonicalize().unwrap();
+        let own = own.ancestors().nth(2).unwrap();
+        let mut following = Following::new(Some(own.to_owned()), None);
+        assert!(following.meets(&versions.service("new", 10)));
+        assert_eq!(following.asks(), Some(versions.wanted("new", 10)));
     }
 
     #[test]
