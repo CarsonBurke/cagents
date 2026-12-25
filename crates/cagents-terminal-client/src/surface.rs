@@ -126,6 +126,11 @@ impl TerminalSurface {
         self.handle.take_typing_lost()
     }
 
+    /// See [`HostedTerminalHandle::take_paste_held`].
+    pub fn take_paste_held(&self) -> bool {
+        self.handle.take_paste_held()
+    }
+
     pub fn acknowledge_updates(&self) -> Result<(), TerminalSendError> {
         self.handle.acknowledge_updates()
     }
