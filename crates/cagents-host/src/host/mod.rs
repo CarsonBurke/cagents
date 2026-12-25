@@ -71,6 +71,7 @@ pub(crate) mod torture_fault;
 pub use torture_fault::init_from_env as init_torture_fault_from_env;
 mod try_out;
 mod unfinished;
+mod update_board;
 mod update_recovery;
 #[cfg(all(test, target_os = "linux"))]
 #[path = "../../../../tests/support/user_fixture.rs"]
@@ -2444,6 +2445,8 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
     {
         tracing::warn!(%error, "released account markers will not be repaired automatically");
     }
+    #[cfg(feature = "development")]
+    update_board::follow_fixture(host.services().update_board());
     if !recovery_only {
         // macOS already uses a disk-backed runtime directory. Its parked
         // update rollback can return directly to the older receipt reader.

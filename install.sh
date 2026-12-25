@@ -3435,9 +3435,9 @@ if [ "$PRIVATE_LOCAL_STAGE" -eq 1 ]; then
 elif [ "$STAGE_FOR_UPGRADE" -eq 1 ]; then
     printf 'Installed cagents %s. The background service starts when you open cagents.\n' "$VERSION"
 elif [ "$STAGE_ONLY" -eq 1 ]; then
-    printf 'Staged cagents %s; existing windows and the previous service state were preserved. Run cagents daemon upgrade to apply it when ready.\n' "$VERSION"
+    printf 'Staged cagents %s; existing windows and the previous service state were preserved. Run cagents update to switch to it.\n' "$VERSION"
 elif [ "$DAEMON_DEFERRED" -eq 1 ]; then
-    printf 'Installed cagents %s; your chats and terminals were preserved. Run cagents daemon upgrade to finish updating the background service.\n' "$VERSION"
+    printf 'Installed cagents %s; your chats and terminals were preserved. Run cagents update to finish updating.\n' "$VERSION"
 elif [ "$DAEMON_STARTED" -eq 1 ] && [ "$HAD_CURRENT" -eq 0 ]; then
     printf 'Installed cagents %s. Its background service starts when you log in.\n' "$VERSION"
 elif [ "$DAEMON_STARTED" -eq 1 ]; then
