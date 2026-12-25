@@ -204,10 +204,7 @@ pub struct LayoutSnapshot {
 #[derive(Debug)]
 pub struct LayoutProjection {
     buffer: Buffer,
-    source_starts: Vec<usize>,
     source_maps: Vec<ProjectedSource>,
-    visual: Range<usize>,
-    top: f32,
 }
 
 impl LayoutSnapshot {
@@ -264,9 +261,6 @@ impl LayoutSnapshot {
 
     pub fn height(&self) -> f32 {
         self.height
-    }
-    pub fn visual_line_count(&self) -> usize {
-        self.visual.len()
     }
 
     /// Owned source and layout allocation estimate, excluding font-system and
@@ -337,7 +331,6 @@ impl LayoutSnapshot {
             .get(range.start)
             .map_or(self.height, |row| row.top);
         let mut projected = Vec::with_capacity(range.len());
-        let mut source_starts = Vec::with_capacity(range.len());
         let mut source_maps = Vec::with_capacity(range.len());
         for visual in &self.visual[range.clone()] {
             let source = &self.lines[visual.physical];
@@ -363,7 +356,6 @@ impl LayoutSnapshot {
                 glyph.end -= first;
             }
             projected.push(BufferLine::from_visual_layout(text, source.rtl, layout));
-            source_starts.push(visual.source_start + first);
             source_maps.push(ProjectedSource {
                 segments: alloc::vec![SourceSegment {
                     projected: 0..end - first,
@@ -371,17 +363,11 @@ impl LayoutSnapshot {
                 }],
             });
         }
-        let height = self.visual[range.clone()]
-            .iter()
-            .map(|row| row.height)
-            .sum();
+        let height = self.visual[range].iter().map(|row| row.height).sum();
         let buffer = Buffer::from_visual_layout(self.metrics, self.width, height, top, projected);
         Some(LayoutProjection {
             buffer,
-            source_starts,
             source_maps,
-            visual: range,
-            top,
         })
     }
 
@@ -478,8 +464,8 @@ impl LayoutSnapshot {
     /// Project only visual rows and placed glyph advances intersecting a
     /// horizontal rectangle. Shaping context, geometry and metadata stay exact.
     /// Plain source is packed by visible cluster intervals, so mixed-direction
-    /// gaps do not copy an entire physical line. Use source_maps/source_byte;
-    /// source_starts alone is not an additive map for this sparse projection.
+    /// gaps do not copy an entire physical line. Map its bytes back to the
+    /// source with [`LayoutProjection::source_maps`].
     pub fn project_rect(
         &self,
         range: Range<usize>,
@@ -500,7 +486,6 @@ impl LayoutSnapshot {
             .map_or(self.height, |row| row.top);
         let mut projected = Vec::with_capacity(range.len());
         let mut source_maps = Vec::with_capacity(range.len());
-        let mut source_starts = Vec::with_capacity(range.len());
         for visual_index in range.clone() {
             let visual = &self.visual[visual_index];
             let source = &self.lines[visual.physical];
@@ -576,24 +561,13 @@ impl LayoutSnapshot {
                 decorations,
             };
             projected.push(BufferLine::from_visual_layout(text, source.rtl, layout));
-            source_starts.push(
-                map.segments
-                    .first()
-                    .map_or(visual.source_start, |segment| segment.original.start),
-            );
             source_maps.push(map);
         }
-        let height = self.visual[range.clone()]
-            .iter()
-            .map(|row| row.height)
-            .sum();
+        let height = self.visual[range].iter().map(|row| row.height).sum();
         let buffer = Buffer::from_visual_layout(self.metrics, self.width, height, top, projected);
         Some(LayoutProjection {
             buffer,
-            source_starts,
             source_maps,
-            visual: range,
-            top,
         })
     }
 
@@ -630,31 +604,12 @@ impl LayoutSnapshot {
 }
 
 impl LayoutProjection {
-    pub fn buffer(&self) -> &Buffer {
-        &self.buffer
-    }
-    pub fn source_starts(&self) -> &[usize] {
-        &self.source_starts
-    }
     pub fn source_maps(&self) -> &[ProjectedSource] {
         &self.source_maps
     }
     /// Consume into the ordinary buffer type for an immutable Arc/Weak renderer.
     pub fn into_buffer(self) -> Buffer {
         self.buffer
-    }
-    pub fn top(&self) -> f32 {
-        self.top
-    }
-    pub fn visual_lines(&self) -> Range<usize> {
-        self.visual.clone()
-    }
-    pub fn source_byte(&self, projected_line: usize, byte: usize) -> Option<usize> {
-        let line = self.buffer.lines.get(projected_line)?;
-        if byte > line.text().len() || !line.text().is_char_boundary(byte) {
-            return None;
-        }
-        self.source_maps.get(projected_line)?.source_byte(byte)
     }
 }
 
@@ -676,10 +631,10 @@ mod tests {
         buffer.set_text(&text, &Attrs::new(), Shaping::Advanced, None);
         buffer.shape_until_scroll(&mut fonts, false);
         let snapshot = buffer.into_layout_snapshot().expect("fully shaped fixture");
-        let last = snapshot.visual_line_count();
+        let last = snapshot.visual.len();
         for range in [0..3, 4..7, last.saturating_sub(3)..last] {
             let projected = snapshot.project(range.clone()).expect("valid visual range");
-            let runs = projected.buffer().layout_runs().collect::<Vec<_>>();
+            let runs = projected.buffer.layout_runs().collect::<Vec<_>>();
             assert_eq!(runs.len(), range.len());
             for (local, visual) in range.enumerate() {
                 let source = &snapshot.visual[visual];
@@ -687,11 +642,11 @@ mod tests {
                 assert_eq!(runs[local].glyphs.len(), original.glyphs.len());
                 for (actual, expected) in runs[local].glyphs.iter().zip(&original.glyphs) {
                     assert_eq!(
-                        projected.source_byte(local, actual.start),
+                        projected.source_maps[local].source_byte(actual.start),
                         Some(source.source_start + expected.start)
                     );
                     assert_eq!(
-                        projected.source_byte(local, actual.end),
+                        projected.source_maps[local].source_byte(actual.end),
                         Some(source.source_start + expected.end)
                     );
                     assert_eq!(
@@ -755,8 +710,8 @@ mod tests {
         let visible = snapshot.visible_lines(500.0, 540.0);
         assert_eq!(visible.len(), 2);
         let projection = snapshot.project(visible).expect("bounded projection");
-        assert_eq!(projection.buffer().lines.len(), 2);
-        assert_eq!(projection.buffer().layout_runs().count(), 2);
+        assert_eq!(projection.buffer.lines.len(), 2);
+        assert_eq!(projection.buffer.layout_runs().count(), 2);
         assert!(snapshot.project(0..usize::MAX).is_none());
     }
     #[test]
@@ -795,7 +750,7 @@ mod tests {
             let snapshot = buffer
                 .into_layout_snapshot()
                 .expect("complete no-wrap context");
-            assert_eq!(snapshot.visual_line_count(), 1);
+            assert_eq!(snapshot.visual.len(), 1);
             let original = &snapshot.lines[0].layout[0];
             for left in [0.0, original.w * 0.5, (original.w - 500.0).max(0.0)] {
                 let right = left + 500.0;
@@ -808,7 +763,7 @@ mod tests {
                     })
                     .collect();
                 let projection = snapshot.project_rect(0..1, left, right).unwrap();
-                let actual = projection.buffer().layout_runs().next().unwrap();
+                let actual = projection.buffer.layout_runs().next().unwrap();
                 assert_eq!(actual.line_w.to_bits(), original.w.to_bits());
                 assert_eq!(actual.glyphs.len(), expected.len());
                 assert!(
@@ -847,10 +802,13 @@ mod tests {
                         )
                     );
                     assert_eq!(
-                        projection.source_byte(0, actual.start),
+                        projection.source_maps[0].source_byte(actual.start),
                         Some(expected.start)
                     );
-                    assert_eq!(projection.source_byte(0, actual.end), Some(expected.end));
+                    assert_eq!(
+                        projection.source_maps[0].source_byte(actual.end),
+                        Some(expected.end)
+                    );
                     assert_eq!(
                         &actual_text(&projection)[actual.start..actual.end],
                         &text[expected.start..expected.end]
@@ -862,7 +820,7 @@ mod tests {
             }
         }
         fn actual_text(projection: &LayoutProjection) -> &str {
-            projection.buffer().lines[0].text()
+            projection.buffer.lines[0].text()
         }
     }
 
@@ -904,7 +862,7 @@ mod tests {
         );
         INTERVAL_VISITS.with(|visits| visits.set(0));
         let projection = snapshot.project_rect(0..1, 450_000.0, 450_500.0).unwrap();
-        assert!(projection.buffer().lines[0].text().len() < 100);
+        assert!(projection.buffer.lines[0].text().len() < 100);
         assert!(
             INTERVAL_VISITS.with(|visits| visits.get()) < 200,
             "lookup must not scan45k hidden glyphs"
@@ -918,15 +876,24 @@ mod tests {
         row.glyphs[0].x = 450_010.0;
         snapshot.visual[0].glyph_index = Some(GlyphIndex::new(&row.glyphs));
         let projection = snapshot.project_rect(0..1, 450_000.0, 450_500.0).unwrap();
-        assert!(projection.buffer().lines[0].text().len() < 100);
-        let run = projection.buffer().layout_runs().next().unwrap();
-        assert_eq!(projection.source_byte(0, run.glyphs[0].start), Some(0));
-        assert_eq!(projection.source_byte(0, run.glyphs[0].end), Some(1));
+        assert!(projection.buffer.lines[0].text().len() < 100);
+        let run = projection.buffer.layout_runs().next().unwrap();
+        assert_eq!(
+            projection.source_maps[0].source_byte(run.glyphs[0].start),
+            Some(0)
+        );
+        assert_eq!(
+            projection.source_maps[0].source_byte(run.glyphs[0].end),
+            Some(1)
+        );
         let distant = run
             .glyphs
             .iter()
-            .find(|glyph| projection.source_byte(0, glyph.start) == Some(45_000))
+            .find(|glyph| projection.source_maps[0].source_byte(glyph.start) == Some(45_000))
             .unwrap();
-        assert_eq!(projection.source_byte(0, distant.end), Some(45_001));
+        assert_eq!(
+            projection.source_maps[0].source_byte(distant.end),
+            Some(45_001)
+        );
     }
 }

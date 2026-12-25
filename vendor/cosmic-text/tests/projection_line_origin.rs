@@ -26,25 +26,26 @@ fn projected_lines_keep_their_full_layout_positions_bit_for_bit() {
     let snapshot = shaped(&mut fonts, &text)
         .into_layout_snapshot()
         .expect("fully shaped fixture");
-    let last = snapshot.visual_line_count();
+    let last = snapshot.visible_lines(0.0, snapshot.height()).len();
     assert_eq!(full_runs.len(), last);
     assert!(last > 40);
     for range in (0..last - 5).step_by(3).map(|start| start..start + 5) {
-        let projected = snapshot.project(range.clone()).expect("valid visual range");
+        let projected = snapshot
+            .project(range.clone())
+            .expect("valid visual range")
+            .into_buffer();
         let top = snapshot.line_top(range.start).unwrap();
-        assert_eq!(projected.top().to_bits(), top.to_bits());
-        assert_eq!(projected.buffer().origin().to_bits(), top.to_bits());
+        assert_eq!(projected.origin().to_bits(), top.to_bits());
         let runs = projected
-            .buffer()
             .layout_runs()
             .map(|run| (run.line_top.to_bits(), run.line_y.to_bits()))
             .collect::<Vec<_>>();
         assert_eq!(runs, full_runs[range.clone()], "visual lines {range:?}");
-        assert_eq!(projected.buffer().draw_runs().count(), range.len());
+        assert_eq!(projected.draw_runs().count(), range.len());
 
         // Hits take the same paragraph coordinates.
         let y = snapshot.line_top(range.start + 2).unwrap() + 1.0;
-        assert_eq!(projected.buffer().hit(0.0, y).map(|hit| hit.line), Some(2));
+        assert_eq!(projected.hit(0.0, y).map(|hit| hit.line), Some(2));
     }
 }
 

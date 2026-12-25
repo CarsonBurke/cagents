@@ -1285,6 +1285,12 @@ fn reference(
     })
 }
 
+#[cfg(test)]
+fn visual_line_count(prepared: &Prepared) -> usize {
+    let snapshot = &prepared.snapshot;
+    snapshot.visible_lines(0.0, snapshot.height()).len()
+}
+
 #[test]
 fn large_paragraphs_lay_out_inline_code_as_small_paragraphs_do() {
     // Paragraphs past the flow threshold are shaped here rather than by
@@ -1310,15 +1316,15 @@ fn large_paragraphs_lay_out_inline_code_as_small_paragraphs_do() {
             iced::widget::text::Wrapping::WordOrGlyph,
         );
         let lines = full.buffer().layout_runs().count();
-        assert_eq!(prepared.snapshot.visual_line_count(), lines);
+        assert_eq!(visual_line_count(&prepared), lines);
         assert_eq!(prepared.snapshot.height(), full.min_height());
         assert!((full.min_height() - lines as f32 * pitch).abs() < 0.01);
-        let projected = prepared.snapshot.project(0..lines).expect("every line");
-        for (before, after) in full
-            .buffer()
-            .layout_runs()
-            .zip(projected.buffer().layout_runs())
-        {
+        let projected = prepared
+            .snapshot
+            .project(0..lines)
+            .expect("every line")
+            .into_buffer();
+        for (before, after) in full.buffer().layout_runs().zip(projected.layout_runs()) {
             assert_eq!(before.line_y.to_bits(), after.line_y.to_bits());
             assert_eq!(before.line_height.to_bits(), after.line_height.to_bits());
             // Glyph for glyph, including the room laid out around code.
@@ -1372,7 +1378,7 @@ fn visual_projection_matches_actual_paragraph_across_wrap_ligature_and_bidi_cont
         assert_eq!(prepared.bounds, full.min_bounds());
         assert_eq!(prepared.snapshot.height(), full.min_height());
         let original = full.buffer().layout_runs().collect::<Vec<_>>();
-        assert_eq!(prepared.snapshot.visual_line_count(), original.len());
+        assert_eq!(visual_line_count(&prepared), original.len());
         for top in [
             0.0,
             full.min_height() * 0.5,
@@ -1383,7 +1389,9 @@ fn visual_projection_matches_actual_paragraph_across_wrap_ligature_and_bidi_cont
                 .snapshot
                 .project(range.clone())
                 .expect("visible range");
-            let actual = projected.buffer().layout_runs().collect::<Vec<_>>();
+            let source_maps = projected.source_maps().to_vec();
+            let projected = projected.into_buffer();
+            let actual = projected.layout_runs().collect::<Vec<_>>();
             assert_eq!(actual.len(), range.len());
             assert!(actual.len() < 32, "viewport glyph owners remain bounded");
             for (local, visual) in range.enumerate() {
@@ -1429,10 +1437,13 @@ fn visual_projection_matches_actual_paragraph_across_wrap_ligature_and_bidi_cont
                         )
                     );
                     assert_eq!(
-                        projected.source_byte(local, actual.start),
+                        source_maps[local].source_byte(actual.start),
                         Some(expected.start)
                     );
-                    assert_eq!(projected.source_byte(local, actual.end), Some(expected.end));
+                    assert_eq!(
+                        source_maps[local].source_byte(actual.end),
+                        Some(expected.end)
+                    );
                 }
             }
         }
@@ -1467,13 +1478,10 @@ fn rich_font_span_metadata_and_unwrapped_horizontal_geometry_are_preserved() {
         assert_eq!(prepared.bounds, full.min_bounds());
         let projection = prepared
             .snapshot
-            .project(0..prepared.snapshot.visual_line_count())
-            .expect("all visual lines");
-        for (before, after) in full
-            .buffer()
-            .layout_runs()
-            .zip(projection.buffer().layout_runs())
-        {
+            .project(0..visual_line_count(&prepared))
+            .expect("all visual lines")
+            .into_buffer();
+        for (before, after) in full.buffer().layout_runs().zip(projection.layout_runs()) {
             assert_eq!(before.line_w.to_bits(), after.line_w.to_bits());
             for (before, after) in before.glyphs.iter().zip(after.glyphs) {
                 assert_eq!(
@@ -1989,8 +1997,8 @@ fn flow_hits_links_and_find_bounds_use_the_original_full_context_source() {
     );
     for visual in [
         0,
-        prepared.snapshot.visual_line_count() / 2,
-        prepared.snapshot.visual_line_count() - 1,
+        visual_line_count(&prepared) / 2,
+        visual_line_count(&prepared) - 1,
     ] {
         for (prefix, glyph) in prepared.snapshot.glyphs(visual).unwrap().take(3) {
             let position = iced::Point::new(
@@ -2218,13 +2226,10 @@ fn continuous_append_publishes_versioned_progress_and_eventually_exact_final_geo
     assert_eq!(ready.bounds, reference.min_bounds());
     let all = ready
         .snapshot
-        .project(0..ready.snapshot.visual_line_count())
-        .unwrap();
-    for (expected, actual) in reference
-        .buffer()
-        .layout_runs()
-        .zip(all.buffer().layout_runs())
-    {
+        .project(0..visual_line_count(&ready))
+        .unwrap()
+        .into_buffer();
+    for (expected, actual) in reference.buffer().layout_runs().zip(all.layout_runs()) {
         assert_eq!(expected.glyphs.len(), actual.glyphs.len());
         assert_eq!(expected.line_w.to_bits(), actual.line_w.to_bits());
         for (expected, actual) in expected.glyphs.iter().zip(actual.glyphs) {
@@ -2316,7 +2321,7 @@ fn code_flow_preserves_full_physical_line_context_without_sync_shaping() {
             iced::widget::text::Wrapping::None,
         );
         assert_eq!(ready.bounds, full.min_bounds());
-        assert_eq!(ready.snapshot.visual_line_count(), 1);
+        assert_eq!(visual_line_count(&ready), 1);
         let original = full.buffer().layout_runs().next().expect("physical line");
         for ((_, actual), expected) in ready.snapshot.glyphs(0).unwrap().zip(original.glyphs) {
             assert_eq!(
@@ -2606,7 +2611,7 @@ fn projected_lines_land_on_the_same_device_pixels_at_any_first_row() {
     );
     let scale = 2.0_f32;
     let rows = 12;
-    assert!(prepared.snapshot.visual_line_count() >= rows);
+    assert!(visual_line_count(&prepared) >= rows);
     let pitch = prepared.snapshot.line_height(1).unwrap();
     assert!(
         (pitch * scale).fract() != 0.0,
