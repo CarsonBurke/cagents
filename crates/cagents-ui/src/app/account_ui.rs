@@ -1050,6 +1050,11 @@ impl State {
             .filter(|other| other.id != account.id && !other.account.is_brokered())
     }
 
+    /// Whether new work of `provider` goes to whichever account has room.
+    pub(super) fn chooses_automatically(&self, provider: Provider) -> bool {
+        self.registry.automatic(provider)
+    }
+
     /// Whether `provider` is in use, rather than turned off in the settings.
     pub(super) fn uses(&self, provider: Provider) -> bool {
         !self.turned_off.contains(&provider)

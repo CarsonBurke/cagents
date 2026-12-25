@@ -4,7 +4,8 @@ use cagents::agent_execution::mailbox::{Reach, Sent};
 use cagents::agent_execution::{
     Authority, Operation, Reply,
     mailbox::{
-        Delivery, Handed, Handoff, Inbox, MAX_MESSAGE_BYTES, Message, Outgoing, State, To, short,
+        Delivery, HELD_AT_LIMIT, Handed, Handoff, Inbox, MAX_MESSAGE_BYTES, Message, Outgoing,
+        State, To, short,
     },
 };
 use cagents::control::grammar::messages::*;
@@ -412,32 +413,45 @@ fn delivery_lines(handed: &Handed) -> String {
 /// limit; or why the agent cagents hosts for it did not take it as a run, so
 /// it arrives as the sent line says a message to any session does.
 fn notice(handed: &Handed) -> Option<String> {
-    recipient_notice(&handed.delivery).or_else(|| match &handed.agent {
-        Some(Handoff::Held { reason, .. }) => Some(format!(
-            "cagents did not start a run of that agent with it: {}.",
-            reason.trim_end_matches('.')
-        )),
+    let held = match &handed.agent {
+        Some(Handoff::Held { reason, .. }) => Some(reason.as_str()),
         _ => None,
-    })
+    };
+    let not_started = || {
+        held.map(|reason| {
+            format!(
+                "cagents did not start a run of that agent with it: {}.",
+                reason.trim_end_matches('.')
+            )
+        })
+    };
+    if held.is_some_and(|reason| reason != HELD_AT_LIMIT) {
+        return not_started();
+    }
+    // An agent takes one past its limit only to go on under another account.
+    let at_limit = handed.agent.is_none() || held.is_some();
+    recipient_notice(&handed.delivery, at_limit).or_else(not_started)
 }
 
 /// Why the recipient cannot act on a message now, when it cannot: its usage
-/// limit holds the message. An account the latest
-/// reading shows out of allowance is a warning, since that reading can be
-/// out of date.
-fn recipient_notice(delivery: &Delivery) -> Option<String> {
+/// limit holds the message, where it is `at_limit`. An account the latest reading
+/// shows out of allowance is a warning, since that reading can be out of date.
+fn recipient_notice(delivery: &Delivery, at_limit: bool) -> Option<String> {
     let member = delivery.recipient.as_ref()?;
     let now = super::sessions::now_ms();
     // As the sent line names it, so the two lines read as one.
     let id = format!("session {}", short(member.session.id));
     if let Some(limit) = &member.limit {
-        let held = if limit.resets_at.is_some() {
+        if !at_limit {
+            return None;
+        }
+        let until = if limit.resets_at.is_some() {
             "so it holds the message until then"
         } else {
             "so it holds the message until the limit resets or that chat continues"
         };
         return Some(format!(
-            "{id} is stopped by a usage limit ({}), {held}; no reply can come before.",
+            "{id} is stopped by a usage limit ({}), {until}; no reply can come before.",
             super::sessions::limit_phrase(limit, now)
         ));
     }
@@ -1036,6 +1050,61 @@ mod tests {
                 short(id)
             )
         );
+        handed.agent = Some(Handoff::Run {
+            agent: cagents::model::AgentId::new(),
+            run: cagents::model::RunId::new(),
+            start: cagents::agent_execution::Start::Sent { resumed: false },
+        });
+        assert_eq!(
+            super::notice(&handed),
+            None,
+            "it goes on under another account"
+        );
+        let mut held = |reason: &str| {
+            handed.agent = Some(Handoff::Held {
+                agent: cagents::model::AgentId::new(),
+                reason: reason.into(),
+            });
+            super::notice(&handed)
+        };
+        assert_eq!(held(HELD_AT_LIMIT).as_deref(), notice.strip_prefix("But "));
+        assert_eq!(
+            held("The person closed its conversation").as_deref(),
+            Some(
+                "cagents did not start a run of that agent with it: The person closed its conversation."
+            )
+        );
+        // With no limit of its own, its account can still read as used up.
+        let mut unlimited = handed.clone();
+        let recipient = unlimited.delivery.recipient.as_mut().unwrap();
+        recipient.limit = None;
+        recipient.account = Some(SessionAccount {
+            id: cagents::account::Account::system(cagents::agent::Provider::Claude).id(),
+            label: None,
+            status: Some(cagents::account::UsageStatus::Limited),
+            remaining: Vec::new(),
+            stale: false,
+            observed_at: None,
+            ordinary_usage_allowed: None,
+        });
+        assert_eq!(
+            super::notice(&unlimited).as_deref(),
+            Some(
+                "cagents did not start a run of that agent with it: The person closed its conversation."
+            )
+        );
+        for agent in [
+            None,
+            Some(Handoff::Held {
+                agent: cagents::model::AgentId::new(),
+                reason: HELD_AT_LIMIT.into(),
+            }),
+        ] {
+            unlimited.agent = agent;
+            let said = super::notice(&unlimited).unwrap();
+            assert!(said.contains("account is out of allowance"), "{said}");
+        }
+        handed.agent = None;
         let value = delivery_json(&handed);
         assert_eq!(value["recipient"]["id"], json!(id));
         assert_eq!(value["message"]["to"]["lineage"], json!(lineage));
@@ -1095,7 +1164,7 @@ mod tests {
             observed_at: None,
             ordinary_usage_allowed: None,
         });
-        let notice = recipient_notice(&handed.delivery).unwrap();
+        let notice = recipient_notice(&handed.delivery, true).unwrap();
         assert!(
             notice.starts_with(&format!(
                 "session {}'s account is at its usage limit as last read",

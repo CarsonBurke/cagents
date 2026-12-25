@@ -289,7 +289,7 @@ on it. A provider's default is where new work starts first. While it is
 exhausted or signed out, chats, agents, commands and shell terminals
 start on another account, and on the default again once it has usage. The
 Accounts pane and the status bar show which account they start on meanwhile. An
-automation is saved with the default. Choose **Automatic** in Settings →
+automation goes by the same choice unless you name an account in it. Choose **Automatic** in Settings →
 Accounts to have cagents compare every account for each new chat; clear
 a project choice to inherit the provider's. Existing saved chats retain
 their previous account.
@@ -299,7 +299,8 @@ next message moves it to another, unless that account was chosen for the chat
 or its project. The composer's footer names the account in use. The same
 goes for a chat an agent starts, where naming an account chooses it. A
 chat saved before cagents recorded that choice may move if Automatic chose its
-account or it is on the provider's default.
+account or it is on the provider's default. One you resume from a provider's own
+history may move while the provider is on Automatic.
 
 When the account runs out during a turn, the chat does not wait for that
 message. It moves to an account with usage left and is asked once to finish the
@@ -320,7 +321,13 @@ asked to finish the stopped turn first. If the chat's process has already ended
 by then, the chat still arrives under the other account and waits for you there,
 or is closed there; a message sent in that moment is refused and stays in the
 composer. The chat does not return to an account before that account's usage
-does.
+does. If the other account can't run it just then, the chat is opened again where
+it was. The conversation of an agent's run is opened again by the next attempt.
+The move is tried up to four times in all, or ten for an agent's run, with a
+longer pause after each. An automation's run whose process has already ended is
+tried again every five minutes, for up to a day. Each time, an account that
+hasn't failed yet goes first while one has usage left. A message you write while a move fails ends the
+attempts. A chat that said when it continues tries again then.
 
 A chat whose sign-in ran out during a turn never moves by itself. Beside **Sign
 in again** it offers **Continue on** another account that has usage left, or
@@ -336,7 +343,8 @@ signed in again in cagents, the chat stays where it is. If you signed in
 elsewhere, that holds from when cagents next reads the account.
 
 With no account left to move to, the chat waits for the first that is back and
-then goes on by itself, moving there if it isn't the one it has. The line above
+then goes on by itself, moving there if it isn't the one it has. One that is
+signed out, or lacks a model that another has, isn't waited for. The line above
 the composer says when: "Every Claude account is out of usage. Continues by
 itself today at 17:00, when Work resets." A chat whose account was chosen waits
 for that one alone. Where no reset is known, the line says so, and cagents
@@ -378,11 +386,23 @@ Chats that waited start a few seconds apart, and one that runs out again waits
 for the new reset. After the daemon ended without the computer restarting, a
 chat whose earlier process may still run goes on once you open it.
 
+A chat or agent can wait for an account that you archive meanwhile. If you
+archived it as a duplicate, the chat goes on under the entry you kept, since
+that is the same login, even if you had chosen the account for it. If you
+removed the account, the chat goes on under another account it may use and says
+that the old one was archived. Where it may use no other, it stops waiting, and
+an agent's or automation's run fails and says why. It also stops where you
+removed a linked account, or the one you had chosen for its project, unless you
+have chosen another for the project since. An automation that names the removed
+account starts no more runs until you choose another account for it.
+
 An agent's run goes on the same way and stays the same run, so whoever waits
 for it gets its real result, hours later if need be. It fails with the limit
 that stopped it when limits have stopped it five times, each within ten minutes
 of the last, when its usage was back for more than a day before it could go on,
-or when you move or reopen its chat yourself before it goes on.
+or when you move or reopen its chat yourself before it goes on. A limited agent
+also takes a new prompt when it may move and another account has room, and
+moves as it starts on it. Otherwise its owner is told at once that it is out.
 
 Codex can refuse a turn at the limit before it begins. An agent's run is then
 sent again whole, since the chat never had its prompt. Your own chat
@@ -404,8 +424,10 @@ archived, stays on its account and says why. So does one the other account keeps
 in a different file. A branch stays if a chat it goes on from went back to an
 earlier message, was compressed, is in a different file on the other account or
 isn't saved whole. At a usage limit a chat that has to stay waits for its own
-account's reset. Omp handles its own account rotation. Shell terminals retain
-their launch homes for their lifetime.
+account's reset, and so does one of either provider that has different messages
+on the other account. If you choose that account yourself, the chat stays and
+says so. Omp handles its own account rotation. Shell terminals
+retain their launch homes for their lifetime.
 
 A Claude chat takes along the directory Claude keeps beside its
 transcript too, which holds its subagents, so you can still open them on the
