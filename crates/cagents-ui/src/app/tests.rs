@@ -1745,6 +1745,16 @@ fn an_update_waits_for_automation_and_command_drafts() {
         answer.contains("automation has unsaved changes"),
         "{answer}"
     );
+    // The update asks twice a second; the window says it once.
+    let answer = prepare(&mut app).expect("the update hears it again");
+    assert!(answer.starts_with("error:"), "{answer}");
+    let waiting = app
+        .notices
+        .recent()
+        .filter(|entry| entry.notice.key == Some(NoticeKey::UpdateWaiting))
+        .map(|entry| entry.repeats)
+        .collect::<Vec<_>>();
+    assert_eq!(waiting, [1]);
     assert!(app.automation_ui.discard_draft_before_close());
 
     let pane = |action| Message::Commands(command_ui::Action::Pane(action));
