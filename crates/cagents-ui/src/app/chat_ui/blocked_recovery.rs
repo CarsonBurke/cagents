@@ -2,8 +2,6 @@
 use super::*;
 
 pub(in crate::app) const HEADLINE: &str = "This chat didn’t open.";
-pub(in crate::app) const RESTART_HEADLINE: &str =
-    "This chat can't be reopened until you restart this computer.";
 pub(super) const DRAFT_HEADLINE: &str = "This chat couldn't start.";
 pub(in crate::app) const REPLACED_ELSEWHERE: &str =
     "Another window started a new chat in this tab. The earlier chat is still in History.";
@@ -12,7 +10,6 @@ pub(super) const REPLACED_CONVERSATION: &str =
     "This tab now shows a different chat. Look in History for the earlier one.";
 pub(super) const DRAFT_GUIDANCE: &str = "Your message is kept. Copy it into a new chat, or see Details for why this one couldn't start.";
 pub(super) const FRESH_EXPLANATION: &str = "Starts a new chat in this tab, keeping any unsent message; closing the tab discards it. The old chat isn't deleted, but this tab stops pointing at it.";
-pub(super) const RESTART_GUIDANCE: &str = "Leave this tab open and restart this computer when convenient. The next time cagents starts, it reopens the chat here, with any unsent message.";
 pub(super) const RESTART_FRESH_TRADEOFF: &str = "Starting a new chat keeps the message; closing the tab discards it. Either way, the old chat won't reopen here, though it isn't deleted.";
 pub(super) const RESTART_CLOSE_TRADEOFF: &str =
     "Closing the tab discards the message, and the chat won't reopen, though it isn't deleted.";
@@ -23,6 +20,18 @@ pub(super) const UNNAMED_AGENT_BODY: &str =
 /// its draft goes to the window's registry, which is the primary device's.
 const LOCAL_DRAFT_ELSEWHERE: &str =
     "A new chat can't start here for a pane on another computer yet.";
+
+/// Which `computer` has to restart before the chat can come back: the one the
+/// chat ran on, which needn't be the one its window is on.
+pub(super) fn restart_headline(computer: &str) -> String {
+    format!("This chat can't be reopened until you restart {computer}.")
+}
+pub(super) fn restart_guidance(computer: &str) -> String {
+    format!(
+        "Leave this tab open and restart {computer} when convenient. The next time cagents starts, it reopens the chat here, with any unsent message."
+    )
+}
+
 /// Where a pane's new draft is recorded: the window's registry, which is
 /// the primary's. A pane on any other device, connected or not, is refused
 /// with [`LOCAL_DRAFT_ELSEWHERE`] rather than recorded on the wrong one.
@@ -147,15 +156,17 @@ impl Reopen {
         }
     }
 
-    pub(in crate::app) fn headline(self) -> &'static str {
+    /// `computer` is what the window calls the one the chat ran on.
+    pub(in crate::app) fn headline(self, computer: &str) -> std::borrow::Cow<'static, str> {
         match self {
             Self::Unproven => HEADLINE,
-            Self::AfterRestart => RESTART_HEADLINE,
+            Self::AfterRestart => return restart_headline(computer).into(),
             Self::UnnamedAgent => UNNAMED_AGENT_HEADLINE,
             Self::UpdateRecovery => UPDATE_HEADLINE,
             Self::UpdateStopped => STOPPED_HEADLINE,
             Self::DaemonLost => DAEMON_LOST_HEADLINE,
         }
+        .into()
     }
 
     /// The headline over a first message this refusal kept.
@@ -172,8 +183,15 @@ impl Reopen {
     /// The caption under a refusal: for a saved conversation, with the
     /// explanation of Start a new conversation when this card offers it,
     /// and for a first message (`draft`), what became of it. `wait` is what
-    /// the daemon last said about its update restore.
-    pub(super) fn guidance(self, fresh: bool, draft: bool, wait: UpdateWait) -> String {
+    /// the daemon last said about its update restore, and `computer` what the
+    /// window calls the one the chat ran on.
+    pub(super) fn guidance(
+        self,
+        fresh: bool,
+        draft: bool,
+        wait: UpdateWait,
+        computer: &str,
+    ) -> String {
         match (self, fresh) {
             (Self::UpdateRecovery, _) => wait.guidance(draft),
             (Self::UnnamedAgent, _) => UNNAMED_AGENT_BODY.to_owned(),
@@ -182,8 +200,12 @@ impl Reopen {
             (Self::DaemonLost, _) => DAEMON_LOST_GUIDANCE.to_owned(),
             (Self::Unproven, true) => FRESH_EXPLANATION.to_owned(),
             (Self::Unproven, false) => CLOSE_GUIDANCE.to_owned(),
-            (Self::AfterRestart, true) => [RESTART_GUIDANCE, RESTART_FRESH_TRADEOFF].join(" "),
-            (Self::AfterRestart, false) => [RESTART_GUIDANCE, RESTART_CLOSE_TRADEOFF].join(" "),
+            (Self::AfterRestart, true) => {
+                format!("{} {RESTART_FRESH_TRADEOFF}", restart_guidance(computer))
+            }
+            (Self::AfterRestart, false) => {
+                format!("{} {RESTART_CLOSE_TRADEOFF}", restart_guidance(computer))
+            }
         }
     }
 
@@ -361,12 +383,27 @@ impl Cagents {
         widget::column::with_children(rows).spacing(space::S).into()
     }
 
+    /// What a card without a chat runtime says of the refusal that blocks it.
+    pub(in crate::app) fn blocked_failure_headline(
+        &self,
+        card: CardId,
+    ) -> Option<std::borrow::Cow<'static, str>> {
+        self.blocked_failure(card)
+            .map(|blocked| blocked.reopen.headline(&self.card_computer(card)))
+    }
+
+    /// What the window calls the computer `card` runs on.
+    fn card_computer(&self, card: CardId) -> String {
+        crate::app::device_refusals::computer_name(self.card_device(card))
+    }
+
     pub(in crate::app) fn blocked_failure_guidance(&self, card: CardId) -> Option<String> {
         self.blocked_failure(card).map(|blocked| {
             blocked.reopen.guidance(
                 self.chat_offers_fresh_conversation(card),
                 false,
                 self.chat_ui.update_recovery.wait,
+                &self.card_computer(card),
             )
         })
     }

@@ -33770,13 +33770,13 @@ fn a_refusal_a_restart_lifts_says_so_on_the_failed_and_stopped_card() {
         assert!(
             labels
                 .iter()
-                .any(|label| label == blocked_recovery::RESTART_HEADLINE),
+                .any(|label| *label == blocked_recovery::restart_headline("this computer")),
             "{intent:?}: {labels:?}"
         );
         assert!(
-            labels
-                .iter()
-                .any(|label| label.starts_with(blocked_recovery::RESTART_GUIDANCE)),
+            labels.iter().any(|label| {
+                label.starts_with(&blocked_recovery::restart_guidance("this computer"))
+            }),
             "{intent:?}: {labels:?}"
         );
         assert!(

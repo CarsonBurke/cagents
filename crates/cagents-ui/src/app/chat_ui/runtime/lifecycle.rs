@@ -632,6 +632,13 @@ impl Runtime {
         )
     }
 
+    /// What the window calls the computer the conversation runs on.
+    pub(in crate::app::chat_ui) fn computer(&self) -> String {
+        self.files_elsewhere
+            .clone()
+            .unwrap_or_else(conversation_place)
+    }
+
     /// The source this runtime can identify, including provider identity
     /// learned after its durable descriptor was installed.
     pub(in crate::app) fn return_session(&self) -> chat::Session {

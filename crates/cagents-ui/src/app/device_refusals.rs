@@ -1238,6 +1238,7 @@ mod tests {
             pane_move_notice(DeviceKey::Primary),
             "This pane runs on refusal-test and stays there. Open a new pane in that channel instead."
         );
+        assert_eq!(computer_name(DeviceKey::Primary), "refusal-test");
     }
 
     /// A refusal names the device when the window knows its name, and

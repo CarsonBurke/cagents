@@ -2216,11 +2216,10 @@ impl Runtime {
         .view();
         let heading = if let Some(reopen) = blocked_start {
             if self.is_draft() {
-                reopen.draft_headline()
+                reopen.draft_headline().to_owned()
             } else {
-                reopen.headline()
+                reopen.headline(&self.computer()).into_owned()
             }
-            .to_owned()
         } else {
             summary
         };

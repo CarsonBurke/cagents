@@ -363,10 +363,10 @@ impl LifecycleCause {
             }
             Self::StartPaused => stopped_by.unwrap_or(StartProblem::Other).why_paused(),
             Self::PrecheckInterrupted => {
-                "cagents can't tell whether its first command has ended. Restart this computer, then enable the automation again."
+                "cagents can't tell whether its first command has ended. Restart the computer it runs on, then enable the automation again."
             }
             Self::PrecheckPaused => {
-                "This computer restarted before the result of its first command was saved. Check what the command did, then enable the automation again."
+                "The computer it runs on restarted before the result of its first command was saved. Check what the command did, then enable the automation again."
             }
             Self::RunInterrupted => {
                 "Its last run was cut off, and its agent may still be at work. End its agent, then enable the automation again."
