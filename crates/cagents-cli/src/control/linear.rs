@@ -281,7 +281,12 @@ fn resolve_references(
                 .enumerate()
                 .map(|(i, r)| match &explicit[i] {
                     Some(id) => Ok(id.clone()),
-                    None => unique(std::mem::take(&mut matches[i]), r, field),
+                    None => unique(
+                        std::mem::take(&mut matches[i]),
+                        r,
+                        field,
+                        client.workspace(),
+                    ),
                 })
                 .collect();
         }
@@ -291,9 +296,10 @@ fn resolve_references(
         }
         cursor = Some(next);
     }
-    Err(error(
-        "Metadata pagination exceeded the safety limit; use a UUID",
-    ))
+    Err(error(format!(
+        "Linear has too many entries to search by name; use the ID from `{}`",
+        listing_command(client.workspace(), listing(field).1)
+    )))
 }
 
 fn metadata_query(
@@ -410,24 +416,43 @@ fn resolve_labels(
     )
 }
 
+/// What an entry of the metadata `field` is called, and what lists them.
+fn listing(field: &str) -> (&'static str, &'static str) {
+    match field {
+        "teams" => ("team", "team list"),
+        "workflowStates" => ("workflow state", "team states TEAM"),
+        "issueLabels" => ("label", "team labels TEAM"),
+        "users" => ("user", "team members TEAM"),
+        _ => ("project", "project list"),
+    }
+}
+
+/// The `cagents linear` command `listing` in the workspace being used.
+fn listing_command(workspace: Option<&str>, listing: &str) -> String {
+    let program = super::format::program();
+    match workspace {
+        Some(name) => format!("{program} linear --workspace {name} {listing}"),
+        None => format!("{program} linear {listing}"),
+    }
+}
+
 /// The one ID among `ids`, the matches for `reference` in the metadata
-/// `field`, or how to find the right one.
-fn unique(mut ids: Vec<String>, reference: &str, field: &str) -> Result<String, AppError> {
+/// `field` of `workspace`, or how to find the right one.
+fn unique(
+    mut ids: Vec<String>,
+    reference: &str,
+    field: &str,
+    workspace: Option<&str>,
+) -> Result<String, AppError> {
     ids.sort();
     ids.dedup();
     match ids.len() {
         1 => Ok(ids.remove(0)),
         0 => {
-            let (what, listing) = match field {
-                "teams" => ("team", "team list"),
-                "workflowStates" => ("workflow state", "team states TEAM"),
-                "issueLabels" => ("label", "team labels TEAM"),
-                "users" => ("user", "team members TEAM"),
-                _ => ("project", "project list"),
-            };
+            let (what, listing) = listing(field);
             Err(error(format!(
-                "No Linear {what} is named {reference:?}; `{} linear {listing}` lists them",
-                super::format::program()
+                "No Linear {what} is named {reference:?}; `{}` lists them",
+                listing_command(workspace, listing)
             )))
         }
         _ => Err(error(format!(
@@ -1075,8 +1100,8 @@ fn save_issue(save: Save, mut workspace: Option<String>) -> Result<Value, AppErr
         string(&i["team"], "id")?
     } else {
         return Err(error(format!(
-            "Creating an issue requires --team; `{} linear team list` lists them",
-            super::format::program()
+            "Creating an issue requires --team; `{}` lists them",
+            listing_command(c.workspace(), listing("teams").1)
         )));
     };
     let mut input = json!({});
@@ -1340,22 +1365,22 @@ mod tests {
     #[test]
     fn names_require_unique_ids() {
         assert_eq!(
-            unique(vec!["a".into(), "a".into()], "x", "teams").unwrap(),
+            unique(vec!["a".into(), "a".into()], "x", "teams", None).unwrap(),
             "a"
         );
-        let missing = unique(vec![], "Doing", "workflowStates").unwrap_err();
+        let missing = unique(vec![], "Doing", "workflowStates", Some("ACME")).unwrap_err();
         assert!(
             missing
                 .message
                 .starts_with("No Linear workflow state is named \"Doing\"; `")
                 && missing
                     .message
-                    .ends_with(" linear team states TEAM` lists them"),
+                    .ends_with(" linear --workspace ACME team states TEAM` lists them"),
             "{}",
             missing.message
         );
         assert_eq!(
-            unique(vec!["b".into(), "a".into()], "x", "teams")
+            unique(vec!["b".into(), "a".into()], "x", "teams", None)
                 .unwrap_err()
                 .message,
             "\"x\" matches a, b; use one of those IDs"

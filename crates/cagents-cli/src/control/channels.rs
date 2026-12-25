@@ -64,13 +64,14 @@ fn current_agent_pane(agent: &cagents::agent_execution::Agent, pane: &Pane) -> b
             }))
 }
 
-fn find_pane<'a>(
+/// The open agent `target` names, if it names one.
+fn requested_agent<'a>(
     model: &'a WorkspaceModel,
     target: &str,
-) -> Result<(&'a View, &'a Pane), AppError> {
+) -> Result<Option<&'a cagents::agent_execution::Agent>, AppError> {
     let target = target.trim().to_ascii_lowercase();
     if target.is_empty() {
-        return Err(AppError::new("not_found", "Name a pane, session or agent"));
+        return Ok(None);
     }
     let open = model
         .agents
@@ -111,9 +112,20 @@ fn find_pane<'a>(
             ),
         ));
     }
+    Ok(agents.first().copied())
+}
+
+fn find_pane<'a>(
+    model: &'a WorkspaceModel,
+    target: &str,
+) -> Result<(&'a View, &'a Pane), AppError> {
+    let target = target.trim().to_ascii_lowercase();
+    if target.is_empty() {
+        return Err(AppError::new("not_found", "Name a pane, session or agent"));
+    }
     // An agent spelling identifies only its authenticated canonical display.
     // A replaced or absent canonical card must not redirect it to a console.
-    let requested_agent = agents.first().copied();
+    let requested_agent = requested_agent(model, &target)?;
     let target = target.as_str();
     let mut matches = model.views.iter().flat_map(|view| {
         view.panes.iter().filter_map(move |pane| {
@@ -156,11 +168,8 @@ fn open_pane(
     target: &str,
 ) -> Result<CardId, AppError> {
     let found = match find_pane(model, target) {
-        Err(error) if error.kind == "not_found" && !target.trim().is_empty() => {
-            let session = match live_chat(client, target)? {
-                None => live_terminal(client, target)?.ok_or(error)?,
-                Some(session) => session,
-            };
+        Err(error) if error.kind == "not_found" => {
+            let session = live_session(client, model, target)?.ok_or(error)?;
             find_pane(model, &session.to_string())
         }
         found => found,
@@ -183,11 +192,8 @@ pub(super) fn move_pane(
                 Ok((_, pane)) => Some(pane.id),
                 // A session no saved pane shows, or one named by the prefix
                 // `sessions` prints: the daemon moves its pane or gives it one.
-                Err(error) if error.kind == "not_found" && !target.trim().is_empty() => {
-                    let session = match live_chat(client, target)? {
-                        None => live_terminal(client, target)?.ok_or(error)?,
-                        Some(session) => session,
-                    };
+                Err(error) if error.kind == "not_found" => {
+                    let session = live_session(client, &model, target)?.ok_or(error)?;
                     Some(CardId::from_uuid(session.as_uuid()))
                 }
                 Err(error) => return Err(error),
@@ -642,54 +648,80 @@ fn versioned_refusal(error: ControlError) -> AppError {
     }
 }
 
-/// The live conversation `target` names by its full ID or by a prefix
+/// Whether `target`, which no pane matches, may be the start of a session's
+/// ID. An agent's name or ID never is, even when that agent has no pane: it
+/// must not reach another session.
+fn may_name_a_session(model: &WorkspaceModel, target: &str) -> Result<bool, AppError> {
+    Ok(starts_an_id(target.trim()) && requested_agent(model, target)?.is_none())
+}
+
+/// The live chat or terminal `target` names by its full ID or by a prefix
 /// shared with no other, as `sessions` prints it.
-fn live_chat(client: &mut ControlClient, target: &str) -> Result<Option<TerminalId>, AppError> {
-    let target = target.trim().to_ascii_lowercase();
+fn live_session(
+    client: &mut ControlClient,
+    model: &WorkspaceModel,
+    target: &str,
+) -> Result<Option<TerminalId>, AppError> {
+    if !may_name_a_session(model, target)? {
+        return Ok(None);
+    }
     let directory =
         super::sessions::read_with(client, cagents::agent_execution::directory::Scope::All)?;
-    let mut found = directory
+    let chats = directory
         .caller
         .iter()
         .chain(&directory.sessions)
         .map(|member| &member.session)
-        .filter(|entry| {
-            entry.surface == cagents::agent_execution::directory::Surface::Chat
-                && entry.id.to_string().starts_with(&target)
-        })
+        .filter(|entry| entry.surface == cagents::agent_execution::directory::Surface::Chat)
         .map(|entry| entry.id);
-    let session = found.next();
-    if found.next().is_some() {
-        return Err(AppError::new(
-            "ambiguous",
-            "More than one chat starts with that; use more of its ID",
-        ));
-    }
-    Ok(session)
+    let terminals = client.list().map_err(protocol_error)?;
+    let terminals = terminals.into_iter().map(|terminal| terminal.session.id);
+    only_id(chats.chain(terminals), target, "session")
 }
 
 /// The running terminal `target` names by its full ID or by a prefix shared
 /// with no other, such as one `cagents terminal spawn` started.
 fn live_terminal(client: &mut ControlClient, target: &str) -> Result<Option<TerminalId>, AppError> {
-    let target = target.trim().to_ascii_lowercase();
     // Only what can start an ID, so a name or a stray letter finds nothing.
-    if !starts_an_id(&target) {
+    if !starts_an_id(target.trim()) {
         return Ok(None);
     }
-    let mut found = client
-        .list()
-        .map_err(protocol_error)?
-        .into_iter()
-        .map(|terminal| terminal.session.id)
-        .filter(|id| id.to_string().starts_with(&target));
-    let terminal = found.next();
-    if found.next().is_some() {
-        return Err(AppError::new(
-            "ambiguous",
-            "More than one terminal starts with that; use more of its ID",
-        ));
+    let terminals = client.list().map_err(protocol_error)?;
+    only_id(
+        terminals.into_iter().map(|terminal| terminal.session.id),
+        target,
+        "terminal",
+    )
+}
+
+/// The one ID among `ids` that starts with `target`; `what` they identify.
+fn only_id(
+    ids: impl Iterator<Item = TerminalId>,
+    target: &str,
+    what: &str,
+) -> Result<Option<TerminalId>, AppError> {
+    let target = target.trim().to_ascii_lowercase();
+    let mut found: Vec<TerminalId> = Vec::new();
+    for id in ids {
+        if id.to_string().starts_with(&target) && !found.contains(&id) {
+            found.push(id);
+        }
     }
-    Ok(terminal)
+    match found.as_slice() {
+        [] => Ok(None),
+        [id] => Ok(Some(*id)),
+        several => Err(AppError::new(
+            "ambiguous",
+            format!(
+                "More than one {what}'s ID starts with {target:?}; use more of one: {}",
+                several
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        )),
+    }
 }
 
 /// The terminal `handle` names. A whole ID is taken as it is; only the start
@@ -1063,6 +1095,41 @@ mod tests {
             find_pane(&ambiguous, &pane.id.to_string()).unwrap().1,
             &pane
         );
+    }
+
+    #[test]
+    fn a_session_prefix_never_stands_in_for_an_agent() {
+        let (mut model, _, _) = fixture();
+        model.agents[0].id = "1a2b3c4d-0000-4000-8000-000000000001".parse().unwrap();
+        // The agent's main pane is gone, so nothing it is called finds a pane.
+        model.views[0].panes.clear();
+        for target in ["worker", "1a2b3c4d", " 1A2B "] {
+            assert_eq!(find_pane(&model, target).unwrap_err().kind, "not_found");
+            assert!(!may_name_a_session(&model, target).unwrap(), "{target}");
+        }
+        // Even a name that reads like the start of an ID.
+        model.agents[0].name = Some("beef".into());
+        assert!(!may_name_a_session(&model, "beef").unwrap());
+        // Too short, or no ID at all.
+        for target in ["", " ", "b", "9f8", "absent"] {
+            assert!(!may_name_a_session(&model, target).unwrap(), "{target}");
+        }
+        for target in ["9f8e", "9f8e7d6c", "9F8E7D6C-0000-4000-8000-000000000003"] {
+            assert!(may_name_a_session(&model, target).unwrap(), "{target}");
+        }
+    }
+
+    #[test]
+    fn a_session_prefix_has_to_fit_one_session() {
+        let first: TerminalId = "9f8e7d6c-0000-4000-8000-000000000003".parse().unwrap();
+        let second: TerminalId = "9f8e1111-0000-4000-8000-000000000004".parse().unwrap();
+        let find = |target| only_id([first, second, first].into_iter(), target, "session");
+        assert_eq!(find(" 9F8E7D6C ").unwrap(), Some(first));
+        assert_eq!(find("9f8effff").unwrap(), None);
+        let several = find("9f8e").unwrap_err();
+        assert_eq!(several.kind, "ambiguous");
+        assert!(several.message.contains(&first.to_string()));
+        assert!(several.message.contains(&second.to_string()));
     }
 
     #[test]
@@ -1660,8 +1727,8 @@ mod tests {
         assert_eq!(error.kind, "protocol");
         assert_eq!(error.details.unwrap()["retryable"], true);
 
-        // Neither a pane nor a live session: the model and the session list
-        // are read, and nothing moves.
+        // Neither a pane nor the start of a session's ID: only the model is
+        // read, and nothing moves.
         let (model, _, to) = fixture();
         let (mut client, server) = serve(
             move |request| match request {
@@ -1670,10 +1737,9 @@ mod tests {
                         model: model.clone(),
                     },
                 },
-                ClientRequest::Agent { .. } => sessions_reply(vec![]),
-                other => panic!("an unknown handle sends no move: {other:?}"),
+                other => panic!("an unknown handle looks up and moves nothing: {other:?}"),
             },
-            2,
+            1,
         );
         let error = move_pane(&mut client, Some("absent"), PaneDestination::Channel(to))
             .err()
@@ -1811,6 +1877,12 @@ mod tests {
                     ClientRequest::Agent { .. } => {
                         sessions_reply(vec![super::super::sessions::tests::live(entry.clone())])
                     }
+                    ClientRequest::ListPage { after: None } => ServerMessage::Response {
+                        response: ServerResponse::ListedPage {
+                            terminals: Vec::new(),
+                            complete: true,
+                        },
+                    },
                     ClientRequest::MovePane {
                         pane, destination, ..
                     } => {
@@ -1855,7 +1927,7 @@ mod tests {
                     }
                     other => panic!("unexpected request {other:?}"),
                 },
-                3,
+                4,
             );
             let output =
                 move_pane(&mut client, Some(&target), PaneDestination::Channel(to)).unwrap();
