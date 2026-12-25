@@ -95,6 +95,14 @@ const RECHECK: Duration = Duration::from_secs(60);
 /// more.
 const ATTEMPTS: u8 = 4;
 const RUN_ATTEMPTS: u8 = 10;
+/// How many of them a stop gets, with the `run` it stopped, if any.
+const fn attempts(run: Option<RunId>) -> u8 {
+    if run.is_some() {
+        RUN_ATTEMPTS
+    } else {
+        ATTEMPTS
+    }
+}
 /// The longest pause between two of them.
 const LONGEST_RETRY: Duration = Duration::from_secs(5 * 60);
 /// How long an account whose reset is unknown counts as used up.
@@ -682,7 +690,7 @@ impl Continuations {
                 && let Some(run) = run
             {
                 self.leave(host, chat, stop.turn);
-                if !give_up(host, run) {
+                if !give_up(host, run, None) {
                     due = sooner(due, after(now, RETRY));
                 }
             }
@@ -776,7 +784,7 @@ impl Continuations {
                 if let Some(turn) = self.last_turn_of_run(host, *chat, held.stopped_ms) {
                     self.leave(host, *chat, turn);
                 }
-                if !give_up(host, held.run) {
+                if !give_up(host, held.run, None) {
                     due = sooner(due, after(now, RETRY));
                 }
                 return false;
@@ -1240,6 +1248,8 @@ struct Outcome {
     failed: Option<AccountId>,
     /// The account its history can't go to, which only moving it showed.
     closed_to: Option<AccountId>,
+    /// What refused it.
+    why: Option<String>,
 }
 
 impl Outcome {
@@ -1250,12 +1260,21 @@ impl Outcome {
             moved: false,
             failed: None,
             closed_to: None,
+            why: None,
         }
     }
 
     /// Nothing changed, and it is tried again a few times.
     fn refused() -> Self {
         Self::after(After::Refused)
+    }
+
+    /// As [`Self::after`], with `why` it couldn't go on.
+    fn told(after: After, why: impl Into<String>) -> Self {
+        Self {
+            why: Some(why.into()),
+            ..Self::after(after)
+        }
     }
 }
 
@@ -1509,8 +1528,17 @@ impl<'a> Attempt<'a> {
                     // Its row says so.
                     return Outcome::after(After::Stays);
                 };
+                let trouble = {
+                    let state = self.continuations.state();
+                    let followed = state.waits.get(&self.wait.lineage);
+                    followed.and_then(|followed| followed.trouble.clone())
+                };
+                let why = trouble.map_or_else(
+                    || why.to_owned(),
+                    |trouble| format!("{why} The last attempt failed: {trouble}"),
+                );
                 change(self.host, run, |registry| {
-                    registry.end_held_run(run, Some(why), now())
+                    registry.end_held_run(run, &why, now())
                 });
                 return Outcome::after(After::Over);
             }
@@ -2095,7 +2123,12 @@ impl<'a> Attempt<'a> {
                     return *outcome;
                 }
                 let account = choice.account.id();
-                if picked.is_none() && history_refused(source, &choice.account) {
+                // One whose history still can't be read after so many attempts
+                // may never be. The others, or its own account, are left.
+                if picked.is_none()
+                    && (history_refused(source, &choice.account)
+                        || self.is_last_attempt() && !can_stage(source, &choice.account))
+                {
                     tracing::info!(%chat, "a limited conversation's history can't go to another account; looking on without that one");
                     return Outcome {
                         after: After::Look,
@@ -2173,6 +2206,7 @@ impl<'a> Attempt<'a> {
                 Ok(self.failed())
             }
         };
+        let mut why = None;
         let after = match asked {
             Ok(after) => {
                 tracing::info!(%chat, successor = %started.id, ?after, "a limited conversation went on under another account");
@@ -2180,6 +2214,7 @@ impl<'a> Attempt<'a> {
             }
             Err(error) => {
                 tracing::warn!(%chat, successor = %started.id, %error, "a moved conversation could not be asked to go on");
+                why = Some(error);
                 if self.lacks_settings(&started, kept) {
                     // Its provider refuses them, and the person chooses others.
                     After::Stays
@@ -2191,8 +2226,17 @@ impl<'a> Attempt<'a> {
         Outcome {
             successor: Some(started),
             moved: true,
+            why,
             ..Outcome::after(after)
         }
+    }
+
+    /// Whether it is left as it is once this attempt is refused as well.
+    fn is_last_attempt(&self) -> bool {
+        let state = self.continuations.state();
+        let followed = state.waits.get(&self.wait.lineage);
+        let failures = followed.map_or(0, |followed| followed.failures);
+        failures.saturating_add(1) >= attempts(self.wait.run)
     }
 
     /// Saves where the conversation is and what it is still to be told of
@@ -2272,7 +2316,7 @@ impl<'a> Attempt<'a> {
             }
             Err(error) => {
                 tracing::warn!(%chat, %error, "a limited conversation could not be asked to go on yet");
-                Outcome::refused()
+                Outcome::told(After::Refused, error)
             }
         }
     }
@@ -2321,7 +2365,7 @@ impl<'a> Attempt<'a> {
             None | Some(Ok(None)) => Outcome::after(After::Look),
             Some(Err(error)) => {
                 tracing::warn!(%chat, %error, "a limited conversation whose account was removed could not be opened under another");
-                Outcome::refused()
+                Outcome::told(After::Refused, error)
             }
         };
         self.owe_as_before(&conversation, owing);
@@ -2456,7 +2500,7 @@ impl<'a> Attempt<'a> {
                     if ours {
                         tracing::info!(%chat, error = %failure.message, "a limited conversation could not move to another account yet");
                     }
-                    return Err(Outcome::refused().into());
+                    return Err(Outcome::told(After::Refused, failure.message).into());
                 }
                 failure.message
             }
@@ -2467,7 +2511,7 @@ impl<'a> Attempt<'a> {
         }
         if self.wait.run.is_some() {
             // The next attempt opens it, or its owner's next prompt.
-            return Err(Outcome::after(self.failed()).into());
+            return Err(Outcome::told(self.failed(), failure).into());
         }
         // The switch gave its admission up when it failed.
         let reopened = mailbox::with_control(self.host, || {
@@ -2488,12 +2532,12 @@ impl<'a> Attempt<'a> {
                 }
                 Err(Box::new(Outcome {
                     successor: Some(session),
-                    ..Outcome::after(self.failed())
+                    ..Outcome::told(self.failed(), failure)
                 }))
             }
             Err(error) => {
                 tracing::warn!(%chat, %error, "a limited conversation could not be reopened after its move failed");
-                Err(Outcome::after(self.failed()).into())
+                Err(Outcome::told(self.failed(), failure).into())
             }
         }
     }
@@ -3142,6 +3186,14 @@ fn history_refused(source: &chat::Session, account: &Account) -> bool {
         })
 }
 
+/// Whether the history of `source` can be made ready for `account` now.
+fn can_stage(source: &chat::Session, account: &Account) -> bool {
+    let mut replacement = source.account_successor();
+    account
+        .bind_launch(&mut replacement.launch.recipe)
+        .is_ok_and(|()| crate::account::handoff::stage(source, &replacement).is_ok())
+}
+
 /// Refuses the person's move of `chat` where it would end or lose work, and
 /// says what to do about it.
 fn stays_for(
@@ -3337,7 +3389,7 @@ pub(super) fn give_up_undecided(host: &SharedHost) {
     match held_runs(host) {
         Ok(held) => {
             for held in held.values() {
-                give_up(host, held.run);
+                give_up(host, held.run, None);
             }
         }
         Err(error) => {
@@ -3361,10 +3413,12 @@ fn sooner(due: Option<u64>, at: u64) -> Option<u64> {
     Some(due.map_or(at, |due| due.min(at)))
 }
 
-/// Fails the held `run` with the limit that stopped it. False where that
-/// could not be recorded.
-fn give_up(host: &SharedHost, run: RunId) -> bool {
-    change(host, run, |registry| registry.give_up_held_run(run, now()))
+/// Fails the held `run` with the limit that stopped it, and `why` nothing
+/// carried it on where that is known. False where that could not be recorded.
+fn give_up(host: &SharedHost, run: RunId, why: Option<&str>) -> bool {
+    change(host, run, |registry| {
+        registry.give_up_held_run(run, why, now())
+    })
 }
 
 /// Has the held `run` go on in `chat` with `prompt`. False where that could

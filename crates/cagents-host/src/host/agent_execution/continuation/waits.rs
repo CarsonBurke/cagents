@@ -17,11 +17,11 @@
 //! ends the wait: each changes the row only as they last read it.
 
 use super::{
-    ATTEMPTS, Asked, Attempt, Continuations, EXECUTION_CLIENT, FOLLOW_UP_FIRST, Kept,
-    LONGEST_RETRY, Lineage, MODE_NOT_SAVED, NEAR_RESET, Outcome, RECENT, RECHECK, RETRY,
-    RUN_ATTEMPTS, Registry, SETTINGS_ON_THE_WAY, SETTLING, SharedHost, State, Stop, Turn, Who,
-    account_selection::AccountSelection, after, consoles, conversation_of, give_up, lineage_of,
-    mailbox, now, owed_modes, resume, runtime, sooner, unfinished, with_registry,
+    Asked, Attempt, Continuations, EXECUTION_CLIENT, FOLLOW_UP_FIRST, Kept, LONGEST_RETRY, Lineage,
+    MODE_NOT_SAVED, NEAR_RESET, Outcome, RECENT, RECHECK, RETRY, Registry, SETTINGS_ON_THE_WAY,
+    SETTLING, SharedHost, State, Stop, Turn, Who, account_selection::AccountSelection, after,
+    attempts, consoles, conversation_of, give_up, lineage_of, mailbox, now, owed_modes, resume,
+    runtime, sooner, unfinished, with_registry,
 };
 use crate::{
     account::AccountId,
@@ -83,7 +83,9 @@ pub(super) struct Followed {
     /// Since when its directory is missing.
     missing: Option<u64>,
     /// How many attempts in a row were refused.
-    failures: u8,
+    pub(super) failures: u8,
+    /// What refused the last of those, where that is known.
+    pub(super) trouble: Option<String>,
     /// The accounts it could not move to in those. They are left alone while
     /// another has room.
     pub(super) failed: BTreeSet<AccountId>,
@@ -157,7 +159,7 @@ impl Followed {
 
     /// The next refused attempt is the last.
     pub(super) fn nearly_given_up(&mut self) {
-        self.failures = RUN_ATTEMPTS - 1;
+        self.failures = super::RUN_ATTEMPTS - 1;
     }
 
     /// Nothing has followed it for `gap`.
@@ -671,7 +673,7 @@ impl Continuations {
             self.leave(host, chat, turn);
         }
         if let Some(run) = wait.run {
-            give_up(host, run);
+            give_up(host, run, None);
         }
         courier.plan_changed(sessions(host, &wait)?);
         Ok(())
@@ -690,7 +692,7 @@ impl Continuations {
     ) {
         let now = now();
         let lineage = begun.lineage;
-        let (after_, stopped) = {
+        let (after_, stopped, trouble) = {
             let mut state = self.state();
             let followed = state.waits.entry(lineage).or_default();
             // What the person asked for outlasts what came in between.
@@ -698,12 +700,17 @@ impl Continuations {
             followed.overdue = false;
             followed.failures = match outcome.after {
                 After::Refused => followed.failures.saturating_add(1),
-                // That was no failure to try again. One is on record all the
-                // same, since the conversation has been asked nothing.
-                After::Look if outcome.closed_to.is_some() => followed.failures.max(1),
+                // That was no failure to try again, and the accounts that are
+                // left get their own attempts. One is on record all the same,
+                // since the conversation has been asked nothing.
+                After::Look if outcome.closed_to.is_some() => 1,
                 After::Look | After::Closed => followed.failures,
                 _ => 0,
             };
+            match outcome.after {
+                After::Look | After::Closed | After::Refused if outcome.why.is_none() => {}
+                _ => followed.trouble.clone_from(&outcome.why),
+            }
             let look = match outcome.after {
                 After::Waits => Some(RECHECK),
                 After::Look => Some(SETTLING),
@@ -725,11 +732,7 @@ impl Continuations {
                 After::Look => followed.closed,
                 _ => 0,
             };
-            let attempts = if begun.run.is_some() {
-                RUN_ATTEMPTS
-            } else {
-                ATTEMPTS
-            };
+            let attempts = attempts(begun.run);
             let given_up = followed.failures >= attempts || followed.closed >= MOST_REOPENS;
             followed.pressed &= !given_up;
             // The person was told when it continues, which still holds.
@@ -755,6 +758,10 @@ impl Continuations {
                 // The window waits for usage as well.
                 followed.gave_way = None;
             }
+            let trouble = followed
+                .trouble
+                .clone()
+                .filter(|_| promised.is_none() && (given_up || outcome.after == After::Stays));
             if matches!(outcome.after, After::Asked | After::Unsure) {
                 state.next_start = after(now, SPACING);
             }
@@ -767,8 +774,14 @@ impl Continuations {
                     outcome.after
                 },
                 turn.map(|turn| (chat, turn)),
+                trouble,
             )
         };
+        if let Some(run) = begun.run
+            && let Some(why) = &trouble
+        {
+            give_up(host, run, Some(why));
+        }
         let settled =
             match after_ {
                 After::Asked => self.over(courier, host, lineage, None),
@@ -1051,7 +1064,7 @@ impl Attempt<'_> {
                         // not the day that usage is waited for.
                         let moved = self.wait.unsaid_on(self.wait.on.as_ref()).is_some();
                         let after = if moved { After::Refused } else { After::Closed };
-                        return Err(Outcome::after(after).into());
+                        return Err(Outcome::told(after, error).into());
                     }
                 }
             }
@@ -1078,7 +1091,7 @@ impl Attempt<'_> {
                 if !runs && ended {
                     self.owe_as_before(&conversation, owing);
                 }
-                return Err(Outcome::refused().into());
+                return Err(Outcome::told(After::Refused, error).into());
             }
         };
         let turn = Turn::of(self.host, session.id);

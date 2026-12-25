@@ -792,26 +792,46 @@ impl Registry {
         Ok(true)
     }
 
-    /// Ends the held `run` as the usage limit stopped it, or saying that the
-    /// person put its agent away. False where it ended, or went on, meanwhile.
+    /// Ends the held `run` as the usage limit stopped it, with `why` nothing
+    /// could carry it on where that is known, or saying that the person put its
+    /// agent away. False where it ended, or went on, meanwhile.
     pub(in crate::host) fn give_up_held_run(
-        &mut self,
-        run: RunId,
-        now_ms: u64,
-    ) -> Result<bool, String> {
-        self.end_held_run(run, None, now_ms)
-    }
-
-    /// As [`Self::give_up_held_run`], saying `why` it can't go on where nobody
-    /// put its agent away.
-    pub(in crate::host) fn end_held_run(
         &mut self,
         run: RunId,
         why: Option<&str>,
         now_ms: u64,
     ) -> Result<bool, String> {
+        self.fail_held_run(run, now_ms, why, |limit, why| match limit {
+            Some(limit) => {
+                let limit = limit.trim().trim_end_matches('.');
+                format!("{limit}. {CUT_NOT_CARRIED_ON}: {why}")
+            }
+            None => format!("{NOT_CARRIED_ON}: {why}"),
+        })
+    }
+
+    /// As [`Self::give_up_held_run`], saying only `why` it can't go on, unless
+    /// someone put its agent away.
+    pub(in crate::host) fn end_held_run(
+        &mut self,
+        run: RunId,
+        why: &str,
+        now_ms: u64,
+    ) -> Result<bool, String> {
+        self.fail_held_run(run, now_ms, Some(why), |_, why| why.into())
+    }
+
+    /// Ends the held `run`. `says` makes what it says of the limit that stopped
+    /// it and of `why` it can't go on.
+    fn fail_held_run(
+        &mut self,
+        run: RunId,
+        now_ms: u64,
+        why: Option<&str>,
+        says: impl FnOnce(Option<&str>, &str) -> String,
+    ) -> Result<bool, String> {
         let agent = read_agent(&self.db, super::read_agent_run(&self.db, run)?.agent)?;
-        let put_away = self.how_put_away(&agent)?.or(why);
+        let put_away = self.how_put_away(&agent)?;
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -819,16 +839,21 @@ impl Registry {
         if !is_held(&tx, run)? {
             return Ok(false);
         }
-        // One cut off mid-work still needs someone to look at what it did.
-        let put_away = match stopped(&tx, run)? {
-            Some(stopped) if stopped.cut => None,
-            _ => put_away,
+        let stopped = stopped(&tx, run)?;
+        let cut = stopped.as_ref().is_some_and(|stopped| stopped.cut);
+        let (settler, diagnostic) = match (put_away, why) {
+            // One cut off mid-work still needs someone to look at what it did,
+            // which it says before `why`.
+            (Some(_), _) if cut => (Settler::Daemon, None),
+            (None, Some(why)) if cut => (Settler::Daemon, Some(why.to_owned())),
+            (Some(put_away), _) => (Settler::PutAway, Some(put_away.to_owned())),
+            (None, Some(why)) => {
+                let limit = stopped.and_then(|stopped| stopped.result.diagnostic);
+                (Settler::PutAway, Some(says(limit.as_deref(), why)))
+            }
+            (None, None) => (Settler::Daemon, None),
         };
         let revision = super::read_agent_run(&tx, run)?.revision;
-        let settler = match put_away {
-            Some(_) => Settler::PutAway,
-            None => Settler::Daemon,
-        };
         advance_agent_run_in(
             &tx,
             run,
@@ -836,7 +861,7 @@ impl Registry {
             Update::Finished {
                 state: State::Failed,
                 result: ResultSummary {
-                    diagnostic: put_away.map(Into::into),
+                    diagnostic,
                     ..Default::default()
                 },
             },

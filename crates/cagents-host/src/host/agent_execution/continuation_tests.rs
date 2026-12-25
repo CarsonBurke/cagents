@@ -4516,6 +4516,8 @@ fn an_agents_run_ends_where_the_account_it_moved_to_no_longer_starts() {
     assert!(agent.is_held(run));
     agent.chat.fails_for_good();
     agent.assert_failed_at_the_limit(run);
+    let said = run_ended(&agent.chat.host, run).result.diagnostic.unwrap();
+    assert!(said.contains(". cagents could not carry it on: "), "{said}");
 }
 
 /// Every attempt to ask it says where it went on and why, until one is taken,
@@ -5217,6 +5219,38 @@ fn a_run_whose_account_was_removed_waits_for_the_others() {
     assert!(waits.until_ms.is_some_and(|until| until > now()));
     assert!(agent.is_held(run));
     assert_eq!(agent.chat.running(), []);
+}
+
+/// The other account has room, and its history can't be read however often that
+/// is tried. The run waits for its own account rather than fail.
+#[test]
+fn an_agents_run_waits_for_its_own_account_where_the_others_history_stays_unreadable() {
+    if isolated("host::agent_execution::continuation::tests::an_agents_run_waits_for_its_own_account_where_the_others_history_stays_unreadable").is_some() {
+        return;
+    }
+    let agent = LimitedAgent::new(|accounts, _| {
+        let home = accounts.other.resolved_home().unwrap();
+        std::fs::write(home.join("projects"), "").unwrap();
+    });
+    let run = agent.submit("USAGE_LIMIT");
+    agent.chat.failed_once();
+    let courier = agent.chat.continuations();
+    for followed in courier.continuations().state().waits.values_mut() {
+        followed.nearly_given_up();
+    }
+    agent.chat.look_now();
+    eventually("it waiting for its own account", || {
+        agent.chat.scan();
+        let wait = agent.chat.wait();
+        wait.is_some_and(|wait| wait.waits_for.is_some())
+    });
+    agent.chat.assert_waits_for_its_own();
+    assert!(agent.is_held(run));
+    assert_eq!(agent.chat.starts(&agent.chat.accounts.other), 0);
+    agent.chat.account_is_back();
+    agent.chat.scan();
+    let ended = run_ended(&agent.chat.host, run);
+    assert_eq!(ended.state, RunState::Succeeded, "{ended:?}");
 }
 
 /// Taking back the prompt that carries a run on, as a Stop does while its
