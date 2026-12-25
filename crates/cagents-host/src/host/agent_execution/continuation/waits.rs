@@ -2150,6 +2150,13 @@ impl Continuations {
         }
     }
 
+    /// The next attempt that leaves a conversation closed is its last.
+    pub(in crate::host) fn nearly_closed_for_good(&self) {
+        for followed in self.state().waits.values_mut() {
+            followed.closed = MOST_REOPENS - 1;
+        }
+    }
+
     /// Has the next pass look at every wait, as the one a minute later does.
     pub(in crate::host) fn look_now(&self) {
         for followed in self.state().waits.values_mut() {

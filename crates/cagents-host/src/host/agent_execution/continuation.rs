@@ -2184,7 +2184,7 @@ impl<'a> Attempt<'a> {
                 // Where it stays, it has its console back.
                 let stays = outcome.successor.as_ref().map_or(chat, |stays| stays.id);
                 consoles::open(self.host, stays, self.wait.run);
-                if outcome.after != After::Refused {
+                if !matches!(outcome.after, After::Refused | After::Closed) {
                     return *outcome;
                 }
                 let account = choice.account.id();
@@ -2584,7 +2584,7 @@ impl<'a> Attempt<'a> {
         }
         if self.wait.automation.is_some() {
             // Nobody else would have it go on.
-            return Err(Outcome::after(After::Closed).into());
+            return Err(Outcome::told(After::Closed, failure).into());
         }
         if self.wait.run.is_some() {
             // The next attempt opens it, or its owner's next prompt.
