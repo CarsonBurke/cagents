@@ -140,11 +140,22 @@ impl Runtime {
     /// `read` as the page shows it: the saved conversation, with everything
     /// the pane last knew of the chat itself. What reads the file has ended
     /// and takes no messages, which says nothing about the chat.
-    pub(super) fn over_saved_view(&self, read: Arc<Snapshot>) -> Arc<Snapshot> {
+    pub(super) fn over_saved_view(&mut self, read: Arc<Snapshot>) -> Arc<Snapshot> {
         if !self.reads_saved_view() {
+            self.saved_shown = None;
             return read;
         }
-        let read = Arc::unwrap_or_clone(read);
+        if let Some(shown) = self.over_saved_view_already(&read) {
+            return shown.clone();
+        }
+        // A finished read of a long message installs what is shown again.
+        // That is still the same page, and the reader's next look at it has
+        // to find it so.
+        let from = match self.saved_shown.take() {
+            Some((from, shown)) if Arc::ptr_eq(self.with_kept_place(&shown), &read) => from,
+            _ => read,
+        };
+        let read = (*from).clone();
         let mut shown = (*self.snapshot).clone();
         shown.generation = read.generation;
         shown.items = read.items;
@@ -159,7 +170,28 @@ impl Runtime {
             shown.plan_turn = read.plan_turn;
         }
         shown.session_id = read.session_id.or(shown.session_id);
-        Arc::new(shown)
+        let shown = Arc::new(shown);
+        self.saved_shown = Some((from, shown.clone()));
+        shown
+    }
+
+    /// What [`Self::over_saved_view`] made of `read` before, while the page
+    /// still shows just that. Anything the pane learned of the chat since
+    /// belongs over it too, and makes it a new one.
+    pub(super) fn over_saved_view_already<'a>(
+        &'a self,
+        read: &'a Arc<Snapshot>,
+    ) -> Option<&'a Arc<Snapshot>> {
+        if !self.reads_saved_view() {
+            return Some(read);
+        }
+        let (from, shown) = self.saved_shown.as_ref()?;
+        let stands = Arc::ptr_eq(from, read)
+            && self
+                .logical_prose
+                .projected(self.with_kept_place(shown))
+                .is_some_and(|projected| Arc::ptr_eq(projected, &self.snapshot));
+        stands.then_some(shown)
     }
 
     /// Whether the page has nothing to show that reading the saved
@@ -636,6 +668,71 @@ mod tests {
                 .expect("the opened reason");
             assert!(preview.contains(REASON), "{preview}");
         }
+    }
+
+    /// A long page's messages are prepared one after another, and each one
+    /// would otherwise have the whole page looked through again.
+    #[test]
+    fn a_saved_page_that_is_shown_is_not_installed_again() {
+        let (mut app, card, _) = unconnected(Provider::Claude);
+        let view = opening(&app, card);
+        let handle = saved(&app, card, page("The shed is tidy."));
+        answer(&mut app, view, Ok(handle));
+        let runtime = chat_runtime_mut(&mut app, card);
+        preparation::drain_fixture(runtime);
+        assert!(runtime.shows_publication());
+        let before = runtime.snapshot.clone();
+        runtime.refresh();
+        assert!(Arc::ptr_eq(&runtime.snapshot, &before));
+
+        // What the pane learns of the chat goes over the page once more.
+        Arc::make_mut(&mut runtime.snapshot).error = Some("fixture: gone".into());
+        assert!(!runtime.shows_publication());
+        runtime.refresh();
+        assert_eq!(runtime.snapshot.error.as_deref(), Some("fixture: gone"));
+        assert_eq!(runtime.snapshot.items.len(), 2);
+        assert!(runtime.shows_publication());
+    }
+
+    /// A long message is read whole after its page is shown, and the page is
+    /// then installed with it, once.
+    #[test]
+    fn a_saved_page_stays_installed_after_a_long_message_is_read() {
+        let (mut app, card, _) = unconnected(Provider::Claude);
+        let view = opening(&app, card);
+        let handle = saved(&app, card, page("The shed is tidy."));
+        answer(&mut app, view, Ok(handle.clone()));
+        let runtime = chat_runtime_mut(&mut app, card);
+        preparation::drain_fixture(runtime);
+        Arc::make_mut(&mut runtime.snapshot).error = Some("fixture: gone".into());
+
+        // As `Action::LogicalProseRead` does.
+        let raw = runtime.logical_prose.raw().unwrap();
+        let clock = runtime.source_clock;
+        runtime.install_snapshot(raw, clock);
+        assert_eq!(runtime.snapshot.error.as_deref(), Some("fixture: gone"));
+        assert_eq!(runtime.snapshot.items.len(), 2);
+        assert!(runtime.shows_publication());
+        let (from, _) = runtime.saved_shown.as_ref().unwrap();
+        assert!(Arc::ptr_eq(from, &handle.snapshot()));
+    }
+
+    /// A chat out of sight keeps nothing of the page it showed.
+    #[test]
+    fn a_hidden_saved_page_is_let_go() {
+        let (mut app, card, _) = unconnected(Provider::Claude);
+        let view = opening(&app, card);
+        let handle = saved(&app, card, page("The shed is tidy."));
+        answer(&mut app, view, Ok(handle));
+        let runtime = chat_runtime_mut(&mut app, card);
+        preparation::drain_fixture(runtime);
+        let kept = Arc::downgrade(&runtime.saved_shown.as_ref().unwrap().1);
+
+        runtime.set_visible(false).unwrap();
+        runtime.cool();
+        assert!(runtime.snapshot.items.is_empty());
+        assert!(runtime.saved_shown.is_none());
+        assert!(kept.upgrade().is_none());
     }
 
     /// One line says that a saved conversation is opening, and none invites

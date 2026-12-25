@@ -4790,6 +4790,8 @@ pub(super) struct Runtime {
     disconnected: bool,
     /// What the page reads while the chat isn't connected.
     saved_view: Option<saved_view::SavedView>,
+    /// What it last read, and that as the page shows it.
+    saved_shown: Option<(Arc<Snapshot>, Arc<Snapshot>)>,
     /// How the reader's press to connect it went, until it connects.
     connect: saved_view::Connect,
     /// How the window is putting this disconnected conversation back by

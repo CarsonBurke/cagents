@@ -2318,6 +2318,7 @@ impl Runtime {
             next_command: 0,
             disconnected: false,
             saved_view: None,
+            saved_shown: None,
             connect: saved_view::Connect::default(),
             rejoin: reattach::Rejoin::Left,
             listed_models: 0,
@@ -2411,6 +2412,7 @@ impl Runtime {
         self.history_estimate.take();
         self.sought = None;
         self.kept_place = None;
+        self.saved_shown = None;
         self.own_message = None;
         self.window_held = false;
         self.deferred_hold = false;
