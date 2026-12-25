@@ -1398,6 +1398,16 @@ pub fn answer_key_rests(event: &cosmic::iced::keyboard::Event) -> bool {
     })
 }
 
+/// Forgets which press came last and what it has rest, as for someone new at
+/// the keyboard. A test that opens one chat after another needs it: a key
+/// pressed in the last one would count as the key that opened the next.
+#[cfg(any(test, feature = "test-support"))]
+pub fn forget_presses_for_test() {
+    POINTER_PRESSED_LAST.set(false);
+    ANSWER_KEY_LAST.set(None);
+    ANSWER_KEY_RESTS.set(None);
+}
+
 /// Whether a Space pressed a control since [`take_space_press`] last asked.
 /// The application's key filter, which asks, runs off the UI thread.
 static SPACE_PRESSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);

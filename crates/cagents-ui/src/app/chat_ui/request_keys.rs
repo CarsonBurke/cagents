@@ -630,7 +630,9 @@ mod tests {
     }
 
     impl Chat {
+        /// No key opened it, whatever was pressed in a chat before it.
         fn asked(requests: &[chat::Request]) -> Self {
+            crate::interaction::forget_presses_for_test();
             let (app, card, target) = live_app_for(Provider::Claude, Some("request-keys"));
             let mut chat = Self {
                 app,
@@ -1571,16 +1573,19 @@ mod tests {
                 let card = chat.card;
                 let mut window = Keyboard::new(&mut chat.app);
                 window.focus(&allow);
-                if palette {
+                let field = if palette {
                     window.update(Message::Palette(palette_ui::Action::Open));
                     // Enter on nothing found closes it, as Escape does.
                     let nothing = "zzqxv978unmatched".to_owned();
                     window.update(Message::Palette(palette_ui::Action::Query(nothing)));
+                    "palette.query"
                 } else {
                     window.update(Message::ChromeUi(chrome_ui::Action::Rename(card)));
-                }
+                    chrome_ui::RENAME_INPUT
+                };
                 assert!(window.app.window_overlay_open(), "{case}");
-                assert_eq!(window.focused(), None, "{case}");
+                // What is typed goes to its field, and to no answer beneath.
+                assert_eq!(window.focused(), Some(widget::Id::new(field)), "{case}");
 
                 press_in_overlay(&mut window, key);
                 assert!(!window.app.window_overlay_open(), "{case}");
