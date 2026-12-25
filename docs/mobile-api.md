@@ -786,14 +786,17 @@ file is always named the same way; a path outside it is sent as written.
 A watch starts with a conversation's newest items, whatever the computer's own
 windows show. While `state` has `has_earlier`, `conversation.load_earlier` adds
 older ones, and what was loaded stays. It is answered once they are there, or
-with an error when they can't be read. `loading_earlier` is set meanwhile.
+with an error when they can't be read or take longer than 30 seconds. Those
+that come after that still show. `loading_earlier` is set meanwhile.
 
 The window holds about a thousand items. Once it is full, newer items are left
 out: loading earlier ones moves it back, and items that arrive don't push out
 the first ones it shows. `state` then has `has_later`, and the last item in
 `order` is a `system` text item with the ID `cagents:newer-messages` that says
 so. A client can show a button there instead. `conversation.latest`, or sending
-a message, goes back to the newest items.
+a message, goes back to the newest items. A client whose person was at the end
+when `has_later` appeared asks for them itself, so that they go on seeing a
+reply as it is written.
 
 The computer keeps the loaded items of the last few conversations a connection
 watched. A client that watches one again passes `returning`: true when the

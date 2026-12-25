@@ -55,10 +55,23 @@ pub struct OwnWindow {
     before: Option<String>,
     /// The phone asked for earlier messages since the last read.
     more: bool,
+    /// The phone sent a message that hasn't shown yet.
+    sent: Option<Sent>,
     /// The last read, until it is answered.
     asked: Option<Asked>,
     /// When the next may be.
     next: Option<Instant>,
+}
+
+/// A message sent from a place that reached the newest ones.
+///
+/// It ends once the message shows, and not with the answer: whoever scrolled
+/// up while that is written keeps what they read. An app that is still at the
+/// end asks for the newest messages itself.
+#[derive(Clone)]
+struct Sent {
+    /// The person's last message before it.
+    after: Option<String>,
 }
 
 #[derive(Clone)]
@@ -81,6 +94,7 @@ impl OwnWindow {
             from: None,
             before: None,
             more: false,
+            sent: None,
             asked: None,
             next: None,
         }
@@ -138,6 +152,7 @@ impl OwnWindow {
     pub fn earlier(&mut self, held: &chat::Snapshot) {
         let rows = held.items.len();
         self.more = true;
+        self.sent = None;
         self.kept = None;
         let rows = if matches!(self.held, Some(Scope::Own { full: true, .. }))
             && held.has_earlier
@@ -164,12 +179,32 @@ impl OwnWindow {
         left_out
     }
 
+    /// Shows the message the phone is sending, and returns whether that
+    /// takes going back to the newest ones. If there turns out to be no room
+    /// for it, the place goes back to them then.
+    pub fn sends(&mut self, held: &chat::Snapshot) -> bool {
+        let left_out = self.latest(held);
+        if !left_out && !self.opening() {
+            self.sent = Some(Sent {
+                after: last_message(held),
+            });
+        }
+        left_out
+    }
+
+    /// Whether the next read starts at the newest messages, whatever the
+    /// answer to the last one showed.
+    pub fn starts_over(&self) -> bool {
+        self.anew
+    }
+
     /// Where a conversation opens.
     fn open(&mut self) {
         self.rows = OPENING_ROWS;
         self.from = None;
         self.before = None;
         self.more = false;
+        self.sent = None;
         self.kept = None;
     }
 
@@ -221,9 +256,20 @@ impl OwnWindow {
                 }
                 self.held = Some(scope);
                 self.own = true;
+                if let (Scope::Own { .. }, Some(sent)) = (scope, &self.sent) {
+                    if snapshot.has_later {
+                        self.open();
+                        self.anew = true;
+                        self.next = None;
+                    } else if last_message(&snapshot) != sent.after {
+                        self.sent = None;
+                    }
+                }
                 // The phone may have gone elsewhere since.
-                if asked
-                    .is_some_and(|asked| (asked.rows, &asked.before) == (self.rows, &self.before))
+                if !self.anew
+                    && asked.is_some_and(|asked| {
+                        (asked.rows, &asked.before) == (self.rows, &self.before)
+                    })
                 {
                     self.settle(&snapshot, scope);
                 }
@@ -309,6 +355,14 @@ impl OwnWindow {
             _ => None,
         }
     }
+}
+
+/// The person's last message in `snapshot`.
+fn last_message(snapshot: &chat::Snapshot) -> Option<String> {
+    let mut items = snapshot.items.iter().rev();
+    items
+        .find(|item| item.role == chat::Role::User)
+        .map(|item| item.id.clone())
 }
 
 /// `snapshot`'s state with the rows of `held`.

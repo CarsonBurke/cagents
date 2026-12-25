@@ -1396,6 +1396,97 @@ fn a_full_place_keeps_its_first_row_and_can_return_to_the_newest() {
     answered(&lines, 4);
 }
 
+/// The message goes past what a full place holds, so neither it nor the
+/// answer would show there.
+#[test]
+fn a_message_sent_from_a_full_place_goes_to_the_newest_messages() {
+    let session = session();
+    let (watch, mut daemon, lines, _) = went_back(&session, Start::default());
+    send(&watch, &mut daemon, &lines, 4);
+    let mut full = Shown::new(6, 44, 300);
+    full.has_later = true;
+    let request = asked_from_the_first_row(&mut daemon, &session);
+    // Reaching the end just within what it holds, it doesn't say it is full.
+    daemon.show_whole(request, session.id, OWN, &full);
+    let (request, ask) = daemon.asked();
+    assert!(ask.opening());
+    daemon.show_whole(request, session.id, Scope::Shared, &Shown::new(7, 173, 301));
+    let update = change(&lines);
+    assert!(!update.reset && !update.state.has_later);
+    assert_eq!(update.order.unwrap(), rows(173..301));
+}
+
+/// Someone who scrolled up while the answer is written keeps their place.
+/// The app asks for the newest messages when they are still at the end.
+#[test]
+fn a_place_that_fills_after_the_message_showed_stays() {
+    let session = session();
+    let (watch, mut daemon, lines, _) = went_back(&session, Start::default());
+    send(&watch, &mut daemon, &lines, 4);
+    let request = asked_from_the_first_row(&mut daemon, &session);
+    let mut snapshot = Shown::new(6, 44, 301).snapshot();
+    Arc::make_mut(&mut snapshot.items[256]).role = chat::Role::User;
+    daemon.show(
+        request,
+        OWN,
+        &ServerResponse::ChatSnapshot {
+            chat_id: session.id,
+            snapshot: Some(snapshot.clone()),
+        },
+    );
+    assert_eq!(change(&lines).order.unwrap(), rows(44..301));
+
+    let request = asked_from_the_first_row(&mut daemon, &session);
+    snapshot.generation = 7;
+    snapshot.has_later = true;
+    daemon.show(
+        request,
+        FULL,
+        &ServerResponse::ChatSnapshot {
+            chat_id: session.id,
+            snapshot: Some(snapshot),
+        },
+    );
+    let update = change(&lines);
+    assert!(update.state.has_later);
+    assert_eq!(update.order.unwrap()[..257], rows(44..301));
+    asked_from_the_first_row(&mut daemon, &session);
+}
+
+/// Whoever goes back after sending wants the earlier messages.
+#[test]
+fn going_back_after_sending_a_message_leaves_the_newest_out() {
+    let session = session();
+    let (watch, mut daemon, lines, _) = went_back(&session, Start::default());
+    send(&watch, &mut daemon, &lines, 4);
+    assert!(watch.send(load_earlier(5)));
+    let (request, ask) = daemon.asked();
+    assert_eq!((ask.rows, ask.from), (384, Some(row(44))));
+    let mut full = Shown::new(6, 44, 300);
+    full.has_later = true;
+    daemon.show_whole(request, session.id, FULL, &full);
+    assert_eq!(daemon.asked().1.before, Some(row(172)));
+}
+
+/// Sends a message, which the daemon takes.
+fn send(watch: &Watch, daemon: &mut Daemon, lines: &Lines, id: u64) {
+    assert!(watch.send(message(id, "Go on", uuid::Uuid::new_v4())));
+    let sent = daemon.receive();
+    assert!(matches!(sent.request, ClientRequest::ChatDeliver { .. }));
+    daemon.respond(&sent, ServerResponse::Accepted);
+    answered(lines, id);
+}
+
+/// The read that follows a change, of the place [`went_back`] leaves.
+fn asked_from_the_first_row(daemon: &mut Daemon, session: &chat::Session) -> u64 {
+    daemon.notify(ServerMessage::ChatChanged {
+        chat_id: session.id,
+    });
+    let (request, ask) = daemon.asked();
+    assert_eq!((ask.from, ask.before), (Some(row(44)), None));
+    request
+}
+
 /// What a conversation left when it ended can be another page of it. The
 /// phone's rows stay, with the newest ones added where they join.
 #[test]
@@ -1426,7 +1517,17 @@ fn a_conversation_that_ended_keeps_the_rows_the_phone_loaded() {
     // Nothing gives the messages before them any more, and the phone says so.
     assert!(watch.send(load_earlier(3)));
     let (request, _) = daemon.asked();
-    daemon.show_whole(request, session.id, Scope::Ended, &Shown::new(7, 180, 308));
+    let mut left = Shown::new(7, 180, 308).snapshot();
+    left.exited = true;
+    daemon.show(
+        request,
+        Scope::Ended,
+        &ServerResponse::ChatSnapshot {
+            chat_id: session.id,
+            snapshot: Some(left),
+        },
+    );
+    assert!(change(&lines).state.exited);
     assert_eq!(
         answer(&lines, 3).unwrap_err().code,
         api::ErrorCode::NotAllowed
@@ -1500,6 +1601,27 @@ fn earlier_messages_the_provider_does_not_give_are_said_to_have_failed() {
         answer(&lines, 2).unwrap_err().code,
         api::ErrorCode::Unavailable
     );
+}
+
+/// A chat between two processes goes on, and one the provider is slow with
+/// may still get them.
+#[test]
+fn the_phone_hears_why_earlier_messages_do_not_come() {
+    let mut window = OwnWindow::new();
+    let mut held = Shown::new(5, 172, 300).snapshot();
+    window.changed(own(false, Earlier::Loading));
+    let slow = nothing_earlier(&window, &held).unwrap();
+    assert_eq!(slow.code, api::ErrorCode::Unavailable);
+    assert!(slow.message.contains("still loading"));
+
+    window.changed(Scope::Ended);
+    let moving = nothing_earlier(&window, &held).unwrap();
+    assert_eq!(moving.code, api::ErrorCode::Unavailable);
+    assert!(!moving.message.contains("ended"));
+    held.exited = true;
+    let ended = nothing_earlier(&window, &held).unwrap();
+    assert_eq!(ended.code, api::ErrorCode::NotAllowed);
+    assert!(ended.message.contains("ended"));
 }
 
 /// The daemon can say that a conversation ended while the phone's window is

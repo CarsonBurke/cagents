@@ -1063,7 +1063,7 @@ impl Connection {
         ) && self
             .window
             .as_mut()
-            .is_some_and(|window| window.latest(&followed.snapshot))
+            .is_some_and(|window| window.sends(&followed.snapshot))
         {
             followed.changed = true;
         }
@@ -1362,7 +1362,13 @@ impl Connection {
                         ));
                     }
                 }
-                self.publish(followed, refresh);
+                // One without the message the phone sent isn't shown, since
+                // the newest messages come next.
+                let starts_over = self.window.as_ref().is_some_and(OwnWindow::starts_over);
+                followed.changed |= starts_over;
+                if !starts_over || followed.ending || refresh.is_some() {
+                    self.publish(followed, refresh);
+                }
                 if wanted > 0 {
                     self.shown(followed, wanted, first.as_deref(), failed)?;
                 }
@@ -1524,7 +1530,7 @@ impl Connection {
             .any(|(_, it)| *it == Wanted::Earlier);
         let gained = followed.snapshot.items.first().map(|item| item.id.as_str()) != first;
         if failed.is_none() && goes_back && !gained {
-            if window.stuck(first, &followed.snapshot) {
+            if !window.starts_over() && window.stuck(first, &followed.snapshot) {
                 // It filled up without coming any further, so it moves.
                 window.earlier(&followed.snapshot);
                 followed.changed = true;
@@ -1548,8 +1554,10 @@ impl Connection {
                     api::ErrorCode::NotAllowed,
                     if translate::parked(&followed.snapshot) {
                         "Send a message to resume this chat at its newest messages."
-                    } else {
+                    } else if followed.snapshot.exited {
                         "This chat ended while its newest messages weren't shown."
+                    } else {
+                        "The newest messages can't be loaded right now. Try again."
                     },
                 )
             })
@@ -1819,6 +1827,7 @@ fn fail_requests(requests: impl Iterator<Item = u64>, outbox: &Outbox, message: 
 }
 
 /// Why the phone gained nothing by going back, unless it is at the start.
+/// Messages still loading by now took longer than the phone is kept waiting.
 fn nothing_earlier(window: &OwnWindow, snapshot: &chat::Snapshot) -> Option<api::Error> {
     let resume = "Send a message to resume this chat, then load earlier messages.";
     let (code, message) = match window.earlier_messages() {
@@ -1827,15 +1836,27 @@ fn nothing_earlier(window: &OwnWindow, snapshot: &chat::Snapshot) -> Option<api:
             api::ErrorCode::Unavailable,
             "The earlier messages couldn't be loaded. Try again.",
         ),
-        None if window.ended() && snapshot.has_earlier => (
-            api::ErrorCode::NotAllowed,
-            if translate::parked(snapshot) {
-                resume
-            } else {
-                "This chat ended. Its earlier messages can't be loaded here."
-            },
+        Some(Earlier::Loading) => (
+            api::ErrorCode::Unavailable,
+            "The earlier messages are still loading. They show here if they come.",
         ),
-        Some(Earlier::None | Earlier::Loading) | None => return None,
+        None if window.ended() && snapshot.has_earlier => {
+            if translate::parked(snapshot) {
+                (api::ErrorCode::NotAllowed, resume)
+            } else if snapshot.exited {
+                (
+                    api::ErrorCode::NotAllowed,
+                    "This chat ended. Its earlier messages can't be loaded here.",
+                )
+            } else {
+                // It is moving to another process, such as for an update.
+                (
+                    api::ErrorCode::Unavailable,
+                    "The earlier messages can't be loaded right now. Try again.",
+                )
+            }
+        }
+        Some(Earlier::None) | None => return None,
     };
     Some(api_error(code, message))
 }
