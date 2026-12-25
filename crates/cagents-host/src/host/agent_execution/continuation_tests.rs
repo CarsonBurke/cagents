@@ -2940,7 +2940,9 @@ fn a_move_that_failed_is_made_again() {
     let chat = Limited::held("1", |accounts, _| {
         std::fs::write(refusal(accounts), "").unwrap();
     });
-    chat.run_out_with_history();
+    // Its history lacks the message the limit refused, so nothing there tells
+    // whether anyone went on. It was asked nothing all the same.
+    chat.run_out();
     chat.failed_once();
     std::fs::remove_file(refusal(&chat.accounts)).unwrap();
     chat.look_now();

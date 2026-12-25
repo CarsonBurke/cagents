@@ -569,6 +569,15 @@ impl Continuations {
         Ok(Err(look.min(again)))
     }
 
+    /// Whether the last attempt at `lineage` was refused, so that it was asked
+    /// nothing.
+    fn has_failed(&self, lineage: Lineage) -> bool {
+        self.state()
+            .waits
+            .get(&lineage)
+            .is_some_and(|followed| followed.failures > 0)
+    }
+
     /// Whether the conversation is still where the limit stopped it, in
     /// `turn` of the process `chat`. `None` until that has read its history.
     fn at_the_stop(
@@ -610,6 +619,8 @@ impl Continuations {
             None if wait.run.is_some() => {}
             // The person has already said to go on.
             None if self.pressed(wait.lineage) => {}
+            // An attempt that failed before it asked anything opened it again.
+            None if wait.unsaid.is_some() || self.has_failed(wait.lineage) => {}
             None if wait.phase == WaitPhase::Waiting => wait.phase = WaitPhase::Asking,
             None => {}
         }
@@ -971,6 +982,8 @@ impl Attempt<'_> {
         if !runs && !self.begin.pressed {
             match went_on(&self.wait, &source.launch, None) {
                 Some(true) => return Err(Outcome::after(After::Over).into()),
+                None if self.wait.unsaid.is_some()
+                    || self.continuations.has_failed(self.wait.lineage) => {}
                 None if self.wait.run.is_none() => {
                     return Err(Outcome::after(After::Unsure).into());
                 }
