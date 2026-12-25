@@ -5294,7 +5294,12 @@ fn an_unsent_message_is_thrown_away_and_taken_back() {
     assert_eq!(app.resume_ui.visible.len(), 1, "found by its words again");
     assert!(app.resume_key_event(&delete).is_none(), "a letter's");
     // The field empties before the key is told of here.
+    // The keys that led there come first.
     drop(app.update_resume(Action::Query(String::new())));
+    let all = crate::app::tests::KeyPress::character("a")
+        .modifiers(keyboard::Modifiers::COMMAND)
+        .event();
+    assert!(app.resume_key_event(&all).is_none());
     assert!(app.resume_key_event(&delete).is_none(), "the last letter's");
     choose(&mut app, started.card);
     app.resume_ui.loading = true;
@@ -5660,6 +5665,50 @@ fn a_file_a_device_never_received_is_found_with_its_closed_chat() {
         let _ = app.update_resume(Action::Query("first.txt".into()));
         assert_eq!(app.resume_ui.visible.len(), 1);
     }
+}
+
+/// What was thrown away is not brought back by opening the chat: neither
+/// into a new chat, where the folder is gone, nor onto the clipboard, where
+/// another window has the chat.
+#[test]
+fn an_unsent_message_thrown_away_is_not_used_by_opening_its_chat() {
+    let root = tempfile::tempdir().unwrap();
+    let gone = root.path().join("gone");
+    let here = root.path().join("here");
+    std::fs::create_dir(&here).unwrap();
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let closed = saved(&gone);
+    closed_with(&mut app, &closed, "Text from the removed folder");
+    app.active_workspace = Some(here.clone());
+    list_kept(&mut app);
+    assert!(app.offers_unsent_work(&closed));
+    drop(app.update_resume(Action::Discard(closed.card)));
+    assert!(!app.offers_unsent_work(&closed));
+    drop(app.update_resume(Action::UndoDiscard));
+    assert!(app.offers_unsent_work(&closed));
+    drop(app.update_resume(Action::Discard(closed.card)));
+    drop(app.update_resume(Action::Resume(closed.card)));
+    assert!(app.workspace.order().all(|card| {
+        app.chat_composer_text(card)
+            .is_none_or(|text| !text.contains("removed folder"))
+    }));
+
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let earlier = saved(&here);
+    closed_with(&mut app, &earlier, "Then the shed");
+    let there = SavedConversation {
+        card: CardId::new(),
+        open: true,
+        ..earlier.clone()
+    };
+    app.resume_ui.open = true;
+    let generation = app.resume_ui.generation;
+    list(&mut app, generation, vec![there.clone()]);
+    assert_eq!(row_label(&app, there.card), Some("Unsent message"));
+    drop(app.update_resume(Action::Discard(there.card)));
+    assert!(app.copy_unsent_words(&there).is_none());
+    drop(app.update_resume(Action::Close));
+    assert!(app.durable.kept_chat_drafts.is_empty());
 }
 
 /// This window can't go to a chat another one has open, but it has the words
