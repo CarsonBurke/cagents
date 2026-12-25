@@ -184,6 +184,7 @@ mod continue_on;
 mod cut_off;
 mod disclosure;
 mod edits;
+mod ending;
 mod failed_reply;
 mod failure;
 mod field_menu;
@@ -251,6 +252,7 @@ mod side_question;
 mod status;
 mod step;
 mod stopped;
+use stopped::{MissingCliAction, ProviderNote, install_provider_label};
 mod subagent_transcript;
 mod text_copy;
 mod thumbnails;
@@ -4510,6 +4512,12 @@ pub(super) struct Runtime {
     /// How the chat was cut off, by the daemon's word when the pane was last
     /// drawn, until it goes on or the person says it is done.
     cut_off: std::cell::RefCell<Option<cut_off::CutOff>>,
+    /// What is said of how the chat stopped, since the pane came in view.
+    ending: std::cell::RefCell<ending::Ending>,
+    /// Which ends of a turn no alert tells of, as it was last drawn.
+    unalerted: std::cell::Cell<ending::Unalerted>,
+    /// The chat's name while its pane is not the one in use, as last drawn.
+    called: std::cell::RefCell<Option<String>>,
     pub(super) limit_refresh_pending: bool,
     visible_limit_episode: Option<failure::LimitEpisode>,
     sign_in_check: Option<auth_recovery::Check>,
@@ -4906,6 +4914,10 @@ pub(super) struct Runtime {
     /// message is still its error, so a later failure that replaces it is
     /// never guided as a refusal.
     capacity_refusal: Option<String>,
+    /// The provider whose CLI wasn't found on the failed start that set
+    /// `error`, paired with that exact error message so any later failure
+    /// replaces it.
+    missing_cli_failure: Option<(Provider, String)>,
     /// The message of a first save storage refused for this pane's identity,
     /// kept as `capacity_refusal` is.
     identity_refusal: Option<String>,
@@ -4973,6 +4985,9 @@ pub(super) struct Runtime {
     kept_place: Option<kept_place::KeptPlace>,
     /// The message of their own the reader is on the way to.
     own_message: Option<own_messages::Going>,
+    /// What is said of the one they last came to, and how many they came to:
+    /// the same words twice are two messages.
+    own_message_said: (u64, Option<String>),
     /// The conversation's window was last told to stay with the reader
     /// rather than follow its newest items: by a seek, which holds it, and
     /// until a refresh, which follows them again.

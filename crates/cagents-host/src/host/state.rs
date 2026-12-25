@@ -2231,6 +2231,15 @@ impl HostState {
         })
     }
 
+    /// Whether this daemon has a record of the conversation's own process, not
+    /// only a page of its saved history, which a window can open once the
+    /// process is gone.
+    pub(super) fn hosts_chat(&self, id: TerminalId) -> bool {
+        self.chats
+            .get(&id)
+            .is_some_and(|record| !record.handle().is_read_only_history())
+    }
+
     /// Keep the Claude settings watcher aligned with whether `id` is a live
     /// attached Claude conversation.
     pub(super) fn sync_claude_settings_watch(&self, id: TerminalId) {

@@ -768,7 +768,7 @@ fn hints_extend_the_command_that_listed_the_board() {
     let board = board(vec![project("repo")], items);
     let named = Listing {
         program: "cagents --device fw16",
-        project: Some("'my repo'"),
+        project: Some("my repo"),
         column: Some(Column::InProgress),
         ..listing(DEFAULT_LIMIT, false)
     };
@@ -790,6 +790,186 @@ fn hints_extend_the_command_that_listed_the_board() {
         "`cagents --device fw16 work rm CARD --project 'my repo' --dry-run` \
                  shows what removing a landed worktree loses"
     ));
+}
+
+#[test]
+fn unplaced_board_hints_name_the_project_where_follow_ups_need_it() {
+    let landed_card = |project: &cagents::work::Project, branch: &str| {
+        let mut item = card(branch, Column::Landed);
+        item.project = project.repository.clone();
+        item.project_name = project.name.clone();
+        item.worktree = Some(Worktree {
+            path: project
+                .root
+                .as_deref()
+                .unwrap_or(project.repository.as_path())
+                .join(".worktrees")
+                .join(branch),
+            primary: false,
+            locked: false,
+            created_at_unix_ms: None,
+        });
+        item
+    };
+
+    // Outside a project with only one open project, `work show` works without
+    // `--project`, but `work rm --landed` refuses to run unscoped.
+    let spaced = project("my repo");
+    let one_project = board(
+        vec![spaced.clone()],
+        vec![
+            landed_card(&spaced, "done-1"),
+            landed_card(&spaced, "done-2"),
+        ],
+    );
+    let human = board_human(&one_project, &listing(DEFAULT_LIMIT, false), NOW);
+    assert!(
+        human.ends_with(
+            "hint: `cagents work show CARD` shows one and who worked on it; \
+                 `cagents work rm --landed --project 'my repo' --dry-run` \
+                 shows which landed worktrees can all go"
+        ),
+        "{human}"
+    );
+
+    // With `--all`, both `work show` and `work rm --landed` carry `--project`.
+    let all = Listing {
+        all: true,
+        ..listing(DEFAULT_LIMIT, false)
+    };
+    let human = board_human(&one_project, &all, NOW);
+    assert!(
+        human.ends_with(
+            "hint: `cagents work show CARD --project 'my repo'` shows one and who worked on it; \
+                 `cagents work rm --landed --project 'my repo' --dry-run` \
+                 shows which landed worktrees can all go"
+        ),
+        "{human}"
+    );
+
+    // Outside a project with multiple open projects where only one has cards,
+    // `show`, `rm CARD`, and `rm --landed` all name that project.
+    let repo = project("repo");
+    let other = project("other");
+    let one_landed = board(
+        vec![repo.clone(), other.clone()],
+        vec![landed_card(&repo, "done-1")],
+    );
+    let human = board_human(&one_landed, &listing(DEFAULT_LIMIT, false), NOW);
+    assert!(
+        human.ends_with(
+            "hint: `cagents work show CARD --project repo` shows one and who worked on it; \
+                 `cagents work rm CARD --project repo --dry-run` \
+                 shows what removing a landed worktree loses"
+        ),
+        "{human}"
+    );
+
+    let several_landed = board(
+        vec![repo.clone(), other],
+        vec![landed_card(&repo, "done-1"), landed_card(&repo, "done-2")],
+    );
+    let human = board_human(&several_landed, &listing(DEFAULT_LIMIT, false), NOW);
+    assert!(
+        human.ends_with(
+            "hint: `cagents work show CARD --project repo` shows one and who worked on it; \
+                 `cagents work rm --landed --project repo --dry-run` \
+                 shows which landed worktrees can all go"
+        ),
+        "{human}"
+    );
+
+    // When two open projects share a name, disambiguate with the checkout path,
+    // falling back to the repository path when there is no checkout root.
+    let mut first = project("repo");
+    first.repository = "/a/repo/.git".into();
+    first.root = Some("/a/repo".into());
+    let mut second = project("Repo");
+    second.repository = "/b/repo/.git".into();
+    second.root = Some("/b/repo".into());
+    let duplicate_names = board(
+        vec![first.clone(), second.clone()],
+        vec![landed_card(&first, "done-1"), landed_card(&first, "done-2")],
+    );
+    let human = board_human(&duplicate_names, &listing(DEFAULT_LIMIT, false), NOW);
+    assert!(
+        human.ends_with(
+            "hint: `cagents work show CARD --project /a/repo` shows one and who worked on it; \
+                 `cagents work rm --landed --project /a/repo --dry-run` \
+                 shows which landed worktrees can all go"
+        ),
+        "{human}"
+    );
+
+    let mut bare_first = first;
+    bare_first.root = None;
+    let duplicate_bare = board(
+        vec![bare_first.clone(), second],
+        vec![
+            landed_card(&bare_first, "done-1"),
+            landed_card(&bare_first, "done-2"),
+        ],
+    );
+    let human = board_human(&duplicate_bare, &listing(DEFAULT_LIMIT, false), NOW);
+    assert!(
+        human.ends_with(
+            "hint: `cagents work show CARD --project /a/repo/.git` shows one and who worked on it; \
+                 `cagents work rm --landed --project /a/repo/.git --dry-run` \
+                 shows which landed worktrees can all go"
+        ),
+        "{human}"
+    );
+
+    // Project names starting with `-` use `=` so clap does not read a flag,
+    // including when shell-quoted for spaces or carried from `--project`.
+    for (name, expected_flag) in [
+        ("-repo", "--project=-repo"),
+        ("-my repo", "--project='-my repo'"),
+    ] {
+        let dashed = project(name);
+        let dashed_board = board(
+            vec![dashed.clone()],
+            vec![
+                landed_card(&dashed, "done-1"),
+                landed_card(&dashed, "done-2"),
+            ],
+        );
+        let human = board_human(&dashed_board, &listing(DEFAULT_LIMIT, false), NOW);
+        assert!(
+            human.ends_with(&format!(
+                "hint: `cagents work show CARD` shows one and who worked on it; \
+                     `cagents work rm --landed {expected_flag} --dry-run` \
+                     shows which landed worktrees can all go"
+            )),
+            "{human}"
+        );
+
+        let mut paged_items: Vec<Item> = (0..12)
+            .map(|index| {
+                let mut item = card(&format!("work-{index}"), Column::InProgress);
+                item.project = dashed.repository.clone();
+                item.project_name = dashed.name.clone();
+                item
+            })
+            .collect();
+        paged_items.push(landed_card(&dashed, "done-1"));
+        paged_items.push(landed_card(&dashed, "done-2"));
+        let paged_board = board(vec![dashed], paged_items);
+        let explicit = Listing {
+            project: Some(name),
+            ..listing(DEFAULT_LIMIT, false)
+        };
+        let human = board_human(&paged_board, &explicit, NOW);
+        assert!(
+            human.ends_with(&format!(
+                "hint: `cagents work {expected_flag} --column in-progress --limit 0` lists the rest; \
+                     `cagents work show CARD {expected_flag}` shows one and who worked on it; \
+                     `cagents work rm --landed {expected_flag} --dry-run` \
+                     shows which landed worktrees can all go"
+            )),
+            "{human}"
+        );
+    }
 }
 
 /// The current directory is placed as the daemon places a session's: a

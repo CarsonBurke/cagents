@@ -291,15 +291,13 @@ fn background_tasks_clear(outdated: bool, background_tasks: Option<usize>) -> bo
 
 /// A chat whose provider [`make_room`] may stop: a retained Claude actor,
 /// which resumes in place, that has finished a turn and has nothing under
-/// way, which no window shows (or an idle outdated-version actor with a
-/// confirmed resumable conversation), and which no transition holds.
+/// way, which no window shows, and which no transition holds. One from another
+/// version is no sooner chosen: after an update every helper is.
 struct Spare {
     id: TerminalId,
     handle: Handle,
-    /// Hosted by an outdated helper version that should rotate off first.
+    /// Hosted by a helper from another version, which exits with its provider.
     outdated: bool,
-    /// Shown in a window right now.
-    visible: bool,
     /// A window keeps it in a background tab.
     open: bool,
     finished_at: u64,
@@ -310,11 +308,10 @@ struct Spare {
 fn spare(state: &HostState, id: TerminalId, record: &Record) -> Option<Spare> {
     let handle = &record.handle();
     let outdated = is_outdated_actor(record);
-    let visible = record.any_visible();
     if !handle.native_continuity().is_retained_actor()
         || handle.actor_identity().is_none()
         || !can_stop(state, id, record)
-        || (!outdated && visible)
+        || record.any_visible()
         || (outdated && (handle.confirmed_session_id().is_none() || handle.failure().is_some()))
     {
         return None;
@@ -328,7 +325,6 @@ fn spare(state: &HostState, id: TerminalId, record: &Record) -> Option<Spare> {
         id,
         handle: handle.clone(),
         outdated,
-        visible,
         open: record.has_subscribers(),
         finished_at,
         agent: None,
@@ -459,14 +455,7 @@ fn make_room(host: &SharedHost) -> bool {
             Err(()) => false,
         });
     }
-    spares.sort_by_key(|spare| {
-        (
-            !spare.outdated,
-            spare.visible,
-            spare.open,
-            spare.finished_at,
-        )
-    });
+    spares.sort_by_key(|spare| (spare.open, spare.finished_at));
     spares.into_iter().any(|spare| stop_spare(host, spare))
 }
 
@@ -1226,6 +1215,24 @@ fn load_history_for_start(session: &Session) -> Result<LoadedHistory, chat::prot
     load_history_adapter(chat::protocol::create_history_for_start(&session.launch)?)
 }
 
+/// Opens a saved conversation to read. A long Claude one opens from its end,
+/// and is read whole once an earlier page is asked for.
+fn load_saved_page(session: &Session) -> Result<LoadedHistory, chat::protocol::SetupError> {
+    require_history_owner_stopped(session)?;
+    if session.launch.provider == Provider::Claude {
+        let length = chat::protocol::claude_transcript_length(&session.launch);
+        for bytes in chat::protocol::claude_history_endings(length) {
+            match chat::protocol::create_claude_history_page(&session.launch, bytes)
+                .and_then(load_history_adapter)
+            {
+                Ok(page) => return Ok(page),
+                Err(error) => tracing::debug!(bytes, %error, "Reading more of a transcript"),
+            }
+        }
+    }
+    load_history_adapter(chat::protocol::create_history_for_start(&session.launch)?)
+}
+
 fn load_automation_history(
     registry: &super::super::agent_execution::SharedRegistry,
     session: &Session,
@@ -1442,7 +1449,7 @@ fn install_saved_history(
         load_automation_history(registry, source)
     } else {
         require_unmanaged_for_start(host, session.id).map_err(setup_error)?;
-        load_history_for_start(&session)
+        load_saved_page(&session)
     }
     .map_err(setup_error)?;
     spec.messages = crate::host::agent_execution::mailbox::recognizer(host, session.id);

@@ -23,12 +23,11 @@ pub(super) fn handles(command: &mut TopCommand) -> &mut [String] {
         TopCommand::Resume(arguments) => &mut arguments.sessions,
         TopCommand::Agent { command } => match command {
             AgentCommand::Send { agent, .. }
-            | AgentCommand::Status { agent, .. }
             | AgentCommand::Answer { agent, .. }
             | AgentCommand::Interrupt { agent, .. }
             | AgentCommand::Set { agent, .. } => from_mut(agent),
             AgentCommand::Requests { agent, .. } => agent.as_mut_slice(),
-            AgentCommand::Close { agents, .. } => agents,
+            AgentCommand::Status { agents, .. } | AgentCommand::Close { agents, .. } => agents,
             AgentCommand::Wait { handles, .. } => handles,
             _ => &mut [],
         },

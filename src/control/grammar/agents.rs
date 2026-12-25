@@ -122,11 +122,11 @@ pub enum AgentCommand {
         #[command(flatten)]
         show: ShowArgs,
     },
-    /// Read an agent and its latest run.
+    /// Read agents, each with its latest run.
     #[command(after_help = ANY_AGENT)]
     Status {
-        #[arg(help = ANY_HANDLE)]
-        agent: String,
+        #[arg(help = ANY_HANDLE, value_name = "AGENT", required = true)]
+        agents: Vec<String>,
         #[command(flatten)]
         show: ShowArgs,
     },
@@ -225,7 +225,7 @@ pub enum AgentCommand {
         )]
         #[arg(value_name = "AGENT")]
         agents: Vec<String>,
-        /// Close your open agents whose interrupted runs still hold a slot.
+        /// Close your open agents whose interrupted runs nobody has continued.
         #[arg(long)]
         interrupted: bool,
     },

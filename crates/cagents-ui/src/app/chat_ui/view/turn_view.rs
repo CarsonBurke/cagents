@@ -1474,14 +1474,18 @@ impl Runtime {
     /// it is tried. That follows Accounts, so it has nothing to dismiss.
     pub(in crate::app::chat_ui) fn composer_note_view(
         &self,
-        provider_note: Option<String>,
+        provider_note: Option<ProviderNote>,
         can_copy_draft: bool,
     ) -> Option<Element<'_, Message>> {
         let mut lines = self.composer_note_lines();
-        let (mut note, dismiss): (Cow<'_, str>, _) = match lines.next() {
-            Some(note) => (note.into(), true),
-            None => (provider_note?.into(), false),
-        };
+        let (mut note, dismiss, provider_action): (Cow<'_, str>, bool, Option<MissingCliAction>) =
+            match lines.next() {
+                Some(note) => (note.into(), true, None),
+                None => {
+                    let provider_note = provider_note?;
+                    (provider_note.text.into(), false, Some(provider_note.action))
+                }
+            };
         let copy_draft = if note != ANTIGRAVITY_NEW_CHAT_NOTE {
             None
         } else if can_copy_draft {
@@ -1514,6 +1518,7 @@ impl Runtime {
             ]
             .into_iter()
             .chain(self.replacement_control())
+            .chain(provider_action.and_then(|kind| self.missing_provider_note_control(kind)))
             .chain(dismiss.then(|| {
                 small_icon(
                     Icon::Close,
@@ -1541,6 +1546,44 @@ impl Runtime {
                 ))
                 .into(),
         )
+    }
+
+    /// Action shown on a draft's missing-CLI composer note so the reader can
+    /// install the selected agent or open Accounts directly from the note.
+    fn missing_provider_note_control(
+        &self,
+        kind: MissingCliAction,
+    ) -> Option<Element<'_, Message>> {
+        let provider = self.session.launch.provider;
+        let id = card_control_id(self.target.card, "chat-missing-cli-action");
+        match kind {
+            MissingCliAction::Install { installing } => {
+                let button =
+                    crate::ui_controls::button::secondary(install_provider_label(provider))
+                        .compact()
+                        .instead("Installing…", installing)
+                        .id(id)
+                        .on_press(Message::AccountUi(crate::app::account_ui::Action::Install(
+                            provider,
+                        )));
+                Some(if installing {
+                    crate::interaction::tooltip(button, "Show its tab")
+                } else {
+                    crate::interaction::tooltip(
+                        button,
+                        format!("Runs {}", crate::account::install::command(provider)),
+                    )
+                })
+            }
+            MissingCliAction::OpenAccounts => Some(
+                crate::ui_controls::button::secondary("Open Accounts")
+                    .compact()
+                    .id(id)
+                    .on_press(Message::AccountUi(crate::app::account_ui::Action::OpenPane))
+                    .into(),
+            ),
+            MissingCliAction::Installed => None,
+        }
     }
 
     /// What lets the person settle what the note shown says stands in for

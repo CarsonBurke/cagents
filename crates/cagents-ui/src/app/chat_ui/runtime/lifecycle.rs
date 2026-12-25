@@ -159,15 +159,17 @@ impl Runtime {
     }
 
     /// Where the reader sees all there is of that transcript, what comes next
-    /// comes in their sight.
+    /// comes in their sight. How its turns end is said behind a subagent's
+    /// transcript too.
     pub(super) fn look_back(&self) {
         if self.is_visible()
-            && self.selected_subagent.is_none()
-            && self.kept_place.is_none()
             && self.reader().is_some_and(|handle| !handle.is_behind())
             && self.shows_publication()
         {
-            self.scroll_memory.look_away(None);
+            self.ending.borrow_mut().catch_up();
+            if self.selected_subagent.is_none() && self.kept_place.is_none() {
+                self.scroll_memory.look_away(None);
+            }
         }
     }
 
@@ -180,8 +182,14 @@ impl Runtime {
             self.find_navigation.cancel_all();
             self.preparation.clear_local();
             self.forget_local_presentations();
+            // Whoever comes back is told of nothing that is there already.
+            *self.ending.get_mut() = Default::default();
+            self.own_message_said.1 = None;
         }
         let changed = self.visible.swap(visible, Ordering::Relaxed) != visible;
+        if changed && visible {
+            self.forget_heard_limit();
+        }
         if !visible {
             self.drop_kept_place();
         }

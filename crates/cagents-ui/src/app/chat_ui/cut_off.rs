@@ -3,8 +3,10 @@
 //! The sidebar marks such a chat, and here the reader learns why: a command
 //! left running in the background says nothing in the transcript when it is
 //! lost, and the agent is never told of its end. Nothing is asked of the agent
-//! by itself.
+//! by itself, except of one whose run the daemon has go on, which says so here
+//! for as long as it waits, with the way to have it stay stopped.
 use super::*;
+use crate::terminal_ipc::named::LimitWaitChange;
 use chat::unfinished::{CRASHED, CUT_OFF, Fact};
 
 /// How a chat stopped, as the daemon says.
@@ -15,6 +17,8 @@ pub(super) struct CutOff {
     commands: Option<String>,
     /// When the computer started, if that was since.
     restarted_at: Option<u64>,
+    /// The daemon has it go on by itself.
+    waits: bool,
 }
 
 impl CutOff {
@@ -29,6 +33,7 @@ impl CutOff {
             crashed,
             commands: fact.detail.clone(),
             restarted_at: fact.restarted_at_ms,
+            waits: false,
         })
     }
 
@@ -65,18 +70,29 @@ impl CutOff {
 
 impl Runtime {
     /// Takes what the daemon says this chat, or an earlier session of its
-    /// conversation, left unfinished.
-    pub(super) fn left_unfinished(&self, fact: Option<&Fact>) {
-        let cut_off = fact.and_then(CutOff::of);
+    /// conversation, left unfinished, and how it was cut off where it `waits`
+    /// to go on by itself.
+    pub(super) fn left_unfinished(&self, fact: Option<&Fact>, waits: Option<&Fact>) {
+        let cut_off = match waits.and_then(CutOff::of) {
+            Some(cut_off) => Some(CutOff {
+                waits: true,
+                ..cut_off
+            }),
+            None => fact.and_then(CutOff::of),
+        };
         if *self.cut_off.borrow() != cut_off {
             self.cut_off.replace(cut_off);
         }
     }
 
     /// How the chat was cut off, where nothing else in the pane says how its
-    /// last turn ended or stands between it and a message.
+    /// last turn ended or stands between it and a message. One that waits to go
+    /// on by itself says so in place of what else there is to say of that turn.
     pub(super) fn cut_off(&self) -> Option<CutOff> {
         let cut_off = self.cut_off.borrow().clone()?;
+        if cut_off.waits {
+            return self.cut_off_waits().then_some(cut_off);
+        }
         (!self.is_draft()
             && self.selected_subagent.is_none()
             && self.settled()
@@ -98,12 +114,25 @@ impl Runtime {
         .then_some(cut_off)
     }
 
+    /// Whether the chat shown was cut off and goes on by itself, which it has
+    /// yet to do.
+    pub(super) fn cut_off_waits(&self) -> bool {
+        self.cut_off
+            .borrow()
+            .as_ref()
+            .is_some_and(|cut_off| cut_off.waits)
+            && !self.is_draft()
+            && self.selected_subagent.is_none()
+            && !self.snapshot.busy
+    }
+
     /// The request that has the agent look before it goes on, while there is
     /// no draft it would set aside.
     pub(super) fn cut_off_request(&self) -> Option<String> {
         self.composer_is_untouched()
             .then(|| self.cut_off())
             .flatten()
+            .filter(|cut_off| !cut_off.waits)
             .map(|cut_off| cut_off.request())
     }
 
@@ -112,20 +141,25 @@ impl Runtime {
     pub(super) fn cut_off_request_beside_draft(&self) -> Option<String> {
         let request = (!self.composer_is_untouched())
             .then(|| self.cut_off())
-            .flatten()?
+            .flatten()
+            .filter(|cut_off| !cut_off.waits)?
             .request();
         (!self.unsent_text().contains(&request)).then_some(request)
+    }
+
+    pub(super) fn cut_off_heading(&self, cut_off: &CutOff) -> String {
+        let provider = self.session.launch.provider.label();
+        if cut_off.crashed {
+            format!("{provider} stopped unexpectedly")
+        } else {
+            format!("{provider} was cut off")
+        }
     }
 
     pub(super) fn cut_off_card(&self) -> Option<Element<'static, Message>> {
         let cut_off = self.cut_off()?;
         let untouched = self.composer_is_untouched();
-        let provider = self.session.launch.provider.label();
-        let heading = if cut_off.crashed {
-            format!("{provider} stopped unexpectedly")
-        } else {
-            format!("{provider} was cut off")
-        };
+        let heading = self.cut_off_heading(&cut_off);
         let mut text: Vec<String> = Vec::new();
         let restarted = cut_off.restarted();
         text.extend(
@@ -138,11 +172,24 @@ impl Runtime {
         // The provider runs such a chat again by itself, press or none.
         let again = self.runs_again();
         text.extend(again.as_ref().map(|again| format!("This chat {again}.")));
-        if !untouched {
+        if cut_off.waits {
+            text.push("It continues by itself.".into());
+            text.extend(self.limit_wait.refused().map(str::to_owned));
+        } else if !untouched {
             text.push("Send what you've written to continue.".into());
         }
         let mut controls: Vec<Element<'static, Message>> = Vec::new();
-        if untouched {
+        if cut_off.waits {
+            controls.push(
+                crate::ui_controls::button::secondary("Don’t continue")
+                    .description("Leave this chat stopped")
+                    .id(card_control_id(self.target.card, "cut-off-stop"))
+                    .on_press_maybe((!self.limit_wait.is_changing()).then(|| {
+                        action(Action::ChangeLimitWait(self.target, LimitWaitChange::Stop))
+                    }))
+                    .into(),
+            );
+        } else if untouched {
             controls.push(
                 crate::ui_controls::button::primary(view::CHECK_AND_CONTINUE_LABEL)
                     .description("Ask the agent to check its work, then carry on")

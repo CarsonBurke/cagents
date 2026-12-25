@@ -2043,60 +2043,7 @@ pub(super) fn execute_with_context(
             }
             Ok(output)
         }
-        AgentCommand::Status { agent, show } => {
-            let agent = match session.any_agent(&agent)? {
-                Named::Agent(agent) => agent,
-                Named::Chat(member) => return chat_status(&mut session, &member),
-            };
-            let reply = session.call(Operation::Status(agent))?;
-            let mut status = status_reply(reply)?;
-            status.observe_turn(
-                session
-                    .summaries()?
-                    .iter()
-                    .find(|summary| summary.agent.id == agent && summary.run == status.run.id),
-            );
-            let handles = session.handles_about(status.agent.id, Some(status.run.id));
-            let members = session.members(&[status.agent.id]);
-            let member = member_of(&members, status.agent.id);
-            let now = super::sessions::now_ms();
-            let mut human = with_standing(status.lines(false, show, handles, true), member, now);
-            let mut data = status.data();
-            data["timed_out"] = json!(false);
-            standing_json(&mut data, member, now);
-            if status.run.state.is_terminal() {
-                match session.stopped() {
-                    Some(stopped) => {
-                        if let Some(lost) =
-                            stopped.iter().find(|lost| lost.agent == status.agent.id)
-                        {
-                            let own = session
-                                .summaries()?
-                                .iter()
-                                .any(|summary| summary.agent.id == status.agent.id);
-                            let open = member.is_some_and(|member| !member.exited);
-                            let mut line = format!("Stopped: {}", super::format::plain(&lost.why));
-                            if let Some(command) =
-                                go_on(&status.agent, own, open, &super::format::program())
-                            {
-                                line.push_str(&format!("\nGo on with `{command}`"));
-                            }
-                            human = with_second_line(&human, &line);
-                            data["stopped"] = json!(lost.why);
-                        }
-                    }
-                    None => {
-                        human = with_second_line(&human, STOPPED_UNKNOWN);
-                        data["stopped_unknown"] = json!(true);
-                    }
-                }
-            }
-            Ok(CommandOutput {
-                command: "agent.status",
-                data,
-                human,
-            })
-        }
+        AgentCommand::Status { agents, show } => statuses(&mut session, &agents, show),
         AgentCommand::List { fields } => {
             let summaries = session.summaries()?.to_vec();
             // Names make the listing readable; without them the text names
@@ -2401,6 +2348,99 @@ pub(super) fn execute_with_context(
         } => close_interrupted(&mut session),
         AgentCommand::Close { agents, .. } => close(&mut session, &agents),
     }
+}
+
+/// The status of each of the named agents, once each, in the order given.
+fn statuses(
+    session: &mut Session,
+    handles: &[String],
+    show: ShowArgs,
+) -> Result<CommandOutput, AppError> {
+    let mut named: Vec<Named> = Vec::with_capacity(handles.len());
+    let mut members = None;
+    for handle in handles {
+        let found = session.any_agent_among(handle, &mut members)?;
+        if !named.iter().any(|known| known.id() == found.id()) {
+            named.push(found);
+        }
+    }
+    let mut stopped = None;
+    let mut read = named
+        .into_iter()
+        .map(|named| status(session, named, show, &mut stopped))
+        .collect::<Result<Vec<_>, _>>()?;
+    if handles.len() == 1 {
+        return Ok(read.pop().expect("the one agent has a status"));
+    }
+    let (human, data): (Vec<_>, Vec<_>) = read
+        .into_iter()
+        .map(|output| (output.human, output.data))
+        .unzip();
+    Ok(CommandOutput {
+        command: "agent.status",
+        human: human.join("\n\n"),
+        data: json!({ "agents": data }),
+    })
+}
+
+/// An agent and its latest run. `stopped` keeps what the daemon says it
+/// stopped, asked for once.
+fn status(
+    session: &mut Session,
+    named: Named,
+    show: ShowArgs,
+    stopped: &mut Option<Option<Vec<AgentLost>>>,
+) -> Result<CommandOutput, AppError> {
+    let agent = match named {
+        Named::Agent(agent) => agent,
+        Named::Chat(member) => return chat_status(session, &member),
+    };
+    let reply = session.call(Operation::Status(agent))?;
+    let mut status = status_reply(reply)?;
+    status.observe_turn(
+        session
+            .summaries()?
+            .iter()
+            .find(|summary| summary.agent.id == agent && summary.run == status.run.id),
+    );
+    let handles = session.handles_about(status.agent.id, Some(status.run.id));
+    let members = session.members(&[status.agent.id]);
+    let member = member_of(&members, status.agent.id);
+    let now = super::sessions::now_ms();
+    let mut human = with_standing(status.lines(false, show, handles, true), member, now);
+    let mut data = status.data();
+    data["timed_out"] = json!(false);
+    standing_json(&mut data, member, now);
+    if status.run.state.is_terminal() {
+        match stopped.get_or_insert_with(|| session.stopped()) {
+            Some(stopped) => {
+                if let Some(lost) = stopped.iter().find(|lost| lost.agent == status.agent.id) {
+                    let own = session
+                        .summaries()?
+                        .iter()
+                        .any(|summary| summary.agent.id == status.agent.id);
+                    let open = member.is_some_and(|member| !member.exited);
+                    let mut line = format!("Stopped: {}", super::format::plain(&lost.why));
+                    if let Some(command) =
+                        go_on(&status.agent, own, open, &super::format::program())
+                    {
+                        line.push_str(&format!("\nGo on with `{command}`"));
+                    }
+                    human = with_second_line(&human, &line);
+                    data["stopped"] = json!(lost.why);
+                }
+            }
+            None => {
+                human = with_second_line(&human, STOPPED_UNKNOWN);
+                data["stopped_unknown"] = json!(true);
+            }
+        }
+    }
+    Ok(CommandOutput {
+        command: "agent.status",
+        data,
+        human,
+    })
 }
 
 /// The status of a conversation no agent record is of, which has no runs: its
@@ -2903,8 +2943,9 @@ fn waits_for_slot(start: &cagents::agent_execution::Start, run: &Run) -> bool {
         && run.result.diagnostic.as_deref() == Some(WAITS_FOR_SLOT)
 }
 
-/// What shows and frees the slots a run waits for. An interrupted run
-/// keeps its slot until its owner says so, so waiting frees none of those.
+/// What shows and frees the slots a run waits for. An interrupted run whose
+/// process may still be running keeps its slot until its owner says so, so
+/// waiting frees none of those.
 fn slot_steps(program: &str, summaries: &[Summary]) -> Vec<(String, &'static str)> {
     let mut steps = vec![(
         format!("{program} agent list"),
@@ -2916,7 +2957,7 @@ fn slot_steps(program: &str, summaries: &[Summary]) -> Vec<(String, &'static str
     {
         steps.push((
             format!("{program} agent close --interrupted"),
-            "closes your interrupted agents, which keep their slots until then",
+            "closes your interrupted agents, which can keep slots until then",
         ));
     }
     steps

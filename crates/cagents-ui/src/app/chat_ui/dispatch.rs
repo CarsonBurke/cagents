@@ -2274,6 +2274,7 @@ impl Cagents {
                     runtime.keep_find_place();
                     runtime.close_find();
                 }
+                self.rest_after_answer_key(target.card);
                 return iced::widget::operation::focus(card_control_id(
                     target.card,
                     "chat-composer",
@@ -2411,7 +2412,7 @@ impl Cagents {
             Action::DictationCancelDownload => self.dictation_cancel_install(),
             Action::DictationInstall(model) => {
                 if let Err(message) = self.dictation_install(model) {
-                    self.chat_ui.dictation.problem = Some(message);
+                    self.chat_ui.dictation.attempted(model, Some(message));
                 }
             }
             Action::DictationRemove(model) => self.dictation_remove(model),
@@ -3732,6 +3733,13 @@ impl Cagents {
                     .find(|listed| listed.id == agent && !listed.closed)
                     .cloned()
                 else {
+                    let closed = self.closed_pane(CardId::from_uuid(agent.as_uuid()));
+                    if let Some(closed) = closed.cloned() {
+                        // Uncovered first: it takes the focus as it goes.
+                        let uncovered = self.close_pane_inspector_overlay(target.card);
+                        let opened = self.reopen_closed_chat(&closed, "");
+                        return Task::batch([uncovered, opened.unwrap_or_else(Task::none)]);
+                    }
                     self.status = Some(TransientNotice::warning(
                         Raised::Asked,
                         "This agent is closed or not open on this device.",
@@ -4167,6 +4175,7 @@ impl Cagents {
             Action::ChangeLimitWait(target, change) => {
                 return self.change_limit_wait(target, change);
             }
+            Action::LimitAnswerLate(target, awaited) => self.limit_answer_late(target, &awaited),
             Action::LimitWaitRead(target, asked, answer) => {
                 return self.limit_wait_read(target, &asked, answer);
             }
@@ -4296,6 +4305,10 @@ impl Cagents {
                 {
                     runtime.copy_feedback = None;
                 }
+            }
+            Action::JumpToLatest(target) => {
+                let latest = self.handle_chat_action(Action::Latest(target));
+                return Task::batch([latest, self.key_goes_to_composer(target.card)]);
             }
             Action::Latest(target) => {
                 let Some(runtime) = self.chat_runtime_mut(target) else {

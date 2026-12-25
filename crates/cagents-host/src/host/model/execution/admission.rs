@@ -9,9 +9,9 @@ use super::super::{
 };
 use super::{
     Registry, SCHEDULED, Settler, UNACKNOWLEDGED_INTERRUPTION, UNSENT, UNVERIFIED_BEHIND,
-    active_run, advance_agent_run_in, channel_open, decode, encode, is_live_agent, limits,
-    pin_agent_directory_in, read_agent, read_agent_run, require_checkout, require_placement,
-    run_is_unsent,
+    active_run, advance_agent_run_in, channel_open, decode, encode, interrupted_process_gone,
+    is_live_agent, limits, pin_agent_directory_in, read_agent, read_agent_run, require_checkout,
+    require_placement, run_is_unsent,
     sandbox::{self, Led},
     saved_conversation,
 };
@@ -407,12 +407,17 @@ impl Registry {
         };
         // Last, so that the limit is reported only for a request that would be
         // accepted once a slot frees; the transaction's owner drops what the
-        // request created so far. A continuation takes the slot already held
-        // by the interrupted run, and a queued run adds no slot. One queued
-        // behind a run that waits for a slot takes the agent's slot with it.
+        // request created so far. A continuation takes the slot the
+        // interrupted run still holds, if it does, and a queued run adds no
+        // slot. One queued behind a run that waits for a slot takes the
+        // agent's slot with it.
+        let transfers_slot = match acknowledge_interrupted {
+            Some(interrupted) => !interrupted_process_gone(tx, agent.id, interrupted)?,
+            None => false,
+        };
         let waits_for_slot = match ahead {
             Some(head) => run_waits_for_slot(tx, head)?,
-            None if acknowledge_interrupted.is_some() => false,
+            None if transfers_slot => false,
             None => match concurrency_refusal(tx, origin, slots)? {
                 None => false,
                 Some(_)
@@ -807,8 +812,8 @@ pub(super) fn run_waits_for_slot(db: &Connection, run: RunId) -> Result<bool, St
 /// the caller's own runs among those that hold them and counting the rest:
 /// another caller's agents are not this caller's to wait on or close. A run
 /// holds one while it is its agent's head and unfinished, or while its
-/// interruption is unacknowledged and its agent is open. Runs queued behind a
-/// head wait for it and hold nothing. Neither does a head that waits for a
+/// interruption is unacknowledged, its agent is open, and its process may
+/// still run. Runs queued behind a head wait for it and hold nothing. Neither does a head that waits for a
 /// slot, nor an automation's run that waits for its account, which may take
 /// days.
 fn concurrency_refusal(
@@ -853,17 +858,29 @@ fn concurrency_refusal(
         .map_err(|error| error.to_string())?
         .collect::<rusqlite::Result<Vec<_>>>()
         .map_err(|error| error.to_string())?;
-    let running = rows.len();
-    if running < slots {
+    if rows.len() < slots {
         return Ok(None);
     }
+    let mut running = 0;
     let mut holders = Vec::new();
-    for (agent, run, state, _) in rows.into_iter().filter(|(.., mine)| *mine) {
-        holders.push(Holder {
+    for (agent, run, state, mine) in rows {
+        let holder = Holder {
             agent: agent.parse().map_err(|_| "corrupt agent ID".to_owned())?,
             run: run.parse().map_err(|_| "corrupt run ID".to_owned())?,
             state: State::from_key(&state).ok_or_else(|| format!("corrupt run state {state}"))?,
-        });
+        };
+        if holder.state == State::Interrupted
+            && interrupted_process_gone(db, holder.agent, holder.run)?
+        {
+            continue;
+        }
+        running += 1;
+        if mine {
+            holders.push(holder);
+        }
+    }
+    if running < slots {
+        return Ok(None);
     }
     let yours = holders.len();
     holders.truncate(concurrency::MAX_NAMED_HOLDERS);
