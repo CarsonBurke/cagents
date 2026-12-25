@@ -2227,7 +2227,7 @@ mod tests {
     fn chat_own_window_frames_match_the_recording() {
         use crate::chat::{
             find::Earlier,
-            own_window::{Ask, Reply, Scope},
+            own_window::{Ask, Held, Reply, Scope},
         };
         exchange_matches_its_recording(
             330,
@@ -2238,11 +2238,16 @@ mod tests {
                 before: Some("middle".into()),
                 after: Some(7),
                 more: true,
+                held: Some(Held {
+                    last: "last".into(),
+                    rows: 5,
+                }),
             }),
             &Reply {
                 scope: Scope::Own {
                     full: true,
                     earlier: Earlier::Loading,
+                    rows: 5,
                 },
                 // Whatever the protocol's own encoding of a transcript is, it
                 // is passed on as it came.

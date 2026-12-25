@@ -5348,6 +5348,7 @@ fn a_reader_between_the_shared_window_and_its_own_is_never_sent_a_change_to_the_
         before: None,
         after,
         more: false,
+        held: None,
     };
     let arrives = |n| {
         handle
@@ -5367,9 +5368,15 @@ fn a_reader_between_the_shared_window_and_its_own_is_never_sent_a_change_to_the_
         _ => panic!("a whole window"),
     };
     let last = |snapshot: &crate::chat::Snapshot| snapshot.items.last().unwrap().id.clone();
-    const OWN: Scope = Scope::Own {
-        full: false,
-        earlier: Earlier::None,
+    let own = |scope| {
+        matches!(
+            scope,
+            Scope::Own {
+                full: false,
+                earlier: Earlier::None,
+                ..
+            }
+        )
     };
 
     let (scope, response) = handle.own_window(&ask(None, 128)).unwrap();
@@ -5393,7 +5400,7 @@ fn a_reader_between_the_shared_window_and_its_own_is_never_sent_a_change_to_the_
 
     // More rows than the shared window holds come from one of its own.
     let (scope, response) = handle.own_window(&ask(Some(held.generation), 256)).unwrap();
-    assert_eq!(scope, OWN);
+    assert!(own(scope));
     assert_eq!(whole(response).items.len(), 256);
 
     // A desktop goes elsewhere, and is sent changes to what it shows.
@@ -5404,10 +5411,10 @@ fn a_reader_between_the_shared_window_and_its_own_is_never_sent_a_change_to_the_
     let (scope, response) = handle
         .own_window(&ask(Some(desktop.generation), 128))
         .unwrap();
-    assert_eq!(scope, OWN);
-    let own = whole(response);
-    assert_eq!(last(&own), "message-301");
-    assert_eq!(own.items.len(), store::WINDOW_ITEMS);
+    assert!(own(scope));
+    let mine = whole(response);
+    assert_eq!(last(&mine), "message-301");
+    assert_eq!(mine.items.len(), store::WINDOW_ITEMS);
     let Some(ServerResponse::ChatUpdate { update, .. }) =
         handle.presentation(chat, Some(desktop.generation))
     else {

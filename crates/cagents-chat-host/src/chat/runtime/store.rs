@@ -1,6 +1,7 @@
 //! Private, disk-backed transcript. Stable provider IDs and byte-addressed chunks
 //! keep both long conversations and a single enormous message pageable, and
 //! let one enormous tool result be shown as an excerpt and copied whole.
+mod edits;
 mod file_changes;
 mod find;
 #[cfg(test)]
@@ -316,8 +317,7 @@ pub(super) struct Window {
 #[derive(Clone, Copy)]
 struct Extent {
     rows: usize,
-    /// A row it goes on to past `rows`, while `most` allows.
-    from: Option<Cursor>,
+    /// The most a window of its kind can hold.
     most: usize,
     bytes: usize,
 }
@@ -325,24 +325,20 @@ impl Extent {
     /// What the window readers share holds.
     const SHARED: Self = Self {
         rows: WINDOW_ITEMS,
-        from: None,
         most: WINDOW_ITEMS,
         bytes: WINDOW_BYTES,
     };
-    /// Whether a window of `count` rows ends rather than take in `next`.
-    fn ends(&self, count: usize, next: Cursor) -> bool {
-        count >= self.most || (count >= self.rows && self.from.is_none_or(|from| next < from))
-    }
-    /// The most items it can take rows from, one more to tell whether
-    /// anything is left.
-    fn items(&self) -> i64 {
-        let rows = if self.from.is_some() {
-            self.most
-        } else {
-            self.rows
-        };
-        rows as i64 + 1
-    }
+}
+
+/// Where a window of one reader's own is read from.
+#[derive(Clone, Copy)]
+enum Place {
+    /// Back from the conversation's end.
+    Newest,
+    /// Back from right before a row.
+    Before(Cursor),
+    /// On from a row.
+    From(Cursor),
 }
 
 /// The most rows and bytes a window of one reader's own holds. A reply
@@ -476,6 +472,8 @@ pub struct Store {
     pub dirty: bool,
     /// Dirty identities are bounded even while the conversation is hidden.
     changed: Option<std::collections::HashSet<String>>,
+    /// What changed since a reader last read a window of its own.
+    edits: edits::Edits,
     /// What changed since the conversation's follower last read it.
     following: unread::Following,
     pub presented_generation: Option<u64>,
@@ -990,6 +988,7 @@ impl Store {
                 startup_receipt_retries: HashSet::new(),
                 dirty: true,
                 changed: Some(Default::default()),
+                edits: edits::Edits::new(),
                 following: Default::default(),
                 presented_generation: None,
                 presentation: None,
@@ -1602,6 +1601,7 @@ impl Store {
         self.opening_history_end = opening_history_end;
         self.provider_floor = provider_floor;
         self.window_rank = HistoryRank::default();
+        self.edits.all();
         self.provider_rank = HistoryRank::default();
         self.dirty = true;
         Ok(())
@@ -1854,6 +1854,7 @@ impl Store {
             Slide::Later { from } => Slide::Later { from: remap(from) },
         });
         self.window_rank = HistoryRank::default();
+        self.edits.all();
         self.provider_rank = HistoryRank::default();
         for (id, _) in rows {
             self.changed(id);
@@ -2285,6 +2286,9 @@ impl Store {
                 if has_earlier || !items.is_empty() {
                     self.set_file_history_incomplete(true)?;
                 }
+                if self.provider_earlier != has_earlier {
+                    self.edits.all();
+                }
                 self.provider_earlier |= has_earlier;
                 self.fill = Fill::Idle;
                 let mut seen = std::collections::BTreeSet::new();
@@ -2375,6 +2379,7 @@ impl Store {
                 if removed > 0 {
                     self.item_count -= removed as u64;
                     self.window_rank = HistoryRank::default();
+                    self.edits.all();
                     self.provider_rank = HistoryRank::default();
                 }
                 if copy_invalidated {
@@ -2412,12 +2417,14 @@ impl Store {
                 self.provider_floor = None;
                 self.item_count = 0;
                 self.window_rank = HistoryRank::default();
+                self.edits.all();
                 self.provider_rank = HistoryRank::default();
                 self.cached_earlier = false;
                 self.pending_earlier = None;
                 self.pending_pivot = None;
                 self.room = false;
                 self.fill = Fill::Idle;
+                self.own_short = false;
                 self.latest_boundary = None;
                 self.opening_history_end = None;
                 self.dirty = true;
@@ -3050,6 +3057,7 @@ impl Store {
     }
     fn changed(&mut self, id: &str) {
         self.following.changed(id);
+        self.edits.changed(id);
         if let Some(changed) = &mut self.changed {
             changed.insert(id.into());
             if changed.len() > WINDOW_ITEMS * 2 {
@@ -3073,15 +3081,17 @@ impl Store {
         &mut self,
         snapshot: &mut crate::chat::Snapshot,
     ) -> Result<(), String> {
-        self.apart(snapshot, None, Extent::SHARED).map(|_| ())
+        self.apart(snapshot, Place::Newest, Extent::SHARED)
+            .map(|_| ())
     }
     /// Fills `snapshot` with a window of one reader's own, which leaves the
     /// one readers share as [`Self::newest_into`] does. It ends with the
     /// conversation, or right before the row `ask.before` names, and holds
-    /// at least `ask.rows` rows and everything from `ask.from` on, as far as
-    /// it can. Returns whether it can hold no more, and what the provider
-    /// has before it when the cached history ran out first. Then
-    /// [`Store::fill`] asks for one more page.
+    /// at least `ask.rows` rows as far as it can. Everything from `ask.from`
+    /// on is in it, except the newest rows once they no longer fit. Returns
+    /// whether it can hold no more, and what the provider has before it when
+    /// the cached history ran out first. Then [`Store::fill`] asks for one
+    /// more page.
     pub(super) fn own_into(
         &mut self,
         snapshot: &mut crate::chat::Snapshot,
@@ -3094,30 +3104,65 @@ impl Store {
             Some(row) => self.place(row).map_err(String::from),
             None => Ok(None),
         };
-        let extent = Extent {
-            rows: (ask.rows as usize).clamp(1, OWN_WINDOW_ITEMS),
-            from: place(&ask.from)?,
+        let extent = |rows| Extent {
+            rows,
             most: OWN_WINDOW_ITEMS,
             bytes: OWN_WINDOW_BYTES,
         };
+        let rows = (ask.rows as usize).clamp(1, OWN_WINDOW_ITEMS);
         // A row that is gone leaves the reader the newest messages.
         let before = place(&ask.before)?;
-        let (full, all) = self.apart(snapshot, before, extent)?;
-        let short = !full && all && snapshot.items.len() < extent.rows;
+        if before.is_none()
+            && let Some(from) = place(&ask.from)?
+        {
+            let (full, _) = self.apart(snapshot, Place::From(from), extent(OWN_WINDOW_ITEMS))?;
+            if snapshot.has_later || snapshot.items.len() >= rows {
+                return Ok((full, Earlier::None));
+            }
+            // Read back from the end, a window of more rows than that has
+            // them all.
+        }
+        let place = before.map_or(Place::Newest, Place::Before);
+        let (full, all) = self.apart(snapshot, place, extent(rows))?;
+        let short = !full && all && snapshot.items.len() < rows;
         let earlier = if !short || !self.provider_earlier {
             Earlier::None
         } else if !live {
             Earlier::NeedsResume
-        } else if self.fill == Fill::Unanswered && !ask.more {
+        } else if matches!(self.fill, Fill::Unanswered | Fill::Ended) && !ask.more {
             Earlier::Failed
         } else {
-            if ask.more && matches!(self.fill, Fill::Unanswered | Fill::Ended) {
+            if matches!(self.fill, Fill::Unanswered | Fill::Ended) {
                 self.fill = Fill::Idle;
             }
             self.own_short = true;
             Earlier::Loading
         };
         Ok((full, earlier))
+    }
+    /// Which state of the rows a window of one reader's own shows now.
+    pub(super) fn own_rows(&self) -> u64 {
+        self.edits.revision()
+    }
+    /// Whether every row up to the latest one `held` names is as it was when
+    /// the reader was given them, with none before it added or gone.
+    pub(super) fn still_holds(
+        &mut self,
+        held: &crate::chat::own_window::Held,
+    ) -> Result<bool, String> {
+        self.flush_append()?;
+        let Some((last, _)) = self.place(&held.last)? else {
+            return Ok(false);
+        };
+        let Some(changed) = self.edits.since(held.rows) else {
+            return Ok(false);
+        };
+        for id in changed {
+            if self.ordinal(id)?.is_none_or(|at| at <= last) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
     /// Whether the window readers share is the one at the conversation's end,
     /// following it, so that a reader who wants the newest can have that.
@@ -3136,19 +3181,22 @@ impl Store {
             None => Ok(None),
         }
     }
-    /// Fills `snapshot` with a window that ends right before `before`, or
-    /// with the conversation, with the shared one set aside meanwhile.
-    /// Returns whether it can hold no more, and whether it starts where the
-    /// cached history does.
+    /// Fills `snapshot` with a window read from `place`, with the shared one
+    /// set aside meanwhile. Returns whether it can hold no more, and whether
+    /// it starts where the cached history does.
     fn apart(
         &mut self,
         snapshot: &mut crate::chat::Snapshot,
-        before: Option<Cursor>,
+        place: Place,
         extent: Extent,
     ) -> Result<(bool, bool), String> {
         self.flush_append()?;
         let shared = self.set_window_aside();
-        self.end = before;
+        match place {
+            Place::Newest => {}
+            Place::Before(row) => self.end = Some(row),
+            Place::From(row) => self.forward = Some(row),
+        }
         let read = self.window_within(&mut Vec::new(), extent).map(|window| {
             self.publish_copy_sources(snapshot);
             snapshot.items = window.items;
@@ -3253,7 +3301,8 @@ impl Store {
                         self.forward
                             .or(self.end)
                             .map_or(i64::MAX, |cursor| cursor.0),
-                        extent.items(),
+                        // One more tells whether anything is left.
+                        extent.rows as i64 + 1,
                     ],
                     |row| {
                         Ok((
@@ -3364,8 +3413,7 @@ impl Store {
                     0
                 };
                 let size = metadata.len() + shown + 128 + attached;
-                if !items.is_empty()
-                    && (bytes + size > extent.bytes || extent.ends(items.len(), (ordinal, part)))
+                if !items.is_empty() && (bytes + size > extent.bytes || items.len() >= extent.rows)
                 {
                     full = true;
                     heavy = bytes + size > extent.bytes;
@@ -3480,8 +3528,7 @@ impl Store {
                     }
                 }
                 let size = metadata.len() + shown + 128 + attached;
-                if !items.is_empty()
-                    && (bytes + size > extent.bytes || extent.ends(items.len(), (ordinal, part)))
+                if !items.is_empty() && (bytes + size > extent.bytes || items.len() >= extent.rows)
                 {
                     full = true;
                     heavy = bytes + size > extent.bytes;

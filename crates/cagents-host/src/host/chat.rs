@@ -3433,7 +3433,8 @@ pub(super) fn own_window(
 
 /// Reads a window of a chat that `client` has attached and shown, with
 /// `read`, which is given the generation a change may be based on. A chat
-/// between two processes has the one window its receipt keeps.
+/// between two processes has the one window its receipt keeps, as one that
+/// ended does.
 fn read_window(
     host: &SharedHost,
     client: ClientId,
@@ -3474,7 +3475,7 @@ fn read_window(
                         .is_none_or(|generation| generation < receipt.generation)
                         .then(|| receipt.snapshot()),
                 };
-                return Ok((chat::own_window::Scope::SharedOnly, response.into()));
+                return Ok((chat::own_window::Scope::Ended, response.into()));
             }
             let record = attached(&state, client, chat_id)?;
             if !record.stream().is_visible_to(client) {

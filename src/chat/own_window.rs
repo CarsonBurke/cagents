@@ -15,8 +15,8 @@ pub struct Ask {
     pub chat: TerminalId,
     /// The rows it wants at least, as far as one reply holds them.
     pub rows: u32,
-    /// The earliest row it holds. Rows that arrive after it do not push it
-    /// out before a reply is full.
+    /// The earliest row it holds. Rows that arrive later do not push it out:
+    /// a reply that can't hold them too leaves out the newest.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from: Option<String>,
     /// The row to end right before, for a reader who went back further than
@@ -31,13 +31,27 @@ pub struct Ask {
     /// Asks the provider once more for earlier messages it failed to give.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub more: bool,
+    /// The rows it holds of a window that ends before the newest ones, from
+    /// a reply to the same `rows`, `from` and `before`. While they are as
+    /// they were, the reply is [`Scope::Kept`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held: Option<Held>,
 }
 impl Ask {
     /// Whether the window that readers share answers this while it follows
     /// the newest messages.
     pub fn opening(&self) -> bool {
-        self.rows <= OPENING_ROWS && self.from.is_none() && self.before.is_none()
+        self.rows <= OPENING_ROWS && self.from.is_none() && self.before.is_none() && !self.more
     }
+}
+
+/// Rows a reader holds of a window of its own.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Held {
+    /// The latest of them.
+    pub last: String,
+    /// The [`Scope::Own`] `rows` they came with.
+    pub rows: u64,
 }
 
 /// Which window a reply shows.
@@ -46,7 +60,7 @@ pub enum Scope {
     /// The one readers share, which follows the newest messages now.
     Shared,
     /// The one readers share, wherever it is: the process that keeps this
-    /// conversation shows no other.
+    /// conversation predates any other.
     SharedOnly,
     /// The reader's own, always whole.
     Own {
@@ -55,7 +69,17 @@ pub enum Scope {
         /// What the provider has before it, when it holds everything the
         /// daemon has a copy of and that was less than was asked for.
         earlier: Earlier,
+        /// Which state of the conversation's rows it was read from.
+        rows: u64,
     },
+    /// The rows the reader holds stand. The reply has the conversation's
+    /// state without any.
+    Kept,
+    /// What the conversation left when the process that kept it ended,
+    /// whole unless `after` is what it left: its newest messages, or where
+    /// that process predates keeping those, the window its readers shared,
+    /// wherever that was.
+    Ended,
 }
 
 /// Answers an [`Ask`].

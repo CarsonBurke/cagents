@@ -1712,7 +1712,8 @@ impl LocalHandle {
     /// What `ask` wants to be shown. The shared window answers while it shows
     /// just that, with only what changed where it can. Any other window is
     /// built for this read and is whole, so what the reader holds of one is
-    /// never the base of a change to the other.
+    /// never the base of a change to the other. It is not built while the
+    /// rows the reader holds of it stand.
     pub(crate) fn own_window(
         &self,
         ask: &crate::chat::own_window::Ask,
@@ -1738,14 +1739,34 @@ impl LocalHandle {
             return Ok((Scope::Shared, response));
         }
         let mut snapshot = self.unwindowed(&mut store);
+        if let Some(held) = &ask.held
+            && store.still_holds(held)?
+        {
+            drop(store);
+            snapshot.items.clear();
+            snapshot.text_copy_sources.conversation.clear();
+            snapshot.sampled_at = observed_at();
+            return Ok((
+                Scope::Kept,
+                ServerResponse::ChatSnapshot {
+                    chat_id: ask.chat,
+                    snapshot: Some(snapshot),
+                },
+            ));
+        }
         let (full, earlier) = store.own_into(&mut snapshot, ask, self.live())?;
+        let rows = store.own_rows();
         drop(store);
         if earlier == Earlier::Loading {
             self.wake();
         }
         snapshot.sampled_at = observed_at();
         Ok((
-            Scope::Own { full, earlier },
+            Scope::Own {
+                full,
+                earlier,
+                rows,
+            },
             ServerResponse::ChatSnapshot {
                 chat_id: ask.chat,
                 snapshot: Some(snapshot),
