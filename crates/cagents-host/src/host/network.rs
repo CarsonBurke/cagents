@@ -61,10 +61,45 @@ const ISNT_STARTED: &str = "This version isn't the one that starts on this compu
 const UNMANAGED: &str = "This cagents wasn't installed by its own installer, so it can't update \
                          itself";
 
-/// Starts it, unless this build never updates itself.
-pub(super) fn start(host: &SharedHost) -> io::Result<()> {
+/// Network service prepared before clients are admitted, ready to spawn its
+/// background loop once startup opens.
+pub(super) struct Ready {
+    network: Arc<Mutex<Network>>,
+    next_version: Handle,
+}
+
+impl Ready {
+    /// Spawns the background `cagents-network` loop.
+    pub(super) fn start(self, host: &SharedHost) -> io::Result<()> {
+        let Self {
+            network,
+            next_version,
+        } = self;
+        let host = Arc::downgrade(host);
+        service::spawn("cagents-network", TICK, move || {
+            let Some(observed) = next_version.changed().generation() else {
+                return Next::Stop;
+            };
+            let Some(host) = host.upgrade() else {
+                return Next::Stop;
+            };
+            let again = lock(&network).step(&host, Instant::now()).again;
+            drop(host);
+            if next_version.changed().wait(observed, Some(again)) {
+                Next::Continue
+            } else {
+                Next::Stop
+            }
+        })
+        .map(drop)
+    }
+}
+
+/// Prepares the network service and seeds the update board read-only, unless
+/// this build never updates itself. Call [`Ready::start`] once startup opens.
+pub(super) fn prepare(host: &SharedHost) -> io::Result<Option<Ready>> {
     let Some(handle) = host.services().next_version() else {
-        return Ok(());
+        return Ok(None);
     };
     let (install, running) = Install::of_running().map_err(io::Error::other)?;
     let heard = Arc::<Mutex<Vec<(u64, Heard)>>>::default();
@@ -72,7 +107,8 @@ pub(super) fn start(host: &SharedHost) -> io::Result<()> {
     let dial = dial(Arc::clone(&heard), handle.clone());
     let by = crate::mobile::host_name().unwrap_or_else(|| "another computer".into());
     let links = Links::new(by, dial);
-    let network = Network::new(install, running, handle, links, heard, asked_of_each);
+    let mut network = Network::new(install, running, handle, links, heard, asked_of_each);
+    network.seed_board(host);
     let network = Arc::new(Mutex::new(network));
     let changed = next_version.clone();
     let line = host.services().supervisor();
@@ -82,23 +118,10 @@ pub(super) fn start(host: &SharedHost) -> io::Result<()> {
         trouble: Arc::clone(&lock(&network).trouble),
         network: Arc::downgrade(&network),
     });
-    let host = Arc::downgrade(host);
-    service::spawn("cagents-network", TICK, move || {
-        let Some(observed) = next_version.changed().generation() else {
-            return Next::Stop;
-        };
-        let Some(host) = host.upgrade() else {
-            return Next::Stop;
-        };
-        let again = lock(&network).step(&host, Instant::now()).again;
-        drop(host);
-        if next_version.changed().wait(observed, Some(again)) {
-            Next::Continue
-        } else {
-            Next::Stop
-        }
-    })
-    .map(drop)
+    Ok(Some(Ready {
+        network,
+        next_version,
+    }))
 }
 
 fn dial(heard: Arc<Mutex<Vec<(u64, Heard)>>>, handle: Handle) -> Dial {
@@ -145,6 +168,13 @@ struct Network {
     /// The last version that didn't take this one's place, once that is
     /// written down.
     unfit: Option<Unfit>,
+    /// Unfit entry already published to the board by [`Self::seed_board`], so
+    /// the first [`Self::step`] persists it without re-emitting a duplicate
+    /// notice.
+    seeded_unfit: Option<Unfit>,
+    /// Whether [`Self::seed_board`] already published `updated` after a return,
+    /// so the first [`Self::step`] persists it without re-emitting it.
+    seeded_returned: bool,
     /// The wish for which a version was last asked for.
     asked: Option<Wanted>,
     /// The version that is ready here, since when, and whether it is offered.
@@ -192,6 +222,8 @@ impl Network {
             arrived: false,
             proven: false,
             unfit: None,
+            seeded_unfit: None,
+            seeded_returned: false,
             asked: None,
             ready: None,
             refused: None,
@@ -199,6 +231,88 @@ impl Network {
             ask_of,
             unread: None,
         }
+    }
+
+    /// Populates the update board strictly read-only from local state before
+    /// clients waiting on startup are admitted, without acquiring the install
+    /// lock, writing to disk, starting switches, or contacting linked computers.
+    /// Persistence of rollback/return state happens on the background thread's
+    /// first [`Self::step`].
+    fn seed_board(&mut self, host: &SharedHost) {
+        let line = host.services().supervisor();
+        let coming = line
+            .wanted()
+            .and_then(|program| self.tree(&program))
+            .map(|tree| tree.version().to_owned());
+        let trial = line.trial();
+        let healthy = trial.as_ref().is_some_and(|trial| trial.healthy);
+        let proving = trial.is_some() && !healthy;
+        let before = trial.and_then(|trial| self.tree(&trial.before));
+        let returned = before
+            .as_ref()
+            .is_some_and(|before| later(before.version(), self.running.version()));
+        let mut news = News::default();
+        let mut unfit_version = None;
+        if line.is_kept()
+            && let Some(unfit) = line.unfit()
+            && let Some(tree) = self.tree(&unfit.program)
+        {
+            let version = tree.version().to_owned();
+            news.went_back = Some(WentBack {
+                version: version.clone(),
+                reason: sentence(&unfit.reason),
+            });
+            unfit_version = Some(version);
+            self.seeded_unfit = Some(unfit);
+        }
+        if returned {
+            news.updated = before
+                .as_ref()
+                .map(|before| before.version().to_owned())
+                .filter(|before| before != self.running.version());
+            self.seeded_returned = news.updated.is_some();
+        }
+        let state = self.install.state();
+        let mut wanted = state.wanted.map(|wanted| wanted.version);
+        if returned {
+            wanted = None;
+        }
+        if let Some(failed) = &unfit_version {
+            wanted.take_if(|wanted| !later(wanted, failed));
+        }
+        let left_version = before.as_ref().filter(|_| returned).map(Tree::version);
+        let back = self
+            .install
+            .before(&self.running)
+            .ok()
+            .flatten()
+            .map(|before| before.version().to_owned())
+            .filter(|back| left_version != Some(back.as_str()));
+        let seen = Seen {
+            running: self.running.version().to_owned(),
+            wanted,
+            coming,
+            on_trial: proving && !returned,
+            offer: None,
+            preparing: self.handle.preparing(),
+            back,
+            trouble: None,
+        };
+        host.services()
+            .update_board()
+            .change(|status| seen.show(news, status));
+    }
+
+    /// Whether this service took over from an older version and has not yet
+    /// proven itself healthy.
+    fn is_proving(&self, host: &SharedHost) -> bool {
+        let Some(trial) = host.services().supervisor().trial() else {
+            return false;
+        };
+        let returned = self
+            .tree(&trial.before)
+            .is_some_and(|before| later(before.version(), self.running.version()));
+        !trial.healthy && !returned
     }
 
     fn step(&mut self, host: &SharedHost, now: Instant) -> Seeing {
@@ -216,6 +330,7 @@ impl Network {
         // on its way any more.
         let coming = line.wanted();
         let trial = line.trial();
+        let on_trial = trial.is_some();
         // One that is still restoring may yet turn out not to work.
         let startup = host.startup_state();
         let ready = startup == StartupState::Ready;
@@ -236,7 +351,13 @@ impl Network {
             .and_then(|()| self.write_down_unfit(&line));
         let settled = match settled {
             Ok(went_back) => {
-                news.went_back = went_back;
+                let already_seeded = self
+                    .seeded_unfit
+                    .take()
+                    .is_some_and(|seeded| Some(&seeded) == self.unfit.as_ref());
+                if !already_seeded {
+                    news.went_back = went_back;
+                }
                 true
             }
             Err(error) => {
@@ -244,13 +365,28 @@ impl Network {
                 false
             }
         };
-        if (healthy || returned) && settled && !std::mem::replace(&mut self.arrived, true) {
+        if (healthy || returned)
+            && settled
+            && !std::mem::replace(&mut self.arrived, true)
+            && !std::mem::take(&mut self.seeded_returned)
+        {
             news.updated = before
                 .map(|before| before.version().to_owned())
                 .filter(|before| before != self.running.version());
         }
 
         let next = self.next();
+        if ready && !selected && settled && coming.is_none() && on_trial {
+            let wants_later = self
+                .install
+                .state()
+                .wanted
+                .as_ref()
+                .is_some_and(|wanted| later(&wanted.version, self.running.version()));
+            if wants_later || returned {
+                line.keep_now();
+            }
+        }
         if ready && selected && settled && coming.is_none() {
             self.follow(next.as_deref(), now);
             self.go_on(host);
@@ -727,11 +863,15 @@ fn go_to(
     agent: bool,
     given_up: impl Fn() -> bool,
 ) -> Result<Option<String>, String> {
-    let (handle, running, selected) = {
+    let (handle, running, mut selected) = {
         let network = lock(network);
         let running = network.running.version().to_owned();
         (network.handle.clone(), running, network.is_selected())
     };
+    let line = host.services().supervisor();
+    if version.is_none() && !selected && line.trial().is_some() && line.wanted().is_none() {
+        selected = wait_until_selected(host, network, &handle, &given_up)?;
+    }
     // Nobody looks for a newer one before that.
     let unready = (!selected).then(|| match host.services().supervisor().trial() {
         Some(_) => "This version has only just taken over. Try again in a minute",
@@ -758,11 +898,12 @@ fn go_to(
     let mut network = lock(network);
     let wanted = network.press(&version, named, agent)?;
     let seeing = network.step(host, Instant::now());
+    let proving = network.is_proving(host);
     drop(network);
     // Whatever that began goes on from here.
     handle.changed().notify();
     let Some(wanted) = wanted.filter(|_| later(&version, &running)) else {
-        return Ok(None);
+        return Ok((version == running && proving).then_some(running));
     };
     if let Some(why) = seeing.stuck {
         return Err(why);
@@ -773,11 +914,54 @@ fn go_to(
     Ok(Some(instead.unwrap_or(wanted)))
 }
 
+/// Finishes an active trial early so an unnamed update press during the first
+/// minute moves `current` first and then looks for a newer version.
+fn wait_until_selected(
+    host: &SharedHost,
+    network: &Mutex<Network>,
+    handle: &Handle,
+    given_up: &impl Fn() -> bool,
+) -> Result<bool, String> {
+    let line = host.services().supervisor();
+    line.keep_now();
+    let until = Instant::now() + LOOKING;
+    loop {
+        if lock(network).is_selected() {
+            return Ok(true);
+        }
+        if given_up() {
+            return Err("Nobody waits for the update any more".into());
+        }
+        if (line.trial().is_none() && !line.is_kept()) || line.wanted().is_some() {
+            return Ok(false);
+        }
+        let Some(observed) = handle.changed().generation() else {
+            return Err("The background service is stopping".into());
+        };
+        let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Ok(false);
+        }
+        handle.changed().wait(observed, Some(left.min(SHORT_TICK)));
+    }
+}
+
 /// The newest version there is, unless it runs already. `unready` says why
 /// nothing is looked for.
 fn newest(handle: &Handle, unready: Option<&str>) -> Result<Option<String>, String> {
     if let Some(next) = handle.next() {
         return Ok(Some(next.version));
+    }
+    // Don't reset an ongoing fetch/verify/try-out whose version is already known.
+    if let Some(preparing) = handle.preparing()
+        && preparing.why.is_none()
+        && matches!(
+            preparing.state.as_str(),
+            Preparing::FETCHING | Preparing::VERIFYING | Preparing::TRYING
+        )
+        && let Some(version) = preparing.version
+    {
+        return Ok(Some(version));
     }
     if let Some(why) = unready {
         return Err(why.into());

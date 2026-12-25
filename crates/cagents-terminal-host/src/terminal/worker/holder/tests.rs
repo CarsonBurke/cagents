@@ -65,6 +65,7 @@ fn failed_adoption_commit_acknowledgement_keeps_unconsumed_replay() {
         exit: Some(0),
         exited_survivors: Vec::new(),
         private_tmp: None,
+        temp_cleanup: None,
         activity: None,
         orphans: None,
         conversation_reports: None,
@@ -1186,6 +1187,12 @@ fn a_holder_whose_daemon_vanishes_releases_itself() {
     wait_gone(root);
 }
 
+/// What a Claude terminal in `mode` was allowed when it started.
+fn launched_in(mode: &str) -> Option<crate::agent_execution::permission::LaunchedCeiling> {
+    use crate::agent_execution::permission::Ceiling;
+    Some((&Ceiling::confirmed(crate::agent::Provider::Claude, Some(mode))).into())
+}
+
 #[test]
 fn registered_holder_survives_sigkill_and_repeated_adoption_without_restarting_root() {
     const CHILD: &str = "CAGENTS_HOLDER_CRASH_FIXTURE";
@@ -1239,6 +1246,7 @@ fn registered_holder_survives_sigkill_and_repeated_adoption_without_restarting_r
             execution_environment: None,
             execution_recipe: None,
             archived_history: None,
+            launched_ceiling: launched_in("plan"),
         };
         let (exits, _exited) = crossbeam_channel::bounded(1);
         assert!(
@@ -1361,6 +1369,9 @@ fn registered_holder_survives_sigkill_and_repeated_adoption_without_restarting_r
     let (mut recovery, screen_lost) = inspect(&socket, &record, &replacement).unwrap();
     assert_eq!(screen_lost, cfg!(not(target_os = "linux")));
     assert_eq!((recovery.options.columns, recovery.options.rows), (120, 40));
+    assert_eq!(recovery.launched_ceiling, launched_in("plan"));
+    // A daemon of a version without it takes the terminal over.
+    recovery.launched_ceiling = None;
     let original = recovery.source.clone();
     recovery.previous_sources.push(original.clone());
     recovery.source.continuity = crate::model::TerminalContinuity::DetachedSameBoot {
@@ -1428,8 +1439,12 @@ fn registered_holder_survives_sigkill_and_repeated_adoption_without_restarting_r
     let lease = crate::daemon::HostLease::acquire(&paths, &third).unwrap();
     let (mut next, _) = inspect(&socket, &record, &third).unwrap();
     assert_eq!(next.previous_sources, vec![original.clone()]);
+    assert_eq!(next.launched_ceiling, launched_in("plan"));
     let (current_only, _) = inspect_current(&socket, &record, &third).unwrap();
     assert_eq!(current_only.source, next.source);
+    assert_eq!(current_only.launched_ceiling, next.launched_ceiling);
+    // One that makes more of it doesn't change what the terminal started with.
+    next.launched_ceiling = launched_in("bypassPermissions");
     assert!(current_only.previous_sources.is_empty());
     assert!(current_only.relaunches.is_empty());
     next.previous_sources.push(next.source.clone());
@@ -1627,6 +1642,7 @@ fn registered_holder_survives_sigkill_and_repeated_adoption_without_restarting_r
     };
     let _lease = crate::daemon::HostLease::acquire(&paths, &final_proof).unwrap();
     let (mut completed, _) = inspect(&socket, &record, &final_proof).unwrap();
+    assert_eq!(completed.launched_ceiling, launched_in("plan"));
     completed.previous_sources.push(completed.source.clone());
     completed.source.continuity = crate::model::TerminalContinuity::DetachedSameBoot {
         host_session_id: final_proof.host_session_id.clone(),
@@ -1701,6 +1717,7 @@ fn registered_holder_survives_sigkill_and_repeated_adoption_without_restarting_r
         execution_environment: None,
         execution_recipe: None,
         archived_history: None,
+        launched_ceiling: None,
     };
     let (exits, _exited) = crossbeam_channel::bounded(1);
     let mut held = spawn_recoverable(
@@ -2152,6 +2169,7 @@ fn cached_inspection_is_one_shot_and_invalidates_on_mismatch_or_terminal() {
         execution_environment: None,
         execution_recipe: None,
         archived_history: None,
+        launched_ceiling: None,
     };
 
     // Exact match returns once and consumes the cached entry.
@@ -2218,6 +2236,7 @@ fn a_lineage_told_with_less_is_still_the_same() {
         execution_environment: None,
         execution_recipe: None,
         archived_history: None,
+        launched_ceiling: None,
     };
     let second = crate::model::TerminalSession {
         continuity: owned("second"),
@@ -2309,6 +2328,7 @@ fn protective_replay_clears_sticky_flag_keeps_d2_budget_and_clears_on_second_com
         exit: Some(0),
         exited_survivors: Vec::new(),
         private_tmp: None,
+        temp_cleanup: None,
         activity: None,
         orphans: None,
         conversation_reports: None,
@@ -2369,6 +2389,7 @@ fn history_fallback_replay_keeps_pending_until_live_writes_advance_history() {
         exit: Some(0),
         exited_survivors: Vec::new(),
         private_tmp: None,
+        temp_cleanup: None,
         activity: None,
         orphans: None,
         conversation_reports: None,
@@ -2457,4 +2478,180 @@ fn cleanup_error_classification_separates_non_transient_from_transient_errnos() 
             &io::Error::from_raw_os_error(errno).to_string()
         ));
     }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn ended_codex_terminal_reclaims_swept_private_tmp_while_holder_stays_open() {
+    if crate::daemon::codex_temp::cleanup_fixture::run() {
+        return;
+    }
+
+    struct RemoveOnDrop(PathBuf);
+    impl Drop for RemoveOnDrop {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    struct KillOnDrop(Child);
+    impl Drop for KillOnDrop {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    let directory = tempfile::tempdir().unwrap();
+
+    // First terminal: another live process still uses its temporary directory,
+    // so the holder's background scan must keep it intact after exit.
+    let observed_used = directory.path().join("used-tmp");
+    let mut used_terminal = command("printf '%s' \"$TMPDIR\" > \"$1\"; echo ready; read line");
+    used_terminal.args([std::ffi::OsStr::new("fixture"), observed_used.as_os_str()]);
+    let (exits_used, exited_used) = crossbeam_channel::bounded(1);
+    let held_used = spawn_recoverable(used_terminal, size(), exits_used, None, true, None).unwrap();
+    read_until(&held_used.master, "ready");
+    let used_tmp = PathBuf::from(std::fs::read_to_string(&observed_used).unwrap());
+    let _cleanup_used = RemoveOnDrop(used_tmp.clone());
+    assert!(used_tmp.is_dir());
+
+    let user = KillOnDrop(
+        Command::new("/bin/cat")
+            .current_dir(&used_tmp)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    crate::daemon::codex_temp::cleanup_fixture::include_provider(user.0.id() as i32);
+
+    File::from(held_used.master.duplicate().unwrap())
+        .write_all(b"done\n")
+        .unwrap();
+    exited_used
+        .recv_timeout(Duration::from_secs(5))
+        .unwrap()
+        .unwrap();
+
+    // Second terminal: nothing references its swept-base temporary directory,
+    // so the holder removes it on a background thread while staying alive.
+    let observed_idle = directory.path().join("idle-tmp");
+    let mut idle_terminal = command("printf '%s' \"$TMPDIR\" > \"$1\"; echo ready; read line");
+    idle_terminal.args([std::ffi::OsStr::new("fixture"), observed_idle.as_os_str()]);
+    let (exits_idle, exited_idle) = crossbeam_channel::bounded(1);
+    let held_idle = spawn_recoverable(idle_terminal, size(), exits_idle, None, true, None).unwrap();
+    read_until(&held_idle.master, "ready");
+    let idle_tmp = PathBuf::from(std::fs::read_to_string(&observed_idle).unwrap());
+    let _cleanup_idle = RemoveOnDrop(idle_tmp.clone());
+    assert!(idle_tmp.is_dir());
+    let owner_idle = registry::Process::read(holder_pid(&held_idle) as i32).unwrap();
+
+    File::from(held_idle.master.duplicate().unwrap())
+        .write_all(b"done\n")
+        .unwrap();
+    exited_idle
+        .recv_timeout(Duration::from_secs(5))
+        .unwrap()
+        .unwrap();
+
+    crate::test_timing::eventually(
+        "the ended terminal's temporary directory to be removed while its holder stays alive",
+        || !idle_tmp.exists(),
+    );
+    assert!(
+        owner_idle.is_current(),
+        "the holder must still be alive while the terminal card stays open"
+    );
+    assert!(
+        used_tmp.is_dir(),
+        "a directory still referenced by another process must not be removed"
+    );
+
+    drop(user);
+    drop(held_used);
+    drop(held_idle);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn closing_a_codex_terminal_does_not_wait_for_the_background_process_scan() {
+    if crate::daemon::codex_temp::cleanup_fixture::run() {
+        return;
+    }
+
+    struct RemoveOnDrop(PathBuf);
+    impl Drop for RemoveOnDrop {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let proc = PathBuf::from(
+        std::env::var_os(crate::daemon::codex_temp::cleanup_fixture::PROC_ROOT).unwrap(),
+    );
+    let blocker = proc.join("999999");
+    std::fs::create_dir(&blocker).unwrap();
+    let skipped = "0 ".repeat(16);
+    std::fs::write(
+        blocker.join("stat"),
+        format!("999999 (blocker) S {skipped}1 0 1\n"),
+    )
+    .unwrap();
+    let environ = blocker.join("environ");
+    let environ_path = std::ffi::CString::new(environ.as_os_str().as_encoded_bytes()).unwrap();
+    // SAFETY: `environ_path` is a valid NUL-terminated path for creating a test FIFO.
+    assert_eq!(unsafe { libc::mkfifo(environ_path.as_ptr(), 0o600) }, 0);
+
+    let directory = tempfile::tempdir().unwrap();
+    let observed = directory.path().join("tmp-path");
+    let mut terminal = command("printf '%s' \"$TMPDIR\" > \"$1\"; echo ready; read line");
+    terminal.args([std::ffi::OsStr::new("fixture"), observed.as_os_str()]);
+    let (exits, exited) = crossbeam_channel::bounded(1);
+    let mut held = spawn_recoverable(terminal, size(), exits, None, true, None).unwrap();
+    read_until(&held.master, "ready");
+    let private_tmp = PathBuf::from(std::fs::read_to_string(&observed).unwrap());
+    let _cleanup = RemoveOnDrop(private_tmp.clone());
+    assert!(private_tmp.is_dir());
+
+    File::from(held.master.duplicate().unwrap())
+        .write_all(b"done\n")
+        .unwrap();
+    // `reap()` must report the root's exit without waiting for the blocked scan.
+    exited
+        .recv_timeout(Duration::from_secs(5))
+        .unwrap()
+        .unwrap();
+
+    // Opening a FIFO for non-blocking writes returns ENXIO until a reader opens
+    // it. Keeping `writer` open holds the holder's background `fs::read("environ")`
+    // blocked until the holder exits.
+    let writer = crate::test_timing::wait_for(
+        "the holder's background cleanup thread to start scanning procfs",
+        || match OpenOptions::new()
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&environ)
+        {
+            Ok(file) => Some(file),
+            Err(error) if error.raw_os_error() == Some(libc::ENXIO) => None,
+            Err(error) => panic!("open procfs blocker FIFO: {error}"),
+        },
+    );
+
+    // Closing the terminal must release the holder cleanly without waiting for
+    // the blocked process scan.
+    send(&held.holder.control, &Request::Release, &[]).unwrap();
+    let holder_process = held.holder.process.as_mut().unwrap();
+    let status = crate::test_timing::wait_for(
+        "the released holder to exit while its background scan is blocked",
+        || holder_process.child.try_wait().unwrap(),
+    );
+    assert!(
+        status.success(),
+        "the holder must exit cleanly without waiting on or being killed for the scan"
+    );
+    assert!(private_tmp.is_dir());
+
+    drop(held);
+    drop(writer);
 }

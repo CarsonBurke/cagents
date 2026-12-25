@@ -53,6 +53,7 @@ fn question(against: Vec<Against>, held: Option<Held>) -> Question {
             against,
             held,
             without_checks: false,
+            failed: Vec::new(),
         },
         left_out: vec!["Assisted-by: GPT-5".into()],
     }

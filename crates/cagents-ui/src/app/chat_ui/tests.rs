@@ -9629,8 +9629,8 @@ fn a_followup_waits_on_sign_in_or_no_allowance_and_allows_queue_controls() {
                 "{}model request failed: 402 Payment Required",
                 chat::ACP_NO_ALLOWANCE_PREFIX
             ),
-            "Queued · 1 · waiting for usage",
-            "Waiting for usage",
+            "Queued · 1 · waiting for you",
+            "Waiting for you",
             chat::failure::FailureKind::NoAllowance,
         ),
     ];
@@ -9717,6 +9717,220 @@ fn a_followup_waits_on_sign_in_or_no_allowance_and_allows_queue_controls() {
         assert!(
             chat_runtime(&app, card).followups.is_empty(),
             "{provider:?}"
+        );
+    }
+}
+
+/// Providers without automatic sign-in or usage/account-switch recovery (Muse
+/// and Oh My Pi) still hold follow-ups behind an access failure so they don't
+/// auto-fire into the refusal, but present them as waiting for the reader with
+/// Send now rather than promising automatic sign-in or usage resumption.
+#[test]
+fn muse_and_omp_access_held_followups_wait_for_you_without_auto_resume_copy() {
+    let cases = [
+        (
+            Provider::Muse,
+            format!(
+                "{}: sign in to Muse, then try again.",
+                chat::ACP_SIGN_IN_PREFIX
+            ),
+            chat::failure::FailureKind::Authentication,
+        ),
+        (
+            Provider::Muse,
+            format!(
+                "{}model request failed: 402 Payment Required",
+                chat::ACP_NO_ALLOWANCE_PREFIX
+            ),
+            chat::failure::FailureKind::NoAllowance,
+        ),
+        (
+            Provider::Omp,
+            "Authentication failed: invalid API key".to_owned(),
+            chat::failure::FailureKind::Authentication,
+        ),
+    ];
+    for (provider, error, expected_kind) in cases {
+        let (mut app, card, target) = live_app_for(provider, Some("followup-access-copy"));
+        let handle = chat_runtime(&app, card).handle().unwrap().clone();
+        publish(&mut app, target, &handle, |snapshot| {
+            snapshot.busy = true;
+            snapshot.capabilities.queue = false;
+        });
+        for text in ["first", "second"] {
+            app.chat_runtime_mut(target)
+                .unwrap()
+                .replace_draft(text_editor::Content::with_text(text));
+            drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Queue)));
+        }
+        publish(&mut app, target, &handle, |snapshot| {
+            snapshot.busy = false;
+            snapshot.finished_at = chat::now_ms();
+            snapshot.error = Some(error.clone());
+        });
+        drop(app.dispatch_queued(target));
+
+        let first_id = {
+            let runtime = chat_runtime(&app, card);
+            assert!(runtime.commands.is_idle(), "{provider:?}");
+            assert_eq!(
+                runtime.followups_wait_for_access(&runtime.snapshot),
+                Some(expected_kind),
+                "{provider:?}"
+            );
+            assert!(
+                !runtime.access_wait_recovers_automatically(expected_kind),
+                "{provider:?}"
+            );
+            assert!(runtime.queue_held(), "{provider:?}");
+            assert!(runtime.can_send_now(), "{provider:?}");
+            assert_eq!(
+                runtime.queue_title(2),
+                "Queued · 2 · waiting for you",
+                "{provider:?}"
+            );
+            let (_, names) = view::tests::queue_shown(runtime, 900.0);
+            assert!(
+                names
+                    .iter()
+                    .any(|name| name.contains("Waiting for you: send a message, or Send now")),
+                "{provider:?}: {names:?}"
+            );
+            assert!(
+                !names.iter().any(|name| {
+                    name.contains("Sent once you sign in again")
+                        || name.contains("Sent once this chat's account has usage")
+                }),
+                "{provider:?}: {names:?}"
+            );
+            runtime.followups[0].id
+        };
+        let shown = visible_text(&app, card);
+        assert!(
+            shown.iter().any(|text| text == "Waiting for you"),
+            "{provider:?}: {shown:?}"
+        );
+        assert!(
+            shown.iter().any(|text| text == "Send all now"),
+            "{provider:?}: {shown:?}"
+        );
+        assert!(
+            !shown
+                .iter()
+                .any(|text| text == "Waiting for sign-in" || text == "Waiting for usage"),
+            "{provider:?}: {shown:?}"
+        );
+
+        drop(app.handle_chat_ui(Action::RemoveQueued(target, QueueEntry::Local(first_id))));
+        {
+            let runtime = chat_runtime(&app, card);
+            assert_eq!(
+                runtime.queue_title(1),
+                "Queued · 1 · waiting for you",
+                "{provider:?}"
+            );
+            assert!(runtime.queue_held(), "{provider:?}");
+            assert!(runtime.can_send_now(), "{provider:?}");
+            let (_, names) = view::tests::queue_shown(runtime, 900.0);
+            assert!(
+                names.iter().any(|name| {
+                    name.contains("Waiting for you. Waiting for you: send a message, or Send now")
+                }),
+                "{provider:?}: {names:?}"
+            );
+            assert!(
+                !names.iter().any(|name| {
+                    name.contains("Sent once you sign in again")
+                        || name.contains("Sent once this chat's account has usage")
+                        || name.contains("Waiting for sign-in")
+                        || name.contains("Waiting for usage")
+                }),
+                "{provider:?}: {names:?}"
+            );
+        }
+        let shown = visible_text(&app, card);
+        assert!(
+            shown.iter().any(|text| text == "Send now"),
+            "{provider:?}: {shown:?}"
+        );
+        assert!(
+            !shown
+                .iter()
+                .any(|text| text == "Waiting for sign-in" || text == "Waiting for usage"),
+            "{provider:?}: {shown:?}"
+        );
+    }
+}
+
+/// Providers with live sign-in recovery (Antigravity and Claude) keep showing
+/// sign-in waiting copy for follow-ups held behind a sign-in failure.
+#[test]
+fn antigravity_and_claude_sign_in_held_followups_wait_for_sign_in() {
+    let cases = [
+        (
+            Provider::Antigravity,
+            format!(
+                "{}: sign in to Antigravity, then try again.",
+                chat::ACP_SIGN_IN_PREFIX
+            ),
+        ),
+        (
+            Provider::Claude,
+            "Not logged in · Please run /login".to_owned(),
+        ),
+    ];
+    for (provider, error) in cases {
+        let (mut app, card, target) = live_app_for(provider, Some("followup-signin-copy"));
+        let handle = chat_runtime(&app, card).handle().unwrap().clone();
+        publish(&mut app, target, &handle, |snapshot| {
+            snapshot.busy = true;
+            snapshot.capabilities.queue = false;
+        });
+        app.chat_runtime_mut(target)
+            .unwrap()
+            .replace_draft(text_editor::Content::with_text("resume after sign-in"));
+        drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Queue)));
+        publish(&mut app, target, &handle, |snapshot| {
+            snapshot.busy = false;
+            snapshot.finished_at = chat::now_ms();
+            snapshot.error = Some(error.clone());
+        });
+        drop(app.dispatch_queued(target));
+
+        {
+            let runtime = chat_runtime(&app, card);
+            assert!(runtime.commands.is_idle(), "{provider:?}");
+            assert_eq!(
+                runtime.followups_wait_for_access(&runtime.snapshot),
+                Some(chat::failure::FailureKind::Authentication),
+                "{provider:?}"
+            );
+            assert!(
+                runtime
+                    .access_wait_recovers_automatically(chat::failure::FailureKind::Authentication),
+                "{provider:?}"
+            );
+            assert!(runtime.queue_held(), "{provider:?}");
+            assert!(runtime.can_send_now(), "{provider:?}");
+            assert_eq!(
+                runtime.queue_title(1),
+                "Queued · 1 · waiting for sign-in",
+                "{provider:?}"
+            );
+            let (_, names) = view::tests::queue_shown(runtime, 900.0);
+            assert!(
+                names.iter().any(|name| {
+                    name.contains(
+                        "Waiting for sign-in. Sent once you sign in again, or with Send now",
+                    )
+                }),
+                "{provider:?}: {names:?}"
+            );
+        }
+        let shown = visible_text(&app, card);
+        assert!(
+            shown.iter().any(|text| text == "Send now"),
+            "{provider:?}: {shown:?}"
         );
     }
 }
@@ -11093,6 +11307,69 @@ fn antigravity_routes_a_fresh_draft_and_keeps_an_existing_chat_on_its_home() {
     assert_eq!(original_chat.session, source);
     assert_eq!(original_chat.composer.text().trim(), text);
     assert_eq!(original_chat.attachments, [attachment]);
+}
+
+/// Antigravity counts some models' quota apart, and its chat can't move, so
+/// one model's refusal doesn't keep a message from the model chosen next.
+#[test]
+fn a_limited_antigravity_chat_sends_to_the_model_chosen_next() {
+    let provider = Provider::Antigravity;
+    let (mut app, card, target, handle) = history_app_for(provider);
+    let alternate = app.account_ui.add_managed_fixture(provider, 105);
+    let now = crate::chat::now_ms().unwrap();
+    let ticket = app.account_ui.begin_probe_for_test(
+        &alternate,
+        crate::account::schedule::Trigger::Focus,
+        now,
+    );
+    drop(
+        app.update(Message::AccountUi(account_ui::Action::ProbeFinished(
+            ticket.answered(
+                account::probe::Outcome::Answered {
+                    identity: None,
+                    catalog: None,
+                    snapshot: Box::new(account::UsageSnapshot::state(
+                        account::UsageStatus::Ok,
+                        "",
+                        now,
+                    )),
+                },
+                false,
+            ),
+        ))),
+    );
+    publish(&mut app, target, &handle, |snapshot| {
+        snapshot.models = vec![fixture_model("gemini", &[]), fixture_model("claude", &[])];
+        snapshot.selected_model = Some("gemini".into());
+    });
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    runtime
+        .session
+        .launch
+        .recipe
+        .environment
+        .insert(account::routing::AUTOMATIC_MARKER.into(), "1".into());
+    drop(app.handle_chat_ui(Action::Model(target, "claude".into())));
+    settle(&mut app, card, Ok(()));
+    publish(&mut app, target, &handle, |snapshot| {
+        snapshot.selected_model = Some("claude".into());
+    });
+    write(&mut app, card, "Carry on");
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    runtime.usage_limit = Some(crate::agent_execution::directory::UsageLimit {
+        summary: "Antigravity weekly limit reached".into(),
+        reset: None,
+        resets_at: i64::try_from(now / 1000 + 3600).ok(),
+    });
+    assert!(runtime.reported_account_limit());
+    assert!(runtime.commands.is_idle(), "nothing else holds the message");
+    assert!(app.account_to_leave(chat_runtime(&app, card)).is_none());
+
+    submit(&mut app, card);
+    let runtime = chat_runtime(&app, card);
+    assert_eq!(runtime.composer_note(), None);
+    assert!(!runtime.commands.is_idle(), "the message is on its way");
+    assert!(runtime.composer.text().trim().is_empty());
 }
 
 pub(super) fn report_codex_quota(app: &mut Cagents, id: &account::AccountId, allowed: bool) {
@@ -12935,6 +13212,12 @@ pub(super) fn scrolled(
     let history_layout = app.chat_runtime(target).map(Runtime::history_layout);
     let scroll = scroll.with_history_layout(history_layout);
     drop(app.handle_chat_ui(Action::Scrolled(target, None, scroll, page)));
+}
+
+/// The reader scrolls the chat at `target` up.
+pub(in crate::app) fn scroll_up(app: &mut Cagents, target: Target) {
+    let scroll = view::Scroll::new(100.0, 25_000.0, 600.0);
+    scrolled(app, target, scroll, Some(view::Page::Earlier));
 }
 
 /// Publishes `handle`'s snapshot one generation on, after `edit`.

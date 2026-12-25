@@ -1,14 +1,13 @@
 //! Protocol-scoped encoding and decoding shared by daemon and clients.
 
-use std::cell::Cell;
-
 use super::PROTOCOL_VERSION;
 
 pub use cagents_repository::peer_encoding::{
     CHECK_READS, CONVERSATION_ISSUES, CONVERSATION_PULL_REQUEST_FILES, PULL_REQUEST_READS,
-    WORK_DESCRIPTIONS, WORKTREE_HEAD_COMPARISON, before_check_reads, before_conversation_issues,
-    before_conversation_pull_request_files, before_pull_request_reads, before_work_descriptions,
-    before_worktree_head_comparison, encoding_before,
+    REMOVAL_PLAN_BLOCKERS, WORK_DESCRIPTIONS, WORKTREE_HEAD_COMPARISON, WithoutTrailing,
+    before_check_reads, before_conversation_issues, before_conversation_pull_request_files,
+    before_pull_request_reads, before_removal_plan_blockers, before_work_descriptions,
+    before_worktree_head_comparison, decoding_before, encoding_before,
 };
 
 /// The first protocol with `ToolStatus::Waiting`. An older client is told such
@@ -394,53 +393,6 @@ pub fn before_pruned_rows<T>(_: &T) -> bool {
 /// clipboard. A client from before it is never sent one.
 pub const TERMINAL_CLIPBOARD_WRITES: u16 = 328;
 
-/// Reads a struct whose last `omitted` fields a source from before the
-/// protocol that added them never encoded. Postcard reads a struct as a tuple
-/// of its fields, so the struct is read as a tuple of the fields that source
-/// did encode, and its derived visitor gives the rest their defaults: each
-/// omitted field must be `#[serde(default)]`.
-pub struct WithoutTrailing<D> {
-    inner: D,
-    omitted: usize,
-}
-
-impl<D> WithoutTrailing<D> {
-    pub(crate) fn new(inner: D, omitted: usize) -> Self {
-        Self { inner, omitted }
-    }
-}
-
-impl<'de, D: serde::Deserializer<'de>> serde::Deserializer<'de> for WithoutTrailing<D> {
-    type Error = D::Error;
-
-    fn deserialize_struct<V: serde::de::Visitor<'de>>(
-        self,
-        _name: &'static str,
-        fields: &'static [&'static str],
-        visitor: V,
-    ) -> Result<V::Value, Self::Error> {
-        self.inner
-            .deserialize_tuple(fields.len().saturating_sub(self.omitted), visitor)
-    }
-
-    fn deserialize_any<V: serde::de::Visitor<'de>>(
-        self,
-        visitor: V,
-    ) -> Result<V::Value, Self::Error> {
-        self.inner.deserialize_any(visitor)
-    }
-
-    fn is_human_readable(&self) -> bool {
-        self.inner.is_human_readable()
-    }
-
-    serde::forward_to_deserialize_any! {
-        bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
-        bytes byte_buf option unit unit_struct newtype_struct seq tuple
-        tuple_struct map enum identifier ignored_any
-    }
-}
-
 /// The first protocol whose chat snapshots say how much history lies outside
 /// their window. A client from before it is sent snapshots without it, and an
 /// update source from before it is read without it.
@@ -448,11 +400,6 @@ pub const HISTORY_EXTENTS: u16 = 225;
 
 pub fn before_history_extents<T>(_: &T) -> bool {
     encoding_before(HISTORY_EXTENTS)
-}
-
-thread_local! {
-    /// The older protocol this thread is decoding a message from.
-    static DECODING_FROM: Cell<Option<u16>> = const { Cell::new(None) };
 }
 
 /// Runs `encode` with this thread encoding for a client of `protocol`, so that
@@ -477,20 +424,10 @@ pub fn encoding_for<R>(protocol: u16, encode: impl FnOnce() -> R) -> R {
 /// peer encoded them. The decode scope ends with `decode`, however it returns
 /// or unwinds.
 pub fn decoding_from<R>(protocol: u16, decode: impl FnOnce() -> R) -> R {
-    struct Restore(Option<u16>);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            DECODING_FROM.set(self.0);
-        }
-    }
-    let older = (protocol < PROTOCOL_VERSION).then_some(protocol);
-    let _restore = Restore(DECODING_FROM.replace(older));
-    decode()
-}
-
-/// Whether the value being decoded comes from a peer before `protocol`.
-pub fn decoding_before(protocol: u16) -> bool {
-    DECODING_FROM.get().is_some_and(|older| older < protocol)
+    cagents_repository::peer_encoding::decoding_from(
+        (protocol < PROTOCOL_VERSION).then_some(protocol),
+        decode,
+    )
 }
 
 #[cfg(test)]

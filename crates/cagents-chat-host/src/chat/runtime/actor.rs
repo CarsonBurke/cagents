@@ -260,6 +260,7 @@ impl Actor {
         self.output_read = false;
         self.write_started = None;
         self.started = Instant::now();
+        let policy = ProviderPolicy::of(self.adapter.as_ref(), spec);
         let child = spawn_provider(spec, &self.stop, wake, self.adapter.needs_private_temp())?
             .ok_or("Provider process unavailable")?;
         let process = crate::daemon::holder_registry::Process::read(child.child.id() as i32)
@@ -271,7 +272,7 @@ impl Actor {
         *self
             .provider_policy
             .lock()
-            .unwrap_or_else(|p| p.into_inner()) = ProviderPolicy::of(self.adapter.as_ref());
+            .unwrap_or_else(|p| p.into_inner()) = policy;
         Ok(initial)
     }
 
@@ -1116,7 +1117,6 @@ impl Actor {
         }
         state.requests.clear();
         state.request_readings.clear();
-        state.request_declines.clear();
         state.generation = state.generation.saturating_add(1);
         self.dirty = true;
         self.resident_dirty = true;
@@ -3220,12 +3220,6 @@ impl Actor {
                             .map(|reading| (action.id.clone(), reading))
                     })
                     .collect();
-                let declines: Vec<String> = request
-                    .actions
-                    .iter()
-                    .filter(|action| self.adapter.answer_declines(&request.id, &action.id))
-                    .map(|action| action.id.clone())
-                    .collect();
                 let reading = crate::chat::RequestReading {
                     line: self.adapter.approval_line(request),
                     answers,
@@ -3244,7 +3238,6 @@ impl Actor {
                 // size.
                 self.change_files.carry(request, &state.requests);
                 state.request_readings.insert(request.id.clone(), reading);
-                state.request_declines.insert(request.id.clone(), declines);
             }
             Event::RequestResolved { id } => match self.request_ids.resolve(id) {
                 Some(shown) => *id = shown,
@@ -3299,12 +3292,6 @@ impl Actor {
             let requests = &state.requests;
             state
                 .request_readings
-                .retain(|id, _| requests.iter().any(|request| &request.id == id));
-        }
-        if !state.request_declines.is_empty() {
-            let requests = &state.requests;
-            state
-                .request_declines
                 .retain(|id, _| requests.iter().any(|request| &request.id == id));
         }
         name_changed

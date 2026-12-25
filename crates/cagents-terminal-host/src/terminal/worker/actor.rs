@@ -4118,7 +4118,12 @@ impl Worker {
         let matching_epoch = |pid| -> Result<Option<u64>, String> {
             let record = match table::record(pid) {
                 Ok(record) => record,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::NotFound
+                        || error.raw_os_error() == Some(libc::ESRCH) =>
+                {
+                    return Ok(None);
+                }
                 Err(error) => return Err(error.to_string()),
             };
             if record.bsd.pbsi_status == libc::SZOMB || record.bsd.pbsi_flags & CONTROLLING_TTY == 0

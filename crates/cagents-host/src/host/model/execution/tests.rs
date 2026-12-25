@@ -5059,7 +5059,7 @@ fn late_identity_confirmation_keeps_a_stopped_agent_stopped() {
 
 /// 0.2.19 saves no name for an Oh My Pi conversation that no window shows, but
 /// tells it to the update that kills it.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn an_agent_is_given_the_name_a_killed_daemon_kept_to_itself() {
     use crate::{

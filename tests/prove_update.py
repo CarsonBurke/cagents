@@ -914,5 +914,66 @@ class Trial(unittest.TestCase):
         self.assertEqual(found, ["another_version_serves"] * 3)
 
 
+class DarwinProof(unittest.TestCase):
+    def test_darwin_target_installer_prefix_and_allow_runs(self):
+        with tempfile.TemporaryDirectory(dir="/var/tmp") as folder:
+            root = Path(folder)
+            (root / ".cagents-fixture-root").touch()
+            source, feed = root / "old", root / "feed"
+            source.mkdir()
+            (feed / "latest/download").mkdir(parents=True)
+            (feed / "latest/download/release-metadata-2.json").write_text('{"version": "0.2.20"}')
+            (source / "cagents-0.2.19-aarch64-apple-darwin.tar.gz").touch()
+            with patch.object(proof.torture.sys, "platform", "darwin"):
+                self.assertEqual(proof.platform_target(), "aarch64-apple-darwin")
+                self.assertEqual(proof.platform_installer(), "install-macos.sh")
+                self.assertEqual(
+                    proof.platform_install_prefix(root),
+                    root / "home/Library/Application Support/cagents-install",
+                )
+                self.assertEqual(proof.installed_versions(source, feed), ("0.2.19", "0.2.20"))
+                run = object.__new__(proof.Proof)
+                run.home = root / "home"
+                run.runtime_subdir = root / "rt/cagents"
+                run.options = SimpleNamespace(chats=4)
+                run.others = SimpleNamespace(chats={})
+                run.allow_runs()
+                limits = run.home / "Library/Application Support/dev.cagents.cagents/agent-concurrency.toml"
+                self.assertTrue(limits.is_file())
+                self.assertIn("total = 24", limits.read_text(encoding="utf-8"))
+        with patch.object(proof.flushes.sys, "platform", "darwin"):
+            reason = proof.flushes.cant_trace()
+            self.assertIsNotNone(reason)
+            self.assertIn("Linux-only", reason)
+
+    def test_point_feed_atomically_switches_feeds_and_parser_validates_flags(self):
+        with tempfile.TemporaryDirectory(dir="/var/tmp") as folder:
+            root = Path(folder)
+            for name, ver in (("f1", "0.2.20"), ("f2", "0.2.21")):
+                (root / name / "latest/download").mkdir(parents=True)
+                (root / name / f"download/v{ver}").mkdir(parents=True)
+                (root / name / "latest/download/release-metadata-2.json").write_text(
+                    json.dumps({"version": ver})
+                )
+            active = root / "active-feed"
+            proof.point_feed(active, root / "f1")
+            self.assertEqual(proof.feed_version(active), "0.2.20")
+            proof.point_feed(active, root / "f2")
+            self.assertEqual(proof.feed_version(active), "0.2.21")
+        import contextlib, io
+        with patch.object(proof.torture, "check_caller_authority"), \
+                patch.object(proof.torture.sys, "platform", "darwin"):
+            buf = io.StringIO()
+            with contextlib.redirect_stderr(buf), self.assertRaises(SystemExit) as cm:
+                proof.main(["--install", "/tmp/a", "--feed", "/tmp/b", "--windows"])
+            self.assertEqual(cm.exception.code, 2)
+            self.assertIn("unsupported on macOS", buf.getvalue())
+            buf = io.StringIO()
+            with contextlib.redirect_stderr(buf), self.assertRaises(SystemExit) as cm:
+                proof.main(["--version", "a=/tmp", "--route", "a,a", "--then-feed", "/tmp/c"])
+            self.assertEqual(cm.exception.code, 2)
+            self.assertIn("--then-feed", buf.getvalue())
+
+
 if __name__ == "__main__":
     unittest.main()

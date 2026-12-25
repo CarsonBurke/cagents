@@ -2118,8 +2118,10 @@ pub(super) fn mode_arrived(
     let Some(held) = modes.hold(&place.name, Duration::ZERO) else {
         return false;
     };
-    // They can have chosen another since.
-    if modes.get(&place.name).is_some() || !has() {
+    // They can have chosen another since. And nothing was noted above while
+    // someone still held the mode, as who chose it does at first.
+    if modes.get(&place.name).is_some() || modes.awaits_wider(&place.name, place.instance) || !has()
+    {
         return false;
     }
     if place.provider == Provider::Codex {
