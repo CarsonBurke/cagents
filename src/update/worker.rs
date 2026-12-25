@@ -155,12 +155,14 @@ pub(super) fn completion_message(
             pane_notes,
         }) => {
             let message = match handoff {
-                Handoff::NoDaemon => NO_DAEMON_INSTALLED,
-                Handoff::Served => "Update installed; saved windows reopened",
+                Handoff::NoDaemon => NO_DAEMON_INSTALLED.into(),
+                Handoff::Served => "Update installed; saved windows reopened".into(),
+                #[cfg(target_os = "linux")]
+                Handoff::Replaced => format!("Updated to cagents {}", job.version),
             };
             match pane_notes {
                 Some(notes) => format!("{message}\n\n{notes}"),
-                None => message.into(),
+                None => message,
             }
         }
         Err(_) if settled_failure => job.message.clone(),

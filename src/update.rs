@@ -158,6 +158,9 @@ const NO_DAEMON_INSTALLED: &str = "The application files are installed. No daemo
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Handoff {
     Served,
+    /// The old service was killed under what it hosted.
+    #[cfg(target_os = "linux")]
+    Replaced,
     NoDaemon,
 }
 

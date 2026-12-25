@@ -587,8 +587,8 @@ impl Parked {
                 .get_ref()
                 .is_some_and(|cause| cause.is::<AdmissionRejected>())
         {
-            // The reject is sent before the daemon can open the store or
-            // publish ownership. Settle that exact child before rolling back.
+            // It never served. End that exact child before anything goes
+            // back, since it may have the store open.
             let child = self.child.as_mut().unwrap();
             let _ = child.kill();
             if let Err(error) = child.wait() {

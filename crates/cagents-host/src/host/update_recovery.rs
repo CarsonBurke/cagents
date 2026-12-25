@@ -463,7 +463,10 @@ pub(super) fn continue_ended(host: &SharedHost, ended: &std::path::Path) -> Resu
     let mut registry = registry.lock().unwrap_or_else(|p| p.into_inner());
     let now_ms = crate::chat::now_ms().unwrap_or(0);
     for chat in ended {
-        registry.continue_ended_agent(chat.id(), chat.permission_mode(), now_ms)?;
+        if let Err(error) = registry.continue_ended_agent(chat.id(), chat.permission_mode(), now_ms)
+        {
+            tracing::warn!(%error, chat = %chat.id(), "an agent that ended with the service before won't go on by itself");
+        }
     }
     Ok(())
 }

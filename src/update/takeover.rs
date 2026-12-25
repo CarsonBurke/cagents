@@ -35,6 +35,11 @@ const CLOSE_WAIT: Duration = Duration::from_secs(45);
 const NOTE_WAIT: Duration = Duration::from_secs(10);
 /// How much longer a service may take to start for each session it finds again.
 const SESSION_WAIT: Duration = Duration::from_secs(3);
+/// The same when nobody could say how many sessions there are.
+const SESSIONS_WAIT: Duration = Duration::from_secs(300);
+/// What the registry and its log may grow by between their copy's space being
+/// taken and its being made.
+const STORE_GROWTH: u64 = 8 << 20;
 
 /// Finishes the update `job_id` in place of the installed version's worker,
 /// which waits for the installer that runs this. False leaves the update to
@@ -55,8 +60,8 @@ pub fn take_over(job_id: &str) -> Result<bool, UpdateError> {
         };
         let replaced = result.is_ok();
         let result = finish_worker(&state, &mut job, result, &mut floor::Survivors::default());
-        let recorded =
-            read_job(&state)?.is_some_and(|saved| saved.id == job.id && saved.phase == job.phase);
+        let recorded = read_job(&state)
+            .is_ok_and(|saved| saved.is_some_and(|it| it.id == job.id && it.phase == job.phase));
         if !recorded && !replaced {
             return result.map(|()| true);
         }
@@ -86,7 +91,8 @@ pub(super) fn forget(job: &str) {
 /// What a killed service hosted.
 #[derive(Default, Serialize, Deserialize)]
 struct Hosted {
-    sessions: u32,
+    /// How many sessions it had, if it could say.
+    sessions: Option<u32>,
     /// The conversations at work that ended with it.
     ended: Vec<EndedChat>,
 }
@@ -122,18 +128,17 @@ impl Hosted {
         })
     }
 
-    /// Asks the running service. A chat whose helper keeps its provider isn't
-    /// touched by the kill.
-    fn observe(paths: &RuntimePaths) -> Result<Self, UpdateError> {
+    /// Asks the running service, whose answers stay in `self` as far as it
+    /// gave any. A chat whose helper keeps its provider isn't touched by the
+    /// kill. Messages a provider hadn't taken yet are with the windows, which
+    /// saved them and give them back.
+    fn observe(&mut self, paths: &RuntimePaths) -> Result<(), UpdateError> {
         let mut service = source::Client::connect(&paths.socket)
             .map_err(|error| invalid(error.to_string()))?
             .with_busy_patience(source::BusyPatience::shared_for(NOTE_WAIT));
         let impact = service.upgrade_impact(impact::Policy::Interrupt)?;
+        self.sessions = Some(impact.sessions.len().try_into().unwrap_or(u32::MAX));
         let chats = service.list_chats()?;
-        let mut hosted = Self {
-            sessions: impact.sessions.len().try_into().unwrap_or(u32::MAX),
-            ended: Vec::new(),
-        };
         for session in impact.sessions {
             if session.kind != impact::SessionKind::NativeChat
                 || session.disposition == impact::Disposition::Continues
@@ -145,14 +150,13 @@ impl Hosted {
             };
             match service.capture_chat_snapshot(chat.clone()) {
                 Ok(snapshot) => {
-                    hosted
-                        .ended
+                    self.ended
                         .extend(EndedChat::observe(session.title, chat, &snapshot));
                 }
                 Err(error) => eprintln!("Could not see what a chat is doing: {error}"),
             }
         }
-        Ok(hosted)
+        Ok(())
     }
 }
 
@@ -344,8 +348,9 @@ impl Takeover<'_> {
     /// A service finds its sessions again before it serves. One that can't
     /// start ends, so this is for one that hangs.
     fn start_timeout(&self) -> Result<Duration, UpdateError> {
+        let sessions = self.hosted().sessions;
         Ok(crate::install_guard::daemon_start_timeout()?
-            + SESSION_WAIT.saturating_mul(self.hosted().sessions))
+            + sessions.map_or(SESSIONS_WAIT, |count| SESSION_WAIT.saturating_mul(count)))
     }
 
     fn is_candidate(&self, process: &PinnedProcess) -> bool {
@@ -372,6 +377,7 @@ impl Takeover<'_> {
             Some(CurrentExchange::prepare(prefix, &link, &current)?)
         };
         self.kept.begin(&self.previous)?;
+        self.kept.reserve()?;
         Ok(Prepared {
             stamp,
             standby,
@@ -433,16 +439,16 @@ impl Takeover<'_> {
         prepared.standby.check_running()?;
         let standby = PinnedProcess::open(prepared.standby.pid())?;
         if let Some(running) = self.running()? {
-            let hosted = Hosted::observe(&self.paths).unwrap_or_else(|error| {
-                eprintln!("Could not see what the previous version hosts: {error}");
-                Hosted::default()
-            });
+            let mut hosted = Hosted::default();
+            if let Err(error) = hosted.observe(&self.paths) {
+                eprintln!("Could not see all the previous version hosts: {error}");
+            }
             self.kept.note_hosted(&hosted)?;
             stop(&running)?;
         }
         let lease = self.lease()?;
         let timeout = self.start_timeout()?;
-        self.kept.copy_stores()?;
+        self.kept.copy_stores().map_err(in_plain_words)?;
         if let Some(selection) = prepared.selection.take() {
             selection.commit()?;
         }
@@ -474,7 +480,10 @@ impl Takeover<'_> {
         let timeout = self.start_timeout()?;
         let pid = standby.map(PinnedProcess::pid);
         match installed::confirm_daemon_ready(&self.daemon(), pid, timeout) {
-            Err(error) if self.serves_candidate() => {
+            Err(error)
+                if self.serves_candidate()
+                    && source::Client::connect(&self.paths.socket).is_ok() =>
+            {
                 eprintln!("{error}");
                 Ok(())
             }
@@ -512,7 +521,7 @@ impl Takeover<'_> {
         let pane_notes = self.reopen(guard, &self.candidate.version_root);
         self.job.in_flight = self.interrupted();
         Completion {
-            handoff: Handoff::Served,
+            handoff: Handoff::Replaced,
             pane_notes,
         }
     }
@@ -532,7 +541,7 @@ impl Takeover<'_> {
                 notes
             }
             Err(error) => Some(format!(
-                "Not every window opened again. Open cagents to get them back. {error}"
+                "Not every window opened again. What was in them is saved. {error}"
             )),
         }
     }
@@ -561,6 +570,11 @@ impl Takeover<'_> {
         eprintln!("{reason}");
         let new = self.job.version.clone();
         let old = self.previous.file_name().unwrap_or_default().display();
+        let went_wrong = if self.kept.has_stores() {
+            format!("cagents {new} didn't work here")
+        } else {
+            format!("The update to cagents {new} couldn't be finished")
+        };
         let _ = set_phase(
             self.state,
             self.job,
@@ -574,9 +588,7 @@ impl Takeover<'_> {
             .unwrap_or_default();
         self.job.in_flight = self.interrupted();
         match back {
-            Ok(()) => invalid(format!(
-                "cagents {new} didn't start here, so {old} is back. {reason}{windows}"
-            )),
+            Ok(()) => invalid(format!("{went_wrong}, so {old} is back. {reason}{windows}")),
             Err(error) => {
                 eprintln!("{error}");
                 let kept = match self.kept.set_aside() {
@@ -590,7 +602,7 @@ impl Takeover<'_> {
                     }
                 };
                 invalid(format!(
-                    "cagents {new} didn't start here, and {old} didn't start again either. {error}{kept}{windows}"
+                    "{went_wrong}, and {old} didn't start again either. {error}{kept}{windows}"
                 ))
             }
         }
@@ -702,6 +714,37 @@ impl Kept {
         Ok(fs::rename(partial, self.hosted())?)
     }
 
+    /// Takes the space the copies need while the previous version still
+    /// serves: a full disk is no reason to end it.
+    fn reserve(&self) -> io::Result<()> {
+        if self.directory.join("stores").try_exists()? {
+            return Ok(());
+        }
+        let partial = self.directory.join("partial");
+        create_directory(&partial)?;
+        for name in STORES {
+            let size = optional(fs::metadata(self.data.join(name)))?.map_or(0, |file| file.len());
+            let size = libc::off_t::try_from(size.saturating_add(STORE_GROWTH))
+                .map_err(io::Error::other)?;
+            let copy = Self::open_copy(&partial.join(name))?;
+            // SAFETY: the descriptor stays open during the call.
+            match unsafe { libc::posix_fallocate(copy.as_raw_fd(), 0, size) } {
+                0 => {}
+                error => return Err(io::Error::from_raw_os_error(error)),
+            }
+        }
+        Ok(())
+    }
+
+    fn open_copy(path: &Path) -> io::Result<File> {
+        fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(path)
+    }
+
     /// Copies the stores nobody has open. Copies an earlier run finished stay:
     /// the new version may have changed the stores since.
     fn copy_stores(&self) -> io::Result<()> {
@@ -710,12 +753,24 @@ impl Kept {
             return Ok(());
         }
         let partial = self.directory.join("partial");
-        optional(fs::remove_dir_all(&partial))?;
         create_directory(&partial)?;
         for name in STORES {
-            optional(fs::copy(self.data.join(name), partial.join(name)))?;
+            let copied = partial.join(name);
+            let Some(mut store) = optional(File::open(self.data.join(name)))? else {
+                optional(fs::remove_file(copied))?;
+                continue;
+            };
+            // Into the space `reserve` took.
+            let mut copy = Self::open_copy(&copied)?;
+            let length = io::copy(&mut store, &mut copy)?;
+            copy.set_len(length)?;
         }
         fs::rename(partial, stores)
+    }
+
+    /// Whether the new version may have had the stores.
+    fn has_stores(&self) -> bool {
+        self.directory.join("stores").exists()
     }
 
     /// Goes on where an earlier run ended: a file no longer kept is back.
@@ -770,6 +825,15 @@ impl Kept {
             self.set_aside()?;
         }
         optional(fs::remove_dir_all(&self.directory)).map(drop)
+    }
+}
+
+fn in_plain_words(error: io::Error) -> UpdateError {
+    match error.kind() {
+        io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded => {
+            invalid("There is no space left on the disk.")
+        }
+        _ => error.into(),
     }
 }
 
@@ -870,6 +934,7 @@ mod tests {
         kept.begin(Path::new("/prefix/versions/0.2.19")).unwrap();
         create_directory(&kept.directory.join("partial")).unwrap();
         fs::write(kept.directory.join("partial").join(STORES[0]), "o").unwrap();
+        assert!(!kept.has_stores());
 
         // Nothing was changed yet, so there is nothing to put back.
         kept.put_back_stores().unwrap();
@@ -880,6 +945,31 @@ mod tests {
             read(&kept.directory.join("stores")),
             some(["old", "old log"])
         );
+    }
+
+    #[test]
+    fn the_copies_take_their_space_before_the_service_ends() {
+        let data = tempfile::tempdir().unwrap();
+        let kept = Kept::beside(data.path().to_owned(), JOB);
+        fs::write(data.path().join(STORES[0]), "old").unwrap();
+        kept.begin(Path::new("/prefix/versions/0.2.19")).unwrap();
+        kept.reserve().unwrap();
+        let reserved = kept.directory.join("partial").join(STORES[0]);
+        assert_eq!(fs::metadata(reserved).unwrap().len(), STORE_GROWTH + 3);
+
+        // It wrote more before it ended, and never had a log.
+        fs::write(data.path().join(STORES[0]), "old and more").unwrap();
+        kept.copy_stores().unwrap();
+        let stores = kept.directory.join("stores");
+        assert_eq!(
+            read(&stores),
+            vec![Some("old and more".to_owned()), None, None]
+        );
+
+        fs::write(data.path().join(STORES[0]), "new").unwrap();
+        kept.reserve().unwrap();
+        kept.copy_stores().unwrap();
+        assert_eq!(read(&stores)[0].as_deref(), Some("old and more"));
     }
 
     #[test]
@@ -957,7 +1047,7 @@ mod tests {
         assert!(EndedChat::read(&kept.hosted()).unwrap().is_empty());
         kept.begin(Path::new("/prefix/versions/0.2.19")).unwrap();
         let hosted = Hosted {
-            sessions: 3,
+            sessions: Some(3),
             ended: observe(&at_work).into_iter().collect(),
         };
         kept.note_hosted(&hosted).unwrap();

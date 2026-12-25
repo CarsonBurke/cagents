@@ -352,9 +352,6 @@ pub(super) fn perform(
     };
     let root = candidate.root();
     let layout = locate(&crate::process::current_executable()?)?;
-    let (source_protocol, _) = source::inspect_identity(None)?;
-    // Retain the exact installation boundary even for an older source.
-    let source_owner = installed_daemon_owner(&layout)?;
     if layout.version_root != root {
         return Err(invalid(
             "the installed candidate changed; inspect the installation again",
@@ -366,6 +363,9 @@ pub(super) fn perform(
     {
         return replaced;
     }
+    let (source_protocol, _) = source::inspect_identity(None)?;
+    // Retain the exact installation boundary even for an older source.
+    let source_owner = installed_daemon_owner(&layout)?;
     let selection = Selection::capture(&layout)?;
     set_phase(
         state,
