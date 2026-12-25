@@ -41,6 +41,8 @@ pub fn start(watcher: Program, hands: Arc<AtomicBool>) -> io::Result<(UnixStream
         old: speaker,
         new: None,
         attempt: 0,
+        started: Instant::now(),
+        let_go: None,
         watcher,
         follows: None,
         hands,
@@ -144,6 +146,9 @@ struct Host {
     old: Speaker,
     new: Option<New>,
     attempt: u64,
+    /// The new program, and since when the window stands still for it.
+    started: Instant,
+    let_go: Option<Instant>,
     watcher: Program,
     /// See [`window_words::Window::follows`].
     follows: Option<u32>,
@@ -210,7 +215,19 @@ impl Host {
                     tell(&self.old, Word::Stay(ask, crashed));
                 }
                 Act::Start(program) => self.start(&program),
-                Act::TellOld(word) => tell(&self.old, word),
+                Act::TellOld(word) => {
+                    match word {
+                        Word::LetGo(_) => self.let_go = Some(Instant::now()),
+                        // This process may be gone as soon as it is said.
+                        Word::End => tracing::info!(
+                            prepared = ?self.let_go.and_then(|at| at.checked_duration_since(self.started)),
+                            stood_still = ?self.let_go.map(|at| at.elapsed()),
+                            "another program has this window now"
+                        ),
+                        _ => {}
+                    }
+                    tell(&self.old, word);
+                }
                 Act::TellNew(word) => {
                     if let Some(new) = &self.new {
                         tell(&new.speaker, word);
@@ -228,7 +245,7 @@ impl Host {
                 }
                 Act::Over(outcome) => {
                     match outcome {
-                        Outcome::Replaced => tracing::info!("another program has this window now"),
+                        Outcome::Replaced => {}
                         Outcome::Untouched(why) => {
                             tracing::warn!(%why, "this window keeps its program");
                         }
@@ -245,6 +262,7 @@ impl Host {
 
     fn start(&mut self, program: &Program) {
         self.attempt += 1;
+        (self.started, self.let_go) = (Instant::now(), None);
         let started = spawn(program).and_then(|(child, listener, speaker)| {
             self.new = Some(New { child, speaker });
             listen(listener, self.say.clone(), Some(self.attempt))
