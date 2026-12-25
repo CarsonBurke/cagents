@@ -17,9 +17,10 @@
 //!
 //! Both judge the version and not the files. A damaged database is repaired by
 //! the next start of any version, so it is left out, unless it is the one
-//! without which nothing can start. And what the installed version can't open
-//! or read either is no worse after the update. Only that version can tell, so
-//! the new one just notes what it couldn't, and `--back` looks at the originals.
+//! without which nothing can start: every version has to open that one. Any
+//! other that the installed version can't open is no worse after the update,
+//! and neither is what it can't read. Only that version can tell, so the new
+//! one just notes what it couldn't, and `--back` looks at the originals.
 
 use std::{
     cell::RefCell,
@@ -65,7 +66,8 @@ const MARKER: &str = "try-out.json";
 const TIMES: u64 = 5;
 /// The same for the way back alone: another copy, its log, and what a start
 /// writes to the copies. A copy of an original is deleted before the database
-/// is copied for that, so it fits too.
+/// is copied for that, so it fits too, unless a change failed: then the original
+/// is changed as well, and where that takes too much room it can be tried again.
 const TIMES_BACK: u64 = 3;
 /// What has to stay free besides, for everything else that runs.
 const RESERVE: u64 = 256 << 20;
@@ -124,9 +126,7 @@ impl Refusal {
     /// up meanwhile is told by what SQLite says of it, or by looking again.
     fn of_version(cant: &str, store: &Store, error: &str, directory: &Path) -> Self {
         let error = unquoted(error);
-        let passing = crate::terminal_ipc::says_disk_is_full(&error)
-            || says_disk_fails(&error)
-            || free_space(directory).is_ok_and(|free| free < RESERVE);
+        let passing = passes(&error) || free_space(directory).is_ok_and(|free| free < RESERVE);
         Self {
             reason: format!(
                 "cagents {} {cant} {}: {error}",
@@ -138,10 +138,17 @@ impl Refusal {
     }
 }
 
-/// Whether SQLite or the system says in `error` that the disk didn't read or
-/// write, which tells nothing about what is on it.
-fn says_disk_fails(error: &str) -> bool {
-    ["disk I/O error", "(os error 5)"]
+/// Whether `error`, which is [`unquoted`], is about what this computer can do at
+/// the moment. That tells nothing about what is saved or who reads it.
+fn passes(error: &str) -> bool {
+    crate::terminal_ipc::says_disk_is_full(error)
+        || [
+            "disk I/O error",
+            "(os error 5)",
+            "unable to open database file",
+            "out of memory",
+            "database is locked",
+        ]
         .iter()
         .any(|report| error.contains(report))
 }
@@ -468,7 +475,7 @@ fn try_out_in(data: &Path, directory: &Path) -> Tried {
             }
             Err(error) => {
                 let refusal = Refusal::of_version("can't open", store, &error, &directory);
-                if refusal.passing {
+                if refusal.passing || store.is_workspace() {
                     return Err(refusal);
                 }
                 // Only the installed version can tell whether it does. The
@@ -528,7 +535,8 @@ fn try_back_in(data: &Path, directory: &Path) -> Tried {
             Ok(read) => read,
             Err(error) => {
                 let refusal = blamed(error);
-                if refusal.passing || original(&BTreeSet::new())?.is_some() {
+                if refusal.passing || store.is_workspace() || original(&BTreeSet::new())?.is_some()
+                {
                     return Err(refusal);
                 }
                 // Before the update it couldn't either.
@@ -559,10 +567,15 @@ fn try_back_in(data: &Path, directory: &Path) -> Tried {
         }
         if let Err(error) = try_changing(store, &copy, &directory)? {
             let refusal = blamed(error);
+            if refusal.passing {
+                return Err(refusal);
+            }
             // Damage that nobody finds until a write comes across it can stand
             // in the way there as well.
-            if refusal.passing || changes_original(store, data, &directory)? {
-                return Err(refusal);
+            match try_changing_original(store, data, &directory)?.map_err(blamed) {
+                Err(before) if before.passing => return Err(before),
+                Err(before) if before.reason == refusal.reason => {}
+                _ => return Err(refusal),
             }
         }
     }
@@ -586,23 +599,27 @@ fn try_changing(
     copy_of(copy, &changed).map_err(|error| {
         Refusal::passing(format!("A copy of {} can't be made: {error}", store.holds))
     })?;
-    Ok((store.read)(&new)
-        .and_then(|()| (store.write)(&changed))
-        .and_then(|()| try_deleting(&changed, &new)))
+    // Neither what is saved nor another version has a part in this.
+    (store.read)(&new).map_err(|error| {
+        Refusal::passing(format!(
+            "A new database for {} can't be made: {}",
+            store.holds,
+            unquoted(&error)
+        ))
+    })?;
+    Ok((store.write)(&changed).and_then(|()| try_deleting(&changed, &new)))
 }
 
-/// Whether [`try_changing`] succeeds with the original of `store` in `data`,
-/// opened by no other version before.
-fn changes_original(store: &Store, data: &Path, directory: &Path) -> Result<bool, Refusal> {
+/// The same with the original of `store` in `data`, as no other version left it.
+fn try_changing_original(
+    store: &Store,
+    data: &Path,
+    directory: &Path,
+) -> Result<Result<(), String>, Refusal> {
     let (_own, copy) = own_original(store, data, directory)?;
-    let changed = match (store.read)(&copy) {
-        Ok(()) => try_changing(store, &copy, directory)?,
-        unopened => unopened,
-    };
-    match changed.map_err(|error| Refusal::of_version("can't change", store, &error, directory)) {
-        Ok(()) => Ok(true),
-        Err(refusal) if refusal.passing => Err(refusal),
-        Err(_) => Ok(false),
+    match (store.read)(&copy) {
+        Ok(()) => try_changing(store, &copy, directory),
+        unopened => Ok(unopened),
     }
 }
 
@@ -811,12 +828,18 @@ fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
 
 /// Copies the original of `store` in `data` to `to`. False if there is none, or
 /// if it is damaged: SQLite can still read much of such a file, so what goes
-/// wrong with it later would seem to be a version's fault. A link counts as
-/// none, since every version refuses to open one.
+/// wrong with it later would seem to be a version's fault. A link, which every
+/// version refuses to open, counts as none too.
 fn copy_original(store: &Store, data: &Path, to: &Path) -> Result<bool, Refusal> {
     let original = data.join(&store.name);
     if original.is_symlink() {
-        return Ok(false);
+        return if store.is_workspace() {
+            Err(Refusal::passing(
+                "The database of your projects and agents is a link here, which no version opens.",
+            ))
+        } else {
+            Ok(false)
+        };
     }
     let copied = copy_of(&original, to);
     let damage = match copied {
@@ -947,25 +970,42 @@ fn workspace(path: &Path) -> Result<(), String> {
 fn read_listed(registry: &model::Registry) -> Result<(), String> {
     registry.subscriber_snapshot()?;
     for agent in registry.agents(None)? {
-        if let Some((run, _)) = registry.latest_agent_run_state(agent.id)? {
-            let read = registry.latest_agent_run(agent.id).is_ok();
-            saw("agent_runs", &run.to_string(), read);
+        let id = agent.id.to_string();
+        let latest = registry.latest_agent_run_state(agent.id);
+        if let Some((run, _)) = listed("latest_runs", &id, latest)?.flatten() {
+            let read = registry.latest_agent_run(agent.id);
+            listed("agent_runs", &run.to_string(), read)?;
         }
-        registry.waiting_agent_runs(agent.id)?;
+        listed("waiting_runs", &id, registry.waiting_agent_runs(agent.id))?;
     }
-    registry.queued_agent_runs()?;
-    registry.held_agent_runs()?;
-    registry.active_automation_firings()?;
+    listed("queued_runs", "", registry.queued_agent_runs())?;
+    listed("held_runs", "", registry.held_agent_runs())?;
+    listed("active_firings", "", registry.active_automation_firings())?;
     let mut after = None;
-    loop {
-        let page = registry.automations(after, usize::MAX)?;
-        let Some(last) = page.last() else {
-            return Ok(());
-        };
+    while let Some(page) = listed(
+        "automation_list",
+        "",
+        registry.automations(after, usize::MAX),
+    )? {
+        let Some(last) = page.last() else { break };
         after = Some(last.id);
         for automation in page {
-            let read = registry.automation(automation.id).is_ok();
-            saw("automations", &automation.id.to_string(), read);
+            let read = registry.automation(automation.id);
+            listed("automations", &automation.id.to_string(), read)?;
+        }
+    }
+    Ok(())
+}
+
+/// What was `read` of row `id` of `table`, or of the list of that name. The
+/// service opens the database without it, so if it can't be read that is
+/// [noted](saw) and no error, unless it only failed this time.
+fn listed<T>(table: &str, id: &str, read: Result<T, String>) -> Result<Option<T>, String> {
+    match read {
+        Err(error) if passes(&unquoted(&error)) => Err(error),
+        read => {
+            saw(table, id, read.is_ok());
+            Ok(read.ok())
         }
     }
 }

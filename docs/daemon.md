@@ -714,7 +714,8 @@ version that can't open a database or read a row which the installed one can,
 and one that leaves either so that the installed one no longer can. What the
 installed version can't read, open or change anyway is no reason, so in doubt
 `--back` looks at a fresh copy of the original. The new version can't tell, so
-it refuses nothing over what it can't use itself.
+it only notes what it can't use itself. The workspace store is the exception:
+nothing starts without it, so both refuse if they can't open it.
 
 Later versions may add fields to the file, which older ones ignore, but never
 change or drop one. A file without `unopened` says that all were opened.

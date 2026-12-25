@@ -1,5 +1,9 @@
 use super::*;
-use crate::model::TerminalId;
+use crate::{
+    agent::Provider,
+    agent_execution::{Destination, Origin, Spec, Submit, Surface, Target},
+    model::TerminalId,
+};
 
 const INSTALLED: u32 = 65;
 /// Stands for what a person saved.
@@ -185,37 +189,155 @@ fn the_service_goes_on_writing_while_it_is_copied() {
 
 #[test]
 fn a_store_that_neither_version_opens_is_no_reason() {
-    for name in [model::FILE_NAME, candidates::FILE_NAME] {
-        let (_root, data, copies) = saved();
-        change(&data.join(name), "PRAGMA user_version = 9999");
+    let (_root, data, copies) = saved();
+    let name = candidates::FILE_NAME;
+    change(&data.join(name), "PRAGMA user_version = 9999");
 
-        try_out_in(&data, &copies).unwrap();
+    try_out_in(&data, &copies).unwrap();
 
-        let marker = Marker::read(&copies).unwrap();
-        assert!(marker.stores.contains(&PathBuf::from(name)));
-        assert_eq!(marker.unopened, BTreeSet::from([PathBuf::from(name)]));
-        try_back_in(&data, &copies).unwrap();
+    let marker = Marker::read(&copies).unwrap();
+    assert!(marker.stores.contains(&PathBuf::from(name)));
+    assert_eq!(marker.unopened, BTreeSet::from([PathBuf::from(name)]));
+    try_back_in(&data, &copies).unwrap();
 
-        // The newer version may well open it.
-        mark(&copies, |marker| marker.unopened.clear());
-        try_back_in(&data, &copies).unwrap();
+    // The newer version may well open it.
+    mark(&copies, |marker| marker.unopened.clear());
+    try_back_in(&data, &copies).unwrap();
+}
+
+/// The installed version may not be asked, or may be no better.
+#[test]
+fn nothing_excuses_a_version_that_can_not_open_the_projects() {
+    let (_root, data, copies) = saved();
+    let registry = data.join(model::FILE_NAME);
+    change(&registry, "PRAGMA user_version = 9999");
+    let refused = try_out_in(&data, &copies).unwrap_err();
+    assert!(
+        refused
+            .reason
+            .contains(" can't open your projects and agents: "),
+        "{}",
+        refused.reason
+    );
+    assert!(!refused.passing);
+
+    let (_root, data, copies) = tried();
+    for registry in [
+        data.join(model::FILE_NAME),
+        copy_in(&copies, model::FILE_NAME),
+    ] {
+        change(&registry, "PRAGMA user_version = 9999");
     }
+    assert!(!try_back_in(&data, &copies).unwrap_err().passing);
+}
+
+#[test]
+fn a_list_that_neither_version_can_read_is_no_reason() {
+    let (_root, data, copies) = saved();
+    let path = data.join(model::FILE_NAME);
+    let mut registry = model::Registry::at(&path).unwrap();
+    registry
+        .apply(&ModelEdit::OpenProject {
+            repository: data.clone(),
+            name: "Its own".into(),
+            kind: ProjectKind::Folder,
+        })
+        .unwrap();
+    let submitted = registry
+        .submit_agent(
+            &Origin::User,
+            &Submit {
+                name: None,
+                destination: Destination::New(Spec {
+                    provider: Provider::Claude,
+                    account: None,
+                    target: Target {
+                        repository: data.clone(),
+                        directory: data.clone(),
+                        placement: None,
+                    },
+                    surface: Surface::Chat,
+                    model: None,
+                    permission_mode: None,
+                    reasoning_effort: None,
+                }),
+                prompt: SECRET.into(),
+                idempotency_key: "one".into(),
+            },
+            1,
+        )
+        .unwrap();
+    drop(registry);
+    change(
+        &path,
+        "UPDATE agent_runs SET request = json_remove(request, '$.prompt')",
+    );
+
+    try_out_in(&data, &copies).unwrap();
+
+    let list = Row {
+        store: model::FILE_NAME.into(),
+        table: "waiting_runs".into(),
+        id: submitted.agent.id.to_string(),
+    };
+    assert_eq!(
+        Marker::read(&copies).unwrap().left_out,
+        BTreeSet::from([list])
+    );
+    try_back_in(&data, &copies).unwrap();
+
+    // Had this version read it before, the newer one would have broken it.
+    change(
+        &path,
+        "UPDATE agent_runs SET request = json_set(request, '$.prompt', 'Go on')",
+    );
+    let refused = try_back_in(&data, &copies).unwrap_err();
+    assert!(
+        refused
+            .reason
+            .ends_with("can't read any more: waiting runs (1)"),
+        "{}",
+        refused.reason
+    );
+    assert!(!refused.passing);
+    change(
+        &path,
+        "UPDATE agent_runs SET request = json_remove(request, '$.prompt')",
+    );
+    try_back_in(&data, &copies).unwrap();
+
+    // And it doesn't hide that there is no way back.
+    change(
+        &copy_in(&copies, model::FILE_NAME),
+        "PRAGMA user_version = 9999",
+    );
+    assert!(!try_back_in(&data, &copies).unwrap_err().passing);
 }
 
 /// Every version refuses to follow it, so none can be tried on what it names.
 #[test]
 fn a_store_that_is_a_link_is_no_reason() {
     let (root, data, copies) = saved();
-    let candidates = data.join(candidates::FILE_NAME);
-    let elsewhere = root.path().join("elsewhere.sqlite3");
-    fs::rename(&candidates, &elsewhere).unwrap();
-    std::os::unix::fs::symlink(&elsewhere, &candidates).unwrap();
-    assert!(candidates::try_out(&candidates).is_err());
+    let link = |name: &str| {
+        let elsewhere = root.path().join(name);
+        fs::rename(data.join(name), &elsewhere).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, data.join(name)).unwrap();
+    };
+    link(candidates::FILE_NAME);
+    assert!(candidates::try_out(&data.join(candidates::FILE_NAME)).is_err());
 
     try_out_in(&data, &copies).unwrap();
 
     assert!(!copy_in(&copies, candidates::FILE_NAME).exists());
     try_back_in(&data, &copies).unwrap();
+
+    // Without the projects, nothing would have been tried.
+    link(model::FILE_NAME);
+    let again = root.path().canonicalize().unwrap().join("again");
+    fs::create_dir(&again).unwrap();
+    let refused = try_out_in(&data, &again).unwrap_err();
+    assert!(refused.reason.contains("is a link here"));
+    assert!(refused.passing);
 }
 
 #[test]
@@ -296,6 +418,10 @@ fn what_is_no_fault_of_the_version_passes() {
         ("SQLite state store error: disk I/O error", true),
         ("Input/output error (os error 5)", true),
         ("Work board store: database or disk is full", true),
+        ("database is locked", true),
+        ("unable to open database file: /somewhere", true),
+        ("out of memory", true),
+        ("database table is locked: schedules", false),
         (
             "invalid type: string \"disk I/O error\", expected a map",
             false,
@@ -648,13 +774,26 @@ fn what_stands_in_the_way_of_a_write_is_a_reason() {
     try_back_in(&data, &copies).unwrap();
 
     // What was in the way before the update isn't the newer version's doing.
-    for database in [
-        data.join(schedules::FILE_NAME),
-        copy_in(&copies, schedules::FILE_NAME),
-    ] {
-        change(&database, &trigger("DELETE"));
+    let copy = copy_in(&copies, schedules::FILE_NAME);
+    for database in [&data.join(schedules::FILE_NAME), &copy] {
+        change(database, &trigger("DELETE"));
     }
     try_back_in(&data, &copies).unwrap();
+
+    // But that is no excuse for something else.
+    change(
+        &copy,
+        "DROP TRIGGER theirs;
+         CREATE TRIGGER theirs BEFORE DELETE ON schedules
+         BEGIN SELECT RAISE(ABORT, 'more of theirs'); END;",
+    );
+    let refused = try_back_in(&data, &copies).unwrap_err();
+    assert!(
+        refused.reason.ends_with("more of theirs"),
+        "{}",
+        refused.reason
+    );
+    assert!(!refused.passing);
 }
 
 #[test]
