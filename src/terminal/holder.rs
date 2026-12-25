@@ -83,8 +83,16 @@ impl Recovery {
     pub fn preserves_history(&self, current: &Self) -> Result<bool, String> {
         if let (Some(reference), Some(prior)) = (&self.archived_history, &current.archived_history)
         {
-            if self.source == current.source {
-                return Ok(reference == prior && self.previous_sources == current.previous_sources);
+            let unchanged = reference == prior
+                && self.source.same_ownership(&current.source)
+                && self.previous_sources.len() == current.previous_sources.len()
+                && self
+                    .previous_sources
+                    .iter()
+                    .zip(&current.previous_sources)
+                    .all(|(next, known)| next.same_ownership(known));
+            if unchanged || self.source == current.source {
+                return Ok(unchanged);
             }
             let store = crate::upgrade::handoff::Store::observe_existing()?
                 .ok_or("The terminal holder lineage store is missing")?;
@@ -99,10 +107,11 @@ impl Recovery {
         // reader still has the fixed size limit of its original protocol.
         let next = self.clone().with_history()?;
         let current = current.clone().with_history()?;
-        Ok(current
-            .previous_sources
-            .iter()
-            .all(|source| next.previous_sources.contains(source)))
+        Ok(current.previous_sources.iter().all(|known| {
+            next.previous_sources
+                .iter()
+                .any(|source| source.same_ownership(known))
+        }))
     }
 
     pub fn with_history(mut self) -> Result<Self, String> {

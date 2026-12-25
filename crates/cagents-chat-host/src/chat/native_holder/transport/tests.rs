@@ -2700,3 +2700,10 @@ fn send_and_receive_handle_would_block_and_report_clean_timeout() {
     .unwrap_err();
     assert_ne!(closed_write_err, "Native holder write timed out");
 }
+
+/// An earlier version takes only holders with a number it knows, and holders
+/// outlive the version that started them.
+#[test]
+fn the_protocol_number_is_the_one_every_version_takes() {
+    assert_eq!(PROTOCOL, 3);
+}

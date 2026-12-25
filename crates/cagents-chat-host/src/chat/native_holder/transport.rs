@@ -37,6 +37,8 @@ use std::{
 mod codex_helpers;
 
 const ARGUMENT: &str = "--cagents-native-holder";
+/// Stays as it is: a holder runs on across updates and the way back, and an
+/// earlier version takes no holder with a later number.
 const PROTOCOL: u32 = 3;
 const TIMEOUT: Duration = Duration::from_secs(5);
 // RPCs that fsync durable lineage records to XDG_DATA_HOME need headroom beyond
