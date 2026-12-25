@@ -999,6 +999,9 @@ pub(crate) fn observe_fixture_startup(phase: &'static str, error: Option<&str>) 
 /// reported, so a start that ends anywhere in between leaves the rest to the
 /// next.
 fn save_abandoned_identities(host: &SharedHost) {
+    /// A way to a conversation that needs neither its card nor its ID.
+    const RESUME_IT: &str =
+        "choose Resume chat in the new tab (+) menu and look for it under its folder.";
     use crate::model::TerminalId;
     use crate::upgrade::handoff::{AbandonedArchive, UnattachedChat};
     use std::collections::BTreeSet;
@@ -1177,7 +1180,9 @@ fn save_abandoned_identities(host: &SharedHost) {
                 .and_then(|entry| entry.launch.session_id.as_deref());
             tell(
                 chat,
-                format!("{ending}, and the chat now belongs to another conversation"),
+                format!(
+                    "{ending}, and this chat's card has since moved on to another conversation. To open this one again, {RESUME_IT}"
+                ),
             );
             tracing::warn!(
                 %chat,
@@ -1190,7 +1195,7 @@ fn save_abandoned_identities(host: &SharedHost) {
             tell(
                 chat,
                 format!(
-                    "{ending}, and the conversation's ID could not be saved to its card: {error}"
+                    "{ending}, and the conversation's ID could not be saved to its card: {error}. If its card opens without it, {RESUME_IT}"
                 ),
             );
         }

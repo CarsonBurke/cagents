@@ -726,8 +726,9 @@ conversations, and the next daemon start saves each ID to the agent and pane
 still showing that exact chat, also if starts that failed had restarted it. A
 chat that another conversation was started in keeps that one. `cagents daemon
 status` names each chat whose ID could not be saved, until the next daemon
-start. Reopen those conversations manually from their provider session storage;
-do not delete checkpoint evidence just to get past an ownership error.
+start. Reopen those conversations with **Resume chat** in the new tab (+) menu,
+which lists saved conversations by title and folder; do not delete checkpoint
+evidence just to get past an ownership error.
 
 ### Legacy installations
 

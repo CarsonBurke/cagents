@@ -2699,7 +2699,8 @@ mod tests {
             assert_eq!(told[0].id, moved.source.id);
             assert_eq!(told[0].conversation, moved.launch.session_id);
             assert!(
-                told[0].reason.starts_with("The update was abandoned"),
+                told[0].reason.starts_with("The update was abandoned")
+                    && told[0].reason.contains("Resume chat"),
                 "{}",
                 told[0].reason
             );
