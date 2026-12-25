@@ -292,12 +292,30 @@ pub fn window_name(window: &UsageWindow) -> &str {
         .unwrap_or(&window.label)
 }
 
-/// The `(pool_key, bucket_id)` of an Antigravity quota window (`agy:POOL:BUCKET`).
-fn antigravity_bucket(window: &UsageWindow) -> Option<(&str, &str)> {
+/// Which Antigravity model pool `window` belongs to, if any.
+fn antigravity_pool(window: &UsageWindow) -> Option<routing::AntigravityPool> {
     if window.kind != WindowKind::Scoped {
         return None;
     }
-    window.key.strip_prefix("agy:")?.rsplit_once(':')
+    if let Some((_, bucket)) = routing::AntigravityPool::bucket(window) {
+        if bucket.starts_with("gemini-") {
+            return Some(routing::AntigravityPool::Gemini);
+        }
+        if bucket.starts_with("3p-") {
+            return Some(routing::AntigravityPool::ClaudeAndGpt);
+        }
+    }
+    model_pool(window).map(|pool| {
+        if pool
+            .as_bytes()
+            .get(..6)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"gemini"))
+        {
+            routing::AntigravityPool::Gemini
+        } else {
+            routing::AntigravityPool::ClaudeAndGpt
+        }
+    })
 }
 
 /// Whether `window` is a special allowance rather than the account's main
@@ -305,24 +323,8 @@ fn antigravity_bucket(window: &UsageWindow) -> Option<(&str, &str)> {
 /// Antigravity, any pool other than its main Gemini pool (such as the
 /// third-party `3p-…` pool, "Claude and GPT models").
 pub fn is_special_allowance(window: &UsageWindow) -> bool {
-    if window.kind != WindowKind::Scoped {
-        return false;
-    }
-    if let Some(pool) = model_pool(window) {
-        if let Some((_, bucket)) = antigravity_bucket(window) {
-            if bucket.starts_with("gemini-") {
-                return false;
-            }
-            if bucket.starts_with("3p-") {
-                return true;
-            }
-        }
-        return !pool
-            .as_bytes()
-            .get(..6)
-            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"gemini"));
-    }
-    true
+    window.kind == WindowKind::Scoped
+        && antigravity_pool(window) != Some(routing::AntigravityPool::Gemini)
 }
 
 /// How a summary row or bar names `window`: the account's main pool needs no
@@ -336,13 +338,72 @@ pub fn summary_label(window: &UsageWindow) -> &str {
     }
 }
 
-/// Whether `model` draws on Antigravity's third-party special pool ("Claude
-/// and GPT models") rather than its main Gemini pool.
-pub fn is_antigravity_third_party_model(model: &str) -> bool {
-    matches!(
-        routing::AntigravityPool::for_model(model),
-        Some(routing::AntigravityPool::ClaudeAndGpt)
-    )
+/// Which pool of an account a summary targets: the account's main models, or
+/// Antigravity's third-party pool for a chat or agent running on a Claude or
+/// GPT model through Antigravity.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AllowanceFocus {
+    #[default]
+    Main,
+    AntigravityThirdParty,
+}
+
+impl AllowanceFocus {
+    pub fn for_model(provider: Provider, model: Option<&str>) -> Self {
+        if provider == Provider::Antigravity
+            && matches!(
+                model.and_then(routing::AntigravityPool::for_model),
+                Some(routing::AntigravityPool::ClaudeAndGpt)
+            )
+        {
+            Self::AntigravityThirdParty
+        } else {
+            Self::Main
+        }
+    }
+}
+
+/// How urgent the shorter limit beside a leading week is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShorterState {
+    Calm,
+    /// Past [`CRITICAL_FRACTION`]: warn and say when it resets.
+    Critical,
+    /// Used up while ordinary usage isn't explicitly allowed: work stops now.
+    Out,
+}
+
+/// The single summary rule shared by every surface (pop-up, status bar, chat
+/// footer, account pickers, table, CLI and phone): the ring/leading window,
+/// the shorter limit on the same models, whether the target allowance has
+/// refilled, what window the account waits on while limited, and whether the
+/// account needs attention.
+#[derive(Clone, Copy, Debug)]
+pub struct UsageSummary<'a> {
+    pub standing: UsageStatus,
+    pub lead: Option<&'a UsageWindow>,
+    pub shorter: Option<(&'a UsageWindow, ShorterState)>,
+    pub waiting: Option<&'a UsageWindow>,
+    pub refilled: bool,
+    pub limited_beyond: bool,
+    pub needs_attention: bool,
+}
+
+impl UsageSummary<'_> {
+    /// Whether the shorter limit warns (past [`CRITICAL_FRACTION`] or used up).
+    pub fn shorter_warns(&self) -> bool {
+        matches!(
+            self.shorter,
+            Some((_, ShorterState::Critical | ShorterState::Out))
+        )
+    }
+
+    /// Whether work on the target models has stopped right now.
+    pub fn is_exhausted(&self) -> bool {
+        self.limited_beyond
+            || self.lead.is_some_and(|window| window.used >= 1.0)
+            || matches!(self.shorter, Some((_, ShorterState::Out)))
+    }
 }
 
 /// Documented process credentials and provider selectors that outrank a CLI's
@@ -1602,51 +1663,40 @@ impl UsageSnapshot {
         })
     }
 
-    /// The window every summary of an account leads with as of `now` - the
-    /// chat footer's ring, the status bar's chip, each row of the account
-    /// pickers, the phone's - so that one account never shows two figures at
-    /// once: the longest limit of the account's main models (its week, or
-    /// where a provider reports no week, the longest it does report).
-    ///
-    /// Special allowances (one Claude model's own week, or Antigravity's
-    /// third-party `3p-…` pool) never lead while there is anything else. A
-    /// window whose reset time has passed since its figure was read has been
-    /// refilled, so its old figure does not lead; with every main window
-    /// refilled, none does.
-    pub fn lead_window(&self, now: u64) -> Option<&UsageWindow> {
-        lead(self.windows_with_resets(now))
+    /// The summary of this snapshot's main models as of `now` (ring window,
+    /// shorter limit, refill, waiting window, attention).
+    pub fn summary(&self, now: u64) -> UsageSummary<'_> {
+        self.summary_for(AllowanceFocus::Main, now)
     }
 
-    /// Like [`Self::lead_window`], choosing the pool `model` draws on for
-    /// Antigravity when that pool is reported (so a chat on a Claude or GPT
-    /// model through Antigravity leads with that pool's week).
-    pub fn lead_window_for_model(
-        &self,
-        provider: Provider,
-        model: Option<&str>,
-        now: u64,
-    ) -> Option<&UsageWindow> {
-        lead_for_model(provider, model, self.windows_with_resets(now))
+    /// Like [`Self::summary`], targeting `focus`.
+    pub fn summary_for(&self, focus: AllowanceFocus, now: u64) -> UsageSummary<'_> {
+        summarize(Some(self.verdict()), self.windows_with_resets(now), focus)
+    }
+
+    /// The window every summary of an account leads with as of `now`: the
+    /// longest non-reset limit of the account's main models.
+    pub fn lead_window(&self, now: u64) -> Option<&UsageWindow> {
+        self.summary(now).lead
     }
 
     /// The shorter non-reset limit on the same models as `lead` (Claude's
     /// session, Antigravity's 5-hour), if any.
     pub fn shorter_window(&self, lead: &UsageWindow, now: u64) -> Option<&UsageWindow> {
-        shorter(self.windows_with_resets(now), lead)
+        shorter_of(self.windows_with_resets(now), lead)
     }
 
     /// All windows in display order: the main models' longest limit first (the
     /// week), then their shorter limit(s), then special allowances grouped by
     /// pool or scope with each group's longest limit first.
     pub fn ordered_windows(&self) -> Vec<&UsageWindow> {
-        self.ordered_windows_leading_with(None)
+        self.ordered_windows_for(AllowanceFocus::Main)
     }
 
-    /// Like [`Self::ordered_windows`], placing `lead`'s allowance group first
-    /// when `lead` belongs to a special pool.
-    pub fn ordered_windows_leading_with(&self, lead: Option<&UsageWindow>) -> Vec<&UsageWindow> {
-        let mut special_groups: Vec<&UsageWindow> = Vec::new();
-        let group_index = |window: &UsageWindow, groups: &mut Vec<&UsageWindow>| -> usize {
+    /// Like [`Self::ordered_windows`], placing `focus`'s pool first when it is
+    /// reported.
+    pub fn ordered_windows_for(&self, focus: AllowanceFocus) -> Vec<&UsageWindow> {
+        fn group_index<'a>(window: &'a UsageWindow, groups: &mut Vec<&'a UsageWindow>) -> usize {
             if let Some(pos) = groups
                 .iter()
                 .position(|representative| same_allowance_group(representative, window))
@@ -1656,14 +1706,20 @@ impl UsageSnapshot {
                 groups.push(window);
                 groups.len() - 1
             }
-        };
+        }
+        let target_third_party = focus == AllowanceFocus::AntigravityThirdParty
+            && self.windows.iter().any(|window| {
+                antigravity_pool(window) == Some(routing::AntigravityPool::ClaudeAndGpt)
+            });
+        let mut special_groups: Vec<&UsageWindow> = Vec::new();
         let mut indexed: Vec<(u8, usize, u64, u8, usize, &UsageWindow)> = self
             .windows
             .iter()
             .enumerate()
             .map(|(pos, window)| {
-                let primary_lead = lead.is_some_and(|lead| same_allowance_group(lead, window));
-                let tier = if primary_lead {
+                let tier = if target_third_party
+                    && antigravity_pool(window) == Some(routing::AntigravityPool::ClaudeAndGpt)
+                {
                     0
                 } else if !is_special_allowance(window) {
                     1
@@ -1754,8 +1810,7 @@ impl UsageSnapshot {
     /// read, as of `now`: refilled, though only the next check can give the
     /// figures. A special allowance still running does not hold the account.
     pub fn refilled(&self, now: u64) -> bool {
-        let mut main = main_windows(self.windows_with_resets(now)).peekable();
-        main.peek().is_some() && main.all(|(_, reset)| reset)
+        self.summary(now).refilled
     }
 
     /// How the account stands as of `now`, given the windows that have reset
@@ -1764,12 +1819,13 @@ impl UsageSnapshot {
         standing(self.verdict(), self.windows_with_resets(now))
     }
 
-    /// Whether, as of `now`, the account is limited in a way that `shown`,
-    /// the window a summary shows, doesn't say: there is no figure, or the
-    /// provider refused work without any spent window explaining it.
+    /// Whether, as of `now`, the account is limited in a way that `shown` and
+    /// its shorter limit don't say: there is no figure, no spent window
+    /// explains the refusal, or the spent window is neither the lead nor its
+    /// shorter limit.
     pub fn limited_beyond(&self, shown: Option<&UsageWindow>, now: u64) -> bool {
-        self.summary_status(now) == UsageStatus::Limited
-            && (shown.is_none() || self.waiting_window(now).is_none())
+        let summary = self.summary(now);
+        summary.standing == UsageStatus::Limited && (shown.is_none() || summary.limited_beyond)
     }
 
     /// The window that decides when this account next runs out.
@@ -1908,18 +1964,6 @@ fn account_windows<'a>(
     windows.filter(move |(window, _)| !account_wide || window.kind != WindowKind::Scoped)
 }
 
-/// The windows of the account's main models: non-special windows when any
-/// exist, falling back to all windows only when an account reports nothing
-/// else.
-fn main_windows<'a>(
-    windows: impl Iterator<Item = (&'a UsageWindow, bool)> + Clone,
-) -> impl Iterator<Item = (&'a UsageWindow, bool)> + Clone {
-    let has_main = windows
-        .clone()
-        .any(|(window, _)| !is_special_allowance(window));
-    windows.filter(move |(window, _)| !has_main || !is_special_allowance(window))
-}
-
 /// How long `window` runs in seconds, falling back to its kind or name when
 /// the provider omitted a span.
 fn effective_span(window: &UsageWindow) -> u64 {
@@ -1936,14 +1980,12 @@ fn effective_span(window: &UsageWindow) -> u64 {
             if name.eq_ignore_ascii_case("weekly")
                 || name.eq_ignore_ascii_case("week")
                 || window.key.ends_with("weekly")
-                || window.key.ends_with(":weekly")
             {
                 SEVEN_DAYS
             } else if name.eq_ignore_ascii_case("5-hour")
                 || name.eq_ignore_ascii_case("5h")
                 || name.eq_ignore_ascii_case("session")
                 || window.key.ends_with("5h")
-                || window.key.ends_with(":5h")
             {
                 FIVE_HOURS
             } else {
@@ -1962,32 +2004,13 @@ fn window_kind_length_rank(kind: WindowKind) -> u8 {
     }
 }
 
-/// The longest of `windows`, breaking ties by kind (weekly before session),
-/// then fuller, then sooner reset.
-fn longest<'a>(windows: impl IntoIterator<Item = &'a UsageWindow>) -> Option<&'a UsageWindow> {
-    windows.into_iter().max_by(|left, right| {
-        effective_span(left)
-            .cmp(&effective_span(right))
-            .then_with(|| {
-                window_kind_length_rank(left.kind).cmp(&window_kind_length_rank(right.kind))
-            })
-            .then_with(|| {
-                left.used
-                    .partial_cmp(&right.used)
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            })
-            .then_with(|| {
-                let left = left.resets_at.unwrap_or(i64::MAX);
-                let right = right.resets_at.unwrap_or(i64::MAX);
-                right.cmp(&left)
-            })
-    })
-}
-
 /// Whether `left` and `right` meter the same set of models.
 fn same_allowance_group(left: &UsageWindow, right: &UsageWindow) -> bool {
     if model_pool(left).is_some() || model_pool(right).is_some() {
-        return match (antigravity_bucket(left), antigravity_bucket(right)) {
+        return match (
+            routing::AntigravityPool::bucket(left),
+            routing::AntigravityPool::bucket(right),
+        ) {
             (Some((a, _)), Some((b, _))) => a == b,
             _ => model_pool(left) == model_pool(right),
         };
@@ -2009,28 +2032,6 @@ fn same_allowance_group(left: &UsageWindow, right: &UsageWindow) -> bool {
     false
 }
 
-fn antigravity_pool_matches(pool: routing::AntigravityPool, window: &UsageWindow) -> bool {
-    let Some(name) = model_pool(window) else {
-        return false;
-    };
-    if let Some((_, bucket)) = antigravity_bucket(window) {
-        if bucket.starts_with("gemini-") {
-            return matches!(pool, routing::AntigravityPool::Gemini);
-        }
-        if bucket.starts_with("3p-") {
-            return matches!(pool, routing::AntigravityPool::ClaudeAndGpt);
-        }
-    }
-    let is_gemini = name
-        .as_bytes()
-        .get(..6)
-        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"gemini"));
-    match pool {
-        routing::AntigravityPool::Gemini => is_gemini,
-        routing::AntigravityPool::ClaudeAndGpt => !is_gemini,
-    }
-}
-
 /// The fullest of the account-level `windows` that haven't reset, for
 /// [`info::RemainingWindow::tightest`].
 fn tightest_lead<'a>(
@@ -2043,44 +2044,9 @@ fn tightest_lead<'a>(
     )
 }
 
-/// The longest of the main-model `windows` that haven't reset.
-fn lead<'a>(
-    windows: impl Iterator<Item = (&'a UsageWindow, bool)> + Clone,
-) -> Option<&'a UsageWindow> {
-    longest(
-        main_windows(windows)
-            .filter(|(_, reset)| !reset)
-            .map(|(window, _)| window),
-    )
-}
-
-/// Like [`lead`], narrowed to `model`'s Antigravity pool when reported.
-fn lead_for_model<'a>(
-    provider: Provider,
-    model: Option<&str>,
-    windows: impl Iterator<Item = (&'a UsageWindow, bool)> + Clone,
-) -> Option<&'a UsageWindow> {
-    if provider == Provider::Antigravity
-        && let Some(pool) = model.and_then(routing::AntigravityPool::for_model)
-    {
-        let mut pool_all = windows
-            .clone()
-            .filter(|(window, _)| antigravity_pool_matches(pool, window))
-            .peekable();
-        if pool_all.peek().is_some() {
-            return longest(
-                pool_all
-                    .filter(|(_, reset)| !reset)
-                    .map(|(window, _)| window),
-            );
-        }
-    }
-    lead(windows)
-}
-
 /// The shorter non-reset limit on the same models as `lead`.
-fn shorter<'a>(
-    windows: impl Iterator<Item = (&'a UsageWindow, bool)> + Clone,
+fn shorter_of<'a>(
+    windows: impl Iterator<Item = (&'a UsageWindow, bool)>,
     lead: &UsageWindow,
 ) -> Option<&'a UsageWindow> {
     let lead_span = effective_span(lead);
@@ -2101,6 +2067,112 @@ fn shorter<'a>(
             })
             .map(|(window, _)| window),
     )
+}
+
+/// Compute [`UsageSummary`] from any `(window, reset)` iterator (shared by
+/// [`UsageSnapshot`] and [`info::RemainingWindow`]).
+fn summarize<'a>(
+    verdict: Option<Verdict>,
+    windows: impl Iterator<Item = (&'a UsageWindow, bool)> + Clone,
+    focus: AllowanceFocus,
+) -> UsageSummary<'a> {
+    let current_standing = verdict.map_or(UsageStatus::Ok, |v| standing(v, windows.clone()));
+    let waiting = (current_standing == UsageStatus::Limited)
+        .then(|| holding(windows.clone()))
+        .flatten();
+    let target_third_party = focus == AllowanceFocus::AntigravityThirdParty
+        && windows
+            .clone()
+            .any(|(w, _)| antigravity_pool(w) == Some(routing::AntigravityPool::ClaudeAndGpt));
+    let has_main = !target_third_party && windows.clone().any(|(w, _)| !is_special_allowance(w));
+    let in_target = |window: &UsageWindow| -> bool {
+        if target_third_party {
+            antigravity_pool(window) == Some(routing::AntigravityPool::ClaudeAndGpt)
+        } else if has_main {
+            !is_special_allowance(window)
+        } else {
+            true
+        }
+    };
+    let mut target_any = false;
+    let mut all_reset = true;
+    let mut lead: Option<&'a UsageWindow> = None;
+    for (window, reset) in windows.clone() {
+        if !in_target(window) {
+            continue;
+        }
+        target_any = true;
+        if reset {
+            continue;
+        }
+        all_reset = false;
+        let better = lead.is_none_or(|best| {
+            effective_span(window)
+                .cmp(&effective_span(best))
+                .then_with(|| {
+                    window_kind_length_rank(window.kind).cmp(&window_kind_length_rank(best.kind))
+                })
+                .then_with(|| {
+                    window
+                        .used
+                        .partial_cmp(&best.used)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+                .then_with(|| {
+                    best.resets_at
+                        .unwrap_or(i64::MAX)
+                        .cmp(&window.resets_at.unwrap_or(i64::MAX))
+                })
+                .is_gt()
+        });
+        if better {
+            lead = Some(window);
+        }
+    }
+    let refilled = target_any && all_reset;
+    let raw_shorter = lead.and_then(|lead| shorter_of(windows.clone(), lead));
+    let explained = waiting.is_some()
+        && (lead.is_some_and(|w| w.used >= 1.0) || raw_shorter.is_some_and(|w| w.used >= 1.0));
+    let limited_beyond = current_standing == UsageStatus::Limited && !explained;
+    let ordinary_allowed = verdict.and_then(|v| v.ordinary_usage_allowed);
+    let shorter = if limited_beyond || lead.is_some_and(|w| w.used >= 1.0) {
+        None
+    } else {
+        raw_shorter.map(|window| {
+            let state = if window.used >= 1.0 && ordinary_allowed != Some(true) {
+                ShorterState::Out
+            } else if window.used > CRITICAL_FRACTION {
+                ShorterState::Critical
+            } else {
+                ShorterState::Calm
+            };
+            (window, state)
+        })
+    };
+    let any_window_warns = windows
+        .clone()
+        .any(|(w, reset)| !reset && w.used > WARNING_FRACTION);
+    let needs_attention = match current_standing {
+        UsageStatus::NeedsLogin | UsageStatus::Limited => true,
+        UsageStatus::Unavailable => false,
+        UsageStatus::Ok | UsageStatus::Warning => {
+            lead.is_some_and(|w| w.used > WARNING_FRACTION)
+                || matches!(
+                    shorter,
+                    Some((_, ShorterState::Critical | ShorterState::Out))
+                )
+                || (current_standing == UsageStatus::Warning && !any_window_warns)
+        }
+    };
+    UsageSummary {
+        standing: current_standing,
+        lead,
+        shorter,
+        waiting,
+        refilled,
+        limited_beyond,
+        needs_attention,
+    }
 }
 
 /// The provider's own word on an account, as last read.
@@ -2755,7 +2827,11 @@ mod tests {
 
         // A chat on a Claude/GPT model through Antigravity leads with 3p's week.
         let special = usage
-            .lead_window_for_model(Provider::Antigravity, Some("claude-sonnet-4-5"), 0)
+            .summary_for(
+                AllowanceFocus::for_model(Provider::Antigravity, Some("claude-sonnet-4-5")),
+                0,
+            )
+            .lead
             .unwrap();
         assert_eq!(special.key, "agy:Claude and GPT models:3p-weekly");
         assert_eq!(summary_label(special), "Claude and GPT models · Weekly");
@@ -2767,7 +2843,11 @@ mod tests {
         // Gemini model still gets Gemini week.
         assert_eq!(
             usage
-                .lead_window_for_model(Provider::Antigravity, Some("gemini-3.8-flash"), 0)
+                .summary_for(
+                    AllowanceFocus::for_model(Provider::Antigravity, Some("gemini-3.8-flash")),
+                    0,
+                )
+                .lead
                 .unwrap()
                 .key,
             "agy:Gemini Models:gemini-weekly"

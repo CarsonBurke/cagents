@@ -145,28 +145,57 @@ fn one_line<'a>(
 
 /// How soon an account that warns stops work: one that is out before one
 /// that is running low, and of those, the one with the least left.
-fn urgency(
-    account: &AccountState,
-    chip: &Chip,
-    shorter: Option<&ShorterSummary>,
-    now: Millis,
-) -> (u8, f32) {
-    let lead_used = account.headline(now).map_or(1.0, |window| window.used);
-    let used = shorter
-        .filter(|shorter| shorter.warns)
-        .map_or(lead_used, |shorter| lead_used.max(shorter.used));
-    let lead_group = match chip.tone {
+fn account_attention(account: &AccountState, now: Millis) -> (bool, bool, (u8, f32)) {
+    let Some(snapshot) = &account.usage().snapshot else {
+        return (false, false, (3, 0.0));
+    };
+    if snapshot.status == UsageStatus::NeedsLogin {
+        return (true, false, (0, -1.0));
+    }
+    if snapshot.status == UsageStatus::Unavailable || account.usage().failure.is_some() {
+        return (false, false, (3, 0.0));
+    }
+    let summary = snapshot.summary(now);
+    let lead_tone = if summary.limited_beyond {
+        if is_stale(snapshot, now) {
+            ChipTone::Stale
+        } else if summary.lead.is_some() {
+            ChipTone::Exhausted
+        } else {
+            ChipTone::Attention
+        }
+    } else {
+        summary
+            .lead
+            .map_or(ChipTone::Stale, |window| account.usage_tone(window, now))
+    };
+    let shorter_stale = summary
+        .shorter
+        .is_some_and(|(window, _)| window_is_stale(snapshot, window, now));
+    let shorter_out =
+        !shorter_stale && matches!(summary.shorter, Some((_, account::ShorterState::Out)));
+    let shorter_warns = !shorter_stale && summary.shorter_warns();
+    let warns = lead_tone.warns() || shorter_warns;
+    let exhausted = lead_tone == ChipTone::Exhausted || shorter_out;
+    let lead_used = summary.lead.map_or(1.0, |window| window.used);
+    let used = match summary.shorter.filter(|_| shorter_warns) {
+        Some((shorter, _)) => lead_used.max(shorter.used),
+        None => lead_used,
+    };
+    let lead_group = match lead_tone {
         ChipTone::Attention => 0,
         ChipTone::Exhausted => 1,
         ChipTone::Low => 2,
         ChipTone::Current | ChipTone::Stale => 3,
     };
-    let shorter_group = match shorter.filter(|shorter| shorter.warns) {
-        Some(shorter) if shorter.out => 1,
-        Some(_) => 2,
-        None => 3,
+    let shorter_group = if shorter_out {
+        1
+    } else if shorter_warns {
+        2
+    } else {
+        3
     };
-    (lead_group.min(shorter_group), -used)
+    (warns, exhausted, (lead_group.min(shorter_group), -used))
 }
 
 impl Cagents {
@@ -376,17 +405,13 @@ impl Cagents {
     /// shorter limit is next to its end (or used up), or it needs sign-in.
     /// Never because a special allowance ran out.
     fn account_warns(&self, account: &AccountState, now: Millis) -> bool {
-        let mode = self.settings.account_usage_display;
-        self.lead_chip(account, now).tone.warns()
-            || shorter_summary(account, now, mode).is_some_and(|shorter| shorter.warns)
+        account_attention(account, now).0
     }
 
     /// Whether `account` has stopped work right now (its main week is
     /// exhausted/limited or its shorter limit is used up).
     fn account_exhausted(&self, account: &AccountState, now: Millis) -> bool {
-        let mode = self.settings.account_usage_display;
-        self.lead_chip(account, now).tone == ChipTone::Exhausted
-            || shorter_summary(account, now, mode).is_some_and(|shorter| shorter.out)
+        account_attention(account, now).1
     }
 
     /// The accounts in use that can't, or soon can't, take work, the most
@@ -394,14 +419,11 @@ impl Cagents {
     /// concern of the reader's: the popup still shows it.
     fn low_accounts_in_use(&self) -> Vec<&AccountState> {
         let now = self.account_ui.now_ms;
-        let mode = self.settings.account_usage_display;
         let mut low: Vec<_> = self
             .popup_accounts()
             .filter_map(|account| {
-                let chip = self.lead_chip(account, now);
-                let shorter = shorter_summary(account, now, mode);
-                (chip.tone.warns() || shorter.as_ref().is_some_and(|shorter| shorter.warns))
-                    .then(|| (urgency(account, &chip, shorter.as_ref(), now), account))
+                let (warns, _, order) = account_attention(account, now);
+                warns.then_some((order, account))
             })
             .collect();
         if low.is_empty() {
@@ -478,39 +500,40 @@ impl Cagents {
         let mode = self.settings.account_usage_display;
         let provider = account.account.provider;
         let lead = self.lead_chip(account, now);
-        let shorter = shorter_summary(account, now, mode);
+        let lead_window = account.headline(now);
+        let shorter = shorter_summary(account, now, mode).filter(|shorter| shorter.warns);
         let out = account
             .usage()
             .snapshot
             .as_ref()
-            .is_some_and(|snapshot| is_out(snapshot, account.headline(now), now));
-        let shorter_chip = |shorter: ShorterSummary| Chip {
-            text: shorter.text,
-            when: None,
-            usage_fraction: None,
-            tone: shorter.tone,
-            known: true,
-            tooltip: RichTip::new(account.name().to_owned()),
-        };
-        let mut figures = if chosen && !out {
-            let selected = self.settings.usage_preview_rows.get(provider.executable());
+            .is_some_and(|snapshot| is_out(snapshot, lead_window, now));
+        let selected = (chosen && !out)
+            .then(|| self.settings.usage_preview_rows.get(provider.executable()))
+            .flatten();
+        let mut figures = if selected.is_some() {
             let mut figures = preview_chips(account, account.name(), now, selected, mode);
-            if lead.tone.warns() && !figures.iter().any(|figure| figure.tone.warns()) {
+            let lead_selected = lead_window.is_some_and(|window| {
+                preview_row_included(selected, &preview_window_key(provider, window))
+            });
+            if lead.tone.warns() && !lead_selected {
                 figures.insert(0, choice_chip(account, now, mode));
-            }
-            if let Some(shorter) = shorter.filter(|shorter| shorter.warns)
-                && !selected.is_some_and(|rows| rows.iter().any(|row| row == &shorter.preview_key))
-            {
-                figures.push(shorter_chip(shorter));
             }
             figures
         } else {
-            let mut figures = vec![lead];
-            if let Some(shorter) = shorter.filter(|shorter| shorter.warns) {
-                figures.push(shorter_chip(shorter));
-            }
-            figures
+            vec![lead]
         };
+        if let Some(shorter) = shorter
+            && !preview_row_included(selected, &shorter.preview_key)
+        {
+            figures.push(Chip {
+                text: shorter.text,
+                when: None,
+                usage_fraction: None,
+                tone: shorter.tone,
+                known: true,
+                tooltip: RichTip::new(account.name().to_owned()),
+            });
+        }
         figures.retain(|figure| figure.known);
         let (agent, name) = self.bar_name(account);
         Segment {

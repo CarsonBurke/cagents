@@ -2114,7 +2114,7 @@ impl AccountState {
                 // explains belongs to that window, not the lead.
                 let status = snapshot.summary_status(now);
                 let status = if status == UsageStatus::Limited {
-                    if snapshot.waiting_window(now).is_some()
+                    if !snapshot.summary(now).limited_beyond
                         || account::is_special_allowance(window)
                     {
                         UsageStatus::Ok
@@ -2960,10 +2960,6 @@ pub(super) struct ShorterSummary {
     pub tone: ChipTone,
     /// Current and next to its end (`> BUDGET_CRITICAL`) or used up.
     pub warns: bool,
-    /// Current and used up: work on these models stops now.
-    pub out: bool,
-    /// Consumed fraction, for urgency ordering.
-    pub used: f32,
 }
 
 fn shorter_summary(
@@ -2971,61 +2967,53 @@ fn shorter_summary(
     now: Millis,
     mode: AccountUsageDisplay,
 ) -> Option<ShorterSummary> {
-    let lead = account.headline(now)?;
     let snapshot = account.usage().snapshot.as_ref()?;
-    shorter_summary_for(account, snapshot, lead, now, mode)
+    shorter_summary_from(account, snapshot, snapshot.summary(now), now, mode)
 }
 
-fn shorter_summary_for(
+fn shorter_summary_from(
     account: &AccountState,
     snapshot: &UsageSnapshot,
-    lead: &UsageWindow,
+    summary: account::UsageSummary<'_>,
     now: Millis,
     mode: AccountUsageDisplay,
 ) -> Option<ShorterSummary> {
-    if lead.used >= 1.0 || snapshot.limited_beyond(Some(lead), now) {
-        return None;
-    }
-    let shorter = snapshot.shorter_window(lead, now)?;
+    let (shorter, state) = summary.shorter?;
     let stale = account.usage().failure.is_some() || window_is_stale(snapshot, shorter, now);
     let name = account::window_name(shorter);
     let now_seconds = unix_seconds(now);
-    let stopped = !stale && shorter.used >= 1.0 && snapshot.ordinary_usage_allowed != Some(true);
-    let critical = !stale && shorter.used > design::BUDGET_CRITICAL;
-    let (text, tone, warns, out) = if stopped {
-        let text = match shorter.resets_at.filter(|at| *at > now_seconds) {
-            Some(at) => format!(
-                "{name}: out until {}",
-                account::format_local_moment(at, now_seconds)
-            ),
-            None => format!("{name}: out"),
-        };
-        (text, ChipTone::Exhausted, true, true)
-    } else if critical {
-        let figure = usage_figure(shorter.used, mode);
-        let text = match reset_countdown(shorter, now)
-            .filter(|_| shorter.resets_at.is_some_and(|at| at > now_seconds))
-        {
-            Some(countdown) => format!("{name}: {} · {countdown}", figure.text),
-            None => format!("{name}: {}", figure.text),
-        };
-        (text, ChipTone::Low, true, false)
-    } else {
-        let figure = usage_figure(shorter.used, mode);
-        (
-            format!("{name}: {}", figure.text),
+    let (text, tone, warns) = match state {
+        account::ShorterState::Out if !stale => {
+            let text = match shorter.resets_at.filter(|at| *at > now_seconds) {
+                Some(at) => format!(
+                    "{name}: out until {}",
+                    account::format_local_moment(at, now_seconds)
+                ),
+                None => format!("{name}: out"),
+            };
+            (text, ChipTone::Exhausted, true)
+        }
+        account::ShorterState::Critical if !stale => {
+            let figure = usage_figure(shorter.used, mode);
+            let text = match reset_countdown(shorter, now)
+                .filter(|_| shorter.resets_at.is_some_and(|at| at > now_seconds))
+            {
+                Some(countdown) => format!("{name}: {} · {countdown}", figure.text),
+                None => format!("{name}: {}", figure.text),
+            };
+            (text, ChipTone::Low, true)
+        }
+        _ => (
+            format!("{name}: {}", usage_figure(shorter.used, mode).text),
             ChipTone::Stale,
             false,
-            false,
-        )
+        ),
     };
     Some(ShorterSummary {
         preview_key: preview_window_key(account.account.provider, shorter),
         text,
         tone,
         warns,
-        out,
-        used: shorter.used,
     })
 }
 
@@ -3656,14 +3644,14 @@ fn account_gauge(
     now: Millis,
     mode: AccountUsageDisplay,
 ) -> Option<AccountGauge> {
-    account_gauge_for_model(account, None, now, mode)
+    account_gauge_for_focus(account, account::AllowanceFocus::Main, now, mode)
 }
 
-/// Like [`account_gauge`], showing the special pool's week when `model` draws
-/// on Antigravity's third-party pool (Claude and GPT models).
-fn account_gauge_for_model(
+/// Like [`account_gauge`], showing `focus`'s pool when reported (such as
+/// Antigravity's third-party pool for a chat on a Claude or GPT model).
+fn account_gauge_for_focus(
     account: &AccountState,
-    model: Option<&str>,
+    focus: account::AllowanceFocus,
     now: Millis,
     mode: AccountUsageDisplay,
 ) -> Option<AccountGauge> {
@@ -3674,29 +3662,15 @@ fn account_gauge_for_model(
     ) {
         return None;
     }
-    let provider = account.account.provider;
-    let for_model = provider == Provider::Antigravity
-        && model.is_some_and(account::is_antigravity_third_party_model);
+    let for_model = focus != account::AllowanceFocus::Main;
     let now_seconds = unix_seconds(now);
-    let lead = if for_model {
-        snapshot.lead_window_for_model(provider, model, now)
-    } else {
-        snapshot.lead_window(now)
-    };
-    let refilled = if for_model {
-        let mut pool = snapshot
-            .windows
-            .iter()
-            .filter(|window| account::is_special_allowance(window))
-            .peekable();
-        pool.peek().is_some() && pool.all(|window| snapshot.window_has_reset(window, now))
-    } else {
-        snapshot.refilled(now)
-    };
+    let summary = snapshot.summary_for(focus, now);
+    let lead = summary.lead;
+    let refilled = summary.refilled;
     // As the status bar's chip reads it: a provider that says ordinary use is
     // not allowed without any spent window explaining it is limited whatever
     // the figures say.
-    let limited = snapshot.limited_beyond(lead, now);
+    let limited = summary.limited_beyond;
     let old = lead.map_or_else(
         || usage_is_old(snapshot, now),
         |window| window_is_stale(snapshot, window, now),
@@ -3714,14 +3688,13 @@ fn account_gauge_for_model(
     } else {
         lead.map_or(ChipTone::Stale, |window| account.usage_tone(window, now))
     };
-    let shorter_warning = lead
-        .and_then(|lead| shorter_summary_for(account, snapshot, lead, now, mode))
+    let shorter_warning = shorter_summary_from(account, snapshot, summary, now, mode)
         .filter(|shorter| shorter.warns)
         .map(|shorter| (shorter.text, shorter.tone));
     // Week first, then the shorter limit, then special allowances (putting
     // this chat's pool first when it runs on a special pool).
     let mut rows: Vec<_> = snapshot
-        .ordered_windows_leading_with(for_model.then_some(lead).flatten())
+        .ordered_windows_for(focus)
         .into_iter()
         .map(|window| window_row_at(snapshot, window, now, mode))
         .collect();
@@ -4241,8 +4214,9 @@ impl ProviderChoices {
             if listed && account.usage().present {
                 choices.present += 1;
             }
-            let window = account.headline(state.now_ms);
             let snapshot = account.usage().snapshot.as_ref();
+            let summary = snapshot.map(|snapshot| snapshot.summary(state.now_ms));
+            let window = summary.and_then(|summary| summary.lead);
             let off_plan = snapshot.filter(|snapshot| snapshot.plan_unused());
             let mut detail = Vec::new();
             if let Some(plan) = account.plan().filter(|_| off_plan.is_none()) {
@@ -4252,24 +4226,26 @@ impl ProviderChoices {
             if let Some(snapshot) = snapshot.filter(|snapshot| snapshot.payer_unknown()) {
                 detail.push(snapshot.off_plan_label().into());
             }
-            let limited =
-                snapshot.is_some_and(|snapshot| snapshot.limited_beyond(window, state.now_ms));
+            let limited = summary.is_some_and(|summary| summary.limited_beyond);
             let out = snapshot
                 .filter(|snapshot| is_out(snapshot, window, state.now_ms))
                 .map(|snapshot| out_of_usage(snapshot, window, false, state.now_ms));
             // Windows that have all refilled read as unused, as the chip and
             // the ring read them, until the next check gives their figures.
-            let refilled = window.is_none() && account.refilled(state.now_ms);
+            let refilled = window.is_none() && summary.is_some_and(|summary| summary.refilled);
             let usage = window
                 .map(|window| usage_figure(window.used, display))
                 .or_else(|| refilled.then(|| usage_figure(0.0, display)));
             let tone = window.map_or(ChipTone::Stale, |window| {
                 account.usage_tone(window, state.now_ms)
             });
-            let shorter = out
-                .is_none()
-                .then(|| shorter_summary(account, state.now_ms, display))
-                .flatten();
+            let shorter =
+                snapshot
+                    .zip(summary)
+                    .filter(|_| out.is_none())
+                    .and_then(|(snapshot, summary)| {
+                        shorter_summary_from(account, snapshot, summary, state.now_ms, display)
+                    });
             match (snapshot, window.zip(usage.as_ref())) {
                 _ if limited && !account::reports_usage_limits(provider) => {
                     detail.push("No usage available".into())
@@ -4298,7 +4274,14 @@ impl ProviderChoices {
                 && snapshot.is_some_and(|snapshot| {
                     snapshot.windows.iter().any(account::is_special_allowance)
                 }))
-            .then(|| account_gauge_for_model(account, Some("claude-"), state.now_ms, display))
+            .then(|| {
+                account_gauge_for_focus(
+                    account,
+                    account::AllowanceFocus::AntigravityThirdParty,
+                    state.now_ms,
+                    display,
+                )
+            })
             .flatten();
             choices.accounts.push(Choice {
                 id: account.id.clone(),

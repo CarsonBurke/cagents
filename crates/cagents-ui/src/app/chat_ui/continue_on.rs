@@ -394,11 +394,14 @@ impl Cagents {
                         .is_some()
             })
             .map(|choice| {
-                (
-                    choice.id.clone(),
-                    choice.label.to_owned(),
-                    choice.detail.to_owned(),
-                )
+                let detail = match choice.shorter.filter(|shorter| shorter.warns) {
+                    Some(shorter) if !choice.detail.is_empty() => {
+                        format!("{} · {}", choice.detail, shorter.text)
+                    }
+                    Some(shorter) => shorter.text.clone(),
+                    None => choice.detail.to_owned(),
+                };
+                (choice.id.clone(), choice.label.to_owned(), detail)
             })
             .collect();
         (!accounts.is_empty()).then(|| ContinueOn {

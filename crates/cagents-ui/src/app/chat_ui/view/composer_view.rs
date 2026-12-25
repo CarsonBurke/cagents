@@ -1280,12 +1280,15 @@ impl Runtime {
                 return None;
             }
             let (words, tone) = gauge?.shorter_warning.as_ref()?;
-            Some(
-                design::caption(words.as_str())
-                    .wrapping(cosmic::iced::widget::text::Wrapping::None)
-                    .class(tone.alert_class())
-                    .into(),
-            )
+            let text =
+                crate::ui_controls::FadeText::caption(words.as_str()).class(tone.alert_class());
+            Some(if fit == FooterFit::Wide {
+                text.into()
+            } else {
+                text.limit(fit.label_limit())
+                    .least(FOOTER_NAME_LEAST)
+                    .into()
+            })
         };
         let glyph = |passive: bool| -> Element<'a, Message> {
             match gauge {
@@ -1464,37 +1467,28 @@ impl Runtime {
                     }
                     let mut text: Vec<Element<'a, Message>> =
                         vec![crate::ui_controls::fade_text(choice.label).into()];
-                    match (!choice.detail.is_empty(), choice.shorter) {
-                        (true, Some(shorter)) => {
-                            text.push(
-                                widget::row::with_children(vec![
-                                    design::caption(choice.detail)
-                                        .class(choice.tone.text_class())
-                                        .into(),
-                                    design::caption(shorter.text.as_str())
-                                        .class(shorter.tone.alert_class())
-                                        .into(),
-                                ])
+                    let mut captions: Vec<Element<'a, Message>> = Vec::new();
+                    if !choice.detail.is_empty() {
+                        captions.push(
+                            design::caption(choice.detail)
+                                .class(choice.tone.text_class())
+                                .into(),
+                        );
+                    }
+                    if let Some(shorter) = choice.shorter {
+                        captions.push(
+                            design::caption(shorter.text.as_str())
+                                .class(shorter.tone.alert_class())
+                                .into(),
+                        );
+                    }
+                    if !captions.is_empty() {
+                        text.push(
+                            widget::row::with_children(captions)
                                 .spacing(space::S)
                                 .wrap()
                                 .into(),
-                            );
-                        }
-                        (true, None) => {
-                            text.push(
-                                design::caption(choice.detail)
-                                    .class(choice.tone.text_class())
-                                    .into(),
-                            );
-                        }
-                        (false, Some(shorter)) => {
-                            text.push(
-                                design::caption(shorter.text.as_str())
-                                    .class(shorter.tone.alert_class())
-                                    .into(),
-                            );
-                        }
-                        (false, None) => {}
+                        );
                     }
                     row.push(
                         widget::column::with_children(text)

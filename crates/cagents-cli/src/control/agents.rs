@@ -3597,46 +3597,18 @@ fn provider_line(member: &Member) -> Option<&'static str> {
 /// Whether an account's standing is worth a line in a run's status: its
 /// allowance for this agent's models is past the warning mark (or its shorter
 /// limit is next to its end), used up, or needs a new sign-in, or its
-/// provider still refuses it.
-/// Once one of the reading's windows has reset, its Warning or Limited
-/// counts only while a relevant window that has not reset is still past the
-/// warning mark: the old status no longer says anything about the allowance.
-/// A special allowance running out does not warn an agent on the main models.
-/// A reading that is merely old is still believed.
+/// provider still refuses it. A special allowance running out does not warn
+/// an agent on the main models, and a reading that is merely old is still
+/// believed.
 fn account_needs_attention(
     account: &cagents::agent_execution::directory::SessionAccount,
-    provider: Option<Provider>,
+    provider: Option<cagents::agent::Provider>,
     model: Option<&str>,
 ) -> bool {
-    use cagents::account::UsageStatus;
-    let relevant_low = || {
-        let lead = account.lead_window_for_model(provider, model);
-        let shorter = lead.and_then(|lead| account.shorter_window(lead));
-        if let Some(lead) = lead {
-            if lead.window.used > cagents::account::WARNING_FRACTION
-                || shorter.is_some_and(|w| w.window.used > cagents::account::CRITICAL_FRACTION)
-            {
-                return true;
-            }
-            // No relevant window is over the line: keep a provider warning
-            // only if nothing reset and no other window (such as a special
-            // allowance) explains it.
-            return !account.remaining.iter().any(|window| {
-                window.reset_elapsed
-                    || window.remaining_fraction < 1.0 - cagents::account::WARNING_FRACTION
-            });
-        }
-        account.remaining.is_empty()
-            || !cagents::account::info::RemainingWindow::refilled(&account.remaining)
-    };
-    if account.standing() == Some(UsageStatus::Limited) {
-        return true;
-    }
-    match account.status {
-        Some(UsageStatus::NeedsLogin) => true,
-        Some(UsageStatus::Warning | UsageStatus::Limited) => relevant_low(),
-        _ => account.ordinary_usage_allowed == Some(false) && relevant_low(),
-    }
+    let focus = provider.map_or(cagents::account::AllowanceFocus::Main, |provider| {
+        cagents::account::AllowanceFocus::for_model(provider, model)
+    });
+    account.standing().is_some() && account.summary(focus).needs_attention
 }
 
 /// The agent's usage limit, account and what it left running, as

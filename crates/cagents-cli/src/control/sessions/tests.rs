@@ -1508,7 +1508,7 @@ fn only_accounts_that_need_attention_are_tabled() {
         remaining: vec![
             cagents::account::info::RemainingWindow {
                 window: cagents::account::UsageWindow {
-                    key: "agy:gemini-weekly".into(),
+                    key: "agy:Gemini Models:gemini-weekly".into(),
                     kind: cagents::account::WindowKind::Scoped,
                     label: "Gemini Models · Weekly".into(),
                     used: 0.69,
@@ -1521,7 +1521,7 @@ fn only_accounts_that_need_attention_are_tabled() {
             },
             cagents::account::info::RemainingWindow {
                 window: cagents::account::UsageWindow {
-                    key: "agy:gemini-5h".into(),
+                    key: "agy:Gemini Models:gemini-5h".into(),
                     kind: cagents::account::WindowKind::Scoped,
                     label: "Gemini Models · 5-hour".into(),
                     used: 0.25,
@@ -1534,7 +1534,7 @@ fn only_accounts_that_need_attention_are_tabled() {
             },
             cagents::account::info::RemainingWindow {
                 window: cagents::account::UsageWindow {
-                    key: "agy:3p-weekly".into(),
+                    key: "agy:Claude and GPT models:3p-weekly".into(),
                     kind: cagents::account::WindowKind::Scoped,
                     label: "Claude and GPT models · Weekly".into(),
                     used: 1.0,
@@ -1567,7 +1567,7 @@ fn only_accounts_that_need_attention_are_tabled() {
             Some("gemini-3.8-flash"),
             0,
         ),
-        "agy Antigravity: 31% of Weekly left, resets in 6 days (5-hour: 6% left, resets in 3 hr)"
+        "agy Antigravity: 31% of Weekly left, resets in 6 days; 5-hour: 6% left, resets in 3 hr"
     );
     assert_eq!(
         account_phrase_for_model(

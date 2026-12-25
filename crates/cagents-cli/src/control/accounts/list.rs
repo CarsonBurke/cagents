@@ -78,11 +78,17 @@ fn entry<'a>(account: &'a AccountInfo, report: &'a Report, limited: Option<Provi
             .and_then(|usage| usage.rate_limit_tier.as_deref())
             .filter(|tier| !tier.trim().is_empty()),
         status: usage.map(|usage| super::super::fields::word(usage.status)),
-        left: account.lead_window().map(|window| Left {
-            window: &window.window.label,
-            left_percent: cagents::account::percent_left(window.window.used),
-            resets_at: window.window.resets_at,
-        }),
+        left: {
+            let summary = account.summary();
+            (!summary.limited_beyond)
+                .then_some(summary.lead)
+                .flatten()
+                .map(|window| Left {
+                    window: &window.label,
+                    left_percent: cagents::account::percent_left(window.used),
+                    resets_at: window.resets_at,
+                })
+        },
         observed_at: usage.map(|usage| usage.observed_at),
         stale: usage.is_some() && account.stale,
     }
@@ -108,17 +114,11 @@ pub(super) fn output(report: &Report, limited: Option<Provider>, ids: bool) -> C
         .iter()
         .zip(&accounts)
         .map(|(info, account)| {
-            let lead = info.lead_window();
-            let shorter = lead.and_then(|lead| info.shorter_window(lead));
             let (mut left, resets) = super::super::sessions::allowance(
-                lead,
-                shorter,
-                &info.remaining,
+                info.summary(),
                 info.standing(),
-                info.usage
-                    .as_ref()
-                    .and_then(|usage| usage.ordinary_usage_allowed),
                 report.sampled_at,
+                true,
             );
             if account.left.is_some() && account.stale {
                 left.push_str(" (stale)");

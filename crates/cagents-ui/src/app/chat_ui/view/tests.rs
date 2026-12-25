@@ -9536,10 +9536,22 @@ fn the_footer_shows_a_critical_shorter_limit_beside_the_weekly_ring() {
         let laid = lay_out(&runtime, width, Some(accounts), &["chat-account-picker"]);
         let expected_name =
             format!("Choose an account, now {name}, Weekly usage: 48% left, 5-hour: 6% left · 55m");
+        let (bounds, _) = laid
+            .footer_name_bounds
+            .iter()
+            .zip(&laid.footer_names)
+            .find(|(_, said)| **said == expected_name)
+            .unwrap_or_else(|| {
+                panic!(
+                    "shorter warning is spoken at {width}: {:?}",
+                    laid.footer_names
+                )
+            });
         assert!(
-            laid.footer_names.iter().any(|said| said == &expected_name),
-            "shorter warning is spoken at {width}: {:?}",
-            laid.footer_names
+            bounds.x >= laid.footer.x
+                && bounds.x + bounds.width <= laid.footer.x + laid.footer.width,
+            "the ring and shorter warning stay in the footer at {width}: {bounds:?} in {:?}",
+            laid.footer
         );
         assert_eq!(
             laid.footer_text

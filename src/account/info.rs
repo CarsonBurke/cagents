@@ -266,53 +266,14 @@ impl RemainingWindow {
             .find(|window| std::ptr::eq(&window.window, shown))
     }
 
-    /// The window a summary of an account leads with (see
-    /// [`UsageSnapshot::lead_window`]): the longest non-reset limit of its
-    /// main models, or `None` when every main window has reset or the account
-    /// was refused without any spent window explaining it.
-    pub fn lead(remaining: &[Self], verdict: Option<Verdict>) -> Option<&Self> {
-        let windows = Self::with_resets(remaining);
-        let out = verdict
-            .is_some_and(|verdict| Self::standing(remaining, verdict) == UsageStatus::Limited);
-        if out && super::holding(windows.clone()).is_none() {
-            return None;
-        }
-        let shown = super::lead(windows)?;
-        remaining
-            .iter()
-            .find(|window| std::ptr::eq(&window.window, shown))
-    }
-
-    /// Like [`Self::lead`], choosing the pool `model` draws on for
-    /// Antigravity when that pool is reported.
-    pub fn lead_for_model(
+    /// The summary of `remaining` under `focus` (lead window, shorter limit,
+    /// refill, waiting window, attention); see [`super::UsageSummary`].
+    pub fn summary(
         remaining: &[Self],
-        provider: Provider,
-        model: Option<&str>,
         verdict: Option<Verdict>,
-    ) -> Option<&Self> {
-        let windows = Self::with_resets(remaining);
-        let out = verdict
-            .is_some_and(|verdict| Self::standing(remaining, verdict) == UsageStatus::Limited);
-        if out && super::holding(windows.clone()).is_none() {
-            return None;
-        }
-        let shown = super::lead_for_model(provider, model, windows)?;
-        remaining
-            .iter()
-            .find(|window| std::ptr::eq(&window.window, shown))
-    }
-
-    /// The shorter non-reset limit on the same models as `lead`, if any and
-    /// `lead` itself is not already exhausted.
-    pub fn shorter<'a>(remaining: &'a [Self], lead: &Self) -> Option<&'a Self> {
-        if lead.window.used >= 1.0 {
-            return None;
-        }
-        let shown = super::shorter(Self::with_resets(remaining), &lead.window)?;
-        remaining
-            .iter()
-            .find(|window| std::ptr::eq(&window.window, shown))
+        focus: super::AllowanceFocus,
+    ) -> super::UsageSummary<'_> {
+        super::summarize(verdict, Self::with_resets(remaining), focus)
     }
 
     fn with_resets(remaining: &[Self]) -> impl Iterator<Item = (&UsageWindow, bool)> + Clone {
@@ -324,7 +285,7 @@ impl RemainingWindow {
     /// Whether every window that could say what an account has left has reset
     /// since `remaining` was read.
     pub fn refilled(remaining: &[Self]) -> bool {
-        !remaining.is_empty() && super::lead(Self::with_resets(remaining)).is_none()
+        Self::summary(remaining, None, super::AllowanceFocus::Main).refilled
     }
 
     /// Whether `usage`, whose windows are `remaining` at `now`, is too stale
@@ -357,14 +318,9 @@ impl AccountInfo {
         RemainingWindow::tightest(&self.remaining, self.verdict())
     }
 
-    /// See [`RemainingWindow::lead`].
-    pub fn lead_window(&self) -> Option<&RemainingWindow> {
-        RemainingWindow::lead(&self.remaining, self.verdict())
-    }
-
-    /// See [`RemainingWindow::shorter`].
-    pub fn shorter_window<'a>(&'a self, lead: &RemainingWindow) -> Option<&'a RemainingWindow> {
-        RemainingWindow::shorter(&self.remaining, lead)
+    /// See [`RemainingWindow::summary`].
+    pub fn summary(&self) -> super::UsageSummary<'_> {
+        RemainingWindow::summary(&self.remaining, self.verdict(), super::AllowanceFocus::Main)
     }
 
     /// See [`RemainingWindow::standing`]. None without a reading.
@@ -563,8 +519,12 @@ mod tests {
                 ordinary_usage_allowed: allowed,
                 observed_at: Some(5_000),
             };
-            RemainingWindow::lead(windows, Some(verdict))
-                .map(|window| (window.window.kind, window.window.resets_at))
+            let summary =
+                RemainingWindow::summary(windows, Some(verdict), super::AllowanceFocus::Main);
+            (!summary.limited_beyond)
+                .then_some(summary.lead)
+                .flatten()
+                .map(|window| (window.kind, window.resets_at))
         };
         let session = |used, reset| remaining(WindowKind::Session, used, 10, reset);
         let weekly = |used| remaining(WindowKind::Weekly, used, 20, false);
@@ -582,14 +542,10 @@ mod tests {
             lead(&windows, UsageStatus::Warning, None),
             Some((WindowKind::Weekly, Some(20)))
         );
-        let weekly_lead = RemainingWindow::lead(&windows, None).unwrap();
-        assert_eq!(
-            RemainingWindow::shorter(&windows, weekly_lead)
-                .unwrap()
-                .window
-                .kind,
-            WindowKind::Session
-        );
+        let summary = RemainingWindow::summary(&windows, None, super::AllowanceFocus::Main);
+        assert_eq!(summary.lead.unwrap().kind, WindowKind::Weekly);
+        assert_eq!(summary.shorter.unwrap().0.kind, WindowKind::Session);
+        assert_eq!(summary.shorter.unwrap().1, super::ShorterState::Critical);
         assert_eq!(
             tightest(&windows[2..], UsageStatus::Warning, None),
             Some((WindowKind::Scoped, Some(30)))

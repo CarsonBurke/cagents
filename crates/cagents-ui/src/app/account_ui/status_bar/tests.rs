@@ -559,6 +559,18 @@ fn running_low_and_the_bar_follow_main_week_and_critical_shorter_never_special_a
     assert_eq!(chosen_seg.figures[1].text, "5-hour: 6% left · 55m");
     assert_eq!(chosen_seg.figures[1].usage_fraction, None);
 
+    app.settings.usage_preview_rows.insert(
+        Provider::Antigravity.executable().to_owned(),
+        vec![
+            "window:agy:Gemini Models:gemini-weekly".into(),
+            "window:agy:Gemini Models:gemini-5h".into(),
+        ],
+    );
+    let both_chosen = app.segment(app.account_ui.account(&low_5h).unwrap(), true, NOW);
+    assert_eq!(both_chosen.figures.len(), 2);
+    assert_eq!(both_chosen.figures[0].text, "Weekly: 54% left");
+    assert_eq!(both_chosen.figures[1].text, "5-hour: 6% left");
+
     // Used-up 5-hour with 54% week left: ring stays at 54% in Current color,
     // and 5-hour says "out until …" in destructive ink.
     set_agy(&mut app, &low_5h, 0.46, 1.0, 0.10);

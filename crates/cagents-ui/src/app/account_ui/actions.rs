@@ -5350,8 +5350,8 @@ impl Cagents {
             !(shown == 0 || (shown < 2 && current.is_some_and(|current| current.system)));
         // A sole account has nothing to choose, but its usage still stands
         // where the account would.
-        let third_party = provider == Provider::Antigravity
-            && model.is_some_and(account::is_antigravity_third_party_model);
+        let third_party = account::AllowanceFocus::for_model(provider, model)
+            == account::AllowanceFocus::AntigravityThirdParty;
         let gauge = current.and_then(|current| {
             if third_party {
                 current
