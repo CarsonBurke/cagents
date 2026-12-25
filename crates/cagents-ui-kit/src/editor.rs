@@ -444,10 +444,12 @@ impl FileRead {
         (self.origin, self.result)
     }
 
-    /// A read a device answered for `worktree`, on that device.
+    /// A read a device answered for `worktree`, on that device, and the text
+    /// a window which is gone never saved there.
     pub(crate) fn from_device(
         worktree: &Path,
         result: Result<(LoadedFile, Option<crate::fs_safety::FileRevision>), FileIoError>,
+        unsaved: Option<unsaved::Recovered>,
     ) -> Self {
         let (result, revision) = match result {
             Ok((file, revision)) => (Ok(file), revision),
@@ -457,13 +459,35 @@ impl FileRead {
             watch_revision: None,
             local_revision: None,
             executable: 0,
-            unsaved: None,
+            unsaved,
             outside: None,
             editorconfig: crate::editor_indent::EditorConfig::default(),
             worktree: worktree.to_owned(),
             origin: ReadOrigin::Device { revision },
             result,
         }
+    }
+}
+
+/// The text a window that is gone never saved for the file `relative`, which
+/// reads as `result`, where `place` says which file a path in the worktree is
+/// and `written` when that was last written, if this computer can tell.
+pub(crate) fn left_unsaved(
+    relative: &Path,
+    result: Result<&LoadedFile, &FileIoError>,
+    place: impl Fn(&Path) -> unsaved::Place,
+    written: impl FnOnce(&Path) -> Option<std::time::SystemTime>,
+) -> Option<unsaved::Recovered> {
+    match result {
+        Ok(LoadedFile {
+            source,
+            content: FileContent::Editable { text, .. },
+        }) => unsaved::find_other_than(text, written(source), &place(source)),
+        // A file that can't be read takes nothing back unless it is asked for
+        // by the name its text was kept under. A device doesn't tell one that
+        // is gone from one it refuses.
+        Err(FileIoError::Missing(_) | FileIoError::Device(_)) => unsaved::find(&place(relative)),
+        _ => None,
     }
 }
 
@@ -491,7 +515,8 @@ pub(crate) fn read_file_at(
             if interrupted::bring_back(
                 &root,
                 relative,
-                unsaved::find(&worktree.join(relative), None).map(|unsaved| unsaved.base),
+                unsaved::find(&unsaved::Place::new(None, worktree.join(relative)))
+                    .map(|unsaved| unsaved.base(None)),
             ) =>
         {
             read()
@@ -527,33 +552,20 @@ pub(crate) fn read_file_at(
             .filter(|target| target.is_file()),
         _ => None,
     };
-    // A file that is gone takes nothing back unless it is asked for by the
-    // name its text was kept under.
-    let unsaved = match &result {
-        Ok(LoadedFile {
-            source,
-            content: FileContent::Editable {
-                text, content_hash, ..
-            },
-        }) => {
-            // Better to ask about text that is saved than to hide any.
-            let modified = fs_safety::metadata_beneath(&root, source)
-                .ok()
-                .and_then(|metadata| metadata.modified().ok())
-                .unwrap_or(std::time::UNIX_EPOCH);
-            unsaved::find(&worktree.join(source), Some((*content_hash, modified))).and_then(
-                |unsaved| {
-                    if unsaved.text == *text {
-                        unsaved.discard();
-                        return None;
-                    }
-                    Some(unsaved)
-                },
-            )
-        }
-        Err(FileIoError::Missing(_)) => unsaved::find(&worktree.join(relative), None),
-        _ => None,
+    // A time that can't be read tells nothing, so saved text is asked about
+    // rather than hidden.
+    let written = |path: &Path| {
+        fs_safety::metadata_beneath(&root, path)
+            .ok()?
+            .modified()
+            .ok()
     };
+    let unsaved = left_unsaved(
+        relative,
+        result.as_ref(),
+        |path| unsaved::Place::new(None, worktree.join(path)),
+        written,
+    );
     Ok(FileRead {
         watch_revision: None,
         local_revision,

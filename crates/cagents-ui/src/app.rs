@@ -114,6 +114,7 @@ mod settings_persistence;
 mod source_control_binding;
 mod streams;
 mod terminal_launch;
+mod window_frame;
 mod window_lifecycle;
 mod window_state;
 mod workspace_persistence;
@@ -138,6 +139,8 @@ use terminal_launch::*;
 pub(super) use terminal_launch::{Relaunch, fresh_terminal_session, terminal_relaunch_plan};
 pub use terminal_launch::{RestoredAgentAttachment, StartedTerminal, TerminalStartIntent};
 use terminal_notices::TerminalRequest;
+use window_frame::WindowFrame;
+pub use window_frame::WindowNow;
 use window_lifecycle::StripAttempt;
 pub(crate) use window_state::Bootstrap;
 use window_state::*;
@@ -1607,6 +1610,10 @@ impl Application for Cagents {
             session.save_worktrees(retired);
         }
         let window_view = startup.window_view;
+        let opens = WindowFrame::of(window_view.as_ref());
+        // The window is created with it, and says its size in it from the
+        // first: the action that applies it otherwise can come after that.
+        core.set_scale_factor(settings.ui_scale);
         let inspector_open_by_default = settings.inspector_open_by_default;
         if let Some(view) = &window_view {
             settings.sidebar_width = sidebar::clamp_expanded_width(view.sidebar_width);
@@ -1775,7 +1782,7 @@ impl Application for Cagents {
             browser_parent_lifetime: None,
             system_url_opener: file_manager::SystemUrlOpener::default(),
             external_opens: file_ui::ExternalOpensState::default(),
-            window_geometry: window_lifecycle::WindowGeometry::default(),
+            window_geometry: window_lifecycle::WindowGeometry::opening(opens),
             settings_path,
             settings_write_blocked,
             notices: NoticeLog::default(),
@@ -2137,6 +2144,7 @@ impl Application for Cagents {
             ),
             part!("document tone", self.document_tone_subscription()),
             part!("update", self.update_subscription()),
+            part!("window moves", self.window_moves_subscription()),
             #[cfg(target_os = "linux")]
             part!("chrome popup", self.chrome_popup_subscription()),
             #[cfg(target_os = "linux")]

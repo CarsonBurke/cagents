@@ -23,8 +23,9 @@ arguments = sys.argv[1:]
 if arguments[0] == "api":
     # As --paginate prints them: one list for each page.
     for release in sorted(releases.iterdir()):
-        print(json.dumps([{"tag_name": release.name, "draft": (release / "draft").exists(),
-                           "assets": [{"name": path.name} for path in release.iterdir() if path.name != "draft"]}]))
+        states = {state: (release / state).exists() for state in ("draft", "prerelease")}
+        print(json.dumps([{"tag_name": release.name, **states,
+                           "assets": [{"name": path.name} for path in release.iterdir() if path.name not in states]}]))
 else:
     assert arguments[:2] == ["release", "download"], arguments
     directory = arguments[arguments.index("--dir") + 1]
@@ -58,7 +59,7 @@ class OlderReleases(unittest.TestCase):
         self.environment = {"PATH": f"{tools}:/usr/bin:/bin", "FAKE_GITHUB": str(self.github),
                             "TMPDIR": str(self.root), "HOME": str(self.root)}
 
-    def publish(self, version: str, key: str = "trusted", *, draft: bool = False,
+    def publish(self, version: str, key: str = "trusted", *, state: str = "",
                 metadata: str = "release-metadata-2.json", names: str | None = None) -> Path:
         """Publishes both archives of VERSION and signed METADATA, which NAMES a version."""
         release = self.github / f"v{version}"
@@ -71,8 +72,8 @@ class OlderReleases(unittest.TestCase):
         (release / metadata).write_text(json.dumps({"version": names or version, "assets": assets}))
         subprocess.run(["ssh-keygen", "-q", "-Y", "sign", "-n", "cagents-release", "-f", str(self.root / key),
                         str(release / metadata)], check=True, capture_output=True, timeout=HANG_GUARD)
-        if draft:
-            (release / "draft").touch()
+        if state:
+            (release / state).touch()
         return release
 
     def fetch(self, version: str = "0.2.10", **environment: str) -> subprocess.CompletedProcess:
@@ -99,14 +100,17 @@ class OlderReleases(unittest.TestCase):
     def test_the_two_newest_published_releases_before_this_one(self):
         for version in ("0.2.7", "0.2.8", "0.2.9", "0.2.11"):
             self.publish(version)
-        self.publish("0.2.10", draft=True)
+        self.publish("0.2.10", state="draft")
         self.publish("0.2.6", metadata="release-metadata.json")
         self.assertEqual(self.fetched(), self.archives("0.2.9", "0.2.8"))
         # By number, not by text, and never what this one replaces.
         self.assertEqual(self.fetched(version="0.2.12"), self.archives("0.2.11", "0.2.9"))
         # A release before trust generations has one metadata file.
         self.assertEqual(self.fetched(version="0.2.8"), self.archives("0.2.7", "0.2.6"))
-        self.assertEqual(self.fetched("no release is published before 0.2.6", version="0.2.6"), set())
+        self.assertEqual(self.fetched("no release before 0.2.6 was offered to everybody", version="0.2.6"), set())
+        # Hardly anybody runs one that never got beyond its canaries.
+        self.publish("0.2.12", state="prerelease")
+        self.assertEqual(self.fetched(version="0.2.13"), self.archives("0.2.11", "0.2.9"))
 
     def test_an_archive_counts_only_as_its_releases_signed_metadata_names_it(self):
         self.publish("0.2.8")

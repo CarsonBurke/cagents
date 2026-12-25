@@ -134,6 +134,7 @@ impl Lifecycle {
             let idle = no_holders && !connected && state.development_idle();
             if idle && self.idle.expired(now) {
                 tracing::info!("Stopping an unused development daemon");
+                state.stay_away();
                 state.request_shutdown();
                 crate::daemon::wake();
             }
