@@ -1570,7 +1570,7 @@ impl Handle {
         let replaces = match run.state {
             crate::agent_execution::State::Interrupted => when.outlives_interruption(),
             crate::agent_execution::State::Failed => {
-                when.answers_prompts() && release == AutomationRelease::Reuse
+                when.answers_prompts() && detail.definition.session_mode == SessionMode::Reuse
             }
             _ => false,
         };

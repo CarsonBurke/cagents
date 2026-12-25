@@ -1326,8 +1326,7 @@ fn start_with_interrupt(
             let unseen = !host
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
-                .chats
-                .contains_key(&source.id);
+                .hosts_chat(source.id);
             if let Err(error) = resume(host, &registry, &agent, &source) {
                 if resumes && reopens_later(host, agent.id, id, &error) {
                     return Ok((Start::Queued { behind: None }, None));
@@ -2231,6 +2230,8 @@ fn dispatch(
         } else {
             host.chat_presentation()
                 .running_chat_for_process(session)
+                // Its helper is gone, so it could take nothing.
+                .filter(|(_, handle)| !handle.lost_helper())
                 .ok_or("The exact hosted conversation is unavailable; its prompt was not resent")
         };
         match running {
@@ -4066,6 +4067,15 @@ pub(super) fn close_owned(
                     state
                         .chats
                         .get(&session.id)
+                        // A page of its saved history that a window opened in
+                        // a later daemon says nothing about its process.
+                        .filter(|record| {
+                            !record.handle().is_read_only_history()
+                                || crate::agent_execution::same_chat_process(
+                                    &record.session(),
+                                    session,
+                                )
+                        })
                         .map(|record| {
                             super::chat::CloseTarget::for_execution(&state, record, session)
                         })

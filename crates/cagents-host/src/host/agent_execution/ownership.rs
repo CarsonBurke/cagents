@@ -3,7 +3,7 @@
 //! whose approvals are limited relies on a person to give that answer.
 use super::*;
 use crate::chat::failure::delivery;
-use crate::host::state::DeliberateClose;
+use crate::host::{chat::Availability, state::DeliberateClose};
 use crate::terminal_ipc::{ProtocolError, ProtocolErrorCode};
 use crate::upgrade::handoff::CloseReason;
 
@@ -422,6 +422,8 @@ pub(in crate::host) fn reconcile_agent_run_under_control(
     let gate = agent_gate(host, expected.agent);
     let dispatch = gate.lock().unwrap_or_else(|p| p.into_inner());
     let registry = registry(host)?;
+    // A run given up with nothing sent.
+    let unsent = expected.state == State::Failed && expected.started_ms.is_none();
     let (agent, keep_pane, keep_history, stopped) = {
         let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
         let agent = registry.agent(expected.agent)?;
@@ -451,10 +453,11 @@ pub(in crate::host) fn reconcile_agent_run_under_control(
         if registry.pending_agent_launch(agent.id)?.is_some() {
             return Err("Provider startup ownership remains unconfirmed".into());
         }
-        let keep_pane =
-            release == AutomationRelease::Fresh && registry.keeps_automation_pane(&agent)?;
+        let may_be_fresh =
+            release == AutomationRelease::Fresh || (release == AutomationRelease::Reuse && unsent);
+        let keep_pane = may_be_fresh && registry.keeps_automation_pane(&agent)?;
         let keep_history = keep_pane
-            || (release == AutomationRelease::Fresh
+            || (may_be_fresh
                 && agent.spec.surface == Surface::Chat
                 && matches!(&agent.session, Some(HostedSession::Chat(_))));
         let stopped = keep_history && registry.agent_process_ended(agent.id)?;
@@ -464,7 +467,7 @@ pub(in crate::host) fn reconcile_agent_run_under_control(
         let HostedSession::Chat(source) = source else {
             return Err("This agent has no native cleanup contract".into());
         };
-        let (handle, reserved, ended) = {
+        let (release, handle, reserved, ended) = {
             let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
             // The user took control while this actor's workspace authority
             // was reopening. Do not recycle the firing before that claim can
@@ -473,9 +476,38 @@ pub(in crate::host) fn reconcile_agent_run_under_control(
             if deferred_interactive_record(&state, source.id).is_some() {
                 return Ok(Reconciliation::Busy);
             }
+            // Where the chat of a run given up unsent still isn't open, it
+            // can't be opened again: the next run starts a new one.
+            let release = if release == AutomationRelease::Reuse
+                && unsent
+                && matches!(
+                    state.chat_availability(source.id),
+                    Availability::Parked | Availability::Exited
+                ) {
+                AutomationRelease::Fresh
+            } else {
+                release
+            };
+            // The next run opens a chat to go on in again, so one whose
+            // provider ended by itself, or isn't in reach now, is kept as it
+            // is, unless it may have ended under this run's prompt.
+            let cut_off = expected.state == State::Failed && expected.started_ms.is_some();
+            if release == AutomationRelease::Reuse
+                && !cut_off
+                && (state.chat_availability(source.id) != Availability::Running
+                    || state
+                        .chats
+                        .get(&source.id)
+                        .is_some_and(|record| record.handle().lost_helper()))
+            {
+                return Ok(Reconciliation::Idle);
+            }
+            // A window reading its saved history has no process to let go of,
+            // and keeps its page.
             let record = state.chats.get(&source.id).filter(|record| {
-                HostedSession::Chat(source.clone())
-                    .same_process(&HostedSession::Chat(record.session()))
+                !record.handle().is_read_only_history()
+                    && HostedSession::Chat(source.clone())
+                        .same_process(&HostedSession::Chat(record.session()))
             });
             // A provider from an earlier kernel boot or with a durable stop
             // receipt cannot still own work. Any other needs proof that
@@ -488,7 +520,7 @@ pub(in crate::host) fn reconcile_agent_run_under_control(
             // completed execution.
             let reserved = release != AutomationRelease::Reuse
                 && state.proof().is_complete()
-                && !state.chats.contains_key(&source.id)
+                && !state.hosts_chat(source.id)
                 && !state.terminals.contains_key(&source.id)
                 && !state.any_live(&[source.id])
                 && source
@@ -511,8 +543,9 @@ pub(in crate::host) fn reconcile_agent_run_under_control(
                     .insert(source.id, source.clone());
                 state.inventory_changed();
             }
-            (handle, reserved, ended)
+            (release, handle, reserved, ended)
         };
+        let keep_history = keep_history && release == AutomationRelease::Fresh;
         struct HistoricalRetirement<'a>(&'a SharedHost, &'a chat::Session);
         impl Drop for HistoricalRetirement<'_> {
             fn drop(&mut self) {

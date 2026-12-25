@@ -1245,6 +1245,336 @@ fn an_automation_answering_prompts_outlives_its_provider() {
     }
 }
 
+/// An automation that goes on in the same chat, with no scheduler running.
+struct OneChat {
+    host: SharedHost,
+    registry: agent_execution::SharedRegistry,
+    root: std::path::PathBuf,
+    handle: Handle,
+    automation: crate::automations::Automation,
+    due: crate::automations::Occurrence,
+}
+
+impl OneChat {
+    fn new() -> Self {
+        use crate::{
+            agent_execution::Destination,
+            automations::{Definition, Occurrence, Schedule, SchedulePattern, When},
+        };
+        let (host, request, path) = agent_execution::tests::fixture();
+        let Destination::New(agent) = request.destination else {
+            unreachable!()
+        };
+        let registry = agent_execution::registry(&host).unwrap();
+        let handle = idle_handle(&host, &registry, &path);
+        let automation = service::create(
+            &host,
+            Definition {
+                name: "One chat fixture".into(),
+                prompt: request.prompt,
+                agent,
+                when: When::Schedule(Schedule {
+                    pattern: SchedulePattern::Hourly { minute: 0 },
+                    timezone: "UTC".into(),
+                }),
+                builtin: None,
+                visibility: None,
+                session_mode: SessionMode::Reuse,
+                reuse_minutes: None,
+                account_chosen: false,
+                precheck: None,
+            },
+        )
+        .unwrap();
+        let due = Occurrence {
+            due_ms: 300,
+            local: "fixture".into(),
+        };
+        let automation = registry
+            .lock()
+            .unwrap()
+            .set_automation_enabled(
+                automation.id,
+                automation.revision,
+                Some(due.clone()),
+                true,
+                100,
+            )
+            .unwrap();
+        Self {
+            host,
+            registry,
+            root: path.parent().unwrap().to_owned(),
+            handle,
+            automation,
+            due,
+        }
+    }
+
+    /// Starts a run and hands it to its agent.
+    fn start(&self, now: u64) -> crate::agent_execution::Accepted {
+        let accepted = self
+            .registry
+            .lock()
+            .unwrap()
+            .claim_automation(
+                self.automation.id,
+                self.automation.execution_revision,
+                None,
+                Trigger::Manual {
+                    request: Uuid::new_v4(),
+                },
+                None,
+                true,
+                None,
+                now,
+            )
+            .unwrap()
+            .accepted
+            .unwrap();
+        agent_execution::dispatch_accepted(&self.host, accepted.clone()).unwrap();
+        accepted
+    }
+
+    fn succeed(&self, now: u64) -> crate::agent_execution::Run {
+        let run = agent_execution::tests::settled(&self.host, self.start(now).run.id);
+        assert_eq!(
+            run.state,
+            crate::agent_execution::State::Succeeded,
+            "{run:?}"
+        );
+        run
+    }
+
+    fn firing(&self, run: crate::model::RunId) -> Firing {
+        self.registry
+            .lock()
+            .unwrap()
+            .reconcile_automation_run(run, 220)
+            .unwrap()
+            .unwrap()
+    }
+
+    /// Lets go of the ended `run`, whose provider can settle a little later,
+    /// past the few seconds it gets to.
+    fn release(&self, run: crate::model::RunId) -> crate::automations::Automation {
+        let firing = self.firing(run);
+        assert!(firing.release_pending, "{firing:?}");
+        let now = service::now().unwrap() + 10_000;
+        soon("the run being let go of", || {
+            self.handle.release_run(&self.host, &firing, now).unwrap();
+            let released = self.saved();
+            assert!(
+                released.enabled && released.blocked.is_none(),
+                "{released:?}"
+            );
+            released.active_firing.is_none()
+        });
+        let released = self.saved();
+        assert_eq!(released.next.as_ref(), Some(&self.due));
+        released
+    }
+
+    fn saved(&self) -> crate::automations::Automation {
+        self.registry
+            .lock()
+            .unwrap()
+            .automation(self.automation.id)
+            .unwrap()
+    }
+
+    fn chat_id(&self, agent: crate::model::AgentId) -> crate::model::TerminalId {
+        let agent = self.registry.lock().unwrap().agent(agent).unwrap();
+        agent.session.unwrap().id()
+    }
+
+    /// Ends the provider of `agent` as a crash ends it.
+    fn end_provider(&self, agent: crate::model::AgentId) {
+        let id = self.chat_id(agent);
+        let chat = self.host.lock().unwrap().chats[&id].handle();
+        let pid: libc::pid_t = std::fs::read_to_string(self.root.join("provider-pid"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        // SAFETY: the PID names this fixture's own provider, which runs until
+        // this signal ends it.
+        assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
+        soon("the provider ending", || chat.is_completed());
+    }
+}
+
+fn soon(what: &str, mut done: impl FnMut() -> bool) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !done() {
+        assert!(std::time::Instant::now() < deadline, "still not: {what}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// A chat to go on in can lose its provider just after a run is done, before
+/// the run is let go of. Nothing was cut off, so the run stays a success, the
+/// automation stays on, and the next run has the chat to open again.
+#[test]
+fn an_automation_keeps_its_chat_once_its_provider_ended_after_a_run() {
+    if agent_execution::tests::isolated(
+        "host::automations::broker::tests::an_automation_keeps_its_chat_once_its_provider_ended_after_a_run",
+    )
+    .is_some()
+    {
+        return;
+    }
+    let fixture = OneChat::new();
+    let first = fixture.succeed(200);
+    fixture.end_provider(first.agent);
+
+    assert_eq!(fixture.release(first.id).reuse_agent, Some(first.agent));
+    assert_eq!(fixture.firing(first.id).state, FiringState::Succeeded);
+    assert_eq!(fixture.start(400).agent.id, first.agent);
+}
+
+/// So can one that a daemon started since doesn't host.
+#[test]
+fn an_automation_keeps_its_chat_when_the_daemon_restarted_after_a_run() {
+    if agent_execution::tests::isolated(
+        "host::automations::broker::tests::an_automation_keeps_its_chat_when_the_daemon_restarted_after_a_run",
+    )
+    .is_some()
+    {
+        return;
+    }
+    let fixture = OneChat::new();
+    let run = fixture.succeed(200);
+    let id = fixture.chat_id(run.agent);
+    fixture.end_provider(run.agent);
+    let unhosted = fixture.host.lock().unwrap().chats.remove(&id);
+    assert!(unhosted.is_some());
+
+    assert_eq!(fixture.release(run.id).reuse_agent, Some(run.agent));
+    assert_eq!(fixture.firing(run.id).state, FiringState::Succeeded);
+}
+
+/// A provider that ends between two runs takes nothing with it: the next run
+/// waits, unsent, to open its chat again. Where that never works, the run
+/// fails, and the one after it starts a new chat.
+#[test]
+fn an_automation_starts_a_new_chat_when_its_last_one_cannot_be_opened_again() {
+    use crate::agent_execution::State;
+    if agent_execution::tests::isolated(
+        "host::automations::broker::tests::an_automation_starts_a_new_chat_when_its_last_one_cannot_be_opened_again",
+    )
+    .is_some()
+    {
+        return;
+    }
+    let fixture = OneChat::new();
+    let first = fixture.succeed(200);
+    assert_eq!(fixture.release(first.id).reuse_agent, Some(first.agent));
+    fixture.end_provider(first.agent);
+
+    let second = fixture.start(400);
+    assert_eq!(second.agent.id, first.agent);
+    soon("the run coming back unsent", || {
+        fixture.firing(second.run.id).retry_cause().is_some()
+    });
+    let unsent = fixture
+        .registry
+        .lock()
+        .unwrap()
+        .agent_run(second.run.id)
+        .unwrap();
+    assert_eq!((unsent.state, unsent.started_ms), (State::Accepted, None));
+    // As once it has been tried often enough.
+    agent_execution::give_up_unsent(&fixture.host, &unsent, "Gave up".into()).unwrap();
+
+    let released = fixture.release(second.run.id);
+    assert_eq!(released.reuse_agent, None);
+    assert!(
+        !fixture
+            .registry
+            .lock()
+            .unwrap()
+            .agent(first.agent)
+            .unwrap()
+            .closed,
+        "its conversation stays in the run history"
+    );
+
+    let third = fixture.succeed(600);
+    assert_ne!(third.agent, first.agent);
+    agent_execution::reconcile_agent_run(&fixture.host, &third, true).unwrap();
+}
+
+/// A window opened on that last chat's saved history after a daemon restart
+/// doesn't hold the automation up, and keeps its page.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_automation_starts_a_new_chat_while_a_window_shows_its_last_ones_history() {
+    use crate::{agent_execution::HostedSession, host::provider_shutdown_tests::HistoryPage};
+    if agent_execution::tests::isolated(
+        "host::automations::broker::tests::an_automation_starts_a_new_chat_while_a_window_shows_its_last_ones_history",
+    )
+    .is_some()
+    {
+        return;
+    }
+    let fixture = OneChat::new();
+    let first = fixture.succeed(200);
+    assert_eq!(fixture.release(first.id).reuse_agent, Some(first.agent));
+    fixture.end_provider(first.agent);
+    let second = fixture.start(400);
+    soon("the run coming back unsent", || {
+        fixture.firing(second.run.id).retry_cause().is_some()
+    });
+    let (source, unsent) = {
+        let registry = fixture.registry.lock().unwrap();
+        let Some(HostedSession::Chat(source)) = registry.agent(first.agent).unwrap().session else {
+            unreachable!()
+        };
+        (source, registry.agent_run(second.run.id).unwrap())
+    };
+    agent_execution::give_up_unsent(&fixture.host, &unsent, "Gave up".into()).unwrap();
+    // The daemon that ran it stopped; a window of the next one reads it.
+    agent_execution::stopped(&fixture.host, &source).unwrap();
+    let unhosted = fixture.host.lock().unwrap().chats.remove(&source.id);
+    assert!(unhosted.is_some());
+    let page = HistoryPage::open(&fixture.host, &source);
+
+    assert_eq!(fixture.release(second.run.id).reuse_agent, None);
+    assert!(page.is_open(&fixture.host));
+
+    let third = fixture.succeed(600);
+    assert_ne!(third.agent, first.agent);
+    agent_execution::reconcile_agent_run(&fixture.host, &third, true).unwrap();
+}
+
+/// A provider stopped only for now, to be started again in the same chat, has
+/// not ended: the automation goes on in that chat.
+#[test]
+fn an_automation_keeps_a_chat_whose_provider_is_only_stopped_for_now() {
+    use crate::daemon::owned_children::DetachedWork;
+    if agent_execution::tests::isolated(
+        "host::automations::broker::tests::an_automation_keeps_a_chat_whose_provider_is_only_stopped_for_now",
+    )
+    .is_some()
+    {
+        return;
+    }
+    let fixture = OneChat::new();
+    let run = fixture.succeed(200);
+    let id = fixture.chat_id(run.agent);
+    let chat = fixture.host.lock().unwrap().chats[&id].handle();
+
+    soon("the idle provider stopping", || {
+        // It can be busy for a moment more.
+        chat.try_retire_idle_provider(chat.resident_generation(), DetachedWork::Spare)
+            .unwrap_or(false)
+    });
+    soon("the provider being parked", || chat.provider_parked());
+    let released = fixture.release(run.id);
+    assert_eq!(released.reuse_agent, Some(run.agent));
+}
+
 #[test]
 fn busy_cleanup_preserves_schedule_and_never_reenables_explicit_pause() {
     use crate::{

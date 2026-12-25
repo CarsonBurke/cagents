@@ -399,3 +399,84 @@ fn an_interrupted_agent_lost_with_its_helper_is_closed() {
     assert!(closed.closed);
     assert!(lost.host.lock().unwrap().chat_spawning.is_empty());
 }
+
+#[cfg(target_os = "linux")]
+impl Lost {
+    fn open_history(&self) -> crate::host::provider_shutdown_tests::HistoryPage {
+        let agent = registry(&self.host)
+            .unwrap()
+            .lock()
+            .unwrap()
+            .agent(self.run.agent)
+            .unwrap();
+        let Some(HostedSession::Chat(source)) = agent.session else {
+            unreachable!()
+        };
+        crate::host::provider_shutdown_tests::HistoryPage::open(&self.host, &source)
+    }
+}
+
+/// A window reading the saved history of an agent's chat runs nothing of it:
+/// the agent is let go of, or removed, on the same proof as without the
+/// window, which keeps its page.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_open_history_page_does_not_hold_an_ended_agent() {
+    if isolated("host::agent_execution::tests::automation_removal::an_open_history_page_does_not_hold_an_ended_agent").is_some() {
+        return;
+    }
+    for release in [AutomationRelease::Fresh, AutomationRelease::Close] {
+        let mut lost = lost_with_its_helper(State::Failed);
+        let page = lost.open_history();
+        let settle =
+            |lost: &Lost| reconcile_agent_run_under_control(&lost.host, &lost.run, release);
+        let refused = settle(&lost);
+        lost.end_helper();
+        assert!(refused.is_err(), "its helper still ran: {refused:?}");
+
+        let closes = release == AutomationRelease::Close;
+        assert_eq!(
+            settle(&lost).unwrap(),
+            if closes {
+                Reconciliation::Closed
+            } else {
+                Reconciliation::Idle
+            }
+        );
+        let agent = registry(&lost.host)
+            .unwrap()
+            .lock()
+            .unwrap()
+            .agent(lost.run.agent)
+            .unwrap();
+        assert_eq!(agent.closed, closes);
+        assert!(page.is_open(&lost.host));
+        assert!(lost.host.lock().unwrap().chat_spawning.is_empty());
+    }
+}
+
+/// So is one closed after it was cut off mid-work.
+#[cfg(target_os = "linux")]
+#[test]
+fn closing_a_lost_agent_leaves_its_open_history_page() {
+    if isolated("host::agent_execution::tests::automation_removal::closing_a_lost_agent_leaves_its_open_history_page").is_some() {
+        return;
+    }
+    let mut lost = lost_with_its_helper(State::Interrupted);
+    let page = lost.open_history();
+    let origin = registry(&lost.host)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .agent(lost.run.agent)
+        .unwrap()
+        .origin;
+    let close = |lost: &Lost| close_owned(&lost.host, &origin, lost.run.agent, None);
+    let refused = close(&lost);
+    lost.end_helper();
+    assert!(refused.is_err(), "its helper still ran: {refused:?}");
+
+    assert!(close(&lost).unwrap().closed);
+    assert!(page.is_open(&lost.host));
+    assert!(lost.host.lock().unwrap().chat_spawning.is_empty());
+}
