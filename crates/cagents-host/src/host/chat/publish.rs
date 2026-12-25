@@ -1505,7 +1505,8 @@ pub(super) fn start_publishing(
             }
             // This start has reserved the chat's ID until it is published, so
             // no other can take the run up meanwhile. One that did would have
-            // left its own proof, which adoption refuses.
+            // left a live session, which is neither the reader nor the ended
+            // one, so adoption refuses.
             if source.is_none()
                 && let Ok(registry) = super::super::agent_execution::registry(host)
                 && let Some(finished) = registry
