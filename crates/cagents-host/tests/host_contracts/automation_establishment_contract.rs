@@ -366,6 +366,7 @@ impl Fixture {
             + 12)
             % 24) as u8;
         let Response::Automation(created) = self.user.automation(Request::Create {
+            id: None,
             definition: Definition {
                 name: "First reusable provider".into(),
                 prompt: "Return the next fixture result".into(),
