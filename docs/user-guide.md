@@ -744,8 +744,10 @@ in your clone, without a change to `.gitignore`.
 
 If cagents stops while a worktree is being made, it checks what was created when
 it starts again, and never repeats the command by itself. If it can't tell what
-was created, look before you try again. **Cancel** stops the
-command but may leave files behind.
+was created, look before you try again. **Cancel** stops the command. When the
+files couldn't all be written, or you cancelled, Git removes the folder and keeps
+the branch it made; the message says so, and creating the worktree again uses
+that branch.
 
 ## Linear tickets from the CLI
 
