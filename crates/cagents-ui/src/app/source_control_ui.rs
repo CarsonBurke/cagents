@@ -821,16 +821,29 @@ impl Cagents {
     }
 
     /// The worktrees whose files the panes in view compare. A pane the camera
-    /// only passes on its way to another is not worth a read.
+    /// only passes on its way to another is not worth a read, and one on
+    /// another device has none here.
     fn visible_diff_worktrees(&self) -> impl Iterator<Item = ActiveWorktreeKey> + '_ {
         (self.workspace.mounted_visibility())
-            .filter(|(card, _)| self.workspace.stays_visible(*card))
+            .filter(|(card, _)| self.workspace.stays_visible(*card) && !self.pane_elsewhere(*card))
             .filter_map(|(card, _)| match self.cards.get(&card) {
                 Some(CardRuntime::Repository(runtime)) if runtime.shows_diff() => {
                     self.sidebar_model.worktree_at(&runtime.descriptor.worktree)
                 }
                 _ => None,
             })
+    }
+
+    /// Whether `card` is on another device itself, or in a channel that is.
+    fn pane_elsewhere(&self, card: CardId) -> bool {
+        let channel = if self.slots_shown() {
+            channels_holding(&self.durable.channels, card)
+                .next()
+                .map(|channel| channel.id)
+        } else {
+            self.durable.active_channel
+        };
+        self.card_elsewhere(card) || channel.is_some_and(|channel| self.channel_elsewhere(channel))
     }
 
     /// Whether the bound worktree's changes are on screen: its list in an
