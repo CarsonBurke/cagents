@@ -21904,6 +21904,30 @@ fn a_folder_another_user_owns_says_how_to_trust_it() {
     assert!(error.cause.unwrap().contains(diagnostic));
 }
 
+#[test]
+fn a_trust_command_is_offered_for_exactly_one_folder() {
+    for folder in ["/srv/*", "/srv/a*b"] {
+        let error = repository_load::discover_checkout_error(
+            Path::new(folder),
+            crate::project_location::DiscoverError::GitDiscoveryFailed {
+                directory: PathBuf::from(folder),
+                diagnostic: format!(
+                    "fatal: detected dubious ownership in repository at '{folder}'\n\
+                     To add an exception for this directory, call:\n\n\
+                     \tgit config --global --add safe.directory '{folder}'"
+                ),
+            },
+        );
+        assert_eq!(
+            error.summary,
+            format!(
+                "Another user owns {folder}, so Git won't read it. Open a copy that you own instead."
+            )
+        );
+        assert_eq!(error.cause, None);
+    }
+}
+
 /// Whoever owns the folder chose its name, which Git repeats.
 #[test]
 fn a_folder_name_cannot_pass_a_command_off_as_gits() {
