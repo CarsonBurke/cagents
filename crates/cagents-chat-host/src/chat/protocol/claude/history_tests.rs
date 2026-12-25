@@ -686,6 +686,88 @@ fn a_reopened_conversation_pins_only_a_plan_its_last_turn_changed() {
     );
 }
 
+/// Claude Code links a record to the one written before it and a result to its
+/// own call, so of several calls made together the newest record leads back to
+/// only some, and to fewer of their results.
+#[test]
+fn tasks_created_together_before_the_newest_page_are_all_restored() {
+    let fixture = Fixture::of(
+        1,
+        |_| json!({"type":"user","message":{"role":"user","content":"placeholder"}}),
+    );
+    let call = |uuid: &str, parent: &str, message: &str, task: &str| {
+        json!({"type":"assistant","uuid":uuid,"parentUuid":parent,"sessionId":SESSION,
+        "message":{"id":message,"role":"assistant","content":[
+            {"type":"tool_use","id":format!("tool-{task}"),"name":"TaskCreate",
+                "input":{"subject":format!("Task {task}")}}
+        ]}})
+    };
+    let result = |parent: &str, task: &str| {
+        json!({"type":"user","uuid":format!("result-{task}"),"parentUuid":parent,
+        "sessionId":SESSION,
+        "toolUseResult":{"task":{"id":task,"subject":format!("Task {task}")}},
+        "message":{"role":"user","content":[
+            {"type":"tool_result","tool_use_id":format!("tool-{task}"),
+                "content":format!("Task #{task} created successfully: Task {task}")}
+        ]}})
+    };
+    let together = [
+        call("call-1", "root", "msg", "1"),
+        call("call-2", "call-1", "msg", "2"),
+        call("call-3", "call-2", "msg", "3"),
+        result("call-1", "1"),
+        result("call-2", "2"),
+        result("call-3", "3"),
+    ];
+    let one_back_early = [
+        call("call-1", "root", "msg", "1"),
+        call("call-2", "call-1", "msg", "2"),
+        result("call-1", "1"),
+        call("call-3", "result-1", "msg", "3"),
+        result("call-2", "2"),
+        result("call-3", "3"),
+    ];
+    for calls in [together, one_back_early] {
+        let mut lines = vec![
+            json!({"type":"user","uuid":"root","parentUuid":null,"sessionId":SESSION,
+                "message":{"role":"user","content":"Start"}}),
+            call("abandoned", "root", "msg-abandoned", "9"),
+            result("abandoned", "9"),
+        ];
+        lines.extend(calls);
+        let mut parent = "result-3".to_owned();
+        for index in 0..110 {
+            let uuid = format!("fill-{index}");
+            lines.push(
+                json!({"type":"assistant","uuid":uuid,"parentUuid":parent,"sessionId":SESSION,
+                "message":{"role":"assistant","content":format!("Work {index}")}}),
+            );
+            parent = uuid;
+        }
+        std::fs::write(
+            &fixture.path,
+            lines
+                .iter()
+                .map(|line| format!("{line}\n"))
+                .collect::<String>(),
+        )
+        .unwrap();
+        let (_, mut adapter) = create(&fixture.launch).unwrap();
+        let initial = adapter.initialize().unwrap();
+        let plans: Vec<Vec<_>> = initial
+            .events
+            .iter()
+            .filter_map(|event| match event {
+                Event::Plan { steps } => {
+                    Some(steps.iter().map(|step| step.text.as_str()).collect())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(plans, [["Task 1", "Task 2", "Task 3"]]);
+    }
+}
+
 #[test]
 fn abandoned_branch_plan_calls_and_reused_tool_ids_do_not_leak_into_active_branch() {
     let fixture = Fixture::of(

@@ -230,7 +230,14 @@ fn finish_inspection_fixture(
     fs::write(root.join("stderr.log"), stderr).map_err(|error| error.to_string())?;
     let output = result
         .and_then(|output| output.require_success(program))
-        .map_err(|error| error.to_string())?;
+        // The error itself quotes one line of a failed child's output, and the
+        // private child's first line only names its coverage.
+        .map_err(|error| {
+            format!(
+                "{error}\nprivate child stderr:\n{}",
+                String::from_utf8_lossy(&error.stderr)
+            )
+        })?;
     let text = String::from_utf8_lossy(&output.stdout);
     if !text.lines().any(|line| line == "running 1 test")
         || !text
@@ -407,17 +414,18 @@ fn actual_same_generation_inspection_and_upgrade_keep_the_original_saved_pty() {
             .session;
         drop(client); // Inventory uses a fresh connection, not the spawn subscriber.
         let mut client = fixture_user_connected(&socket, &mut source, deadline)?;
-        while !pid_path.exists() {
+        // The shell creates the file before it writes the PID, so an existing
+        // file may still be empty: the line is whole once its newline is there.
+        let pid = loop {
+            let written = fs::read_to_string(&pid_path).unwrap_or_default();
+            if let Some(line) = written.strip_suffix('\n') {
+                break line.parse::<u32>().map_err(|e| e.to_string())?;
+            }
             if Instant::now() >= deadline {
                 return Err("shell PID evidence missing".into());
             }
             thread::sleep(Duration::from_millis(10));
-        }
-        let pid = fs::read_to_string(&pid_path)
-            .map_err(|e| e.to_string())?
-            .trim()
-            .parse::<u32>()
-            .map_err(|e| e.to_string())?;
+        };
         #[derive(serde::Deserialize)]
         struct Epoch {
             pid: u32,

@@ -536,6 +536,13 @@ fn release(frame: wgpu::SurfaceTexture) {
     frame.present();
 }
 
+/// Ends `device`. It reports its loss as it does after a driver reset, though
+/// only once it is polled.
+fn destroy(device: &wgpu::Device) {
+    device.destroy();
+    let _ = device.poll(wgpu::PollType::wait_indefinitely());
+}
+
 /// Presents the given primitives with the given [`Compositor`].
 fn present(
     renderer: &mut Renderer,
@@ -739,6 +746,9 @@ impl graphics::Compositor for Compositor {
         let Some(raw) = &surface.raw else {
             return Err(compositor::SurfaceError::DeviceLost);
         };
+        if compositor::take_requested_device_loss() {
+            destroy(&self.engine.device);
+        }
         if self.health.is_lost() {
             return Err(compositor::SurfaceError::DeviceLost);
         }
@@ -847,6 +857,18 @@ mod tests {
                 .guard(|| buffer.slice(..).get_mapped_range_mut()[0] = 1)
                 .is_none()
         );
+    }
+
+    #[test]
+    fn a_device_destroyed_on_purpose_is_lost() {
+        let Some((_adapter, device, _queue)) = device() else {
+            eprintln!("skipped: no wgpu adapter");
+            return;
+        };
+        let health = Health::of(&device);
+
+        destroy(&device);
+        assert!(health.is_lost());
     }
 
     #[test]

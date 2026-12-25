@@ -856,9 +856,18 @@ fn a_device_finds_the_pull_requests_its_listing_left_out() {
     assert!(read(&quiet, &found, &[]).is_empty());
     assert!(quiet.asked.lock().unwrap().is_empty());
 
-    // GitHub failing to answer adds nothing.
+    // A pull request GitHub no longer has for a branch is forgotten.
+    let gone = Arc::new(Forge {
+        pull_requests: Vec::new(),
+        asked: Mutex::default(),
+        fail: false,
+    });
+    assert!(read(&gone, &[], &["merged"]).is_empty());
+
+    // While GitHub doesn't answer, a branch keeps what was last found for it.
     let failing = forge(true);
-    assert!(read(&failing, &[], &branches).is_empty());
+    let kept = read(&failing, &[], &["open", "merged", "moved-on", "main"]);
+    assert_eq!(numbers(&kept), [1]);
     assert!(!failing.asked.lock().unwrap().is_empty());
 }
 
@@ -1127,6 +1136,7 @@ fn a_delayed_repository_save_cannot_replace_the_bytes_acknowledged_by_either_edi
                     revision: base,
                     content_hash: Some(*blake3::hash(&bytes).as_bytes()),
                 },
+                unless_read_only: false,
                 content: content.into(),
             })
         };
@@ -1186,6 +1196,7 @@ fn a_delayed_repository_save_cannot_replace_the_bytes_acknowledged_by_either_edi
                 worktree: root.clone(),
                 path: path.clone(),
                 expected,
+                unless_read_only: false,
                 content: "a save from before revision checks".into(),
             });
             let error = execute(serde_json::to_string(&legacy).unwrap()).unwrap_err();
@@ -1221,6 +1232,7 @@ fn a_delayed_repository_save_cannot_replace_the_bytes_acknowledged_by_either_edi
                 revision: committed,
                 content_hash: Some(*blake3::hash(b"original").as_bytes()),
             },
+            unless_read_only: false,
             content: "next".into(),
         }))
         else {
@@ -1273,6 +1285,7 @@ fn a_save_does_not_wait_for_a_commit_in_its_worktree() {
                     revision,
                     content_hash: Some(*blake3::hash(&bytes).as_bytes()),
                 },
+                unless_read_only: false,
                 content: "edited".into(),
             }));
             saved.send(reply).unwrap();

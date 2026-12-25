@@ -9,6 +9,7 @@ pub(crate) use admission::{EARLIER_MESSAGES, QUEUE_FULL};
 pub(super) use admission::{limit_reached, rehome_automation_agent};
 pub(in crate::host) use limits::{Cause, HeldRun};
 
+use super::super::chat::{CodexListenerRoots, replays};
 use super::{Registry, repository_key};
 use crate::{
     account::{AccountId, routing::Hold},
@@ -264,6 +265,27 @@ pub(in crate::host) struct PaneIdentityWriteback {
 /// See [`crate::chat::is_confirmed_identity_update`]; the daemon names it by
 /// what it authorizes here.
 pub(in crate::host) use crate::chat::is_confirmed_identity_update as confirmed_identity_update;
+
+/// [`confirmed_identity_update`], also for a Codex chat from before a listener
+/// was recorded beside the recipe naming it. The directory in that recipe is
+/// this chat's alone, so the thread served there is its own. The caller has
+/// matched `source` to an update's checkpoint.
+pub(super) fn checkpoint_identity_update(
+    source: &crate::chat::Session,
+    replacement: &crate::chat::Session,
+) -> bool {
+    let with_listener = |session: &crate::chat::Session| {
+        let mut session = session.clone();
+        if let Some(socket) = session.recorded_codex_socket()
+            && let Some(root) = socket.ancestors().nth(2)
+            && let Some(allocator) = session.proof.clone()
+        {
+            session.claim_owned_codex_listener(root, &allocator);
+        }
+        session
+    };
+    confirmed_identity_update(&with_listener(source), &with_listener(replacement))
+}
 
 /// The host proves this actor state before inspecting or retiring authority.
 #[derive(Clone, Copy)]
@@ -1020,7 +1042,8 @@ impl Registry {
     /// is idle, as after any restart. Holding the update for it would wait on
     /// a busy conversation under either policy, and a lead whose team keeps
     /// messaging it might never let the update start. Nor does an automation's
-    /// run that is tried again, which its scheduler does after the update.
+    /// run that is tried again, which its scheduler does after the update, or
+    /// a new agent's that waits for an agent slot, which the update defers.
     pub(crate) fn agent_update_holds(
         &self,
         session: Option<TerminalId>,
@@ -1039,9 +1062,11 @@ impl Registry {
                  EXISTS(SELECT 1 FROM agent_launches p WHERE p.agent = a.id)
                  OR EXISTS(SELECT 1 FROM agent_runs r WHERE r.agent = a.id AND
                      ((r.state = 'accepted' AND (NOT ({UNSENT})
-                         OR (a.session_id IS NULL AND NOT ({SCHEDULED}))))
+                         OR (a.session_id IS NULL AND NOT ({SCHEDULED})
+                             AND NOT ({awaits_slot}))))
                       OR (a.session_id IS NULL AND r.state IN ('running', 'waiting'))))
-             ) {target} ORDER BY a.id LIMIT ?1"
+             ) {target} ORDER BY a.id LIMIT ?1",
+                awaits_slot = admission::awaits_slot(),
             ))
             .map_err(|error| error.to_string())?;
         let records = query
@@ -1089,8 +1114,9 @@ impl Registry {
     }
 
     /// Sessions whose accepted prompts can wait for the successor. A matching
-    /// older run with an unproved outcome disables automatic dispatch even
-    /// when its accepted successor is now the latest directory row.
+    /// older run with an unproved outcome that nobody acknowledged disables
+    /// automatic dispatch even when its accepted successor is now the latest
+    /// directory row.
     pub(in crate::host) fn agent_queues_ready_for_update(
         &self,
     ) -> Result<BTreeSet<TerminalId>, String> {
@@ -1101,7 +1127,7 @@ impl Registry {
                  WHERE a.session_id IS NOT NULL
                    AND EXISTS(SELECT 1 FROM agent_runs r WHERE r.agent = a.id AND {UNSENT})
                    AND NOT EXISTS(SELECT 1 FROM agent_runs r WHERE r.agent = a.id AND
-                       (r.state IN ('running', 'waiting', 'interrupted')
+                       (r.state IN ('running', 'waiting') OR ({UNACKNOWLEDGED_INTERRUPTION})
                         OR (r.state = 'accepted' AND NOT ({UNSENT}))))"
             ))
             .map_err(|error| error.to_string())?;
@@ -1231,7 +1257,7 @@ impl Registry {
         {
             return Err("The reopened ACP conversation does not match the stopped agent".into());
         }
-        let limits = self.concurrency();
+        let slots = self.concurrency();
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -1246,7 +1272,7 @@ impl Registry {
                 "The stopped agent's durable binding changed before its prompt was accepted".into(),
             );
         }
-        let accepted = Self::submit_agent_in(&tx, origin, request, false, now, limits)?;
+        let accepted = Self::submit_agent_in(&tx, origin, request, false, now, slots)?;
         tx.commit().map_err(|error| error.to_string())?;
         Ok(accepted)
     }
@@ -1611,6 +1637,7 @@ impl Registry {
     pub(in crate::host) fn save_checkpoint_identities(
         &mut self,
         chats: &[crate::upgrade::handoff::Chat],
+        listeners: &CodexListenerRoots,
     ) -> IdentityWriteback {
         let mut outcome = IdentityWriteback::default();
         for chat in chats {
@@ -1631,7 +1658,7 @@ impl Registry {
                 continue;
             }
             // One chat's failure leaves the others to be saved.
-            match self.save_checkpoint_identity(chat.source.id, &issued, confirmed) {
+            match self.save_checkpoint_identity(&chat.source, &issued, confirmed, listeners) {
                 Ok(Some(true)) => outcome.written.push(chat.source.id),
                 Ok(Some(false)) => {}
                 Ok(None) => outcome.unrecoverable.push(chat.source.id),
@@ -1645,22 +1672,34 @@ impl Registry {
     /// ID, `None` when one shows a different process with none.
     fn save_checkpoint_identity(
         &mut self,
-        id: crate::model::TerminalId,
+        source: &crate::chat::Session,
         issued: &[crate::chat::Session],
         confirmed: &str,
+        listeners: &CodexListenerRoots,
     ) -> Result<Option<bool>, String> {
+        let id = source.id;
+        let named = |current: &crate::chat::Session| {
+            let mut named = current.clone();
+            named.launch.session_id = Some(confirmed.to_owned());
+            named
+        };
         let learn = |current: &crate::chat::Session| {
-            let mut learned = current.clone();
-            learned.launch.session_id = Some(confirmed.to_owned());
-            (issued.contains(current) && confirmed_identity_update(current, &learned))
+            let learned = named(current);
+            // Another server's socket says nothing about whose thread it is.
+            let ours = current.owned_codex_listener.is_some()
+                || current
+                    .recorded_codex_socket()
+                    .is_none_or(|socket| listeners.allocates(id, &socket));
+            (ours && issued.contains(current) && checkpoint_identity_update(current, &learned))
                 .then_some(learned)
         };
         // A pane showing another process leaves the agent unnamed too, rather
         // than saving an ID the chat is then reported unable to use.
-        if let Some(current) = super::views::chat_pane_session(&self.db, id)?
-            && current.launch.session_id.is_none()
-            && learn(&current).is_none()
-        {
+        let pane = super::views::chat_pane_session(&self.db, id)?;
+        let unnamed = pane
+            .as_ref()
+            .is_none_or(|current| current.launch.session_id.is_none());
+        if unnamed && pane.is_some_and(|current| learn(&current).is_none()) {
             return Ok(None);
         }
         let mut changed = false;
@@ -1672,10 +1711,29 @@ impl Registry {
             let Some(learned) = learn(&bound) else {
                 return Ok(None);
             };
-            changed |= self.adopt_authenticated_agent_session(
-                &[HostedSession::Chat(bound)],
-                &HostedSession::Chat(learned),
-            )?;
+            // The agent may still show what an earlier daemon issued.
+            let replayed = |issued: &HostedSession| {
+                matches!(issued, HostedSession::Chat(started)
+                    if [&learned, &named(source)]
+                        .into_iter()
+                        .any(|saved| replays(started, saved, listeners)))
+            };
+            let mut retained = vec![HostedSession::Chat(bound)];
+            // Replaying the update issues its chats a new capability before
+            // anything else, so a start that then failed left only that
+            // changed. Any other capability was issued to a conversation
+            // started since, or to one nothing here can identify.
+            if let Some(issued) = self.retained_agent_authority_source(id)?
+                && !retained.contains(&issued)
+                && !matches!(&issued, HostedSession::Chat(issued) if *issued == learned)
+            {
+                if !unnamed || !replayed(&issued) {
+                    return Ok(None);
+                }
+                retained.push(issued);
+            }
+            changed |=
+                self.adopt_authenticated_agent_session(&retained, &HostedSession::Chat(learned))?;
         }
         // A pane no agent owns, or an agent's pane that did not rotate with it.
         let tx = self
@@ -1701,6 +1759,64 @@ impl Registry {
         };
         tx.commit().map_err(|error| error.to_string())?;
         Ok(Some(changed || pane))
+    }
+
+    /// Saves a terminal's resume hint that exists only in an abandoned
+    /// update's checkpoint to the pane still showing the exact process the
+    /// checkpoint issued it for. A pane that holds a hint keeps it unless the
+    /// process has just `ended` with that update, whose hint, read as the
+    /// daemon stopped, is then the later one. Returns whether the pane
+    /// changed; repeating this changes nothing.
+    pub(in crate::host) fn save_checkpoint_hint(
+        &mut self,
+        source: &crate::model::TerminalSession,
+        previous: &[crate::model::TerminalSession],
+        ended: bool,
+    ) -> Result<bool, String> {
+        use crate::{
+            model::agent_recovery::observed_hint_from_launch,
+            workspace_model::{ModelEdit, views::Change},
+        };
+        // Recovery derives a launch's own hint from the pane's command.
+        let launched = observed_hint_from_launch(&source.launch);
+        if source.resume_hint.is_none() || source.resume_hint == launched {
+            return Ok(false);
+        }
+        let Some(id) = super::views::store::terminal_pane(&self.db, source.id)? else {
+            return Ok(false);
+        };
+        let Some(scope) = super::views::owner(&self.db, id)? else {
+            return Ok(false);
+        };
+        let view = super::views::read(&self.db, &scope)?;
+        if view.retired.contains(&id) {
+            return Ok(false);
+        }
+        let Some(before) = view.panes.into_iter().find(|pane| pane.id == id) else {
+            return Ok(false);
+        };
+        let CardKind::Terminal(saved) = &before.kind else {
+            return Ok(false);
+        };
+        let issued = previous
+            .iter()
+            .chain([source])
+            .any(|issued| same_authenticated_terminal(saved, issued));
+        let keeps = !ended && saved.resume_hint.is_some() && saved.resume_hint != launched;
+        if !issued || keeps || saved.resume_hint == source.resume_hint {
+            return Ok(false);
+        }
+        let mut session = saved.clone();
+        session.resume_hint = source.resume_hint.clone();
+        let mut pane = before.clone();
+        pane.kind = CardKind::Terminal(session);
+        self.apply_delta(&ModelEdit::ChangeView {
+            scope,
+            expected_revision: view.revision,
+            operation: uuid::Uuid::new_v4(),
+            change: Change::Update { before, pane },
+        })?;
+        Ok(true)
     }
 
     /// Archive a completed execution reference from a kernel boot that cannot
@@ -2589,7 +2705,10 @@ impl Registry {
 
     /// Each open agent's next queued prompt that nothing waits ahead of: an
     /// unsent accepted run, the agent's earliest unfinished one, unless it
-    /// is held at a usage limit or its automation's scheduler starts it.
+    /// is held at a usage limit or its automation's scheduler starts it. What
+    /// the person started comes first, then the caller with the least
+    /// unfinished work, so that one that starts agents without end can't keep
+    /// a free slot from the others, and then the oldest.
     pub(crate) fn queued_agent_runs(&self) -> Result<Vec<Accepted>, String> {
         let mut query = self
             .db
@@ -2598,12 +2717,13 @@ impl Registry {
                  WHERE {UNSENT} AND NOT ({SCHEDULED}) AND NOT ({held})
                    AND NOT EXISTS(SELECT 1 FROM agent_runs e WHERE e.agent = r.agent
                        AND e.rowid < r.rowid AND e.state IN ('accepted', 'running', 'waiting'))
-                 ORDER BY r.rowid",
+                 ORDER BY r.origin <> ?1, (SELECT count(*) FROM agent_runs o WHERE o.origin = r.origin
+                       AND o.state IN ('accepted', 'running', 'waiting')), r.rowid",
                 held = limits::HELD,
             ))
             .map_err(|e| e.to_string())?;
         let rows = query
-            .query_map([], |row| {
+            .query_map([encode(&Origin::User)?], |row| {
                 Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
             })
             .and_then(Iterator::collect::<rusqlite::Result<Vec<_>>>)
@@ -2617,6 +2737,11 @@ impl Registry {
                 })
             })
             .collect()
+    }
+
+    /// Refuses a new agent whose place was closed while it waited to start.
+    pub(crate) fn require_agent_place(&self, agent: &Agent) -> Result<(), String> {
+        require_placement(&self.db, &agent.placement, &agent.spec.target.repository)
     }
 
     /// Returns a claimed run to its agent's queue: its dispatcher found the
@@ -3933,7 +4058,9 @@ impl Registry {
     /// Both processes must come from boots before `boot`, so neither can still
     /// act; the agent then follows the pane, which records the later reopen,
     /// and authority left to either is dropped. An agent with unsettled work
-    /// is left for that work's own recovery. Returns how many were rebound.
+    /// is left for that work's own recovery, and so is a finished automation
+    /// run whose pane a window will show as its saved transcript: following
+    /// the pane would forget that the run ended. Returns how many were rebound.
     pub(in crate::host) fn adopt_reopened_panes(
         &mut self,
         boot: &crate::model::BootId,
@@ -3977,6 +4104,9 @@ impl Registry {
                 || shown.launch.provider != bound.launch.provider
                 || shown.launch.recipe.working_directory != bound.launch.recipe.working_directory
                 || unsettled(&tx, agent.id)?
+                || (matches!(agent.origin, Origin::Automation { .. })
+                    && crate::workspace_model::views::reads_finished_run(&agent, &shown)
+                    && process_ended(&tx, agent.id)?)
             {
                 continue;
             }
@@ -4344,13 +4474,18 @@ impl Registry {
             )?;
             return Ok(());
         }
-        if suspension.is_none() && self.cut_off_agent_run(run, now_ms)? {
+        let went_down = limits::went_down(&self.db, run, now_ms)?;
+        if suspension.is_none() && self.cut_off_agent_run(run, went_down, now_ms)? {
             return Ok(());
         }
         let (state, diagnostic) = if let Some(suspension) = suspension {
-            (State::Cancelled, suspension.unconfirmed())
+            (State::Cancelled, suspension.unconfirmed().to_owned())
         } else {
-            (State::Interrupted, unproven)
+            let over = limits::cut_and_over(&self.db, run, went_down, now_ms)?;
+            (
+                State::Interrupted,
+                over.unwrap_or_else(|| unproven.to_owned()),
+            )
         };
         self.update_agent_run(
             run.id,
@@ -4358,7 +4493,7 @@ impl Registry {
             Update::Finished {
                 state,
                 result: ResultSummary {
-                    diagnostic: Some(diagnostic.into()),
+                    diagnostic: Some(diagnostic),
                     ..Default::default()
                 },
             },
@@ -4368,12 +4503,17 @@ impl Registry {
     }
 
     /// Has `run` go on from where it was cut off. False where it can't.
-    fn cut_off_agent_run(&mut self, run: &Run, now_ms: u64) -> Result<bool, String> {
+    fn cut_off_agent_run(
+        &mut self,
+        run: &Run,
+        went_down: bool,
+        now_ms: u64,
+    ) -> Result<bool, String> {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|error| error.to_string())?;
-        let goes_on = limits::cut_off(&tx, run, now_ms)?.is_some();
+        let goes_on = limits::cut_off(&tx, run, went_down, now_ms)?.is_some();
         tx.commit().map_err(|error| error.to_string())?;
         Ok(goes_on)
     }
@@ -4521,8 +4661,9 @@ enum Settler {
     /// its provider never reported starting, so the prompt is not sent
     /// again.
     Lost { requeue: bool },
-    /// The person closed the agent or what it was in while the run waited to
-    /// go on, as its diagnostic says. That ended it, whatever it waited for.
+    /// The person closed the agent or what it was in, or paused its automation,
+    /// while the run waited to go on, as its diagnostic says. That ended it,
+    /// whatever it waited for.
     PutAway,
 }
 
@@ -4644,6 +4785,7 @@ fn apply_run_update(
             run.provider_key = Some(provider_key);
             // A run carrying on the turn an update stopped began then.
             run.started_ms.get_or_insert(now_ms);
+            limits::went_on(tx, id, now_ms)?;
             run.state = State::Running;
         }
         Update::Waiting => run.state = State::Waiting,
@@ -4652,11 +4794,17 @@ fn apply_run_update(
             // One that waited for an agent slot starts no more.
             result.diagnostic.take_if(|said| said == WAITS_FOR_SLOT);
             // The turn a usage limit stopped may go on under another account.
+            if matches!(settler, Settler::Provider { .. }) && state == State::Failed {
+                if let Some(held) = limits::hold(tx, &run, &result, now_ms)? {
+                    return Ok(held);
+                }
+                limits::say_why_over(tx, &run, &mut result)?;
+            }
             if matches!(settler, Settler::Provider { .. })
-                && state == State::Failed
-                && let Some(held) = limits::hold(tx, &run, &result, now_ms)?
+                && state != State::Succeeded
+                && let Some(cut) = limits::ended_with_computer(tx, &run, now_ms)?
             {
-                return Ok(held);
+                return Ok(cut);
             }
             let suspension = update_suspension(tx, id)?;
             // A run that was to go on past a usage limit ends as that stopped
@@ -4727,7 +4875,9 @@ fn apply_run_update(
                     Some(left) if settler == Settler::PutAway => {
                         let reason = result.diagnostic.take();
                         let (state, mut ended) = left.end(state, result);
-                        ended.diagnostic = reason.or(ended.diagnostic);
+                        if let Some(reason) = reason {
+                            limits::give_reason(&mut ended, reason);
+                        }
                         (state, ended)
                     }
                     Some(left) => left.end(state, result),
@@ -4787,7 +4937,12 @@ fn apply_run_update(
             };
             if let Some(left) = left {
                 let provider = read_agent(tx, run.agent)?.spec.provider;
+                let went_on = left.went_on_by_itself();
                 result = left.followed_by(provider, result);
+                // Nothing else in the result says that nobody asked for this.
+                if result.diagnostic.is_none() {
+                    result.diagnostic = went_on;
+                }
             }
             result.bound();
             run.result = result;
