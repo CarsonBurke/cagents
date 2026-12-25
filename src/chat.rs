@@ -3120,6 +3120,8 @@ pub enum ItemContent {
         /// falls back to `command`.
         label: String,
         command: String,
+        /// Where it runs, or empty where that is not known, as while the
+        /// agent still writes the command; see [`Item::being_written`].
         working_directory: String,
         action: CommandAction,
         status: ToolStatus,
@@ -3271,6 +3273,38 @@ const TRYING_AGAIN: &str = ". Trying again (";
 /// Whether `detail` is [`trying_again`]'s.
 pub fn is_trying_again(detail: &str) -> bool {
     detail.contains(TRYING_AGAIN)
+}
+
+/// How the ID of the row that tells of Codex's attempts to reach the model
+/// again starts.
+pub const CODEX_RETRY_PREFIX: &str = "codex-retry:";
+/// How the ID of the row that tells of Oh My Pi's attempts starts.
+pub const OMP_RETRY_PREFIX: &str = "retry:";
+
+/// Whether `item` is a row about reaching the model again, which is nothing
+/// the agent did for a message.
+pub fn is_retry_notice(item: &Item) -> bool {
+    matches!(
+        item.content,
+        ItemContent::Delivery {
+            kind: DeliveryKind::Notice,
+            ..
+        }
+    ) && [CODEX_RETRY_PREFIX, OMP_RETRY_PREFIX]
+        .iter()
+        .any(|prefix| item.id.starts_with(prefix))
+}
+
+/// The name of the step that replaces a conversation's context with a summary.
+pub const COMPACT_CONTEXT: &str = "Compact context";
+
+/// Whether `item` is such a step that didn't get to its end.
+pub fn is_unfinished_compaction(item: &Item) -> bool {
+    matches!(
+        &item.content,
+        ItemContent::Tool { name, status, .. }
+            if name == COMPACT_CONTEXT && *status != ToolStatus::Succeeded
+    )
 }
 
 /// Where the person stopped a turn: a quiet marker in the timeline, in place
@@ -3714,6 +3748,25 @@ impl Item {
                     ..
                 } | ItemContent::Image { steered: true, .. }
             )
+    }
+
+    /// Whether this is a shell command Claude is still writing, so that what
+    /// it does may yet change. Claude's adapter says where a command runs
+    /// only once it is whole. Other providers send commands whole, some
+    /// without saying where they run, so this is only to be asked of
+    /// Claude's. A daemon from before this never says a command is being
+    /// written.
+    pub fn being_written(&self) -> bool {
+        matches!(
+            &self.content,
+            ItemContent::Command {
+                action: CommandAction::Run,
+                status: ToolStatus::Running,
+                working_directory,
+                output,
+                ..
+            } if working_directory.is_empty() && output.is_empty()
+        )
     }
 
     /// Whether this is a message the reader wrote, or an image they sent

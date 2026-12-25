@@ -264,6 +264,8 @@ fn upgrade_is_never_handed_to_an_older_owner_cli() {
     assert!(routed(&["cagents", "daemon", "start"]));
     // The installer asks the replacement it names, never a staged owner.
     assert!(!routed(&["cagents", "daemon", "store-schema"]));
+    // A device's staged build is asked before it is the selected one.
+    assert!(!routed(&["cagents", "daemon", "latest-update"]));
     assert!(!routed(&["cagents", "daemon", "downgrade-store", "22"]));
 }
 

@@ -4291,6 +4291,7 @@ fn a_chat_read_later_leaves_the_highlighted_one_on_top() {
     let mut app = searching(directory.path(), &["Port a rewrite"]);
     app.resume_ui.seeds = Arc::from([saved(directory.path()).session]);
     app.resume_ui.seed_accounts = vec![String::new()];
+    app.resume_ui.seed_homes = vec![(Account::system(Provider::Claude), None)];
     let generation = app.resume_ui.generation;
     let read = |app: &mut Cagents, title: &str, at| {
         let _ = app.update_resume(Action::Indexed(
