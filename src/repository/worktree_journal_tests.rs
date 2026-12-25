@@ -2486,6 +2486,19 @@ fn a_branch_in_a_submodules_own_folder_names_that_folder() {
     );
     let place = format!("already checked out at {}", folder.display());
     assert!(report.detail.contains(&place), "{report:?}");
+    // And for one being rebased there, which has no branch checked out.
+    fixture.git(&["-c", "sequence.editor=echo break >", "rebase", "-i", "main"]);
+    assert!(matches!(
+        fixture.service.refuse_branch_in_use(
+            &fixture.request,
+            &folder.parent().unwrap().join("data"),
+            false,
+            &CancellationToken::new()
+        ),
+        Err(RepositoryError::Validation(
+            ValidationError::BranchCheckedOut { path, missing: false, .. }
+        )) if path == folder
+    ));
 }
 
 #[test]

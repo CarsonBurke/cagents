@@ -1550,7 +1550,7 @@ impl<E: ProcessExecutor> RepositoryService<E> {
             ))
             .into());
         }
-        for worktree in self.list_worktrees(&request.repository, cancellation)? {
+        for worktree in self.list_checkouts(&request.repository, cancellation)? {
             let missing = !worktree.path.exists();
             if (made && worktree.path == request.destination)
                 || (request.replaces_missing
