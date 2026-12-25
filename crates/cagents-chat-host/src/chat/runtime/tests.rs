@@ -12115,7 +12115,7 @@ fn a_message_that_meets_a_turn_just_begun_waits_for_the_next_one() {
     };
     let mut state = Snapshot::default();
     state.capabilities.queue = true;
-    let goes = |state: &Snapshot, text: &str, mode| match meets_turn(state, command(text, mode)) {
+    let goes = |state: &Snapshot, text: &str, mode| match meets_turn(state, false, command(text, mode)) {
         Command::Prompt { mode, .. } => mode,
         other => panic!("{other:?}"),
     };
@@ -12128,6 +12128,36 @@ fn a_message_that_meets_a_turn_just_begun_waits_for_the_next_one() {
     // Nothing would hold it, so the provider says why it can't go.
     state.capabilities.queue = false;
     assert_eq!(goes(&state, "next", PromptMode::Send), PromptMode::Send);
+}
+
+/// A provider that has yet to answer a stop can have begun another turn, which
+/// ends with the stop and takes what joined it along.
+#[test]
+fn a_message_sent_while_a_stop_is_unconfirmed_waits_in_the_queue() {
+    use super::super::PromptMode;
+    let mut state = Snapshot::default();
+    for (queue, text, mode, goes) in [
+        (true, "next", PromptMode::Send, PromptMode::Queue),
+        (true, "next", PromptMode::Steer, PromptMode::Queue),
+        (true, "/clear", PromptMode::Send, PromptMode::Send),
+        // The provider says why it can't go.
+        (false, "next", PromptMode::Send, PromptMode::Send),
+        (false, "next", PromptMode::Steer, PromptMode::Steer),
+    ] {
+        state.capabilities.queue = queue;
+        for busy in [false, true] {
+            state.busy = busy;
+            let command = Command::Prompt {
+                text: text.into(),
+                attachments: Vec::new(),
+                mode,
+            };
+            let Command::Prompt { mode: went, .. } = meets_turn(&state, true, command) else {
+                panic!("still a message");
+            };
+            assert_eq!(went, goes, "{text} {mode:?} {busy} {queue}");
+        }
+    }
 }
 
 /// A message the provider only takes into its queue may run now, later or
