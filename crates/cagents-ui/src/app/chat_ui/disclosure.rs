@@ -90,12 +90,14 @@ impl From<&str> for Elapsed {
     }
 }
 
+/// How long work took, or has taken: whole seconds, then minutes and seconds,
+/// then hours and minutes, which is as close as an hour's work needs.
 pub(super) fn duration(millis: u64) -> String {
     let seconds = millis / 1_000;
-    if seconds < 60 {
-        format!("{seconds}s")
-    } else {
-        format!("{}m {}s", seconds / 60, seconds % 60)
+    match seconds {
+        0..60 => format!("{seconds}s"),
+        60..3_600 => format!("{}m {}s", seconds / 60, seconds % 60),
+        _ => format!("{}h {}m", seconds / 3_600, seconds / 60 % 60),
     }
 }
 
@@ -924,10 +926,21 @@ mod tests {
     }
 
     #[test]
-    fn transcript_duration_uses_whole_seconds_and_minutes() {
-        for (ms, expected) in [(0, "0s"), (999, "0s"), (12_999, "12s"), (65_000, "1m 5s")] {
+    fn a_duration_reads_as_a_person_would_say_it() {
+        for (ms, expected) in [
+            (0, "0s"),
+            (999, "0s"),
+            (12_999, "12s"),
+            (65_000, "1m 5s"),
+            (842_000, "14m 2s"),
+            (3_599_000, "59m 59s"),
+            (3_600_000, "1h 0m"),
+            (4_530_000, "1h 15m"),
+        ] {
             assert_eq!(duration(ms), expected);
         }
+        assert_eq!(shown_duration(999), None);
+        assert_eq!(shown_duration(4_530_000).as_deref(), Some("1h 15m"));
     }
 
     #[test]
