@@ -2114,9 +2114,11 @@ impl Acp {
         let cancelling = turn.phase == TurnPhase::Cancelling;
         let blocks_queue = outcome
             .is_err_and(|error| (self.profile.sign_in_required)(error) || no_allowance(error));
-        let refused_steer = request != turn.first_request
-            && outcome.is_err()
-            && (blocks_queue || turn.observed_steer != Some(request));
+        let failed_steer = request != turn.first_request && outcome.is_err();
+        // Work seen while a steer was the only prompt open makes its result
+        // the turn's. It can be the end of the reply before it, so only what
+        // the agent then says of the steer tells whether it was read.
+        let refused_steer = failed_steer && turn.observed_steer != Some(request);
         let has_stop_reason = outcome.is_ok_and(|result| result["stopReason"].is_string());
         let (outcome, notice) = self.turn_outcome(outcome, cancelling);
         // The courier hears of a refusal of its own message, unless it says
@@ -2136,10 +2138,11 @@ impl Acp {
                 fatal: false,
             });
         }
-        // A refused steer never reached the agent. It waits in the queue,
-        // held for the reader unless later work shows the agent takes more.
+        // A refused steer never reached the agent, nor did one it hadn't read
+        // when its account stopped it. It waits in the queue, held for the
+        // reader unless later work shows the agent takes more.
         let label = self.profile.label;
-        let returned = refused_steer
+        let returned = (refused_steer || (failed_steer && blocks_queue))
             && self.unread_steered(
                 |steered| steered.request == request,
                 || crate::chat::runtime::Rejection::Refused(format!("{label} refused the message")),

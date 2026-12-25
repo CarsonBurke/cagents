@@ -1403,6 +1403,7 @@ impl Cagents {
         };
         if !self.refresh_ui.focused
             || !self.card_holds_keyboard(target.card)
+            || self.landed_on(target.card)
             || runtime.target != target
             || runtime.session != *source
             || !runtime.choosing()

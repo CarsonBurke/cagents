@@ -16,6 +16,8 @@ impl Runtime {
         }
         self.release_refused_send();
         self.settle_draft_echo();
+        // The draft they join may have waited for that.
+        self.put_answers_back();
     }
 
     /// [`Self::refresh`] unless the client's publication is the one already
@@ -148,6 +150,7 @@ impl Runtime {
         }
         if !self.presents() {
             self.observe_plan(&snapshot);
+            self.keep_answers_of_gone_questions(&snapshot);
             self.release_transcript_presentation();
             self.settle_commands(&snapshot, false);
             Arc::make_mut(&mut snapshot).evict_transcript();
@@ -581,8 +584,7 @@ impl Runtime {
                 }
             }
         }
-        self.answers
-            .retain(|(id, _), _| snapshot.requests.iter().any(|request| &request.id == id));
+        self.keep_answers_of_gone_questions(&snapshot);
         self.denial_notes
             .retain(|id| snapshot.requests.iter().any(|request| &request.id == id));
         for request in &snapshot.requests {

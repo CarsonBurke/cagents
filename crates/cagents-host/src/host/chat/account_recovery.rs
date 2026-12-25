@@ -632,7 +632,7 @@ fn start_successor(
                 &handle,
                 source.launch.session_id.as_deref().unwrap(),
                 false,
-                Instant::now() + Duration::from_secs(15),
+                Instant::now() + opening_patience(host, id),
                 || crate::daemon::termination_requested() || host.shutting_down(),
             ))
         },
@@ -827,7 +827,7 @@ pub(super) fn confirm_reopened_conversation(
                 .unwrap_or_else(|p| p.into_inner())
                 .shutting_down()
     };
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let deadline = Instant::now() + OPENING_SAVED;
     if let Some(expected) = session.launch.session_id.as_deref() {
         return confirm_saved_conversation(handle, expected, true, deadline, cancelled)
             .map_err(retryable_unavailable);
