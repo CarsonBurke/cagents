@@ -1843,6 +1843,55 @@ fn an_open_branch_is_read_again_on_its_schedule() {
     );
 }
 
+/// One failed read is made up for by the next. From the second in a row the
+/// page says that what it shows is out of date, until Git answers again.
+#[test]
+fn a_branch_that_keeps_failing_says_it_is_out_of_date() {
+    let item = branch("atlas", "fix/zoom", "Keep the zoom", 1);
+    let mut state = viewing(board(&["atlas"], vec![item.clone()]), Vec::new());
+    state.set_local(true);
+    let (mut page, _) = state.open_branch(&CardRef::of(&item)).unwrap();
+    let gone = "The branch fix/zoom no longer exists";
+    let compared = |answer: Result<git::Comparison, &str>| {
+        page::Action::Compared(answer.map(Arc::new).map_err(str::to_owned))
+    };
+    page.update(compared(Ok(one_changed_file())));
+    page.update(compared(Err(gone)));
+    assert!(!branch_says(&state, &page, gone));
+    page.page_mut().age(Duration::from_secs(60));
+    state.freshen_branch(&mut page);
+    page.update(compared(Err(gone)));
+    assert!(branch_says(&state, &page, gone));
+    assert!(branch_says(&state, &page, "src/lib.rs"), "it stays shown");
+
+    // Trying again reads it at once, and the reason stays until it answers.
+    let effects = page.update(page::Action::RetryRead);
+    assert!(
+        matches!(&effects[..], [page::Effect::CompareBranch(_)]),
+        "{effects:?}"
+    );
+    assert!(branch_says(&state, &page, "Trying again…"));
+    assert!(branch_says(&state, &page, gone));
+    page.update(compared(Ok(one_changed_file())));
+    assert!(!branch_says(&state, &page, gone));
+    page.update(compared(Err(gone)));
+    assert!(!branch_says(&state, &page, gone), "counted from the start");
+
+    // Its commits are held to the same.
+    page.update(page::Action::Tab(PageTab::Commits));
+    page.update(page::Action::Commits(Ok(git::Log {
+        tips: git::Tips {
+            head: "a".repeat(40),
+            merge_base: None,
+        },
+        commits: Vec::new(),
+    })));
+    page.update(page::Action::Tips(Err(gone.into())));
+    assert!(!branch_says(&state, &page, gone));
+    page.update(page::Action::Tips(Err(gone.into())));
+    assert!(branch_says(&state, &page, gone));
+}
+
 #[test]
 fn a_selection_is_marked_as_read() {
     let items = vec![

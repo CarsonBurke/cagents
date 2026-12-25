@@ -23,6 +23,7 @@ use crate::{
     candidates_ui::{Facts, branches, git, state_look},
     design::{self, Tone, space},
     diff_view::{DiffPalette, DiffRowKind, RenderedDiff, styled_line_spans},
+    live_read::Retry,
     repository::{ChangeArea, ChangeKind},
     steward_ui,
     ui_controls::{
@@ -123,7 +124,7 @@ impl Page {
                 Some(error) => crate::live_read::failed(
                     "This candidate couldn’t be read",
                     error,
-                    crate::live_read::Retry::of(&self.read, self.gated(context, Action::RetryRead)),
+                    Retry::of(&self.read, self.gated(context, Action::RetryRead)),
                     context.daemon_health,
                 )
                 .into(),
@@ -228,7 +229,23 @@ impl Page {
                 self.read.read_ms(),
                 context.now_ms,
                 error,
-                crate::live_read::Retry::of(&self.read, self.gated(context, Action::RetryRead)),
+                Retry::of(&self.read, self.gated(context, Action::RetryRead)),
+                context.daemon_health,
+            ));
+        }
+        if let Some((error, read_ms, reading)) = self.stale_branch() {
+            let retry = if reading {
+                Retry::Trying
+            } else {
+                self.gated(context, Action::RetryRead)
+                    .map_or(Retry::Blocked, Retry::Ready)
+            };
+            lines.push(crate::live_read::stale_notice(
+                "this branch",
+                read_ms,
+                context.now_ms,
+                error,
+                retry,
                 context.daemon_health,
             ));
         }
