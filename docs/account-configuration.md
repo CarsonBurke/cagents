@@ -294,8 +294,9 @@ composer. The chat does not return to an account before that account's usage
 does. If the other account can't run it just then, the chat is opened again where
 it was. The conversation of an agent's run is opened again by the next attempt.
 The move is tried up to four times in all, or ten for an agent's run, with a
-longer pause after each. Each time, an account that hasn't failed yet goes first
-while one has usage left. A message you write while a move fails ends the
+longer pause after each. An automation's run whose process has already ended is
+tried again every five minutes, for up to a day. Each time, an account that
+hasn't failed yet goes first while one has usage left. A message you write while a move fails ends the
 attempts. A chat that said when it continues tries again then.
 
 A chat whose sign-in ran out during a turn never moves by itself. Beside **Sign
