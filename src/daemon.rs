@@ -37,19 +37,13 @@ pub mod standby;
 use std::{
     env,
     ffi::c_int,
-    fs::{self, File, OpenOptions},
+    fs::{self, DirBuilder, File, OpenOptions},
     io::{self, Seek, SeekFrom},
     os::{
         fd::{AsRawFd, FromRawFd},
-        unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt},
+        unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     },
     path::{Path, PathBuf},
-};
-
-#[cfg(any(feature = "host", feature = "test-support"))]
-use std::{
-    fs::DirBuilder,
-    os::unix::fs::{DirBuilderExt, PermissionsExt},
 };
 
 #[cfg(feature = "host")]
@@ -72,16 +66,7 @@ use crate::model::{BootId, HostSessionProof};
 pub use crate::user_runtime::current_uid;
 use crate::{instance, terminal_ipc::SOCKET_FILE_NAME};
 
-#[cfg(any(feature = "host", feature = "test-support"))]
 const PRIVATE_DIRECTORY_MODE: u32 = 0o700;
-// Development seeding opens the daemon lock too, outside the host build.
-#[cfg(any(
-    feature = "host",
-    test,
-    debug_assertions,
-    feature = "development",
-    feature = "test-support"
-))]
 const PRIVATE_FILE_MODE: u32 = 0o600;
 const O_NOFOLLOW: c_int = libc::O_NOFOLLOW;
 // Validate the opened descriptor without blocking on an invalid special file.
@@ -246,7 +231,6 @@ pub enum PlatformError {
     #[error("runtime path {path:?} is not owned by the current user")]
     WrongRuntimeOwner { path: PathBuf },
     #[error("runtime path {path:?} is not a real directory")]
-    #[cfg(any(feature = "host", feature = "test-support"))]
     UnsafeRuntimeDirectory { path: PathBuf },
     #[error("daemon lock path {path:?} is not a regular file")]
     UnsafeLockPath { path: PathBuf },
@@ -583,10 +567,18 @@ impl HostLease {
 
     /// Holds the daemon's exclusive inventory lease without claiming a serving
     /// incarnation. Used only by explicit checkpoint maintenance while stopped.
+    ///
+    /// A reboot clears the runtime directory, and no daemon need have started
+    /// since. This creates the directory and lock file a daemon would, without
+    /// metadata, so a status check still sees no daemon.
     pub(crate) fn acquire_for_maintenance(paths: &RuntimePaths) -> Result<Self, PlatformError> {
+        prepare_runtime_directory(&paths.directory)?;
         let lock = OpenOptions::new()
+            .create(true)
             .read(true)
             .write(true)
+            .truncate(false)
+            .mode(PRIVATE_FILE_MODE)
             .custom_flags(LOCK_OPEN_FLAGS)
             .open(&paths.lock)?;
         validate_lock_file(&paths.lock, &lock.metadata()?, current_uid())?;
@@ -608,9 +600,7 @@ impl HostLease {
 #[cfg(feature = "host")]
 impl HostLease {
     /// [`Self::acquire_for_maintenance`] for shared-model store maintenance,
-    /// which may run when no daemon has started since the runtime directory
-    /// was cleared: creates the lock file a daemon would, without metadata, so
-    /// a status check still sees no daemon.
+    /// which also excludes a daemon that inherits the lease.
     pub fn acquire_for_store_maintenance(
         paths: &RuntimePaths,
         inherited: Option<File>,
@@ -634,17 +624,6 @@ impl HostLease {
                 _store_maintenance: Some(maintenance),
             });
         }
-        // flock belongs to an open file description, so closing this one
-        // cannot release a lock another holds.
-        drop(
-            OpenOptions::new()
-                .create(true)
-                .write(true)
-                .truncate(false)
-                .mode(PRIVATE_FILE_MODE)
-                .custom_flags(LOCK_OPEN_FLAGS)
-                .open(&paths.lock)?,
-        );
         let mut lease = Self::acquire_for_maintenance(paths)?;
         lease._store_maintenance = Some(maintenance);
         Ok(lease)
@@ -1367,7 +1346,6 @@ fn open_validated_pidfd(lock: &File, pid: u32) -> io::Result<PinnedProcess> {
     Ok(process)
 }
 
-#[cfg(any(feature = "host", feature = "test-support"))]
 fn prepare_runtime_directory(path: &Path) -> Result<(), PlatformError> {
     match fs::symlink_metadata(path) {
         Ok(_) => {}
@@ -1385,7 +1363,6 @@ fn prepare_runtime_directory(path: &Path) -> Result<(), PlatformError> {
     validate_runtime_directory(path, &fs::symlink_metadata(path)?, effective_uid)
 }
 
-#[cfg(any(feature = "host", feature = "test-support"))]
 fn validate_runtime_directory(
     path: &Path,
     metadata: &fs::Metadata,

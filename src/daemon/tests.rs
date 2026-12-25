@@ -886,9 +886,35 @@ fn child_exec_seals_inherited_assets_without_closing_standard_output() {
     assert_eq!(output.stdout, b"ready");
 }
 
-#[cfg(feature = "host")]
 fn mode(path: &Path) -> u32 {
     fs::symlink_metadata(path).unwrap().permissions().mode() & 0o777
+}
+
+/// `cagents daemon abandon-upgrade` can be the first thing to run after a
+/// reboot, which clears the runtime directory.
+#[test]
+fn maintenance_needs_no_daemon_to_have_started_since_a_reboot() {
+    let root = tempdir().unwrap();
+    let paths = paths(root.path().join("runtime"));
+    let lease = HostLease::acquire_for_maintenance(&paths).unwrap();
+    assert_eq!(mode(&paths.directory), 0o700);
+    assert_eq!(mode(&paths.lock), 0o600);
+    assert_eq!(fs::read(&paths.lock).unwrap(), b"", "it names no daemon");
+    assert!(HostLease::is_held(&paths).unwrap());
+    assert!(matches!(
+        HostLease::acquire_for_maintenance(&paths),
+        Err(PlatformError::AlreadyRunning { .. })
+    ));
+    drop(lease);
+
+    // It follows no link in the directory's place.
+    let target = root.path().join("target");
+    fs::rename(&paths.directory, &target).unwrap();
+    std::os::unix::fs::symlink(&target, &paths.directory).unwrap();
+    assert!(matches!(
+        HostLease::acquire_for_maintenance(&paths),
+        Err(PlatformError::UnsafeRuntimeDirectory { path }) if path == paths.directory
+    ));
 }
 
 #[cfg(feature = "host")]
