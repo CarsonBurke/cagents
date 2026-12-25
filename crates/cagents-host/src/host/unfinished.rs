@@ -561,6 +561,15 @@ impl Record {
         self.settle(&ids)
     }
 
+    /// The provider had completed the turn `id` was cut off in. What it left
+    /// running is still lost, and still said.
+    fn completed(&mut self, id: TerminalId) -> bool {
+        self.entries
+            .get(&id)
+            .is_some_and(|entry| matches!(entry.state, State::Left(_)) && entry.commands.is_empty())
+            && self.settle(&[id])
+    }
+
     fn settle(&mut self, ids: &[TerminalId]) -> bool {
         let mut shown = false;
         for id in ids {
@@ -1022,6 +1031,14 @@ impl Handle {
             host.watchers().mobile_sessions_changed();
         }
         self.reply(host)
+    }
+
+    /// The turn chat `id` was cut off in turned out to be complete.
+    pub(super) fn completed(&self, host: &SharedHost, id: TerminalId) {
+        if self.change(|record| record.completed(id)) {
+            host.watchers().notifications_changed();
+            host.watchers().mobile_sessions_changed();
+        }
     }
 
     /// The person says the chats they saw stop left nothing to do.

@@ -105,6 +105,26 @@ fn a_daemon_lost_at_work_cuts_the_chat_off() {
     assert_eq!(chat.restarts(&[]).shown(), Some(("cut off", None)));
 }
 
+/// Its provider had gone on to the end of the turn without the daemon, which
+/// brings back no command it had left running.
+#[test]
+fn a_chat_whose_turn_was_completed_after_all_was_not_cut_off() {
+    let mut chat = Daemon::new();
+    chat.works();
+    let mut chat = chat.restarts(&[]);
+    assert!(chat.0.completed(chat.1.id));
+    assert_eq!(chat.shown(), None);
+    assert!(!chat.0.completed(chat.1.id));
+
+    chat.works();
+    chat.runs(&["Run the suite"]);
+    let mut chat = chat.restarts(&[]);
+    let lost = chat.shown();
+    assert!(lost.is_some());
+    assert!(!chat.0.completed(chat.1.id));
+    assert_eq!(chat.shown(), lost);
+}
+
 /// Only a computer that started after the chat stopped ended all it had
 /// running there.
 #[test]

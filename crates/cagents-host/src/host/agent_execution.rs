@@ -2735,6 +2735,9 @@ fn settle_cut_turn(
     match settled {
         Ok(ended) => {
             if ended {
+                if let Some(unfinished) = host.services().unfinished() {
+                    unfinished.completed(host, chat.id);
+                }
                 announce(host, registry);
             }
             ended
