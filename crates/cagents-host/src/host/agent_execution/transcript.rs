@@ -1013,10 +1013,8 @@ impl Source {
     /// Reads a Claude conversation from its end, indexing more of it only
     /// when `read` needs what came before. The last read has all of it.
     fn read_claude<T>(&self, read: impl Fn(&mut Claude) -> Result<T, String>) -> Result<T, String> {
-        const ENDINGS: [u64; 2] = [8 * 1024 * 1024, 64 * 1024 * 1024];
         let length = std::fs::metadata(self.path()?).map_or(0, |metadata| metadata.len());
-        // One that is most of the file saves too little to be tried first.
-        for bytes in ENDINGS.into_iter().filter(|bytes| *bytes < length / 2) {
+        for bytes in chat::protocol::claude_history_endings(length) {
             let ending = chat::protocol::create_claude_history_ending(&self.launch, bytes)
                 .and_then(Claude::new)
                 .and_then(|mut history| read(&mut history));
@@ -1193,7 +1191,7 @@ impl Index {
     /// new. `None` if the file is not a continuation of what was indexed.
     fn grown(&self, rollout: &Rollout, capture_ids: bool) -> std::io::Result<Option<Self>> {
         // Changed at the same length, it was rewritten rather than continued.
-        if rollout.metadata().len() <= self.ending.end() || !rollout.continues(&self.ending) {
+        if rollout.bytes() <= self.ending.end() || !rollout.continues(&self.ending) {
             return Ok(None);
         }
         let ending = rollout.ending()?;
@@ -1347,7 +1345,7 @@ impl Rollouts {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .take();
-        if revision.len <= BATCH_BYTES {
+        if rollout.bytes() <= BATCH_BYTES {
             let (items, closing) = rollout.read();
             let items = Arc::new(items);
             if closing.as_ref().and_then(FileRevision::of) == Some(revision) && cacheable(&items) {

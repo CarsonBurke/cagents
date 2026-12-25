@@ -20,6 +20,15 @@ pub(super) fn sidecar_meta(path: &Path) -> Option<Value> {
     serde_json::from_slice(&metadata).ok()
 }
 
+/// Whether an agent's ID can be part of a file's name. One made for an agent
+/// with a name has that name in it, as `acritic-oracle-ea02dd179a17ceeb`.
+pub(super) fn names_a_sidecar(agent: &str) -> bool {
+    !agent.is_empty()
+        && agent
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+}
+
 /// What the indexed end of a transcript has whole.
 pub(super) struct Ending {
     /// The tool calls made in it.
@@ -27,6 +36,14 @@ pub(super) struct Ending {
     /// Its first message from Claude, which can have begun before it: each
     /// block has a record of its own.
     pub(super) first_message: Option<String>,
+    /// Where the transcript ended when it was read. What Claude had still been
+    /// writing then comes after it.
+    pub(super) end: u64,
+    /// About how many links come before it, at the rate of those in it.
+    pub(super) links_before: usize,
+    /// Whether the rest is read once a page needs it, rather than the page
+    /// refused.
+    pub(super) goes_on: bool,
 }
 
 // Port of the official SDK's _build_conversation_chain, with a bounded offset
@@ -432,6 +449,10 @@ pub(super) struct HistoryNode {
     pub(super) asks: Option<bool>,
     pub(super) tool_result_carrier: bool,
     pub(super) range: (u64, u64, usize),
+    /// Where the first record of the same provider message is. Claude Code
+    /// writes each block of one in a record of its own, and a block written
+    /// after an earlier one's result need not lead back to all of them.
+    pub(super) message_start: u64,
     pub(super) order: usize,
     pub(super) tool_refs: Vec<(String, usize, bool)>,
     pub(super) agents: Vec<history_branches::AgentCall>,
@@ -565,6 +586,10 @@ pub(super) fn index_stop_markers(
 /// Project a stop onto the calls of its saved turn. Walking the original
 /// ancestry keeps sibling resumes out of the stop, and indexing exact blocks
 /// lets a call, its result and the marker be read on different pages.
+///
+/// Of calls made together that ancestry holds only some, and fewer of their
+/// results, as each result leads back to its own call. The rest are found by
+/// the message the calls share and by the call each result answers.
 pub(super) fn index_stopped_tools(
     nodes: &HashMap<String, HistoryNode>,
     markers: &HashMap<u64, Vec<String>>,
@@ -607,6 +632,25 @@ pub(super) fn index_stopped_tools(
             }
         }
     }
+    let mut messages = HashMap::<u64, Vec<&HistoryNode>>::new();
+    // Each answered call, with the place of its result if that is a refusal.
+    let mut refusals = HashMap::<(u64, usize), Option<(u64, usize)>>::new();
+    for node in nodes.values() {
+        let offset = node.range.0;
+        let shown = node.visible && node.top_level;
+        if shown && node.assistant && !node.tool_refs.is_empty() {
+            messages.entry(node.message_start).or_default().push(node);
+        }
+        for &(block, (call, _, _, call_block)) in result_calls.get(&offset).into_iter().flatten() {
+            if block != SKILL_INSTRUCTIONS {
+                let refusal = (shown && node.result.denied(block)).then_some((offset, block));
+                refusals
+                    .entry((call, call_block))
+                    .and_modify(|known| *known = (*known).min(refusal))
+                    .or_insert(refusal);
+            }
+        }
+    }
     for (id, anchor) in nodes
         .iter()
         .filter(|(_, node)| node.visible && node.top_level)
@@ -643,14 +687,25 @@ pub(super) fn index_stopped_tools(
                 .and_modify(|latest| *latest = (*latest).max(stop_offset))
                 .or_insert(stop_offset);
         };
+        let answer = |call: &(u64, usize), last_said: u64| {
+            refusals
+                .get(call)
+                .map(|refusal| refusal.filter(|(at, _)| (last_said..stop_offset).contains(at)))
+        };
         let mut results = HashMap::new();
         let mut refusal_suffix = true;
+        // The newest record before the stop that isn't a result: a refusal
+        // written before it was the person's own.
+        let mut last_said = 0;
+        let mut walked = HashSet::new();
+        let mut walked_messages = HashSet::new();
         while let Some(node) = cursor.filter(|node| node.main && !node.turn_boundary) {
             if node.range.0 != anchor.range.0 && markers.contains_key(&node.range.0) {
                 break;
             }
             if node.top_level {
                 let offset = node.range.0;
+                walked.insert(offset);
                 let calls = result_calls.get(&offset).map_or(&[][..], Vec::as_slice);
                 for &(block, (call, _, _, call_block)) in calls {
                     if block != SKILL_INSTRUCTIONS {
@@ -671,9 +726,14 @@ pub(super) fn index_stopped_tools(
                     }
                 }
                 if node.visible {
+                    if node.assistant {
+                        walked_messages.insert(node.message_start);
+                    }
                     for (_, block, result) in &node.tool_refs {
                         if !*result {
-                            match results.get(&(offset, *block)) {
+                            let call = (offset, *block);
+                            let met = results.get(&call).copied();
+                            match met.or_else(|| answer(&call, last_said)) {
                                 None if !history_branches::AgentCall::is_background(
                                     &node.agents,
                                     *block,
@@ -683,18 +743,45 @@ pub(super) fn index_stopped_tools(
                                 }
                                 Some(Some((result, result_block))) => {
                                     stop_tool(offset, *block);
-                                    stop_tool(*result, *result_block);
+                                    stop_tool(result, result_block);
                                 }
                                 _ => {}
                             }
                         }
                     }
                 }
-                if node.visible && conversation_message(node) && !node.tool_result_carrier {
+                if refusal_suffix
+                    && node.visible
+                    && conversation_message(node)
+                    && !node.tool_result_carrier
+                {
                     refusal_suffix = false;
+                    last_said = offset;
                 }
             }
             cursor = parent(node);
+        }
+        for node in walked_messages
+            .iter()
+            .filter_map(|message| messages.get(message))
+            .flatten()
+        {
+            let offset = node.range.0;
+            if walked.contains(&offset) || offset > stop_offset {
+                continue;
+            }
+            for (_, block, _) in node.tool_refs.iter().filter(|(_, _, result)| !result) {
+                match answer(&(offset, *block), last_said) {
+                    None if !history_branches::AgentCall::is_background(&node.agents, *block) => {
+                        stop_tool(offset, *block);
+                    }
+                    Some(Some((result, result_block))) => {
+                        stop_tool(offset, *block);
+                        stop_tool(result, result_block);
+                    }
+                    _ => {}
+                }
+            }
         }
     }
     stopped

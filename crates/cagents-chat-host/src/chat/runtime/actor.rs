@@ -1819,8 +1819,16 @@ impl Actor {
         {
             return Ok(());
         }
-        match self.adapter.command(Command::LoadEarlier) {
-            Ok(step) => {
+        match self.adapter.fill_earlier() {
+            // It waits until someone pages back.
+            Ok(None) => {
+                self.store
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .history_failed();
+                Ok(())
+            }
+            Ok(Some(step)) => {
                 // A provider may decline without saying so, as one with no
                 // history to page yet does.
                 let answered = step.events.iter().any(|event| {
