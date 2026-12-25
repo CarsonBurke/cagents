@@ -2,6 +2,7 @@ use super::*;
 use crate::{
     Feed, Fetch,
     frame::tests::{noise, pack},
+    only_one,
 };
 use cagents_install::{
     FileList, Wanted,
