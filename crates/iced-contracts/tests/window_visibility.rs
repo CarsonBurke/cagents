@@ -72,10 +72,28 @@ fn a_withheld_window_draws_nothing_until_shown_and_appears_with_its_first_frame(
 
     assert!(visibility.show());
     assert!(!visibility.skips_frames());
+    // Such as a window that is to fill the screen as well.
+    assert!(visibility.show(), "nothing is on the screen yet");
     assert!(visibility.presented());
 
     assert!(!visibility.show());
     assert!(!visibility.presented());
+}
+
+#[test]
+fn a_window_hidden_before_its_first_frame_does_not_appear_with_it() {
+    let mut visibility = Visibility::default();
+    visibility.withhold();
+    assert!(visibility.show());
+    visibility.hide();
+    assert!(visibility.skips_frames());
+
+    assert!(visibility.show());
+    assert!(visibility.presented());
+
+    // What appeared is the platform's to hide.
+    visibility.hide();
+    assert!(!visibility.skips_frames());
 }
 
 // Only a window that was occluded owes a full draw when it is reported
