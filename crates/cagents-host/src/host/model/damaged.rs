@@ -37,7 +37,7 @@ pub(super) fn repair(path: &Path) -> Result<bool, String> {
     };
     // Brings a registry of an earlier version up to this one's, and refuses
     // one whose layout isn't what its version says.
-    let mut db = super::schema::open(&replacement)?;
+    let (mut db, _) = super::schema::open(&replacement)?;
     let now_ms = crate::chat::now_ms().unwrap_or(0);
     let loss = match &lost {
         // Nobody has to know of an index made anew, nor that it isn't known

@@ -2019,14 +2019,16 @@ approve or decline them.
 
 ## What agents used
 
-`cagents usage` shows what agents used in the last seven days, by project.
-Every chat on this computer counts, open or closed, with its helpers, whether
-it ran in a chat, in a terminal or outside cagents.
+`cagents usage` shows what agents used in the last seven days, by project, along
+with the top chats. Every chat on this computer counts, open or closed, with its
+helpers, whether it ran in a chat, in a terminal or outside cagents.
 
 - `--by model` breaks the total down by model instead of project.
 - `--days N` counts N days, today among them.
 - `--account ACCOUNT` counts one account, and `--cagents-only` counts only
   cagents chats, not terminals or what ran outside cagents.
+- `--limit N` shows at most N groups and top chats, or `0` for all of them
+  (text shows up to 20 groups and 5 top chats by default).
 - `--json` gives scripts the same figures, with the use of every day and each
   account.
 
@@ -2150,11 +2152,13 @@ the moment an alert is sent can lose or repeat it.
   durability warnings stop autosave and stay visible; autosave never silently
   overwrites external changes. Turn off **Save files automatically** in Settings
   to save manually.
-- Unsaved edits are kept in a private file on this computer while you type. If
-  the app or the computer goes down, opening the file again brings them back
-  under **Recovered unsaved edits**. **Keep mine** keeps them, **Reload** takes the
-  file on disk, and **Compare** shows how they differ. Copies are deleted
-  after 30 days.
+- Unsaved edits are kept in a private file on this computer while you type, also
+  those of a file on another computer. If the app or the computer goes down, they are
+  there again when you open the file, still unsaved. If the file has changed in the
+  meantime, you choose under **Recovered unsaved edits**: **Keep mine** keeps them,
+  **Reload** takes the file on disk, and **Compare** shows how they differ. The
+  dialog that browses another computer's files says instead that the file isn't the
+  version you edited. Copies are deleted after 30 days.
 - A read-only file is never written over by autosave. Saving it asks first.
 - **Wrap long lines** is off by default. Markdown and plain text wrap anyway unless
   you turn off **Wrap Markdown and text**. Editor and terminal text default to 14
@@ -2452,7 +2456,9 @@ after its writers have stopped. Keep their paths relative to that home.
 
 To back up cagents' own list of chats, use SQLite's `.backup` command on the
 primary `sessions.sqlite3`, the `workspace-model.sqlite3` beside it, and each
-named-window `sessions.sqlite3` you use. Keep `daemon-upgrade/` with the backup
+named-window `sessions.sqlite3` you use. If a window is open, include the
+`carried.sqlite3` beside its database: it can hold text you typed a moment ago.
+Keep `daemon-upgrade/` with the backup
 too: it can hold parts of a stopped chat that exist nowhere else. Don't copy it during
 an update. Account homes also hold credentials: copy only the
 history files you intend to keep from them, and store the backup privately.

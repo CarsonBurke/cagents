@@ -1,0 +1,86 @@
+{
+  "client": {
+    "Container": "cagents::terminal::ipc::named::AgentSettings"
+  },
+  "server": {
+    "Container": "cagents::agent_execution::AppliedSettings"
+  },
+  "containers": {
+    "cagents::agent_execution::AppliedSettings": {
+      "Struct": [
+        [
+          "model",
+          {
+            "Option": "Str"
+          }
+        ],
+        [
+          "reasoning_effort",
+          {
+            "Option": "Str"
+          }
+        ],
+        [
+          "fast",
+          {
+            "Option": "Bool"
+          }
+        ],
+        [
+          "confirmed",
+          "Bool"
+        ],
+        [
+          "reopened",
+          "Bool"
+        ],
+        [
+          "busy",
+          "Bool"
+        ]
+      ]
+    },
+    "cagents::agent_execution::Settings": {
+      "Struct": [
+        [
+          "model",
+          {
+            "Option": "Str"
+          }
+        ],
+        [
+          "reasoning_effort",
+          {
+            "Option": "Str"
+          }
+        ],
+        [
+          "fast",
+          {
+            "Option": "Bool"
+          }
+        ]
+      ]
+    },
+    "cagents::terminal::ipc::named::AgentSettings": {
+      "Struct": [
+        [
+          "authority",
+          {
+            "Option": "Str"
+          }
+        ],
+        [
+          "agent",
+          "Bytes"
+        ],
+        [
+          "settings",
+          {
+            "Container": "cagents::agent_execution::Settings"
+          }
+        ]
+      ]
+    }
+  }
+}

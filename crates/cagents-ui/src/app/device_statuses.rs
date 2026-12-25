@@ -165,13 +165,24 @@ impl Cagents {
             .device_ui
             .statuses
             .finished(project_id, outdated, Instant::now());
-        let statuses = match result {
-            Ok(statuses) => statuses,
+        match result {
+            Ok(statuses) => self.apply_device_statuses(project_id, statuses),
             Err(error) => {
                 tracing::debug!(%error, "a device's checkouts weren't read");
-                return Task::none();
             }
-        };
+        }
+        if reread {
+            self.read_device_statuses(project_id, false)
+        } else {
+            Task::none()
+        }
+    }
+
+    fn apply_device_statuses(
+        &mut self,
+        project_id: ProjectId,
+        statuses: Vec<(PathBuf, StatusSnapshot)>,
+    ) {
         // The Changes panel reads its own checkout sooner and in full.
         let panel = self
             .sidebar_model
@@ -187,7 +198,7 @@ impl Cagents {
             .iter()
             .position(|project| project.id == project_id)
         else {
-            return Task::none();
+            return;
         };
         let mut left_out: HashSet<PathBuf> = self.sidebar_model.projects[index]
             .worktrees
@@ -214,11 +225,6 @@ impl Cagents {
             if let Some(row) = changed {
                 self.sidebar_model.projects[index].worktrees[row].apply_status(&status);
             }
-        }
-        if reread {
-            self.read_device_statuses(project_id, false)
-        } else {
-            Task::none()
         }
     }
 }
@@ -276,8 +282,7 @@ mod tests {
         assert!(state.starts(project, false, start + Duration::from_secs(7)));
     }
 
-    #[test]
-    fn waking_during_an_in_flight_read_schedules_a_follow_up_read() {
+    fn remote_project_app() -> (Cagents, ProjectId) {
         let mut app = super::super::tests::context_inspector_test_app(false);
         let project_id = ProjectId::new();
         let key = ActiveWorktreeKey {
@@ -296,6 +301,12 @@ mod tests {
                 Vec::new(),
             )],
         );
+        (app, project_id)
+    }
+
+    #[test]
+    fn waking_during_an_in_flight_read_schedules_a_follow_up_read() {
+        let (mut app, project_id) = remote_project_app();
         let initial = app.read_device_statuses(project_id, false);
         assert!(initial.units() > 0);
         // A mutation finishes while the earlier status read is still in flight.
@@ -311,6 +322,66 @@ mod tests {
         assert_eq!(
             app.device_statuses_read(project_id, Ok(Vec::new())).units(),
             0
+        );
+    }
+
+    #[test]
+    fn waking_during_an_in_flight_read_that_fails_schedules_a_follow_up_read() {
+        let (mut app, project_id) = remote_project_app();
+        let initial = app.read_device_statuses(project_id, false);
+        assert!(initial.units() > 0);
+        // A mutation finishes while the earlier status read is still in flight.
+        app.device_ui.statuses.wake(project_id);
+        assert_eq!(app.read_device_statuses(project_id, false).units(), 0);
+        // If the stale read fails with a normal error, the pending reread still runs.
+        let follow_up = app.device_statuses_read(project_id, Err("temporary error".into()));
+        assert!(
+            follow_up.units() > 0,
+            "a stale in-flight read ending in a normal error must still schedule a fresh read"
+        );
+        // Without another wake, a subsequent error does not loop.
+        assert_eq!(
+            app.device_statuses_read(project_id, Err("still failing".into()))
+                .units(),
+            0,
+            "a non-stale error must not spin in a retry loop"
+        );
+    }
+
+    #[test]
+    fn non_stale_error_does_not_immediately_reread() {
+        let (mut app, project_id) = remote_project_app();
+        assert!(app.read_device_statuses(project_id, false).units() > 0);
+        assert_eq!(
+            app.device_statuses_read(project_id, Err("device disconnected".into()))
+                .units(),
+            0,
+            "an ordinary non-stale error must not immediately reread"
+        );
+    }
+
+    #[test]
+    fn stale_outdated_error_honors_backoff_instead_of_rereading() {
+        let (mut app, project_id) = remote_project_app();
+        assert!(app.read_device_statuses(project_id, false).units() > 0);
+        app.device_ui.statuses.wake(project_id);
+        let outdated = format!(
+            "{}: unknown variant `Statuses`",
+            cagents_source_control::UNREADABLE_REQUEST
+        );
+        assert_eq!(
+            app.device_statuses_read(project_id, Err(outdated)).units(),
+            0,
+            "a device that predates the request must honor outdated backoff instead of rereading"
+        );
+        assert_eq!(
+            app.read_device_statuses(project_id, false).units(),
+            0,
+            "background reads stay backed off while the device is marked outdated"
+        );
+        assert!(
+            app.read_device_statuses(project_id, true).units() > 0,
+            "an explicit refresh still bypasses outdated backoff"
         );
     }
 

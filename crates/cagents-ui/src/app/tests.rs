@@ -141,20 +141,6 @@ fn empty_workspace_new_terminal_uses_the_presented_starting_directory() {
 }
 
 #[test]
-fn update_prepare_vetoes_dirty_editor_without_closing_or_freezing() {
-    let (mut app, card) = dirty_repository_app();
-    let (response, receiver) = std::sync::mpsc::sync_channel(1);
-    let _ = app.update(Message::UiUpdate(instance::UiUpdateRequest {
-        action: instance::UiUpdateAction::Prepare,
-        response,
-    }));
-    assert!(receiver.try_recv().unwrap().starts_with("error:"));
-    assert!(!app.window_exit.update_prepared);
-    assert!(app.cards.contains_key(&card));
-    assert!(app.dialogs.dirty_repository_close.is_none());
-}
-
-#[test]
 fn cancelled_update_unfreezes_the_existing_window() {
     let mut app = context_inspector_test_app(true);
     app.window_exit.update_prepared = true;
@@ -1851,12 +1837,14 @@ async fn automation_draft_window_close_keeps_work_and_restarts_close_after_disca
     drop(app.update(reply));
     assert!(app.window_exit.exit.is_some());
 }
-/// An update restarts every window, so it waits for what is written only in
-/// one, wherever it was started.
+/// An update restarts every window, and each comes back with what was written
+/// in its forms. It waits only for one that is just being saved, which would
+/// come back as if it weren't.
 #[test]
-fn an_update_waits_for_automation_and_command_drafts() {
-    use crate::automation_ui;
-    let mut app = context_inspector_test_app(false);
+fn an_update_keeps_automation_and_command_drafts() {
+    use crate::{automation_ui, command_ui as pane_ui};
+    use cosmic::widget::text_editor;
+    let storage = tempfile::tempdir().unwrap();
     let prepare = |app: &mut Cagents| {
         let (response, answer) = std::sync::mpsc::sync_channel(1);
         drop(app.update(Message::UiUpdate(instance::UiUpdateRequest {
@@ -1865,15 +1853,55 @@ fn an_update_waits_for_automation_and_command_drafts() {
         })));
         answer.try_recv().ok()
     };
-    app.automation_ui.update(automation_ui::Action::New);
-    assert!(app.window_update_blocker().is_none(), "nothing typed yet");
-    app.automation_ui.update(automation_ui::Action::Field(
-        automation_ui::Field::Name,
-        "Unsaved automation".into(),
-    ));
+    let pane = |action| Message::Commands(command_ui::Action::Pane(action));
+    let write = |app: &mut Cagents| {
+        drop(app.update(Message::AutomationUi(automation_ui::Action::New)));
+        drop(
+            app.update(Message::AutomationUi(automation_ui::Action::Field(
+                automation_ui::Field::Name,
+                "Unsaved automation".into(),
+            ))),
+        );
+        drop(app.update(pane(pane_ui::Action::New)));
+        drop(app.update(pane(pane_ui::Action::Field(
+            pane_ui::Field::Name,
+            "Unsaved command".into(),
+        ))));
+    };
+
+    let mut app = context_inspector_test_app(false);
+    window_close::attach_writer(&mut app, storage.path());
+    write(&mut app);
+    assert_eq!(app.window_update_blocker(), None);
+    assert_eq!(prepare(&mut app), None, "nothing refuses it");
+    assert!(app.window_exit.update_prepared);
+    let kept = app.persistent_workspace().unsent_text.clone();
+    assert_eq!(
+        kept.automations
+            .iter()
+            .map(|draft| draft.name.as_str())
+            .collect::<Vec<_>>(),
+        ["Unsaved automation"]
+    );
+    assert_eq!(
+        kept.commands
+            .iter()
+            .map(|draft| draft.name.as_str())
+            .collect::<Vec<_>>(),
+        ["Unsaved command"]
+    );
+
+    let mut app = context_inspector_test_app(false);
+    write(&mut app);
+    drop(
+        app.update(pane(pane_ui::Action::Prompt(text_editor::Action::Edit(
+            text_editor::Edit::Paste(Arc::new("Summarize it".into())),
+        )))),
+    );
+    drop(app.update(pane(pane_ui::Action::Save)));
     let answer = prepare(&mut app).expect("the update hears why it waits");
     assert!(
-        answer.contains("automation has unsaved changes"),
+        answer.contains("Wait for the command save to finish."),
         "{answer}"
     );
     // The update asks twice a second; the window says it once.
@@ -1886,16 +1914,6 @@ fn an_update_waits_for_automation_and_command_drafts() {
         .map(|entry| entry.repeats)
         .collect::<Vec<_>>();
     assert_eq!(waiting, [1]);
-    assert!(app.automation_ui.discard_draft_before_close());
-
-    let pane = |action| Message::Commands(command_ui::Action::Pane(action));
-    drop(app.update(pane(crate::command_ui::Action::New)));
-    drop(app.update(pane(crate::command_ui::Action::Field(
-        crate::command_ui::Field::Name,
-        "Unsaved command".into(),
-    ))));
-    let answer = prepare(&mut app).expect("the update hears why it waits");
-    assert!(answer.contains("command has unsaved changes"), "{answer}");
 }
 #[test]
 fn automation_draft_window_close_rejects_discard_from_an_older_prompt() {
@@ -6684,7 +6702,7 @@ fn new_tab_menu_keys_step_from_the_row_the_keyboard_is_on() {
     let open = app.update(Message::ChromeUi(chrome_ui::Action::ToggleNewTab));
     frames.settle(&mut app, open);
     let rows: Vec<_> = chrome_ui::new_tab_choices()
-        .map(|(_, _, _, id)| widget::Id::new(id))
+        .map(|(_, _, id)| widget::Id::new(id))
         .collect();
     assert_eq!(frames.focused.as_ref(), Some(&rows[0]));
     frames.press(&mut app, Named::ArrowDown);
@@ -6710,7 +6728,7 @@ fn new_tab_menu_keys_step_from_the_row_the_keyboard_is_on() {
     assert_eq!(app.chrome_ui.open_popup(), Some(chrome_ui::Popup::NewTab));
     assert_eq!(frames.focused.as_ref(), Some(&rows[3]));
     assert!(
-        app.notices.is_empty(),
+        app.status.is_none() && app.notices.is_empty(),
         "pressing Enter on unavailable Editor must not flash a warning notice"
     );
     assert!(app.workspace.cards().is_empty());
@@ -6765,6 +6783,10 @@ fn new_tab_editor_opens_where_a_new_terminal_would() {
 
     launch_editor(&mut app, &mut frames);
     assert_eq!(app.workspace.order().collect::<Vec<_>>(), vec![opener]);
+    assert!(
+        app.status.is_none(),
+        "update drains the unavailable-editor status warning into notices"
+    );
     assert!(
         app.notices
             .entries
@@ -7646,15 +7668,26 @@ fn content_stays_out_of_the_resize_border_of_a_free_right_edge() {
 
     // A maximized or fullscreen window has no border at all, whether the
     // Wayland state or the backend query reports it.
-    let maximized =
-        window_edge_message(&state(WindowState::MAXIMIZED), main).expect("window state event");
-    let _ = app.update(maximized);
+    let _ = app.update(
+        window_edge_message(&state(WindowState::MAXIMIZED), main).expect("window state event"),
+    );
     assert_eq!(app.window_edge_inset(), 0.0);
-    let _ = app.update(Message::WindowFilled(main, false));
+    let filled = |window, maximized| Message::WindowFilled {
+        window,
+        fill: window_lifecycle::WindowFill {
+            maximized,
+            fullscreen: false,
+        },
+        asked_at: None,
+    };
+    // An answer the state has overtaken.
+    let _ = app.update(filled(main, false));
+    assert_eq!(app.window_edge_inset(), 0.0);
+    app.window_geometry = Default::default();
     assert_eq!(app.window_edge_inset(), design::WINDOW_RESIZE_BORDER);
-    let _ = app.update(Message::WindowFilled(window::Id::unique(), true));
+    let _ = app.update(filled(window::Id::unique(), true));
     assert_eq!(app.window_edge_inset(), design::WINDOW_RESIZE_BORDER);
-    let _ = app.update(Message::WindowFilled(main, true));
+    let _ = app.update(filled(main, true));
     assert_eq!(app.window_edge_inset(), 0.0);
     assert!(window_edge_message(&iced::Event::Window(window::Event::Focused), main).is_none());
 }
@@ -11178,6 +11211,7 @@ fn one_unreadable_project_keeps_every_other_project_listed() {
         github: GitHubAvailability::NotAssociated,
         review_binding: None,
         head_repositories: HashMap::new(),
+        default_remote: None,
     };
 
     // The failure lands last on purpose. A failure followed by a success
@@ -13872,7 +13906,7 @@ mod repository_clone_lsp_ownership {
     include!("repository_clone_lsp_ownership_tests.rs");
 }
 
-mod navigation_saves {
+pub(super) mod navigation_saves {
     include!("navigation_save_tests.rs");
 }
 
@@ -18845,6 +18879,7 @@ pub(super) fn context_inspector_test_app(with_focused_card: bool) -> Cagents {
         chrome_ui: chrome_ui::State::default(),
         pull_request_inspector: pull_request_ui::State::default(),
         pull_request_memory: Default::default(),
+        carried: Default::default(),
         branch_ui: branch_ui::State::default(),
         history_ui: history_ui::State::default(),
         refresh_ui: refresh_ui::State::default(),

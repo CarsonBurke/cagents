@@ -1689,6 +1689,10 @@ const DEVICE_SAVE_CONFLICT: &str = "The file changed on the device after it was 
 /// The same, noticed before any save.
 const NEWER_ON_DISK: &str =
     "The file has changed since this text was written. Overwriting replaces that newer version.";
+/// The same of text a window that is gone left, which can be the newer one: a
+/// power cut takes back a save the disk didn't confirm.
+const OTHER_ON_DISK: &str =
+    "The file on disk holds another version of this text. Overwriting replaces that version.";
 
 /// Why the open file can no longer be read as its buffer's text.
 #[derive(Debug, Clone, PartialEq, Eq)]

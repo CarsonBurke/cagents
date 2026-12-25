@@ -92,7 +92,11 @@ pub struct FileList {
     pub version: String,
     pub target: String,
     pub source_commit: String,
+    /// The protocol this version's service speaks,
     pub protocol: u32,
+    /// and the oldest one it still answers, where that is an older one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oldest_protocol: Option<u32>,
     pub pieces: Pieces,
     pub files: Vec<Entry>,
 }
@@ -246,14 +250,18 @@ pub(crate) fn plain(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || b".+-_~".contains(&byte)
 }
 
-/// The version in a [`FileList::tree_name`], or the whole name: before there
-/// were lists, the folder was named after its version.
-pub(crate) fn version_in(name: &str) -> &str {
+/// The version in a [`FileList::tree_name`], or the whole name: the installers
+/// name the folder after its version. This is for a folder that may be gone;
+/// for one that is there, ask [`Tree::version`](crate::Tree::version).
+pub fn version_in(name: &str) -> &str {
     name.strip_suffix(BASE_ONLY)
         .unwrap_or(name)
         .rsplit_once('-')
         .filter(|(_, hash)| {
-            hash.len() == HASH_IN_NAME && hash.bytes().all(|byte| byte.is_ascii_hexdigit())
+            hash.len() == HASH_IN_NAME
+                && hash
+                    .bytes()
+                    .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
         })
         .map_or(name, |(version, _)| version)
 }
@@ -299,6 +307,7 @@ pub(crate) mod tests {
             .collect();
         json!({"schema": 1, "product": "cagents", "version": version,
                "target": "x86_64-unknown-linux-gnu", "source_commit": "0123abc", "protocol": 332,
+               "oldest_protocol": 331,
                "pieces": {"name": "cagents.pieces", "size": 10, "sha256": Digest::of(b"pieces")},
                "files": files})
     }
