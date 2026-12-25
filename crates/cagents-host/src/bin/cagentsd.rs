@@ -28,6 +28,35 @@ fn command() -> clap::Command {
                 .value_parser(clap::value_parser!(u32)),
         )
         .arg(
+            // The service starts this by itself; see `host::next_version`.
+            clap::Arg::new("prepare-update")
+                .long(cagents_host::host::next_version::PREPARE.trim_start_matches("--"))
+                .hide(true)
+                .action(clap::ArgAction::SetTrue),
+        )
+        .arg(
+            clap::Arg::new("from")
+                .long("from")
+                .value_name("FOLDER")
+                .value_parser(clap::value_parser!(std::path::PathBuf))
+                .requires("prepare-update")
+                .hide(true),
+        )
+        .arg(
+            clap::Arg::new("first")
+                .long("first")
+                .value_name("VERSION")
+                .requires("prepare-update")
+                .hide(true),
+        )
+        .arg(
+            clap::Arg::new("base-only")
+                .long("base-only")
+                .requires("prepare-update")
+                .hide(true)
+                .action(clap::ArgAction::SetTrue),
+        )
+        .arg(
             clap::Arg::new("ceditor-notifications")
                 .long(cagents::instance::CEDITOR_NOTIFICATION_ARGUMENT.trim_start_matches("--"))
                 .hide(true)
@@ -109,6 +138,15 @@ fn main() -> std::process::ExitCode {
                 std::process::ExitCode::FAILURE
             }
         };
+    }
+    if matches.get_flag("prepare-update") {
+        return cagents_host::host::next_version::prepare(
+            matches
+                .get_one::<std::path::PathBuf>("from")
+                .map(std::path::PathBuf::as_path),
+            matches.get_flag("base-only"),
+            matches.get_one::<String>("first").map(String::as_str),
+        );
     }
     if matches.get_flag("stored-schema") {
         return match cagents_host::host::stored_schema() {
@@ -229,6 +267,20 @@ mod tests {
                 .unwrap_err();
             assert_eq!(error.kind(), kind);
             assert_eq!(error.exit_code(), 0);
+        }
+    }
+
+    #[test]
+    fn preparing_an_update_is_asked_for_by_its_own_name() {
+        let parse = |arguments: &[&str]| {
+            super::command().try_get_matches_from([&["cagentsd"][..], arguments].concat())
+        };
+        let prepare = cagents_host::host::next_version::PREPARE;
+        let options = ["--from", "/some/folder", "--first", "0.2.21", "--base-only"];
+        let matches = parse(&[&[prepare][..], &options].concat()).unwrap();
+        assert!(matches.get_flag("prepare-update") && matches.get_flag("base-only"));
+        for serving in [&options[..2], &options[2..4], &options[4..]] {
+            assert!(parse(serving).is_err());
         }
     }
 
