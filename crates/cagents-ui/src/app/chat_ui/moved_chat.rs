@@ -260,9 +260,9 @@ mod tests {
     /// `source`'s conversation as it runs on another account.
     fn running_elsewhere(source: &chat::Session, home: &str) -> chat::Session {
         let mut moved = source.account_successor();
-        moved
-            .launch
-            .recipe
+        let recipe = &mut moved.launch.recipe;
+        recipe.unset_environment.remove("CLAUDE_CONFIG_DIR");
+        recipe
             .environment
             .insert("CLAUDE_CONFIG_DIR".into(), home.into());
         moved.proof = source.proof.clone();
