@@ -60,14 +60,9 @@ pub struct OperationTicket {
     state: Shared,
     id: Option<uuid::Uuid>,
 }
-/// Upper bound on distinct checkout roots recorded for save recovery.
-pub const MAX_CHECKOUT_ROOTS: usize = 256;
 
-const TOO_MANY_CHECKOUT_ROOTS_MESSAGE: &str =
-    "Too many known checkout roots to safely place file recovery; no save was started.";
-
-/// Collects the deduplicated set of checkout roots known to an editor host so
-/// save recovery can verify placement without exceeding [`MAX_CHECKOUT_ROOTS`].
+/// Collects the deduplicated set of checkout roots known to an editor host, so
+/// that a save never places its recovery inside one of them.
 #[derive(Default)]
 pub struct CheckoutCensus {
     paths: BTreeSet<PathBuf>,
@@ -94,11 +89,12 @@ impl CheckoutCensus {
         }
     }
 
+    pub fn into_paths(self) -> Vec<PathBuf> {
+        self.paths.into_iter().collect()
+    }
+
     pub fn finish(self) -> Result<Vec<PathBuf>, String> {
-        if self.paths.len() > MAX_CHECKOUT_ROOTS {
-            return Err(TOO_MANY_CHECKOUT_ROOTS_MESSAGE.into());
-        }
-        Ok(self.paths.into_iter().collect())
+        Ok(self.into_paths())
     }
 }
 
@@ -511,26 +507,13 @@ mod tests {
         assert!(!state.is_pending());
     }
     #[test]
-    fn checkout_census_deduplicates_and_enforces_root_limit() {
+    fn checkout_census_names_every_checkout_once() {
         let mut census = CheckoutCensus::default();
-        census.add_path(PathBuf::from("/repo/a"));
-        census.add_path(PathBuf::from("/repo/a"));
-        assert_eq!(census.finish().unwrap(), vec![PathBuf::from("/repo/a")]);
-
-        let mut capped = CheckoutCensus::default();
-        for index in 0..MAX_CHECKOUT_ROOTS {
-            capped.add_path(PathBuf::from(format!("/repo/{index}")));
+        for index in 0..300 {
+            census.add_path(PathBuf::from(format!("/repo/{index}")));
+            census.add_path(PathBuf::from(format!("/repo/{index}")));
         }
-        assert_eq!(capped.finish().unwrap().len(), MAX_CHECKOUT_ROOTS);
-
-        let mut overflow = CheckoutCensus::default();
-        for index in 0..=MAX_CHECKOUT_ROOTS {
-            overflow.add_path(PathBuf::from(format!("/repo/{index}")));
-        }
-        assert_eq!(
-            overflow.finish().unwrap_err(),
-            TOO_MANY_CHECKOUT_ROOTS_MESSAGE
-        );
+        assert_eq!(census.into_paths().len(), 300);
     }
     #[test]
     fn shared_custody_helpers_retain_and_report_pending() {

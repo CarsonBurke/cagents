@@ -223,11 +223,10 @@ impl RepositoryRuntime {
         window: crate::operation_recovery::Shared,
         known: Vec<PathBuf>,
     ) -> bool {
-        if known.len() > 256
-            || self
-                .save_recovery_window
-                .as_ref()
-                .is_some_and(|original| !Arc::ptr_eq(original, &window))
+        if self
+            .save_recovery_window
+            .as_ref()
+            .is_some_and(|original| !Arc::ptr_eq(original, &window))
         {
             return false;
         }
