@@ -1052,14 +1052,32 @@ impl AccountSelection {
         self.of(provider).find(|account| account.id() == *id)
     }
 
+    /// The account `id` of a conversation that is on it. It goes on there also
+    /// once the reader has archived that account, which takes no other work.
+    pub(in crate::host) fn own(&self, provider: Provider, id: &AccountId) -> Option<Account> {
+        self.with_archived(provider)
+            .find(|account| account.id() == *id)
+    }
+
     /// The account whose home `launch` opens its provider in, also while no
-    /// process runs it.
+    /// process runs it, and also an archived one.
     pub(in crate::host) fn bound(&self, launch: &crate::chat::Launch) -> Option<Account> {
         let recipe = &launch.recipe;
-        self.of(launch.provider).find(|account| {
+        self.with_archived(launch.provider).find(|account| {
             let mut bound = recipe.clone();
             account.bind_home(&mut bound).is_ok() && bound == *recipe
         })
+    }
+
+    /// `provider`'s accounts, those the reader archived last: one of them can
+    /// have the home of a listed one.
+    fn with_archived(&self, provider: Provider) -> impl Iterator<Item = Account> {
+        self.of(provider).chain(
+            self.registry
+                .all_accounts(self.homes.as_ref())
+                .into_iter()
+                .filter(move |account| account.provider == provider),
+        )
     }
 
     /// The name the reader gave the account `id`, if any.
@@ -1110,19 +1128,14 @@ impl AccountSelection {
         })
     }
 
-    /// Provider reads that could show `account` itself to have room again.
+    /// Provider reads that could show `account` itself, also an archived one,
+    /// to have room again.
     pub(in crate::host) fn prepare_refresh_of(
         &self,
         host: &SharedHost,
         account: &Account,
     ) -> Option<RoutingRefresh> {
-        let own = account.cache_key();
-        let others = self
-            .of(account.provider)
-            .filter_map(|account| account.cache_key())
-            .filter(|key| Some(key) != own.as_ref())
-            .collect();
-        self.refresh_of(host, account.provider, others)
+        self.refresh_of(host, BTreeSet::new(), [account.clone()])
     }
 
     /// Every account but `account`, for a choice only that one may win.
@@ -1365,7 +1378,11 @@ impl AccountSelection {
         let known = selected
             .cache_key()
             .filter(|key| refuses && !self.known().reported.contains(key));
-        self.refresh_of(host, selected.provider, known.into_iter().collect())
+        self.refresh_of(
+            host,
+            known.into_iter().collect(),
+            self.of(selected.provider),
+        )
     }
 
     /// Reads of the accounts unattended work could go to but for an old
@@ -1395,17 +1412,17 @@ impl AccountSelection {
             })
             .filter_map(|account| account.cache_key())
             .collect();
-        self.refresh_of(host, provider, known)
+        self.refresh_of(host, known, self.of(provider))
     }
 
-    /// Provider reads that could show an account outside `left` to have room
+    /// Provider reads that could show an account outside `apart` to have room
     /// for a conversation that can't go on where it is. Where they were read
     /// at `since`, only of those with a reset after it.
     pub(in crate::host) fn prepare_refresh_elsewhere(
         &self,
         host: &SharedHost,
         provider: Provider,
-        left: &BTreeSet<AccountId>,
+        apart: &BTreeSet<AccountId>,
         since: Option<u64>,
     ) -> Option<RoutingRefresh> {
         let reset = |account: &Account| {
@@ -1424,31 +1441,28 @@ impl AccountSelection {
             .registry
             .accounts(self.homes.as_ref())
             .into_iter()
-            .filter(|account| left.contains(&account.id()) || !reset(account))
+            .filter(|account| apart.contains(&account.id()) || !reset(account))
             .filter_map(|account| account.cache_key())
             .collect();
-        self.refresh_of(host, provider, known)
+        self.refresh_of(host, known, self.of(provider))
     }
 
-    /// Reads of `provider`'s accounts whose usage isn't freshly known, but
-    /// for the homes `known`.
+    /// Reads of `accounts` whose usage isn't freshly known, but for the homes
+    /// `known`.
     fn refresh_of(
         &self,
         host: &SharedHost,
-        provider: Provider,
         known: BTreeSet<String>,
+        accounts: impl IntoIterator<Item = Account>,
     ) -> Option<RoutingRefresh> {
         let cache = self.cache.as_ref()?;
         let mut homes = known;
-        let candidates: Vec<_> = self
-            .registry
-            .accounts(self.homes.as_ref())
+        let candidates: Vec<_> = accounts
             .into_iter()
             .filter(|account| {
-                account.provider == provider
-                    && account
-                        .cache_key()
-                        .is_some_and(|key| !self.freshly_read(&key) && homes.insert(key))
+                account
+                    .cache_key()
+                    .is_some_and(|key| !self.freshly_read(&key) && homes.insert(key))
                     && super::super::account_lifecycle::ensure_paths(host, account.resolved_home())
                         .is_ok()
             })
@@ -1817,6 +1831,36 @@ pub(in crate::host) mod tests {
         );
         assert_eq!(reads(Some(accounts.now - 2 * hour)), other);
         assert_eq!(reads(Some(accounts.now - hour / 2)), None);
+    }
+
+    /// A conversation stays on the account it has once the reader archives
+    /// that, so only it can say when there is room again. No other work asks.
+    #[test]
+    fn an_archived_account_is_read_for_the_conversation_on_it() {
+        if isolated("an_archived_account_is_read_for_the_conversation_on_it").is_none() {
+            return;
+        }
+        let (host, _, _) = fixture();
+        let accounts = Accounts::new();
+        accounts.edit(|registry| {
+            let key = accounts.default.registry_key().unwrap();
+            assert!(registry.archive_duplicate(key, &accounts.other));
+        });
+        let selection = AccountSelection::installation().unwrap();
+        let archived = accounts.default.id();
+        let own = selection.own(Accounts::PROVIDER, &archived).unwrap();
+        let reads = |refresh: Option<RoutingRefresh>| {
+            let candidates = refresh.map(|refresh| refresh.candidates);
+            let ids: Vec<_> = candidates.iter().flatten().map(Account::id).collect();
+            ids
+        };
+        assert_eq!(
+            reads(selection.prepare_refresh_of(&host, &own)),
+            vec![archived.clone()]
+        );
+        let elsewhere =
+            selection.prepare_refresh_elsewhere(&host, Accounts::PROVIDER, &BTreeSet::new(), None);
+        assert!(!reads(elsewhere).contains(&archived));
     }
 
     /// An automation held for its ChatGPT login doesn't go on by itself on an

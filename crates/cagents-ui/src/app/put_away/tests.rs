@@ -203,6 +203,41 @@ fn a_chat_nobody_can_ask_about_keeps_going() {
     assert!(app.keeps_going(card));
 }
 
+/// Whether a chat can be asked about is for the service on its own device to
+/// say, whichever way it can't answer: this computer's says nothing about a
+/// chat on another one (#9818).
+#[test]
+fn a_chat_is_judged_by_the_service_on_its_own_device() {
+    use crate::{app::device_keys, daemon_health::State as Health};
+    for lost in [false, true] {
+        let mut app = context_inspector_test_app(false);
+        let card = live_chat(&mut app, Some("elsewhere"));
+        in_channels(&mut app, &[card], &[]);
+        if lost {
+            // Its connection was lost before this window followed it.
+            chat_runtime_mut(&mut app, card).set_disconnected_for_test(true);
+        } else {
+            app.cards
+                .insert(card, CardRuntime::Failed("fixture: unreached".into()));
+        }
+        app.sidebar_state.clear_agent_activity(card);
+        assert!(!app.keeps_going(card), "lost: {lost}");
+
+        app.daemon_health_ui.health = Health::Incompatible {
+            since: std::time::SystemTime::now(),
+            actual: 1,
+        };
+        assert!(app.keeps_going(card), "lost: {lost}");
+
+        app.daemon_health_ui.health = Health::Responsive;
+        device_keys::place_card_on(&mut app, card, device_keys::away());
+        assert!(app.keeps_going(card), "lost: {lost}");
+        drop(app.update(Message::EndCard(card)));
+        assert!(app.chat_close_asked(card), "lost: {lost}");
+        assert!(is_open(&app, card));
+    }
+}
+
 /// A chat that continues by itself once there is usage again looks idle until
 /// then, and closing its tab doesn't call that off.
 #[test]

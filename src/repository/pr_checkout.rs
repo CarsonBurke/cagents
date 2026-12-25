@@ -425,17 +425,20 @@ impl<E: ProcessExecutor> RepositoryService<E> {
             let registered = self
                 .list_worktrees(&worktree.path, cancellation)
                 .map_err(|error| error.to_string())?;
-            if !registered.iter().any(|entry| {
-                entry.path == worktree.path
-                    && entry.branch.as_deref() == Some(request.branch.full_ref().as_str())
-                    && !entry.bare
-                    && !entry.lock.locked
-                    && entry.prunable_reason.is_none()
-            }) {
-                return Err(
-                    "The worktree registration or checked-out branch changed; refresh the PR"
-                        .into(),
-                );
+            let entry = registered
+                .iter()
+                .find(|entry| {
+                    entry.path == worktree.path
+                        && entry.branch.as_deref() == Some(request.branch.full_ref().as_str())
+                        && !entry.bare
+                        && entry.prunable_reason.is_none()
+                })
+                .ok_or("The worktree registration or checked-out branch changed; refresh the PR")?;
+            if entry.lock.locked {
+                return Err(format!(
+                    "The worktree at {} is locked, so it was left as it is. If nothing uses it any more, run \"git worktree unlock\" with that folder in a terminal, then check the pull request out again",
+                    worktree.path.display()
+                ));
             }
             for marker in [
                 "MERGE_HEAD",
