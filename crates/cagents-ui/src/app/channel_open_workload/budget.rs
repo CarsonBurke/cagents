@@ -56,8 +56,27 @@ struct Cost {
     longest: u64,
 }
 
+/// A chat's connection, and the transcript its daemon holds.
+struct Hosted {
+    target: chat_ui::Target,
+    handle: Arc<chat::client::ClientHandle>,
+    body: Arc<chat::Snapshot>,
+}
+
+impl Hosted {
+    fn changed(&self) -> Message {
+        Message::ChatUi(chat_ui::Action::Wake(
+            self.target,
+            chat::client::Wake::Changed,
+        ))
+    }
+}
+
 struct Window {
     app: Cagents,
+    /// What answers the chats: a hidden chat's connection lets go of the
+    /// transcript, and one that is shown asks for it again.
+    hosted: Vec<Hosted>,
     renderer: cosmic::Renderer,
     cache: Option<Cache>,
     counter: RetiredInstructions,
@@ -139,6 +158,23 @@ impl Window {
         })
     }
 
+    /// Sends each chat on screen the transcript its connection doesn't hold,
+    /// as its daemon would, and returns the wakes that tell of it.
+    fn hydrate(&self) -> Vec<Message> {
+        self.hosted
+            .iter()
+            .filter(|chat| {
+                chat_ui::shown_for_test(&self.app, chat.target.card)
+                    && chat.handle.resident_snapshot_with_clock().is_none()
+            })
+            .map(|chat| {
+                chat.handle
+                    .publish_snapshot_for_test(chat::Snapshot::clone(&chat.body));
+                chat.changed()
+            })
+            .collect()
+    }
+
     /// Goes on as the event loop would until the window shows all it is going
     /// to: each round handles what arrived since the last frame, then draws.
     /// Returns how many messages the chats on screen had parsed for it.
@@ -154,6 +190,7 @@ impl Window {
                     )
                 )
             });
+            messages.extend(self.hydrate());
             let ready = chat_ui::parse_for_test(&self.app);
             parsed += ready.len();
             messages.extend(ready);
@@ -180,6 +217,16 @@ impl Window {
     /// before it showed everything.
     fn open(&mut self, channel_id: ChannelId) -> usize {
         self.update(Message::Sidebar(SidebarAction::OpenChannel { channel_id }));
+        // Showing a chat has its connection wake it, whatever it holds.
+        let shown = self
+            .hosted
+            .iter()
+            .filter(|chat| chat_ui::shown_for_test(&self.app, chat.target.card))
+            .map(Hosted::changed)
+            .collect::<Vec<_>>();
+        for wake in shown {
+            self.update(wake);
+        }
         let mut parsed = self.settle();
         // The save the click defers comes due once the person has stayed.
         if self.app.navigation_save.is_some() {
@@ -291,8 +338,21 @@ fn the_window_stays_within_its_budget() {
         })
         .collect::<Vec<_>>();
     assert_eq!(chats.len(), scale.chats + SIDE_BY_SIDE - 1);
+    let hosted = chats
+        .iter()
+        .map(|chat| Hosted {
+            target: chat.target,
+            handle: chat.handle.clone(),
+            body: chat
+                .handle
+                .resident_snapshot_with_clock()
+                .expect("a chat not shown yet has not let go of its transcript")
+                .0,
+        })
+        .collect();
     let mut window = Window {
         app,
+        hosted,
         renderer: crate::app::tests::headless_renderer(),
         cache: None,
         counter,
