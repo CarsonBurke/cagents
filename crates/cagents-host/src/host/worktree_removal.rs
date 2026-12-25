@@ -1030,8 +1030,21 @@ fn existing_ancestors(path: &Path) -> Result<BTreeSet<(u64, u64)>, String> {
 /// Why the worktree at `path` could not be removed now, for a plan, which
 /// reserves nothing. The removal checks again under its reservation.
 pub(super) fn ensure_removable_now(host: &SharedHost, path: &Path) -> Result<(), String> {
+    ensure_removable_now_for(host, path, RemovalCaller::Unknown)
+}
+
+/// [`ensure_removable_now`] attributed to `caller`, using the same occupancy
+/// and process checks as actual removal.
+pub(super) fn ensure_removable_now_for(
+    host: &SharedHost,
+    path: &Path,
+    caller: RemovalCaller,
+) -> Result<(), String> {
     let scope = Scope::capture(path)?;
-    scope.ensure_unoccupied(host)?;
+    if scopes(host).iter().any(|other| other.overlaps(&scope)) {
+        return Err("This worktree, or one inside or around it, is already being removed".into());
+    }
+    scope.ensure_unoccupied_for(host, caller)?;
     scope.ensure_no_processes()
 }
 

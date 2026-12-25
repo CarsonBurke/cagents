@@ -359,7 +359,7 @@ impl Operation for crate::workspace_model::arrange::Arrangement {
 /// clears. It only reads, as `work::Request::RemovalPlan` does.
 impl Operation for crate::work::PlanClearing {
     const CAPABILITY: Capability = Capability::WorktreeClearing;
-    type Reply = crate::work::ClearingPlan;
+    type Reply = Recorded<crate::work::ClearingPlan, BEFORE_REMOVAL_PLAN_BLOCKERS>;
 
     fn asked(&self) -> Asked {
         Asked::Again
@@ -549,6 +549,10 @@ impl<'de, T: Deserialize<'de>, const PROTOCOL: u16> Deserialize<'de> for Recorde
 /// The protocol before sessions carried their work in the background, whose
 /// sessions the first revision of each listing sends.
 const BEFORE_BACKGROUND_WORK: u16 = super::BACKGROUND_WORK - 1;
+
+/// The protocol before removal plans carried their occupancy blocker message,
+/// whose clearing plan `worktree.clearing.v1` recorded.
+const BEFORE_REMOVAL_PLAN_BLOCKERS: u16 = super::REMOVAL_PLAN_BLOCKERS - 1;
 
 /// A value holding a pane, in the shape a capability recorded before
 /// [`AGENT_NAMES`](crate::terminal_ipc::AGENT_NAMES) added fields to a pane.
@@ -6787,13 +6791,14 @@ mod tests {
                     token: Some("token".into()),
                 },
                 merged_pull_request: Some(12),
+                blocker: None,
             },
             stays: Some("kept".into()),
         };
         let feature = PlanClearing::CAPABILITY;
         assert_eq!(fixture["feature"], feature.name());
         let request = NamedEnvelope::new(319, 47, proof.clone(), feature, request).unwrap();
-        let response = NamedEnvelope::new(319, 47, proof, feature, reply).unwrap();
+        let response = NamedEnvelope::new(319, 47, proof, feature, Recorded(reply)).unwrap();
         for (name, envelope) in [("request", request), ("response", response)] {
             let mut bytes = Vec::new();
             write_frame(&mut bytes, &envelope.wire()).unwrap();
