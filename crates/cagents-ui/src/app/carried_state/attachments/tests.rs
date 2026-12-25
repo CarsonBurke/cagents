@@ -470,6 +470,7 @@ fn editing_an_open_chat_keeps_unreadable_entries_from_a_newer_version() {
     // Adding a picture in the open chat keeps the unreadable entry alongside
     // the readable ones.
     let mut app = window.open();
+    attach_start(&mut app, card, Some("a thread"));
     let on_disk = picture(&app, "a picture");
     app.owe_device_for_test(card, vec![on_disk], false);
     window = window.killed(&mut app);
@@ -503,6 +504,7 @@ fn editing_an_open_chat_keeps_unreadable_entries_from_a_newer_version() {
     // Adding a new picture to a chat that only had an unreadable foreign entry
     // merges the new picture with the foreign entry instead of dropping it.
     let mut app = window.open();
+    attach_start(&mut app, card, Some("a thread"));
     assert!(offered(&app, card).is_empty());
     let second = picture(&app, "second picture");
     app.owe_device_for_test(card, vec![second], false);
@@ -764,6 +766,7 @@ fn open_chat_with_expired_close_time_keeps_unread_entries() {
 
     // Adding a readable picture later still merges with the preserved entry.
     let mut app = window.open();
+    attach_start(&mut app, card, Some("a thread"));
     let on_disk = picture(&app, "a picture");
     app.owe_device_for_test(card, vec![on_disk], false);
     window = window.killed(&mut app);
