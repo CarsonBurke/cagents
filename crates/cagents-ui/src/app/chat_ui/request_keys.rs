@@ -1155,6 +1155,18 @@ mod tests {
         assert!(!asked.contains(&"SendQueueByKey"), "{asked:?}");
         assert!(chat.runtime().commands.is_idle());
 
+        // Held down in the box itself until the key may send again.
+        let mut chat = queued();
+        let composer = focus(chat.composer());
+        let rests = Some(Instant::now() + SECOND_PRESS);
+        chat.runtime().queue_key_rests.set(rests);
+        let (asked, _) = chat.plays(composer, [keys([enter(false)])]);
+        assert_eq!(asked, ["Submit"]);
+        chat.runtime().queue_key_rests.set(None);
+        let (asked, _) = chat.plays(Task::none(), [keys([enter(true)])]);
+        assert_eq!(asked, ["Submit"]);
+        assert!(chat.runtime().commands.is_idle());
+
         // The message just sent emptied the box.
         let mut chat = queued();
         chat.types("One more thing");
