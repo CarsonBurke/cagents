@@ -9,13 +9,13 @@
 use crate::{
     control::ControlError,
     device::DeviceKey,
-    terminal::ipc::{FrameError, ShutdownState},
+    terminal::ipc::{DaemonStatus, FrameError, ShutdownState},
 };
 use std::{
     collections::HashMap,
     io,
     os::unix::net::UnixStream,
-    path::Path,
+    path::{Path, PathBuf},
     sync::{
         Arc, Condvar, Mutex, OnceLock,
         atomic::{AtomicU64, Ordering},
@@ -131,6 +131,31 @@ impl Monitor {
     }
     fn observe_request(&self, outcome: Outcome, now: SystemTime, request: Request) {
         let mut observation = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(next) = observation.observe(outcome, now, request) {
+            tracing::warn!(?next, "daemon transport health changed");
+            self.sender.send_replace(next);
+            self.changed.notify_all();
+        }
+    }
+    fn observe_stop_status(&self, shutdown: ShutdownState, now: SystemTime, request: Request) {
+        let mut observation = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let (outcome, request) = if matches!(observation.state, State::Stopping { .. }) {
+            // While the stop continues, apply the status against this
+            // monitor's latest reply so `inspect_daemon`'s own transport
+            // replies on a local primary do not fence `Running` or
+            // `CleanupFailed`.
+            (Outcome::Shutdown(shutdown), Request(observation.replied))
+        } else {
+            match shutdown {
+                // Once health has already left `Stopping`, a stale stopping
+                // status must not revert it back to `Stopping`.
+                ShutdownState::Draining | ShutdownState::CleanupFailed { .. } => return,
+                // A serving daemon can still recover from `Unreachable` or
+                // `Unresponsive` while staying fenced against a newer
+                // `Incompatible` mismatch recorded after `request`.
+                ShutdownState::Running => (Outcome::Responsive, request),
+            }
+        };
         if let Some(next) = observation.observe(outcome, now, request) {
             tracing::warn!(?next, "daemon transport health changed");
             self.sender.send_replace(next);
@@ -587,6 +612,15 @@ pub(crate) fn outwait_absence(path: &Path) -> bool {
 }
 /// How often a stopping daemon is asked how its stop is going.
 const STOP_POLL: Duration = Duration::from_secs(2);
+/// How many transport failures in a row must happen before a stopping daemon
+/// is treated as unreachable or unresponsive. A single transient blip on a
+/// remote connection during a drain should not end the follow.
+const STOP_FAILURES: u32 = 2;
+/// The socket used to read a stopping primary daemon's status without
+/// starting a replacement daemon.
+fn stop_status_socket_path() -> io::Result<PathBuf> {
+    crate::terminal::existing_daemon_socket_path()
+}
 /// Reads the status of a primary daemon that is stopping until that stop has
 /// ended: only the status says that it is stuck, or that the daemon answering
 /// now is another one. The reads neither start a daemon nor stop one.
@@ -595,17 +629,13 @@ fn follow_stop() {
         return;
     }
     let follow = || {
-        while monitor().stop_continues() {
-            // A daemon that can't be asked is recorded by the attempt.
-            if let Ok(socket) = crate::terminal::ipc::daemon_socket_path()
-                && let Ok(status) = crate::control::ControlClient::inspect_daemon(&socket)
-            {
-                // One too old to say has answered as a serving daemon does.
-                let shutdown = status.shutdown.unwrap_or(ShutdownState::Running);
-                monitor().observe_request(Outcome::Shutdown(shutdown), SystemTime::now(), begin());
-            }
-            std::thread::sleep(STOP_POLL);
-        }
+        follow_stop_with(
+            monitor(),
+            stop_status_socket_path,
+            crate::control::ControlClient::inspect_daemon,
+            || std::thread::sleep(STOP_POLL),
+        );
+        follow_silence();
     };
     if let Err(error) = std::thread::Builder::new()
         .name("daemon-stop-status".into())
@@ -615,6 +645,47 @@ fn follow_stop() {
         tracing::warn!(%error, "could not follow the daemon's stop");
         let mut observation = monitor().state.lock().unwrap_or_else(|p| p.into_inner());
         observation.stop_followed = false;
+    }
+}
+fn follow_stop_with(
+    monitor: &Monitor,
+    mut socket_path: impl FnMut() -> io::Result<PathBuf>,
+    mut inspect: impl FnMut(&Path) -> Result<DaemonStatus, ControlError>,
+    mut pause: impl FnMut(),
+) {
+    let mut failures = 0u32;
+    while monitor.stop_continues() {
+        if let Ok(socket) = socket_path() {
+            let request = begin();
+            let result = inspect(&socket);
+            match &result {
+                Ok(status) => {
+                    failures = 0;
+                    // One too old to say has answered as a serving daemon does.
+                    let shutdown = status.shutdown.unwrap_or(ShutdownState::Running);
+                    monitor.observe_stop_status(shutdown, SystemTime::now(), request);
+                }
+                Err(_) => {
+                    // A remote primary's no-start bridge is ignored by
+                    // `socket_target`, so its failure is recorded here.
+                    if let Some(outcome) = control_outcome(&result) {
+                        if matches!(outcome, Outcome::Unreachable | Outcome::TimedOut(_)) {
+                            failures += 1;
+                            if failures >= STOP_FAILURES {
+                                monitor.observe_request(outcome, SystemTime::now(), request);
+                            }
+                        } else {
+                            failures = 0;
+                            monitor.observe_request(outcome, SystemTime::now(), request);
+                        }
+                    }
+                }
+            }
+        }
+        if !monitor.stop_continues() {
+            break;
+        }
+        pause();
     }
 }
 /// How long after one look at why the daemon is silent comes the next.
@@ -681,7 +752,7 @@ fn socket_target(path: &Path) -> Option<Target> {
 pub fn socket_target_beside(
     registry: &crate::device::DeviceRegistry,
     path: &Path,
-    local: impl FnOnce() -> Option<std::path::PathBuf>,
+    local: impl FnOnce() -> Option<PathBuf>,
 ) -> Option<Target> {
     let endpoint = registry.endpoint_of_socket_beside(path, local)?;
     match registry.key_of(endpoint)? {
@@ -1323,5 +1394,465 @@ mod tests {
         ));
         let local: Result<(), _> = Err(ControlError::Configure(io::Error::other("configuration")));
         assert!(control_outcome(&local).is_none());
+    }
+    fn daemon_status(shutdown: Option<ShutdownState>) -> DaemonStatus {
+        DaemonStatus {
+            version: "0.0.0-test".into(),
+            startup: crate::terminal::ipc::StartupState::Ready,
+            shutdown,
+        }
+    }
+    #[test]
+    fn follow_stop_records_unreachable_after_draining_and_exits() {
+        let started = SystemTime::UNIX_EPOCH;
+        let existing = PathBuf::from("/fixture/existing/daemon.sock");
+        let end_errors: [fn() -> ControlError; 3] = [
+            || ControlError::ConnectionClosed,
+            || ControlError::Connect(io::Error::from(io::ErrorKind::NotFound)),
+            || ControlError::Frame(FrameError::Io(io::Error::from(io::ErrorKind::BrokenPipe))),
+        ];
+        for end_error in end_errors {
+            let monitor = Monitor::new();
+            monitor.observe(Outcome::Shutdown(ShutdownState::Draining), started);
+            assert!(monitor.claim_stop());
+
+            let mut responses = std::collections::VecDeque::from([
+                Ok(daemon_status(Some(ShutdownState::Draining))),
+                Err(end_error()),
+                Ok(daemon_status(Some(ShutdownState::CleanupFailed {
+                    failed_attempts: 2,
+                }))),
+                Err(end_error()),
+                Err(end_error()),
+            ]);
+            let mut inspected = Vec::new();
+            let mut pauses = 0usize;
+            follow_stop_with(
+                &monitor,
+                || Ok(existing.clone()),
+                |socket| {
+                    inspected.push(socket.to_path_buf());
+                    responses
+                        .pop_front()
+                        .expect("loop must exit once the daemon is unreachable")
+                },
+                || {
+                    pauses += 1;
+                    match pauses {
+                        1 | 2 => assert_eq!(
+                            *monitor.sender.borrow(),
+                            State::Stopping {
+                                since: started,
+                                blocked: false,
+                            }
+                        ),
+                        3 | 4 => assert_eq!(
+                            *monitor.sender.borrow(),
+                            State::Stopping {
+                                since: started,
+                                blocked: true,
+                            }
+                        ),
+                        _ => panic!("follow_stop must exit once the daemon becomes unreachable"),
+                    }
+                },
+            );
+
+            assert_eq!(inspected.len(), 5);
+            assert!(inspected.iter().all(|path| path == &existing));
+            assert_eq!(pauses, 4);
+            assert!(matches!(
+                *monitor.sender.borrow(),
+                State::Unreachable { .. }
+            ));
+            assert!(!monitor.stop_continues());
+        }
+    }
+    #[test]
+    fn follow_stop_recovers_when_a_serving_daemon_answers_and_fences_stale_errors() {
+        let started = SystemTime::UNIX_EPOCH;
+        let existing = PathBuf::from("/fixture/existing/daemon.sock");
+
+        // A replacement daemon reporting Running ends Stopping even when the
+        // inspect call itself recorded a transport reply first, as on a local
+        // primary socket.
+        let monitor = Monitor::new();
+        monitor.observe(Outcome::Shutdown(ShutdownState::Draining), started);
+        assert!(monitor.claim_stop());
+        let mut responses = std::collections::VecDeque::from([
+            Ok(daemon_status(Some(ShutdownState::Draining))),
+            Ok(daemon_status(Some(ShutdownState::Running))),
+        ]);
+        let mut pauses = 0usize;
+        follow_stop_with(
+            &monitor,
+            || Ok(existing.clone()),
+            |_| {
+                let response = responses
+                    .pop_front()
+                    .expect("loop must exit once a running daemon answers");
+                monitor.observe(Outcome::Responsive, started + Duration::from_secs(1));
+                response
+            },
+            || {
+                pauses += 1;
+                assert_eq!(pauses, 1);
+            },
+        );
+        assert_eq!(pauses, 1);
+        assert_eq!(*monitor.sender.borrow(), State::Responsive);
+        assert!(!monitor.stop_continues());
+
+        // An older daemon that omits `shutdown` is treated as serving.
+        let monitor = Monitor::new();
+        monitor.observe(Outcome::Shutdown(ShutdownState::Draining), started);
+        assert!(monitor.claim_stop());
+        let mut pauses = 0usize;
+        follow_stop_with(
+            &monitor,
+            || Ok(existing.clone()),
+            |_| Ok(daemon_status(None)),
+            || pauses += 1,
+        );
+        assert_eq!(pauses, 0);
+        assert_eq!(*monitor.sender.borrow(), State::Responsive);
+        assert!(!monitor.stop_continues());
+
+        // A stale failure from an in-flight status read must not overwrite a
+        // newer responsive reply from a replacement daemon.
+        let monitor = Monitor::new();
+        monitor.observe(Outcome::Shutdown(ShutdownState::Draining), started);
+        assert!(monitor.claim_stop());
+        let mut pauses = 0usize;
+        follow_stop_with(
+            &monitor,
+            || Ok(existing.clone()),
+            |_| {
+                monitor.observe(Outcome::Unreachable, started + Duration::from_secs(1));
+                monitor.observe(Outcome::Responsive, started + Duration::from_secs(2));
+                Err(ControlError::ConnectionClosed)
+            },
+            || pauses += 1,
+        );
+        assert_eq!(pauses, 0);
+        assert_eq!(*monitor.sender.borrow(), State::Responsive);
+        assert!(!monitor.stop_continues());
+    }
+    #[test]
+    fn follow_stop_exits_on_timeout_and_incompatible_and_keeps_polling_on_refusals() {
+        let started = SystemTime::UNIX_EPOCH;
+        let existing = PathBuf::from("/fixture/existing/daemon.sock");
+
+        let monitor = Monitor::new();
+        monitor.observe(Outcome::Shutdown(ShutdownState::Draining), started);
+        assert!(monitor.claim_stop());
+        let mut responses = std::collections::VecDeque::from([
+            Err(ControlError::Remote {
+                code: crate::terminal::ipc::ProtocolErrorCode::TerminalUnavailable,
+                message: crate::terminal_ipc::DAEMON_STOPPING.into(),
+                retryable: true,
+            }),
+            Err(ControlError::Remote {
+                code: crate::terminal::ipc::ProtocolErrorCode::InvalidRequest,
+                message: "rejected".into(),
+                retryable: false,
+            }),
+            Err(ControlError::Configure(io::Error::other("configuration"))),
+            Err(ControlError::ReplyTimeout {
+                timeout: Duration::from_secs(5),
+                error: FrameError::Io(io::Error::from(io::ErrorKind::TimedOut)),
+            }),
+            Err(ControlError::ReplyTimeout {
+                timeout: Duration::from_secs(5),
+                error: FrameError::Io(io::Error::from(io::ErrorKind::TimedOut)),
+            }),
+        ]);
+        let mut pauses = 0usize;
+        follow_stop_with(
+            &monitor,
+            || Ok(existing.clone()),
+            |_| {
+                responses
+                    .pop_front()
+                    .expect("loop must exit once the daemon times out")
+            },
+            || {
+                pauses += 1;
+                assert!(matches!(*monitor.sender.borrow(), State::Stopping { .. }));
+            },
+        );
+        assert_eq!(pauses, 4);
+        assert!(matches!(
+            *monitor.sender.borrow(),
+            State::Unresponsive {
+                timeout,
+                disk: false,
+                ..
+            } if timeout == Duration::from_secs(5)
+        ));
+        assert!(!monitor.stop_continues());
+
+        let monitor = Monitor::new();
+        let actual = crate::terminal_ipc::PROTOCOL_VERSION + 1;
+        monitor.observe(Outcome::Shutdown(ShutdownState::Draining), started);
+        assert!(monitor.claim_stop());
+        let mut pauses = 0usize;
+        follow_stop_with(
+            &monitor,
+            || Ok(existing.clone()),
+            |_| Err(ControlError::UnsupportedVersion { actual }),
+            || pauses += 1,
+        );
+        assert_eq!(pauses, 0);
+        assert!(matches!(
+            *monitor.sender.borrow(),
+            State::Incompatible {
+                actual: observed,
+                ..
+            } if observed == actual
+        ));
+        assert!(!monitor.stop_continues());
+    }
+    /// A stopping remote daemon is polled through its no-start bridge rather
+    /// than its autostarting selected socket, and still transitions to
+    /// unreachable once the remote daemon exits even though `socket_target`
+    /// ignores the primary's no-start socket.
+    #[test]
+    fn remote_follow_stop_uses_existing_socket_and_transitions_to_unreachable() {
+        use std::os::unix::fs::PermissionsExt;
+        const CHILD: &str = "CAGENTS_TEST_REMOTE_FOLLOW_STOP";
+        if let Some(root) = std::env::var_os(CHILD) {
+            let root = PathBuf::from(root);
+            let log = root.join("ssh.log");
+            crate::device::save(crate::device::Device {
+                name: "fixture".into(),
+                host: "fixture".into(),
+                executable: "cagents".into(),
+            })
+            .unwrap();
+            crate::device::select(Some("fixture")).unwrap();
+            let _cleanup = crate::device::Cleanup;
+
+            let selected = crate::terminal::ipc::daemon_socket_path().unwrap();
+            let existing = crate::terminal::existing_daemon_socket_path().unwrap();
+            assert_ne!(selected, existing);
+            assert_eq!(stop_status_socket_path().unwrap(), existing);
+            assert_eq!(socket_target(&existing), None);
+
+            observe(
+                Target::Primary,
+                Outcome::Shutdown(ShutdownState::Draining),
+                begin(),
+            );
+            let deadline = Instant::now() + Duration::from_secs(15);
+            while !matches!(current(), State::Unreachable { .. }) {
+                assert!(
+                    Instant::now() < deadline,
+                    "stopping remote daemon never became unreachable: {:?}",
+                    current()
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+
+            let ssh_log = std::fs::read_to_string(&log).unwrap();
+            let bridges = ssh_log
+                .lines()
+                .filter(|line| line.contains("daemon bridge"))
+                .map(|line| line.contains("--no-start"))
+                .collect::<Vec<_>>();
+            assert!(
+                !bridges.is_empty(),
+                "expected follow_stop to query the device bridge"
+            );
+            assert!(
+                bridges.iter().all(|no_start| *no_start),
+                "follow_stop used a bridge that starts the remote daemon:\n{ssh_log}"
+            );
+            return;
+        }
+
+        // Short, so the bridges' socket paths fit the Unix socket path budget.
+        let directory = tempfile::Builder::new()
+            .prefix("fs-")
+            .tempdir_in("/var/tmp")
+            .unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        for leaf in ["bin", "home", "runtime", "config", "data", "cache", "state"] {
+            let path = root.join(leaf);
+            std::fs::create_dir(&path).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let ssh = root.join("bin/ssh");
+        std::fs::write(
+            &ssh,
+            format!(
+                r#"#!/bin/sh
+if [ "$1" = -G ]; then echo 'controlmaster auto'; exit 0; fi
+printf '%s\n' "$*" >> '{log}'
+case " $* " in *" -O "*) exit 0;; esac
+case "$*" in
+  *--multiplex*) echo "error: unexpected argument '--multiplex' found" >&2; exit 2;;
+  *--no-start*) printf 'cagents daemon bridge: started\ncagents daemon bridge: daemon_not_running\n' >&2; exit 69;;
+  *) echo 'cagents daemon bridge: started' >&2; exit 1;;
+esac
+"#,
+                log = root.join("ssh.log").display(),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let stdout_path = root.join("stdout");
+        let stderr_path = root.join("stderr");
+        const TEST: &str = "daemon_health::tests::remote_follow_stop_uses_existing_socket_and_transitions_to_unreachable";
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        command
+            .args(["--exact", TEST, "--nocapture", "--test-threads=1"])
+            .env_clear()
+            .env(
+                "PATH",
+                format!("{}:/usr/bin:/bin", root.join("bin").display()),
+            )
+            .env("HOME", root.join("home"))
+            .env("XDG_RUNTIME_DIR", root.join("runtime"))
+            .env("XDG_CONFIG_HOME", root.join("config"))
+            .env("XDG_DATA_HOME", root.join("data"))
+            .env("XDG_CACHE_HOME", root.join("cache"))
+            .env("XDG_STATE_HOME", root.join("state"))
+            .env(CHILD, &root);
+        let mut child = command
+            .stdin(std::process::Stdio::null())
+            .stdout(std::fs::File::create(&stdout_path).unwrap())
+            .stderr(std::fs::File::create(&stderr_path).unwrap())
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                let stdout = std::fs::read_to_string(&stdout_path).unwrap_or_default();
+                let stderr = std::fs::read_to_string(&stderr_path).unwrap_or_default();
+                panic!("remote follow_stop child exceeded its bound:\n{stdout}\n{stderr}");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let stdout = std::fs::read_to_string(&stdout_path).unwrap();
+        let stderr = std::fs::read_to_string(&stderr_path).unwrap();
+        assert!(status.success(), "{stdout}\n{stderr}");
+        assert!(
+            stdout.contains("test result: ok. 1 passed; 0 failed; 0 ignored;"),
+            "{stdout}\n{stderr}"
+        );
+    }
+    #[test]
+    fn follow_stop_fences_stale_status_replies_after_leaving_stopping() {
+        let started = SystemTime::UNIX_EPOCH;
+        let later = started + Duration::from_secs(10);
+        let existing = PathBuf::from("/fixture/existing/daemon.sock");
+        let version = crate::terminal_ipc::PROTOCOL_VERSION + 1;
+
+        // A newer Incompatible mismatch must not be cleared or reverted by an
+        // in-flight status reply from the previous daemon.
+        for stale in [
+            ShutdownState::Running,
+            ShutdownState::Draining,
+            ShutdownState::CleanupFailed { failed_attempts: 1 },
+        ] {
+            let monitor = Monitor::new();
+            monitor.observe(Outcome::Shutdown(ShutdownState::Draining), started);
+            assert!(monitor.claim_stop());
+            let mut pauses = 0usize;
+            follow_stop_with(
+                &monitor,
+                || Ok(existing.clone()),
+                |_| {
+                    monitor.observe(Outcome::Incompatible(version), later);
+                    Ok(daemon_status(Some(stale)))
+                },
+                || pauses += 1,
+            );
+            assert_eq!(pauses, 0);
+            assert_eq!(
+                *monitor.sender.borrow(),
+                State::Incompatible {
+                    since: later,
+                    actual: version,
+                }
+            );
+            assert!(!monitor.stop_continues());
+        }
+
+        // Once another request has moved through Unreachable to Responsive, a
+        // stale Draining or CleanupFailed reply must not revert to Stopping.
+        for stale in [
+            ShutdownState::Draining,
+            ShutdownState::CleanupFailed { failed_attempts: 1 },
+        ] {
+            let monitor = Monitor::new();
+            monitor.observe(Outcome::Shutdown(ShutdownState::Draining), started);
+            assert!(monitor.claim_stop());
+            let mut pauses = 0usize;
+            follow_stop_with(
+                &monitor,
+                || Ok(existing.clone()),
+                |_| {
+                    monitor.observe(Outcome::Unreachable, later);
+                    monitor.observe(Outcome::Responsive, later + Duration::from_secs(1));
+                    Ok(daemon_status(Some(stale)))
+                },
+                || pauses += 1,
+            );
+            assert_eq!(pauses, 0);
+            assert_eq!(*monitor.sender.borrow(), State::Responsive);
+            assert!(!monitor.stop_continues());
+        }
+
+        // Once another request has already observed Unreachable, a stale
+        // stopping status must not revert to Stopping, whereas a Running
+        // daemon still recovers to Responsive.
+        for stale in [
+            ShutdownState::Draining,
+            ShutdownState::CleanupFailed { failed_attempts: 1 },
+        ] {
+            let monitor = Monitor::new();
+            monitor.observe(Outcome::Shutdown(ShutdownState::Draining), started);
+            assert!(monitor.claim_stop());
+            let mut pauses = 0usize;
+            follow_stop_with(
+                &monitor,
+                || Ok(existing.clone()),
+                |_| {
+                    monitor.observe(Outcome::Unreachable, later);
+                    Ok(daemon_status(Some(stale)))
+                },
+                || pauses += 1,
+            );
+            assert_eq!(pauses, 0);
+            assert_eq!(
+                *monitor.sender.borrow(),
+                State::Unreachable { since: later }
+            );
+            assert!(!monitor.stop_continues());
+        }
+
+        let monitor = Monitor::new();
+        monitor.observe(Outcome::Shutdown(ShutdownState::Draining), started);
+        assert!(monitor.claim_stop());
+        let mut pauses = 0usize;
+        follow_stop_with(
+            &monitor,
+            || Ok(existing.clone()),
+            |_| {
+                monitor.observe(Outcome::Unreachable, later);
+                Ok(daemon_status(Some(ShutdownState::Running)))
+            },
+            || pauses += 1,
+        );
+        assert_eq!(pauses, 0);
+        assert_eq!(*monitor.sender.borrow(), State::Responsive);
+        assert!(!monitor.stop_continues());
     }
 }
