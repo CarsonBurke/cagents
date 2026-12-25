@@ -403,7 +403,7 @@ impl RepositoryRuntime {
 
     /// Shows the comparison of commits that was chosen for the open file,
     /// where the reader was in it. One taken at a `HEAD` that has moved since
-    /// is named again, as one on screen is.
+    /// is named again, as one on screen is, once its rows are in.
     fn show_chosen(
         &mut self,
         card: CardId,
@@ -699,16 +699,45 @@ mod tests {
         }
     }
 
-    fn read_changes(runtime: &mut RepositoryRuntime, basis: DiffBasis, above: &str) {
+    fn changes(above: &str) -> RenderedDiff {
         let new = super::super::tests::numbered(1..=200);
         let old = [90, 120, 160].iter().fold(new.clone(), |old, line| {
             old.replace(&format!("line {line}\n"), &format!("was {line}\n"))
         });
         let model = crate::diff_view::build_diff(&old, &format!("{above}{new}"));
-        runtime.set_diff_state(
+        super::super::tests::staged_text_diff(model)
+    }
+
+    fn read_changes(runtime: &mut RepositoryRuntime, basis: DiffBasis, above: &str) {
+        runtime.set_diff_state(basis, DiffState::ready(changes(above)));
+    }
+
+    /// Answers the comparison being read, as Git does.
+    fn answer_changes(runtime: &mut RepositoryRuntime, card: CardId, above: &str) {
+        let basis = runtime.diff_basis.clone();
+        let Some(DiffState::Loading { request, .. }) = runtime.diff_state(&basis) else {
+            panic!("the comparison is being read");
+        };
+        let request = *request;
+        let path = runtime.selected_path().unwrap().to_path_buf();
+        let identity = runtime.current_identity(card, path);
+        drop(runtime.update(RepositoryAction::DiffLoaded {
+            identity,
             basis,
-            DiffState::ready(super::super::tests::staged_text_diff(model)),
-        );
+            request,
+            content: Box::new(changes(above)),
+        }));
+    }
+
+    /// Answers that the branch compared at `previous` is now at `head`.
+    fn answer_head(runtime: &mut RepositoryRuntime, card: CardId, previous: u8, head: u8) {
+        let path = runtime.selected_path().unwrap().to_path_buf();
+        let identity = runtime.current_identity(card, path);
+        drop(runtime.update(RepositoryAction::DiffBasisRefreshed {
+            identity,
+            previous: branch(previous),
+            result: Ok(ResolvedBasis::Ready(branch(head))),
+        }));
     }
 
     fn choose(runtime: &mut RepositoryRuntime, card: CardId, basis: DiffBasis) {
@@ -781,21 +810,23 @@ mod tests {
         assert_eq!(runtime.diff_basis, branch(1));
         assert_eq!(at(&runtime).0, "a.rs");
         assert!(runtime.committed_selection.is_none());
-        read_changes(&mut runtime, branch(1), "");
+        assert!(
+            runtime.head_refresh.is_none(),
+            "the line is not known before the rows are"
+        );
+        // An answer to an earlier question does not take them away either.
+        answer_head(&mut runtime, card, 1, 2);
+        assert_eq!(runtime.diff_basis, branch(1));
+        answer_changes(&mut runtime, card, "");
         assert_eq!(top_text(&runtime), "line 120");
 
         assert!(
             (runtime.head_refresh.as_ref()).is_some_and(|refresh| refresh.running),
             "the branch as it is now is asked for"
         );
-        let identity = runtime.current_identity(card, "a.rs".into());
-        drop(runtime.update(RepositoryAction::DiffBasisRefreshed {
-            identity,
-            previous: branch(1),
-            result: Ok(ResolvedBasis::Ready(branch(2))),
-        }));
-        read_changes(&mut runtime, branch(2), "new\nnew\n");
+        answer_head(&mut runtime, card, 1, 2);
         assert_eq!(runtime.diff_basis, branch(2));
+        answer_changes(&mut runtime, card, "new\nnew\n");
         assert_eq!(top_text(&runtime), "line 120");
     }
 

@@ -250,7 +250,8 @@ impl RepositoryRuntime {
     /// Each comparison names the commit it was taken at, so this compares
     /// that with the `HEAD` the installed list last read rather than
     /// remembering moves: one skipped while a save or a choice was in
-    /// progress is caught on the next read.
+    /// progress is caught on the next read, and one made while the reader's
+    /// place awaits its rows once they are in.
     pub(super) fn refresh_head_basis(&mut self, card: CardId) -> Task<RepositoryAction> {
         let previous = self.diff_basis.clone();
         let Some(Some(head)) = self.list_head.clone() else {
@@ -283,6 +284,7 @@ impl RepositoryRuntime {
         }
         if named == head
             || opened_directly
+            || self.place_awaits_rows()
             || self.head_refresh.as_ref().is_some_and(|attempt| {
                 attempt.head == head && (attempt.running || attempt.basis == previous)
             })
@@ -504,6 +506,18 @@ impl RepositoryRuntime {
         self.pending_start = self.pending_start.or(unsettled);
         let identity = self.next_identity(card, path);
         self.request_diff(identity, basis, old_path)
+    }
+
+    /// Whether the reader's place in the comparison is a row number that only
+    /// the rows still being read give a line. In another comparison the same
+    /// number is another line.
+    pub(super) fn place_awaits_rows(&self) -> bool {
+        self.pending_diff_anchor
+            .is_some_and(|anchor| anchor.row.is_some() && !anchor.first_change)
+            && matches!(
+                self.diff_state(&self.diff_basis),
+                Some(DiffState::Loading { .. })
+            )
     }
 
     /// Keeps the rows on screen while `basis`, another comparison of the same

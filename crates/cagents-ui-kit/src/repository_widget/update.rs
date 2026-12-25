@@ -1234,18 +1234,17 @@ impl RepositoryRuntime {
                             self.diff_change.min(self.change_count().saturating_sub(1));
                         // Edit reads the comparison only for its markers, so
                         // its buffer and scroll stay where the reader has them.
-                        if self.source_surface == SourceSurface::Diff {
+                        let scroll = if self.source_surface == SourceSurface::Diff {
                             self.restore_native_viewport();
-                            let scroll = self.restore_visible_scroll();
-                            if self.followed().is_some() {
-                                // Gone back to, a commit may have been
-                                // rewritten since. Its rows tell what to look
-                                // for.
-                                let recheck = self.refresh_head_basis(identity.card);
-                                return Task::batch([scroll, recheck]);
-                            }
-                            return scroll;
-                        }
+                            self.restore_visible_scroll()
+                        } else {
+                            Task::none()
+                        };
+                        // `HEAD` may have moved since a comparison gone back
+                        // to was taken. Its rows tell what to look for in a
+                        // rewritten commit, and the line the reader was on.
+                        let recheck = self.refresh_head_basis(identity.card);
+                        return Task::batch([scroll, recheck]);
                     }
                 }
                 Task::none()
@@ -2223,10 +2222,12 @@ impl RepositoryRuntime {
                     }
                 }
                 // Only a comparison still on its old `HEAD`, with no choice
-                // in progress, is replaced; anything else has moved on.
+                // in progress, is replaced; anything else has moved on. One
+                // whose rows the reader's place awaits asks again with them.
                 if !self.accepts_selected(&identity)
                     || self.diff_basis != previous
                     || self.basis_resolution.is_some()
+                    || self.place_awaits_rows()
                 {
                     return Task::none();
                 }
