@@ -17,6 +17,9 @@ pub struct WorktreeRefs {
     default_base: Option<BaseRevision>,
     /// The local branches some worktree has checked out.
     in_use: BTreeSet<String>,
+    /// Local tag names (without `refs/tags/`), read without asking a remote.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    tags: BTreeSet<String>,
 }
 
 /// What a request would create.
@@ -76,6 +79,14 @@ impl<E: ProcessExecutor> RepositoryService<E> {
                 BTreeSet::new()
             }
         };
+        let tags = match self.tag_names(&directory, cancellation) {
+            Ok(tags) => tags,
+            Err(error) if cancellation.is_cancelled() => return Err(error),
+            Err(error) => {
+                tracing::debug!(%error, "the tags could not be read");
+                BTreeSet::new()
+            }
+        };
         Ok(WorktreeRefs {
             directory,
             refs,
@@ -90,8 +101,38 @@ impl<E: ProcessExecutor> RepositoryService<E> {
                 .collect(),
             default_base,
             in_use,
+            tags,
         })
     }
+
+    /// Local tag names in `directory` (without `refs/tags/`), read from local
+    /// refs without asking a remote or inflating tag objects.
+    fn tag_names(
+        &self,
+        directory: &Path,
+        cancellation: &CancellationToken,
+    ) -> Result<BTreeSet<String>, RepositoryError> {
+        let command = self
+            .git_read(
+                directory,
+                ["for-each-ref", "--format=%(refname)", "refs/tags"],
+            )
+            .env("GIT_NO_LAZY_FETCH", "1");
+        let output = self.run_checked(&command, cancellation)?;
+        Ok(output
+            .stdout
+            .split(|byte| *byte == b'\n')
+            .filter(|line| !line.is_empty())
+            .filter_map(|line| std::str::from_utf8(line).ok())
+            .filter_map(|name| ValidatedRefName::parse(name).ok())
+            .filter_map(|name| name.as_str().strip_prefix("refs/tags/").map(str::to_owned))
+            .collect())
+    }
+}
+
+enum PreviewBase<'a> {
+    Revision(std::borrow::Cow<'a, BaseRevision>),
+    Tag(&'a str),
 }
 
 impl WorktreeRefs {
@@ -128,16 +169,45 @@ impl WorktreeRefs {
         like(typed, local.chain(remote), limit)
     }
 
-    /// Up to `limit` branches to start from that `typed` could mean, the best
-    /// match first.
+    /// Up to `limit` branches or tags to start from that `typed` could mean,
+    /// the best match first.
     pub fn bases_like(&self, typed: &str, limit: usize) -> Vec<String> {
-        let remote = self
+        let local: HashSet<&str> = self.local_names().collect();
+        let remote: Vec<&str> = self
             .refs
             .remote
             .iter()
             .filter(|reference| configured_remote_branch(reference, &self.remotes).is_some())
-            .map(|reference| reference.name.short_name());
-        like(typed, self.local_names().chain(remote), limit)
+            .map(|reference| reference.name.short_name())
+            .collect();
+        let remote_set: HashSet<&str> = remote.iter().copied().collect();
+        let tags = self
+            .tags
+            .iter()
+            .map(String::as_str)
+            .filter(|tag| !local.contains(*tag) && !remote_set.contains(*tag));
+        like(typed, self.local_names().chain(remote).chain(tags), limit)
+    }
+
+    /// Whether `name` resolves to a local tag (not shadowed by a local branch).
+    pub fn is_tag(&self, name: &str) -> bool {
+        let name = name.trim();
+        if let Some(tag) = name.strip_prefix("refs/tags/") {
+            return self.tags.contains(tag);
+        }
+        self.local(name).is_none() && self.tags.contains(name)
+    }
+
+    /// Whether `typed` names an existing local branch or a branch on a
+    /// configured remote (including an explicit `remote/branch` spelling), so
+    /// a project branch prefix must not be prepended to it.
+    pub fn matches_existing(&self, typed: &str) -> bool {
+        let Ok(typed) = worktree_branch_input(typed) else {
+            return false;
+        };
+        self.of_remote(&typed).is_some()
+            || self.local(&typed).is_some()
+            || self.on_remotes(&typed).next().is_some()
     }
 
     fn local_names(&self) -> impl Iterator<Item = &str> {
@@ -178,23 +248,28 @@ impl WorktreeRefs {
         };
         match existing {
             Some(existing) => base.is_empty().then_some(existing),
-            None if base.is_empty() => self.new_branch(self.default_base.as_ref()?),
-            None => self.new_branch(&self.base(base)?),
+            None if base.is_empty() => self.new_branch(PreviewBase::Revision(
+                std::borrow::Cow::Borrowed(self.default_base.as_ref()?),
+            )),
+            None => self.new_branch(self.base(base)?),
         }
     }
 
     /// A new branch from `base`.
-    fn new_branch(&self, base: &BaseRevision) -> Option<WorktreeOutcome> {
+    fn new_branch(&self, base: PreviewBase<'_>) -> Option<WorktreeOutcome> {
         let (base, local_copy) = match base {
-            BaseRevision::ObjectId(oid) => (format!("commit {}", oid.get(..7)?), None),
-            BaseRevision::LocalBranch(branch) => (
-                branch.as_str().to_owned(),
-                self.local_copy(self.local(branch.as_str())?),
-            ),
-            BaseRevision::RemoteRef(name) => {
-                let name = name.strip_prefix("refs/remotes/")?;
-                (name.to_owned(), self.copied_here(name))
-            }
+            PreviewBase::Tag(tag) => (format!("tag {tag}"), None),
+            PreviewBase::Revision(base) => match base.as_ref() {
+                BaseRevision::ObjectId(oid) => (format!("commit {}", oid.get(..7)?), None),
+                BaseRevision::LocalBranch(branch) => (
+                    branch.as_str().to_owned(),
+                    self.local_copy(self.local(branch.as_str())?),
+                ),
+                BaseRevision::RemoteRef(name) => {
+                    let name = name.strip_prefix("refs/remotes/")?;
+                    (name.to_owned(), self.copied_here(name))
+                }
+            },
         };
         Some(WorktreeOutcome {
             start: WorktreeStart::NewBranch { base },
@@ -202,26 +277,40 @@ impl WorktreeRefs {
         })
     }
 
-    /// The base `name` stands for, unless it could be a tag, which are not
-    /// read here.
-    fn base(&self, name: &str) -> Option<BaseRevision> {
+    /// The base `name` stands for, following the same precedence as
+    /// [`RepositoryService::resolve_worktree_base`].
+    fn base<'a>(&self, name: &'a str) -> Option<PreviewBase<'a>> {
         if is_hex_oid(name) {
-            return BaseRevision::object_id(name).ok();
+            return BaseRevision::object_id(name)
+                .ok()
+                .map(|rev| PreviewBase::Revision(std::borrow::Cow::Owned(rev)));
         }
+        if let Some(tag) = name.strip_prefix("refs/tags/") {
+            return self.tags.contains(tag).then_some(PreviewBase::Tag(tag));
+        }
+        let explicit_remote = name.strip_prefix("refs/remotes/");
         let local = name.strip_prefix("refs/heads/").unwrap_or(name);
-        if self.local(local).is_some() {
+        if explicit_remote.is_none() && self.local(local).is_some() {
             return ValidatedBranchName::parse(local)
                 .ok()
-                .map(BaseRevision::LocalBranch);
+                .map(BaseRevision::LocalBranch)
+                .map(|rev| PreviewBase::Revision(std::borrow::Cow::Owned(rev)));
         }
-        let name = name.strip_prefix("refs/remotes/").unwrap_or(name);
-        let reference = format!("refs/remotes/{name}");
-        self.of_remote(name)?;
+        if name.starts_with("refs/heads/") {
+            return None;
+        }
+        if explicit_remote.is_none() && self.tags.contains(name) {
+            return Some(PreviewBase::Tag(name));
+        }
+        let remote_name = explicit_remote.unwrap_or(name);
+        let reference = format!("refs/remotes/{remote_name}");
+        self.of_remote(remote_name)?;
         self.refs
             .remote
             .iter()
             .any(|remote| remote.name.as_str() == reference)
             .then(|| BaseRevision::remote_ref(reference).ok())?
+            .map(|rev| PreviewBase::Revision(std::borrow::Cow::Owned(rev)))
     }
 
     fn local(&self, branch: &str) -> Option<&LocalRefRecord> {
@@ -508,5 +597,76 @@ mod tests {
             };
             assert_eq!(named, resolved, "{branch:?} from {base:?}");
         }
+    }
+
+    #[test]
+    fn tags_are_offered_as_bases_and_previewed_without_appearing_as_checkouts() {
+        let root = tempfile::tempdir().unwrap();
+        let clone = clone(root.path());
+        git(&clone, &["tag", "v1.2.0"]);
+        git(&clone, &["tag", "-a", "release/2.0", "-m", "Release 2.0"]);
+        // A tag sharing a name with a local branch (`mine`).
+        git(&clone, &["tag", "mine"]);
+
+        let git = service();
+        let token = CancellationToken::new();
+        let refs = git.worktree_refs(&clone, &token).unwrap();
+
+        assert_eq!(refs.bases_like("v1.", 9), vec!["v1.2.0"]);
+        assert!(
+            refs.bases_like("rel", 9)
+                .contains(&"release/2.0".to_owned())
+        );
+        assert!(
+            refs.checkouts_like("v1.", 9).is_empty(),
+            "tags are never offered as checkouts"
+        );
+        assert_eq!(
+            refs.bases_like("min", 9)
+                .iter()
+                .filter(|name| name.as_str() == "mine")
+                .count(),
+            1,
+            "a branch and tag sharing a name appear once"
+        );
+
+        assert!(refs.is_tag("v1.2.0"));
+        assert!(refs.is_tag("refs/tags/v1.2.0"));
+        assert!(!refs.is_tag("mine"));
+        assert!(refs.is_tag("refs/tags/mine"));
+
+        let from_tag = Some(WorktreeOutcome {
+            start: WorktreeStart::NewBranch {
+                base: "tag v1.2.0".into(),
+            },
+            local_copy: None,
+        });
+        assert_eq!(refs.outcome("new", "v1.2.0"), from_tag);
+        assert_eq!(refs.outcome("new", "refs/tags/v1.2.0"), from_tag);
+        assert_eq!(
+            refs.outcome("new", "mine").map(|outcome| outcome.start),
+            Some(WorktreeStart::NewBranch {
+                base: "mine".into()
+            })
+        );
+        assert_eq!(
+            refs.outcome("new", "refs/tags/mine")
+                .map(|outcome| outcome.start),
+            Some(WorktreeStart::NewBranch {
+                base: "tag mine".into()
+            })
+        );
+        assert_eq!(refs.outcome("new", "refs/heads/v1.2.0"), None);
+
+        assert!(refs.matches_existing("mine"));
+        assert!(refs.matches_existing("theirs"));
+        assert!(refs.matches_existing("origin/theirs"));
+        assert!(!refs.matches_existing("new"));
+
+        // Older wire payloads lacking the `tags` field deserialize cleanly.
+        let mut value = serde_json::to_value(&refs).unwrap();
+        value.as_object_mut().unwrap().remove("tags");
+        let legacy: WorktreeRefs = serde_json::from_value(value).unwrap();
+        assert!(!legacy.is_tag("v1.2.0"));
     }
 }

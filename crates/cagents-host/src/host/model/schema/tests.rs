@@ -2438,6 +2438,7 @@ fn schema_64_records_channel_creator_lineage_and_downgrades_cleanly() {
                 },
                 None,
                 Some(creator),
+                false,
                 |_, _| Ok(((), None)),
             )
             .unwrap();

@@ -137,6 +137,11 @@ fn main() -> std::process::ExitCode {
             }
         };
     }
+    // SAFETY: entry is still single-threaded after every helper and
+    // maintenance flag returned above. Debug builds read and strip the
+    // torture-fault environment variables before any child process or thread
+    // starts.
+    let torture_fault_warning = unsafe { cagents_host::host::init_torture_fault_from_env() };
     // SAFETY: entry is still single-threaded. An update's replacement is
     // started from the updating window's environment, not this daemon's, so
     // it reads the shell here too, within the time its predecessor waits for
@@ -187,6 +192,9 @@ fn main() -> std::process::ExitCode {
     cagents::instance::install_panic_hook("cagentsd");
     let _trace_writer =
         cagents::diagnostics::install_daemon_tracing("cagentsd=info,cagents=info,warn");
+    if let Some(reason) = torture_fault_warning {
+        tracing::warn!("{reason}");
+    }
     tracing::info!(version = cagents::version(), "starting cagentsd");
     // The work board polls every active worktree's status.
     cagents::repository::PrivateIndexes::enable();

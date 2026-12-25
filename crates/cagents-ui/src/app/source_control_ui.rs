@@ -447,6 +447,12 @@ impl Cagents {
 
     /// Shows a read's status on the sidebar row of the worktree it read.
     fn apply_worktree_status(&mut self, key: &ActiveWorktreeKey, status: &StatusSnapshot) {
+        self.refresh_ui.git.note_worktree_status(
+            key.project_id,
+            key.worktree_id,
+            &key.canonical_path,
+            status,
+        );
         if let Some(worktree) = self
             .sidebar_model
             .projects

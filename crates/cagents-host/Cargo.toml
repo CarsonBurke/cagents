@@ -76,7 +76,7 @@ tungstenite = { workspace = true, features = ["handshake"] }
 unicode-casefold.workspace = true
 ureq = { workspace = true, features = ["rustls"] }
 url = { workspace = true, features = ["serde"] }
-uuid = { workspace = true, features = ["serde", "v4"] }
+uuid = { workspace = true, features = ["serde", "v4", "v7"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 ashpd = { workspace = true, features = ["tokio", "notification"] }

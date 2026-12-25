@@ -3151,6 +3151,24 @@ struct SourceLineAnchor {
     /// How far into that line, in line heights.
     fraction: f64,
     horizontal: f32,
+    /// Land on the row that holds `line` itself rather than walking back over
+    /// preceding deletion rows, which can push a jumped-to line comment below
+    /// the viewport over a large deletion hunk.
+    exact: bool,
+}
+
+/// The gutter Shift-click anchor for an open line review comment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ReviewLineAnchor {
+    identity: AsyncIdentity,
+    basis: DiffBasis,
+    /// Non-extending anchor the comment started from: a single line for a
+    /// gutter click, or the full span for "Comment on selected lines" or a
+    /// restored multi-line draft.
+    origin: crate::pull_request_review::discussion::Anchor,
+    /// Latest range requested for the open composer, matched against the live
+    /// composer on sync so a closed or refused draft cannot stay anchored.
+    active: crate::pull_request_review::discussion::Anchor,
 }
 
 /// Scroll coordinates only: the selected document remains the sole live buffer.
@@ -3675,16 +3693,15 @@ pub struct RepositoryRuntime {
     /// the current buffer place it: a stale working comparison's rows cannot
     /// name that line after edits above it.
     pending_diff_source: Option<SourceLineAnchor>,
+    /// A line asked to be shown by a review while the comparison is still
+    /// loading, held until its rows arrive.
+    pending_reviewed_line: Option<(crate::github::ReviewDiffSide, u64)>,
     /// Where the comparison of this file about to be opened starts.
     opens_at: Option<(PathBuf, DiffStart)>,
     /// Where the comparison on screen starts, until its rows exist.
     pending_start: Option<DiffStart>,
     diff_layout_revision: u64,
-    review_line_anchor: Option<(
-        AsyncIdentity,
-        DiffBasis,
-        crate::pull_request_review::discussion::Anchor,
-    )>,
+    review_line_anchor: Option<ReviewLineAnchor>,
     diff_horizontal: f32,
     /// Where the diff scrollable was last seen scrolled, written directly by
     /// `DiffScrollObserver` without emitting per-frame `DiffViewport` messages.
@@ -4552,6 +4569,7 @@ pub fn load_directory_listing(root: &Path, relative: &Path) -> Result<Vec<Reposi
     // links among its entries are still listed rather than followed.
     let root = std::fs::canonicalize(root).map_err(|error| error.to_string())?;
     let handle_root = crate::fs_safety::Root::open(&root).map_err(|error| error.to_string())?;
+    crate::editor::retained_save::interrupted::finish(&handle_root, relative);
     let (names, more) = crate::fs_safety::first_entries_beneath(&handle_root, relative, LIMIT)
         .map_err(|error| error.to_string())?;
     if more {
