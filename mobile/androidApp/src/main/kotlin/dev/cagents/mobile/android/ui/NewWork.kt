@@ -329,20 +329,23 @@ internal class NewWorkRun(
     /** The chat started as this where the computer offered that, for the next one to start as too. */
     private val onUsed: (AgentChoice, WorkOptions) -> Unit = { _, _ -> },
     /** What the first message begins with while nothing of it is written; see [NewWorkTarget.about]. */
-    about: String? = null,
+    private val about: String? = null,
 ) {
     /** The first message being written. */
     var input by mutableStateOf(TextFieldValue())
     val prompt: String get() = input.text
 
+    /** The words of the person's in it: none while it only names what it is [about]. */
+    val written: String get() = if (prompt.isBlank() || prompt.trim() == about) "" else prompt
+
     /** Whether nothing is written, nor any start of it under way or left open. */
     val untouched: Boolean
-        get() = restored && prompt.isBlank() && attached.isEmpty && !attached.reading &&
+        get() = restored && written.isEmpty() && attached.isEmpty && !attached.reading &&
             _progress.value.run { !busy && started == null && !memory.placeFixed && !memory.agentFixed }
 
     /** The photos and files going with it. */
     val attached = Attachments(drafts, scope, restored = { restored })
-    private val draft: Draft get() = Draft(prompt, attached.images, files = attached.files)
+    private val draft: Draft get() = Draft(written, attached.images, files = attached.files)
 
     /** Whether the message kept before has been read back. Until then the field waits, so nothing typed is lost to it. */
     var restored by mutableStateOf(false)
@@ -383,10 +386,10 @@ internal class NewWorkRun(
     private val drafting = scope.launch {
         val kept = keeper.restore()
         if (_progress.value.started != null) return@launch sent()
-        if (finished?.sent(kept.text, kept.images, kept.files.map(drafts::outgoing)) == true) {
+        val text = kept.text.ifBlank { about?.let { "$it\n\n" }.orEmpty() }
+        if (finished?.sent(text, kept.images, kept.files.map(drafts::outgoing)) == true) {
             sent()
         } else {
-            val text = kept.text.ifBlank { about?.let { "$it\n\n" }.orEmpty() }
             input = TextFieldValue(text, TextRange(text.length))
             attached.restore(kept)
         }
@@ -409,7 +412,7 @@ internal class NewWorkRun(
         snapshotFlow { restored || _progress.value.started != null }.first { it }
         if (_progress.value.run { busy || started != null || memory.agentFixed }) return false
         if (with != null && !attached.takeFrom(with)) return false
-        val all = listOf(prompt.trimEnd(), text).filter(String::isNotBlank).joinToString("\n\n")
+        val all = listOf(written.trimEnd(), text).filter(String::isNotBlank).joinToString("\n\n")
         input = TextFieldValue(all, TextRange(all.length))
         keepDraft()
         return true

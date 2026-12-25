@@ -29,7 +29,7 @@ import kotlinx.coroutines.withContext
 internal class ConversationWatch(private val vm: MainViewModel, private val session: String) : ViewModel() {
     /** The computer it was opened on, whose draft this stays even if the phone shows another meanwhile. */
     private val computer = vm.settings.value.computer
-    private val written = ChatDraft(vm.outgoing, vm.drafts, computer, session, viewModelScope)
+    private val written = vm.chatDrafts.open(computer, session)
 
     var input by written::input
     val text: String get() = written.text
@@ -41,7 +41,8 @@ internal class ConversationWatch(private val vm: MainViewModel, private val sess
     val restored: Boolean get() = written.restored
 
     /** See [ChatDraft.onReplace]. */
-    var onReplace by written::onReplace
+    var onReplace: () -> Unit = {}
+    private val replacing = { onReplace() }
 
     /** Whether a message is on its way, from here or from another screen of this conversation. */
     val sending: Boolean get() = vm.outgoing.going(session) != null
@@ -60,6 +61,7 @@ internal class ConversationWatch(private val vm: MainViewModel, private val sess
     init {
         vm.openConversation(session)
         vm.openDrafts += keeping
+        written.onReplace += replacing
     }
 
     /** What the message box has opened, while it is open. */
@@ -145,7 +147,8 @@ internal class ConversationWatch(private val vm: MainViewModel, private val sess
     fun keep() = written.keep()
 
     override fun onCleared() {
-        written.close()
+        written.onReplace -= replacing
+        vm.chatDrafts.close(computer, session)
         vm.openDrafts -= keeping
         vm.closeConversation(session)
     }

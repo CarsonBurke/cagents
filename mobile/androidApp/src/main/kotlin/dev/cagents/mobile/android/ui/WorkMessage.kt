@@ -18,6 +18,8 @@ import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
@@ -91,7 +93,7 @@ internal fun MessageBar(agents: List<Session>, enabled: Boolean, onAnswer: (Sess
                     when {
                         only != null -> if (only.waiting) "Answer the agent" else "Message the agent"
                         agents.isEmpty() -> "Start a chat about this"
-                        else -> "Message one of ${agents.size} agents"
+                        else -> "Message an agent"
                     },
                     style = MaterialTheme.typography.bodyLarge,
                     maxLines = 1,
@@ -127,9 +129,11 @@ internal fun MessageSheet(
     opening: String?,
     onOpenChat: () -> Unit,
     onUsage: () -> Unit,
+    /** Where what the page says shows, such as why a message wasn't sent: over the sheet while it is open. */
+    snackbar: SnackbarHostState,
     onClose: () -> Unit,
 ) {
-    // Its own, and gone with the sheet: the chat itself may be opened next, and writes the same draft.
+    // Its own, and gone with the sheet, though the draft is the one any open screen of the chat has.
     val owner = remember(vm, session) {
         object : ViewModelStoreOwner {
             override val viewModelStore = ViewModelStore()
@@ -209,6 +213,7 @@ internal fun MessageSheet(
                     },
                 ) { sent++ }
             }
+            SnackbarHost(snackbar)
         }
     }
     ComposerSheets(vm, session, view, live, watch)

@@ -500,6 +500,11 @@ class NewWorkRunTest {
         fun open(sheet: String) = app.runs.open(NewWorkTarget(sheet, null, about = "https://example.com/pull/7"), DESK).also { advanceUntilIdle() }
         val run = open("one")
         assertEquals("https://example.com/pull/7\n\n", run.prompt)
+        // Nothing of the person's yet, it is no draft, and nothing to hand to another computer's sheet.
+        assertEquals("", run.written)
+        run.keepDraft()
+        advanceUntilIdle()
+        assertEquals(null, DraftStore(dir).load(DESK, "new-chat/about https://example.com/pull/7"))
         type(run, run.prompt + "Is it safe?")
         app.runs.close("one")
         advanceUntilIdle()

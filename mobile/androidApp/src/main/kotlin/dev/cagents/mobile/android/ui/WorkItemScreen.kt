@@ -53,6 +53,7 @@ import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -170,6 +171,9 @@ internal class WorkItemModel(private val vm: MainViewModel, id: String) : ViewMo
 
     /** Merging its pull request, which outlives this page. */
     val merge: PullRequestMerge = vm.merge(id)
+
+    /** Whether the person went elsewhere since the page last showed, which an ended app forgets. */
+    var left = false
 
     /** How many steps were tried: after each, its sheet shows the work as it is by then. */
     var tries by mutableIntStateOf(0)
@@ -341,21 +345,29 @@ fun WorkItemScreen(
     }
     // Its agent is written to from here, so reading on takes no way back from its chat.
     var writingTo by rememberSaveable { mutableStateOf<String?>(null) }
+    // Come back to from elsewhere, the page opens no sheet unasked; one the app was ended behind, as while choosing a photo, is there again.
+    val writes = writingTo?.takeIf { shown && item != null && !model.left }
+    DisposableEffect(model) {
+        if (model.left) writingTo = null
+        model.left = false
+        onDispose { model.left = true }
+    }
     val open = item != null && !gone
     val agentsOn = remember(sessions, open) { if (open) messageable(sessions) else emptyList() }
-    writingTo?.takeIf { shown && item != null }?.let { session ->
+    writes?.let { session ->
         MessageSheet(
             vm, session,
             opening = remember(session) { item?.let { namesWork(it, session, work.work?.items.orEmpty()) } },
             onOpenChat = { onOpenSession(session) },
             onUsage = onUsage,
+            snackbar = snackbar,
             onClose = { writingTo = null },
         )
     }
     CompositionLocalProvider(LocalLive provides link.live, LocalClockAhead provides link.clockAhead) {
         Scaffold(
             modifier = Modifier.nestedScroll(scroll.nestedScrollConnection),
-            snackbarHost = { if (shown) SnackbarHost(snackbar) },
+            snackbarHost = { if (shown && writes == null) SnackbarHost(snackbar) },
             bottomBar = {
                 val next = steps.next.takeIf { publishes && listed != null }
                 val merges = mergeButton.takeIf { link.merge } ?: MergeButton.None
@@ -363,8 +375,7 @@ fun WorkItemScreen(
                 // One with an agent still on it, though in a terminal, needs no other.
                 val about = (reading.pullRequest?.url ?: item?.pullRequest?.url)?.takeIf(::isWebAddress) ?: item?.branch
                 val start = if (onStart == null || item == null || about == null || !open || !link.canStartChat || sessions.any { !it.exited }) null else ({ onStart(item.project, about) })
-                val writes = agentsOn.isNotEmpty() || start != null
-                if (writes || takesStep) {
+                if (agentsOn.isNotEmpty() || start != null || takesStep) {
                     Surface(color = MaterialTheme.colorScheme.surfaceContainer) {
                         Column(if (takesStep) Modifier else Modifier.windowInsetsPadding(WindowInsets.navigationBars.only(WindowInsetsSides.Bottom)).padding(bottom = 8.dp)) {
                             MessageBar(agentsOn, enabled = link.live, onAnswer = { onOpenSession(it.id) }, onStart = start) { writingTo = it.id }
