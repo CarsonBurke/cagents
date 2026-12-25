@@ -618,6 +618,8 @@ impl Codex {
                 }
                 Pending::Config => {
                     let config = &result["config"];
+                    let trusts_project = self.trusts_project();
+                    self.confirmed_policy.config_read(result, trusts_project);
                     let token_budget = &config["features"]["token_budget"];
                     self.context_config = ContextConfig {
                         // A limit scoped to what grows after the carried

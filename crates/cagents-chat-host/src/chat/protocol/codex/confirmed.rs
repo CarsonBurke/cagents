@@ -39,14 +39,15 @@ impl ThreadPolicy {
         }
     }
 
+    /// Whether a person defined the profile in use.
+    fn custom(&self) -> bool {
+        !self.profile.is_null() && !built_in(&self.profile["id"])
+    }
+
     /// The sandbox as a request spells it, when asking for this policy again
     /// can restore all of it.
     fn requested_sandbox(&self) -> Option<&'static str> {
-        let built_in = self.profile.is_null()
-            || self.profile["id"]
-                .as_str()
-                .is_some_and(|id| id.starts_with(':'));
-        if !built_in || self.approval.is_null() {
+        if self.custom() || self.approval.is_null() {
             return None;
         }
         let kind = self.sandbox["type"].as_str()?;
@@ -86,6 +87,44 @@ impl ThreadPolicy {
     }
 }
 
+/// Whether `id` names a permission profile of Codex's own.
+fn built_in(id: &Value) -> bool {
+    id.as_str().is_some_and(|id| id.starts_with(':'))
+}
+
+/// The permission profile a person defined that Codex selects for a thread it
+/// opens in a project, from `read`, the result of a `config/read` there. `None`
+/// when it selects none or one of its own, and an error when `read` can't tell.
+///
+/// A thread `trusts_project` when its own configuration says so. The read knows
+/// nothing of that, so it has to include the layers: one of a project the
+/// account doesn't trust is listed there, but left out of the config.
+pub(super) fn own_profile(
+    read: &Value,
+    trusts_project: bool,
+) -> Result<Option<&str>, &'static str> {
+    const UNKNOWN: &str = "Codex didn't say which permission profile its configuration selects";
+    if !read["config"].is_object() {
+        return Err(UNKNOWN);
+    }
+    let mut selected = &read["config"]["default_permissions"];
+    if trusts_project {
+        // The highest comes first.
+        let layers = read["layers"].as_array().ok_or(UNKNOWN)?;
+        if let Some(layer) = layers
+            .iter()
+            .find(|layer| !layer["config"]["default_permissions"].is_null())
+            && !layer["disabledReason"].is_null()
+        {
+            selected = &layer["config"]["default_permissions"];
+        }
+    }
+    if selected.is_null() || built_in(selected) {
+        return Ok(None);
+    }
+    selected.as_str().map(Some).ok_or(UNKNOWN)
+}
+
 /// The policy of the running thread, kept as Codex confirms it.
 #[derive(Default)]
 pub(super) struct ConfirmedPolicy {
@@ -97,15 +136,38 @@ pub(super) struct ConfirmedPolicy {
     /// `chosen` was asked for and not confirmed since. Codex may or may not
     /// have taken it up.
     unconfirmed: bool,
+    /// The thread had a profile a person defined. After a change of mode Codex
+    /// names no profile, but still denies the paths that one denied, and
+    /// nothing it reports tells. A resume that names a sandbox would drop them.
+    custom: bool,
+    /// The config is known to select no profile a person defined. A thread
+    /// whose mode was changed before it was opened here can have one that only
+    /// the config still shows.
+    config_built_in: bool,
 }
 
 impl ConfirmedPolicy {
     pub(super) fn attached(&mut self, reply: &Value) {
+        let policy = ThreadPolicy::attached(reply);
         *self = Self {
-            policy: Some(ThreadPolicy::attached(reply)),
+            // The same thread, attached to again, keeps what it denies.
+            custom: self.custom || policy.custom(),
+            policy: Some(policy),
             chosen: None,
             unconfirmed: false,
+            // Read beside the attach, it can be answered first.
+            config_built_in: self.config_built_in,
         };
+    }
+
+    /// The config is about to be read, so what an earlier one said is over.
+    pub(super) fn config_asked(&mut self) {
+        self.config_built_in = false;
+    }
+
+    /// Take the result of a `config/read`, as [`own_profile`] does.
+    pub(super) fn config_read(&mut self, read: &Value, trusts_project: bool) {
+        self.config_built_in = own_profile(read, trusts_project) == Ok(None);
     }
 
     /// Whether the policy Codex last reported is the one chosen last.
@@ -139,6 +201,7 @@ impl ConfirmedPolicy {
                 held.clone_from(value);
             }
         }
+        self.custom |= policy.custom();
         if self.as_chosen() {
             self.unconfirmed = false;
         }
@@ -166,7 +229,11 @@ impl ConfirmedPolicy {
         self.policy
             .as_ref()
             .filter(|policy| {
-                !self.unconfirmed && self.as_chosen() && policy.requested_sandbox().is_some()
+                !self.unconfirmed
+                    && !self.custom
+                    && self.config_built_in
+                    && self.as_chosen()
+                    && policy.requested_sandbox().is_some()
             })
             .cloned()
     }
@@ -251,6 +318,18 @@ pub(super) fn keeps_no_queue(error: &Value) -> bool {
 }
 
 impl Codex {
+    /// Whether the thread's own configuration trusts its project.
+    pub(super) fn trusts_project(&self) -> bool {
+        self.projects
+            .as_ref()
+            .and_then(Value::as_object)
+            .is_some_and(|projects| {
+                projects
+                    .values()
+                    .any(|project| project["trust_level"] == "trusted")
+            })
+    }
+
     pub(super) fn list_left_queue(&mut self, step: &mut Step) -> Result<(), String> {
         self.call(
             step,
@@ -296,7 +375,7 @@ impl Codex {
 #[cfg(test)]
 mod tests {
     use super::super::{tests::adapter, *};
-    use super::Restore;
+    use super::{Restore, own_profile};
 
     fn attach_reply(approval: &str, sandbox: &str) -> Value {
         json!({
@@ -317,8 +396,14 @@ mod tests {
             .collect()
     }
 
-    /// Connect `adapter` up to its request for the thread, and give that.
+    /// Connect `adapter` up to its request for the thread, and give that. The
+    /// config it reads beside it selects no permission profile.
     fn connect(adapter: &mut Codex) -> Value {
+        connect_with(adapter, json!({"result":{"config":{}}}))
+    }
+
+    /// As [`connect`], with the config read answered by `config`.
+    fn connect_with(adapter: &mut Codex, mut config: Value) -> Value {
         let initialize = adapter.initialize().unwrap();
         let mut step = adapter
             .receive(json!({"id":initialize.writes[0]["id"],"result":{
@@ -331,6 +416,8 @@ mod tests {
                 .receive(json!({"id":list[0]["id"],"result":{"data":[],"nextCursor":null}}))
                 .unwrap();
         }
+        config["id"] = sent(&step, "config/read").remove(0)["id"].clone();
+        adapter.receive(config).unwrap();
         sent(&step, "thread/resume").remove(0)
     }
 
@@ -725,6 +812,119 @@ mod tests {
         adapter
             .receive(json!({"id":refused,"error":{"code":-32600,"message":"no"}}))
             .unwrap();
+        assert!(adapter.stopped_continuity().codex_policy().is_none());
+    }
+
+    /// Codex keeps the paths a person's own profile denied after a change of
+    /// mode, and then names no profile.
+    #[test]
+    fn a_custom_profile_is_still_one_after_a_mode_change() {
+        let mut reply = attach_reply("on-request", "readOnly");
+        reply["activePermissionProfile"] = json!({"id":"mine","extends":null});
+        let choose = |adapter: &mut Codex, mode: &str, sandbox: &str| {
+            let request = change(adapter, mode);
+            adapter.receive(json!({"id":request,"result":{}})).unwrap();
+            updated(
+                adapter,
+                json!({"approvalPolicy":"on-request","sandboxPolicy":{"type":sandbox},
+                    "activePermissionProfile":null}),
+            );
+        };
+        let mut adapter = adapter();
+        attach(&mut adapter, reply).1.unwrap();
+        for (mode, sandbox) in [
+            ("workspaceWrite", "workspaceWrite"),
+            ("readOnly", "readOnly"),
+        ] {
+            choose(&mut adapter, mode, sandbox);
+            assert!(adapter.stopped_continuity().codex_policy().is_none());
+        }
+
+        // One taken up while the chat runs, and left again.
+        let mut adapter = attached("on-request", "readOnly");
+        updated(
+            &mut adapter,
+            json!({"activePermissionProfile":{"id":"mine","extends":":read-only"}}),
+        );
+        choose(&mut adapter, "workspaceWrite", "workspaceWrite");
+        assert!(adapter.stopped_continuity().codex_policy().is_none());
+
+        // The same changes without such a profile can be asked for again.
+        let mut adapter = attached("on-request", "readOnly");
+        choose(&mut adapter, "workspaceWrite", "workspaceWrite");
+        assert!(adapter.stopped_continuity().codex_policy().is_some());
+    }
+
+    /// A thread opened again after its mode was changed names no profile, so
+    /// only the config can still tell of one.
+    #[test]
+    fn a_config_that_may_select_a_custom_profile_leaves_the_policy_unknown() {
+        for (config, known) in [
+            (json!({"result":{"config":{}}}), true),
+            (
+                json!({"result":{"config":{"default_permissions":null}}}),
+                true,
+            ),
+            (
+                json!({"result":{"config":{"default_permissions":":workspace"}}}),
+                true,
+            ),
+            (
+                json!({"result":{"config":{"default_permissions":"mine"}}}),
+                false,
+            ),
+            (
+                json!({"result":{"config":{"default_permissions":7}}}),
+                false,
+            ),
+            (json!({"result":{}}), false),
+            (
+                json!({"error":{"code":-32603,"message":"failed to read config"}}),
+                false,
+            ),
+        ] {
+            let mut adapter = adapter();
+            let request = connect_with(&mut adapter, config.clone());
+            adapter
+                .receive(
+                    json!({"id":request["id"],"result":attach_reply("on-request", "readOnly")}),
+                )
+                .unwrap();
+            assert_eq!(
+                adapter.stopped_continuity().codex_policy().is_some(),
+                known,
+                "{config}"
+            );
+        }
+
+        // Of a project only the thread trusts, the read leaves out the profile.
+        let project = |id: &str| {
+            json!({"config":{"default_permissions":":workspace"},"layers":[
+                {"name":{"type":"sessionFlags"},"config":{"model":"model"}},
+                {"name":{"type":"project"},"disabledReason":"not trusted",
+                    "config":{"default_permissions":id}},
+                {"name":{"type":"user"},"config":{"default_permissions":":workspace"}},
+            ]})
+        };
+        assert_eq!(own_profile(&project("mine"), true), Ok(Some("mine")));
+        assert_eq!(own_profile(&project("mine"), false), Ok(None));
+        assert_eq!(own_profile(&project(":read-only"), true), Ok(None));
+        assert!(own_profile(&json!({"config":{}}), true).is_err());
+        let mut adapter = adapter();
+        for (level, trusts) in [("untrusted", false), ("trusted", true)] {
+            adapter.projects = Some(json!({"/work":{"trust_level":level}}));
+            assert_eq!(adapter.trusts_project(), trusts);
+            let mut step = Step::default();
+            adapter.attach_thread(&mut step).unwrap();
+            assert_eq!(
+                sent(&step, "config/read")[0]["params"]["includeLayers"],
+                trusts
+            );
+        }
+
+        // Not answered yet.
+        let mut adapter = attached("on-request", "readOnly");
+        adapter.attach_thread(&mut Step::default()).unwrap();
         assert!(adapter.stopped_continuity().codex_policy().is_none());
     }
 

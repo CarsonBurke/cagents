@@ -1436,12 +1436,13 @@ impl Codex {
         }
         self.call(step, method, params, pending)?;
         self.call(step, "model/list", json!({"limit":100}), Pending::Models)?;
+        self.confirmed_policy.config_asked();
         // Configuration layers - the home's, the project's,
         // profiles and overrides - are Codex's to resolve.
         self.call(
             step,
             "config/read",
-            json!({"includeLayers":false,"cwd":self.cwd}),
+            json!({"includeLayers":self.trusts_project(),"cwd":self.cwd}),
             Pending::Config,
         )?;
         self.skills(step)
