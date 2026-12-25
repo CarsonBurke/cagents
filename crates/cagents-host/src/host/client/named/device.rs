@@ -60,9 +60,11 @@ pub(super) fn relay(
     // What changes mail is admitted as any request is, while a watch,
     // which only waits for it, holds back no shutdown or update.
     let gate = control_gate(host);
-    let _shared =
-        (!matches!(request, crate::device_trust::Relay::Watch { .. })).then(|| gate.shared());
-    if _shared.is_some() {
+    let watches = matches!(request, crate::device_trust::Relay::Watch { .. });
+    let _shared = (!watches).then(|| gate.shared());
+    if watches {
+        crate::host::parting::owes_nothing();
+    } else {
         super::super::ensure_control_open(host)?;
     }
     crate::host::recovery_admission::admit_relay(host, &request)?;
@@ -100,6 +102,7 @@ fn relay_watch(
         refused: Vec::new(),
     };
     crate::host::recovery_admission::admit_relay(host, &watch)?;
+    crate::host::parting::owes_nothing();
     crate::host::agent_execution::mailbox::relay::serve_watch(host, client_id, request)
 }
 

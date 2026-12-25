@@ -35,7 +35,9 @@ pr = json.loads((root / "pr.json").read_text())
 branch = pr["head"]["ref"]
 head = origin("rev-parse", "refs/heads/" + branch).strip()
 if args[:3] == ["api", "-X", "PUT"]:
-    fields = dict(value.split("=", 1) for value in args[5::2])
+    fields = json.load(sys.stdin)
+    with (root / "merge-attempts").open("a") as out:
+        out.write(json.dumps(fields) + "\n")
     queued = root / "merge-errors.json"  # One refusal per merge attempt, then success.
     errors = json.loads(queued.read_text()) if queued.exists() else []
     if errors:
@@ -57,7 +59,7 @@ elif args[:3] == ["api", "-X", "PATCH"]:
     if (root / "edit-error").exists():
         print((root / "edit-error").read_text(), file=sys.stderr)
         sys.exit(1)
-    fields = dict(value.split("=", 1) for value in args[5::2])
+    fields = json.load(sys.stdin)
     (root / "pr.json").write_text(json.dumps({**pr, **fields}))
 elif "/issues/" in args[1]:
     issues = json.loads((root / "issues.json").read_text()) if (root / "issues.json").exists() else {}
@@ -66,14 +68,6 @@ elif "/issues/" in args[1]:
         print("gh: Not Found (HTTP 404)", file=sys.stderr)
         sys.exit(1)
     print(json.dumps(issue))
-elif args[1].endswith("/commits?per_page=100&page=1"):
-    log = origin("log", "--reverse", "--format=%P%x00%B%x01", "refs/heads/main.." + head)
-    commits = [entry.lstrip("\n").split("\0", 1) for entry in log.split("\1") if entry.strip()]
-    print(json.dumps([{"commit": {"message": message.rstrip("\n")},
-                       "parents": [{"sha": sha} for sha in parents.split()]}
-                      for parents, message in commits]))
-elif "/commits?" in args[1]:
-    print("[]")
 else:
     states = root / "states.json"  # What GitHub says of merging, one answer per read, before pr.json's own.
     queued = json.loads(states.read_text()) if states.exists() else []
@@ -251,6 +245,25 @@ class LandTests(unittest.TestCase):
         self.assertEqual(merged["commit_message"], "* feat: add a feature\n\nWhy it matters.")
         self.assertEqual(self.remote_head(), head)
         self.assertIn("landed #7", self.output)
+
+    def test_a_message_longer_than_one_argument_may_be_lands_whole(self):
+        long = "fix: keep the rest\n\n" + "\n".join(["x" * 99] * 2000)
+        file = self.root / "message"
+        file.write_text(long)
+        self.git(self.repo, "commit", "-q", "--allow-empty", "-F", str(file))
+        self.git(self.repo, "push", "-q", "origin", "feature")
+        self.assertEqual(self.run_land(), 0, self.output)
+        self.assertEqual(self.merged()["commit_message"], "* feat: add a feature\n\nWhy it matters.\n\n* " + long)
+
+    def test_a_message_has_the_commits_main_lacks_in_order(self):
+        self.advance_main("theirs.txt", "x\n")
+        self.git(self.repo, "fetch", "-q", "origin")
+        self.git(self.repo, "merge", "-q", "--no-edit", "origin/main")
+        self.commit("fix: say it better")
+        self.git(self.repo, "push", "-q", "origin", "feature")
+        self.assertEqual(self.run_land(), 0, self.output)
+        self.assertEqual(self.merged()["commit_message"],
+                         "* feat: add a feature\n\nWhy it matters.\n\n* fix: say it better")
 
     def evidence_task(self, name, sides, host="buildhost", built=None):
         """sides: each side's checkout HEAD; built: the commit a side was
@@ -1186,9 +1199,8 @@ unittest.main()
     BASE_MOVED = "gh: Base branch was modified. Review and try the merge again. (HTTP 405)"
 
     def merge_attempts(self):
-        calls = [json.loads(line) for line in (self.root / "gh-calls").read_text().splitlines()]
-        return [dict(value.split("=", 1) for value in call[5::2])["sha"]
-                for call in calls if call[:3] == ["api", "-X", "PUT"]]
+        path = self.root / "merge-attempts"
+        return [json.loads(line)["sha"] for line in path.read_text().splitlines()] if path.exists() else []
 
     def test_main_moving_during_the_merge_retries_it_once_at_the_same_head(self):
         head = self.remote_head()

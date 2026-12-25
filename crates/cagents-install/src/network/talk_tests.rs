@@ -1,5 +1,6 @@
 use super::{tests::Asked, *};
 use crate::{Checked, State, Target, Tree};
+use std::slice::from_ref;
 
 fn target(version: &str, press: Option<&str>) -> Target {
     Target {
@@ -233,7 +234,7 @@ fn a_press_reaches_the_others_once_the_version_works_here() {
     offered(install, &lock, "0.2.22");
     assert_eq!(aims(old, true, None), []);
     let ready = target("0.2.21", None);
-    assert_eq!(aims(old, true, Some("0.2.21")), [ready.clone()]);
+    assert_eq!(aims(old, true, Some("0.2.21")), from_ref(&ready));
     assert_eq!(aims(old, true, Some("0.2.21+local")), []);
 
     let state = pressed("one", false);
@@ -249,16 +250,16 @@ fn a_press_reaches_the_others_once_the_version_works_here() {
         one
     );
     let ready = Target { at: go.at, ..ready };
-    assert_eq!(aims(old, true, Some("0.2.21")), [ready.clone()]);
+    assert_eq!(aims(old, true, Some("0.2.21")), from_ref(&ready));
     assert_eq!(aims(new, false, Some("0.2.21")), [ready]);
-    assert_eq!(aims(new, true, None), [go.clone()]);
+    assert_eq!(aims(new, true, None), from_ref(&go));
     assert_eq!(
         aims(new, true, Some("0.2.22")),
         [go.clone(), target("0.2.22", None)]
     );
 
     // An agent narrows nothing that the person wants, who can add to an agent's.
-    assert_eq!(pressed("two", true).targets, [go.clone()]);
+    assert_eq!(pressed("two", true).targets, from_ref(&go));
     press(install, &lock, new, newer.version(), "three", false, true).unwrap();
     let state = install.state();
     let agents = Target {
@@ -269,7 +270,7 @@ fn a_press_reaches_the_others_once_the_version_works_here() {
     assert_eq!(state.targets, [go.clone(), agents.clone()]);
     // Where agents may do nothing, the person's still arrives.
     let all = super::aims(&state, "0.2.22", true, None);
-    assert_eq!(aims_for(true, &all), [agents.clone()]);
+    assert_eq!(aims_for(true, &all), from_ref(&agents));
     let ready = Target {
         press: None,
         ..agents
@@ -410,7 +411,7 @@ fn a_version_that_is_not_offered_to_everybody_stays_here() {
     assert!(!is_stale(&target, &state, new.version()));
     assert_eq!(
         super::aims(&state, new.version(), true, Some("0.2.22")),
-        [target.clone()]
+        from_ref(&target)
     );
     // It is taken back, also from those who run it.
     let state = State {

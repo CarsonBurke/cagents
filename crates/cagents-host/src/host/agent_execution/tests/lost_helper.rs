@@ -15,8 +15,9 @@ struct AtWork {
     lease: Option<crate::daemon::HostLease>,
 }
 
-/// Takes the broker's reports to `host`.
-fn notified(host: &SharedHost) -> crate::host::notifications::Broker {
+/// Takes the broker's reports to `host`. How a helper's turn ended reaches its
+/// run through the broker.
+pub(super) fn notified(host: &SharedHost) -> crate::host::notifications::Broker {
     let broker =
         crate::host::notifications::Broker::start(host, crate::notifications::Application::Cagents)
             .unwrap();
@@ -24,7 +25,7 @@ fn notified(host: &SharedHost) -> crate::host::notifications::Broker {
     broker
 }
 
-fn leased(host: &SharedHost) -> crate::daemon::HostLease {
+pub(super) fn leased(host: &SharedHost) -> crate::daemon::HostLease {
     let proof = host.lock().unwrap().proof().clone();
     let paths = crate::daemon::RuntimePaths::discover().unwrap();
     crate::daemon::HostLease::acquire(&paths, &proof).unwrap()
@@ -40,7 +41,6 @@ impl AtWork {
         let (host, request, path) = fixture();
         let root = path.parent().unwrap().to_path_buf();
         let lease = leased(&host);
-        // How a helper's turn ended reaches its run through the broker.
         let notifications = notified(&host);
         let accepted = submit(&host, &Authority::default(), request.clone()).unwrap();
         let agent = accepted.agent.id;

@@ -121,6 +121,11 @@ impl Shared {
         self.problem = problem;
     }
 
+    /// Whether anything that was said may still become text.
+    pub(in crate::app) fn listening(&self) -> bool {
+        !self.sessions.is_empty()
+    }
+
     /// The key that started the session, while it is held: its release
     /// ends push-to-talk, whatever has the keyboard then.
     pub(in crate::app) fn held_key(&self) -> Option<keyboard::key::Physical> {
@@ -1351,7 +1356,8 @@ impl Cagents {
             runtime.dictation,
             Some(Pane::Session(_) | Pane::Consent(_) | Pane::Downloading(_))
         );
-        if !under_way && (self.chat_start_pending(card) || runtime.composer_read_only(false)) {
+        let starting = self.chat_start_pending(card) && !self.chat_opens_to_page(card);
+        if !under_way && (starting || self.chat_composer_read_only(card)) {
             self.say_in_chat(
                 card,
                 "This message box takes no typing now, so dictation can't start.",
