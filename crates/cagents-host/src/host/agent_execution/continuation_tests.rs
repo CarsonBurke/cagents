@@ -5603,12 +5603,23 @@ fn an_agent_cut_off_by_a_reboot_goes_on_with_what_it_had() {
     assert_eq!(opened.permission_mode().as_deref(), Some("plan"));
 }
 
+/// What takes the process of an agent at work.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Goes {
+    /// The computer is shut down.
+    ShutDown,
+    /// The computer goes down without that.
+    Power,
+    /// An update or a crash, and the computer goes down before the run is
+    /// asked to go on.
+    ProcessThenPower,
+}
+
 /// How an agent at work on a prompt loses its process.
 struct Loses {
     /// Whose words the prompt is, by the key it was sent with.
     key: String,
-    /// Has the computer go down without being shut down.
-    power: bool,
+    to: Goes,
     /// What Claude's file has of the prompt afterwards, given its row.
     saved: fn(String) -> String,
     /// Whether the file that came with the prompt is still there.
@@ -5663,10 +5674,16 @@ impl LimitedAgent {
         // What names the conversation once its process is gone.
         self.chat.save_pane(self.chat.session(self.chat.chat.id));
         self.chat.courier = None;
-        if loses.power {
-            with_registry(&self.chat.host, |registry| registry.lose_power(now())).unwrap();
-        } else {
-            cut_off_at_exit(&self.chat.host);
+        match loses.to {
+            Goes::ShutDown => cut_off_at_exit(&self.chat.host),
+            Goes::Power => {
+                with_registry(&self.chat.host, |registry| registry.lose_power(now())).unwrap();
+            }
+            // Long before this computer started.
+            Goes::ProcessThenPower => with_registry(&self.chat.host, |registry| {
+                registry.interrupt_unproven_agent_runs(5)
+            })
+            .unwrap(),
         }
         std::fs::remove_file(open).unwrap();
         if !loses.keeps_file {
@@ -5713,14 +5730,14 @@ impl LimitedAgent {
 /// a part of one that nobody can read. The agent gets it as it was, with the
 /// files it came with, and is told that it may be done already. The reader sees
 /// their prompt, and nothing they didn't write.
-fn goes_again(name: &str, saved: fn(String) -> String, keeps_file: bool) {
+fn goes_again(name: &str, to: Goes, saved: fn(String) -> String, keeps_file: bool) {
     if isolated(name).is_some() {
         return;
     }
     let mut agent = LimitedAgent::new(|_, _| {});
     let (run, prompt) = agent.asked_after(Loses {
         key: "follow-up".into(),
-        power: true,
+        to,
         saved,
         keeps_file,
     });
@@ -5743,6 +5760,17 @@ fn goes_again(name: &str, saved: fn(String) -> String, keeps_file: bool) {
 fn a_prompt_lost_with_the_power_goes_to_its_agent_again() {
     goes_again(
         "host::agent_execution::continuation::tests::a_prompt_lost_with_the_power_goes_to_its_agent_again",
+        Goes::Power,
+        |_| String::new(),
+        true,
+    );
+}
+
+#[test]
+fn a_prompt_lost_with_the_power_during_an_update_goes_to_its_agent_again() {
+    goes_again(
+        "host::agent_execution::continuation::tests::a_prompt_lost_with_the_power_during_an_update_goes_to_its_agent_again",
+        Goes::ProcessThenPower,
         |_| String::new(),
         true,
     );
@@ -5752,6 +5780,7 @@ fn a_prompt_lost_with_the_power_goes_to_its_agent_again() {
 fn a_prompt_goes_again_without_a_file_that_is_lost_too() {
     goes_again(
         "host::agent_execution::continuation::tests::a_prompt_goes_again_without_a_file_that_is_lost_too",
+        Goes::Power,
         |_| String::new(),
         false,
     );
@@ -5761,6 +5790,7 @@ fn a_prompt_goes_again_without_a_file_that_is_lost_too() {
 fn a_prompt_half_written_when_the_power_went_goes_to_its_agent_again() {
     goes_again(
         "host::agent_execution::continuation::tests::a_prompt_half_written_when_the_power_went_goes_to_its_agent_again",
+        Goes::Power,
         |row| row[..row.len() - 20].to_owned(),
         true,
     );
@@ -5776,7 +5806,7 @@ fn an_agents_prompt_lost_with_the_power_goes_again_under_its_name() {
     let sender = TerminalId::new();
     let (run, prompt) = agent.asked_after(Loses {
         key: crate::agent_execution::owner_run_key(sender, "next"),
-        power: true,
+        to: Goes::Power,
         saved: |_| String::new(),
         keeps_file: true,
     });
@@ -5797,14 +5827,14 @@ fn an_agents_prompt_lost_with_the_power_goes_again_under_its_name() {
 /// A conversation that has the prompt is only asked to go on. So is one whose
 /// process was ended, whatever its file seems to have: that had time to write
 /// it.
-fn goes_on_alone(name: &str, power: bool, saved: fn(String) -> String) {
+fn goes_on_alone(name: &str, to: Goes, saved: fn(String) -> String) {
     if isolated(name).is_some() {
         return;
     }
     let mut agent = LimitedAgent::new(|_, _| {});
     let (run, prompt) = agent.asked_after(Loses {
         key: "follow-up".into(),
-        power,
+        to,
         saved,
         keeps_file: true,
     });
@@ -5820,7 +5850,16 @@ fn goes_on_alone(name: &str, power: bool, saved: fn(String) -> String) {
 fn a_prompt_that_outlived_the_power_cut_is_not_sent_again() {
     goes_on_alone(
         "host::agent_execution::continuation::tests::a_prompt_that_outlived_the_power_cut_is_not_sent_again",
-        true,
+        Goes::Power,
+        |row| row,
+    );
+}
+
+#[test]
+fn a_prompt_that_outlived_a_power_cut_during_an_update_is_not_sent_again() {
+    goes_on_alone(
+        "host::agent_execution::continuation::tests::a_prompt_that_outlived_a_power_cut_during_an_update_is_not_sent_again",
+        Goes::ProcessThenPower,
         |row| row,
     );
 }
@@ -5829,7 +5868,7 @@ fn a_prompt_that_outlived_the_power_cut_is_not_sent_again() {
 fn a_prompt_is_not_sent_again_where_only_its_process_ended() {
     goes_on_alone(
         "host::agent_execution::continuation::tests::a_prompt_is_not_sent_again_where_only_its_process_ended",
-        false,
+        Goes::ShutDown,
         |_| String::new(),
     );
 }
