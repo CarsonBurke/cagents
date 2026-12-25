@@ -2515,6 +2515,77 @@ pub(super) mod tests {
     use cosmic::iced::futures::StreamExt;
     use std::time::Duration;
 
+    /// A sent message has no place for what is still coming, so Up leaves the
+    /// draft alone and says what it waits for.
+    #[test]
+    fn an_earlier_message_waits_for_files_being_chosen_or_loading() {
+        let _admission = attachment_draft::test_admission();
+        for choosing in [false, true] {
+            let mut app = crate::app::tests::context_inspector_test_app(false);
+            let card = live_chat_for_provider(&mut app, Provider::Claude, Some("recall"));
+            let target = chat_runtime(&app, card).target;
+            write(&mut app, card, "Draft");
+            let runtime = app.chat_runtime_mut(target).unwrap();
+            runtime.history.seed_texts(&["Earlier"]);
+            let (_paste, _choice) = if choosing {
+                (None, Some(runtime.begin_attachment_choice().unwrap()))
+            } else {
+                (Some(runtime.begin_clipboard_input().unwrap()), None)
+            };
+
+            drop(app.update(Message::ChatUi(Action::HistoryOlder(target))));
+            let runtime = chat_runtime(&app, card);
+            assert_eq!(runtime.composer.text(), "Draft");
+            assert_eq!(runtime.choosing_attachments(), choosing);
+            assert_eq!(runtime.attachment_inserts.count(), usize::from(!choosing));
+            assert_eq!(
+                runtime.composer_note(),
+                Some(if choosing {
+                    "Finish or cancel the file chooser to recall earlier messages."
+                } else {
+                    "Wait for the attachments to finish loading to recall earlier messages."
+                })
+            );
+        }
+    }
+
+    /// Text the provider offers is put in beside a picture still loading,
+    /// whether the person adds it to a draft or it fills an empty one.
+    #[test]
+    fn a_picture_still_loading_stays_when_the_provider_offers_text() {
+        let _admission = attachment_draft::test_admission();
+        chat::attachment_assets::with_test_image(|image| {
+            let token = image.reference.as_ref().unwrap().token();
+            for draft in ["", "Draft"] {
+                let mut app = crate::app::tests::context_inspector_test_app(false);
+                let card = live_chat_for_provider(&mut app, Provider::Claude, Some("offered"));
+                let target = chat_runtime(&app, card).target;
+                if !draft.is_empty() {
+                    write(&mut app, card, draft);
+                }
+                let runtime = app.chat_runtime_mut(target).unwrap();
+                let loading = runtime.begin_attachment_insert();
+                let mut snapshot = chat::Snapshot::clone(&runtime.snapshot);
+                snapshot.composer = Some("Suggested".into());
+                show_chat_snapshot_for_test(&mut app, card, snapshot);
+                if !draft.is_empty() {
+                    drop(app.update(Message::ChatUi(Action::AppendProviderDraft(target))));
+                }
+
+                let runtime = app.chat_runtime_mut(target).unwrap();
+                assert!(runtime.composer.text().ends_with("Suggested"));
+                assert!(runtime.finish_attachment_insert(&loading, "", vec![image.clone()]));
+                let text = runtime.composer.text();
+                assert!(text.starts_with(draft), "{text}");
+                assert!(
+                    text.find(&token).unwrap() < text.find("Suggested").unwrap(),
+                    "{text}"
+                );
+                assert_eq!(runtime.attachments, [image.clone()]);
+            }
+        });
+    }
+
     #[test]
     fn menu_and_keyboard_pastes_keep_text_while_both_attachment_workers_are_busy() {
         let _admission = attachment_draft::test_admission();

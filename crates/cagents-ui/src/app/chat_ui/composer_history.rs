@@ -171,9 +171,9 @@ impl Runtime {
 
     /// Moves to the next sent prompt, or restores the unsent draft after the newest.
     ///
-    /// What a device is still being sent, or didn't receive, and words still
-    /// being heard have no place in a sent prompt, and would be lost to the
-    /// draft they were going into.
+    /// What a device is still being sent, or didn't receive, files being chosen
+    /// or loading, and words still being heard have no place in a sent prompt,
+    /// and would be lost to the draft they were going into.
     pub(super) fn recall(&mut self, older: bool) {
         let (can_go_older, can_go_newer) = self.history_navigation();
         let moves = if older { can_go_older } else { can_go_newer };
@@ -214,6 +214,10 @@ impl Runtime {
             .is_some_and(dictation::Pane::is_session)
         {
             Some("Finish dictating, or discard it, to recall earlier messages.")
+        } else if self.choosing_attachments() {
+            Some("Finish or cancel the file chooser to recall earlier messages.")
+        } else if self.attachment_inserts.count() > 0 {
+            Some("Wait for the attachments to finish loading to recall earlier messages.")
         } else {
             None
         }
