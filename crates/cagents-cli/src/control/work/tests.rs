@@ -1315,7 +1315,18 @@ fn work_setup_run_enforces_trust_executes_recipe_and_preserves_worktree_on_failu
         std::fs::read_to_string(linked.join("setup-ran.txt")).unwrap(),
         "ok"
     );
-    assert!(ran.data["stdout"].as_str().unwrap().contains("ran-ok"));
+    assert!(ran.human.starts_with("Completed worktree setup in "));
+
+    // `--json` returns what the commands print; otherwise it goes straight to
+    // the terminal, while they run.
+    let printed = |captured| {
+        let output = run_setup_commands("echo out; echo err >&2; exit 7", &linked, captured);
+        let output = output.unwrap();
+        assert_eq!(output.status.code(), Some(7));
+        (output.stdout, output.stderr)
+    };
+    assert_eq!(printed(true), (b"out\n".to_vec(), b"err\n".to_vec()));
+    assert_eq!(printed(false), (Vec::new(), Vec::new()));
 
     // An agent runs what the user trusted, for a worktree it made itself.
     std::fs::remove_file(linked.join("setup-ran.txt")).unwrap();
@@ -1363,7 +1374,7 @@ fn work_setup_run_enforces_trust_executes_recipe_and_preserves_worktree_on_failu
         Ok(_) => panic!("failing setup command must return error"),
     };
     assert_eq!(failed.kind, "work_setup_failed");
-    assert!(failed.message.contains("boom"));
+    assert!(failed.message.contains("Worktree setup command failed in "));
     assert!(linked.join(".env").exists());
 
     // Untrust revokes recorded trust, is idempotent, and blocks subsequent runs.

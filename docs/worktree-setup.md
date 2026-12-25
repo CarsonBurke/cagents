@@ -61,7 +61,8 @@ cagents work setup prepare .worktrees/my-feature --skip
 - `cagents work setup run <WORKTREE>` requires trust, performs the same copy and
   executes the prepared setup commands inside `<WORKTREE>` with inherited Git
   override variables cleared, keeping the worktree and completed copies intact
-  if a command fails.
+  if a command fails. What the commands print appears as they run; `--json`
+  returns it at the end instead.
 
 If you made a worktree in the app without trusting its setup commands, open a
 terminal in that worktree to run them:
