@@ -107,7 +107,7 @@ const TOKENS: [&str; 7] = [
 /// Whether `typed`, finished or not, may hold a password or a token: any login
 /// but Git's own over SSH, or what may yet become one, what a server can be
 /// told after a `?` or a `#`, and everything around the address, such as an
-/// option of the command.
+/// assignment or an option of the command.
 pub fn may_hold_secret(typed: &str) -> bool {
     const SCHEMES: [&str; 3] = ["https://", "http://", "ssh://"];
     let typed = typed.trim();
@@ -124,7 +124,9 @@ pub fn may_hold_secret(typed: &str) -> bool {
     let after_login = address.strip_prefix("git@");
     address.contains(char::is_whitespace)
         || TOKENS.iter().any(|token| address.contains(token))
-        || after_login.unwrap_or(address).contains(['@', '?', '#'])
+        || after_login
+            .unwrap_or(address)
+            .contains(['@', '?', '#', '='])
         || (after_login.is_none() && address.contains(':'))
 }
 
@@ -391,6 +393,9 @@ mod tests {
             "git clone https:/",
             "https://git",
             "https://github.com/o/r",
+            "https://github.com/o/r.git",
+            "git@github.com:o/r.git",
+            "git clone https://github.com/o/r.git",
             "git clone git@github.com:o/r.git",
             "ssh://git@host/o/r",
         ] {
@@ -406,6 +411,13 @@ mod tests {
             "https://host/o/r#hunter2",
             "ghp_hunter2",
             "https://ghp_hunter2github.com/o/r",
+            "GIT_TOKEN=",
+            "GIT_TOKEN=hunter2",
+            "GIT_TOKEN=ghp_123",
+            "-chttp.extraHeader=",
+            "-chttp.extraHeader=hunter2",
+            "-chttp.extraHeader=AUTHORIZATION:basic",
+            "git clone -chttp.extraHeader=hunter2",
             "git clone -c http.extraHeader=hunter2 owner/repo",
             "git clone -c http.extraHeader=hunter2 https://host/o/r",
             "GIT_TOKEN=hunter2 git clone https://host/o/r",
