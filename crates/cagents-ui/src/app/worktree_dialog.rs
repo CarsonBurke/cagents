@@ -2042,22 +2042,6 @@ mod tests {
         assert!(app.worktree_operations.is_empty());
     }
 
-    fn escape(captured: bool) -> Message {
-        let key = keyboard::Key::Named(keyboard::key::Named::Escape);
-        Message::KeyEvent {
-            event: keyboard::Event::KeyPressed {
-                key: key.clone(),
-                modified_key: key,
-                physical_key: keyboard::key::Physical::Code(keyboard::key::Code::Escape),
-                location: keyboard::Location::Standard,
-                modifiers: keyboard::Modifiers::empty(),
-                text: None,
-                repeat: false,
-            },
-            captured,
-        }
-    }
-
     /// A long Git error scrolls with the fields; Cancel and Create stay in
     /// reach at the scaled minimum window, with the options open too.
     #[test]
@@ -2114,21 +2098,30 @@ mod tests {
     }
 
     /// Escape closes the dialog on the first press although its focused
-    /// field captures the key to blur itself, and stops a running
+    /// field would take the key to blur itself, and stops a running
     /// resolution.
     #[test]
     fn escape_from_a_focused_field_closes_the_dialog() {
+        use super::super::dialog_ui::tests::{key_press, press};
         let Fixture { mut app, .. } = fixture();
         // Under a dialog mounted above the form, the key is not the form's.
         app.settings_ui.reset_confirm = true;
-        let _ = app.update(escape(true));
+        let _ = press(
+            &mut app,
+            widget::Id::new("dialog.reset-settings.cancel"),
+            key_press(keyboard::key::Named::Escape),
+        );
+        assert!(!app.settings_ui.reset_confirm);
         assert!(app.dialogs.worktree.is_some());
-        app.settings_ui.reset_confirm = false;
 
         let _ = app.update(Message::WorktreeBranchChanged("feature/one".into()));
         let _ = app.update(Message::SubmitWorktree);
         let token = dialog(&app).resolving.as_ref().unwrap().token.clone();
-        let _ = app.update(escape(true));
+        let _ = press(
+            &mut app,
+            worktree_dialog_focus_id(),
+            key_press(keyboard::key::Named::Escape),
+        );
         assert!(app.dialogs.worktree.is_none());
         assert!(token.is_cancelled());
     }
