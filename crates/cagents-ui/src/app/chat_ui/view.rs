@@ -205,15 +205,16 @@ pub(super) fn copied_body<'a>(text: impl Into<Cow<'a, str>> + 'a) -> Element<'a,
 
 fn body_text<'a>(text: impl Into<Cow<'a, str>> + 'a) -> widget::SelectableText<'a> {
     widget::selectable_text(text)
-        .size(design::TEXT_BODY)
+        .font(design::interface_font())
+        .size(design::text_body())
         .width(Length::Fill)
 }
 
 fn transcript_body(text: impl Into<String>, target: Target) -> Element<'static, Message> {
     widget::container(selectable_prose::plain(
         text,
-        design::TEXT_TRANSCRIPT,
-        iced::Font::default(),
+        design::text_transcript(),
+        design::chat_font(),
         target,
     ))
     .width(Length::Fill)
@@ -851,13 +852,14 @@ pub(super) const TIMELINE_ROW: f32 = design::LINE_TRANSCRIPT + 2.0 * step::GAP_X
 /// many lines as its length would fill at `width`, set as answers are.
 /// Either way with the room its actions reserve beneath it.
 fn row_estimate(item: &chat::Item, rhythm: Rhythm, footer: f32, width: f32) -> f32 {
+    let transcript_size = design::text_transcript();
     let drawn = match (rhythm, CachedItem::prose(&item.content)) {
-        (Rhythm::Line, _) | (_, None) => TIMELINE_ROW,
+        (Rhythm::Line, _) | (_, None) => design::line_transcript() + 2.0 * step::GAP_XS,
         (_, Some(body)) => {
             // About half an em a character, on average, at the prose size.
-            let per_line = (width / (design::TEXT_TRANSCRIPT / 2.0)).max(20.0);
+            let per_line = (width / (transcript_size / 2.0)).max(20.0);
             let line = iced::widget::text::LineHeight::default()
-                .to_absolute(design::TEXT_TRANSCRIPT.into())
+                .to_absolute(transcript_size.into())
                 .0;
             (body.len() as f32 / per_line).ceil().max(1.0) * line
         }

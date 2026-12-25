@@ -129,6 +129,30 @@ fn release_notes_button<'a>(url: &str) -> Element<'a, Action> {
 }
 
 const MISSING_FONT_WARNING: &str = "Not installed; using system monospace";
+const MISSING_INTERFACE_FONT_WARNING: &str = "Not installed; using system default";
+const MISSING_CHAT_FONT_WARNING: &str = "Not installed; using interface font";
+
+fn installed_all_fonts() -> &'static [String] {
+    static FAMILIES: std::sync::LazyLock<Vec<String>> = std::sync::LazyLock::new(|| {
+        let fonts = cosmic::iced::advanced::graphics::text::font_system()
+            .read()
+            .unwrap_or_else(|error| error.into_inner());
+        let mut names: Vec<_> = fonts
+            .db()
+            .faces()
+            .flat_map(|face| face.families.iter().map(|(name, _)| name.clone()))
+            .filter(|name| !name.trim().is_empty() && name != "Iced-Icons")
+            .collect();
+        names.sort_unstable_by(|a, b| {
+            a.to_ascii_lowercase()
+                .cmp(&b.to_ascii_lowercase())
+                .then_with(|| a.cmp(b))
+        });
+        names.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+        names
+    });
+    FAMILIES.as_slice()
+}
 
 fn installed_monospace_fonts() -> &'static [String] {
     static FAMILIES: std::sync::LazyLock<Vec<String>> = std::sync::LazyLock::new(|| {
@@ -152,7 +176,7 @@ fn installed_monospace_fonts() -> &'static [String] {
     FAMILIES.as_slice()
 }
 
-fn is_installed_monospace(family: &str, installed: &[String]) -> bool {
+fn is_installed_font(family: &str, installed: &[String]) -> bool {
     let family = family.trim();
     family.is_empty()
         || installed
@@ -179,6 +203,71 @@ fn monospace_font_setting_with_families<'a>(
     invalid: &'a HashMap<SettingsField, String>,
     installed: &[String],
 ) -> Setting<'a, Action> {
+    font_setting_with_families(
+        family,
+        unset,
+        "Pick an installed fixed-width font, or type any family name.",
+        MISSING_FONT_WARNING,
+        "font family monospace fixed-pitch installed monospace fonts nerd font",
+        field,
+        invalid,
+        installed,
+        true,
+    )
+}
+
+fn interface_font_setting<'a>(
+    family: &'a str,
+    invalid: &'a HashMap<SettingsField, String>,
+) -> Setting<'a, Action> {
+    font_setting_with_families(
+        family,
+        "System default",
+        "Pick an installed font, or type any family name.",
+        MISSING_INTERFACE_FONT_WARNING,
+        "interface font family ui sans proportional interface_font_family",
+        SettingsField::InterfaceFontFamily,
+        invalid,
+        installed_all_fonts(),
+        false,
+    )
+}
+
+fn chat_font_setting<'a>(
+    family: &'a str,
+    has_interface_override: bool,
+    invalid: &'a HashMap<SettingsField, String>,
+) -> Setting<'a, Action> {
+    let missing = if has_interface_override {
+        MISSING_CHAT_FONT_WARNING
+    } else {
+        MISSING_INTERFACE_FONT_WARNING
+    };
+    font_setting_with_families(
+        family,
+        "Same as the interface",
+        "Pick an installed font, or type any family name.",
+        missing,
+        "chat markdown prose font family reading chat_font_family",
+        SettingsField::ChatFontFamily,
+        invalid,
+        installed_all_fonts(),
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn font_setting_with_families<'a>(
+    family: &'a str,
+    unset: &'static str,
+    detail: &'static str,
+    missing_warning: &'static str,
+    keywords: &'static str,
+    field: SettingsField,
+    invalid: &'a HashMap<SettingsField, String>,
+    installed: &[String],
+    include_installed_in_search: bool,
+) -> Setting<'a, Action> {
     let mut options = Vec::with_capacity(installed.len() + 1);
     options.push(settings_widgets::ComboboxOption::new(unset, ""));
     options.extend(
@@ -187,7 +276,7 @@ fn monospace_font_setting_with_families<'a>(
             .map(|name| settings_widgets::ComboboxOption::new(name.clone(), name.clone())),
     );
     let error = invalid.get(&field).map(String::as_str);
-    let warning = (!is_installed_monospace(family, installed)).then_some(MISSING_FONT_WARNING);
+    let warning = (!is_installed_font(family, installed)).then_some(missing_warning);
     let mut control = settings_widgets::combobox(
         field.label(),
         unset,
@@ -200,13 +289,12 @@ fn monospace_font_setting_with_families<'a>(
     if let Some(error) = error {
         control = control.error(error);
     }
-    let detail = "Pick an installed fixed-width font, or type any family name.";
     let mut setting = setting_field(field.label(), detail, control.into())
         .error(error)
         .warning(warning)
-        .keywords("font family monospace fixed-pitch installed monospace fonts nerd font")
+        .keywords(keywords)
         .keywords(unset);
-    if !installed.is_empty() {
+    if include_installed_in_search && !installed.is_empty() {
         setting = setting.keywords(installed.join(" "));
     }
     setting
@@ -476,6 +564,59 @@ fn editor_font_size_setting<'a>(
     setting_field(label, detail, control)
         .error(invalid.get(&field).map(String::as_str))
         .keywords("editor font size editor_font_size zoom same as the terminal")
+}
+
+/// Chat font size stepper: steps from one pixel above the interface size while
+/// unset, and resets back to following the interface with an empty value.
+fn chat_font_size_setting<'a>(
+    draft: &SettingsDraft,
+    invalid: &'a HashMap<SettingsField, String>,
+) -> Setting<'a, Action> {
+    let field = SettingsField::ChatFontSize;
+    let label = field.label();
+    let interface_size = draft
+        .interface_font_size
+        .parse::<f32>()
+        .unwrap_or(settings::DEFAULT_INTERFACE_FONT_SIZE);
+    let inherited = (interface_size + 1.0).clamp(
+        *settings::CHAT_FONT_SIZE_RANGE.start(),
+        *settings::CHAT_FONT_SIZE_RANGE.end(),
+    );
+    let explicit = !draft.chat_font_size.trim().is_empty();
+    let current = draft
+        .chat_font_size
+        .trim()
+        .parse::<f32>()
+        .unwrap_or(inherited);
+    let detail = if explicit {
+        ""
+    } else {
+        "Follows the interface."
+    };
+    let reset = explicit.then(|| {
+        (
+            format!("Reset {label}"),
+            Action::SettingsChanged {
+                field,
+                value: String::new(),
+            },
+        )
+    });
+    let control = stepper_control(
+        label,
+        field,
+        current,
+        StepBounds {
+            min: *settings::CHAT_FONT_SIZE_RANGE.start(),
+            max: *settings::CHAT_FONT_SIZE_RANGE.end(),
+            step: 1.0,
+        },
+        reset,
+        pixels,
+    );
+    setting_field(label, detail, control)
+        .error(invalid.get(&field).map(String::as_str))
+        .keywords("chat markdown prose font size chat_font_size follows the interface")
 }
 
 fn percent(value: f32) -> String {
@@ -1346,6 +1487,18 @@ vec![settings_group("", "", fields),            settings_group(
             .keywords("general"),
         ],
         SettingsCategory::NativeChat => {
+            let text = settings_group(
+                "Text",
+                "",
+                vec![
+                    chat_font_setting(
+                        &draft.chat_font_family,
+                        !draft.interface_font_family.trim().is_empty(),
+                        invalid,
+                    ),
+                    chat_font_size_setting(draft, invalid),
+                ],
+            );
             let messages = settings_group(
                 "Messages",
                 "",
@@ -1399,7 +1552,7 @@ vec![settings_group("", "", fields),            settings_group(
             let composer_status_bar =
                 settings_group("Under the message box", "", status_bar_toggles)
                     .keywords("composer status bar");
-            [messages, composer_status_bar]
+            [text, messages, composer_status_bar]
                 .into_iter()
                 .chain(dictation_group(draft, &context.dictation))
                 .collect()
@@ -1584,6 +1737,26 @@ vec![settings_group("", "", fields),            settings_group(
                         }),
                     )
                     .keywords("sidebar titles names wrap long two lines one line row height sidebar_titles"),
+                ],
+            ),
+            settings_group(
+                "Text",
+                "",
+                vec![
+                    interface_font_setting(&draft.interface_font_family, invalid),
+                    setting_stepper(
+                        "",
+                        &draft.interface_font_size,
+                        SettingsField::InterfaceFontSize,
+                        Steps {
+                            min: *settings::INTERFACE_FONT_SIZE_RANGE.start(),
+                            max: *settings::INTERFACE_FONT_SIZE_RANGE.end(),
+                            step: 1.0,
+                            default: settings::DEFAULT_INTERFACE_FONT_SIZE,
+                        },
+                        pixels,
+                    )
+                    .keywords("interface font size ui text interface_font_size"),
                 ],
             ),
             settings_group(

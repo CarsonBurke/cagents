@@ -518,7 +518,7 @@ impl Runtime {
 
         let items = &self.snapshot.items;
         let mut common = self.turn_common_hasher(turn, dark);
-        prose::inks(&settings.style).hash(&mut common);
+        prose::appearance(&settings).hash(&mut common);
         let mut leading = Vec::with_capacity(2);
         leading.push(self.find_anchor(&turn.key));
         let mut rows = 0usize;
@@ -1215,7 +1215,7 @@ impl Runtime {
             target: self.target,
             dark,
             syntax_theme: self.syntax_theme,
-            prose_inks: hash_value(&prose::inks(&settings.style)),
+            prose_inks: hash_value(&prose::appearance(&settings)),
             content_width_bits: content_width.to_bits(),
             tool_groups_expanded: self.tool_groups_expanded,
             failure_revision: self.failure_ui.revision,

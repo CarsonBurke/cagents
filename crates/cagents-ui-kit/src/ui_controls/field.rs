@@ -23,6 +23,10 @@ use crate::design::{self, space};
 const LINE_HEIGHT: f32 = 18.0;
 pub const INSET_Y: f32 = (design::DENSE_ROW_HEIGHT - LINE_HEIGHT) / 2.0;
 
+fn inset_y(line_height: f32) -> f32 {
+    ((design::DENSE_ROW_HEIGHT - line_height) / 2.0).max(2.0)
+}
+
 /// A single-line text field.
 ///
 /// Wraps COSMIC's input with editable accessibility semantics while retaining
@@ -31,10 +35,11 @@ pub fn text<'a, Message: Clone + 'static>(
     placeholder: impl Into<Cow<'a, str>>,
     value: impl Into<Cow<'a, str>>,
 ) -> TextInput<'a, Message> {
+    let line = design::line_body();
     TextInput::new(placeholder, value)
-        .size(design::TEXT_BODY)
-        .line_height(iced::widget::text::LineHeight::Absolute(LINE_HEIGHT.into()))
-        .padding([INSET_Y, space::S])
+        .size(design::text_body())
+        .line_height(iced::widget::text::LineHeight::Absolute(line.into()))
+        .padding([inset_y(line), space::S])
         .style(style())
 }
 
@@ -47,8 +52,9 @@ pub fn search<'a, Message: Clone + 'static>(
     placeholder: impl Into<Cow<'a, str>>,
     value: impl Into<Cow<'a, str>>,
 ) -> TextInput<'a, Message> {
+    let line = design::line_body();
     text(placeholder, value)
-        .padding([INSET_Y, design::list::INSET])
+        .padding([inset_y(line), design::list::INSET])
         .leading_icon(super::icon_slot(
             widget::icon(Icon::Search.handle()).size(design::ROW_ICON_SIZE),
         ))
@@ -99,7 +105,7 @@ pub fn checkbox<'a, Message>(state: impl Into<CheckState>) -> Checkbox<'a, Messa
 pub fn toggle<'a, Message>(on: bool) -> widget::Toggler<'a, Message> {
     widget::toggler(on)
         .size(design::STATUS_ICON_SIZE)
-        .text_size(design::TEXT_BODY)
+        .text_size(design::text_body())
         .spacing(space::M)
 }
 
@@ -109,7 +115,7 @@ pub fn toggle<'a, Message>(on: bool) -> widget::Toggler<'a, Message> {
 pub fn compact_toggle<'a, Message>(on: bool) -> widget::Toggler<'a, Message> {
     widget::toggler(on)
         .size(design::ROW_ICON_SIZE)
-        .text_size(design::TEXT_DESCRIPTION)
+        .text_size(design::text_description())
         .spacing(space::S)
 }
 

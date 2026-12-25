@@ -43,8 +43,22 @@ const MAX_TOML_INTEGER: u64 = i64::MAX as u64;
 pub const MAX_TERMINAL_SCROLLBACK_MIB: usize = 1024;
 const MAX_LEGACY_TERMINAL_SCROLLBACK_LINES: usize = 1_000_000;
 pub const MAX_TERMINAL_SCROLL_SIZE: usize = 10;
+/// The longest font family name, in bytes.
+pub const MAX_FONT_FAMILY_BYTES: usize = 128;
 /// The longest terminal font family name, in bytes.
-pub const MAX_TERMINAL_FONT_FAMILY_BYTES: usize = 128;
+pub const MAX_TERMINAL_FONT_FAMILY_BYTES: usize = MAX_FONT_FAMILY_BYTES;
+/// Default interface body font size, in logical pixels.
+pub const DEFAULT_INTERFACE_FONT_SIZE: f32 = 13.0;
+/// Valid range for the interface body font size, in logical pixels.
+pub const INTERFACE_FONT_SIZE_RANGE: std::ops::RangeInclusive<f32> = 10.0..=22.0;
+/// Default chat and Markdown prose font size, in logical pixels.
+pub const DEFAULT_CHAT_FONT_SIZE: f32 = 14.0;
+/// Valid range for the chat and Markdown prose font size, in logical pixels.
+pub const CHAT_FONT_SIZE_RANGE: std::ops::RangeInclusive<f32> = 8.0..=40.0;
+
+fn default_interface_font_size() -> f32 {
+    DEFAULT_INTERFACE_FONT_SIZE
+}
 const LEGACY_SETTINGS_SCHEMA_VERSION: u32 = 1;
 const PREVIOUS_SETTINGS_SCHEMA_VERSION: u32 = 2;
 const LEGACY_SIDEBAR_WIDTH_MIN: f32 = 180.0;
@@ -1170,6 +1184,20 @@ pub struct AppSettings {
     pub editor_font_family: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub editor_font_size: Option<f32>,
+    /// Interface font family for shell labels, sidebars, tabs and controls.
+    /// Empty uses the system default interface font.
+    #[serde(default)]
+    pub interface_font_family: String,
+    /// Interface body font size in logical pixels (`10..=22`).
+    #[serde(default = "default_interface_font_size")]
+    pub interface_font_size: f32,
+    /// Chat and Markdown prose font family. `None` follows `interface_font_family`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chat_font_family: Option<String>,
+    /// Chat and Markdown prose font size in logical pixels (`8..=40`). `None`
+    /// follows `interface_font_size + 1.0`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chat_font_size: Option<f32>,
     #[serde(default = "default_confirm_terminal_close")]
     pub confirm_multiline_paste: bool,
     #[serde(default = "default_browser_search_url")]
@@ -1631,6 +1659,10 @@ impl Default for AppSettings {
             editor_auto_close: default_editor_auto_close(),
             editor_font_family: None,
             editor_font_size: None,
+            interface_font_family: String::new(),
+            interface_font_size: default_interface_font_size(),
+            chat_font_family: None,
+            chat_font_size: None,
             confirm_multiline_paste: true,
             browser_search_url: default_browser_search_url(),
             editor_wrap_lines: false,
@@ -2966,6 +2998,23 @@ impl AppSettings {
             .unwrap_or(&self.terminal_font_family)
     }
 
+    pub fn interface_font_family(&self) -> &str {
+        &self.interface_font_family
+    }
+
+    pub fn chat_font_family(&self) -> &str {
+        self.chat_font_family
+            .as_deref()
+            .unwrap_or(&self.interface_font_family)
+    }
+
+    pub fn chat_font_size(&self) -> f32 {
+        self.chat_font_size.unwrap_or_else(|| {
+            (self.interface_font_size + 1.0)
+                .clamp(*CHAT_FONT_SIZE_RANGE.start(), *CHAT_FONT_SIZE_RANGE.end())
+        })
+    }
+
     /// A modified click explicitly selects a browser; ordinary links use the preference.
     pub fn link_destination(&self, gesture: Option<LinkOpenGesture>) -> LinkOpenDestination {
         match gesture {
@@ -3072,6 +3121,47 @@ impl AppSettings {
         if !self.terminal_font_family.is_empty() && self.terminal_font_family.trim().is_empty() {
             return Err(SettingsError::Invalid(
                 "terminal_font_family must be a family name or empty",
+            ));
+        }
+        if !INTERFACE_FONT_SIZE_RANGE.contains(&self.interface_font_size) {
+            return Err(SettingsError::Invalid(
+                "interface_font_size must be between 10 and 22",
+            ));
+        }
+        if self
+            .chat_font_size
+            .is_some_and(|size| !CHAT_FONT_SIZE_RANGE.contains(&size))
+        {
+            return Err(SettingsError::Invalid(
+                "chat_font_size must be between 8 and 40",
+            ));
+        }
+        if self.interface_font_family.len() > MAX_FONT_FAMILY_BYTES {
+            return Err(SettingsError::Invalid(
+                "interface_font_family must not exceed 128 bytes",
+            ));
+        }
+        if !self.interface_font_family.is_empty() && self.interface_font_family.trim().is_empty() {
+            return Err(SettingsError::Invalid(
+                "interface_font_family must be a family name or empty",
+            ));
+        }
+        if self
+            .chat_font_family
+            .as_ref()
+            .is_some_and(|family| family.len() > MAX_FONT_FAMILY_BYTES)
+        {
+            return Err(SettingsError::Invalid(
+                "chat_font_family must not exceed 128 bytes",
+            ));
+        }
+        if self
+            .chat_font_family
+            .as_ref()
+            .is_some_and(|family| family.trim().is_empty())
+        {
+            return Err(SettingsError::Invalid(
+                "chat_font_family must be a family name or empty",
             ));
         }
         if !(EXPANDED_WIDTH_MIN..=EXPANDED_WIDTH_MAX).contains(&self.sidebar_width) {

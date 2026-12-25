@@ -110,7 +110,7 @@ pub fn combobox<'a, Message: Clone + 'static>(
         options,
         on_select,
         width: Length::Fixed(DEFAULT_WIDTH),
-        text_size: design::TEXT_BODY,
+        text_size: design::text_body(),
         input,
     }
 }

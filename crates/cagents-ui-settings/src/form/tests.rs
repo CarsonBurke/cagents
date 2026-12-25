@@ -459,10 +459,16 @@ fn invalid_inputs_for(field: SettingsField) -> Vec<String> {
         SettingsField::TerminalFontSize => {
             vec!["big".into(), "4".into(), "100".into(), "NaN".into()]
         }
-        SettingsField::EditorFontSize => {
+        SettingsField::EditorFontSize | SettingsField::ChatFontSize => {
             vec!["big".into(), "4".into(), "100".into(), "NaN".into()]
         }
-        SettingsField::TerminalFontFamily | SettingsField::EditorFontFamily => vec![too_long],
+        SettingsField::InterfaceFontSize => {
+            vec!["big".into(), "9".into(), "23".into(), "NaN".into()]
+        }
+        SettingsField::TerminalFontFamily
+        | SettingsField::EditorFontFamily
+        | SettingsField::InterfaceFontFamily
+        | SettingsField::ChatFontFamily => vec![too_long],
         SettingsField::BrowserSearchUrl => {
             vec!["not-a-url".into(), "https://example.com/search".into()]
         }
@@ -585,6 +591,10 @@ fn every_settings_field_refusal_is_plain_language_without_toml_keys() {
         SettingsField::BrowserSearchUrl,
         SettingsField::EditorFontFamily,
         SettingsField::EditorFontSize,
+        SettingsField::InterfaceFontFamily,
+        SettingsField::InterfaceFontSize,
+        SettingsField::ChatFontFamily,
+        SettingsField::ChatFontSize,
         SettingsField::TerminalScrollbackMib,
         SettingsField::ManagedWorktreeDirectory,
         SettingsField::NotifyMergedWorktrees,

@@ -1139,6 +1139,14 @@ impl Cagents {
             self.sync_pane_inspectors();
             tasks.push(self.rebind_source_control());
         }
+        if previous.interface_font_family != self.settings.interface_font_family
+            || previous.interface_font_size != self.settings.interface_font_size
+            || previous.chat_font_family != self.settings.chat_font_family
+            || previous.chat_font_size != self.settings.chat_font_size
+        {
+            design::set_typography(design::TypographyConfig::from_settings(&self.settings));
+            self.card_chrome.clear();
+        }
         if previous.editor_font_family() != self.settings.editor_font_family()
             || previous.editor_font_size() != self.settings.editor_font_size()
         {

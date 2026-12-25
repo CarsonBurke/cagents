@@ -705,6 +705,14 @@ pub struct Cagents {
     status: Option<TransientNotice>,
 }
 
+impl Startup {
+    /// Active shell and chat typography restored from persisted settings, for
+    /// seeding the application renderer before the window opens.
+    pub fn typography(&self) -> design::TypographyConfig {
+        design::TypographyConfig::from_settings(&self.bootstrap.settings)
+    }
+}
+
 impl Cagents {
     fn set_terminal_review_owner(&mut self, owner: Option<CardId>) {
         let identity = owner.and_then(|card| match self.cards.get(&card) {
@@ -1591,6 +1599,7 @@ impl Application for Cagents {
             keeps_stopping,
             settings_problem,
         } = startup.bootstrap;
+        design::set_typography(design::TypographyConfig::from_settings(&settings));
         reconcile_restored_projects(&mut projects, &mut worktrees, &durable.project_order);
         let browser_agents =
             browser_agents::State::beside(session.as_ref().map(|session| session.database_path()));

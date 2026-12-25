@@ -29,12 +29,16 @@
 //! label and its description sit the same distance apart wherever they
 //! appear.
 
-use std::borrow::Cow;
+use std::{
+    borrow::Cow,
+    collections::HashMap,
+    sync::{LazyLock, Mutex, RwLock},
+};
 
 use cosmic::{
     Renderer, Theme,
     iced::{
-        font::{Font, Weight},
+        font::{Family, Font, Weight},
         widget::text::LineHeight,
     },
     widget::text::Text,
@@ -87,23 +91,205 @@ pub const READABLE_MEASURE: f32 = 720.0;
 
 type ShellText<'a> = Text<'a, Theme, Renderer>;
 
+/// Active user typography overrides for interface chrome and chat/Markdown
+/// prose, applied live whenever settings change.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TypographyConfig {
+    /// Custom interface font family, or `None` to follow the desktop toolkit.
+    pub interface_font: Option<Font>,
+    /// Interface body font size in logical pixels (default [`TEXT_BODY`]).
+    pub interface_size: f32,
+    /// Custom chat/Markdown prose font family, or `None` to follow
+    /// `interface_font`.
+    pub chat_font: Option<Font>,
+    /// Chat/Markdown prose font size in logical pixels (default
+    /// [`TEXT_TRANSCRIPT`]).
+    pub chat_size: f32,
+}
+
+impl TypographyConfig {
+    pub const DEFAULT: Self = Self {
+        interface_font: None,
+        interface_size: TEXT_BODY,
+        chat_font: None,
+        chat_size: TEXT_TRANSCRIPT,
+    };
+
+    /// Builds a [`TypographyConfig`] from persisted [`crate::settings::AppSettings`].
+    pub fn from_settings(settings: &crate::settings::AppSettings) -> Self {
+        let interface_font = optional_named_font(settings.interface_font_family(), Font::default());
+        let chat_font = optional_named_font(settings.chat_font_family(), Font::default());
+        Self {
+            interface_font,
+            interface_size: settings.interface_font_size,
+            chat_font,
+            chat_size: settings.chat_font_size(),
+        }
+    }
+}
+
+impl Default for TypographyConfig {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+static ACTIVE_TYPOGRAPHY: RwLock<TypographyConfig> = RwLock::new(TypographyConfig::DEFAULT);
+
+/// Updates the active shell and chat typography used by [`body`], [`heading`],
+/// [`caption`], [`transcript`], and [`markdown_settings`].
+pub fn set_typography(config: TypographyConfig) {
+    let mut guard = ACTIVE_TYPOGRAPHY
+        .write()
+        .unwrap_or_else(|error| error.into_inner());
+    *guard = config;
+}
+
+/// Returns the current active typography configuration.
+pub fn typography() -> TypographyConfig {
+    *ACTIVE_TYPOGRAPHY
+        .read()
+        .unwrap_or_else(|error| error.into_inner())
+}
+
+/// Resolves a user-configured font family name into a [`Font`], interning each
+/// distinct name once for the process lifetime so repeated frames do not leak.
+/// Returns `fallback` when `family` is empty or the intern table is full.
+pub fn named_font(family: &str, fallback: Font) -> Font {
+    optional_named_font(family, fallback).unwrap_or(fallback)
+}
+
+fn optional_named_font(family: &str, base: Font) -> Option<Font> {
+    const MAX_INTERNED_FAMILIES: usize = 256;
+    let trimmed = family.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    static FAMILIES: LazyLock<Mutex<HashMap<String, &'static str>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
+    let mut guard = FAMILIES.lock().unwrap_or_else(|error| error.into_inner());
+    let interned = if let Some(&existing) = guard.get(trimmed) {
+        existing
+    } else if guard.len() >= MAX_INTERNED_FAMILIES {
+        return None;
+    } else {
+        let leaked: &'static str = Box::leak(trimmed.to_owned().into_boxed_str());
+        guard.insert(trimmed.to_owned(), leaked);
+        leaked
+    };
+    Some(Font {
+        family: Family::Name(interned),
+        ..base
+    })
+}
+
+/// The active interface font family (custom override or COSMIC default).
+pub fn interface_font() -> Font {
+    typography()
+        .interface_font
+        .unwrap_or_else(cosmic::font::default)
+}
+
+/// The active chat and Markdown prose font family (custom override, interface
+/// override, or COSMIC default).
+pub fn chat_font() -> Font {
+    typography().chat_font.unwrap_or_else(interface_font)
+}
+
+/// Active interface body font size in logical pixels.
+pub fn text_body() -> f32 {
+    typography().interface_size
+}
+
+/// Active interface body line height in logical pixels.
+pub fn line_body() -> f32 {
+    (text_body() * 1.385).round()
+}
+
+/// Active interface heading font size in logical pixels.
+pub fn text_heading() -> f32 {
+    text_body()
+}
+
+/// Active interface description font size in logical pixels.
+pub fn text_description() -> f32 {
+    (text_body() - 1.0).max(9.0)
+}
+
+/// Active interface description line height in logical pixels.
+pub fn line_description() -> f32 {
+    (text_description() * 1.333).round()
+}
+
+/// Active interface caption font size in logical pixels.
+pub fn text_caption() -> f32 {
+    (text_body() - 2.0).max(8.0)
+}
+
+/// Active interface caption line height in logical pixels.
+pub fn line_caption() -> f32 {
+    (text_caption() * 1.545).round()
+}
+
+/// Active option description font size in logical pixels.
+pub fn text_option_description() -> f32 {
+    (text_body() - 1.5).max(8.5)
+}
+
+/// Active option description line height in logical pixels.
+pub fn line_option_description() -> f32 {
+    (text_option_description() * 1.304).round()
+}
+
+/// Active section title font size in logical pixels.
+pub fn text_title() -> f32 {
+    text_body() + 3.0
+}
+
+/// Active section title line height in logical pixels.
+pub fn line_title() -> f32 {
+    (text_title() * 1.375).round()
+}
+
+/// Active page display title font size in logical pixels.
+pub fn text_display() -> f32 {
+    text_body() + 7.0
+}
+
+/// Active page display title line height in logical pixels.
+pub fn line_display() -> f32 {
+    (text_display() * 1.3).round()
+}
+
+/// Active chat transcript font size in logical pixels.
+pub fn text_transcript() -> f32 {
+    typography().chat_size
+}
+
+/// Active chat transcript line height in logical pixels.
+pub fn line_transcript() -> f32 {
+    text_transcript() + 6.0
+}
+
 fn weighted(weight: Weight) -> Font {
     Font {
         weight,
-        ..cosmic::font::default()
+        ..interface_font()
     }
 }
 
 pub fn body<'a>(text: impl Into<Cow<'a, str>> + 'a) -> ShellText<'a> {
     cosmic::widget::text::body(text)
-        .size(TEXT_BODY)
-        .line_height(LineHeight::Absolute(LINE_BODY.into()))
+        .font(interface_font())
+        .size(text_body())
+        .line_height(LineHeight::Absolute(line_body().into()))
 }
 
 pub fn caption<'a>(text: impl Into<Cow<'a, str>> + 'a) -> ShellText<'a> {
     cosmic::widget::text::caption(text)
-        .size(TEXT_CAPTION)
-        .line_height(LineHeight::Absolute(LINE_CAPTION.into()))
+        .font(interface_font())
+        .size(text_caption())
+        .line_height(LineHeight::Absolute(line_caption().into()))
         .class(cosmic::theme::Text::Custom(muted_text))
 }
 
@@ -111,14 +297,15 @@ pub fn caption<'a>(text: impl Into<Cow<'a, str>> + 'a) -> ShellText<'a> {
 /// clear it before it is drawn. An estimate from the usual interface fonts,
 /// whose lower case averages 0.5 to 0.6 em.
 pub fn caption_width_bound(text: &str) -> f32 {
-    (text.chars().count() as f32 * TEXT_CAPTION * 0.65).ceil()
+    (text.chars().count() as f32 * text_caption() * 0.65).ceil()
 }
 
 /// A line of a conversation's transcript: a row's words or its state.
 pub fn transcript<'a>(text: impl Into<Cow<'a, str>> + 'a) -> ShellText<'a> {
-    body(text)
-        .size(TEXT_TRANSCRIPT)
-        .line_height(LineHeight::Absolute(LINE_TRANSCRIPT.into()))
+    cosmic::widget::text::body(text)
+        .font(chat_font())
+        .size(text_transcript())
+        .line_height(LineHeight::Absolute(line_transcript().into()))
 }
 
 /// A name in a transcript row, such as the agent it started: emphasised by
@@ -129,12 +316,15 @@ pub fn transcript_name<'a>(text: impl Into<Cow<'a, str>> + 'a) -> ShellText<'a> 
 
 /// The face of [`transcript_name`], for a widget that cannot be built from it.
 pub fn transcript_name_font() -> Font {
-    weighted(Weight::Semibold)
+    Font {
+        weight: Weight::Semibold,
+        ..chat_font()
+    }
 }
 
 /// Body text at medium weight: a pane's heading, a row's name, a button's label.
 pub fn heading<'a>(text: impl Into<Cow<'a, str>> + 'a) -> ShellText<'a> {
-    body(text).size(TEXT_HEADING).font(heading_font())
+    body(text).size(text_heading()).font(heading_font())
 }
 
 /// The face of [`heading`], for a widget that cannot be built from it.
@@ -146,8 +336,8 @@ pub fn heading_font() -> Font {
 /// names the rows beneath it without outweighing them.
 pub fn section_heading<'a>(text: impl Into<Cow<'a, str>> + 'a) -> ShellText<'a> {
     cosmic::widget::text::body(text)
-        .size(TEXT_DESCRIPTION)
-        .line_height(LineHeight::Absolute(LINE_DESCRIPTION.into()))
+        .size(text_description())
+        .line_height(LineHeight::Absolute(line_description().into()))
         .font(section_heading_font())
         .class(cosmic::theme::Text::Custom(muted_text))
 }
@@ -166,8 +356,9 @@ pub const LINE_OPTION_DESCRIPTION: f32 = 15.0;
 /// WCAG AA contrast.
 pub fn option_description<'a>(text: impl Into<Cow<'a, str>> + 'a) -> ShellText<'a> {
     cosmic::widget::text::body(text)
-        .size(11.5)
-        .line_height(LineHeight::Absolute(LINE_OPTION_DESCRIPTION.into()))
+        .font(interface_font())
+        .size(text_option_description())
+        .line_height(LineHeight::Absolute(line_option_description().into()))
         .class(cosmic::theme::Text::Custom(super::secondary_text))
 }
 
@@ -176,8 +367,8 @@ pub fn option_description<'a>(text: impl Into<Cow<'a, str>> + 'a) -> ShellText<'
 /// so it groups controls cleanly without competing with option titles.
 pub fn popover_section_label<'a>(text: impl Into<Cow<'a, str>> + 'a) -> ShellText<'a> {
     cosmic::widget::text::body(text)
-        .size(11.5)
-        .line_height(LineHeight::Absolute(LINE_OPTION_DESCRIPTION.into()))
+        .size(text_option_description())
+        .line_height(LineHeight::Absolute(line_option_description().into()))
         .font(heading_font())
         .class(cosmic::theme::Text::Custom(super::secondary_text))
 }
@@ -185,8 +376,8 @@ pub fn popover_section_label<'a>(text: impl Into<Cow<'a, str>> + 'a) -> ShellTex
 /// The name of a dialog, a form or a section of a page.
 pub fn title<'a>(text: impl Into<Cow<'a, str>> + 'a) -> ShellText<'a> {
     cosmic::widget::text::body(text)
-        .size(TEXT_TITLE)
-        .line_height(LineHeight::Absolute(LINE_TITLE.into()))
+        .size(text_title())
+        .line_height(LineHeight::Absolute(line_title().into()))
         .font(title_font())
 }
 
@@ -211,8 +402,9 @@ pub const LINE_DESCRIPTION: f32 = 16.0;
 /// boundaries and fills the width it is given.
 pub fn description<'a>(text: impl Into<Cow<'a, str>> + 'a) -> ShellText<'a> {
     cosmic::widget::text::body(text)
-        .size(TEXT_DESCRIPTION)
-        .line_height(LineHeight::Absolute(LINE_DESCRIPTION.into()))
+        .font(interface_font())
+        .size(text_description())
+        .line_height(LineHeight::Absolute(line_description().into()))
         .wrapping(cosmic::iced::widget::text::Wrapping::WordOrGlyph)
         .width(cosmic::iced::Length::Fill)
         .class(cosmic::theme::Text::Custom(muted_text))
@@ -247,8 +439,8 @@ pub mod rhythm {
 /// The name of a whole page or an otherwise empty pane.
 pub fn display<'a>(text: impl Into<Cow<'a, str>> + 'a) -> ShellText<'a> {
     cosmic::widget::text::body(text)
-        .size(TEXT_DISPLAY)
-        .line_height(LineHeight::Absolute(LINE_DISPLAY.into()))
+        .size(text_display())
+        .line_height(LineHeight::Absolute(line_display().into()))
         .font(weighted(Weight::Bold))
 }
 
@@ -287,12 +479,22 @@ pub fn inline_code_inline_padding(size: f32) -> f32 {
 
 /// Markdown shares the shell's semantic palette and a compact heading scale.
 pub fn markdown_settings(theme: &Theme, size: f32) -> cosmic::widget::markdown::Settings {
+    markdown_settings_with_font(theme, size, chat_font())
+}
+
+/// Markdown settings using an explicit prose [`Font`] family and base `size`.
+pub fn markdown_settings_with_font(
+    theme: &Theme,
+    size: f32,
+    font: Font,
+) -> cosmic::widget::markdown::Settings {
     use cosmic::{iced, widget::markdown};
     let mut style = markdown::Style::from(if theme.theme_type.is_dark() {
         iced::Theme::Dark
     } else {
         iced::Theme::Light
     });
+    style.font = font;
     style.link_color = accent_color(theme);
     // Code reads in the color of the sentence it is part of; the chip is
     // what sets it apart. Full-strength ink made it brighter than the
@@ -313,5 +515,52 @@ pub fn markdown_settings(theme: &Theme, size: f32) -> cosmic::widget::markdown::
         code_size: size.into(),
         spacing: space::S.into(),
         ..markdown::Settings::with_text_size(size, style)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn named_font_interns_repeated_family_names_and_falls_back_when_empty() {
+        let fallback = Font::MONOSPACE;
+        assert_eq!(named_font("", fallback), fallback);
+        assert_eq!(named_font("   ", fallback), fallback);
+
+        let first = named_font("Inter", fallback);
+        let second = named_font(" Inter ", fallback);
+        assert_eq!(first, second);
+        let (Family::Name(a), Family::Name(b)) = (first.family, second.family) else {
+            panic!("expected Family::Name");
+        };
+        assert!(std::ptr::eq(a, b));
+    }
+
+    #[test]
+    fn typography_config_updates_sizes_and_markdown_font() {
+        let original = typography();
+        let custom_ui = named_font("Inter", Font::default());
+        let custom_chat = named_font("Source Serif 4", Font::default());
+        set_typography(TypographyConfig {
+            interface_font: Some(custom_ui),
+            interface_size: 16.0,
+            chat_font: Some(custom_chat),
+            chat_size: 18.0,
+        });
+        assert_eq!(interface_font(), custom_ui);
+        assert_eq!(text_body(), 16.0);
+        assert_eq!(text_description(), 15.0);
+        assert_eq!(text_caption(), 14.0);
+        assert_eq!(chat_font(), custom_chat);
+        assert_eq!(text_transcript(), 18.0);
+        assert_eq!(line_transcript(), 24.0);
+
+        let settings = markdown_settings(&cosmic::theme::active(), text_transcript());
+        assert_eq!(settings.style.font, custom_chat);
+        assert_eq!(settings.text_size, cosmic::iced::Pixels(18.0));
+        assert_eq!(settings.h1_size, cosmic::iced::Pixels(22.0));
+
+        set_typography(original);
     }
 }

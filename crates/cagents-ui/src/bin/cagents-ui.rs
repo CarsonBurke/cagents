@@ -921,6 +921,7 @@ fn run(options: Options<'_>, first_frame_probe: bool) -> Result<(), Box<dyn std:
         ))
     })();
     let (_application_lease, activation, restored, termination, opening) = startup?;
+    cagents_ui_kit::design::set_typography(restored.typography());
     let restored = std::cell::RefCell::new(Some(restored));
     let shown = std::cell::RefCell::new(opening.clone());
     let activation = Some(activation);
@@ -938,8 +939,8 @@ fn run(options: Options<'_>, first_frame_probe: bool) -> Result<(), Box<dyn std:
     };
     let settings = iced::Settings {
         id: Some(app_id.to_owned()),
-        default_font: cosmic::font::default(),
-        default_text_size: iced::Pixels(14.0),
+        default_font: cagents_ui_kit::design::interface_font(),
+        default_text_size: iced::Pixels(cagents_ui_kit::design::text_body()),
         antialiasing: true,
         is_daemon: false,
         request_resize_events: false,
