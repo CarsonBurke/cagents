@@ -129,13 +129,6 @@ pub(super) fn save_workspace_transaction(
                 focused,
                 timestamp,
             ])?;
-        if let Some(changes) = state.carried {
-            CarriedMark {
-                generation,
-                changes,
-            }
-            .write(transaction, &workspace_id)?;
-        }
         Ok(generation)
     };
     // Cards need a parent row on their first save. Existing workspaces can
@@ -582,6 +575,14 @@ pub(super) fn save_workspace_transaction(
     } else {
         base.workspace
     };
+    // Also where nothing changed: what was carried may have come and gone.
+    if let Some(changes) = state.carried {
+        CarriedMark {
+            generation,
+            changes,
+        }
+        .write(transaction, &workspace_id)?;
+    }
     Ok(WorkspaceCommit {
         generation,
         card_generations,

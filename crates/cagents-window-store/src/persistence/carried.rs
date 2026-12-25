@@ -998,6 +998,10 @@ mod tests {
             let card = CardId::new();
             let focus = PathBuf::from(format!("/{card}"));
             self.saved.active_worktree = Some(focus);
+            self.save_as_it_was(changes);
+        }
+
+        fn save_as_it_was(&mut self, changes: Option<u64>) {
             self.saved.carried = changes;
             self.saved.generation = self
                 .store
@@ -1143,6 +1147,22 @@ mod tests {
         let (_carried, mut state) = window.open();
         assert_eq!(draft(&mut state, saved), text("newer", false));
         assert_eq!(draft(&mut state, typed_last), text("only here", true));
+    }
+
+    #[test]
+    fn a_save_that_changes_nothing_else_still_has_what_was_carried() {
+        let mut window = Window::new();
+        let card = CardId::new();
+        window.save(Some(0));
+        let (carried, _) = window.open();
+        carried.keep(CarriedKey::Card(card), "draft", &"sent since");
+        let changes = carried.changes();
+        drop(carried);
+        window.save_as_it_was(Some(changes));
+        window.save(None);
+        let (_carried, mut state) = window.open();
+        assert!(state.was_saved(CarriedKey::Card(card), "draft"));
+        assert_eq!(draft(&mut state, card), text("sent since", true));
     }
 
     #[test]
