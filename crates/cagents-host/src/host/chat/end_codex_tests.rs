@@ -412,6 +412,27 @@ fn a_codex_ended_for_chat_records_its_terminal_environment_over_the_windows_key(
     let refusal = end_codex(&host, refused_id, false).unwrap_err();
     assert_eq!(refusal.message, SHELL);
     assert!(!refused_handle.is_completed());
+    let refused_recipe = LaunchRecipe {
+        program: "codex".into(),
+        arguments: vec!["resume".into(), thread.clone()],
+        working_directory: path.parent().unwrap().join("project"),
+        environment: BTreeMap::from([(
+            "HOME".into(),
+            path.parent()
+                .unwrap()
+                .join("home")
+                .to_string_lossy()
+                .into_owned(),
+        )]),
+        unset_environment: Default::default(),
+    };
+    assert!(
+        host.lock()
+            .unwrap()
+            .terminal_conversation_origin(Provider::Codex, &thread, &refused_recipe)
+            .is_none(),
+        "a refused end_codex must record no terminal conversation origin"
+    );
     home.export("");
 
     // A Codex sharing the daemon's key ends cleanly and records that exact

@@ -681,15 +681,7 @@ fn start_successor(
         None
     };
     super::super::agent_execution::continuation::changes_account(host, source);
-    let started = start(
-        host,
-        client,
-        replacement,
-        None,
-        false,
-        None,
-        execution_environment,
-    );
+    let started = start_for_account_recovery(host, client, replacement, execution_environment);
     super::super::agent_execution::continuation::changed_account(host, source);
     started?;
     let handle = host

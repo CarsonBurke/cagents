@@ -2408,20 +2408,55 @@ impl TerminalConversationOrigins {
     }
 }
 
+fn canonicalize_with_missing_suffix(path: &std::path::Path) -> PathBuf {
+    let mut existing = path;
+    let mut suffix = Vec::new();
+    while !existing.exists() {
+        let Some(name) = existing.file_name() else {
+            return path.to_path_buf();
+        };
+        suffix.push(name);
+        let Some(parent) = existing.parent() else {
+            return path.to_path_buf();
+        };
+        existing = parent;
+    }
+    let mut resolved = std::fs::canonicalize(existing).unwrap_or_else(|_| existing.to_path_buf());
+    for part in suffix.into_iter().rev() {
+        resolved.push(part);
+    }
+    resolved
+}
+
 fn terminal_conversation_root(
     provider: crate::agent::Provider,
     recipe: &crate::model::LaunchRecipe,
 ) -> Option<PathBuf> {
-    let root = provider.session_root(recipe).or_else(|| {
-        if recipe.environment.contains_key("HOME") || recipe.unset_environment.contains("HOME") {
-            return None;
+    let mut with_ambient = recipe.clone();
+    let ambient: &[&str] = match provider {
+        crate::agent::Provider::Codex => &["HOME", "CODEX_HOME"],
+        crate::agent::Provider::Claude => &["HOME", "CLAUDE_CONFIG_DIR"],
+        crate::agent::Provider::Omp => &[
+            "HOME",
+            "PI_CONFIG_DIR",
+            "PI_CODING_AGENT_DIR",
+            "OMP_PROFILE",
+            "PI_PROFILE",
+            "XDG_DATA_HOME",
+        ],
+        crate::agent::Provider::Muse => &["HOME", "XDG_DATA_HOME"],
+        crate::agent::Provider::Antigravity => &["HOME"],
+    };
+    for &name in ambient {
+        if !with_ambient.environment.contains_key(name)
+            && !with_ambient.unset_environment.contains(name)
+            && let Ok(value) = std::env::var(name)
+        {
+            with_ambient.environment.insert(name.into(), value);
         }
-        let home = std::env::var("HOME").ok()?;
-        let mut with_home = recipe.clone();
-        with_home.environment.insert("HOME".into(), home);
-        provider.session_root(&with_home)
-    })?;
-    Some(std::fs::canonicalize(&root).unwrap_or(root))
+    }
+    let root = provider.session_root(&with_ambient)?;
+    Some(canonicalize_with_missing_suffix(&root))
 }
 
 fn terminal_conversation_key(
