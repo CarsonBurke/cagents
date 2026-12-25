@@ -728,12 +728,14 @@ impl Cagents {
         }
         // Navigation does not cancel Git. Only this exact completion
         // releases the worktree, then the index is read afresh.
+        let reloaded_in_panel = bound.is_some() || !secondary.is_empty();
         if let Some(bound) = bound {
             refreshes.push(self.reload_source_control(&bound));
         }
-        for key in secondary {
-            refreshes.push(self.reload_secondary_source_control(&key));
+        for secondary_key in secondary {
+            refreshes.push(self.reload_secondary_source_control(&secondary_key));
         }
+        refreshes.push(self.refresh_git_after_mutation(&key, kind, reloaded_in_panel));
         ControlFlow::Continue(Task::batch(refreshes))
     }
 
@@ -2138,5 +2140,212 @@ mod tests {
         drop(app.update_refresh(refresh_ui::Action::SourceReload(due)));
         let entry = &app.inspector_sources.entries[&key];
         assert!(entry.generation > req && entry.cancel.is_some());
+    }
+
+    #[tokio::test]
+    async fn switched_away_mutation_refreshes_mutated_worktree_sidebar_status() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let root_a = base.join("repo");
+        std::fs::create_dir_all(&root_a).unwrap();
+        let git = |cwd: &Path, args: &[&str]| {
+            let output = std::process::Command::new("git")
+                .current_dir(cwd)
+                .env_remove("GIT_DIR")
+                .env_remove("GIT_WORK_TREE")
+                .env_remove("GIT_COMMON_DIR")
+                .env_remove("GIT_INDEX_FILE")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .args([
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example.invalid",
+                ])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        git(&root_a, &["init", "-q", "-b", "main"]);
+        let file = root_a.join("example.txt");
+        std::fs::write(&file, "committed\n").unwrap();
+        git(&root_a, &["add", "example.txt"]);
+        git(&root_a, &["commit", "-qm", "Initial commit"]);
+        let root_b = base.join("wt-b");
+        git(
+            &root_a,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "other",
+                root_b.to_str().unwrap(),
+            ],
+        );
+        // Dirty worktree A so its sidebar row starts out dirty.
+        std::fs::write(&file, "edited\n").unwrap();
+
+        let service = RepositoryService::system("git");
+        let cancel = CancellationToken::default();
+        let repository = service.discover(&root_a, &cancel).unwrap();
+        let worktrees: Vec<(WorktreeRecord, Option<StatusSnapshot>)> = service
+            .list_worktrees(&repository.common_dir, &cancel)
+            .unwrap()
+            .into_iter()
+            .map(|record| {
+                let status = service
+                    .status_with_untracked(&record.path, false, &cancel)
+                    .unwrap();
+                (record, Some(status))
+            })
+            .collect();
+        let (record_a, status_a) = worktrees
+            .iter()
+            .find(|(record, _)| record.path == root_a)
+            .cloned()
+            .expect("worktree A");
+        let (record_b, status_b) = worktrees
+            .iter()
+            .find(|(record, _)| record.path == root_b)
+            .cloned()
+            .expect("worktree B");
+        assert!(status_a.as_ref().unwrap().dirty.is_dirty());
+        assert!(!status_b.as_ref().unwrap().dirty.is_dirty());
+
+        let project_id = ProjectId::new();
+        let generation = 1;
+        let key_a = ActiveWorktreeKey {
+            project_id,
+            worktree_id: record_a.id,
+            canonical_path: record_a.path.clone(),
+        };
+        let key_b = ActiveWorktreeKey {
+            project_id,
+            worktree_id: record_b.id,
+            canonical_path: record_b.path.clone(),
+        };
+
+        let mut app = super::super::tests::context_inspector_test_app(false);
+        app.repository_load
+            .generations
+            .insert(project_id, generation);
+        app.sidebar_model = SidebarModel::ready(
+            sidebar::SidebarMode::Expanded,
+            vec![sidebar::SidebarProject::new(
+                project_id,
+                repository.id,
+                "Checkout".into(),
+                repository.common_dir.clone(),
+                vec![
+                    SidebarWorktree::from_repository(&record_a, status_a.as_ref()),
+                    SidebarWorktree::from_repository(&record_b, status_b.as_ref()),
+                ],
+                Vec::new(),
+            )],
+        )
+        .with_source_control(Some(SourceControlModel::loading(key_a.clone())));
+        let loaded = LoadedRepository {
+            project: ProjectState {
+                id: project_id,
+                generation,
+                name: "Checkout".into(),
+                repository: repository.common_dir.clone(),
+                kind: ProjectKind::Git,
+                existence: Existence::Open,
+            },
+            name_from_checkout: false,
+            repository: Some(repository),
+            primary: None,
+            worktrees,
+            canonical_paths: HashMap::new(),
+            github: GitHubAvailability::NotAssociated,
+            review_binding: None,
+            head_repositories: HashMap::new(),
+        };
+        app.observe_git_repository(&loaded, generation);
+        let Message::GitUi(initial_read) = task_message(app.start_git_reads()).await else {
+            panic!("expected initial git read");
+        };
+        drop(app.update_git(initial_read));
+        assert_eq!(app.start_git_reads().units(), 0);
+        assert!(
+            app.sidebar_model
+                .project(project_id)
+                .unwrap()
+                .worktrees
+                .iter()
+                .find(|row| row.id == key_a.worktree_id)
+                .unwrap()
+                .dirty
+                .as_ref()
+                .unwrap()
+                .is_dirty(),
+            "worktree A starts dirty in the sidebar"
+        );
+
+        // Start a commit in worktree A, finish the commit on disk, then switch
+        // away to worktree B (with no secondary inspector on A) before
+        // `source_control_mutated` settles.
+        let operation = app
+            .begin_mutation(&key_a, MutationKind::Commit, None)
+            .unwrap();
+        git(&root_a, &["add", "example.txt"]);
+        git(&root_a, &["commit", "-qm", "Commit worktree A"]);
+        app.sidebar_model.source_control = Some(SourceControlModel::loading(key_b.clone()));
+        assert!(app.inspector_sources.entries.is_empty());
+        assert!(!app.source_control_is_bound(&key_a));
+
+        let ControlFlow::Continue(task) =
+            app.source_control_mutated(key_a.clone(), operation, None, true)
+        else {
+            panic!("mutation settlement should continue");
+        };
+        let Message::GitUi(action) = task_message(task).await else {
+            panic!("switched-away mutation must schedule a sidebar git refresh");
+        };
+        assert!(matches!(
+            action,
+            git_ui::Action::Read {
+                project,
+                generation: read_gen,
+                ..
+            } if project == project_id && read_gen == generation
+        ));
+        drop(app.update_git(action));
+
+        let row_a = app
+            .sidebar_model
+            .project(project_id)
+            .unwrap()
+            .worktrees
+            .iter()
+            .find(|row| row.id == key_a.worktree_id)
+            .unwrap();
+        assert!(
+            !row_a.dirty.as_ref().unwrap().is_dirty(),
+            "worktree A's sidebar row must clear its dirty status after the off-screen commit"
+        );
+        assert!(app.source_control_is_bound(&key_b));
+
+        // Dropping a stash does not alter checkout status or refs, so it must
+        // not trigger a redundant sidebar git read when switched away.
+        app.sidebar_model.source_control = Some(SourceControlModel::loading(key_a.clone()));
+        let drop_op = app
+            .begin_mutation(&key_a, MutationKind::DropStash, None)
+            .unwrap();
+        app.sidebar_model.source_control = Some(SourceControlModel::loading(key_b.clone()));
+        let ControlFlow::Continue(drop_task) =
+            app.source_control_mutated(key_a, drop_op, None, false)
+        else {
+            panic!("drop stash settlement should continue");
+        };
+        assert_eq!(drop_task.units(), 0);
     }
 }
