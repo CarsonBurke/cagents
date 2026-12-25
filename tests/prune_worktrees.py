@@ -328,6 +328,77 @@ class PruneWorktreesTest(unittest.TestCase):
         self.assertEqual({path: applied[path] for path in expected}, expected)
         self.assertEqual([path for path in expected if not Path(path).exists()], [str(sparse)])
 
+    def commit(self, path: Path, name: str) -> str:
+        (path / name).write_text(f"{name}\n")
+        git(path, "add", name)
+        git(path, "commit", "-m", name)
+        return git(path, "rev-parse", "HEAD").stdout.strip()
+
+    def test_a_commit_only_the_reflog_reaches_keeps_a_worktree(self) -> None:
+        reset = self.merged_worktree("reset")
+        lost_to_reset = self.commit(reset, "dropped.txt")
+        git(reset, "reset", "--hard", "HEAD~1")
+        left = self.merged_worktree("left")
+        git(left, "checkout", "--detach")
+        lost_when_left = self.commit(left, "aside.txt")
+        git(left, "checkout", "feat/left")
+        damaged = self.merged_worktree("damaged")
+        log = Path(git(damaged, "rev-parse", "--absolute-git-dir").stdout.strip()) / "logs" / "HEAD"
+        log.write_text("damaged\n")
+        # Something else holds this one,
+        held = self.merged_worktree("held")
+        self.commit(held, "elsewhere.txt")
+        git(held, "branch", "elsewhere")
+        git(held, "reset", "--hard", "HEAD~1")
+        # and the changes of this one, whose commit a rebase replaced, landed.
+        rebased = self.add_worktree("rebased", "-b", "feat/rebased", "origin/main")
+        before = self.commit(rebased, "rebased.txt")
+        self.commit(self.repo, "meanwhile.txt")
+        git(rebased, "rebase", "main")
+        self.assertNotEqual(git(rebased, "rev-parse", "HEAD").stdout.strip(), before)
+        git(self.repo, "merge", "--no-ff", "-m", "merge rebased", "feat/rebased")
+        git(self.repo, "push", "origin", "main")
+
+        merged = ("remove", "merged into origin/main")
+        expected = {
+            str(reset): ("keep", f"a commit only its reflog reaches ({lost_to_reset[:12]})"),
+            str(left): ("keep", f"a commit only its reflog reaches ({lost_when_left[:12]})"),
+            str(damaged): ("keep", "reflog unreadable"),
+            str(held): merged,
+            str(rebased): merged,
+        }
+        planned = self.decisions("--min-age-seconds", "0")
+        self.assertEqual({path: planned[path] for path in expected}, expected)
+        applied = self.decisions("--min-age-seconds", "0", "--apply")
+        self.assertEqual({path: applied[path] for path in expected}, expected)
+        self.assertEqual([path for path in expected if Path(path).exists()], [str(reset), str(left), str(damaged)])
+        self.assertIn(lost_to_reset, git(reset, "reflog", "--format=%H").stdout)
+
+        # A branch for it is all it takes.
+        git(reset, "branch", "saved", lost_to_reset)
+        self.assertEqual(self.decisions("--min-age-seconds", "0")[str(reset)], merged)
+
+    def test_apply_refuses_if_a_commit_is_dropped_after_planning(self) -> None:
+        mod = self.script()
+        path = self.merged_worktree("late")
+        worktrees, branches = mod.plan_prune(
+            repo=self.repo,
+            base_ref="origin/main",
+            cwd=self.repo,
+            keep_paths=set(),
+            keep_branches=set(),
+            include_gone=False,
+            min_age_seconds=0,
+            process_cwds=set(),
+        )
+        self.assertEqual([item.path for item in worktrees if item.action == "remove"], [str(path)])
+        dropped = self.commit(path, "dropped.txt")
+        git(path, "reset", "--hard", "HEAD~1")
+        refused = mod.apply_prune(self.repo, worktrees, branches, base_ref="origin/main")
+        reason = f"changed after planning: a commit only its reflog reaches ({dropped[:12]})"
+        self.assertEqual(refused, [f"kept worktree {path}: {reason}"])
+        self.assertTrue(path.exists())
+
     def test_a_path_that_is_no_utf8_is_reported_as_it_is(self) -> None:
         path = self.merged_worktree("caf\udce9")
         report = subprocess.run(

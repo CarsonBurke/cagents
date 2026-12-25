@@ -29,6 +29,9 @@ A linked worktree is eligible for removal only when ALL of the following hold:
   change the list of those;
 - it has nothing else its status leaves out: a repository inside such a folder,
   files marked assume-unchanged or skip-worktree, or refs under refs/worktree/;
+- no commit it moved away from, by a reset, an amend, a rebase or leaving a
+  detached HEAD, is on no branch, tag or other ref, unless its changes are
+  already present in --base. Git drops the worktree's reflog with it;
 - it is not a fresh branch with no commits of its own (or a detached checkout
   at the base ref tip), unless --include-fresh is passed; and
 - its HEAD is already an ancestor of --base (default: origin/main, falling
@@ -140,6 +143,7 @@ def run_git(
     *args: str,
     check: bool = False,
     extra_env: dict[str, str] | None = None,
+    stdin: str = "",
 ) -> subprocess.CompletedProcess[str]:
     env = os.environ.copy()
     env["LC_ALL"] = "C"
@@ -150,7 +154,7 @@ def run_git(
         capture_output=True,
         text=True,
         errors="surrogateescape",
-        stdin=subprocess.DEVNULL,
+        input=stdin,
         env=env,
         # Ctrl-C reaches this script alone, not a removal that Git is halfway through.
         start_new_session=True,
@@ -308,7 +312,9 @@ def shown_names(names: list[str]) -> str:
     return f"{shown} and {len(names) - SHOWN_NAMES} more" if len(names) > SHOWN_NAMES else shown
 
 
-def lost_with_worktree(path: Path, disposable: frozenset[str]) -> str | None:
+def lost_with_worktree(
+    repo: Path, path: Path, disposable: frozenset[str], base_ref: str | None
+) -> str | None:
     """Say what removing `path` would lose that its status leaves out, or None when that is nothing."""
     # A directory by itself here is one an ignore pattern names, so a tool
     # may have filled it. `ls-files --directory` would also list build/ where
@@ -351,6 +357,49 @@ def lost_with_worktree(path: Path, disposable: frozenset[str]) -> str | None:
         return "refs unreadable"
     if refs.stdout:
         return f"refs of its own ({shown_names(refs.stdout.splitlines())})"
+    return lost_with_reflog(repo, path, base_ref)
+
+
+def lost_with_reflog(repo: Path, path: Path, base_ref: str | None) -> str | None:
+    """Say which commit `path` was on that nothing holds once its reflog is gone, or None when all are held.
+
+    A branch's own reflog holds nothing: it goes with the branch, which may be
+    deleted in the same run.
+    """
+    unreadable = "reflog unreadable"
+    git_dir = worktree_git_dir(path)
+    if git_dir is None:
+        return unreadable
+    try:
+        # Only where each entry moved to: the commit before the oldest entry
+        # may have been collected since that entry's predecessors expired.
+        moves = [line.split(b" ", 2)[1] for line in (git_dir / "logs" / "HEAD").read_bytes().splitlines()]
+        with suppress(FileNotFoundError):
+            moves.append((git_dir / "ORIG_HEAD").read_bytes().split()[0])
+    except (OSError, IndexError):
+        return unreadable
+    if not all(re.fullmatch(rb"[0-9a-f]{40}|[0-9a-f]{64}", commit) for commit in moves):
+        return unreadable
+    # Newest first, without the null ID of a branch that had no commit yet.
+    commits = [commit.decode() for commit in dict.fromkeys(reversed(moves)) if commit.strip(b"0")]
+    # A replacement would answer for a commit that isn't the same.
+    unheld = run_git(
+        repo,
+        "rev-list",
+        "--stdin",
+        "--not",
+        "--all",
+        extra_env={"GIT_NO_REPLACE_OBJECTS": "1"},
+        stdin="".join(f"{commit}\n" for commit in commits),
+    )
+    if unheld.returncode != 0:
+        return unreadable
+    unheld_commits = set(unheld.stdout.split())
+    for commit in commits:
+        if commit in unheld_commits and (
+            base_ref is None or not is_squash_or_cherry_merged(repo, commit, base_ref)
+        ):
+            return f"a commit only its reflog reaches ({commit[:12]})"
     return None
 
 
@@ -682,7 +731,7 @@ def plan_prune(
             continue
 
         # Git removes all of this with a worktree, without a word.
-        lost = lost_with_worktree(record.path, disposable)
+        lost = lost_with_worktree(repo, record.path, disposable, base_ref)
         if lost is not None:
             worktree_decisions.append(WorktreeDecision(str(record.path), record.branch, "keep", lost, record.head))
             if record.branch:
@@ -752,7 +801,9 @@ class PartlyRemoved(RuntimeError):
     """Git gave up on a worktree's files after some were gone, and has dropped its record of it."""
 
 
-def remove_worktree(repo: Path, item: WorktreeDecision, disposable: frozenset[str]) -> None:
+def remove_worktree(
+    repo: Path, item: WorktreeDecision, disposable: frozenset[str], base_ref: str | None
+) -> None:
     # Re-check active processes, HEAD SHA, and unsaved files immediately
     # before removing each worktree so concurrent commits or processes
     # entering during earlier removals are never raced or lost.
@@ -768,7 +819,7 @@ def remove_worktree(repo: Path, item: WorktreeDecision, disposable: frozenset[st
         raise RuntimeError("HEAD moved after planning")
     if has_in_progress_git_op(path) or not is_clean_worktree(path):
         raise RuntimeError("worktree became dirty before removal")
-    lost = lost_with_worktree(path, disposable)
+    lost = lost_with_worktree(repo, path, disposable, base_ref)
     if lost is not None:
         raise RuntimeError(f"changed after planning: {lost}")
     try:
@@ -834,7 +885,7 @@ def apply_prune(
             worktrees[index] = replace(item, action="keep", reason=not_reached)
             continue
         try:
-            remove_worktree(repo, item, disposable)
+            remove_worktree(repo, item, disposable, base_ref)
         except PartlyRemoved as error:
             worktrees[index] = replace(item, action="partly removed", reason=str(error))
             refused.append(f"partly removed worktree {item.path}, which Git no longer lists; "
