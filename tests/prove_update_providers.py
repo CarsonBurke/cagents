@@ -515,10 +515,11 @@ class OhMyPiTests(LinesConversation, PrivateRoot):
         return ended
 
     def hold(self, text):
-        """A prompt whose first command runs. Until then the turn would read
-        at once what is sent into it, and hold nothing back."""
+        """Returns once the prompt's first command runs. Before that, the turn
+        may still read a steering message at once and hold nothing back."""
+        since = len(self.client.frames)
         ended = self.prompt(text)
-        self.client.wait(lambda frame: frame["type"] == "tool_execution_start")
+        self.client.wait(lambda frame: frame["type"] == "tool_execution_start", since)
         return ended
 
     def stop(self):
