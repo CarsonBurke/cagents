@@ -549,13 +549,21 @@ pub(super) fn command_answers_save_refusal(message: &Message) -> bool {
 
 /// Whether a message is the person going to another pane. A save holds that
 /// off too briefly to notice, but a change to many files may not.
-pub(super) fn moves_focus(message: &Message) -> bool {
+///
+/// The editor writing them reports presses in itself too, as `focused`.
+pub(super) fn moves_focus(message: &Message, focused: Option<CardId>) -> bool {
     matches!(
         message,
         Message::FocusCard(_)
             | Message::ShowBeside { .. }
             | Message::PaneWidgetFocused(_)
             | Message::FocusAdjacent(_)
+    ) || matches!(
+        message,
+        Message::Viewport {
+            event: WorkspaceViewportEvent::PointerFocused { card, .. },
+            ..
+        } if Some(*card) != focused
     )
 }
 

@@ -398,6 +398,38 @@ async fn while_files_are_written_this_one_cant_be_discarded_and_may_be_undone() 
 }
 
 #[tokio::test]
+async fn undoing_while_this_file_is_saved_waits_for_its_save() {
+    if isolated_test(
+        "repository_widget::refactor::tests::undoing_while_this_file_is_saved_waits_for_its_save",
+    ) {
+        return;
+    }
+    let (directory, card, mut runtime) = opened(&[("main.rs", OPEN), ("uses.rs", USES)]).await;
+    let root = directory.path();
+    let renamed = OPEN.replace("foo", "bar");
+    confirmed(card, &mut runtime, everywhere(root), rename(), Vec::new()).await;
+    let task = runtime.update(RepositoryAction::Undo { card });
+    drop(finish(&mut runtime, task).await);
+    let task = runtime.request_save(card, false);
+    drop(finish(&mut runtime, task).await);
+    drop(runtime.update(RepositoryAction::Redo { card }));
+    assert_eq!(runtime.editor_text(), Some(renamed.clone()));
+    let saving = runtime.request_save(card, false);
+    assert!(runtime.is_saving());
+
+    // Going on would put the other files back and leave this one renamed.
+    drop(runtime.undo_workspace_edit(card, Vec::new()));
+    assert!(done(&runtime).1.unwrap().contains("still being saved"));
+    drop(finish(&mut runtime, saving).await);
+    assert_eq!(read(root, "main.rs"), renamed);
+
+    let undo = runtime.undo_workspace_edit(card, Vec::new());
+    drop(finish(&mut runtime, undo).await);
+    assert_eq!(read(root, "main.rs"), OPEN);
+    assert_eq!(read(root, "uses.rs"), USES);
+}
+
+#[tokio::test]
 async fn a_save_in_another_pane_follows_the_files_being_written() {
     if isolated_test(
         "repository_widget::refactor::tests::a_save_in_another_pane_follows_the_files_being_written",

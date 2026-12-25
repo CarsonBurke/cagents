@@ -221,7 +221,8 @@ impl Cagents {
         if self.focused_repository_is_saving() && workspace_navigation_blocked_during_save(&message)
         {
             if command_answers_save_refusal(&message)
-                || (self.focused_repository_writes_files() && moves_focus(&message))
+                || (self.focused_repository_writes_files()
+                    && moves_focus(&message, self.workspace.focused()))
             {
                 self.report_command_awaits_save();
             }

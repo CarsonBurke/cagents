@@ -331,12 +331,25 @@ fn a_shortcut_is_held_to_the_gates_of_the_message_it_stands_for() {
         panic!("the editor pane");
     };
     runtime.write_files_for_test(directory.path());
-    drop(app.update(Message::PaneWidgetFocused(second)));
-    assert_eq!(app.workspace.focused(), Some(first));
-    assert_eq!(
-        app.status.as_ref().map(|notice| notice.message.as_str()),
-        Some("Wait for the files to be changed, then try again.")
-    );
+    let generation = app.workspace_view_generation;
+    let pressed = |card| Message::Viewport {
+        generation,
+        event: WorkspaceViewportEvent::PointerFocused {
+            card,
+            primary: true,
+        },
+    };
+    drop(app.update(pressed(first)));
+    assert!(app.status.is_none(), "a press in the editor goes nowhere");
+    for message in [Message::PaneWidgetFocused(second), pressed(second)] {
+        app.status = None;
+        drop(app.update(message));
+        assert_eq!(app.workspace.focused(), Some(first));
+        assert_eq!(
+            app.status.as_ref().map(|notice| notice.message.as_str()),
+            Some("Wait for the files to be changed, then try again.")
+        );
+    }
 
     // A command is not itself refused while an update is prepared, but the
     // focus move it stands for is.

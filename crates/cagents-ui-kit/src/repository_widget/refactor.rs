@@ -789,14 +789,16 @@ impl RepositoryRuntime {
         };
         self.refactors.said = None;
         let save = !self.is_dirty();
+        let saving = self.is_saving();
         let stepped_back = change
             .own
             .as_ref()
             .is_some_and(|own| self.holds(&own.change, &own.change.before));
         if let Some(own) = &mut change.own {
             // Read now: the file may have been saved, or edited back, since.
-            // One the reader has undone by hand is saved if the change was.
-            own.save = save || (stepped_back && own.save);
+            // One the reader has undone by hand, or whose save is still on its
+            // way, is saved if the change was.
+            own.save = save || (own.save && (stepped_back || saving));
         }
         self.write_refactor(card, change, true, unsaved)
             .unwrap_or_else(|refused| {
@@ -852,7 +854,11 @@ impl RepositoryRuntime {
             let Some(file) = file else {
                 return refused(
                     change,
-                    "This file can't be saved right now. Save it, then try again.",
+                    if self.is_saving() {
+                        "This file is still being saved. Try again in a moment."
+                    } else {
+                        "This file can't be saved right now. Save it, then try again."
+                    },
                 );
             };
             Some(file)
