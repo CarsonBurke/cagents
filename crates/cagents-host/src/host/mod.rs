@@ -2696,6 +2696,8 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
             .unwrap_or_else(|p| p.into_inner())
             .request_shutdown();
     }
+    let _supervised = supervised
+        .or_else(|| supervision.and_then(|supervision| supervise(supervision, &listener)));
     // One that ends before this couldn't start, though it answered clients.
     // Whoever sees that the start is finished can rely on this being said.
     host.services().supervisor().started();
@@ -2706,7 +2708,23 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
         kept::recover_from_broken_current(&host, broken_current);
     }
     taking_up::again::start(&host);
+    // It goes by what the supervisor's line says from its first look on, and
+    // must be set with the initial board before clients waiting on startup are
+    // admitted. The background loop starts right after `open()` so its first
+    // step never races `!taking_up().is_open()`.
+    let network = match network::prepare(&host) {
+        Ok(network) => network,
+        Err(error) => {
+            tracing::warn!(%error, "this computer won't go on to new versions by itself");
+            None
+        }
+    };
     host.lifecycle().taking_up().open();
+    if let Some(network) = network
+        && let Err(error) = network.start(&host)
+    {
+        tracing::warn!(%error, "this computer won't go on to new versions by itself");
+    }
 
     let mut runtime_error = None;
     let mut ordinary_exit_drain: Option<crate::daemon::child_reaper::ExitDrain> = None;
@@ -2750,12 +2768,6 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
     }
     #[cfg(target_os = "linux")]
     acknowledge_standby(standby.take());
-    let _supervised = supervised
-        .or_else(|| supervision.and_then(|supervision| supervise(supervision, &listener)));
-    // It goes by what the supervisor's line says from its first look on.
-    if let Err(error) = network::start(&host) {
-        tracing::warn!(%error, "this computer won't go on to new versions by itself");
-    }
     // The settlement thread authenticates the serving socket. Start it only
     // when synchronous startup work is done and the accept loop can answer.
     #[cfg(not(target_os = "macos"))]
