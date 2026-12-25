@@ -8183,6 +8183,150 @@ fn add_fixture_project(app: &mut Cagents) {
         ));
 }
 
+/// Closes the tab of `card`, whose message is on its way out, and checks that
+/// the chat is still there without it.
+fn close_tab_of_sending_chat(app: &mut Cagents, card: CardId) {
+    app.sidebar_state.clear_agent_activity(card);
+    drop(app.update(Message::CloseCard(card)));
+    assert!(app.put_away.holds(card), "only the tab closes");
+    assert!(
+        app.card_state(card)
+            .is_some_and(|state| state.existence.is_open())
+    );
+}
+
+/// Closing a chat's tab while its message is on its way out leaves the message
+/// to go, whatever it waits for.
+#[test]
+fn a_message_on_its_way_out_goes_though_its_tab_is_closed() {
+    // A first message, while the daemon chooses its account and then while
+    // what it starts with is looked at.
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    open_session(&mut app, directory.path());
+    let backup = app.account_ui.add_managed_fixture(Provider::Codex, 105);
+    let card = draft_chat(&mut app);
+    let target = chat_runtime(&app, card).target;
+    write(&mut app, card, "First message");
+    drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Send))));
+    let receipt = Arc::clone(&app.chat_ui.capacity_routes[&target].receipt);
+    close_tab_of_sending_chat(&mut app, card);
+    drop(app.update(Message::ChatUi(Action::CapacityRouted(
+        target,
+        receipt,
+        route_draft_reply(&backup),
+    ))));
+    assert!(app.chat_ui.draft_checkpoints.contains_key(&card));
+
+    // The next message of a chat whose account is out.
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    open_session(&mut app, directory.path());
+    let backup = app.account_ui.add_managed_fixture(Provider::Codex, 105);
+    let card = live_automatic_codex_chat(&mut app, "Next message");
+    let (target, receipt) = start_stale_codex_routing(&mut app, card, &backup);
+    close_tab_of_sending_chat(&mut app, card);
+    finish_codex_backup_probe(&mut app, &backup);
+    drop(app.update(Message::ChatUi(Action::RoutingUsageReady(target, receipt))));
+    assert!(app.chat_account_move_pending(card));
+
+    // One that waits for its attachment.
+    let _admission = attachment_draft::test_admission();
+    let (mut app, card, target) = live_app(Some("thread"));
+    let handle = chat_runtime(&app, card).handle().unwrap().clone();
+    publish(&mut app, target, &handle, |snapshot| {
+        snapshot.capabilities.attachments = true;
+    });
+    write(&mut app, card, "Read this");
+    let insert = app
+        .chat_runtime_mut(target)
+        .unwrap()
+        .begin_attachment_insert();
+    drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Send))));
+    assert!(chat_runtime(&app, card).commands.is_idle());
+    close_tab_of_sending_chat(&mut app, card);
+    drop(app.update(Message::ChatUi(Action::AttachmentsPrepared(
+        insert,
+        Ok(vec![Attachment::file("/workspace/notes.txt")]),
+    ))));
+    let runtime = chat_runtime(&app, card);
+    assert!(!runtime.commands.is_idle(), "the message went");
+    assert!(runtime.composer.text().trim().is_empty());
+}
+
+/// A message that couldn't go after its tab was closed is kept, and the chat's
+/// row says so, since nothing else would.
+#[test]
+fn a_message_that_could_not_go_out_of_sight_is_marked_on_its_row() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let directory = tempfile::tempdir().unwrap();
+    open_session(&mut app, directory.path());
+    let backup = app.account_ui.add_managed_fixture(Provider::Codex, 105);
+    let card = live_automatic_codex_chat(&mut app, "Keep this message");
+    let (target, receipt) = start_stale_codex_routing(&mut app, card, &backup);
+    close_tab_of_sending_chat(&mut app, card);
+    assert!(!app.window_facts().contains_key(&card));
+
+    // The chat went on by itself meanwhile, so the message is for a turn that
+    // is no longer the next.
+    let runtime = chat_runtime_mut(&mut app, card);
+    Arc::make_mut(&mut runtime.snapshot).turn_generation += 1;
+    finish_codex_backup_probe(&mut app, &backup);
+    drop(app.update(Message::ChatUi(Action::RoutingUsageReady(target, receipt))));
+    assert!(!app.chat_start_pending(card));
+    assert_eq!(
+        chat_runtime(&app, card).composer.text().trim(),
+        "Keep this message"
+    );
+    let facts = app.window_facts();
+    let fact = facts.get(&card).expect("its row says so");
+    assert_eq!(fact.words, "couldn’t send");
+    assert!(
+        fact.detail
+            .as_deref()
+            .is_some_and(|detail| detail.contains("The chat changed while checking usage"))
+    );
+}
+
+/// The window stays open for a message on its way out. The question it asks
+/// doesn't keep that message from going, and closing goes on once it can't.
+#[test]
+fn closing_the_window_waits_for_a_message_on_its_way_out() {
+    for goes in [true, false] {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let directory = tempfile::tempdir().unwrap();
+        open_session(&mut app, directory.path());
+        let backup = app.account_ui.add_managed_fixture(Provider::Codex, 105);
+        let card = live_automatic_codex_chat(&mut app, "Next message");
+        assert_eq!(app.window_close_transient_blocker(), None);
+        let (target, receipt) = start_stale_codex_routing(&mut app, card, &backup);
+        let window = cosmic::iced::window::Id::unique();
+        app.core.set_main_window_id(Some(window));
+        drop(app.update(Message::WindowCloseRequested(window)));
+        assert!(app.window_exit.exit.is_none());
+        assert_eq!(app.dialogs.transient_work_close, Some(window));
+        assert_eq!(
+            app.window_close_transient_blocker(),
+            Some("Wait for your message to be sent first.")
+        );
+
+        if goes {
+            finish_codex_backup_probe(&mut app, &backup);
+            drop(app.update(Message::ChatUi(Action::RoutingUsageReady(target, receipt))));
+            assert!(app.chat_account_move_pending(card));
+        } else {
+            drop(app.update(Message::ChatUi(Action::RoutingUsageTimedOut(
+                target, receipt,
+            ))));
+            assert_eq!(
+                chat_runtime(&app, card).composer.text().trim(),
+                "Next message"
+            );
+            assert_eq!(app.window_close_transient_blocker(), None);
+        }
+    }
+}
+
 /// Refused / unavailable daemon routes never launch on an exhausted account,
 /// an account chosen for the project during routing refuses the other one,
 /// and relinking an account's home during permission verification is rejected.

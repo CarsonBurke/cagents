@@ -411,6 +411,15 @@ impl Pending {
         unsent
     }
 
+    /// What the composer says of the attachments that kept a message sent
+    /// with them from going.
+    pub(super) fn kept_send_caption(&self) -> Option<String> {
+        self.unsent
+            .as_ref()
+            .filter(|unsent| unsent.send.is_some())
+            .map(Unsent::caption)
+    }
+
     /// Adds `sources` to what wasn't sent, for `reason`.
     fn keep_unsent(&mut self, sources: Vec<Source>, reason: String, send: Option<PromptMode>) {
         if sources.is_empty() {
@@ -1340,6 +1349,7 @@ impl Runtime {
                     sentence(error.to_string()),
                     send,
                 );
+                let _ = self.present();
                 return;
             }
             self.cleanup_attachment_input(cleanup);
@@ -1411,6 +1421,7 @@ impl Runtime {
             return false;
         }
         admission.cancel_send();
+        let _ = self.present();
         self.renew_standing(composer_note::Standing::SendAgain, note);
         true
     }
@@ -1749,6 +1760,7 @@ impl Cagents {
                 sentence(error.to_string()),
                 send,
             );
+            let _ = runtime.present();
         }
         let ready = runtime.settle_attachment_insert(
             receipt,

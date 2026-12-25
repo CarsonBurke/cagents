@@ -227,9 +227,19 @@ impl Runtime {
             .map(|(note, _)| note.as_str())
     }
 
-    /// Whether the draft as it stands was sent and turned away.
-    pub(super) fn send_was_declined(&self) -> bool {
-        self.composer_notes.declined && self.attempt_note().is_some()
+    /// Why the draft as it stands was turned away when it was sent, or is to
+    /// be sent again.
+    pub(super) fn declined_send_note(&self) -> Option<&str> {
+        let declined = self.composer_notes.declined && self.attempt_note().is_some();
+        let again = || {
+            self.composer_notes
+                .standing
+                .iter()
+                .any(|(state, _)| matches!(state, Standing::SendAgain) && self.still(state))
+        };
+        (declined || again())
+            .then(|| self.composer_note())
+            .flatten()
     }
 
     /// Says why something just tried at the composer didn't happen. It

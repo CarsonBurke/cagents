@@ -4402,7 +4402,8 @@ pub(super) struct Runtime {
     /// when Send is pressed: a draft from before a stop is not a message that
     /// came after it.
     send_refused: bool,
-    /// Whether a Send waits for the usage of other accounts to be read.
+    /// Whether a Send waits for an account to go to: for the usage of others
+    /// to be read, or for the daemon to choose one.
     send_waits: bool,
     /// Whether a look at messages waiting for usage is already scheduled:
     /// see [`Self::followups_wait_for_usage`].

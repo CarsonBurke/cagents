@@ -410,6 +410,7 @@ impl Cagents {
                 )
                 .note(undone)
             });
+            runtime.composer_notes.declined = submits;
         } else if submits && runtime.disconnected && runtime.connect == saved_view::Connect::Failed
         {
             // The card that says it didn't connect says this too.
@@ -419,6 +420,7 @@ impl Cagents {
             } else {
                 Refusal::new("This chat isn't connected", "Try again once it is.").note(undone)
             });
+            runtime.composer_notes.declined = submits;
         }
     }
 }
