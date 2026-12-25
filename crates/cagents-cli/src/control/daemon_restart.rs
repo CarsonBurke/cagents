@@ -88,9 +88,9 @@ fn review(target: Option<&cagents::daemon::RestartTarget>) -> Review {
 fn describe(review: &Review) -> String {
     match (review.daemon.is_some(), review.sessions) {
         (false, _) => "The background service isn't running; a restart only starts it".into(),
-        (true, None) => "The background service didn't say what it runs. Restarting it closes every chat and terminal and stops their agents. You can resume a chat afterwards if its agent saved it. Files and drafts are kept".into(),
+        (true, None) => "The background service didn't say what it runs. Restarting it closes every chat and terminal and stops their agents. Work an agent got from another agent, an automation, your phone or a cagents command usually goes on by itself afterwards; if it shouldn't, stop that agent then. You can resume a chat afterwards if its agent saved it. Files and drafts are kept".into(),
         (true, Some(sessions)) => format!(
-            "Restarting closes {} and stops their agents{}. You can resume a chat afterwards if its agent saved it. Files and drafts are kept",
+            "Restarting closes {} and stops their agents{}. Work an agent got from another agent, an automation, your phone or a cagents command usually goes on by itself afterwards; if it shouldn't, stop that agent then. You can resume a chat afterwards if its agent saved it. Files and drafts are kept",
             cagents::control::chats_and_terminals(sessions),
             match review.background_subagents.unwrap_or_default() {
                 0 => String::new(),
@@ -169,7 +169,7 @@ mod tests {
         review.background_subagents = Some(2);
         assert_eq!(
             describe(&review),
-            "Restarting closes 4 chats and terminals and stops their agents, with 2 background subagents at work. You can resume a chat afterwards if its agent saved it. Files and drafts are kept"
+            "Restarting closes 4 chats and terminals and stops their agents, with 2 background subagents at work. Work an agent got from another agent, an automation, your phone or a cagents command usually goes on by itself afterwards; if it shouldn't, stop that agent then. You can resume a chat afterwards if its agent saved it. Files and drafts are kept"
         );
     }
 

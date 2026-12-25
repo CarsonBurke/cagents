@@ -1873,11 +1873,13 @@ The daemon is cagents' background service, which keeps your chats and terminals
 running. If it stops replying, a banner shows since when; the banner goes when it
 replies again.
 
-**Restart background service** asks first. Its chats and terminals close, and what
-their agents are doing stops, with any subagents and commands. You can resume a
-chat afterwards if its agent saved it. Files and drafts are kept. cagents never
-restarts it by itself because it doesn't reply. From a terminal, use
-`cagents daemon restart`.
+**Restart background service** asks first. Its chats and terminals close, and
+what their agents are doing stops, with any subagents and commands. Work an
+agent got from another agent, an automation, your phone or a cagents command
+usually goes on by itself afterwards; if it shouldn't, stop that agent then. You
+can resume a chat afterwards if its agent saved it. Files and drafts are kept.
+cagents never restarts it by itself because it doesn't reply. From a terminal,
+use `cagents daemon restart`.
 
 ### Alerts while windows are closed
 
