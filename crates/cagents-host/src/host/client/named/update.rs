@@ -45,9 +45,6 @@ pub(super) fn status(
     let UpdateStatus(question) = payload::<UpdateStatus>(frame)?;
     admit_person_or_full(host, client_id)?;
     let board = host.services().update_board();
-    let until = Instant::now() + question.hold();
-    let status = abandonment::while_connected(stream, |cancel| {
-        board.wait(question.known.as_ref(), cancel, until)
-    });
+    let status = abandonment::while_connected(stream, |cancel| board.answer(&question, cancel));
     reply::<UpdateStatus>(frame, proof, UpdateStatusReply(status), Vec::new())
 }

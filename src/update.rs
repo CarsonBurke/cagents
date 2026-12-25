@@ -143,6 +143,11 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 const REPOSITORY: &str = "CarsonBurke/cagents";
+
+/// Where the notes of a released version are.
+pub fn release_notes(version: &str) -> String {
+    format!("https://github.com/{REPOSITORY}/releases/tag/v{version}")
+}
 const METADATA_LIMIT: u64 = 4 * 1024 * 1024;
 const SMALL_ASSET_LIMIT: u64 = 1024 * 1024;
 /// Names the failed job whose report someone has put away.

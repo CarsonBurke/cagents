@@ -3466,6 +3466,7 @@ mod tests {
             331,
             &UpdateStatus(Question {
                 known: Some(known.clone()),
+                told: None,
                 hold_seconds: 120,
             }),
             &UpdateStatusReply(Status {

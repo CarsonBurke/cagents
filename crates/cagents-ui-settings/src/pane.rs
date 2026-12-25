@@ -62,6 +62,8 @@ pub enum Action {
     ReviewUpdate,
     CheckForUpdates,
     OpenUpdateLog,
+    /// Go on to this version.
+    UpdateTo(String),
     #[cfg(target_os = "linux")]
     ImportBrowserLogins,
     CancelDictationDownload,
@@ -114,6 +116,19 @@ pub struct UpdateSummary {
     /// Why this window would refuse to apply `available` right now.
     pub apply_blocker: Option<Cow<'static, str>>,
     pub detail: String,
+    /// What the background service says, which takes the place of all this.
+    pub face: Option<UpdateFace>,
+}
+
+/// An update that the background service carries out by itself.
+pub struct UpdateFace {
+    pub stands: String,
+    /// The version to go on to.
+    pub offer: Option<String>,
+    /// The address of its release notes.
+    pub notes: Option<String>,
+    /// The linked computers there is something to say about, a line each.
+    pub computers: Vec<String>,
 }
 
 const CONTENT_MAX_WIDTH: f32 = 640.0;
@@ -838,10 +853,16 @@ fn settings_category_controls<'a>(
             } else {
                 version().to_owned()
             };
-            let status = design::body(updates.status.clone())
+            let stands = match &updates.face {
+                Some(face) => &face.stands,
+                None => &updates.status,
+            };
+            let failed = updates.failed && updates.face.is_none();
+            let noticed = updates.noticed && updates.face.is_none();
+            let status = design::body(stands.clone())
                 .wrapping(iced::widget::text::Wrapping::Word)
                 .width(Length::Fill);
-            let status: Element<'a, Action> = if updates.failed {
+            let status: Element<'a, Action> = if failed {
                 status
                     .class(cosmic::theme::Text::Custom(design::destructive_text))
                     .into()
@@ -852,14 +873,28 @@ fn settings_category_controls<'a>(
             // for updates, unless a notice says it.
             let said = interaction::said(
                 widget::Id::new("settings.updates.status"),
-                (!updates.noticed).then(|| updates.status.clone()),
+                (!noticed).then(|| stands.clone()),
             );
             let mut update_row: Vec<Element<'a, Action>> = vec![
                 widget::row::with_children(vec![status, said])
                     .width(Length::Fill)
                     .into(),
             ];
-            if let Some((url, _)) = &updates.installer {
+            let installer = updates
+                .installer
+                .as_ref()
+                .filter(|_| updates.face.is_none());
+            if let Some(face) = &updates.face {
+                update_row.extend(face.notes.as_deref().map(release_notes_button));
+                if let Some(version) = &face.offer {
+                    update_row.push(
+                        ui_controls::button::primary(format!("Update to {version}"))
+                            .id(widget::Id::new("settings.updates.update"))
+                            .on_press(Action::UpdateTo(version.clone()))
+                            .into(),
+                    );
+                }
+            } else if let Some((url, _)) = installer {
                 update_row.push(release_notes_button(url));
                 update_row.push(
                     ui_controls::button::primary("Copy installer command")
@@ -921,9 +956,10 @@ fn settings_category_controls<'a>(
             }
             fields.push(setting_field(
                 "Updates",
-                match &updates.apply_blocker {
-                    Some(reason) => format!("{} {reason}", updates.detail),
-                    None => updates.detail.clone(),
+                match (&updates.face, &updates.apply_blocker) {
+                    (Some(face), _) => face.computers.join("\n"),
+                    (None, Some(reason)) => format!("{} {reason}", updates.detail),
+                    (None, None) => updates.detail.clone(),
                 },
                 {
                     let row = widget::row::with_children(update_row)
@@ -933,7 +969,7 @@ fn settings_category_controls<'a>(
                     // The command is shown, across the whole field,
                     // as well as copied: the person sees what they
                     // will run.
-                    match &updates.installer {
+                    match installer {
                         Some((_, command)) => widget::column::with_children(vec![
                             row.into(),
                             design::body(command.clone())
@@ -3429,6 +3465,7 @@ mod keyboard_table_tests {
                 installer: None,
                 apply_blocker: None,
                 detail: String::new(),
+                face: None,
             },
             browser_frames: None,
             testing_notification: false,

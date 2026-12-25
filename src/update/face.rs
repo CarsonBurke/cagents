@@ -32,6 +32,10 @@ pub struct Question {
     /// something else to say, so that nobody has to ask over and over.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub known: Option<Status>,
+    /// The version whose news the person has seen: that it runs, or that it
+    /// didn't work. It isn't news any more, in any window.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub told: Option<String>,
     /// How long it may wait, at most [`Question::HOLD`].
     pub hold_seconds: u64,
 }
@@ -57,6 +61,9 @@ pub struct Here {
     /// The version it goes to, from the press until that has proven itself.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub updating: Option<String>,
+    /// The version it came from, until somebody was told that it was updated.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub updated: Option<String>,
     /// The version the person can go back to.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub back: Option<String>,
@@ -141,28 +148,56 @@ impl Status {
         })
     }
 
+    /// Whether anything is known of updates. A service that wasn't installed
+    /// knows nothing, and one that has nothing to do says "Up to date" only
+    /// where somebody looks for it.
+    pub fn speaks(&self) -> bool {
+        let Here {
+            running: _,
+            preparing,
+            updating,
+            updated,
+            back,
+            went_back,
+            trouble,
+        } = &self.here;
+        self.offer.is_some()
+            || went_back.is_some()
+            || [preparing, updating, updated, back, trouble]
+                .iter()
+                .any(|it| it.is_some())
+    }
+
     /// Said once `here.running` has replaced another version.
     pub fn updated(&self) -> String {
+        self.all_run()
+            .unwrap_or_else(|| format!("Updated to {}", self.here.running))
+    }
+
+    /// Said once the linked computers have followed, if there are any.
+    pub fn all_run(&self) -> Option<String> {
         let version = &self.here.running;
-        let mut together = self
-            .computers
-            .iter()
-            .filter(|computer| computer.state != Computer::APART)
-            .peekable();
-        if together.peek().is_none() {
-            return format!("Updated to {version}");
-        }
         let mut count = 1;
-        for computer in together {
-            if computer.state != Computer::UPDATED {
-                return format!("Updated to {version}");
+        for computer in &self.computers {
+            match computer.state.as_str() {
+                Computer::UPDATED => count += 1,
+                Computer::APART => {}
+                _ => return None,
             }
-            count += 1;
         }
         match count {
-            2 => format!("Both computers run {version}"),
-            count => format!("All {count} computers run {version}"),
+            1 => None,
+            2 => Some(format!("Both computers run {version}")),
+            count => Some(format!("All {count} computers run {version}")),
         }
+    }
+
+    /// `version` isn't news any more. Whether that changed anything.
+    pub fn seen(&mut self, version: &str) -> bool {
+        let here = &mut self.here;
+        let updated = here.running == version && here.updated.take().is_some();
+        let went_back = here.went_back.take_if(|it| it.version == version).is_some();
+        updated || went_back
     }
 
     /// Said once a version didn't work here.
@@ -240,6 +275,17 @@ mod tests {
         status.here.updating = Some("0.2.21".into());
         assert_eq!(status.button().unwrap().label(), "Updating to 0.2.21");
         assert_eq!(status.stands(), "Updating to 0.2.21");
+    }
+
+    #[test]
+    fn a_service_with_nothing_to_say_leaves_the_window_alone() {
+        let mut status = running("0.2.20");
+        assert!(!status.speaks());
+        status.here.updated = Some("0.2.19".into());
+        assert!(status.speaks());
+        assert!(!status.seen("0.2.19"));
+        assert!(status.seen("0.2.20"));
+        assert!(!status.speaks());
     }
 
     #[test]

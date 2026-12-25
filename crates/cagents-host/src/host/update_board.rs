@@ -11,7 +11,7 @@ use std::{
 
 use crate::{
     process::CancellationToken,
-    update::face::{Here, Status},
+    update::face::{Here, Question, Status},
 };
 
 pub(in crate::host) struct UpdateBoard(Mutex<Board>);
@@ -44,13 +44,6 @@ impl UpdateBoard {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "for what gets versions ready and switches to them"
-        )
-    )]
     pub(in crate::host) fn change(&self, edit: impl FnOnce(&mut Status)) {
         let mut board = self.board();
         let before = board.status.clone();
@@ -63,14 +56,20 @@ impl UpdateBoard {
         }
     }
 
-    /// The status as soon as it isn't `known`, or whatever it is at `until`
-    /// or once nobody waits for the answer.
-    pub(in crate::host) fn wait(
+    /// The status as soon as it isn't what the asker knows, or whatever it is
+    /// at the end of the hold or once nobody waits for the answer.
+    pub(in crate::host) fn answer(
         &self,
-        known: Option<&Status>,
+        question: &Question,
         cancel: &CancellationToken,
-        until: Instant,
     ) -> Status {
+        if let Some(version) = &question.told {
+            self.change(|status| {
+                status.seen(version);
+            });
+        }
+        let until = Instant::now() + question.hold();
+        let known = question.known.as_ref();
         let (wake, woken) = mpsc::sync_channel(1);
         let _cancelled = cancel.register_signal(wake.clone());
         let mut board = self.board();
@@ -90,39 +89,70 @@ impl UpdateBoard {
     }
 }
 
+/// In a native evidence session a file says what the service would find out by
+/// itself, so that each state of an update can be looked at without one.
+#[cfg(feature = "development")]
+pub(in crate::host) fn follow_fixture(board: std::sync::Arc<UpdateBoard>) {
+    use std::{path::Path, time::Duration};
+
+    let Some(root) = std::env::var_os("CAGENTS_EVIDENCE_FIXTURE") else {
+        return;
+    };
+    let path = Path::new(&root).join("home/.config/fixture-update-face.json");
+    let pause = Duration::from_millis(250);
+    let followed = super::service::spawn("update-fixture", pause, move || {
+        if let Some(said) = std::fs::read(&path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Status>(&bytes).ok())
+        {
+            board.change(|status| *status = said);
+        }
+        std::thread::sleep(pause);
+        super::service::Next::Continue
+    });
+    if let Err(error) = followed {
+        tracing::warn!(%error, "the update fixture is not shown");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::update::face::Offer;
-    use std::{sync::Arc, thread, time::Duration};
+    use crate::update::face::{Offer, WentBack};
+    use std::{sync::Arc, thread};
 
-    fn offer(status: &mut Status) {
-        status.offer = Some(Offer {
-            version: "9.9.9".into(),
-            notes: None,
-        });
+    fn asked(known: Option<&Status>, hold_seconds: u64) -> Question {
+        Question {
+            known: known.cloned(),
+            told: None,
+            hold_seconds,
+        }
     }
 
     #[test]
     fn a_window_hears_of_a_change_and_of_nothing_else() {
         let board = Arc::new(UpdateBoard::default());
         let cancel = CancellationToken::new();
-        let far = Instant::now() + Duration::from_secs(60);
         // Whoever knows nothing is told at once.
-        let known = board.wait(None, &cancel, far);
+        let known = board.answer(&asked(None, 60), &cancel);
         assert_eq!(known.here.running, crate::version());
         // Nothing new by the end: the same answer again.
-        assert_eq!(board.wait(Some(&known), &cancel, Instant::now()), known);
+        assert_eq!(board.answer(&asked(Some(&known), 0), &cancel), known);
 
         let waiting = thread::spawn({
-            let (board, known) = (Arc::clone(&board), known.clone());
-            move || board.wait(Some(&known), &CancellationToken::new(), far)
+            let (board, question) = (Arc::clone(&board), asked(Some(&known), 60));
+            move || board.answer(&question, &CancellationToken::new())
         });
         while board.board().waiting.is_empty() {
             thread::yield_now();
         }
         board.change(|_| {});
-        board.change(offer);
+        board.change(|status| {
+            status.offer = Some(Offer {
+                version: "9.9.9".into(),
+                notes: None,
+            });
+        });
         let told = waiting.join().unwrap();
         assert_eq!(told.offer.unwrap().version, "9.9.9");
         assert!(board.board().waiting.is_empty());
@@ -130,12 +160,34 @@ mod tests {
 
     #[test]
     fn a_window_that_left_is_not_waited_for() {
-        let board = Arc::new(UpdateBoard::default());
+        let board = UpdateBoard::default();
         let cancel = CancellationToken::new();
-        let known = board.wait(None, &cancel, Instant::now());
+        let known = board.answer(&asked(None, 0), &cancel);
         cancel.cancel();
-        let far = Instant::now() + Duration::from_secs(60);
-        assert_eq!(board.wait(Some(&known), &cancel, far), known);
+        assert_eq!(board.answer(&asked(Some(&known), 60), &cancel), known);
         assert!(board.board().waiting.is_empty());
+    }
+
+    #[test]
+    fn what_one_window_told_is_no_news_in_another() {
+        let board = UpdateBoard::default();
+        board.change(|status| {
+            status.here.updated = Some("0.0.1".into());
+            status.here.went_back = Some(WentBack {
+                version: "9.9.9".into(),
+                reason: String::new(),
+            });
+        });
+        let tell = |version: &str| {
+            let question = Question {
+                told: Some(version.into()),
+                ..Question::default()
+            };
+            board.answer(&question, &CancellationToken::new()).here
+        };
+        let here = tell(crate::version());
+        assert_eq!(here.updated, None);
+        assert!(here.went_back.is_some());
+        assert_eq!(tell("9.9.9").went_back, None);
     }
 }

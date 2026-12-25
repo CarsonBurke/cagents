@@ -2109,6 +2109,8 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
     {
         tracing::warn!(%error, "released account markers will not be repaired automatically");
     }
+    #[cfg(feature = "development")]
+    update_board::follow_fixture(host.services().update_board());
     if !recovery_only {
         // macOS already uses a disk-backed runtime directory. Its parked
         // update rollback can return directly to the older receipt reader.

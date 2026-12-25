@@ -189,6 +189,12 @@ pub(super) enum NoticeKey {
     UpdateWaiting,
     /// A job whose update could not be verified.
     UpdateVerification(String),
+    /// cagents was updated to this version.
+    Updated(String),
+    /// This version didn't work here, so another one is back.
+    WentBack(String),
+    /// Updating couldn't begin. Trying again withdraws it.
+    UpdateRefused,
     /// Deleting this channel, which stopped short.
     ChannelDelete(crate::model::ChannelId),
     /// Opening this device file in this computer's app.
@@ -927,7 +933,9 @@ impl TransientNotice {
     /// work still under way.
     fn lifetime(&self) -> Option<Duration> {
         (self.severity == NoticeSeverity::Success && !self.kept).then_some(match self.key {
-            Some(NoticeKey::PaneMoved | NoticeKey::KeptDraft(_)) => NOTICE_OFFER_LIFETIME,
+            Some(NoticeKey::PaneMoved | NoticeKey::KeptDraft(_) | NoticeKey::Updated(_)) => {
+                NOTICE_OFFER_LIFETIME
+            }
             _ => NOTICE_SUCCESS_LIFETIME,
         })
     }
