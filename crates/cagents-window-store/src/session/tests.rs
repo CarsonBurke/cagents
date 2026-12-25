@@ -5921,3 +5921,123 @@ fn a_file_with_nothing_to_read_is_kept_and_the_window_starts_anew() {
         runtime.shutdown();
     }
 }
+
+#[test]
+fn held_writes_leave_lent_store_untouched_until_released() {
+    let directory = tempdir().unwrap();
+    let path = directory.path().join("sessions.sqlite3");
+    let store = StateStore::open(&path, BootId::new("boot")).unwrap();
+    let mut initial = workspace();
+    initial.focused = None;
+    store
+        .save_workspace(
+            &initial,
+            SnapshotBase {
+                workspace: 0,
+                cards: &BTreeMap::new(),
+            },
+        )
+        .unwrap();
+
+    // Old window lends its store; taking-over window opens it, holds writes,
+    // queues startup mutations, and shuts down without showing.
+    let lent = store.lend().unwrap();
+    {
+        let (runtime, _) = SessionRuntime::open(&path, BootId::new("boot")).unwrap();
+        let _hold = runtime.hold_writes();
+        let mut updated = initial.clone();
+        updated.cards.push(CardState {
+            id: CardId::new(),
+            generation: 0,
+            title: "Startup pane".into(),
+            width_fraction: 1.0,
+            existence: Existence::Open,
+            kind: CardKind::Settings,
+        });
+        runtime.snapshot(Arc::new(updated));
+        runtime.save_project(ProjectState {
+            id: ProjectId::new(),
+            generation: 0,
+            name: "repo".into(),
+            repository: PathBuf::from("/tmp/repo"),
+            kind: Default::default(),
+            existence: Existence::Open,
+        });
+        // Past the default 250ms debounce window; still nothing committed.
+        thread::sleep(Duration::from_millis(350));
+    }
+    assert!(
+        lent.take_back().unwrap(),
+        "lent store must remain untouched so the old window keeps its held input"
+    );
+}
+
+#[test]
+fn held_writes_flush_once_released() {
+    let directory = tempdir().unwrap();
+    let path = directory.path().join("sessions.sqlite3");
+    let (mut runtime, _) = SessionRuntime::open(&path, BootId::new("boot")).unwrap();
+    let hold = runtime.hold_writes();
+    let mut saved = workspace();
+    saved.cards.push(CardState {
+        id: CardId::new(),
+        generation: 0,
+        title: "After show".into(),
+        width_fraction: 1.0,
+        existence: Existence::Open,
+        kind: CardKind::Settings,
+    });
+    runtime.snapshot(Arc::new(saved.clone()));
+    thread::sleep(Duration::from_millis(350));
+    assert!(
+        runtime
+            .operation_store()
+            .list_workspaces()
+            .unwrap()
+            .is_empty(),
+        "nothing should reach storage while writes are held"
+    );
+
+    hold.release();
+    runtime.flush(Duration::from_secs(10)).unwrap();
+    let workspaces = runtime.operation_store().list_workspaces().unwrap();
+    assert_eq!(workspaces.len(), 1);
+    assert_eq!(workspaces[0].id, saved.id);
+    runtime.shutdown();
+}
+
+#[test]
+fn held_shutdown_wakes_pending_flush_without_touching_store() {
+    let directory = tempdir().unwrap();
+    let path = directory.path().join("sessions.sqlite3");
+    let store = StateStore::open(&path, BootId::new("boot")).unwrap();
+    let mut initial = workspace();
+    initial.focused = None;
+    store
+        .save_workspace(
+            &initial,
+            SnapshotBase {
+                workspace: 0,
+                cards: &BTreeMap::new(),
+            },
+        )
+        .unwrap();
+
+    let lent = store.lend().unwrap();
+    let (mut runtime, _) = SessionRuntime::open(&path, BootId::new("boot")).unwrap();
+    let hold = runtime.hold_writes();
+    runtime.snapshot(Arc::new(initial));
+    let pending_flush = runtime.request_flush().unwrap();
+
+    // Shutdown while the WriteHold is still alive (as when held in AFTER_NEXT).
+    runtime.shutdown();
+    let reply = pending_flush
+        .recv_timeout(Duration::from_secs(2))
+        .expect("pending flush must wake immediately when shutting down while held");
+    assert!(reply.is_err());
+    drop(hold);
+    assert!(
+        lent.take_back().unwrap(),
+        "lent store must remain untouched after held shutdown"
+    );
+}

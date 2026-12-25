@@ -647,7 +647,29 @@ struct QueueState {
     staged_chat_returns: Vec<CardId>,
     retry_requested: bool,
     checkpoints: Vec<Checkpoint>,
+    /// Writes wait until a taking-over window has presented its first frame so
+    /// the previous process can take the lent database back if it withdraws or
+    /// this one fails before showing.
+    held: bool,
     shutdown: bool,
+}
+
+/// Keeps a [`SessionRuntime`]'s writer lane from modifying its database until
+/// [`WriteHold::release`] is called. Dropping it without releasing leaves the
+/// database untouched through shutdown.
+pub struct WriteHold {
+    queue: Arc<(Mutex<QueueState>, Condvar)>,
+}
+
+impl WriteHold {
+    /// Lets queued and later writes reach storage.
+    pub fn release(self) {
+        let (lock, changed) = &*self.queue;
+        if let Ok(mut queue) = lock.lock() {
+            queue.held = false;
+            changed.notify_one();
+        }
+    }
 }
 
 /// A barrier waiting for the writer's next flush, and what it vouches for.
@@ -1556,6 +1578,18 @@ impl SessionRuntime {
 
     pub fn database_path(&self) -> &Path {
         &self.database_path
+    }
+
+    /// Holds database writes in the writer queue until [`WriteHold::release`]
+    /// is called. Used while a taking-over window prepares its first frame.
+    pub fn hold_writes(&self) -> WriteHold {
+        let (lock, _changed) = &*self.queue;
+        if let Ok(mut queue) = lock.lock() {
+            queue.held = true;
+        }
+        WriteHold {
+            queue: Arc::clone(&self.queue),
+        }
     }
 
     /// A writer-lane barrier. Failure leaves pending writes retryable and never
@@ -3493,17 +3527,18 @@ fn persistence_loop(
             Ok(state) => state,
             Err(_) => return WriterExit::Unavailable,
         };
-        while state.latest.is_none()
-            && state.conversions.is_empty()
-            && state.projects.is_empty()
-            && state.worktrees.is_empty()
-            && state.identity_replacements.is_empty()
-            && state.chat_returns.is_empty()
-            && !state.retry_requested
-            && state.checkpoints.is_empty()
+        while (state.held
+            || (state.latest.is_none()
+                && state.conversions.is_empty()
+                && state.projects.is_empty()
+                && state.worktrees.is_empty()
+                && state.identity_replacements.is_empty()
+                && state.chat_returns.is_empty()
+                && !state.retry_requested
+                && state.checkpoints.is_empty()))
             && !state.shutdown
         {
-            state = if let Some(deadline) = due {
+            state = if let Some(deadline) = due.filter(|_| !state.held) {
                 let timeout = deadline.saturating_duration_since(Instant::now());
                 match changed.wait_timeout(state, timeout) {
                     Ok((next, result)) => {
@@ -3521,6 +3556,51 @@ fn persistence_loop(
                     Err(_) => return WriterExit::Unavailable,
                 }
             };
+        }
+        if state.held && state.shutdown {
+            // The taking-over window never showed; leave the lent database
+            // untouched so the previous process can take it back cleanly,
+            // while releasing every queued waiter immediately.
+            state.latest = None;
+            state.snapshot_changes = None;
+            for conversion in state.conversions.drain(..) {
+                match conversion {
+                    ConversionCheckpoint::ChatRecovery(recovery) => {
+                        let _ = recovery
+                            .reply
+                            .send(Err(ChatRebindError::Failed(WRITER_CLOSED.into())));
+                    }
+                    ConversionCheckpoint::RetainedChatCopy {
+                        reply: Some(reply), ..
+                    }
+                    | ConversionCheckpoint::TerminalOwnershipRecovery { reply, .. } => {
+                        let _ = reply.send(Err(WRITER_CLOSED.into()));
+                    }
+                    _ => {}
+                }
+            }
+            state.projects.clear();
+            state.worktrees.clear();
+            state.identity_replacements.clear();
+            state.chat_returns.clear();
+            state.staged_adoptions.clear();
+            state.staged_chat_returns.clear();
+            for checkpoint in state.checkpoints.drain(..) {
+                match checkpoint {
+                    Checkpoint::Window(reply) => {
+                        let _ = reply.send(Err(WRITER_CLOSED.into()));
+                    }
+                    Checkpoint::Pane(_, reply) => {
+                        let _ = reply.send(Err(PaneSaveRefusal::Unsaved(WRITER_CLOSED.into())));
+                    }
+                }
+            }
+            return WriterExit::Shutdown(crate::diagnostics::Event::FinalFlush {
+                complete: true,
+                unsaved: 0,
+                refused: 0,
+                category: None,
+            });
         }
 
         let received_changes = state.latest.is_some()
