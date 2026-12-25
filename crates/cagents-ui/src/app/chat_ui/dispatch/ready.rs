@@ -61,6 +61,19 @@ impl Cagents {
             // to it, with what is typed here.
             return self.reconcile_shared_views();
         }
+        // The agents this window knows of can have changed since it looked.
+        let result = if attempt.shared_attachment.is_none()
+            && attempt
+                .recovery
+                .as_ref()
+                .is_none_or(|recovery| !recovery.committed)
+        {
+            result.and_then(|handle| {
+                self.unless_an_automation_runs(target.card, &attempt.session, handle)
+            })
+        } else {
+            result
+        };
         // The conversation couldn't start because it already runs under
         // another chat, which came back instead (`moved_chat`). The pane takes
         // it over as after any change of account, also where it runs on the

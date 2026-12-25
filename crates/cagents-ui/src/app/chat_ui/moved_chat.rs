@@ -9,6 +9,9 @@ use crate::chat::client::StillClosing;
 
 const STILL_CLOSING: &str = "This chat is still closing. Try again in a moment.";
 
+/// Why a pane doesn't take the chat it found.
+const RUN_BY_AUTOMATION: &str = "An automation is running this chat, so it can’t open here.";
+
 /// What a refused start looks for.
 pub(super) struct MovedChat {
     source: chat::Session,
@@ -19,9 +22,14 @@ pub(super) struct MovedChat {
 }
 
 impl Cagents {
-    /// What to look for if `card`'s conversation `source` can't start.
+    /// What to look for if `card`'s conversation `source` can't start. Nothing
+    /// until the window has read which agents there are: a chat it found could
+    /// be an automation's.
     pub(super) fn moved_chat(&self, card: CardId, source: &chat::Session) -> Option<MovedChat> {
-        if source.launch.session_id.is_none() || source.terminal.is_some() {
+        if source.launch.session_id.is_none()
+            || source.terminal.is_some()
+            || self.workspace_model.identity == crate::workspace_model::NO_REGISTRY
+        {
             return None;
         }
         let saved = self
@@ -93,6 +101,22 @@ impl Cagents {
                 Some(HostedSession::Chat(session)) => Some(session.id),
                 _ => None,
             })
+    }
+
+    /// `found`, which the start of `asked` in `card` came back with, unless an
+    /// automation turned out to run it while the start was under way. That
+    /// chat is only let go of here, and runs on.
+    pub(super) fn unless_an_automation_runs(
+        &self,
+        card: CardId,
+        asked: &chat::Session,
+        found: Arc<ClientHandle>,
+    ) -> Result<Arc<ClientHandle>, chat::StartFailure> {
+        let id = found.session().id;
+        if ran_already(&found, asked) && self.automation_chats_beside(card).any(|chat| chat == id) {
+            return Err(chat::StartFailure::retry(RUN_BY_AUTOMATION));
+        }
+        Ok(found)
     }
 
     /// Whether what the closed pane `card` leaves running isn't settled yet.
@@ -709,6 +733,7 @@ mod tests {
     fn a_chat_open_in_another_pane_is_not_looked_for() {
         let (mut app, card, _) = live_app_for(Provider::Claude, Some(KNOWN_THREAD));
         let other = live_chat(&mut app, Some("another-conversation"));
+        app.workspace_model.identity = uuid::Uuid::new_v4();
         let source = chat_runtime(&app, card).session.clone();
         let shown = app.moved_chat(card, &source).unwrap().shown;
         assert!(shown.contains(&chat_runtime(&app, other).session.id));
@@ -759,6 +784,7 @@ mod tests {
         let running = source.account_successor();
         let agent = crate::app::channel_ui::close_tests::agent(&running);
         assert_eq!(agent.session, Some(HostedSession::Chat(running.clone())));
+        app.workspace_model.identity = uuid::Uuid::new_v4();
         app.workspace_model.agents.push(agent);
         let shown = |app: &Cagents| {
             let found = app.moved_chat(card, &source).unwrap();
@@ -779,12 +805,49 @@ mod tests {
         assert!(!shown(&app), "a person took it over");
     }
 
+    /// Before the window has read the shared workspace it knows of no agents,
+    /// so it can't tell whose a chat is, and looks for none.
+    #[test]
+    fn no_chat_is_looked_for_before_the_agents_are_known() {
+        let (mut app, card, _) = live_app_for(Provider::Claude, Some(KNOWN_THREAD));
+        let source = chat_runtime(&app, card).session.clone();
+        app.workspace_model.identity = crate::workspace_model::NO_REGISTRY;
+        assert!(app.moved_chat(card, &source).is_none());
+        app.workspace_model.identity = uuid::Uuid::new_v4();
+        assert!(app.moved_chat(card, &source).is_some());
+    }
+
+    /// An automation can turn out to run the chat while the pane looks for
+    /// it. The pane then says so and doesn't take it, and the chat runs on.
+    #[test]
+    fn a_chat_an_automation_took_meanwhile_is_not_taken_over() {
+        let directory = tempfile::tempdir().unwrap();
+        let (mut app, card, source) = resuming(directory.path());
+        let running = running_elsewhere(&source, "/other-account");
+        app.workspace_model
+            .agents
+            .push(crate::app::channel_ui::close_tests::agent(&running));
+        let target = chat_runtime_attempt(&app, card);
+        drop(app.update(Message::ChatUi(Action::Ready(
+            target,
+            Ready(Arc::new(Mutex::new(Some(Ok(attached(&running)))))),
+        ))));
+
+        assert_eq!(app.card_state(card).unwrap().kind, CardKind::Chat(source));
+        assert!(!app.chat_start_pending(card));
+        assert!(app.chat_ui.retiring.is_empty(), "the chat was closed");
+        let runtime = chat_runtime(&app, card);
+        assert_eq!(runtime.error.as_deref(), Some(RUN_BY_AUTOMATION));
+        assert!(runtime.commands.is_idle(), "a message was sent by itself");
+    }
+
     /// The chats of a channel being deleted are about to end.
     #[test]
     fn a_chat_deleted_with_its_channel_counts_as_closing() {
         let (mut app, card, _) = live_app_for(Provider::Claude, Some(KNOWN_THREAD));
         let other = live_chat(&mut app, Some("another-conversation"));
         crate::app::device_keys::place_card_on(&mut app, other, crate::device::DeviceKey::Primary);
+        app.workspace_model.identity = uuid::Uuid::new_v4();
         let source = chat_runtime(&app, card).session.clone();
         let id = chat_runtime(&app, other).session.id;
         let channel = app
