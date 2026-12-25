@@ -1136,7 +1136,7 @@ fn quick_chat_aside_is_offered_in_quick_chat_composer_history() {
     let root = project.path().to_str().unwrap().to_owned();
     let open_with_project = |window: &Window| {
         let mut app = window.open();
-        chat_ui::new_chat_scope_tests::add_project(&mut app, "repo", &root);
+        chat_ui::add_project(&mut app, "repo", &root);
         app
     };
     for later in [Some("newer quick"), None] {

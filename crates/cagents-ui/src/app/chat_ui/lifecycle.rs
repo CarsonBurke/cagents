@@ -2316,6 +2316,9 @@ impl Cagents {
         let attachments = self.chat_ui.draft_attachments.remove(&from);
         let unsent = self.chat_ui.unsent_attachments.remove(&from);
         let aside = self.chat_ui.aside_drafts.remove(&from);
+        if aside.is_some() {
+            self.carried.note_reopened_aside_origin(from, to);
+        }
         if let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&to) {
             if let Some(text) = text {
                 runtime.replace_draft(text_editor::Content::with_text(&text));

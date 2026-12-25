@@ -911,26 +911,36 @@ impl State {
     /// Notes that reopened pane `card` carries an aside prompt originating from
     /// closed pane `origin`, so consuming it forgets the origin's aside entry.
     pub(in crate::app) fn note_reopened_aside_origin(&mut self, origin: CardId, card: CardId) {
-        if self.aside_kept_draft(origin).is_some() {
-            self.chats.reopened_from.insert(card, origin);
+        let root = self
+            .chats
+            .reopened_from
+            .get(&origin)
+            .copied()
+            .unwrap_or(origin);
+        if self.aside_kept_draft(root).is_some() {
+            self.chats.reopened_from.insert(card, root);
         }
     }
 
-    /// Takes the closed-chat aside draft for `card` out of storage when the
-    /// reader explicitly reopens or discards it.
-    pub(in crate::app) fn take_aside_kept_draft(&mut self, card: CardId) -> Option<KeptChatDraft> {
-        if let Some(draft) = self
-            .chats
-            .kept_aside
-            .as_mut()
-            .and_then(|kept| kept.drafts.remove(&card))
-        {
+    /// Takes the closed-chat aside draft for `card` (and its saved closed card
+    /// state, if stored inside [`KEPT_ASIDE`]) out of storage when the reader
+    /// explicitly reopens or discards it.
+    pub(in crate::app) fn take_aside_kept_draft(
+        &mut self,
+        card: CardId,
+    ) -> Option<(KeptChatDraft, Option<CardState>)> {
+        let taken = self.chats.kept_aside.as_mut().and_then(|kept| {
+            let draft = kept.drafts.remove(&card)?;
+            let state = kept.cards.iter().find(|known| known.id == card).cloned();
+            Some((draft, state))
+        });
+        if let Some(taken) = taken {
             self.persist_or_forget_kept_aside();
-            return Some(draft);
+            return Some(taken);
         }
         if let Some(aside) = self.chats.draft_aside.remove(&card) {
             self.set::<()>(CarriedKey::Card(card), DRAFT_ASIDE, None);
-            return Some(aside.kept);
+            return Some((aside.kept, None));
         }
         None
     }
@@ -970,12 +980,15 @@ impl State {
                     aside
                         .prompt()
                         .is_some_and(|held| same_aside_prompt(&held, prompt))
-                        && cards.iter().any(|state| {
-                            state.id == **other
-                                && !state.existence.is_open()
-                                && matches!(&state.kind, CardKind::Chat(closed)
-                                    if resume_ui::same_conversation(closed, session))
-                        })
+                        && cards
+                            .iter()
+                            .find(|state| state.id == **other)
+                            .or_else(|| self.aside_kept_card(**other))
+                            .is_some_and(|state| {
+                                !state.existence.is_open()
+                                    && matches!(&state.kind, CardKind::Chat(closed)
+                                        if resume_ui::same_conversation(closed, session))
+                            })
                 })
                 .map(|(other, _)| *other)
                 .collect()

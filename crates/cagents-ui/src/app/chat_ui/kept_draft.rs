@@ -1290,10 +1290,10 @@ impl Cagents {
             if self.reclaim_returned_unsent(closed) {
                 return true;
             }
-            let Some(draft) = self.carried.take_aside_kept_draft(closed) else {
+            let Some((draft, aside_card)) = self.carried.take_aside_kept_draft(closed) else {
                 return false;
             };
-            return self.reclaim_taken_kept_draft(closed, draft, None, await_recipient);
+            return self.reclaim_taken_kept_draft(closed, draft, None, aside_card, await_recipient);
         }
         let Some(draft) = Arc::make_mut(&mut self.durable)
             .kept_chat_drafts
@@ -1309,7 +1309,7 @@ impl Cagents {
         {
             self.chat_ui.restore_aside(closed, aside);
         }
-        self.reclaim_taken_kept_draft(closed, draft, unsent, await_recipient)
+        self.reclaim_taken_kept_draft(closed, draft, unsent, None, await_recipient)
     }
 
     fn reclaim_taken_kept_draft(
@@ -1317,6 +1317,7 @@ impl Cagents {
         closed: CardId,
         mut draft: KeptChatDraft,
         unsent: Option<attachment_inserts::Unsent>,
+        aside_card: Option<CardState>,
         await_recipient: bool,
     ) -> bool {
         if unix_millis().saturating_sub(draft.closed_at_unix_ms) > KeptChatDraft::RETENTION_MS {
@@ -1352,7 +1353,7 @@ impl Cagents {
                     SentAfter::Same(anchor) => {
                         let delivery = match self
                             .card_state(closed)
-                            .or_else(|| self.carried.aside_kept_card(closed))
+                            .or(aside_card.as_ref())
                             .map(|state| &state.kind)
                         {
                             Some(CardKind::Chat(session)) if draft.attachments.is_empty() => {

@@ -173,8 +173,9 @@ impl<Editor> History<Editor> {
         {
             return;
         }
+        let first_set_aside = self.first_set_aside();
         if let Some(browse) = &mut self.browse
-            && browse.index >= self.first_set_aside()
+            && browse.index >= first_set_aside
         {
             browse.index += 1;
         }

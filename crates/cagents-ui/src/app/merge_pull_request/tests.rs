@@ -1320,7 +1320,7 @@ fn aside_merge_edit_is_offered_as_earlier_edit_without_clobbering_newer_edit() {
     assert_eq!(shows(&mut app), message("Newer (#1)", "One."));
     assert_eq!(
         announced(&app),
-        ["Your latest edit is shown. An earlier one is kept."]
+        ["Your earlier edit is back. Another one is kept."]
     );
 
     send(&mut app, Action::UseEarlier);
