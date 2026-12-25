@@ -177,9 +177,7 @@ impl Cagents {
         self.refresh_ui.device_source_watch.armed(id);
         if !self.refresh_ui.device_source_watch.reports() {
             // The bound worktree's next read catches these up with it.
-            for entry in self.inspector_sources.entries.values_mut() {
-                entry.dirty = true;
-            }
+            self.inspector_sources.mark_changed();
         }
         self.schedule_device_source_read()
     }
@@ -190,17 +188,15 @@ impl Cagents {
         if !self.refresh_ui.device_source_watch.is(id) || !self.workspace_shown() {
             return;
         }
-        for entry in self.inspector_sources.entries.values_mut() {
-            entry.dirty = true;
-        }
+        // The other panes' are read as this update ends.
+        self.inspector_sources.mark_changed();
         // A folder's search results stand while its filter does.
-        let searched = self
+        if !self
             .sidebar_model
             .source_control
             .as_ref()
-            .and_then(|source| source.folder_listing())
-            .is_some_and(|listing| !listing.query.is_empty());
-        if !searched || !self.inspector_sources.entries.is_empty() {
+            .is_some_and(source_control_ui::searched)
+        {
             self.refresh_ui.source_reload.owe(Instant::now(), false);
         }
     }
