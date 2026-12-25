@@ -1,6 +1,7 @@
 //! Private, disk-backed transcript. Stable provider IDs and byte-addressed chunks
 //! keep both long conversations and a single enormous message pageable, and
 //! let one enormous tool result be shown as an excerpt and copied whole.
+mod asked;
 mod edits;
 mod file_changes;
 mod find;

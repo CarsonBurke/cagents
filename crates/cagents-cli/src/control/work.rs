@@ -23,8 +23,9 @@ use holders::{holder_cell, holder_json};
 /// daemon's own minute.
 const PLAN_TIMEOUT: Duration = Duration::from_secs(90);
 /// Why a daemon that predates the answer doesn't say who holds a card.
-const HOLDERS_NEED_UPDATE: &str =
-    "the running background service is older than this command. Restart cagents to update it";
+fn holders_need_update() -> String {
+    older_service("the running background service is older than this command.")
+}
 const FETCHED_PLAN_TIMEOUT: Duration = Duration::from_secs(150);
 /// Removal inspects twice, or inspects and snapshots, then gives Git up to
 /// ten minutes to delete the files.
@@ -562,21 +563,26 @@ fn setup(
             let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
             let exit_code = output.status.code();
             if !output.status.success() {
-                let detail = stderr.trim();
-                let message = if detail.is_empty() {
-                    format!(
-                        "Worktree setup command failed in {} (status: {}); worktree and completed copies were kept",
-                        worktree.display(),
-                        output.status
-                    )
-                } else {
-                    format!(
-                        "Worktree setup command failed in {} (status: {}): {detail}",
-                        worktree.display(),
-                        output.status
-                    )
-                };
-                return Err(AppError::new("work_setup_failed", message));
+                let mut message = format!(
+                    "Worktree setup command failed in {} ({}); worktree and completed copies were kept",
+                    worktree.display(),
+                    output.status
+                );
+                // Many tools report what went wrong on standard output.
+                for (stream, said) in [("stdout", &stdout), ("stderr", &stderr)] {
+                    if let Some(said) = last_lines(stream, said) {
+                        message.push_str(&said);
+                    }
+                }
+                return Err(AppError {
+                    kind: "work_setup_failed",
+                    message,
+                    details: Some(json!({
+                        "exit_code": exit_code,
+                        "stdout": stdout,
+                        "stderr": stderr,
+                    })),
+                });
             }
             let mut lines = vec![format!(
                 "Completed worktree setup in {} ({} copied, {} skipped, {} missing)",
@@ -605,6 +611,26 @@ fn setup(
             })
         }
     }
+}
+
+/// How many lines of each stream a failed setup command's message repeats.
+const SETUP_FAILURE_LINES: usize = 20;
+
+/// The end of what a setup command `said` on `stream`, under a heading.
+fn last_lines(stream: &str, said: &str) -> Option<String> {
+    let said = said.trim_end();
+    if said.is_empty() {
+        return None;
+    }
+    Some(
+        match said.rmatch_indices('\n').nth(SETUP_FAILURE_LINES - 1) {
+            Some((at, _)) => format!(
+                "\n{stream}, its last {SETUP_FAILURE_LINES} lines:\n{}",
+                &said[at + 1..]
+            ),
+            None => format!("\n{stream}:\n{said}"),
+        },
+    )
 }
 
 fn remove(
@@ -695,10 +721,7 @@ fn remove(
 /// A removal's failed request. Without an answer it may still be running.
 fn unanswered(error: ControlError) -> AppError {
     match error {
-        error
-            if matches!(error, ControlError::ReplyTimeout { .. })
-                || error.is_connection_closed() =>
-        {
+        error if error.may_have_been_carried_out() => {
             let program = super::format::program();
             AppError::new(
                 "work_removal_unanswered",
@@ -941,7 +964,7 @@ fn list(
     let (holders, holders_unavailable) = if holders_shown {
         match daemon.client.work_holders(scope.clone()) {
             Ok(Some(holders)) => (holders, None),
-            Ok(None) => (Holders::default(), Some(HOLDERS_NEED_UPDATE.to_owned())),
+            Ok(None) => (Holders::default(), Some(holders_need_update())),
             Err(error) => {
                 reads_on = false;
                 (Holders::default(), Some(error.to_string()))

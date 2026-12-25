@@ -688,21 +688,40 @@ impl Reservation {
 
     #[cfg(test)]
     pub(super) fn new(host: &SharedHost, source: &Session) -> Result<Option<Self>, ProtocolError> {
-        Self::new_with_source(host, source, None, None, None)
+        Self::new_with_source(host, source, None, None, None, false)
     }
 
     /// A full daemon first makes room by stopping a finished chat nobody is
     /// looking at (see [`make_room`]), then admits again under every fence.
+    /// `reconnecting` is a start that names an earlier daemon's process, and
+    /// so may replace a saved transcript this daemon opened of it.
     pub(super) fn new_with_source(
         host: &SharedHost,
         source: &Session,
         terminal_proof: Option<&HostSessionProof>,
         retrying: Option<&retained_actor::Startup>,
         replacing: Option<&CloseTarget>,
+        reconnecting: bool,
     ) -> Result<Option<Self>, ProtocolError> {
-        match Self::admit(host, source, terminal_proof, true, retrying, replacing) {
+        match Self::admit(
+            host,
+            source,
+            terminal_proof,
+            true,
+            retrying,
+            replacing,
+            reconnecting,
+        ) {
             Err(refused) if refused.code == ProtocolErrorCode::ChatCapacity && make_room(host) => {
-                Self::admit(host, source, terminal_proof, true, retrying, replacing)
+                Self::admit(
+                    host,
+                    source,
+                    terminal_proof,
+                    true,
+                    retrying,
+                    replacing,
+                    reconnecting,
+                )
             }
             admitted => admitted,
         }
@@ -715,7 +734,7 @@ impl Reservation {
         host: &SharedHost,
         source: &Session,
     ) -> Result<Option<Self>, ProtocolError> {
-        Self::admit(host, source, None, false, None, None)
+        Self::admit(host, source, None, false, None, None, false)
     }
 
     fn admit(
@@ -725,6 +744,7 @@ impl Reservation {
         needs_slot: bool,
         retrying: Option<&retained_actor::Startup>,
         replacing: Option<&CloseTarget>,
+        reconnecting: bool,
     ) -> Result<Option<Self>, ProtocolError> {
         let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
         if state.shutting_down() {
@@ -806,7 +826,9 @@ impl Reservation {
                     "Chat already owns work or a pending handoff; attach to its existing view",
                 ));
             }
-            validate_proof(source.proof.as_ref(), state.proof())?;
+            if !(reconnecting && record.handle().is_read_only_history()) {
+                validate_proof(source.proof.as_ref(), state.proof())?;
+            }
             if record.session().launch.provider != source.launch.provider
                 || record.session().launch.recipe != source.launch.recipe
                 || record.handle().session_id() != source.launch.session_id

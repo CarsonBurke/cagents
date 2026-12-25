@@ -51,6 +51,7 @@ use process::{
     limit_to_buffered_pipe_bytes, next_newline, nonblocking, spawn_provider,
 };
 mod projection;
+mod request_ids;
 #[cfg(test)]
 pub(crate) use projection::project_events_for_test;
 use projection::{
@@ -60,6 +61,7 @@ use projection::{
 };
 #[cfg(test)]
 use projection::{apply_event, subagent, trim_subagents};
+pub use request_ids::names_one_prompt;
 #[cfg(target_os = "linux")]
 mod provider_exec;
 pub use handle::CompactionOwner;
@@ -285,6 +287,8 @@ impl IdleClose {
 struct AnswerGuard {
     late: &'static str,
     lasting: &'static str,
+    /// Whether the person gives it, as only they may answer some requests.
+    by_person: bool,
 }
 
 enum ActorCommand {
@@ -292,6 +296,7 @@ enum ActorCommand {
         run: Option<crate::model::RunId>,
         command: Command,
         decline_only: bool,
+        by_agent: bool,
         effects: Arc<AtomicU8>,
     },
     /// Boxed: rare, and several times the size of every other command.
@@ -305,6 +310,10 @@ enum ActorCommand {
         run: Option<crate::model::RunId>,
         command: Command,
         decline_only: bool,
+        /// An agent gave this answer, or someone the daemon can't tell from
+        /// one, so it may only answer that request alone, and not one that
+        /// only a person may answer.
+        by_agent: bool,
     },
     /// Courier input must not pass over a request arriving after its scan,
     /// and arrives only as its entry says.
@@ -317,6 +326,8 @@ enum ActorCommand {
     },
     IdleCompact(Option<uuid::Uuid>),
     CheckUpdateReadiness(crossbeam_channel::Sender<UpdateReadiness>),
+    /// See [`super::protocol::Adapter::mode_wait`].
+    ModeWait(crossbeam_channel::Sender<Option<String>>),
     #[cfg(target_os = "macos")]
     VerifyUpdateRelease,
     PinnedLaunchDirectory(
@@ -627,7 +638,7 @@ pub enum Update {
 }
 
 /// The conversation's current turn generation, whether cagents started it on
-/// schedule, and whether it is still running, sampled atomically.
+/// schedule, whether it is still running and how it ended, sampled atomically.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TurnState {
     pub generation: u64,
@@ -636,6 +647,10 @@ pub struct TurnState {
     pub scheduled: Option<bool>,
     /// Whether a turn is currently running (not idle and not completed).
     pub running: bool,
+    /// How its provider said the turn ended, or `None` until it does and from
+    /// a retained helper that predates reporting it. The error of one that
+    /// failed can still follow; see [`Handle::failure`].
+    pub outcome: Option<crate::notifications::Kind>,
 }
 
 pub struct ConversationNaming {
@@ -1184,6 +1199,9 @@ struct Actor {
     login_recovery: Option<String>,
     /// What was too large for a waiting request to carry.
     change_files: change_file::ChangeFiles,
+    /// The ids the provider's requests are shown and answered under. The
+    /// adapter knows only the provider's own.
+    request_ids: request_ids::RequestIds,
     login_probe: Option<login_probe::Probe>,
     dirty: bool,
     activity: ActivityState,

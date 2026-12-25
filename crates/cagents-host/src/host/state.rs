@@ -43,6 +43,7 @@ mod retention;
 pub(super) mod services;
 pub(super) use retention::{Retirement, TerminalRetirements};
 mod setup_restore;
+mod side_by_side;
 mod subscriptions;
 mod transcript;
 pub(in crate::host) mod watchers;
@@ -1697,6 +1698,9 @@ enum PublicationSource {
 
 pub(in crate::host) struct ClientPeer {
     pid: Option<u32>,
+    /// That process by its identity, for a peer in one of the daemon's
+    /// terminals or providers.
+    process: Option<crate::daemon::holder_registry::Process>,
     requires_session_authority: bool,
     /// Whether the kernel proved this peer runs outside OS confinement on Linux.
     unconfined: bool,
@@ -1750,6 +1754,7 @@ impl SharedClientStanding {
         &self,
         client: ClientId,
         pid: Option<u32>,
+        process: Option<crate::daemon::holder_registry::Process>,
         requires_session_authority: bool,
         unconfined: bool,
         presenter: Option<std::sync::Arc<crate::agent_execution::Presenter>>,
@@ -1758,6 +1763,7 @@ impl SharedClientStanding {
             client,
             ClientPeer {
                 pid,
+                process,
                 requires_session_authority,
                 unconfined,
                 presenter,
@@ -1804,6 +1810,16 @@ impl SharedClientStanding {
         self.lock().peers.get(&client).and_then(|peer| peer.pid)
     }
 
+    pub(in crate::host) fn peer_process(
+        &self,
+        client: ClientId,
+    ) -> Option<crate::daemon::holder_registry::Process> {
+        self.lock()
+            .peers
+            .get(&client)
+            .and_then(|peer| peer.process.clone())
+    }
+
     pub(in crate::host) fn requires_session_authority(&self, client: ClientId) -> bool {
         self.lock()
             .peers
@@ -1828,6 +1844,7 @@ impl SharedClientStanding {
                 client,
                 ClientPeer {
                     pid: None,
+                    process: None,
                     requires_session_authority: false,
                     unconfined,
                     presenter: None,
@@ -2310,8 +2327,12 @@ impl HostState {
     pub(crate) fn new(proof: HostSessionProof) -> Self {
         let leaf_watch = super::lock::LeafWatchSet::new();
         let proof = Arc::new(proof);
-        let watchers_state =
-            watchers::SharedWatchers::new(Arc::clone(&proof), Arc::clone(&leaf_watch));
+        let mail_posted = Arc::<super::model::MailPosted>::default();
+        let watchers_state = watchers::SharedWatchers::new(
+            Arc::clone(&proof),
+            Arc::clone(&leaf_watch),
+            Arc::clone(&mail_posted),
+        );
         let presentation = presentation::SharedPresentation::new(
             Arc::clone(&proof),
             watchers_state.clone(),
@@ -2375,7 +2396,7 @@ impl HostState {
             services: services::ServiceHandles::default(),
             rollouts: Arc::default(),
             device_stats: Default::default(),
-            mail_posted: Arc::default(),
+            mail_posted,
             execution: execution::ExecutionCoordination::default(),
             idle_adoptions: BTreeMap::new(),
             chat_work_instances: BTreeMap::new(),
@@ -2481,6 +2502,7 @@ impl HostState {
             self.client_standing.record_peer(
                 client,
                 pid,
+                None,
                 requires_session_authority,
                 false,
                 presenter,

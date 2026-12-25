@@ -292,6 +292,11 @@ impl Menu {
         self.control_id("open")
     }
 
+    /// The control that opens this menu.
+    pub fn actions_id(self) -> widget::Id {
+        self.control_id("actions")
+    }
+
     /// One of this row's controls, by `role`, for focus to return to.
     fn control_id(self, role: &str) -> widget::Id {
         use std::hash::{Hash, Hasher};
@@ -1319,7 +1324,7 @@ impl<'a> View<'a> {
         let open = self.state.menu == Some(menu);
         let anchor = icon_button(Icon::More, label)
             .compact()
-            .id(menu.control_id("actions"))
+            .id(menu.actions_id())
             .selected(open)
             .on_press_maybe(self.gated(Action::Menu((!open).then_some(menu))));
         let content = (open && !self.modal_open).then(|| {
@@ -1875,7 +1880,11 @@ impl<'a> View<'a> {
         .class(crate::ui_controls::control_style(false, None))
         .padding([space::XXS, space::XS])
         .on_press_maybe(self.gated(Action::OpenCandidate(candidate.id)));
-        crate::interaction::tooltip(button, format!("{state} candidate: {}", candidate.title))
+        crate::interaction::tooltip_described(
+            button,
+            format!("{state} candidate: {}", candidate.title),
+            state,
+        )
     }
 
     /// The sessions working in a checkout, the first few of them unless
@@ -2011,10 +2020,14 @@ impl<'a> View<'a> {
         .width(Length::Fill)
         .on_press_maybe(self.gated(Action::FocusPane(session.lead)));
         // As wide as the others, or as the pane when it is narrower.
-        widget::container(crate::interaction::tooltip(button, description))
-            .width(Length::Fill)
-            .max_width(SESSION_WIDTH)
-            .into()
+        widget::container(crate::interaction::tooltip_described(
+            button,
+            description,
+            "",
+        ))
+        .width(Length::Fill)
+        .max_width(SESSION_WIDTH)
+        .into()
     }
 
     /// The way to a worktree's pull request, or to creating one, which is
@@ -2068,7 +2081,7 @@ impl<'a> View<'a> {
         let deleting = worktree.deletion == Some(RowDeletion::Deleting);
         let anchor = icon_button(Icon::More, format!("{} actions", worktree.label()))
             .compact()
-            .id(menu.control_id("actions"))
+            .id(menu.actions_id())
             .selected(open)
             .on_press_maybe(
                 self.gated(Action::Menu((!open).then_some(menu)))

@@ -4,9 +4,9 @@ use cagents::agent::Provider;
 /// The words of the refusal are what says that it may be on another device.
 #[test]
 fn an_unknown_handle_says_where_else_to_look() {
-    let mut message = resolve(&[], "tests").unwrap_err().message;
-    crate::control::device_handles::elsewhere(&mut message, &["studio".into()]);
-    assert!(message.contains("write `studio:` before it"), "{message}");
+    let message = resolve(&[], "tests").unwrap_err().message;
+    let missing = crate::control::device_handles::Missing::from(&message, &["tests".into()]);
+    assert!(missing.is_some(), "{message}");
 }
 
 #[test]
@@ -205,43 +205,6 @@ fn a_full_agent_limit_reports_its_counts_holders_and_remedy() {
 }
 
 #[test]
-fn only_the_daemons_limit_refusal_reads_as_agent_limited_and_names_its_reset() {
-    use cagents::agent_execution::{LIMITED_ADVICE, LIMITED_REFUSAL};
-    // As the daemon words it: the provider's reset wording, if any.
-    let refused = || {
-        AppError::new(
-            "protocol",
-            format!(
-                "{LIMITED_REFUSAL} (Claude weekly limit reached), so the prompt was not sent. {LIMITED_ADVICE}"
-            ),
-        )
-    };
-    let now = 1_000_000_000;
-    let dated = UsageLimit {
-        summary: "Claude weekly limit reached".into(),
-        reset: None,
-        resets_at: Some(1_000_000 + 3 * 3600),
-    };
-    let error = limited_refusal(refused(), Some(&dated), now);
-    assert_eq!(error.kind, "agent_limited");
-    assert_eq!(
-        error.message,
-        format!(
-            "{LIMITED_REFUSAL} (Claude weekly limit reached, resets in 3 hr), so the prompt was not sent. {LIMITED_ADVICE}"
-        ),
-        "the reset the account's readings date is named, and no retry is offered"
-    );
-    // Without a dated limit read beforehand, the daemon's words stand.
-    let undated = limited_refusal(refused(), None, now);
-    assert_eq!(undated.kind, "agent_limited");
-    assert_eq!(undated.message, refused().message);
-    let other = AppError::new("protocol", "The agent is not running");
-    let other = limited_refusal(other, Some(&dated), now);
-    assert_eq!(other.kind, "protocol");
-    assert_eq!(other.message, "The agent is not running");
-}
-
-#[test]
 fn accepted_wait_recovery_keeps_device_routing_and_original_error_details() {
     let (_, reply) = running();
     let ObservedStatus { agent, run, .. } = status_reply(reply).unwrap();
@@ -267,6 +230,13 @@ fn accepted_wait_recovery_keeps_device_routing_and_original_error_details() {
             );
             assert_eq!(error.kind, "protocol");
             assert!(error.message.starts_with("original observation failure;"));
+            // A chat showing the command reads back that the work went ahead.
+            let read = read_run(&format!("cagents: {}", error.message)).unwrap();
+            assert_eq!(
+                read.agent,
+                cagents::agent_execution::mailbox::short(accepted.agent.id)
+            );
+            assert_eq!(read.state, None);
             let details = error.details.unwrap();
             assert_eq!(details["acceptance"]["device"], device);
             assert_eq!(details["acceptance"]["run"], json!(accepted.run));
@@ -868,6 +838,60 @@ fn slow_durable_submission(console: bool) {
     assert_eq!(timeout, Some(ordinary_budget::QUICK));
 }
 
+/// `agent send` lists the sessions, then sends its prompt whatever became of
+/// the list. On the connection a late list still comes to, the prompt's
+/// acceptance would read as a failure of a run that goes on.
+#[test]
+fn a_session_leaves_a_connection_an_answer_may_still_come_to() {
+    let _budget = ordinary_budget::quick();
+    let after = |response: Option<ServerMessage>| {
+        let (client_stream, mut server_stream) = UnixStream::pair().unwrap();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let server = thread::spawn(move || {
+            answer(&mut server_stream, |_| true, connected());
+            let request: ClientEnvelope = read_frame(&mut server_stream).unwrap().unwrap();
+            assert!(matches!(
+                request.request,
+                ClientRequest::Agent {
+                    operation: Operation::Sessions(_),
+                    ..
+                }
+            ));
+            if let Some(message) = response {
+                write_frame(
+                    &mut server_stream,
+                    &ServerEnvelope {
+                        version: PROTOCOL_VERSION,
+                        request_id: Some(request.request_id),
+                        proof: proof(),
+                        message,
+                    },
+                )
+                .unwrap();
+            }
+            // Open until the caller has given up on the answer.
+            let _ = released.recv();
+        });
+        let mut session = Session::new(&ServiceRequestContext {
+            authority: Authority::default(),
+            person_in_shell: Some(false),
+        });
+        session.connection = Some(ControlClient::from_stream(client_stream).unwrap());
+        assert!(session.members(&[AgentId::new()]).is_empty());
+        let kept = session.connection.is_some();
+        drop(release);
+        server.join().unwrap();
+        kept
+    };
+    assert!(!after(None), "a late list would answer the prompt");
+    let refused = ServerMessage::Error(cagents::terminal::ipc::ProtocolError::new(
+        ProtocolErrorCode::InvalidRequest,
+        "not now",
+        false,
+    ));
+    assert!(after(Some(refused)), "a refusal is the answer");
+}
+
 #[test]
 fn stalled_initial_wait_read_returns_timeout_without_inventing_a_run() {
     let (client_stream, mut server_stream) = UnixStream::pair().unwrap();
@@ -1381,15 +1405,61 @@ fn requests_say_what_each_action_does() {
         "{text}"
     );
 
+    // One says when its choices aren't the only answers, and what is secret.
+    let field = |id: &str, choices_only, secret| Field {
+        id: id.into(),
+        label: String::new(),
+        description: String::new(),
+        choices: if secret {
+            vec![]
+        } else {
+            vec![choice("pg", "", ""), choice("sqlite", "", "")]
+        },
+        multiple: false,
+        secret,
+        initial: String::new(),
+        choices_only,
+    };
+    let form = Request {
+        kind: RequestKind::Question,
+        fields: vec![
+            field("database", false, false),
+            field("engine", true, false),
+            field("password", false, true),
+        ],
+        ..request.clone()
+    };
+    let text = requests_lines(agent, &[form], Handles::default());
+    assert!(
+        text.contains(
+            "\n  --field database=… (one of pg, sqlite, or an answer of your own)\
+             \n  --field engine=… (one of pg, sqlite)\
+             \n  --field password=… (secret, and this command shows what you type)\n"
+        ),
+        "{text}"
+    );
+
     // A patch keeps its tabs and shows what would act on the terminal.
     let patch = Request {
         kind: RequestKind::Approval,
         title: "File change approval".into(),
         description: "/work/a.rs\n\n```diff\n+\tlet a = 1;\u{1b}[2K\u{202e}\n```".into(),
         fields: vec![],
+        actions: vec![choice(
+            "accept",
+            "Allow this folder in this chat",
+            cagents::chat::subject::ACCEPTS_FOLDER,
+        )],
         ..request
     };
     let text = requests_lines(agent, &[patch], Handles::default());
+    assert!(
+        text.contains(
+            "\n    accept  Allow this folder in this chat: Codex may keep writing in that folder \
+             until this chat closes.\n"
+        ),
+        "{text}"
+    );
     assert!(
         text.contains("\n  +\tlet a = 1;\\u{1b}[2K\\u{202e}\n  ```\n"),
         "{text}"
@@ -1701,7 +1771,7 @@ fn a_follow_up_says_whether_it_went_now_or_waits() {
             &standing,
             Handles::default()
         ),
-        "; it waits, unsent, until the agent's current turn ends, then starts"
+        "; it waits, unsent, and starts once the agent can take it"
     );
     standing.result.diagnostic = Some(cagents::agent_execution::WAITS_FOR_SLOT.into());
     assert_eq!(
@@ -1732,7 +1802,7 @@ fn an_interrupt_says_what_it_withdrew_and_what_runs_next() {
     assert_eq!(
         said(&[one], Some(message)),
         format!(
-            "\nWithdrew your waiting prompt, never sent: run {}\nA message that was waiting runs next: run {}",
+            "\nWithdrew your waiting prompt, never sent: run {}\nWhat was waiting runs next: run {}",
             name(one),
             name(message)
         )
@@ -1900,6 +1970,30 @@ fn follow_ups_and_controls_take_handles_positionally() {
 }
 
 #[test]
+fn an_answer_names_its_prompt_and_a_refused_one_says_how_to_read_the_next() {
+    assert_eq!(
+        answered_line(Some("Claude: Bash\u{1b}[2J"), "r0f", "allow"),
+        "Answered \"Claude: Bash\\u{1b}[2J\" with allow"
+    );
+    for untitled in [None, Some(" ")] {
+        assert_eq!(
+            answered_line(untitled, "r0f", "allow"),
+            "Answered r0f with allow"
+        );
+    }
+    let gone = unanswered(AppError::new("agent", cagents::chat::PROMPT_GONE), "1a2b");
+    assert!(gone.message.starts_with(cagents::chat::PROMPT_GONE));
+    assert!(
+        gone.message
+            .ends_with(" agent requests 1a2b` lists what it asks now"),
+        "{}",
+        gone.message
+    );
+    let other = unanswered(AppError::new("agent", "Try again"), "1a2b");
+    assert_eq!(other.message, "Try again");
+}
+
+#[test]
 fn interrupt_requires_explicit_background_permission() {
     assert!(
         matches!(parse(&["interrupt", "1a2b", "--including-subagents"]),
@@ -1970,6 +2064,26 @@ fn a_settings_change_says_what_the_agent_uses_and_when() {
         settings_line("reviewer", &applied),
         "Agent reviewer now uses model opus, effort high, fast mode off"
     );
+    // A chat showing the command still reads the run it was sent as.
+    for human in [
+        "Accepted agent 1a2b3c4d run 5e6f7a8b",
+        "agent 1a2b3c4d (claude) run 5e6f7a8b Succeeded\n\nDone",
+    ] {
+        let mut output = CommandOutput {
+            command: "agent.send",
+            data: json!({}),
+            human: human.into(),
+        };
+        add_settings(&mut output, "1a2b3c4d", &applied);
+        assert!(
+            output
+                .human
+                .contains("\nAgent 1a2b3c4d now uses model opus")
+        );
+        assert_eq!(output.data["settings"]["model"], "opus");
+        assert_eq!(read_run(&output.human), read_run(human));
+        assert_eq!(read_run(human).unwrap().agent, "1a2b3c4d");
+    }
     assert_eq!(
         settings_line(
             "reviewer",
@@ -2271,6 +2385,32 @@ fn a_status_names_the_limit_and_account_without_moving_its_run_line() {
         background: None,
         standing: None,
     };
+    // Any session's agent has its session's ID for a handle, and a chat no
+    // agent record is of has only that.
+    let mut other = member.clone();
+    other.session.id = cagents::model::TerminalId::new();
+    other.session.lineage = cagents::agent_execution::Lineage(other.session.id);
+    other.session.delegation = None;
+    let listed = || vec![member.clone(), other.clone()];
+    for handle in [id.to_string(), agent.to_string()] {
+        assert_eq!(
+            named_elsewhere(listed(), &handle).unwrap(),
+            Some(Named::Agent(agent))
+        );
+    }
+    let chat = other.session.id.to_string();
+    let named = named_elsewhere(listed(), &chat).unwrap().unwrap();
+    assert_eq!(named, Named::Chat(Box::new(other.clone())));
+    assert_eq!(named.id().to_string(), chat);
+    assert_eq!(named_elsewhere(listed(), &chat[..3]).unwrap(), None);
+    assert_eq!(
+        named_elsewhere(listed(), &AgentId::new().to_string()).unwrap(),
+        None
+    );
+    assert!(named_elsewhere(vec![other.clone(), other.clone()], &chat).is_err());
+    other.session.relation = Relation::Myself;
+    assert_eq!(named_elsewhere(vec![other], &chat).unwrap(), None);
+
     let members = [member];
     assert!(member_of(&members, AgentId::new()).is_none());
     let found = member_of(&members, agent);

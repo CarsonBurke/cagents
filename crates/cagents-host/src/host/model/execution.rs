@@ -2,6 +2,7 @@
 
 mod admission;
 pub(super) mod limits;
+pub(super) mod sandbox;
 pub(super) mod saved_conversation;
 
 pub(in crate::host) use admission::Selection;
@@ -26,6 +27,10 @@ use std::collections::{BTreeMap, BTreeSet};
 /// Prefixes the key of the run that sends an agent's first prompt again after
 /// its provider asked it to sign in; the first run's ID follows.
 pub(in crate::host) const RESUMED_SIGN_IN_KEY: &str = "resume-sign-in:";
+
+/// How the diagnostic begins of a run that another agent than its owner
+/// stopped; that agent's session follows.
+const STOPPED_BY_ANOTHER: &str = "Another agent stopped this run, from session ";
 
 // Archived automation agents keep their records and session IDs for Run
 // history. The view excludes them before any live inventory or limit is read.
@@ -2195,14 +2200,32 @@ impl Registry {
         }
     }
 
-    /// An agent that another agent started in the provider's `conversation`,
-    /// closed or not. Reopened from the provider's history, a conversation has
+    /// An open agent that another agent started in the provider's
+    /// `conversation`. Reopened from the provider's history, a conversation has
     /// a session no agent is in. A chat's record names its conversation. A
     /// terminal's names one it was started to resume; one seen in it later is
     /// known to its pane alone.
-    pub(in crate::host) fn agent_started_with(
+    pub(in crate::host) fn open_agent_started_with(
         &self,
         conversation: &str,
+    ) -> Result<Option<Agent>, String> {
+        self.agent_started_in(conversation, false)
+    }
+
+    /// [`Self::open_agent_started_with`], or else the closed agent that had
+    /// the conversation last. Closing an agent ends what it may do but not the
+    /// sandbox its conversation runs in.
+    pub(in crate::host) fn open_or_closed_agent_started_with(
+        &self,
+        conversation: &str,
+    ) -> Result<Option<Agent>, String> {
+        self.agent_started_in(conversation, true)
+    }
+
+    fn agent_started_in(
+        &self,
+        conversation: &str,
+        or_closed: bool,
     ) -> Result<Option<Agent>, String> {
         let conversation = conversation.to_lowercase();
         if conversation.is_empty() {
@@ -2216,11 +2239,13 @@ impl Registry {
                      WHERE kind = 'terminal' AND instr(lower(descriptor), ?1) > 0
                  )
                  SELECT record, session_id IS NOT NULL AND session_id IN seen AS shown
-                 FROM agents WHERE shown OR instr(lower(record), ?1) > 0",
+                 FROM agents
+                 WHERE (closed = 0 OR ?2) AND (shown OR instr(lower(record), ?1) > 0)
+                 ORDER BY closed, closed * rowid DESC",
             )
             .and_then(|mut query| {
                 query
-                    .query_map([&conversation], |row| {
+                    .query_map(params![conversation, or_closed], |row| {
                         Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?))
                     })?
                     .collect::<Result<Vec<_>, _>>()
@@ -4600,6 +4625,34 @@ impl Registry {
         Ok(true)
     }
 
+    /// Notes on the unfinished `run` that `by`, an agent that doesn't own it,
+    /// is stopping it, for the run's owner to read once it ended so. `None`
+    /// takes that back, where it couldn't be stopped. A run that says
+    /// something already, as that it waits for a slot, never started.
+    pub(in crate::host) fn note_run_stopped_by(
+        &mut self,
+        run: RunId,
+        by: Option<Lineage>,
+    ) -> Result<(), String> {
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|error| error.to_string())?;
+        let mut run = read_agent_run(&tx, run)?;
+        let said = run.result.diagnostic.as_deref();
+        if run.state.is_terminal() || said.is_some_and(|said| !said.starts_with(STOPPED_BY_ANOTHER))
+        {
+            return Ok(());
+        }
+        run.result.diagnostic = by.map(|by| format!("{STOPPED_BY_ANOTHER}{by}"));
+        tx.execute(
+            "UPDATE agent_runs SET record = ?2 WHERE id = ?1",
+            params![run.id.to_string(), encode(&run)?],
+        )
+        .map_err(|error| error.to_string())?;
+        tx.commit().map_err(|error| error.to_string())
+    }
+
     /// Cancels `run` as its agent closes. Unlike its dispatcher, the close
     /// cannot tell whether a claimed prompt reached the provider, so only a
     /// queued one gives its message back.
@@ -4791,6 +4844,11 @@ fn apply_run_update(
         Update::Waiting => run.state = State::Waiting,
         Update::Resumed => run.state = State::Running,
         Update::Finished { state, mut result } => {
+            let stopped_by = run
+                .result
+                .diagnostic
+                .clone()
+                .filter(|said| said.starts_with(STOPPED_BY_ANOTHER));
             // One that waited for an agent slot starts no more.
             result.diagnostic.take_if(|said| said == WAITS_FOR_SLOT);
             // The turn a usage limit stopped may go on under another account.
@@ -4860,7 +4918,10 @@ fn apply_run_update(
                 && matches!(state, State::Failed | State::Cancelled)
                 && (settler != Settler::Close || run_is_unsent(tx, id)?)
             {
-                super::mailbox::return_run_message_in(tx, id)?;
+                let returned = super::mailbox::return_run_message_in(tx, id)?;
+                if returned && result.diagnostic.as_deref() == Some(UNVERIFIED_BEHIND) {
+                    result.diagnostic = Some(UNVERIFIED_BEHIND_MESSAGE.into());
+                }
             }
             // What follows an update's stop is not for it to promise once
             // the agent closes, or its owner interrupted it and withdrew
@@ -4943,6 +5004,12 @@ fn apply_run_update(
                 if result.diagnostic.is_none() {
                     result.diagnostic = went_on;
                 }
+            }
+            if let Some(by) = stopped_by.filter(|_| state != State::Succeeded) {
+                result.diagnostic = Some(match result.diagnostic.take() {
+                    Some(ended) if !ended.starts_with(&by) => format!("{by}\n{ended}"),
+                    _ => by,
+                });
             }
             result.bound();
             run.result = result;
@@ -5271,6 +5338,9 @@ const STOPPED_BEHIND_MESSAGE: &str = "Not run: the agent's process stopped durin
 /// Why a prompt waiting behind a run interrupted without proof of its outcome
 /// was not sent.
 pub(crate) const UNVERIFIED_BEHIND: &str = "Not sent: the run ahead of it was interrupted without proof of its outcome. Inspect the conversation before continuing the agent";
+/// [`UNVERIFIED_BEHIND`] of a run made of a message, which went back to wait
+/// for the conversation: sent again, it would arrive twice.
+const UNVERIFIED_BEHIND_MESSAGE: &str = "Not run: the run ahead of it was interrupted without proof of its outcome. The message waits for the conversation and arrives there once it runs again; do not send it again";
 
 /// The earliest of `agent`'s runs that has not finished, if any.
 fn active_run(db: &Connection, agent: AgentId) -> Result<Option<RunId>, String> {

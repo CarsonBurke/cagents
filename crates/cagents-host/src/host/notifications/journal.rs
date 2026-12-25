@@ -86,7 +86,19 @@ fn placeholders(count: usize) -> String {
     sql
 }
 
+impl From<String> for OpenError {
+    fn from(error: String) -> Self {
+        Self::Retryable(error)
+    }
+}
+
 impl Journal {
+    /// As [`Self::open`] for the broker, which alone writes to it. A reader
+    /// that has the damaged file open goes on reading that one.
+    fn open_or_repair(path: &Path) -> Result<Self, OpenError> {
+        crate::host::damaged::open_or_repair(path, |db, _| rollback::count_on(db), Self::open)
+    }
+
     pub fn open(path: &Path) -> Result<Self, OpenError> {
         crate::secure_file::prepare_private_sqlite_file(path).map_err(OpenError::retryable)?;
         // A URI preserves non-UTF8 filesystem names and quotes SQLite's URI
@@ -1092,6 +1104,24 @@ impl Journal {
         tx.commit().map_err(|error| format_error(&error))
     }
 
+    /// Replaces what `notice` says with its event as it is now, and durably
+    /// withdraws the toast that said otherwise. It stays as read as it was.
+    pub fn restate(&mut self, notice: &Notice) -> Result<(), String> {
+        let event = serde_json::to_string(&notice.event).map_err(|error| error.to_string())?;
+        let id = notice.id.to_string();
+        let tx = self.0.transaction().map_err(|error| error.to_string())?;
+        tx.execute(
+            "UPDATE attention_notices SET event = ?1 WHERE id = ?2",
+            params![event, id],
+        )
+        .map_err(|error| error.to_string())?;
+        if notice.delivered {
+            remember_notice_withdrawal(&tx, &notice.event.target.storage_key(), &id)
+                .map_err(|error| error.to_string())?;
+        }
+        tx.commit().map_err(|error| error.to_string())
+    }
+
     pub fn acknowledge(&mut self, id: Uuid) -> Result<Option<String>, String> {
         let tx = self.0.transaction().map_err(|error| error.to_string())?;
         let key = acknowledge_notice(&tx, id).map_err(|error| error.to_string())?;
@@ -1384,7 +1414,7 @@ impl Reopening {
             .ok_or(OpenError::Permanent(
                 "Notification data directory is unavailable",
             ))
-            .and_then(Journal::open);
+            .and_then(Journal::open_or_repair);
         Self {
             path,
             journal,
@@ -1439,7 +1469,7 @@ impl Reopening {
         if now < self.retry_at()? {
             return None;
         }
-        match Journal::open(path) {
+        match Journal::open_or_repair(path) {
             Ok(journal) => match std::mem::replace(&mut self.journal, Ok(journal)) {
                 Err(OpenError::Retryable(error)) => Some(error),
                 _ => unreachable!("a reopen deadline requires a retryable failure"),

@@ -18,6 +18,14 @@ mod prove;
 #[cfg(any(feature = "host", feature = "ui"))]
 pub use prove::*;
 
+/// "ssh-agent (PID 4242)", or "A process (PID 4242)" once it has gone.
+pub fn named_process(name: Option<&str>, pid: u32) -> String {
+    match name {
+        Some(name) => format!("{name} (PID {pid})"),
+        None => format!("A process (PID {pid})"),
+    }
+}
+
 /// Why Close kept a pane, for the person who asked.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KeptPane {

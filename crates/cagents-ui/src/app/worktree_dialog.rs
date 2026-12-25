@@ -443,6 +443,28 @@ impl WorktreeDialog {
             .outcome(self.draft.requested_branch(), &self.draft.base)
     }
 
+    /// What a screen reader hears while the fields keep the keyboard: an
+    /// error, or what is known about the text. Nothing here follows each
+    /// letter, or the last answer would never be heard to its end.
+    fn words(&self) -> Option<String> {
+        if let Some(error) = &self.error {
+            return Some(error.message.clone());
+        }
+        if self.busy() {
+            return None;
+        }
+        let words = [
+            self.issue_words(),
+            // How many there are changes as they are narrowed down.
+            self.offered()
+                .map(|_| "Existing branches are offered below.".to_owned()),
+            self.outcome()
+                .map(|outcome| outcome_text(&outcome, &self.compared).0),
+        ];
+        let words: Vec<_> = words.into_iter().flatten().collect();
+        (!words.is_empty()).then(|| words.join(" "))
+    }
+
     fn can_submit(&self) -> bool {
         !self.busy() && !self.create_when_answered && !self.draft.branch.trim().is_empty()
     }
@@ -1129,9 +1151,15 @@ impl Cagents {
             ],
         };
         let mut rows: Vec<Element<'_, Message>> = vec![
-            widget::column::with_children(heading)
-                .spacing(space::XS)
-                .into(),
+            // In one place whatever else comes and goes, so that a change of
+            // its words is a change to the same region.
+            widget::column::with_children(vec![
+                widget::column::with_children(heading)
+                    .spacing(space::XS)
+                    .into(),
+                crate::interaction::said(widget::Id::new("dialog.worktree.said"), dialog.words()),
+            ])
+            .into(),
             field(
                 "Branch or Linear issue",
                 input(
@@ -2071,22 +2099,6 @@ mod tests {
         assert!(app.worktree_operations.is_empty());
     }
 
-    fn escape(captured: bool) -> Message {
-        let key = keyboard::Key::Named(keyboard::key::Named::Escape);
-        Message::KeyEvent {
-            event: keyboard::Event::KeyPressed {
-                key: key.clone(),
-                modified_key: key,
-                physical_key: keyboard::key::Physical::Code(keyboard::key::Code::Escape),
-                location: keyboard::Location::Standard,
-                modifiers: keyboard::Modifiers::empty(),
-                text: None,
-                repeat: false,
-            },
-            captured,
-        }
-    }
-
     /// A long Git error scrolls with the fields; Cancel and Create stay in
     /// reach at the scaled minimum window, with the options open too.
     #[test]
@@ -2143,21 +2155,30 @@ mod tests {
     }
 
     /// Escape closes the dialog on the first press although its focused
-    /// field captures the key to blur itself, and stops a running
+    /// field would take the key to blur itself, and stops a running
     /// resolution.
     #[test]
     fn escape_from_a_focused_field_closes_the_dialog() {
+        use super::super::dialog_ui::tests::{key_press, press};
         let Fixture { mut app, .. } = fixture();
         // Under a dialog mounted above the form, the key is not the form's.
         app.settings_ui.reset_confirm = true;
-        let _ = app.update(escape(true));
+        let _ = press(
+            &mut app,
+            widget::Id::new("dialog.reset-settings.cancel"),
+            key_press(keyboard::key::Named::Escape),
+        );
+        assert!(!app.settings_ui.reset_confirm);
         assert!(app.dialogs.worktree.is_some());
-        app.settings_ui.reset_confirm = false;
 
         let _ = app.update(Message::WorktreeBranchChanged("feature/one".into()));
         let _ = app.update(Message::SubmitWorktree);
         let token = dialog(&app).resolving.as_ref().unwrap().token.clone();
-        let _ = app.update(escape(true));
+        let _ = press(
+            &mut app,
+            worktree_dialog_focus_id(),
+            key_press(keyboard::key::Named::Escape),
+        );
         assert!(app.dialogs.worktree.is_none());
         assert!(token.is_cancelled());
     }
@@ -2644,6 +2665,89 @@ mod tests {
             said(app),
             ("Creates a new branch from origin/main.".into(), None)
         );
+    }
+
+    /// The lines around the Branch field change while the keyboard is in it.
+    /// Someone who can't see them hears what each answer means, and is not
+    /// talked over at every key.
+    #[test]
+    fn what_the_branch_would_make_is_said_once_and_not_at_each_key() {
+        use crate::repository::test_fixture::git::git;
+        use iced_accessibility::accesskit::Live;
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        git(root, &["init", "-q", "-b", "main"]);
+        git(root, &["commit", "-q", "--allow-empty", "-m", "Start"]);
+        git(root, &["branch", "release/1.2"]);
+        let refs = RepositoryService::system("git")
+            .worktree_refs(root, &CancellationToken::new())
+            .unwrap();
+
+        let mut fixture = fixture();
+        let app = &mut fixture.app;
+        drop(app.open_worktree_dialog(
+            fixture.project,
+            root.to_owned(),
+            WorktreeDraft::default(),
+            None,
+        ));
+        let id = dialog(app).id;
+        drop(app.update(Message::WorktreeRefsLoaded {
+            dialog: id,
+            result: Ok(Box::new(refs)),
+        }));
+        let said = |app: &Cagents| {
+            let (mut view, _) = app.worktree_dialog_view().unwrap();
+            crate::app::tests::accessible_nodes(
+                &mut view,
+                &crate::app::tests::headless_renderer(),
+                iced::Size::new(800.0, 800.0),
+            )
+            .iter()
+            .filter(|node| node.node().live() == Some(Live::Polite))
+            .filter_map(|node| node.node().label().map(str::to_owned))
+            .collect::<Vec<_>>()
+        };
+        let typed = |app: &mut Cagents, text: &str| {
+            drop(app.update(Message::WorktreeBranchChanged(text.into())));
+            said(app)
+        };
+        assert_eq!(said(app), Vec::<String>::new());
+
+        for text in ["f", "fi", "fix", "fix-1", "fix-12", "ENG-1", "ENG-12"] {
+            assert_eq!(
+                typed(app, text),
+                ["Creates a new branch from main."],
+                "{text}"
+            );
+        }
+        drop(app.update(Message::WorktreeIssueAnswered {
+            typed: "ENG-12".into(),
+            answer: Some(Box::new(IssueAnswer::Unknown(
+                "Linear has no issue ENG-12 you can see.".into(),
+            ))),
+        }));
+        assert_eq!(
+            said(app),
+            ["Linear has no issue ENG-12 you can see. Branch: ENG-12. \
+              Creates a new branch from main."]
+        );
+
+        for text in ["re", "rel"] {
+            assert_eq!(
+                typed(app, text),
+                ["Existing branches are offered below. Creates a new branch from main."],
+                "{text}"
+            );
+        }
+        assert_eq!(
+            typed(app, "release/1.2"),
+            ["Checks out the existing branch release/1.2."]
+        );
+
+        typed(app, "feature..one");
+        drop(app.update(Message::SubmitWorktree));
+        assert_eq!(said(app), ["“feature..one” is not a valid branch name."]);
     }
 
     /// Work committed here and not pushed is missing from a worktree that

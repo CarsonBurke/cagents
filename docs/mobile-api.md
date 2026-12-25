@@ -67,9 +67,36 @@ cagents mobile remove PHONE
 
 Removing a phone also removes it from the devices it was let in on
 [from here](#other-computers). One that can't be reached is named, and the
-desktop asks it again until it has, or the person has it forget the device. A
+desktop asks it again every few minutes while it is open, until it has or the
+person has it forget the device. A
 device the phone was also paired with separately keeps it, and is named too.
-Allowing a phone less here doesn't change what it may do on those devices.
+Allowing a phone less here doesn't change what it may do on those devices until
+it is let in on them from here again, which allows it there just what it may do
+here by then. If a device can't be reached for that, the desktop says that the
+phone may still do there what it could before, and goes on asking the device to
+allow no more than the phone may do here. It never lets the phone in or allows
+it more by itself: once the device answers that the phone may do less there, the
+person is shown what that is, and can allow the rest.
+
+Pairing a phone here again asks about every saved device once more, and says
+which of them let it in now, or may because they haven't answered yet. Only
+those are ticked at first, except any that is already to remove the phone; a
+phone paired for the first time finds every device ticked. Those the person
+doesn't choose this time are asked to remove the phone, as when it is removed
+here, and are named until they have. If that can't be saved, the phone isn't
+paired.
+
+A device does whatever takes something from a phone, however late it is asked.
+It names what a phone may do there at present by a random token, new after each
+request and each removal there, and lets a phone in or allows it more only for a
+request with that token. Asked about a phone it has named none for, it answers
+with one and lets nothing in; the computer then asks once more with it, as part
+of the same choice by the person, and never when it asks again by itself. So
+removing the phone on either computer ends whatever was asked for it before. A
+device whose cagents is older than this is named until it is updated, and can
+only be asked to remove a phone. A computer whose cagents is older can let a
+phone in on a device until that names a token for the phone; after that, it can
+only take away.
 
 A phone nobody allowed gets a `not_allowed` error (without an `id`) in answer
 to its `hello`, and the bridge exits. So does one whose line in
@@ -413,7 +440,7 @@ Detail requests return one page in the request's `ok` reply.
 | `conversation.send_files` | `session`, `text`, `mode`, `images`, `files` | Sends 1 to 5 staged files, and up to 5 PNGs as `conversation.send_images` takes them, with a message when the conversation has `can_attach_image` set. |
 | `message.outcome` | `key`, `service` | Asks what became of a message sent with that `key`. Needs `message_keys`. See [Messages whose answer was lost](#messages-whose-answer-was-lost). |
 | `conversation.compact` | `session` | Summarises the history to free context. |
-| `conversation.answer` | `session`, `request`, `action`, `answers`, `note` | Answers a pending request. |
+| `conversation.answer` | `session`, `request`, `action`, `answers`, `note` | Answers a pending request by the `id` the conversation shows it with. A request the agent changes, or asks again after a restart, gets a new `id`; an answer to the old one is `not_found` and answers nothing. |
 | `notifications.register` | `phone`, `endpoint`, `p256dh`, `auth`, `signature` | Wakes this phone through its push service. See [Push wake](#push-wake). |
 | `notifications.unregister` | `phone`, `signature` | Stops waking this phone. |
 | `request.answer` | `session`, `token`, `action`, `answers`, `note` | Answers a waiting session's `request` by its `token`, without watching. |
@@ -1239,7 +1266,7 @@ same words. A phone needs no permission for it beyond being paired.
 or out of date, and `reading` until its branches and pull requests have been
 read once, when none listed doesn't mean there are none. `items` are last touched first. An item keeps its `id` when
 its branch gets a pull request, and names nothing on the computer. `title` is
-the best name there is for the work, and `summary` the first sentences written
+the best name there is for the work, and `summary` the first sentence written
 about what it does. `branch` is absent for a pull request whose branch isn't on
 the computer. `size` counts what its commits change, once measured, and
 `uncommitted` the files changed in its checkout since; `unpushed` says the
@@ -1612,6 +1639,21 @@ matched: ask again with `from` as the number already read. `reading` says
 that the computer hasn't read all its histories yet, as just after it
 started, so asking again may find more or change the order; it reads for a
 while before it answers, so a client can ask again at once.
+
+`unsearched` says that the search didn't look through everything that was said,
+so a conversation that matches may be missing. It is absent when the search
+did, without `query`, and from an older computer:
+
+| `unsearched` | Meaning |
+| --- | --- |
+| `reading` | Much of what was said is still to be read for the first time, which can take many minutes. |
+| `latest` | Only the latest is still to be read, which takes a moment. |
+| `partly` | Some of it couldn't be read or searched. |
+| `failed` | None of it could be searched. |
+
+Treat a value you don't know as `partly`. Each passes, so ask again while the
+person looks at the results, but unlike for `reading` above, wait between: a few
+seconds at first and longer after that, or about a minute for `partly`.
 
 The computer runs one of a phone's searches at a time. Of those that wait for
 it only the newest runs, so a client can search as the person types; the ones

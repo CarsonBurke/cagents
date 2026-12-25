@@ -621,8 +621,9 @@ impl Cagents {
             SidebarAction::DismissWorktreeOperation(id) => self.dismiss_worktree_operation(id),
             SidebarAction::EditWorktreeOperation(id) => self.reopen_worktree_operation(id, false),
             SidebarAction::RetryWorktreeOperation(id) => self.reopen_worktree_operation(id, true),
-            SidebarAction::RetryWorktreeDeletion { worktree_id, .. } => {
-                self.handle_project_action(project_ui::Action::RetryDelete(worktree_id))
+            SidebarAction::RetryWorktreeDeletion { project_id, worktree_id } => {
+                let (deletion, next) = self.retry_deletion_from_its_row(project_id, worktree_id);
+                Task::batch([deletion, next])
             }
             SidebarAction::RetryChannelDeletion { channel_id } => {
                 self.handle_channel_ui(channel_ui::Action::RetryFailed(channel_id))
@@ -887,7 +888,6 @@ impl Cagents {
             | SidebarAction::StashesRead { .. }
             | SidebarAction::PublishRemoteChanged { .. }
             | SidebarAction::PublishBranchChanged { .. }
-            | SidebarAction::CancelPublish
             // `apply` already cleared the pending discard, and the
             // dialog it was driving is gone with it.
             | SidebarAction::CancelDiscard
@@ -896,11 +896,19 @@ impl Cagents {
             SidebarAction::RequestStageConflictMarkers { .. }
             | SidebarAction::RequestAbortOperation { .. }
             | SidebarAction::RequestDropStash { .. } => {
+                let handed_on = crate::interaction::keyboard_handed_on();
                 self.sidebar_state
                     .pending_git_confirmation()
                     .map_or_else(Task::none, |pending| {
-                        iced::widget::operation::focus(pending.initial_focus())
-                            .map(cosmic::Action::App)
+                        // From the Delete of a stash that went, the keyboard
+                        // goes on to the next one's.
+                        let focus = match pending {
+                            sidebar::GitConfirmation::DropStash { .. } if handed_on => {
+                                sidebar::git_confirmation_cancel_id()
+                            }
+                            _ => pending.initial_focus(),
+                        };
+                        iced::widget::operation::focus(focus).map(cosmic::Action::App)
                     })
             }
             SidebarAction::RequestDiscard { .. } => {
@@ -1193,9 +1201,18 @@ impl Cagents {
             SidebarAction::CommitMessageChanged { .. }
             | SidebarAction::CommitSubjectEditorAction { .. }
             | SidebarAction::CommitEditorAction { .. } => self.save_unsent_text_soon(),
-            SidebarAction::AmendChanged { key, .. } => {
+            SidebarAction::AmendChanged { key, amend } => {
                 let read = self.load_amended_message(&key);
-                Task::batch([read, self.save_unsent_text_soon()])
+                // "Amend last commit" goes as the commit box comes. The box's
+                // own checkbox stays, and keeps the keyboard.
+                let focus = if amend && !crate::interaction::pointer_pressed_last() {
+                    let scope = self.inspector_panel_scope();
+                    let message = sidebar::commit_message_focus_id_for(scope, &key);
+                    workspace_widget::focus_if_unheld(message).map(cosmic::Action::App)
+                } else {
+                    Task::none()
+                };
+                Task::batch([read, self.save_unsent_text_soon(), focus])
             }
             SidebarAction::CancelMutation { key } => {
                 self.cancel_mutation(&key);
@@ -1228,6 +1245,9 @@ impl Cagents {
                     &key,
                 ))
             }
+            SidebarAction::CancelPublish { key } => crate::ui_controls::return_focus(
+                sidebar::push_focus_id(self.inspector_panel_scope(), &key),
+            ),
             SidebarAction::LoadMoreHistory { key, page } => {
                 if !self.source_control_is_active(&key) {
                     return ControlFlow::Break(Task::none());

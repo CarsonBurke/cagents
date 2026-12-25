@@ -546,6 +546,19 @@ where
         }
     }
 
+    /// The accessibility nodes of the field's own menu while it is open over
+    /// the window, for the widget that makes the field's nodes to add. `tree`
+    /// is this widget's own, and `offset` moves what it lays out to where the
+    /// window shows it. A menu that is a popup of its own has its own tree.
+    #[cfg(feature = "a11y")]
+    pub fn open_menu_nodes(&self, tree: &Tree, offset: Vector) -> iced_accessibility::A11yTree
+    where
+        Message: Clone + 'static,
+    {
+        let menu = &tree.state.downcast_ref::<State>().menu_bar_state;
+        crate::widget::text_context_menu::overlay_nodes(self, tree, menu, offset)
+    }
+
     fn uses_popup_context_menu(&self) -> bool {
         #[cfg(all(wayland_platform, feature = "winit"))]
         if matches!(
@@ -1736,10 +1749,8 @@ pub fn update<'a, Message: Clone + 'static>(
                                     state.cursor.select_all(value);
                                 }
                             } else {
-                                state.cursor.select_range(
-                                    value.previous_start_of_word(position),
-                                    value.next_end_of_word(position),
-                                );
+                                let (start, end) = value.word_at(position);
+                                state.cursor.select_range(start, end);
                             }
                         }
                         state.dragging_state = Some(DraggingState::Selection);

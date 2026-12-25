@@ -2072,12 +2072,7 @@ fn answerable(
         .requests
         .iter()
         .find(|request| request.id == request_id)
-        .ok_or_else(|| {
-            api_error(
-                api::ErrorCode::NotFound,
-                "That request was already answered or withdrawn.",
-            )
-        })?;
+        .ok_or_else(|| api_error(api::ErrorCode::NotFound, chat::PROMPT_GONE))?;
     request
         .complete_answer(action, answers)
         .map_err(|error| unanswerable(&error))
@@ -2134,6 +2129,9 @@ fn not_done(error: &ProtocolError) -> api::Error {
         && chat::failure::unacknowledged(&error.message);
     if unknown {
         outcome_unknown()
+    } else if error.message == chat::PROMPT_GONE {
+        // As one already gone from what the phone was shown is.
+        api_error(api::ErrorCode::NotFound, chat::PROMPT_GONE)
     } else {
         refused(error)
     }
