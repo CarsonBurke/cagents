@@ -1292,20 +1292,29 @@ fn an_edited_message_goes_when_its_pull_request_is_seen_merged_elsewhere() {
 /// earlier edit without replacing the newer save.
 #[test]
 fn aside_merge_edit_is_offered_as_earlier_edit_without_clobbering_newer_edit() {
-    let suggested = message("Warm (#1)", "One.");
+    let suggested = MergeMessage {
+        title: "Warm (#1)".into(),
+        body: "One.".into(),
+    };
     let mut app = crate::app::tests::context_inspector_test_app(true);
     app.merge_pull_request
         .restore_unsent_messages(vec![crate::model::UnsentMerge {
             pull_request: key(),
             suggested: suggested.clone(),
-            message: message("Newer (#1)", "One."),
+            message: MergeMessage {
+                title: "Newer (#1)".into(),
+                body: "One.".into(),
+            },
             earlier: Vec::new(),
         }]);
     app.merge_pull_request
         .restore_aside_messages(vec![crate::model::UnsentMerge {
             pull_request: key(),
             suggested: suggested.clone(),
-            message: message("Older aside (#1)", "One."),
+            message: MergeMessage {
+                title: "Older aside (#1)".into(),
+                body: "One.".into(),
+            },
             earlier: Vec::new(),
         }]);
     // Without touching the dialog, unsent_messages still reports only the newer save.

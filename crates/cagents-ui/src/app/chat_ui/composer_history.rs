@@ -318,6 +318,12 @@ impl Runtime {
         self.unsent_composer().text()
     }
 
+    pub(in crate::app) fn take_consumed_aside(
+        &mut self,
+    ) -> Vec<cagents_ui_composer::history::Prompt> {
+        self.history.take_consumed_aside()
+    }
+
     /// Everything written here and not sent: the drafts that wait, oldest
     /// first, then the current one.
     pub(super) fn unsent_drafts_text(&self) -> String {
