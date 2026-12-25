@@ -450,6 +450,24 @@ pub(super) fn settle_reopened_model(
     settle_in_registry(registry, &boot, &retained)
 }
 
+/// Has the agents whose turns ended with the service an update killed go on
+/// with them, in the permission mode each had there. That service can't have
+/// noted either. `ended` is where the update did.
+#[cfg(target_os = "linux")]
+pub(super) fn continue_ended(host: &SharedHost, ended: &std::path::Path) -> Result<(), String> {
+    let ended = crate::update::EndedChat::read(ended).map_err(|error| error.to_string())?;
+    if ended.is_empty() {
+        return Ok(());
+    }
+    let registry = agent_execution::registry(host)?;
+    let mut registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+    let now_ms = crate::chat::now_ms().unwrap_or(0);
+    for chat in ended {
+        registry.continue_ended_agent(chat.id(), chat.permission_mode(), now_ms)?;
+    }
+    Ok(())
+}
+
 fn settle_in_registry(
     registry: &mut super::model::Registry,
     boot: &crate::model::BootId,

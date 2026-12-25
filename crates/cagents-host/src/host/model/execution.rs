@@ -822,6 +822,32 @@ impl Registry {
         Ok(Some(run))
     }
 
+    /// Has the run under way in `chat` go on, although an update killed the
+    /// service its provider ended with, and its agent keep the permission
+    /// `mode` it had there.
+    #[cfg(target_os = "linux")]
+    pub(in crate::host) fn continue_ended_agent(
+        &mut self,
+        chat: crate::model::TerminalId,
+        mode: Option<&str>,
+        now_ms: u64,
+    ) -> Result<(), String> {
+        let Some(agent) = self.agent_for_session(chat)? else {
+            return Ok(());
+        };
+        let Some(run) = self.mark_update_suspension(agent.id, now_ms)? else {
+            return Ok(());
+        };
+        let Some(mode) = mode else {
+            return Ok(());
+        };
+        self.choose_agent_mode(agent.id, Some(mode))
+            .or_else(|error| {
+                self.clear_update_suspension(run)?;
+                Err(error)
+            })
+    }
+
     /// Withdraws [`Self::mark_update_suspension`]'s mark when the provider
     /// refused to stop the run's turn, which goes on as before.
     pub(in crate::host) fn clear_update_suspension(&mut self, run: RunId) -> Result<(), String> {
