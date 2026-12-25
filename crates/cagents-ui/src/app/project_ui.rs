@@ -99,10 +99,8 @@ impl Cagents {
     /// projects aren't on this computer.
     pub(super) fn folder_beside_projects(&self) -> Option<PathBuf> {
         (!crate::device::is_remote())
-            .then(|| self.sidebar_model.projects.last())
+            .then(|| self.beside_last_project())
             .flatten()
-            .and_then(|project| project.folder().parent())
-            .map(Path::to_owned)
     }
 }
 
