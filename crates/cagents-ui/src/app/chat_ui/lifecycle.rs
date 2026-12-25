@@ -3188,11 +3188,13 @@ impl Cagents {
     pub(in crate::app) fn chat_has_parked_runtime(&self, card: CardId) -> bool {
         self.chat_ui.parked.contains_key(&card)
     }
+    /// Why the window can't go for a chat whose pane isn't live to say so.
     pub(in crate::app) fn parked_chat_restart_blocker(&self) -> Option<&'static str> {
         self.chat_ui
             .parked
             .values()
             .find_map(|runtime| runtime.restart_blocker())
+            .or_else(|| self.stashed_attachments_blocker())
     }
     /// The conversation a close of `card` would stop while it is working, or
     /// while something it left running goes on, and whether that is known.

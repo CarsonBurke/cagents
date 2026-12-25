@@ -1439,6 +1439,53 @@ mod tests {
         );
     }
 
+    /// Attachments the chat's computer didn't receive are held by this window
+    /// alone. A close says it discards them, and keeps the text around them.
+    #[test]
+    fn a_close_asks_before_discarding_attachments_a_device_did_not_receive() {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let project = tempfile::tempdir().unwrap();
+        let card = live_chat_in(&mut app, Provider::Claude, project.path(), Some("unsent"));
+        write(&mut app, card, "read this");
+        app.leave_attachment_unsent(card);
+        assert!(app.window_close_transient_blocker().is_some());
+        assert!(app.window_update_blocker().is_some());
+
+        drop(app.update(Message::CloseCard(card)));
+        assert!(app.chat_close_asked(card));
+        let text = dialog_text(&app);
+        assert!(
+            text.contains("discards the attachments its computer hasn't received"),
+            "{text}"
+        );
+        assert!(
+            text.contains("Unsent and queued messages come back"),
+            "{text}"
+        );
+        drop(app.update(Message::CancelChatClose));
+        assert!(app.close_loses_attachments(card), "Keep open keeps them");
+
+        // A working chat's own question says so too.
+        let handle = chat_runtime(&app, card).handle().unwrap().clone();
+        let mut snapshot = (*handle.snapshot()).clone();
+        snapshot.busy = true;
+        handle.publish_snapshot_for_test(snapshot);
+        drop(app.update(Message::EndCard(card)));
+        let text = dialog_text(&app);
+        assert!(text.contains("It is still working"), "{text}");
+        assert!(
+            text.contains("Attachments its computer hasn't received are discarded."),
+            "{text}"
+        );
+        drop(app.update(Message::CancelChatClose));
+
+        // A pane that isn't live to say so holds the window all the same.
+        app.chat_forget(card);
+        app.cards.insert(card, CardRuntime::Loading);
+        assert!(app.close_loses_attachments(card));
+        assert!(app.window_close_transient_blocker().is_some());
+    }
+
     /// A message the reopened conversation's history shows arrived is not
     /// offered again.
     #[test]
