@@ -174,6 +174,8 @@ pub use cagents_repository::worktree_content;
 pub mod worktree_creation;
 pub mod worktree_deletion;
 pub mod worktree_setup;
+#[cfg(feature = "host")]
+pub mod worktree_snapshot;
 pub use terminal::ipc as terminal_ipc;
 /// The shared half of the sidebar model. Ungated: the CLI mutates it, the
 /// daemon owns it and the UI mirrors it, so all three lanes name these types.

@@ -234,6 +234,7 @@ impl Inner {
                 Ok(removed) => tracing::info!(
                     path = %removed.path.display(),
                     branch = item.branch.as_deref().unwrap_or_default(),
+                    snapshot = removed.snapshot.as_ref().map(|snapshot| snapshot.refname.as_str()),
                     "deleted a finished worktree and kept its branch"
                 ),
                 Err(_) if cancellation.is_cancelled() => return Ok(()),

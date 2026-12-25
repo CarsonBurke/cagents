@@ -1402,7 +1402,10 @@ impl Removal {
             if is_free(path) {
                 let service = crate::repository::RepositoryService::system("git");
                 super::retire(&service, &self.common, path).map_err(io::Error::other)?;
-            } else if !self.is_back(path)? {
+            } else if !self.is_back(path)?
+                // A later worktree's record can have the same inode.
+                && crate::workspace_model::names_checkout(self.admin(), path)
+            {
                 // Git doesn't remove its record of a worktree while something
                 // else is in its place, and would hold on to the branch.
                 fs::remove_dir_all(self.admin())?;
