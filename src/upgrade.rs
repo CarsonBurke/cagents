@@ -1,5 +1,7 @@
 //! Shared exact-session recovery authority and durable daemon upgrade handoff.
 pub mod floor;
+#[cfg(any(feature = "host", feature = "ui"))]
+mod left_running;
 pub mod recovery;
 #[cfg(all(target_os = "macos", any(feature = "host", feature = "ui")))]
 mod surviving_darwin;
@@ -421,48 +423,10 @@ impl SurvivorEvidence<'_> {
         executable: &Path,
         mut arguments: impl Iterator<Item = &'a [u8]>,
     ) -> bool {
-        use crate::agent::Provider;
-
-        let Some((provider, _)) = self.exact_identity else {
-            return false;
-        };
-        let Some(name) = executable.file_name().and_then(|name| name.to_str()) else {
-            return false;
-        };
-        let name = name.strip_suffix(" (deleted)").unwrap_or(name);
-        arguments.next(); // argv[0] is supplied by the caller, not the kernel.
-        let observed = match name {
-            name if Provider::is_interpreter(name) => match (name, arguments.next()) {
-                ("bun", Some(b"run")) => arguments
-                    .next()
-                    .filter(|script| is_omp_package_cli(script))
-                    .map(|_| Provider::Omp),
-                ("bun", Some(script)) if is_omp_package_cli(script) => Some(Provider::Omp),
-                (_, script) => script
-                    .and_then(|script| std::str::from_utf8(script).ok())
-                    .and_then(|script| Provider::from_script(Path::new(script))),
-            },
-            "codex-aarch64-apple-darwin"
-            | "codex-x86_64-apple-darwin"
-            | "codex-aarch64-unknown-linux-musl"
-            | "codex-x86_64-unknown-linux-musl" => Some(Provider::Codex),
-            ".claude-wrapped" if is_nix_wrapped_image(executable, "claude-code-") => {
-                Some(Provider::Claude)
-            }
-            ".omp-wrapped" if is_nix_wrapped_image(executable, "omp-") => Some(Provider::Omp),
-            name if executable
-                .parent()
-                .is_some_and(|directory| directory.ends_with("claude/versions"))
-                && name
-                    .bytes()
-                    .next()
-                    .is_some_and(|byte| byte.is_ascii_digit()) =>
-            {
-                Some(Provider::Claude)
-            }
-            name => Provider::from_program(name),
-        };
-        observed == Some(provider) && self.has_conversation_selector(arguments)
+        self.exact_identity.is_some_and(|(provider, _)| {
+            provider_running(executable, &mut arguments) == Some(provider)
+                && self.has_conversation_selector(arguments)
+        })
     }
 
     fn may_own_conversation<'a>(
@@ -535,6 +499,51 @@ impl SurvivorEvidence<'_> {
 
     fn carries_marker<'a>(&self, mut entries: impl Iterator<Item = &'a [u8]>) -> bool {
         entries.any(|entry| self.markers.iter().any(|marker| entry == marker.as_bytes()))
+    }
+}
+
+/// The provider whose program a process runs, judged by the image the kernel
+/// names. Leaves `arguments` at those the program itself was given.
+#[cfg(any(feature = "host", feature = "ui"))]
+fn provider_running<'a>(
+    executable: &Path,
+    arguments: &mut impl Iterator<Item = &'a [u8]>,
+) -> Option<crate::agent::Provider> {
+    use crate::agent::Provider;
+
+    let name = executable.file_name()?.to_str()?;
+    let name = name.strip_suffix(" (deleted)").unwrap_or(name);
+    arguments.next(); // argv[0] is supplied by the caller, not the kernel.
+    match name {
+        name if Provider::is_interpreter(name) => match (name, arguments.next()) {
+            ("bun", Some(b"run")) => arguments
+                .next()
+                .filter(|script| is_omp_package_cli(script))
+                .map(|_| Provider::Omp),
+            ("bun", Some(script)) if is_omp_package_cli(script) => Some(Provider::Omp),
+            (_, script) => script
+                .and_then(|script| std::str::from_utf8(script).ok())
+                .and_then(|script| Provider::from_script(Path::new(script))),
+        },
+        "codex-aarch64-apple-darwin"
+        | "codex-x86_64-apple-darwin"
+        | "codex-aarch64-unknown-linux-musl"
+        | "codex-x86_64-unknown-linux-musl" => Some(Provider::Codex),
+        ".claude-wrapped" if is_nix_wrapped_image(executable, "claude-code-") => {
+            Some(Provider::Claude)
+        }
+        ".omp-wrapped" if is_nix_wrapped_image(executable, "omp-") => Some(Provider::Omp),
+        name if executable
+            .parent()
+            .is_some_and(|directory| directory.ends_with("claude/versions"))
+            && name
+                .bytes()
+                .next()
+                .is_some_and(|byte| byte.is_ascii_digit()) =>
+        {
+            Some(Provider::Claude)
+        }
+        name => Provider::from_executable(&executable.with_file_name(name)),
     }
 }
 
@@ -1471,12 +1480,12 @@ pub mod handoff {
     pub const MAX_SESSIONS: usize = MAX_TERMINALS + MAX_CHATS;
     const FILE: &str = "daemon-upgrade.json";
     const ABANDONED_FILE: &str = "daemon-upgrade.abandoned.json";
-    #[cfg(target_os = "macos")]
-    const ABANDONED_JOB_PREFIX: &str = "daemon-upgrade.abandoned.";
+    /// Before the ID of a later archive, or of the update job it came from.
+    const ABANDONED_PREFIX: &str = "daemon-upgrade.abandoned.";
 
-    #[cfg(target_os = "macos")]
-    fn canonical_job(job: &str) -> bool {
-        uuid::Uuid::parse_str(job).is_ok_and(|id| id.to_string() == job)
+    #[cfg(any(target_os = "macos", feature = "host", test))]
+    fn canonical_id(id: &str) -> bool {
+        uuid::Uuid::parse_str(id).is_ok_and(|parsed| parsed.to_string() == id)
     }
 
     /// Enforce the durable limit while serializing, before allocating a full
@@ -1799,7 +1808,7 @@ pub mod handoff {
                                 .terminal
                                 .as_ref()
                                 .is_some_and(|source| source.id == terminal.source.id)
-                            && chat.launch.terminal_recipe().as_ref() == Some(&terminal.recipe)
+                            && chat.launch.resumes_in_terminal(&terminal.recipe)
                     });
                 if paired_codex {
                     let terminal = self
@@ -2037,7 +2046,7 @@ pub mod handoff {
             .as_deref()
             .ok_or("Upgrade pair is missing")?;
         if chat.launch.provider != crate::agent::Provider::Codex
-            || chat.launch.terminal_recipe().as_ref() != Some(&terminal.recipe)
+            || !chat.launch.resumes_in_terminal(&terminal.recipe)
             || (terminal.source.resume_hint != original.resume_hint
                 && terminal
                     .source
@@ -2570,6 +2579,14 @@ pub mod handoff {
             }))
         }
 
+        /// Whether an update stopped partway and left a checkpoint no daemon
+        /// can safely replay. Only abandoning it lets the next one start.
+        pub(crate) fn holds_interrupted_update(&self) -> Result<bool, String> {
+            Ok(self
+                .checkpoint_status()?
+                .is_some_and(|checkpoint| checkpoint.phase != Phase::Ready))
+        }
+
         fn startup_inventory(&self) -> Result<StartupInventory, String> {
             self.open_evidence(FILE).map(StartupInventory)
         }
@@ -2922,8 +2939,12 @@ pub mod handoff {
             .map(Some)
         }
 
+        /// Set the checkpoint aside beside any archive abandoned before it.
         pub fn archive(&self) -> Result<PathBuf, String> {
-            self.archive_as(ABANDONED_FILE)
+            match fs_safety::metadata_beneath(&self.root, Path::new(ABANDONED_FILE)) {
+                Err(error) if error.is_not_found() => self.archive_as(ABANDONED_FILE),
+                _ => self.archive_as(&format!("{ABANDONED_PREFIX}{}.json", uuid::Uuid::new_v4())),
+            }
         }
 
         /// Keep the exact failed job separate from any earlier abandonment.
@@ -2934,10 +2955,10 @@ pub mod handoff {
             job: &str,
             source: &HostSessionProof,
         ) -> Result<PathBuf, String> {
-            if !canonical_job(job) {
+            if !canonical_id(job) {
                 return Err("Invalid abandoned update job".into());
             }
-            let name = format!("{ABANDONED_JOB_PREFIX}{job}.json");
+            let name = format!("{ABANDONED_PREFIX}{job}.json");
             let identifies_claim = |proof: &HostSessionProof, phase| {
                 proof == source && matches!(phase, Phase::Ready | Phase::Restoring)
             };
@@ -2993,27 +3014,20 @@ pub mod handoff {
         pub fn abandoned_checkpoints(
             &self,
         ) -> Result<impl Iterator<Item = Result<Checkpoint, String>> + '_, String> {
-            #[cfg(target_os = "macos")]
-            let jobs = {
-                let entries =
-                    fs_safety::directory_entries_beneath(&self.root, Path::new(""), 65_536)
-                        .map_err(|error| error.to_string())?;
-                let mut jobs: Vec<_> = entries
+            let mut later: Vec<_> =
+                fs_safety::directory_entries_beneath(&self.root, Path::new(""), 65_536)
+                    .map_err(|error| error.to_string())?
                     .into_iter()
                     .filter_map(|entry| entry.into_string().ok())
                     .filter(|name| {
-                        name.strip_prefix(ABANDONED_JOB_PREFIX)
-                            .and_then(|job| job.strip_suffix(".json"))
-                            .is_some_and(canonical_job)
+                        name.strip_prefix(ABANDONED_PREFIX)
+                            .and_then(|id| id.strip_suffix(".json"))
+                            .is_some_and(canonical_id)
                     })
                     .collect();
-                jobs.sort_unstable();
-                jobs.into_iter()
-            };
-            #[cfg(not(target_os = "macos"))]
-            let jobs = std::iter::empty();
+            later.sort_unstable();
             Ok(std::iter::once(ABANDONED_FILE.to_owned())
-                .chain(jobs)
+                .chain(later)
                 .filter_map(|name| match self.read_named(&name) {
                     Ok(Some(bytes)) => Some(
                         decode_checkpoint(&bytes)
@@ -3664,6 +3678,27 @@ pub mod handoff {
 /// Explicitly abandon automatic replay while retaining every source descriptor.
 /// Requires a stopped daemon and never replaces a previous abandoned archive.
 pub fn abandon() -> Result<Abandoned, String> {
+    abandon_after(|| Ok(()))
+}
+
+/// [`abandon`] for a person who asked only to open cagents. Nobody has looked
+/// for programs the interrupted update left behind, so one that could still
+/// work in a chat refuses this and keeps the checkpoint. Does nothing once the
+/// checkpoint is out of the way, as when another window did this first.
+#[cfg(any(feature = "host", feature = "ui"))]
+pub fn abandon_interrupted() -> Result<(), String> {
+    let interrupted = match handoff::Store::observe_existing()? {
+        Some(store) => store.holds_interrupted_update()?,
+        None => false,
+    };
+    if interrupted {
+        abandon_after(left_running::refuse)?;
+    }
+    Ok(())
+}
+
+/// `admit` runs while the lease keeps every daemon from starting.
+fn abandon_after(admit: impl FnOnce() -> Result<(), String>) -> Result<Abandoned, String> {
     #[cfg(target_os = "macos")]
     let _publication =
         crate::install_guard::reserve_darwin_publication().map_err(|error| error.to_string())?;
@@ -3673,6 +3708,7 @@ pub fn abandon() -> Result<Abandoned, String> {
     let paths = crate::daemon::RuntimePaths::discover().map_err(|error| error.to_string())?;
     let _lease = crate::daemon::HostLease::acquire_for_maintenance(&paths)
         .map_err(|error| error.to_string())?;
+    admit()?;
     let store = handoff::Store::discover()?;
     // Read first: an unreadable checkpoint is still archived, as abandoning is
     // how an operator gets past one.

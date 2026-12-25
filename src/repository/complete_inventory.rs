@@ -22,6 +22,7 @@ pub(super) fn require_complete_inventory(output: &ProcessOutput) -> Result<(), R
             .map(str::trim)
             .find(|line| !line.is_empty())
             .unwrap_or("Git inventory warning");
+        let line = cagents_os::credentials::without_credentials(line);
         let detail: String = line.chars().take(FAILURE_DETAIL_LIMIT).collect();
         return Err(RepositoryError::InvalidOutput {
             field: "worktree_safety",

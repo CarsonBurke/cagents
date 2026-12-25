@@ -46,7 +46,8 @@ impl Runtime {
             || self.auth_error().is_some()
             || self.unanswered().is_some()
             // A later message may have arrived; its own row asks about it.
-            || !self.commands.unconfirmed().is_empty()
+            // One marked lost has its own row too, and holds nothing back.
+            || !self.commands.unconfirmed().iter().all(|message| message.outgoing.lost)
         {
             return None;
         }
@@ -348,7 +349,8 @@ impl Cagents {
         };
         runtime.replace_attachments(prompt.attachments);
         runtime.replace_edited_draft(text_editor::Content::with_text(&prompt.text));
-        self.handle_chat_ui_inner(Action::Submit(target, PromptMode::Send))
+        let sent = self.handle_chat_ui_inner(Action::Submit(target, PromptMode::Send));
+        Task::batch([sent, self.key_goes_to_composer(target.card)])
     }
 }
 
@@ -482,6 +484,46 @@ mod tests {
         }
     }
 
+    /// A message lost with the turn has a row of its own; one that may still
+    /// arrive has the reader wait for it.
+    #[test]
+    fn a_message_lost_with_the_turn_leaves_it_to_try_again() {
+        for lost in [true, false] {
+            let (mut app, card, target, _) =
+                failed(Provider::Claude, vec![asked("ask", "Tidy the notes")], None);
+            app.chat_runtime_mut(target)
+                .unwrap()
+                .commands
+                .restore_unconfirmed(vec![crate::model::UnconfirmedMessage {
+                    text: "And sort them".into(),
+                    attachments: Vec::new(),
+                    mode: chat::PromptMode::Steer,
+                    distinct: true,
+                    sending: crate::model::MessageSending {
+                        key: chat::DeliveryKey::new_v4(),
+                        service: None,
+                        lost,
+                    },
+                    earlier: Vec::new(),
+                }]);
+            assert_eq!(chat_runtime(&app, card).failed_reply().is_some(), lost);
+        }
+    }
+
+    #[test]
+    fn a_key_that_tries_again_leaves_the_keyboard_in_the_message_box() {
+        let items = vec![
+            asked("ask", "Tidy the notes"),
+            error(Provider::Claude, "error", OVERLOADED),
+        ];
+        let (mut app, card, target, _) = failed(Provider::Claude, items, None);
+        drop(app.workspace.resize_viewport(1600.0));
+        let again = app.handle_chat_ui(Action::TryAgain(target));
+        assert!(chat_runtime(&app, card).composer_keys_rest());
+        let composer = card_control_id(card, "chat-composer");
+        assert!(crate::app::tests::task_focuses(again, &composer).0);
+    }
+
     /// Sent again and refused again, it stays the one message.
     #[test]
     fn a_dropped_message_nothing_was_done_for_is_sent_as_it_was() {
@@ -587,6 +629,32 @@ mod tests {
         drop(app.handle_chat_ui(Action::TryAgain(target)));
         let runtime = chat_runtime(&app, card);
         assert_eq!(runtime.composer.text().trim(), "Something else");
+        assert!(sent(&app, card).is_empty());
+        let said = visible_text(&app, card).join("\n");
+        assert!(
+            said.contains("Send what you've written to continue."),
+            "{said}"
+        );
+    }
+
+    /// A file its device didn't receive is for the reader's own next message.
+    #[test]
+    fn a_file_waiting_for_its_device_does_not_go_with_try_again() {
+        let (mut app, card, target, _) = failed(
+            Provider::Claude,
+            vec![
+                asked("ask", "Tidy the notes"),
+                error(Provider::Claude, "error", OVERLOADED),
+            ],
+            Some(OVERLOADED),
+        );
+        assert!(offers(&app, card));
+        app.leave_attachment_unsent(card);
+        assert!(!offers(&app, card));
+        drop(app.handle_chat_ui(Action::TryAgain(target)));
+        let runtime = chat_runtime(&app, card);
+        assert!(runtime.attachment_inserts.unsent.is_some());
+        assert_eq!(runtime.composer.text().trim(), "");
         assert!(sent(&app, card).is_empty());
         let said = visible_text(&app, card).join("\n");
         assert!(

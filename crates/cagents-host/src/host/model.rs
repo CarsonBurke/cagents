@@ -52,6 +52,7 @@ mod command_rollback;
 pub(super) mod command_runs;
 mod command_schema;
 mod commands;
+mod damaged;
 pub(super) use automations::{
     AccountRoute, AccountWait, CANCEL_WAITING, Claimed, SlotRetry, UnsentRun,
 };
@@ -355,7 +356,7 @@ pub(crate) struct Registry {
     path: PathBuf,
     reserved_terminal_ids: std::collections::VecDeque<crate::model::TerminalId>,
     provisional_channels: HashMap<ChannelId, Weak<AtomicBool>>,
-    /// The agent concurrency limits, shared by every connection opened from
+    /// The agent concurrency limit, shared by every connection opened from
     /// this one.
     concurrency: std::sync::Arc<crate::agent_execution::concurrency::Setting>,
     /// Signalled whenever a message is left, by any connection opened from
@@ -471,9 +472,49 @@ impl Registry {
 
     /// Opens the registry in this installation's data directory.
     pub(crate) fn open() -> Result<Self, String> {
-        let dirs = crate::instance::project_dirs()
-            .ok_or_else(|| "the data directory is unavailable".to_owned())?;
-        Self::at(&dirs.data_dir().join("workspace-model.sqlite3"))
+        let path = Self::installed_path()?;
+        crate::damaged_database::finish(&path).map_err(|error| error.to_string())?;
+        Self::at(&path)
+    }
+
+    /// As [`Self::open`], but replaces a damaged registry by what can still be
+    /// read of it. Nothing else may have it open.
+    pub(crate) fn open_or_repair() -> Result<Self, String> {
+        Self::open_or_repair_at(&Self::installed_path()?)
+    }
+
+    fn open_or_repair_at(path: &Path) -> Result<Self, String> {
+        crate::damaged_database::finish(path).map_err(|error| error.to_string())?;
+        if crate::damaged_database::noted(path).is_some()
+            && let Err(error) = damaged::repair(path)
+        {
+            // It may have worked until now, so a full disk that keeps it from
+            // being replaced needn't keep the service from starting. Only one
+            // whose replacement began can't be opened.
+            tracing::error!(%error, "the damaged workspace registry could not be replaced");
+            crate::damaged_database::finish(path).map_err(|error| error.to_string())?;
+        }
+        Self::at(path).or_else(|error| {
+            // A registry that isn't there has nothing to look at.
+            if path.exists() && damaged::repair(path)? {
+                Self::at(path)
+            } else {
+                Err(error)
+            }
+        })
+    }
+
+    /// Has the next start repair this installation's registry if it is
+    /// damaged, which one that reads only its sound pages wouldn't find.
+    pub(crate) fn look_for_damage() -> Result<(), String> {
+        let path = Self::installed_path()?;
+        if let Some(damage) =
+            crate::damaged_database::find(&path).map_err(|error| error.to_string())?
+        {
+            tracing::error!(%damage, "the workspace registry is damaged; the next start repairs it");
+            crate::damaged_database::note(&path);
+        }
+        Ok(())
     }
 
     /// Opens or creates the registry at `path`.
@@ -496,7 +537,7 @@ impl Registry {
             stopping: false,
             provisional_channels: Default::default(),
             concurrency: std::sync::Arc::new(crate::agent_execution::concurrency::Setting::fixed(
-                Default::default(),
+                crate::agent_execution::concurrency::DEFAULT_TOTAL,
             )),
             mail_posted: Default::default(),
             write_turn: super::lock::WriteTurn::for_database(path),
@@ -540,7 +581,7 @@ impl Registry {
         &self.path
     }
 
-    /// Applies `setting`'s agent concurrency limits here and in every
+    /// Applies `setting`'s agent concurrency limit here and in every
     /// connection opened from this one afterwards.
     pub(crate) fn use_concurrency(
         &mut self,
@@ -549,8 +590,8 @@ impl Registry {
         self.concurrency = std::sync::Arc::new(setting);
     }
 
-    /// The agent concurrency limits in effect now.
-    pub(crate) fn concurrency(&self) -> crate::agent_execution::concurrency::Limits {
+    /// How many agent runs may be active at once now.
+    pub(crate) fn concurrency(&self) -> usize {
         self.concurrency.current()
     }
 
@@ -959,7 +1000,7 @@ impl Registry {
         version: u32,
     ) -> Result<(WorkspaceModel, Vec<crate::model::CardId>), String> {
         let model = self.model_snapshot(version)?;
-        let closed = views::store::closed_pane_ids(&self.db)?;
+        let closed = views::store::closed_pane_ids(&self.db, version)?;
         Ok((model, closed))
     }
 

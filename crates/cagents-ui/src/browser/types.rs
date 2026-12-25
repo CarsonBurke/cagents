@@ -537,8 +537,6 @@ pub enum BrowserEvent {
     Delegate(DelegateRequest),
     LifecycleChanged(BrowserLifecycle),
     ClosedByContent,
-    /// A different top-level document became active, even at the same URL.
-    ActiveDocumentChanged,
     /// The page loaded is one the browser host cannot show inline (an agent's
     /// PDF).
     Unrenderable(super::UnrenderableDocument),

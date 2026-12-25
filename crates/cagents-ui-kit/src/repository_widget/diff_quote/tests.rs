@@ -233,3 +233,86 @@ fn a_quote_holds_any_code_and_is_never_long() {
         "{quote}"
     );
 }
+
+/// `text` with `span` replaced.
+fn edited(text: &str, (span, replacement): (Range<usize>, String)) -> String {
+    let mut text = text.to_owned();
+    text.replace_range(span, &replacement);
+    text
+}
+
+/// What `git apply` makes of `text` with a patch's `hunks` alone.
+fn applied_hunks(text: &str, hunks: &str) -> String {
+    let patch =
+        format!("diff --git a/list.txt b/list.txt\n--- a/list.txt\n+++ b/list.txt\n{hunks}");
+    applied(Path::new("list.txt"), Some(text), &patch).unwrap()
+}
+
+/// Whichever lines are selected, staging them, taking them back out of the
+/// index and reverting them in the file agree: what staging some lines makes
+/// is what taking back all the others leaves.
+#[test]
+fn staging_some_lines_is_unstaging_the_others() {
+    for (before, after) in [
+        ("a\nb\nc\nd\n", "a\nB\nC\nC2\nd\n"),
+        ("a\r\nb\r\nc\r\n", "a\nb\r\nC\r\n"),
+        (
+            "x\n1\n2\n3\n4\n5\n6\n7\n8\ny\n",
+            "X\n1\n2\n3\n4\n5\n6\n7\n8\nY\nz\n",
+        ),
+        ("keep\ngone\n", "keep\n"),
+        ("keep\n", "new\nkeep\n"),
+    ] {
+        let model = build_diff(before, after);
+        let rows = model.inline_rows.len();
+        for cut in 0..=rows {
+            let [first, rest] =
+                [0..cut, cut..rows].map(|rows| Lines::new(&model, DiffMode::Inline, rows));
+            for (chosen, others) in [(&first, &rest), (&rest, &first)] {
+                let label = format!("{before:?} to {after:?}, cut at {cut}");
+                let staged = chosen
+                    .hunks(PatchTarget::Before)
+                    .map_or_else(|_| before.to_owned(), |hunks| applied_hunks(before, &hunks));
+                let left = others
+                    .hunks(PatchTarget::After)
+                    .map_or_else(|_| after.to_owned(), |hunks| applied_hunks(after, &hunks));
+                assert_eq!(staged, left, "{label}");
+                let reverted = others
+                    .reversal()
+                    .map_or_else(|_| after.to_owned(), |edit| edited(after, edit));
+                assert_eq!(staged, reverted, "{label}");
+            }
+        }
+    }
+}
+
+/// New lines chosen without the old ones they replace go after those.
+#[test]
+fn an_added_line_alone_follows_the_lines_it_would_have_replaced() {
+    let model = build_diff("A\nB\nend\n", "a\nb\nend\n");
+    let select = |texts: &[&str]| Lines::new(&model, DiffMode::Inline, rows_of(&model, texts));
+    let staged = |texts: &[&str]| {
+        applied_hunks(
+            "A\nB\nend\n",
+            &select(texts).hunks(PatchTarget::Before).unwrap(),
+        )
+    };
+    assert_eq!(staged(&["a", "b"]), "A\nB\na\nb\nend\n");
+    assert_eq!(staged(&["B", "a"]), "A\na\nend\n");
+    let left = |texts: &[&str]| edited("a\nb\nend\n", select(texts).reversal().unwrap());
+    assert_eq!(left(&["A", "B"]), "A\nB\na\nb\nend\n");
+    assert_eq!(left(&["a"]), "b\nend\n");
+}
+
+/// Ending a line that has no line break would stage a change nobody chose.
+#[test]
+fn a_line_is_never_ended_for_another_to_follow_it() {
+    let model = build_diff("a\nb", "a\nb\nc\n");
+    let added = Lines::new(&model, DiffMode::Inline, rows_of(&model, &["c"]));
+    assert!(added.hunks(PatchTarget::Before).is_err());
+    let all = Lines::new(&model, DiffMode::Inline, 0..usize::MAX);
+    assert!(all.takes_every_change());
+    let staged = all.hunks(PatchTarget::Before).unwrap();
+    assert_eq!(applied_hunks("a\nb", &staged), "a\nb\nc\n");
+    assert_eq!(all.count().as_deref(), Some("2 added and 1 removed line"));
+}

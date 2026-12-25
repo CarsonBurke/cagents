@@ -110,8 +110,12 @@ impl Projection {
     }
 }
 
-pub(super) fn focus_report(last_sent: bool, model_focused: bool, assistive: bool) -> Option<bool> {
-    (!assistive && last_sent != model_focused).then_some(model_focused)
+pub(super) fn focus_report(
+    last_sent: Option<bool>,
+    model_focused: bool,
+    assistive: bool,
+) -> Option<bool> {
+    (!assistive && last_sent != Some(model_focused)).then_some(model_focused)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -805,11 +809,12 @@ mod tests {
     }
     #[test]
     fn assistive_focus_handoff_never_reports_old_or_new_pty_focus_and_return_resynchronizes() {
-        assert_eq!(focus_report(true, false, true), None);
-        assert_eq!(focus_report(false, true, true), None);
-        assert_eq!(focus_report(true, false, false), Some(false));
-        assert_eq!(focus_report(false, true, false), Some(true));
-        assert_eq!(focus_report(true, true, false), None);
+        assert_eq!(focus_report(Some(true), false, true), None);
+        assert_eq!(focus_report(Some(false), true, true), None);
+        assert_eq!(focus_report(Some(true), false, false), Some(false));
+        assert_eq!(focus_report(Some(false), true, false), Some(true));
+        assert_eq!(focus_report(Some(true), true, false), None);
+        assert_eq!(focus_report(None, false, true), None);
     }
     #[test]
     fn inclusive_selection_of_either_wide_cell_contains_the_glyph_and_combining_cluster() {

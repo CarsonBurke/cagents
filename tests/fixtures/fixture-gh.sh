@@ -24,11 +24,18 @@
 #       fixtureMergeMessage, {title, body}, is what GitHub proposes for the
 #       merge's commit, and becomes what the merge asked for.
 #       fixtureHeadBranchDeleted says its branch is gone, as after a merge.
-#       fixtureReviewThreads supplies the review threads, when present.
+#       fixtureReviewThreads supplies the review threads, when present. A
+#       comment is the viewer's when its author is `fixture`, and published
+#       unless its commentState is PENDING.
 #       fixtureReviews, each {id, url, state, author: {login}, commit: {oid},
 #       body}, are its reviews, oldest first. Those that can hold it back
 #       are COMMENTED ones, and each author's last of the others. They are by
 #       someone who can push unless authorCanPushToRepository is false.
+#       The viewer's review writes change these two here: starting, submitting
+#       and discarding a pending review, posting, answering, editing and
+#       deleting its comments or published ones, and resolving a thread. Each
+#       is a line of home/.config/fixture-review-writes.tsv: when, what, and
+#       what it said, or `refused` or `limited` before what GitHub didn't do.
 #       fixtureComments are the comments on the pull request itself, in the
 #       shape of the review query's nodes. Posting one adds it here.
 #       fixtureCommits lists its commits' IDs, oldest first, or else it has
@@ -50,6 +57,8 @@
 #   home/.config/fixture-forge-delay  Seconds every answer waits first.
 #   home/.config/fixture-forge-graphql-reset  A Unix timestamp. GraphQL
 #       fails with exhausted primary quota until then; REST still answers.
+#   home/.config/fixture-review-limit-after  Seconds: the next comment added to
+#       a pending review is taken, and spends GraphQL's quota for that long.
 #   home/.config/fixture-forge-listing-error  What gh says on stderr as the
 #       Work board's authored listing fails; every other read still answers.
 #   home/.config/fixture-forge-browser-first-page-error  What gh says on
@@ -61,6 +70,8 @@
 #       when loading discussion, while the review context and files still load.
 #   home/.config/fixture-forge-comment-error  GitHub's words as it refuses a
 #       comment on a pull request.
+#   home/.config/fixture-forge-viewed-error  GitHub's words as it refuses to
+#       mark any file viewed or not viewed.
 #   home/.config/fixture-forge-comment-lost  The connection breaks as a comment
 #       on a pull request is sent, and GitHub doesn't get it.
 #   avatars/OWNER.image  Copied into the app's avatar cache, with a fresh
@@ -124,14 +135,18 @@ checks_jq='
           elif any($states[]; IN("PENDING", "QUEUED", "IN_PROGRESS", "REQUESTED", "WAITING", "EXPECTED")) then "PENDING"
           elif all($states[]; IN("SUCCESS", "NEUTRAL", "SKIPPED")) then "SUCCESS"
           else "ERROR" end;
+    def merge_state:
+        .mergeStateStatus // (if (.statusCheckRollup // [] | length > 0 and aggregate != "SUCCESS")
+            then "UNSTABLE" else "CLEAN" end);
     def contexts($from):
         {totalCount: length,
          pageInfo: {hasNextPage: (length > $from + 100),
              endCursor: (if length > $from + 100 then ($from + 100 | tostring) else null end)},
          nodes: (.[$from:$from + 100] | map(
             if .__typename == "CheckRun"
-            then del(.workflowName) + {checkSuite: (if .workflowName
-                then {workflowRun: {workflow: {name: .workflowName}}} else null end)}
+            then del(.workflowName, .event) + {checkSuite: (if .workflowName
+                then {workflowRun: ({workflow: {name: .workflowName}}
+                    + (if .event then {event} else {} end))} else null end)}
             else . end))};'
 browser_jq="$checks_jq"'
     def browser_row:
@@ -145,6 +160,13 @@ browser_jq="$checks_jq"'
         {nodes: (.[$from:$from + 50] | map(row)),
          pageInfo: {hasNextPage: (length > $from + 50),
              endCursor: (if length > $from + 50 then ($from + 50 | tostring) else null end)}};'
+# A review comment as the viewer sees it, and a thread of them.
+threads_jq='
+    def seen: (.author.login == $login) as $own
+        | {viewerDidAuthor: $own, viewerCanUpdate: $own, viewerCanDelete: $own, commentState: "SUBMITTED"} + .;
+    def seen_thread: .comments.nodes |= map(seen);'
+# Ends each of a request's fields where they are kept together.
+separator=$(printf '\036')
 pull_requests=$config/fixture-forge-prs.json
 issues=$config/fixture-forge-issues.json
 
@@ -152,6 +174,11 @@ issues=$config/fixture-forge-issues.json
 trace() {
     [ -e "$config/fixture-forge-trace" ] || return 0
     printf '%s\t%s\t%s\n' "$(date +%s)" "$PPID" "$1" >> "$config/fixture-forge-requests.tsv"
+}
+
+# A line about a review write: tab-separated words.
+log_review_write() {
+    printf '%s\t%s\n' "$(date +%s)" "$1" >> "$config/fixture-review-writes.tsv"
 }
 
 # gh's refusal of a value flag given last, with no value.
@@ -204,6 +231,7 @@ require_graphql_quota() {
             ;;
     esac
     [ "$reset" -gt "$(date +%s)" ] || return 0
+    case ${mutation:-} in *Review*) log_review_write "limited	$mutation" ;; esac
     if "${1:-false}"; then
         headers '200 OK' graphql 0 "$reset"
         printf '%s\n' '{"errors":[{"type":"RATE_LIMITED","message":"API rate limit already exceeded"}]}'
@@ -560,7 +588,7 @@ review_read() {
         review_not_found
     fi
     ! "$include" || headers '200 OK' graphql
-    printf '%s\n' "$found" | jq -c --arg login "$login" --arg section "$review_section" --argjson offset "${cursor:-0}" "$checks_jq"'
+    printf '%s\n' "$found" | jq -c --arg login "$login" --arg section "$review_section" --argjson offset "${cursor:-0}" "$checks_jq$threads_jq"'
         def checkout_head:
             {headRefName, headRefOid, maintainerCanModify: false,
              headRef: (if .fixtureHeadBranchDeleted then null else {name: .headRefName} end),
@@ -588,17 +616,18 @@ review_read() {
                     (if (.statusCheckRollup // [] | length) == 0 then null
                      else .statusCheckRollup | {state: aggregate, contexts: contexts(0)} end)}}]},
                 reviews: connection(reviews(.state == "PENDING") | map({comments: {totalCount: 0}} + .); null), files: files,
-                latestOpinionatedReviews: connection(reviews(.state != "COMMENTED"); null),
+                latestOpinionatedReviews: connection(reviews(.state | IN("COMMENTED", "PENDING") | not)
+                    | group_by(.author.login) | map(last); null),
                 recorded: {nodes: reviews(.state == "COMMENTED"), pageInfo: {hasPreviousPage: false, startCursor: null}},
                 history: {nodes: (.fixtureCommits // [.headRefOid] | map({commit: {oid: .}}))}}
          elif $section == "files" then
             {files: files}
          elif $section == "reviewThreads" then
-            {reviewThreads: connection(.fixtureReviewThreads // []; null)}
+            {reviewThreads: connection(.fixtureReviewThreads // [] | map(seen_thread); null)}
          elif $section == "reviews" then
-            {reviews: connection(.fixtureReviews // []; null)}
+            {reviews: connection(.fixtureReviews // [] | map({viewerDidAuthor: (.author.login == $login)} + .); null)}
          elif $section == "comments" then
-            {comments: connection(.fixtureComments // []; null)}
+            {comments: connection(.fixtureComments // [] | map({viewerDidAuthor: (.author.login == $login)} + .); null)}
          elif $section == "checkout" then
             checkout_head
          else
@@ -716,6 +745,15 @@ set_viewed() {
             | scan("(f[0-9]+):(?:un)?markFileAsViewed\\(input:\\{pullRequestId:\\$pr,path:(\"(?:[^\"\\\\]|\\\\.)*\")\\}\\)")
             | {field: .[0], path: (.[1] | fromjson)}]')
     fi
+    if [ -f "$config/fixture-forge-viewed-error" ]; then
+        refusal=$(cat -- "$config/fixture-forge-viewed-error")
+        ! "$include" || headers '200 OK' graphql
+        jq -nc --argjson marks "$marks" --arg message "$refusal" '
+            {data: ($marks | map({(.field): null}) | add),
+             errors: [$marks[] | {type: "FORBIDDEN", path: [.field], message: $message}]}'
+        printf 'gh: %s\n' "$refusal" >&2
+        exit 1
+    fi
     exec 9>>"$config/fixture-forge-create.lock"
     flock 9
     next=$(mktemp "$pull_requests.XXXXXX")
@@ -742,6 +780,135 @@ set_viewed() {
     fi
 }
 
+# A review write by the viewer: the $mutation of a GraphQL request, or, without
+# one, a comment posted alone on pull request $number of $slug. What it names
+# is found by node id, and refused as GitHub does when it isn't there, isn't
+# the viewer's or isn't pending any more.
+review_write() {
+    check_seed
+    exec 9>>"$config/fixture-forge-create.lock"
+    flock 9
+    written=$(jq -c --arg mutation "$mutation" --arg variables "$variables" --arg login "$login" \
+        --arg url "https://github.com/$slug/pull/$number" --arg now "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$threads_jq"'
+        ($variables | split("\u001e") | map(select(. != "") | index("=") as $end
+            | {key: .[:$end], value: .[$end + 1:]}) | from_entries) as $in
+        | def refuse($type; $message): error({type: $type, message: $message});
+        def find($id; nodes): first(path(nodes | select(.id == $id)))
+            // refuse("NOT_FOUND"; "Could not resolve to a node with the global id of \u0027\($id)\u0027");
+        def pending: find($in.review; .[].fixtureReviews[]?) as $at
+            | if getpath($at).state == "PENDING" then $at
+              elif $mutation == "deletePullRequestReview" then
+                refuse("UNPROCESSABLE"; "Can not delete a non-pending pull request review")
+              else refuse("UNPROCESSABLE"; "The review is not pending") end;
+        def own_comment: find($in.comment; .[].fixtureReviewThreads[]?.comments.nodes[]) as $at
+            | if getpath($at).author.login == $login then $at
+              else refuse("FORBIDDEN"; "\($login) does not have the correct permissions to execute `\(
+                $mutation[:1] | ascii_upcase)\($mutation[1:])`") end;
+        def without_empty_threads: map(if .fixtureReviewThreads then
+            .fixtureReviewThreads |= map(select(.comments.nodes | length > 0)) else . end);
+        def number: if . then tonumber else null end;
+        ([.[] | .fixtureReviews[]?, (.fixtureReviewThreads[]? | ., .comments.nodes[])
+            | .id | scan("_fixture([0-9]+)$")[0] | tonumber] | 1 + (max // 0)) as $new
+        | def comment($url; $state): {id: "PRRC_fixture\($new)", author: {login: $login}, body: $in.body,
+            createdAt: $now, url: "\($url)#discussion_r\($new)", commentState: $state};
+        def add_thread($pr; $state):
+            ($in.line | number) as $line | ($in.startLine // $in.start_line | number) as $start
+            | {id: "PRRT_fixture\($new)", path: $in.path, line: $line, originalLine: $line,
+                startLine: $start, originalStartLine: $start, diffSide: ($in.side // "RIGHT"),
+                startDiffSide: ($in.startSide // $in.start_side), isOutdated: false, isResolved: false,
+                isCollapsed: false, viewerCanResolve: true, viewerCanUnresolve: false,
+                comments: {nodes: [comment(.[$pr].url; $state)], pageInfo: {hasNextPage: false, endCursor: null}}}
+                as $thread
+            | {pr: $pr, seeds: (.[$pr].fixtureReviewThreads += [$thread]), said: [$in.path, $line, $in.body],
+               payload: {thread: ($thread | seen_thread)}};
+        ({APPROVE: "APPROVED", REQUEST_CHANGES: "CHANGES_REQUESTED", COMMENT: "COMMENTED"}
+            | .[$in.event // ""] // "PENDING") as $verdict
+        | try (
+            if $mutation == "" then
+                (map(.url | ascii_downcase) | index($url | ascii_downcase)) as $pr
+                | if $pr == null then refuse("NOT_FOUND"; "Not Found") else add_thread($pr; "SUBMITTED") end
+                | .payload |= (.thread.comments.nodes[0].id | {id: $new, node_id: .})
+            elif $mutation == "addPullRequestReview" then
+                find($in.pullRequest; .[])[0] as $pr
+                | if any(.[$pr].fixtureReviews[]?; .state == "PENDING" and .author.login == $login) then
+                    refuse("UNPROCESSABLE"; "User can only have one pending review per pull request") else . end
+                | {id: "PRR_fixture\($new)", url: "\(.[$pr].url)#pullrequestreview-\($new)", state: $verdict,
+                    author: {login: $login}, commit: {oid: $in.commit}, body: ($in.body // ""), createdAt: $now,
+                    comments: {totalCount: 0}} as $review
+                | {pr: $pr, seeds: (.[$pr].fixtureReviews += [$review]), said: [$verdict, $in.commit],
+                   payload: {pullRequestReview: $review}}
+            elif $mutation == "addPullRequestReviewThread" then add_thread(pending[0]; "PENDING")
+            elif $mutation == "addPullRequestReviewThreadReply" then
+                (if $in.review then pending | "PENDING" else "SUBMITTED" end) as $state
+                | find($in.thread; .[].fixtureReviewThreads[]?) as $at
+                | comment(.[$at[0]].url; $state) as $comment
+                | {pr: $at[0], seeds: setpath($at + ["comments", "nodes"]; getpath($at).comments.nodes + [$comment]),
+                   said: [$in.thread, $in.body], payload: {comment: ($comment | seen)}}
+            elif $mutation == "updatePullRequestReviewComment" then
+                own_comment as $at | setpath($at + ["body"]; $in.body)
+                | {pr: $at[0], seeds: ., said: [$in.comment, $in.body],
+                   payload: {pullRequestReviewComment: (getpath($at) | seen)}}
+            elif $mutation == "deletePullRequestReviewComment" then
+                own_comment as $at
+                | {pr: $at[0], seeds: (delpaths([$at]) | without_empty_threads), said: [$in.comment],
+                   payload: {clientMutationId: null}}
+            elif $mutation == "submitPullRequestReview" then
+                pending as $at | getpath($at) as $review
+                | setpath($at; $review + {state: $verdict, body: ($in.body // ""), createdAt: $now})
+                | (.[$at[0]].fixtureReviewThreads[]?.comments.nodes[] | select(.commentState == "PENDING")
+                    | .commentState) = "SUBMITTED"
+                | {pr: $at[0], seeds: ., said: [$in.event, $review.commit.oid, $review.comments.totalCount],
+                   payload: {pullRequestReview: getpath($at)}}
+            elif $mutation == "deletePullRequestReview" then
+                pending as $at
+                | {pr: $at[0], said: [$in.review], payload: {pullRequestReview: getpath($at)},
+                   seeds: (delpaths([$at]) | del(.[$at[0]].fixtureReviewThreads[]?.comments.nodes[]
+                       | select(.commentState == "PENDING")) | without_empty_threads)}
+            else
+                ($mutation == "resolveReviewThread") as $resolved
+                | find($in.thread; .[].fixtureReviewThreads[]?) as $at
+                | setpath($at; getpath($at) + {isResolved: $resolved, isCollapsed: $resolved,
+                    viewerCanResolve: ($resolved | not), viewerCanUnresolve: $resolved})
+                | {pr: $at[0], seeds: ., said: [$in.thread], payload: {thread: getpath($at)}}
+            end
+            | .seeds[.pr] |= (.updatedAt = $now
+                | ([.fixtureReviewThreads[]?.comments.nodes[] | select(.commentState == "PENDING")] | length) as $count
+                | (.fixtureReviews[]? | select(.state == "PENDING") | .comments.totalCount) = $count)
+            | {seeds, said: [(if $mutation == "" then "comment" else $mutation end), .said[]],
+               answer: (if $mutation == "" then .payload else {data: {($mutation): .payload}} end)}
+        ) catch if type != "object" then error else
+            {refusal: .message, said: ["refused", $mutation, .message],
+             answer: {data: {($mutation): null}, errors: [. + {path: [$mutation]}]}} end' "$pull_requests")
+    log_review_write "$(printf '%s\n' "$written" | jq -r '.said | map(. // "" | tostring | gsub("[\t\n]"; " ")) | join("\t")')"
+    refusal=$(printf '%s\n' "$written" | jq -r '.refusal // empty')
+    if [ -z "$refusal" ]; then
+        next=$(mktemp "$pull_requests.XXXXXX")
+        printf '%s\n' "$written" | jq .seeds > "$next"
+        mv -- "$next" "$pull_requests"
+        limit_after=$config/fixture-review-limit-after
+        if [ "$mutation" = addPullRequestReviewThread ] && [ -f "$limit_after" ]; then
+            printf '%s\n' "$(($(date +%s) + $(cat -- "$limit_after")))" > "$config/fixture-forge-graphql-reset"
+            rm -f -- "$limit_after"
+        fi
+    elif [ -z "$mutation" ]; then
+        rest_not_found
+    fi
+    if [ -n "$mutation" ]; then set -- '200 OK' graphql; else set -- '201 Created' core; fi
+    ! "$include" || headers "$@"
+    printf '%s\n' "$written" | jq -c .answer
+    if [ -n "$refusal" ]; then
+        printf 'gh: %s\n' "$refusal" >&2
+        exit 1
+    fi
+}
+
+rest_not_found() {
+    ! "$include" || headers '404 Not Found' core
+    printf '%s' '{"message":"Not Found","documentation_url":"https://docs.github.com/rest","status":"404"}'
+    printf '%s\n' 'gh: Not Found (HTTP 404)' >&2
+    exit 1
+}
+
 review_not_found() {
     # GitHub answers 200 with an error; gh prints it and fails.
     message="Could not resolve to a PullRequest with the number of ${number:-0}."
@@ -753,7 +920,7 @@ review_not_found() {
 
 api() {
     include=false method= endpoint= query= number= cursor= fields=false owner= name= limit=50
-    node= review_path= branches= numbers= merge_head= merge_method= merge_title= merge_body=
+    mutation= variables= slug= node= review_path= branches= numbers= merge_head= merge_method= merge_title= merge_body=
     search_open= search_all= search_text= open_cursor= open_limit=50 all_limit=100 if_none_match=
     while [ "$#" -gt 0 ]; do
         case $1 in
@@ -770,6 +937,7 @@ api() {
             -f | --raw-field | -F | --field)
                 need "$#" "$1"
                 shift
+                variables=$variables$1$separator
                 case $1 in
                     query=*) query=${1#query=} ;;
                     number=*) number=${1#number=} ;;
@@ -806,6 +974,8 @@ api() {
         esac
         shift
     done
+    # The one field a review's mutation asks for.
+    case $query in 'mutation('*) mutation=${query#*\{}; mutation=${mutation%%\(*} ;; esac
     # As in gh, parameters make a request a POST unless a method is given.
     if [ -z "$method" ]; then
         if "$fields"; then method=POST; else method=GET; fi
@@ -842,7 +1012,7 @@ api() {
                 pageInfo: {hasNextPage: (($opened | length) > $from + $open),
                     endCursor: (($from + $open) | tostring)},
                 nodes: ($opened | .[$from:$from + $open] | map(identity + {
-                    body, mergeable, reviewDecision,
+                    body, mergeable, mergeStateStatus: merge_state, reviewDecision,
                     commits: {nodes: [{commit: {statusCheckRollup:
                         (if (.statusCheckRollup // [] | length) == 0 then null
                          else .statusCheckRollup | {state: aggregate, contexts: contexts(0)} end)}}]}}))}} as $page
@@ -915,10 +1085,11 @@ api() {
                             with_entries(select(.key | startswith("fixture") | not))
                             | .__typename = "PullRequest"
                             | .headRepository.owner = .headRepositoryOwner
+                            | merge_state as $merge
                             | (.statusCheckRollup // []) as $rollup
                             | (if ($rollup | length) == 0 then null
                                else {state: ($rollup | aggregate)} end) as $state
-                            | if $listed then .commits = {nodes: [{commit: {statusCheckRollup:
+                            | if $listed then .mergeStateStatus = $merge | .commits = {nodes: [{commit: {statusCheckRollup:
                                 (if $state == null then null
                                  else $state + {contexts: ($rollup | contexts(0))} end)}}]}
                               else .headRef = {target: {oid: .headRefOid, statusCheckRollup: $state}} end
@@ -1124,6 +1295,12 @@ api() {
                 | 'mutation($pr:ID!){f0:unmarkFileAsViewed('*) set_viewed ;;
             'mutation('*'){mergePullRequest('*) merge_pull_request ;;
             'mutation('*'){addComment('*) add_comment ;;
+            'mutation('*'){addPullRequestReview('* | 'mutation('*'){addPullRequestReviewThread('* \
+                | 'mutation('*'){addPullRequestReviewThreadReply('* \
+                | 'mutation('*'){updatePullRequestReviewComment('* \
+                | 'mutation('*'){deletePullRequestReviewComment('* \
+                | 'mutation('*'){submitPullRequestReview('* | 'mutation('*'){deletePullRequestReview('* \
+                | 'mutation('*'){resolveReviewThread('* | 'mutation('*'){unresolveReviewThread('*) review_write ;;
             'query('*'){node(id:$pullRequest){... on PullRequest{mergeHeadline:'*) merge_message ;;
             *'pullRequest(number:'*) review_not_found ;;
             *) unsupported api graphql ;;
@@ -1162,12 +1339,14 @@ api() {
             ! "$include" || headers '200 OK' core
             printf '[]\n'
             ;;
-        *)
-            ! "$include" || headers '404 Not Found' core
-            printf '%s' '{"message":"Not Found","documentation_url":"https://docs.github.com/rest","status":"404"}'
-            printf '%s\n' 'gh: Not Found (HTTP 404)' >&2
-            exit 1
+        POST:repos/*/pulls/*/comments)
+            slug=${endpoint#repos/}
+            slug=${slug%%/pulls/*}
+            number=${endpoint%/comments}
+            number=${number##*/}
+            review_write
             ;;
+        *) rest_not_found ;;
     esac
 }
 

@@ -2122,7 +2122,7 @@ fn the_keyboard_scrolls_the_list_it_builds_to_the_selection() {
         press(&mut app, keyboard::key::Named::PageDown);
     }
     let selected = app.resume_ui.selected_index();
-    assert_eq!(selected, 320);
+    assert_eq!(selected, 40 * view::ROWS.page(viewport));
     let scroll = app.resume_ui.results.offset();
     let top = view::ROWS.top(selected);
     assert!(
@@ -2710,18 +2710,12 @@ fn recovering_an_inert_queue_checkpoints_the_exact_origin_across_reload() {
         app.durable.returned_chat_queues[&entry.card][&key],
         Some(inert)
     );
-    let now = unix_millis();
+    // The record of returning it ages out with the entry it is kept on.
     let drafts = &mut Arc::make_mut(&mut app.durable).kept_chat_drafts;
-    for index in 0..=crate::model::KeptChatDraft::LIMIT {
-        drafts.insert(
-            CardId::new(),
-            crate::model::KeptChatDraft {
-                text: format!("independent draft {index}"),
-                closed_at_unix_ms: now + index as i64,
-                ..Default::default()
-            },
-        );
-    }
+    let kept = drafts
+        .get_mut(&entry.card)
+        .expect("the returned queue leaves its receipt");
+    kept.closed_at_unix_ms -= crate::model::KeptChatDraft::RETENTION_MS + 1;
     let snapshot = app.persistent_workspace();
     let boot = crate::model::BootId::new("fixture-boot");
     let path = directory.path().join("state.sqlite3");
@@ -2740,10 +2734,6 @@ fn recovering_an_inert_queue_checkpoints_the_exact_origin_across_reload() {
 
     let store = crate::persistence::StateStore::open(&path, boot).unwrap();
     let read = store.load_workspace(snapshot.id, None).unwrap().unwrap();
-    assert_eq!(
-        read.kept_chat_drafts.len(),
-        crate::model::KeptChatDraft::LIMIT
-    );
     assert!(!read.kept_chat_drafts.contains_key(&entry.card));
     assert_eq!(read.returned_chat_queues[&entry.card][&key], None);
     let original = store
@@ -2866,6 +2856,55 @@ fn direct_history_resume_starts_an_ordinary_successor_when_the_local_daemon_is_s
             assert!(app.reopen_failed(card), "{case}");
             assert!(!app.chat_start_began(card), "{case}");
         }
+    }
+}
+
+/// Reopening a chat whose agent the service may still hold starts a stopped
+/// service on this computer. A device's service isn't this one's to start.
+#[test]
+fn a_kept_chat_reopened_while_the_local_service_is_stopped_starts_it() {
+    for local in [true, false] {
+        let directory = tempfile::tempdir().unwrap();
+        let paths = crate::daemon::RuntimePaths {
+            directory: directory.path().into(),
+            socket: directory.path().join("daemon.sock"),
+            lock: directory.path().join("cagentsd.lock"),
+        };
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        drop(app.resume_saved_conversation(retained(directory.path())));
+        let (card, _) = reopening(&app);
+        assert!(!app.resume_ui.reopening[&card].direct_history);
+
+        let (asked, started) = std::sync::mpsc::channel();
+        let expected = paths.socket.clone();
+        let task = app.prepare_reopening_at(
+            card,
+            move || Ok((paths.socket.clone(), local.then_some(paths))),
+            move |socket| {
+                asked.send(socket.to_path_buf()).unwrap();
+                Err("The service did not start".into())
+            },
+        );
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut output = iced::runtime::task::into_stream(task).unwrap();
+        let message = runtime.block_on(async {
+            tokio::time::timeout(Duration::from_secs(10), output.next())
+                .await
+                .unwrap()
+                .unwrap()
+        });
+        let iced::runtime::Action::Output(cosmic::Action::App(Message::ResumeConversation(action))) =
+            message
+        else {
+            panic!("expected the result of the preparation");
+        };
+        drop(app.update_resume(action));
+        assert_eq!(started.try_recv().ok(), local.then_some(expected));
+        assert!(app.reopen_failed(card));
+        assert!(!app.chat_start_began(card));
     }
 }
 
@@ -3351,10 +3390,11 @@ fn the_keyboard_reaches_every_row() {
         (0..120).map(|_| saved(directory.path())).collect(),
     );
     assert_eq!(app.resume_ui.visible.len(), 120);
-    for _ in 0..12 {
+    let page = view::ROWS.page(view::FIRST_VIEW);
+    for _ in 0..10 {
         press(&mut app, Named::PageDown);
     }
-    assert_eq!(app.resume_ui.selected_index(), 12 * PAGE_STEP);
+    assert_eq!(app.resume_ui.selected_index(), 10 * page);
     while app.resume_ui.selected_index() < 110 {
         press(&mut app, Named::ArrowDown);
     }
@@ -3363,10 +3403,18 @@ fn the_keyboard_reaches_every_row() {
     }
     assert_eq!(app.resume_ui.selected_index(), 119, "and stops at the last");
     press(&mut app, Named::PageUp);
-    assert_eq!(app.resume_ui.selected_index(), 119 - PAGE_STEP);
+    assert_eq!(app.resume_ui.selected_index(), 119 - page);
     press(&mut app, Named::ArrowDown);
     press(&mut app, Named::ArrowUp);
-    assert_eq!(app.resume_ui.selected_index(), 119 - PAGE_STEP);
+    assert_eq!(app.resume_ui.selected_index(), 119 - page);
+    // With nothing typed, Home and End are the list's; with text, the field's.
+    press(&mut app, Named::Home);
+    assert_eq!(app.resume_ui.selected_index(), 0);
+    press(&mut app, Named::End);
+    assert_eq!(app.resume_ui.selected_index(), 119);
+    app.resume_ui.query = "typed".into();
+    press(&mut app, Named::Home);
+    assert_eq!(app.resume_ui.selected_index(), 119);
 }
 
 /// Focus stays in the search while the keys move the selection, so the
@@ -3457,7 +3505,10 @@ fn the_search_names_the_chosen_conversation_to_assistive_technologies() {
     press(&mut app, Named::PageDown);
     press(&mut app, Named::PageDown);
     press(&mut app, Named::ArrowDown);
-    assert_eq!(app.resume_ui.selected_index(), 2 * PAGE_STEP + 1);
+    assert_eq!(
+        app.resume_ui.selected_index(),
+        2 * view::ROWS.page(400.0) + 1
+    );
     check(&app);
 }
 
@@ -3617,6 +3668,141 @@ fn an_empty_list_denies_no_chat_while_chats_are_still_being_read() {
     assert_eq!(app.resume_empty_reason(), "No chats match “zzzz”.");
     let _ = app.update_resume(Action::Query(String::new()));
     assert_eq!(app.resume_empty_reason(), "No chats in shop yet.");
+}
+
+/// Choosing a chat that runs in a terminal of this window goes to that
+/// terminal, so its row says it is open, however the row was found. One whose
+/// agent ended there is not.
+#[test]
+fn a_chat_running_in_a_terminal_here_is_listed_as_open() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let entry = saved(directory.path());
+    let mut seed = entry.session.clone();
+    seed.launch.session_id = None;
+    let mut transcript = found(directory.path(), "Found", 5);
+    let mut summary = (*transcript.summary).clone();
+    summary.id = entry.session.launch.session_id.clone().unwrap();
+    transcript.summary = Arc::new(summary);
+    let recipe = entry.session.launch.terminal_recipe().unwrap();
+    let source = crate::app::terminal_session_with_id(recipe, TerminalId::new());
+    drop(app.insert_terminal_card(source, None));
+    let terminal = app.workspace.focused().unwrap();
+    app.cards.insert(terminal, CardRuntime::Completed);
+    app.set_presence(terminal, Exposure::Visible, Residency::Hibernated);
+
+    for ended in [false, true] {
+        if ended {
+            let CardKind::Terminal(session) = &mut app.card_state_mut(terminal).unwrap().kind
+            else {
+                unreachable!();
+            };
+            session.continuity = TerminalContinuity::Exited {
+                last_exit: crate::model::TerminalExit {
+                    code: Some(0),
+                    signal: None,
+                    occurred_at_unix_ms: 1,
+                },
+            };
+        }
+        assert_eq!(
+            app.existing_conversation_card(&entry.session, None),
+            (!ended).then_some(terminal)
+        );
+        for from_history in [false, true] {
+            let generation = reopen(&mut app);
+            let entries = if from_history {
+                Vec::new()
+            } else {
+                vec![entry.clone()]
+            };
+            let _ = app.update_resume(Action::Indexed(
+                generation,
+                Progress::saved(entries, vec![seed.clone()]),
+            ));
+            if from_history {
+                let _ = app.update_resume(Action::Indexed(
+                    generation,
+                    Progress::Found {
+                        conversations: vec![transcript.clone()],
+                        titles: Vec::new(),
+                        matched: Vec::new(),
+                        read: 1,
+                    },
+                ));
+            }
+            let [row] = &app.resume_ui.rows[..] else {
+                panic!("one row lists the chat")
+            };
+            assert_eq!(row.open, !ended, "from history: {from_history}");
+            assert!(!row.elsewhere);
+        }
+    }
+}
+
+/// Choosing a chat whose waiting messages were kept opens them as a new draft,
+/// so its row doesn't say open while a terminal runs the conversation itself.
+#[test]
+fn a_kept_queue_is_not_listed_as_open_beside_its_running_terminal() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let kept = retained(directory.path());
+    let queued = chat::QueuedMessage::new("archived".into(), "Review the saved change".into());
+    assert!(app.keep_reopened_queue(
+        kept.card,
+        &kept.session,
+        &chat::ExitedQueue {
+            messages: vec![queued],
+            account_scope: None,
+            confirmed_session: kept.session.launch.session_id.clone(),
+        },
+    ));
+    let ordinary = saved(directory.path());
+    let recipe = ordinary.session.launch.terminal_recipe().unwrap();
+    let source = crate::app::terminal_session_with_id(recipe, TerminalId::new());
+    drop(app.insert_terminal_card(source, None));
+    let terminal = app.workspace.focused().unwrap();
+    app.cards.insert(terminal, CardRuntime::Completed);
+    app.set_presence(terminal, Exposure::Visible, Residency::Hibernated);
+
+    let mut seed = ordinary.session.clone();
+    seed.launch.session_id = None;
+    let generation = reopen(&mut app);
+    let _ = app.update_resume(Action::Indexed(
+        generation,
+        Progress::saved(vec![kept.clone(), ordinary.clone()], vec![seed]),
+    ));
+    let open = |card| {
+        app.resume_ui
+            .rows
+            .iter()
+            .find(|row| row.card == card)
+            .expect("both are listed")
+            .open
+    };
+    assert!(!open(kept.card));
+    assert!(open(ordinary.card));
+}
+
+/// Two chats in one folder that their agent hasn't named are two chats:
+/// reopening one never goes to the other.
+#[test]
+fn an_unnamed_chat_is_open_only_in_its_own_pane() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let open = super::super::chat_ui::tests::live_chat_in(
+        &mut app,
+        Provider::Claude,
+        directory.path(),
+        None,
+    );
+    let CardKind::Chat(unnamed) = app.card_state(open).unwrap().kind.clone() else {
+        unreachable!()
+    };
+    assert_eq!(app.existing_conversation_card(&unnamed, None), Some(open));
+    let mut other = unnamed;
+    other.id = TerminalId::new();
+    assert_eq!(app.existing_conversation_card(&other, None), None);
 }
 
 /// Resuming a chat another window has open is refused, so its row says where
@@ -4583,7 +4769,9 @@ fn an_agent_lists_its_conversations_and_says_which_are_held() {
     // Active this very moment, but held by nothing: no warning.
     assert_eq!(
         resume_warning(&state.rows[0], now, false).as_deref(),
-        Some("Antigravity has it open in another window or terminal now.")
+        Some(
+            "Antigravity is using this chat now, perhaps in another terminal. Resuming it may not work until that ends."
+        )
     );
     assert_eq!(resume_warning(&state.rows[1], now, false), None);
     let outside = state.rows[0].card;
