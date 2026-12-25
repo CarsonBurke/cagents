@@ -40,6 +40,18 @@ fn page(app: &Cagents) -> (Vec<String>, Vec<String>) {
     (buttons, chat_ui::test_support::texts(&mut view, size))
 }
 
+/// What the page has for a screen reader to say of itself, one for each place
+/// that says something.
+fn said(app: &Cagents) -> Vec<Option<String>> {
+    let mut view = app.start_page_view(app.start_page().expect("the start page"));
+    let size = iced::Size::new(900.0, 1_600.0);
+    accessible_nodes(&mut view, &headless_renderer(), size)
+        .iter()
+        .filter(|node| node.node().role() == Role::Status)
+        .map(|node| node.node().label().map(str::to_owned))
+        .collect()
+}
+
 /// The messages `task` ends with.
 fn messages(task: Task<Message>) -> Vec<Message> {
     use cosmic::iced::futures::StreamExt;
@@ -268,7 +280,10 @@ fn an_install_nobody_looked_for_is_not_called_missing() {
     );
     assert!(!app.account_ui.installing(Provider::Claude));
 
-    let _ = app.update(Message::Start(Action::CheckAgain(None)));
+    let _ = app.update(Message::Start(Action::CheckAgain {
+        provider: None,
+        account: None,
+    }));
     assert_eq!(end(&app), looking);
     app.account_ui.found_for_test(Provider::Claude, true);
     let _ = app.sync_installs();
@@ -803,7 +818,10 @@ fn a_sign_in_started_here_closes_its_tab_and_keeps_the_wait() {
         let _ = app.sync_start_page();
         let id = app.account_ui.sign_in_account(Provider::Claude).unwrap();
         let _ = app.update(if from_page {
-            Message::Start(Action::SignIn(id.clone()))
+            Message::Start(Action::SignIn {
+                provider: Provider::Claude,
+                account: id.clone(),
+            })
         } else {
             Message::AccountUi(account_ui::Action::SignIn(id.clone()))
         });
@@ -925,4 +943,84 @@ fn an_agent_never_set_up_is_not_offered_a_new_chat() {
         app.account_ui.standing(Provider::Claude),
         Standing::Unavailable(_)
     ));
+}
+
+/// Asking about an agent again leaves the keyboard on its button through the
+/// check and what it finds, and says that. Once the agent is ready it has no
+/// button, and the page's first one has the keyboard.
+#[test]
+fn checking_an_agent_again_says_what_came_of_it_and_keeps_the_keyboard() {
+    let mut app = app_with(&[]);
+    app.account_ui.set_cli_for_test(Provider::Codex, true);
+    let name = install::name(Provider::Codex);
+    // A screen reader hears what changes in a place that was there before.
+    assert_eq!(said(&app), [None], "nobody asked");
+
+    app.start_ui.checked_again = Some(CheckedAgain::new(Provider::Codex, Readiness::Checking));
+    assert_eq!(said(&app), [Some(format!("{name}: Checking…"))]);
+    let button = widget::Id::from(format!("start.agent.{}", Provider::Codex.executable()));
+    let mut window = crate::app::tests::Keyboard::new(&mut app);
+    window.focus(&button);
+
+    answer_with(window.app, Provider::Codex, UsageStatus::NeedsLogin);
+    assert_eq!(window.focused(), Some(button));
+    assert_eq!(said(window.app), [Some(format!("{name}: Not signed in"))]);
+
+    answer_with(window.app, Provider::Codex, UsageStatus::Ok);
+    assert_eq!(window.focused(), Some(widget::Id::new(OPEN_FOLDER_ID)));
+    assert_eq!(said(window.app), [Some(format!("{name}: Ready"))]);
+}
+
+/// The list of agents goes with the first that is ready, and the page still
+/// says which that is. Once the page has gone there is nothing left to say.
+#[test]
+fn an_agent_that_is_ready_is_still_said_without_the_list() {
+    let mut app = app_with(&[(Provider::Codex, UsageStatus::NeedsLogin)]);
+    app.settings.default_worktree_pane = crate::settings::DefaultPane::Terminal;
+    app.active_workspace = Some("/fixture".into());
+    drop(app.sync_start_page());
+    assert!(app.start_page_lists_agents());
+    app.start_ui.checked_again = Some(CheckedAgain::new(Provider::Codex, Readiness::Checking));
+    answer_with(&mut app, Provider::Codex, UsageStatus::Ok);
+    drop(app.sync_start_page());
+    assert_eq!(app.start_page(), Some(Page::Scoped));
+    assert!(!app.start_page_lists_agents());
+    let ready = format!("{}: Ready", install::name(Provider::Codex));
+    assert_eq!(said(&app), [Some(ready)]);
+
+    let _ = press_install(&mut app, Provider::Claude);
+    assert_eq!(app.start_page(), None);
+    assert!(app.start_ui.checked_again.is_none());
+}
+
+/// Two presses of Check again may come either side of the answer. The second
+/// is no wish to sign in or to install, which the button is for by then.
+#[test]
+fn a_second_press_of_check_again_starts_nothing() {
+    let mut app = app_with(&[(Provider::Codex, UsageStatus::NeedsLogin)]);
+    app.start_ui.checked_again = Some(CheckedAgain::new(Provider::Codex, Readiness::Checking));
+    // The check ran for longer than a button rests.
+    app.start_ui.checked_again.as_mut().unwrap().rests_until = Instant::now();
+    drop(app.sync_start_page());
+    let account = app.account_ui.sign_in_account(Provider::Codex).unwrap();
+    let sign_in = || Action::SignIn {
+        provider: Provider::Codex,
+        account: account.clone(),
+    };
+    drop(app.update_start(sign_in()));
+    assert!(app.start_ui.signing_in.is_none(), "too soon");
+    app.start_ui.checked_again.as_mut().unwrap().rests_until = Instant::now();
+    drop(app.update_start(sign_in()));
+    assert!(app.start_ui.signing_in.is_some());
+
+    let mut app = app_with(&[]);
+    app.start_ui.checked_again = Some(CheckedAgain::new(Provider::Claude, Readiness::Checking));
+    let install = Action::Install(Provider::Claude);
+    drop(app.update_start(install.clone()));
+    drop(app.sync_installs());
+    assert!(!app.account_ui.installing(Provider::Claude), "too soon");
+    app.start_ui.checked_again.as_mut().unwrap().rests_until = Instant::now();
+    drop(app.update_start(install));
+    drop(app.sync_installs());
+    assert!(app.account_ui.installing(Provider::Claude));
 }

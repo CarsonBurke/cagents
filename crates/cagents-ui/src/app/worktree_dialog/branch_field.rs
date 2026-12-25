@@ -77,17 +77,25 @@ impl WorktreeDialog {
         self.suggested = None;
     }
 
-    /// The branches offered under `field`, unless it names a Linear issue.
+    /// The field branches are offered under and those branches, unless it
+    /// names a Linear issue.
+    pub(super) fn offered(&self) -> Option<(WorktreeField, &[String])> {
+        self.suggested
+            .as_ref()
+            .filter(|_| self.checkout_notice.is_none())
+            .filter(|(field, _)| {
+                *field != WorktreeField::Branch || !self.draft.awaits_or_has_issue()
+            })
+            .map(|(field, names)| (*field, names.as_slice()))
+    }
+
+    /// The branches offered under `field`.
     pub(super) fn suggestions(
         &self,
         field: WorktreeField,
         editable: bool,
     ) -> Option<Element<'_, Message>> {
-        let (_, names) = self
-            .suggested
-            .as_ref()
-            .filter(|(of, _)| *of == field && self.checkout_notice.is_none())
-            .filter(|_| field != WorktreeField::Branch || !self.draft.awaits_or_has_issue())?;
+        let (_, names) = self.offered().filter(|(of, _)| *of == field)?;
         let rows = names.iter().enumerate().map(|(index, name)| {
             crate::ui_controls::list_row(Some(Icon::Branch), name.as_str())
                 .id(widget::Id::from(format!(

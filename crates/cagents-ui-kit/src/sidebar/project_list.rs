@@ -1239,6 +1239,18 @@ pub(super) fn build_project_list(props: &SidebarProjectsProps) -> Element<'stati
     let mut column =
         widget::column::with_capacity(rows).spacing(if compact { space::XS } else { space::S });
     let mut ids = Vec::with_capacity(rows);
+    // Once a project is read again, its Try again hands on to its heading.
+    let read_again = projects
+        .iter()
+        .map(|project| {
+            let chrome = &project.project.chrome;
+            let failed = !compact && project.project.read_failure().is_some();
+            (
+                failed.then(|| chrome.retry_id.clone()),
+                chrome.open_id.clone(),
+            )
+        })
+        .collect();
     let rows = if query.is_empty() {
         props.interleave_unavailable(
             &projects,
@@ -1306,7 +1318,7 @@ pub(super) fn build_project_list(props: &SidebarProjectsProps) -> Element<'stati
             .into();
     }
     project_scroll(
-        widget::container(column)
+        widget::container(crate::interaction::focus_fallbacks(column, read_again))
             .padding(RowGrid::list_padding(compact))
             .width(Length::Fill)
             .into(),
@@ -1779,6 +1791,7 @@ impl RowGrid {
                 RowKind::Child => sidebar_button_style(selected),
             })
             .selected(selected)
+            .current(selected)
             .padding([0.0, self.gutter()])
             .width(Length::Fill)
             .height(self.height())
@@ -1942,6 +1955,20 @@ pub(super) fn project_identity_row(
         tip.push_str(line);
     }
     grid.mount(crate::interaction::tooltip(control, tip))
+}
+
+/// A project's heading `row`, saying whether the project is open where
+/// pressing it folds the project.
+fn folding_heading(
+    row: Element<'static, SidebarAction>,
+    folds: bool,
+    expanded: bool,
+) -> Element<'static, SidebarAction> {
+    if folds {
+        crate::interaction::expanded(row, expanded)
+    } else {
+        row
+    }
 }
 
 pub(super) fn row_open(current: navigation::Current<'_>) -> SidebarAction {
@@ -2611,8 +2638,7 @@ pub(super) fn worktree_group_row(
     let background = folded.and_then(|row| nav.row_background(row));
     let scheduled = folded.and_then(|row| nav.row_schedule(row));
     let mut name = format!(
-        "{} Worktrees ({count}){}",
-        if expanded { "Collapse" } else { "Expand" },
+        "Worktrees ({count}){}",
         match Unfinished::news(unfinished, attention) {
             news if news.is_empty() => news,
             news => format!(", {news}"),
@@ -2677,16 +2703,22 @@ pub(super) fn worktree_group_row(
                 .center_y(Length::Fill),
         )
     };
+    let tip = format!("{} {name}", if expanded { "Collapse" } else { "Expand" });
     let control = grid
         .control(content, false)
         .id(worktree_group_focus_id(project.id))
-        .name(name.clone())
+        .name(name)
         .on_press_maybe(gated(
             SidebarAction::ToggleWorktrees(project.id),
             modal_open,
         ));
     RowInteraction::worktree_disclosure(
-        grid.mount(crate::interaction::tooltip(control, name)),
+        // Its name and whether it is open say what the tip does.
+        grid.mount(crate::interaction::tooltip_described(
+            crate::interaction::expanded(control, expanded),
+            tip,
+            "",
+        )),
         project.id,
         !modal_open,
     )
@@ -2889,6 +2921,8 @@ pub(super) fn project_view<'a>(
         };
         folded_contents(entity.channels.len(), others, noun)
     });
+    let listed = nav.listed_under(entity);
+    let heading_folds = navigation::heading_folds(entity, listed);
     let project_identity = project_identity_row(
         entity,
         selection == Some(SidebarSelection::Project(project_id)),
@@ -2897,7 +2931,7 @@ pub(super) fn project_view<'a>(
         &nav.query,
         ProjectIdentityDetails {
             contents: contents.as_deref(),
-            listed: nav.listed_under(entity),
+            listed,
             scheduled,
             attention: header_attention,
             unfinished,
@@ -2905,11 +2939,13 @@ pub(super) fn project_view<'a>(
             name_edge: project.name_edge,
         },
     );
+    let project_identity = folding_heading(project_identity, heading_folds, expanded);
 
     // A search shows what it finds whether or not the project is folded, so
-    // folding would do nothing but surprise the person once it ends.
+    // folding would do nothing but surprise the person once it ends. Where
+    // the heading folds too, Tab stops at the heading alone.
     let disclosure: Element<'static, SidebarAction> = if has_children && !nav.has_search_query() {
-        icon_action(
+        crate::ui_controls::icon_button(
             if expanded {
                 Icon::ChevronDown
             } else {
@@ -2920,9 +2956,11 @@ pub(super) fn project_view<'a>(
             } else {
                 chrome.expand_name.to_string()
             },
-            gated(SidebarAction::ToggleProject(project_id), modal_open),
-            chrome.toggle_id.clone(),
         )
+        .on_press_maybe(gated(SidebarAction::ToggleProject(project_id), modal_open))
+        .id(chrome.toggle_id.clone())
+        .tab_stop(!heading_folds)
+        .into()
     } else {
         cosmic::iced::widget::Space::new()
             .width(Length::Fixed(ICON_CONTROL_SIZE))
@@ -3400,7 +3438,11 @@ fn compact_project<'a>(
         None
     };
     let header = project_menu(
-        compact_project_identity(entity, selected, modal_open, nav, badge, speaks_for),
+        folding_heading(
+            compact_project_identity(entity, selected, modal_open, nav, badge, speaks_for),
+            navigation::heading_folds(entity, nav.listed_under(entity)),
+            expanded,
+        ),
         project,
         modal_open,
     );
@@ -4602,8 +4644,7 @@ pub(super) fn in_progress_section(
     // agents, as its accessible name does, rather than the rows below it.
     let agents: usize = rows.iter().map(|row| row.attention().in_progress()).sum();
     let name = format!(
-        "{} Working, {agents} agent{} working",
-        if collapsed { "Expand" } else { "Collapse" },
+        "Working, {agents} agent{} working",
         if agents == 1 { "" } else { "s" }
     );
     let grid = RowGrid::child(compact);
@@ -4644,14 +4685,20 @@ pub(super) fn in_progress_section(
                 .center_y(Length::Fill),
         )
     };
+    let tip = format!("{} {name}", if collapsed { "Expand" } else { "Collapse" });
     let header = grid
         .control(content, false)
         .id(in_progress_focus_id())
-        .name(name.clone())
+        .name(name)
         .on_press_maybe(gated(SidebarAction::ToggleInProgress, modal_open));
     let mut column = widget::column::with_capacity(1 + if collapsed { 0 } else { count })
         .width(Length::Fill)
-        .push(grid.mount(crate::interaction::tooltip(header, name)));
+        // Its name and whether it is open say what the tip does.
+        .push(grid.mount(crate::interaction::tooltip_described(
+            crate::interaction::expanded(header, !collapsed),
+            tip,
+            "",
+        )));
     if !collapsed {
         for row in rows {
             column = column.push(in_progress_row(
