@@ -16,9 +16,12 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use thiserror::Error;
 use url::Url;
 
-use crate::process::{
-    CancellationToken, CommandSpec, ProcessExecutor, ProcessFailure, ProcessFailureKind,
-    ProcessOutput, SystemProcessExecutor,
+use crate::{
+    github_status::classify_failure,
+    process::{
+        CancellationToken, CommandSpec, ProcessExecutor, ProcessFailure, ProcessFailureKind,
+        ProcessOutput, SystemProcessExecutor,
+    },
 };
 
 mod authored;
@@ -67,6 +70,10 @@ const PR_VIEW_FIELDS: &str = "id,number,title,body,state,isDraft,headRefName,hea
 const REVIEW_COMMENT_FIELDS: &str = "id author{login} body createdAt url viewerDidAuthor viewerCanUpdate viewerCanDelete commentState:state";
 /// One review thread with its first page of comments.
 const REVIEW_THREAD_FIELDS: &str = "id path line originalLine startLine originalStartLine diffSide startDiffSide isOutdated isResolved isCollapsed viewerCanResolve viewerCanUnresolve comments(first:50){nodes{id author{login} body createdAt url viewerDidAuthor viewerCanUpdate viewerCanDelete commentState:state} pageInfo{hasNextPage endCursor}}";
+/// How many pages of review threads one read takes before reporting truncation.
+/// GitHub doesn't say in which order it lists them, so any of the first ones
+/// left out could be the newest.
+const REVIEW_THREAD_PAGES: usize = 12;
 /// How many pages of changed files one listing reads before reporting truncation.
 const FILE_PAGE_LIMIT: usize = 30;
 
@@ -721,6 +728,8 @@ pub struct PullRequestReviewThread {
 pub struct PullRequestConversation {
     pub threads_truncated: bool,
     pub threads: Vec<PullRequestReviewThread>,
+    /// Never read, like `reviews`: nothing shows either. Both stay for the
+    /// devices this is exchanged with.
     pub comments: Vec<PullRequestComment>,
     pub reviews: Vec<PullRequestReview>,
     pub truncated: bool,
@@ -1582,6 +1591,9 @@ pub enum GitHubError {
     },
     #[error("gh returned no active account for {0}")]
     NoActiveAccount(String),
+    /// Renamed or moved since its name was resolved, to this one.
+    #[error("GitHub now calls this repository {0}")]
+    Renamed(String),
     #[error("{0}")]
     Inspection(String),
 }
@@ -1619,28 +1631,29 @@ impl GitHubError {
         }
     }
 
+    /// Whether GitHub answered of another repository than the one asked about,
+    /// as it does once that has been renamed or moved.
+    pub fn answers_another_repository(&self) -> bool {
+        match self {
+            Self::Renamed(_)
+            | Self::Validation(GitHubValidationError::InvalidPullRequestUrl(_)) => true,
+            Self::InvalidResponse { source, .. } => source.answers_another_repository(),
+            _ => false,
+        }
+    }
+
     pub fn rate_limit(&self) -> Option<polling::RateLimit> {
         match self {
             Self::RateLimited { limit } => Some(limit.clone()),
             Self::InvalidResponse { source, process } => source.rate_limit().or_else(|| {
-                polling::classify(
-                    &format!(
-                        "{}\n{}",
-                        String::from_utf8_lossy(&process.stdout),
-                        String::from_utf8_lossy(&process.stderr)
-                    ),
-                    polling::now(),
-                )
+                classify_failure(&process.stdout, &process.stderr, &polling::resource())
             }),
-            Self::Process(failure) => polling::classify(
-                &format!(
-                    "{}\n{}\n{}",
-                    failure.message,
-                    String::from_utf8_lossy(&failure.stdout),
-                    String::from_utf8_lossy(&failure.stderr)
-                ),
-                polling::now(),
-            ),
+            Self::Process(failure) => {
+                classify_failure(&failure.stdout, &failure.stderr, &polling::resource())
+                    .or_else(|| polling::classify(&failure.message, polling::now()))
+            }
+            // They quote names, which can say anything.
+            Self::Renamed(_) | Self::Validation(_) => None,
             _ => polling::classify(&self.to_string(), polling::now()),
         }
     }
@@ -1785,7 +1798,6 @@ impl GitHubAvailability {
             GitHubError::AuthenticationRequired { .. } | GitHubError::NoActiveAccount(_) => {
                 Self::Unauthenticated
             }
-            GitHubError::Validation(_) => Self::NotAssociated,
             GitHubError::InvalidResponse { source, .. } => Self::from_error(*source),
             error => Self::Failed {
                 detail: error.to_string(),
@@ -1906,16 +1918,18 @@ impl<E: ProcessExecutor> GitHubService<E> {
 
     /// Public GitHub or an enterprise host already known to gh. Arbitrary HTTPS
     /// remotes are not evidence that a repository belongs to GitHub, and one on
-    /// a public host of another kind doesn't need gh to say so.
+    /// a public host of another kind doesn't need gh to say so. An SSH remote
+    /// is of the host `checkout`'s SSH configuration takes it to.
     pub fn has_associated_remote(
         &self,
+        checkout: &Path,
         remotes: &[crate::git::RemoteRecord],
         cancellation: &CancellationToken,
     ) -> Result<bool, GitHubError> {
         let keys: Vec<_> = remotes
             .iter()
             .filter_map(|remote| remote.fetch_url.as_deref())
-            .filter_map(remote_repository_key)
+            .filter_map(|url| self.remote_repository(checkout, url, cancellation))
             .filter(|key| !OTHER_FORGES.contains(&key.host.as_str()))
             .collect();
         let Some(host) = keys.first().map(|key| key.authority()) else {
@@ -1925,13 +1939,16 @@ impl<E: ProcessExecutor> GitHubService<E> {
             if keys.iter().any(|key| key.host == "github.com") {
                 return Ok(true);
             }
-            if keys.is_empty() {
-                return Ok(false);
+            // One host's rate limit can't refuse a question about several.
+            let authority = keys
+                .iter()
+                .all(|key| key.authority() == host)
+                .then_some(&host);
+            if let Some(limit) = authority.and_then(|authority| polling::rate_limit(authority)) {
+                return Err(GitHubError::RateLimited { limit });
             }
-            Self::check_remote_rate_limits(remotes)?;
-            let authority = unambiguous_remote_authority(remotes);
             let mut command = self.gh_command(["auth", "status", "--json", "hosts"]);
-            if let Some(authority) = &authority {
+            if let Some(authority) = authority {
                 command
                     .arguments
                     .extend(["--hostname".into(), authority.into()]);
@@ -1948,7 +1965,7 @@ impl<E: ProcessExecutor> GitHubService<E> {
                 )
             {
                 let error = GitHubError::RateLimited { limit };
-                if let Some(authority) = &authority {
+                if let Some(authority) = authority {
                     polling::failed(authority, &error);
                 }
                 return Err(error);
@@ -2438,96 +2455,76 @@ impl<E: ProcessExecutor> GitHubService<E> {
         ]
     }
 
+    /// The pull request's review threads, in the order GitHub lists them.
     pub fn conversation(
         &self,
         key: &PullRequestKey,
         cancellation: &CancellationToken,
     ) -> Result<PullRequestConversation, GitHubError> {
         key.validate()?;
-        // Separate connections prevent an issue-comment page from multiplying
-        // every review-thread page. Explicit caps keep large discussions bounded.
         let mut result = PullRequestConversation::default();
-        for section in ["reviewThreads", "comments", "reviews"] {
-            let fields = match section {
-                "reviewThreads" => REVIEW_THREAD_FIELDS,
-                "reviews" => "id author{login} body createdAt url state viewerDidAuthor",
-                _ => "id author{login} body createdAt url viewerDidAuthor",
-            };
-            let query = format!(
-                "query($owner:String!,$name:String!,$number:Int!,$cursor:String){{viewer{{login}} repository(owner:$owner,name:$name){{pullRequest(number:$number){{{section}(first:50,after:$cursor){{nodes{{{fields}}} pageInfo{{hasNextPage endCursor}}}}}}}}}}"
-            );
-            let mut cursor: Option<String> = None;
-            for page in 0..4 {
-                let mut variables = Self::pull_request_variables(key);
-                if let Some(cursor) = &cursor {
-                    variables.push(("cursor", cursor.as_str().into()));
-                }
-                let data = self.graphql(&key.repository, &query, variables, cancellation)?;
-                if let Some(viewer) = data
-                    .pointer("/viewer/login")
-                    .and_then(serde_json::Value::as_str)
-                    && result.viewer.get_or_insert_with(|| viewer.to_owned()) != viewer
-                {
-                    return Err(GitHubError::Inspection(
-                        "The GitHub account changed while the discussion was read.".into(),
-                    ));
-                }
-                let connection = data
-                    .pointer(&format!("/repository/pullRequest/{section}"))
+        let query = format!(
+            "query($owner:String!,$name:String!,$number:Int!,$cursor:String){{viewer{{login}} repository(owner:$owner,name:$name){{pullRequest(number:$number){{reviewThreads(first:50,after:$cursor){{nodes{{{REVIEW_THREAD_FIELDS}}} pageInfo{{hasNextPage endCursor}}}}}}}}}}"
+        );
+        let mut cursor: Option<String> = None;
+        for page in 1..=REVIEW_THREAD_PAGES {
+            let mut variables = Self::pull_request_variables(key);
+            if let Some(cursor) = &cursor {
+                variables.push(("cursor", cursor.as_str().into()));
+            }
+            let data = self.graphql(&key.repository, &query, variables, cancellation)?;
+            if let Some(viewer) = data
+                .pointer("/viewer/login")
+                .and_then(serde_json::Value::as_str)
+                && result.viewer.get_or_insert_with(|| viewer.to_owned()) != viewer
+            {
+                return Err(GitHubError::Inspection(
+                    "The GitHub account changed while the discussion was read.".into(),
+                ));
+            }
+            let connection: Connection<ReviewThreadPage> = decode_value(
+                data.pointer("/repository/pullRequest/reviewThreads")
                     .ok_or_else(|| {
                         GitHubError::Inspection(
                             "GitHub returned no pull request conversation.".into(),
                         )
-                    })?;
-                let info = if section == "reviewThreads" {
-                    let connection: Connection<ReviewThreadPage> = decode_value(connection)?;
-                    for mut thread in connection.nodes {
-                        let mut comments = std::mem::take(&mut thread.comments.nodes);
-                        let mut truncated = thread.comments.page_info.has_next_page;
-                        if truncated {
-                            let cursor = next_cursor(&thread.comments.page_info, None)?;
-                            let data = self.graphql(
-                                &key.repository,
-                                &format!(
-                                    "query($id:ID!,$cursor:String!){{node(id:$id){{... on PullRequestReviewThread{{comments(first:50,after:$cursor){{nodes{{{REVIEW_COMMENT_FIELDS}}} pageInfo{{hasNextPage endCursor}}}}}}}}}}"
-                                ),
-                                vec![
-                                    ("id", thread.id.as_str().into()),
-                                    ("cursor", cursor.into()),
-                                ],
-                                cancellation,
-                            )?;
-                            let more: Connection<PullRequestComment> =
-                                decode_value(data.pointer("/node/comments").ok_or_else(|| {
-                                    GitHubError::Inspection(
-                                        "GitHub returned no review thread.".into(),
-                                    )
-                                })?)?;
-                            truncated = more.page_info.has_next_page;
-                            comments.extend(more.nodes);
-                        }
-                        result.threads.push(thread.into_thread(comments, truncated));
-                    }
-                    connection.page_info
-                } else if section == "reviews" {
-                    let connection: Connection<PullRequestReview> = decode_value(connection)?;
-                    result.reviews.extend(connection.nodes);
-                    connection.page_info
-                } else {
-                    let connection: Connection<PullRequestComment> = decode_value(connection)?;
-                    result.comments.extend(connection.nodes);
-                    connection.page_info
-                };
-                if !info.has_next_page {
-                    break;
+                    })?,
+            )?;
+            for mut thread in connection.nodes {
+                let mut comments = std::mem::take(&mut thread.comments.nodes);
+                let mut truncated = thread.comments.page_info.has_next_page;
+                if truncated {
+                    let cursor = next_cursor(&thread.comments.page_info, None)?;
+                    let data = self.graphql(
+                        &key.repository,
+                        &format!(
+                            "query($id:ID!,$cursor:String!){{node(id:$id){{... on PullRequestReviewThread{{comments(first:50,after:$cursor){{nodes{{{REVIEW_COMMENT_FIELDS}}} pageInfo{{hasNextPage endCursor}}}}}}}}}}"
+                        ),
+                        vec![
+                            ("id", thread.id.as_str().into()),
+                            ("cursor", cursor.into()),
+                        ],
+                        cancellation,
+                    )?;
+                    let more: Connection<PullRequestComment> =
+                        decode_value(data.pointer("/node/comments").ok_or_else(|| {
+                            GitHubError::Inspection("GitHub returned no review thread.".into())
+                        })?)?;
+                    truncated = more.page_info.has_next_page;
+                    comments.extend(more.nodes);
                 }
-                if page == 3 {
-                    result.truncated = true;
-                    result.threads_truncated |= section == "reviewThreads";
-                    break;
-                }
-                cursor = Some(next_cursor(&info, cursor.as_deref())?);
+                result.threads.push(thread.into_thread(comments, truncated));
             }
+            let info = connection.page_info;
+            if !info.has_next_page {
+                break;
+            }
+            if page == REVIEW_THREAD_PAGES {
+                result.truncated = true;
+                result.threads_truncated = true;
+                break;
+            }
+            cursor = Some(next_cursor(&info, cursor.as_deref())?);
         }
         Ok(result)
     }
@@ -2703,14 +2700,8 @@ impl<E: ProcessExecutor> GitHubService<E> {
         repository: &GitHubRepoKey,
     ) -> Result<ProcessOutput, GitHubError> {
         if !output.success
-            && let Some(limit) = polling::classify(
-                &format!(
-                    "{}\n{}",
-                    String::from_utf8_lossy(&output.stdout),
-                    String::from_utf8_lossy(&output.stderr)
-                ),
-                polling::now(),
-            )
+            && let Some(limit) =
+                classify_failure(&output.stdout, &output.stderr, &polling::resource())
         {
             return Err(GitHubError::RateLimited { limit });
         }
@@ -2845,20 +2836,7 @@ impl<E: ProcessExecutor> GitHubService<E> {
                 serde_json::from_slice(graphql_body(&output.stdout)).ok();
             let headers =
                 &output.stdout[..output.stdout.len() - graphql_body(&output.stdout).len()];
-            let error_text = body
-                .as_ref()
-                .and_then(|body| body.get("errors").or_else(|| body.get("message")))
-                .map(ToString::to_string)
-                .unwrap_or_default();
-            let limit = polling::classify(
-                &format!(
-                    "{}\n{}\n{}",
-                    String::from_utf8_lossy(headers),
-                    error_text,
-                    String::from_utf8_lossy(&output.stderr)
-                ),
-                polling::now(),
-            );
+            let limit = classify_failure(&output.stdout, &output.stderr, &polling::resource());
             if let Some(limit) = limit.clone() {
                 polling::failed(&repository.authority(), &GitHubError::RateLimited { limit });
             }
@@ -3779,7 +3757,7 @@ pub(crate) struct GraphQlRead {
 
 /// The data of a GraphQL envelope whose errors all say a nested object is
 /// missing: each is `NOT_FOUND` at a path whose parent object was found. A
-/// missing top-level object, such as a renamed or inaccessible repository,
+/// missing top-level object, such as a deleted or inaccessible repository,
 /// stays a failure unless `repository_may_be_missing` and it is the
 /// `repository`.
 fn not_found_data(output: &[u8], repository_may_be_missing: bool) -> Option<serde_json::Value> {

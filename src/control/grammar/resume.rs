@@ -10,8 +10,8 @@ pub struct ResumeArgs {
     /// stopped, without resuming any. With no scope, lists every project's.
     #[arg(long)]
     pub list: bool,
-    /// Resume every stopped chat in this channel, or in yours when no
-    /// UUID is given.
+    /// Resume every stopped chat in this channel, by its title, its ID or at
+    /// least four characters of that, or in yours when none is given.
     #[arg(long, value_name = "CHANNEL", num_args = 0..=1, default_missing_value = "",
         conflicts_with_all = ["all", "project"])]
     pub channel: Option<String>,
