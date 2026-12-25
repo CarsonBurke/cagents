@@ -2858,6 +2858,26 @@ fn queue_turn(adapter: &mut Codex, turn: &str, status: &str) -> Step {
         .unwrap()
 }
 
+/// The turn's first item: what the goal has the model do, or a message.
+fn queue_turn_item(adapter: &mut Codex, turn: &str, kind: &str) -> Step {
+    let item = if kind == "userMessage" {
+        json!({"type":kind,"id":"first-item","content":[{"type":"text","text":"older"}]})
+    } else {
+        json!({"type":kind,"id":"first-item","summary":[],"content":[]})
+    };
+    adapter
+        .receive(json!({"method":"item/started","params":{"threadId":"thread-exact","turnId":turn,"startedAtMs":1,"item":item}}))
+        .unwrap()
+}
+
+fn interrupted_turns(step: &Step) -> Vec<&str> {
+    step.writes
+        .iter()
+        .filter(|write| write["method"] == "turn/interrupt")
+        .filter_map(|write| write["params"]["turnId"].as_str())
+        .collect()
+}
+
 /// Sends `text` to Codex's queue. Returns the request's ID, and the message as
 /// the queue lists it.
 fn queue_message(adapter: &mut Codex, text: &str) -> (Value, Value) {
@@ -3161,16 +3181,52 @@ fn a_message_right_after_a_goal_stop_outlives_the_goals_next_turn() {
     for mode in [PromptMode::Steer, PromptMode::Queue] {
         let (mut adapter, stop, since) = message_right_after_a_goal_stop(mode);
         queue_turn(&mut adapter, "second", "inProgress");
+        queue_turn_item(&mut adapter, "second", "reasoning");
         let answered = adapter
             .receive(json!({"id":stop,"result":{"goal":{"objective":"Fix the build","status":"paused"}}}))
             .unwrap();
-        assert_eq!(answered.writes[0]["method"], "turn/interrupt");
-        assert_eq!(answered.writes[0]["params"]["turnId"], "second");
+        assert_eq!(interrupted_turns(&answered), ["second"]);
         assert!(queue_started(&mut adapter, &[&since]).is_none());
         queue_turn(&mut adapter, "second", "interrupted");
         let started = queue_started(&mut adapter, &[&since]);
         assert_eq!(started.as_deref(), Some("since"), "{mode:?}");
         queue_start_taken(&mut adapter, &[&since]);
+    }
+}
+
+/// A message queued before the stop can start a turn before Codex answers. That
+/// turn is the reader's, whether it shows before the answer, after it, or
+/// after the stop was given up.
+#[test]
+fn a_goal_stop_leaves_the_turn_of_an_earlier_message() {
+    for (item_first, answers) in [(true, true), (false, true), (true, false), (false, false)] {
+        let (mut adapter, stop, _) = message_right_after_a_goal_stop(PromptMode::Queue);
+        queue_turn(&mut adapter, "older", "inProgress");
+        let mut steps = Vec::new();
+        if item_first {
+            steps.push(queue_turn_item(&mut adapter, "older", "userMessage"));
+        }
+        steps.push(if answers {
+            adapter
+                .receive(json!({"id":stop,"result":{"goal":{"objective":"Fix the build","status":"paused"}}}))
+                .unwrap()
+        } else {
+            let deadline = adapter.outcome_deadline().unwrap();
+            adapter.expire_outcome(deadline).unwrap()
+        });
+        // Until it is known whose turn it is, a message could end with it.
+        assert_eq!(adapter.stop_unconfirmed(), !item_first);
+        if !item_first {
+            steps.push(queue_turn_item(&mut adapter, "older", "userMessage"));
+        }
+        steps.push(queue_turn_item(&mut adapter, "older", "reasoning"));
+        assert!(!adapter.stop_unconfirmed());
+        for step in &steps {
+            assert!(
+                interrupted_turns(step).is_empty(),
+                "item first: {item_first}, answers: {answers}"
+            );
+        }
     }
 }
 
@@ -3221,6 +3277,7 @@ fn a_message_goes_though_codex_never_answers_the_goal_stop_before_it() {
         let (mut adapter, stop, since) = message_right_after_a_goal_stop(PromptMode::Queue);
         if goes_on {
             queue_turn(&mut adapter, "second", "inProgress");
+            queue_turn_item(&mut adapter, "second", "reasoning");
         }
         let deadline = adapter.outcome_deadline().unwrap();
         let early = deadline - std::time::Duration::from_millis(1);
@@ -3231,12 +3288,7 @@ fn a_message_goes_though_codex_never_answers_the_goal_stop_before_it() {
             Event::Error { message, fatal: false }
                 if message.contains("hasn't confirmed that the goal is paused")
         )));
-        let interrupted: Vec<_> = given_up
-            .writes
-            .iter()
-            .filter(|write| write["method"] == "turn/interrupt")
-            .map(|write| &write["params"]["turnId"])
-            .collect();
+        let interrupted = interrupted_turns(&given_up);
         if goes_on {
             assert_eq!(interrupted, ["second"]);
             queue_turn(&mut adapter, "second", "interrupted");
@@ -3259,7 +3311,7 @@ fn a_message_goes_though_codex_never_answers_the_goal_stop_before_it() {
     }
 }
 
-/// Neither can wait in the queue, so they are refused before anything is sent.
+/// None can wait in the queue, so they are refused before anything is sent.
 #[test]
 fn what_starts_a_turn_is_refused_until_codex_answers_a_goal_stop() {
     let (mut adapter, stop, _) = message_right_after_a_goal_stop(PromptMode::Queue);
@@ -3272,6 +3324,7 @@ fn what_starts_a_turn_is_refused_until_codex_answers_a_goal_stop() {
             mode: PromptMode::Send,
         },
         start(),
+        Command::Compact,
     ] {
         let refused = adapter.command(command).unwrap_err();
         assert!(refused.contains("still stopping"), "{refused}");
@@ -13963,6 +14016,30 @@ fn codex_idle_retirement_waits_for_exact_goal_evidence_and_keeps_session_setting
         }}))
         .unwrap();
     assert!(!codex.can_reopen_after_idle_retirement());
+}
+
+/// A stop that Codex never answers stays pending for a late answer, which must
+/// not keep the idle process for good.
+#[test]
+fn a_given_up_goal_stop_does_not_keep_an_idle_codex_open() {
+    let mut codex = adapter();
+    codex.idle_retirement.launch_approval = json!("on-request");
+    codex.idle_retirement.launch_sandbox = json!({"type":"readOnly"});
+    codex
+        .receive(json!({"method":"thread/goal/updated","params":{
+            "threadId":"thread-exact","goal":{"objective":"Fix the build","status":"active"}
+        }}))
+        .unwrap();
+    codex.interrupt_by_reader().unwrap();
+    assert!(codex.inspect_idle_retirement().unwrap().is_none());
+    let deadline = codex.outcome_deadline().unwrap();
+    codex.expire_outcome(deadline).unwrap();
+    let inspect = codex.inspect_idle_retirement().unwrap().unwrap();
+    assert!(!codex.can_reopen_after_idle_retirement());
+    codex
+        .receive(json!({"id":inspect.writes[0]["id"],"result":{"goal":null}}))
+        .unwrap();
+    assert!(codex.can_reopen_after_idle_retirement());
 }
 
 #[test]

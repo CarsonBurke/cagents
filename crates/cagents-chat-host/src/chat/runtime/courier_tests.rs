@@ -882,6 +882,11 @@ fn an_unconfirmed_stop_holds_the_courier_and_a_run_until_it_is_answered() {
     assert_eq!(fixture.handle.courier_entry(), Some(CourierEntry::Steer));
     fixture.set_state("stopping");
     assert_eq!(fixture.handle.courier_entry(), None);
+    // A turn that never ends can still be updated past, like any other.
+    assert_eq!(
+        fixture.handle.check_update_readiness().unwrap(),
+        UpdateReadiness::Busy
+    );
     fixture.close();
 }
 
