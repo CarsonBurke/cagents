@@ -12,6 +12,25 @@ pub struct PrCheckoutOrigin {
     pub(super) notice: String,
 }
 
+/// A checkout being prepared for the review a pane shows.
+pub(super) struct PreparingPrCheckout {
+    pub(super) id: crate::model::OperationId,
+    /// The review it is for, by its pane's
+    /// [`selection_generation`](pull_request_review::State::selection_generation).
+    generation: u64,
+    pub(super) cancellation: CancellationToken,
+}
+
+impl PreparingPrCheckout {
+    pub(super) fn new(generation: u64) -> Self {
+        Self {
+            id: crate::model::OperationId::new(),
+            generation,
+            cancellation: CancellationToken::new(),
+        }
+    }
+}
+
 impl Cagents {
     pub(super) fn has_review_checkout_blocker(&self, card: CardId) -> bool {
         matches!(self.cards.get(&card), Some(CardRuntime::PullRequests(pane)) if pane.review.restart_blocker().is_some())
@@ -48,7 +67,10 @@ impl Cagents {
                     && pane.review.checkout_target_is_current(&origin.target))
     }
 
-    pub(super) fn cancel_stale_pr_creations(&mut self) {
+    /// Stops the checkouts, prepared or being created, of reviews their panes
+    /// have left.
+    pub(super) fn cancel_stale_pr_checkouts(&mut self) {
+        self.cancel_stale_pr_preparations();
         let stale = self
             .worktree_operations
             .iter()
@@ -70,12 +92,39 @@ impl Cagents {
         }
     }
 
+    /// Nothing would come of preparing the checkout of a review its pane has
+    /// left, and it would keep Check out pull request from the next one.
+    fn cancel_stale_pr_preparations(&mut self) {
+        let stale = self
+            .preparing_pr_checkouts
+            .iter()
+            .filter(|(card, preparing)| {
+                !matches!(self.cards.get(*card), Some(CardRuntime::PullRequests(pane))
+                    if pane.review.selection_generation() == preparing.generation)
+            })
+            .map(|(card, _)| *card)
+            .collect::<Vec<_>>();
+        for card in stale {
+            self.stop_preparing_pr_checkout(card);
+        }
+    }
+
+    /// Cancels the checkout `card` is preparing, if any, and withdraws its
+    /// notice: its answer, should it still come, is no longer waited for.
+    pub(super) fn stop_preparing_pr_checkout(&mut self, card: CardId) {
+        if let Some(preparing) = self.preparing_pr_checkouts.remove(&card) {
+            preparing.cancellation.cancel();
+            self.resolve_notice(NoticeKey::PrCheckout(card));
+        }
+    }
+
     pub(super) fn prepare_pr_checkout(
         &mut self,
         card: CardId,
         project: ProjectId,
         target: pull_request_review::CheckoutTarget,
     ) -> Task<Message> {
+        self.cancel_stale_pr_preparations();
         if self.preparing_pr_checkouts.contains_key(&card) {
             return Task::none();
         }
@@ -90,8 +139,10 @@ impl Cagents {
             ));
             return Task::none();
         }
-        let preparation = crate::model::OperationId::new();
-        self.preparing_pr_checkouts.insert(card, preparation);
+        let preparing = PreparingPrCheckout::new(generation);
+        let preparation = preparing.id;
+        let cancellation = preparing.cancellation.clone();
+        self.preparing_pr_checkouts.insert(card, preparing);
         self.status = Some(TransientNotice::progress(
             Raised::Asked,
             NoticeKey::PrCheckout(card),
@@ -100,7 +151,7 @@ impl Cagents {
         cosmic::task::future(async move {
             let work = target.clone();
             let result = tokio::task::spawn_blocking(move || {
-                crate::worktree_creation::prepare_pull_request(&work, &CancellationToken::new())
+                crate::worktree_creation::prepare_pull_request(&work, &cancellation)
             })
             .await
             .map_err(|error| error.to_string())
@@ -125,7 +176,11 @@ impl Cagents {
         target: pull_request_review::CheckoutTarget,
         result: Result<pull_request_review::checkout::PreparedCheckout, String>,
     ) -> Task<Message> {
-        if self.preparing_pr_checkouts.get(&card) != Some(&preparation) {
+        if self
+            .preparing_pr_checkouts
+            .get(&card)
+            .is_none_or(|preparing| preparing.id != preparation)
+        {
             return Task::none();
         }
         self.preparing_pr_checkouts.remove(&card);
@@ -229,7 +284,6 @@ impl Cagents {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::OperationId;
     use crate::pull_request_review::{Action, test_support};
 
     #[test]
@@ -290,25 +344,23 @@ mod tests {
 
         let first_generation = review(&mut app, 1);
         drop(app.update(checkout()));
-        let first = app.preparing_pr_checkouts[&card];
+        let first = app.preparing_pr_checkouts[&card].id;
+        let first_work = app.preparing_pr_checkouts[&card].cancellation.clone();
         assert!(app.notices.has(NoticeKey::PrCheckout(card)));
         drop(app.update(checkout()));
-        assert_eq!(app.preparing_pr_checkouts[&card], first);
+        assert_eq!(app.preparing_pr_checkouts[&card].id, first);
+        assert!(!first_work.is_cancelled(), "asking again changes nothing");
 
         let second_generation = review(&mut app, 2);
         drop(app.update(checkout()));
-        assert_eq!(app.preparing_pr_checkouts[&card], first);
+        let second = app.preparing_pr_checkouts[&card].id;
+        assert_ne!(second, first, "the review shown now is prepared at once");
+        assert!(first_work.is_cancelled());
+        assert!(app.notices.has(NoticeKey::PrCheckout(card)));
         drop(app.update(finished(first, first_generation, 1)));
-        assert!(!app.notices.has(NoticeKey::PrCheckout(card)));
+        assert_eq!(app.preparing_pr_checkouts[&card].id, second);
+        assert!(app.notices.has(NoticeKey::PrCheckout(card)));
         assert_eq!(notice(&app), None, "it was for the review left behind");
-
-        drop(app.update(checkout()));
-        let second = app.preparing_pr_checkouts[&card];
-        assert_ne!(second, first);
-        assert!(app.notices.has(NoticeKey::PrCheckout(card)));
-        drop(app.update(finished(first, first_generation, 1)));
-        assert_eq!(app.preparing_pr_checkouts[&card], second);
-        assert!(app.notices.has(NoticeKey::PrCheckout(card)));
         drop(app.update(finished(second, second_generation, 2)));
         assert!(!app.preparing_pr_checkouts.contains_key(&card));
         assert!(!app.notices.has(NoticeKey::PrCheckout(card)));
@@ -319,6 +371,18 @@ mod tests {
                 "Could not prepare PR checkout. The pull request changed while it was being prepared. Check it out again."
             )
         );
+
+        // Leaving the review stops the work and its notice, and leaves the
+        // control free for the next review.
+        drop(app.update(checkout()));
+        let left = app.preparing_pr_checkouts[&card].cancellation.clone();
+        drop(app.update(Message::PullRequestReview {
+            card,
+            action: Action::Close,
+        }));
+        assert!(left.is_cancelled());
+        assert!(!app.preparing_pr_checkouts.contains_key(&card));
+        assert!(!app.notices.has(NoticeKey::PrCheckout(card)));
     }
 
     /// Preparing shows as work under way until it ends, however it ends:
@@ -339,8 +403,9 @@ mod tests {
             7,
             crate::repository::Oid::parse("a".repeat(40)).unwrap(),
         );
-        let preparation = OperationId::new();
-        app.preparing_pr_checkouts.insert(card, preparation);
+        let preparing = PreparingPrCheckout::new(0);
+        let preparation = preparing.id;
+        app.preparing_pr_checkouts.insert(card, preparing);
         drop(app.pr_checkout_ready(
             card,
             preparation,

@@ -1396,7 +1396,7 @@ impl Cagents {
         self.held_workspace_resizes.remove(&card);
         self.terminal_adoption.crash_notices.remove(&card);
         self.terminal_close_state.uncertain_proofs.remove(&card);
-        self.preparing_pr_checkouts.remove(&card);
+        self.stop_preparing_pr_checkout(card);
         self.terminal_close_state.hidden.remove(&card);
         self.terminal_close_state.closed_cards.remove(&card);
         self.terminal_close_state.proven_gone_cards.remove(&card);

@@ -642,7 +642,7 @@ pub struct Cagents {
     terminal_recovery: terminal_rejoin::RecoveryState,
     worktree_operations:
         HashMap<crate::model::OperationId, worktree_operations::ActiveWorktreeOperation>,
-    preparing_pr_checkouts: HashMap<CardId, crate::model::OperationId>,
+    preparing_pr_checkouts: HashMap<CardId, pr_checkout_ui::PreparingPrCheckout>,
     /// Tab moves focus out of the file editors rather than indenting, for
     /// this session, as the reader chose.
     tab_moves_focus: bool,

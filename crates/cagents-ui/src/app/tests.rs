@@ -1562,8 +1562,9 @@ fn prepared_pr_checkout_rechecks_original_branch_source_and_update_admission() {
             .unwrap(),
         );
         app.window_exit.update_prepared = changed == "update";
-        let preparation = crate::model::OperationId::new();
-        app.preparing_pr_checkouts.insert(card, preparation);
+        let preparing = pr_checkout_ui::PreparingPrCheckout::new(generation);
+        let preparation = preparing.id;
+        app.preparing_pr_checkouts.insert(card, preparing);
         app.report_notice(TransientNotice::progress(
             Raised::Background,
             NoticeKey::PrCheckout(card),
@@ -23338,8 +23339,14 @@ fn teardown_removed_card_clears_all_per_card_side_tables() {
     app.terminal_close_state
         .uncertain_proofs
         .insert(card, proof);
-    app.preparing_pr_checkouts
-        .insert(card, crate::model::OperationId::new());
+    let preparing = pr_checkout_ui::PreparingPrCheckout::new(0);
+    let preparation = preparing.cancellation.clone();
+    app.preparing_pr_checkouts.insert(card, preparing);
+    app.report_notice(TransientNotice::progress(
+        Raised::Background,
+        NoticeKey::PrCheckout(card),
+        "Preparing PR checkout…",
+    ));
     app.terminal_close_state.hidden.insert(card);
     app.terminal_close_state.closed_cards.insert(card);
     app.terminal_close_state.proven_gone_cards.insert(card);
@@ -23370,6 +23377,8 @@ fn teardown_removed_card_clears_all_per_card_side_tables() {
 
     app.teardown_removed_card(card);
 
+    assert!(preparation.is_cancelled());
+    assert!(!app.notices.has(NoticeKey::PrCheckout(card)));
     assert!(!app.cards.contains_key(&card));
     assert!(!app.terminal_ui.working_directories.contains_key(&card));
     assert!(app.terminal_ui.working_directories.contains_key(&other));
