@@ -869,20 +869,26 @@ impl<'a> View<'a> {
     }
 
     /// What became of sending the problems of a row's pull request back to its
-    /// agent, unless the row says as much through the agent itself or through
-    /// stewarding.
+    /// agent, unless the agent itself or stewarding says as much, or says
+    /// otherwise.
     fn sent_back(&self, entry: &Entry<'a>, halt: Option<&Halt>) -> Option<Said<'a>> {
         let became = self.work.sent_back(entry.item?)?;
         let stewarded = (self.state.stewarded(&entry.row.card)).map(|stewarded| stewarded.state);
-        let said_already = if became.needs_you() {
+        let already = if became.needs_you() {
             let asks = (entry.attention()).is_some_and(AttentionState::waits_on_user);
             let stopped = matches!(became, SendBack::AgentStopped | SendBack::AgentCutOff)
                 && matches!(halt, Some(Halt::Stopped(_)));
-            asks || stopped || stewarded == Some(Stage::NeedsMe)
+            // Work that is being stewarded, or will be, needs nothing of the
+            // person yet.
+            let taken = matches!(
+                stewarded,
+                Some(Stage::Queued | Stage::Running | Stage::NeedsMe)
+            );
+            asks || stopped || taken
         } else {
             *became == SendBack::Sent && stewarded == Some(Stage::Running)
         };
-        if said_already {
+        if already {
             return None;
         }
         Some(Said {

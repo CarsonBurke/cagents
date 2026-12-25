@@ -1139,8 +1139,13 @@ fn a_row_says_what_became_of_the_problems_sent_back_to_its_agent() {
     assert!(!waits.contains("Needs you:"), "{waits}");
     let runs = row_name_with(&stewarded(Stage::Running), &told(SendBack::Sent));
     assert!(!runs.contains("Sent back"), "{runs}");
-    let queued = row_name_with(&stewarded(Stage::Queued), &told(fails.clone()));
-    assert!(queued.contains(needs_you), "{queued}");
+    // What is being stewarded, or will be, doesn't need the person yet.
+    for stage in [Stage::Queued, Stage::Running] {
+        let taken = row_name_with(&stewarded(stage), &told(fails.clone()));
+        assert!(!taken.contains("Needs you"), "{taken}");
+    }
+    let failed = row_name_with(&stewarded(Stage::Failed), &told(fails.clone()));
+    assert!(failed.contains(needs_you), "{failed}");
 
     // Its agent says it, there and stopped or waiting.
     let mut at_work = item.clone();
