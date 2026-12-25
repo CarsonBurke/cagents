@@ -919,8 +919,8 @@ if [ -e "$config/fixture-send-now" ]; then
 fi
 # The user frames queued during the busy turn, in order, one per line.
 queued_frames=()
-# Set once a Send now answered as lost has dropped what was queued.
-queue_lost=0
+# The UUIDs a Send now answered as lost has dropped, one per line.
+lost_uuids=
 
 # Optional turn log: while fixture-turns.jsonl exists, each turn appends a line
 # when it starts and one when it ends, with the time, this provider's process,
@@ -1099,8 +1099,10 @@ handle_control() {
     # Optional: while fixture-keep-queued exists, every take-back is refused
     # the way Claude Code refuses one for a message it has already picked up,
     # and the message stays queued.
+    # A message a lost Send now dropped is refused the same way.
     if [ "$subtype" = cancel_async_message ] &&
-        { [ "$queue_lost" = 1 ] || [ -e "$config/fixture-keep-queued" ]; }; then
+        { [ -e "$config/fixture-keep-queued" ] ||
+            grep -qxF -- "$(printf '%s' "$frame" | jq -r '.request.message_uuid')" <<< "$lost_uuids"; }; then
         jq -cn --arg id "$id" \
             '{type:"control_response",response:{subtype:"error",request_id:$id,error:"Message not found in queue"}}'
         return 0
@@ -1315,8 +1317,8 @@ handle_control() {
                 session_idle
             fi
             if [ "$answer" = lost ]; then
+                lost_uuids+=$(printf '%s\n' "${queued_frames[@]}" | jq -r '.uuid')$'\n'
                 queued_frames=()
-                queue_lost=1
                 # Said even without fixture-session-idle: it is the only word
                 # that nothing more is coming.
                 [ -e "$config/fixture-session-idle" ] || emit_idle

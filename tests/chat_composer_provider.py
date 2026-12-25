@@ -569,11 +569,11 @@ esac
         peer = self.start_peer()
         peer.send(prompt(1))
         peer.result()
+        asked = time.monotonic()
         peer.send(control("stop_task", "stop-1", task_id="serve"))
         self.assertEqual(peer.response("stop-1")["response"]["subtype"], "success")
-        answered = time.monotonic()
         peer.until(lambda frame: frame.get("subtype") == "task_updated")
-        self.assertGreater(time.monotonic() - answered, 0.3)
+        self.assertGreaterEqual(time.monotonic() - asked, 0.5)
         level = peer.until(lambda frame: frame.get("subtype") == "background_tasks_changed")
         self.assertEqual([task["task_id"] for task in level["tasks"]], ["follow"])
         peer.finish()
@@ -947,8 +947,14 @@ esac
         peer.until(lambda frame: frame.get("subtype") == "session_state_changed")
         peer.send(control("cancel_async_message", "back-1", message_uuid="queued-a"))
         self.assertEqual(peer.response("back-1")["response"]["error"], "Message not found in queue")
-        output = peer.finish()
-        self.assertFalse(any(frame.get("isReplay") for frame in output), output)
+        self.assertFalse(any(frame.get("isReplay") for frame in peer.frames), peer.frames)
+        # One queued since is still there, so it comes back; the lost one never does.
+        peer.send(prompt(3), dict(prompt(4), uuid="queued-b"),
+                  control("cancel_async_message", "back-2", message_uuid="queued-b"),
+                  control("cancel_async_message", "back-3", message_uuid="queued-a"))
+        self.assertEqual(peer.response("back-2")["response"]["subtype"], "success")
+        self.assertEqual(peer.response("back-3")["response"]["error"], "Message not found in queue")
+        peer.finish()
 
     def test_a_send_now_answer_that_is_not_one_is_refused(self):
         (self.config / "fixture-send-now").write_text("soon\n")
