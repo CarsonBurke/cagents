@@ -1585,11 +1585,19 @@ impl Cagents {
             Some(format!("Still reading the changes to “{name}”"))
         } else {
             self.source_control_model(&worktree)
-                .is_some_and(|source| {
+                .filter(|source| {
                     matches!(source.data_state, crate::sidebar::SidebarDataState::Ready)
                         && source.failure().is_none()
                 })
-                .then(|| format!("No uncommitted changes to “{name}”"))
+                .map(|source| {
+                    // It may be a new file that wasn't listed.
+                    let kind = if source.omits_untracked() {
+                        "tracked"
+                    } else {
+                        "uncommitted"
+                    };
+                    format!("No {kind} changes to “{name}”")
+                })
         };
         if let Some(reason) = reason {
             self.status = Some(TransientNotice::success(

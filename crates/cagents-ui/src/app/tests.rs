@@ -12454,6 +12454,31 @@ mod repository_clone_navigation {
                 .as_ref()
                 .is_some_and(|notice| notice.message.contains("No uncommitted changes"))
         );
+
+        // A new file isn't called unchanged by a read that left those out.
+        let new = fixture.root.join("new.txt");
+        std::fs::write(&new, "new\n").unwrap();
+        app.status = None;
+        drop(app.open_edited_file(target, new, None, None));
+        let listed = RepositoryService::system("git")
+            .snapshot_with_options(
+                &fixture.root,
+                crate::repository::SnapshotOptions {
+                    untracked_changes: false,
+                    ..Default::default()
+                },
+                &CancellationToken::default(),
+            )
+            .unwrap();
+        app.refresh_ui.source_cancel = None;
+        app.sidebar_model.source_control = Some(SourceControlModel::ready(key.clone(), &listed));
+        assert!(app.held_edit_due().is_some());
+        drop(app.open_held_edit());
+        assert!(
+            app.status
+                .as_ref()
+                .is_some_and(|notice| notice.message.contains("No tracked changes"))
+        );
     }
 
     /// A wait for a worktree's changes ends whether they are read or not, or
