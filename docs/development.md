@@ -1166,7 +1166,7 @@ and the persistent sentinel worktree cache, without a held slot between lanes.
 The sentinel neither merges nor modifies another checkout or native session.
 A lane fails when it does not compile or when a workspace crate prints a
 compiler or Clippy warning; it reads Cargo's JSON messages to tell the workspace's crates, the
-checked commit's `[workspace] members`, from vendored path dependencies, whose
+checked commit's `[workspace] members` outside `vendor/`, from vendored ones, whose
 warnings do not count. The lane tasks apply the same rule with the same code,
 `scripts/cargo_warnings.py`, so the rule an author checks a branch against is
 the one main is held to. Its logs hold Cargo's rendered diagnostics, and
@@ -1929,6 +1929,17 @@ rate can be checked. Rustc tracks `-Zallow-features`, so turning the threads
 off or on discards the workspace crates' incremental state once. Dependencies,
 commands that already pass `-Z` options, and a `RUSTC_BOOTSTRAP` you set
 yourself are left as they are.
+
+An incremental compile that generates code also gets `-Ccodegen-units=8192`.
+Rustc gives each module's code units of its own and reuses the units of
+modules that haven't changed, but above its default of 256 it merges the
+smallest, and an edit that changes their sizes merges them differently. The
+root crate has more modules than that. The higher limit leaves nothing to
+merge: measured once on fw16, taking eight merges at a time cost the shared
+library 103 CPU-seconds instead of 128 and the host tests 286 instead of 344,
+while a one-line edit cost about the same either way.
+A profile that sets `codegen-units`, a check, a dependency and a compile
+without incremental state keep what Cargo passes.
 
 #### Compiled units shared between slots
 
@@ -2986,7 +2997,8 @@ baseline path. An update source from protocol 298 onward can negotiate
 `update.interruption_impact.v1` so the updater checks each stop target without
 rereading every paired terminal. The updater still checks the full inventory
 at the start of each interruption pass, if the generation changes, and before
-preparation.
+preparation. It can negotiate `chat.reopens.v1` too, which tells the source
+that the person can resume the chat the update closes, so its schedule stays.
 
 Name the capability after the operation and include a revision, such as
 `workspace.sequence.named.v1`. Check the negotiated name before sending.
@@ -3064,7 +3076,8 @@ scripts/cargo-gate test --locked --no-default-features -p cagents --features ui 
 
 The vendored cosmic-text `wrapped_ellipsis` and `richtext_layout` regressions run
 through the workspace member package `cagents-cosmic-text-contracts` (`mise run test:contracts`). Cargo
-refuses to test a crate under the workspace that is not a member.
+refuses to test a crate under the workspace that is not a member. The vendored
+renderer, `iced_wgpu`, has unit tests of its own, so it is a member itself.
 
 ### Integration test binaries
 
@@ -3470,9 +3483,13 @@ git config --local --unset-all cagents.landingHold   # let landings go on
 Until it is cleared, the helper refuses every PR, in dry runs too, and prints the
 reason. It looks again before it updates the branch and before it merges. For a
 PR the reason lets through, pass the hold's name, which is what stands before the
-first colon: `--during-hold ui-build`. A later hold needs its own name. A copy of
-the helper from before this setting doesn't know it, so land from a worktree that
-is up to date with `origin/main`.
+first colon: `--during-hold ui-build`. A later hold needs its own name.
+
+When a worktree's `scripts/` differs from `main`'s, the helper says so and runs
+`main`'s version on that worktree, so a repair to it reaches every worktree as it
+lands. Pass `--own-version` to try a change to the helper, or to land the repair
+when `main`'s version is broken. A copy from before this option always runs
+itself, so bring its worktree up to date with `origin/main` first.
 
 It squash-merges the PR pinned to the head it checked (a REST merge with
 `sha=`), so a push made meanwhile can't land unseen. The squash message is the PR

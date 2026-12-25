@@ -190,14 +190,16 @@ impl Cagents {
     /// Storing it would blank the card header, the card's accessible name and
     /// the window title all at once, so the card keeps the name it already had.
     ///
-    /// A sign-in keeps the name it was opened with, which says what it is for;
-    /// its program would only name itself and where it runs.
+    /// A sign-in, an install and a clone keep the name they were opened with,
+    /// which says what they are for; what runs there would only name itself,
+    /// or the shell it was started from, and a folder.
     pub(super) fn apply_reported_title(&mut self, id: CardId, title: String) -> bool {
         if self.card_signs_in_to(id).is_some()
             || self.shared_views.reopening.is_some()
-            || self
-                .card_state(id)
-                .is_some_and(|card| self.managed_agent_title(card).is_some())
+            || self.card_state(id).is_some_and(|card| {
+                matches!(&card.kind, CardKind::Terminal(session) if runs_errand(&session.launch))
+                    || self.managed_agent_title(card).is_some()
+            })
         {
             return false;
         }
@@ -261,7 +263,7 @@ impl Cagents {
         }
         let worktree_owners =
             projection_stage!("worktree_panes", self.refresh_sidebar_worktree_panes());
-        projection_stage!("worktrees_pane", self.refresh_worktrees_pane());
+        let worktrees_pane = projection_stage!("worktrees_pane", self.refresh_worktrees_pane());
         projection_stage!("candidates_pane", self.refresh_candidates_pane());
         // Ahead of the rebind, which pins what the inspector drawing source
         // control chose: a pane that has just arrived, closed or taken focus
@@ -302,6 +304,7 @@ impl Cagents {
         Task::batch([
             protections,
             worktree_owners,
+            worktrees_pane,
             binding,
             chrome,
             terminal_probes,
@@ -1306,10 +1309,11 @@ impl Cagents {
     pub(super) fn fail_terminal_creation(&mut self, card: CardId, reason: &str, requested: bool) {
         // A sign-in's busy callback port keeps the fixed explanation the
         // sign-in recovery recognizes.
-        let login_busy = matches!(
+        let login_busy = (matches!(
             self.card_state(card).map(|state| &state.kind),
             Some(CardKind::Terminal(session)) if account::login::is_codex_browser(&session.launch)
-        ) && account::login::callback_failed(reason);
+        ) && account::login::callback_failed(reason))
+        .then(|| self.browser_sign_in_busy(card));
         let failure = terminal_failure::creation_failure(reason, login_busy);
         self.sidebar_state.clear_agent_activity(card);
         self.mark_runtime_failed(card, failure.message().to_owned());
@@ -1319,7 +1323,8 @@ impl Cagents {
                 Raised::asked_if(requested),
                 terminal_failure::creation_title(self.notice_pane_name(card).as_deref()),
             )
-            .with_details(reason.to_owned())
+            // The daemon can't tell which control the sign-in came from.
+            .with_details(login_busy.unwrap_or(reason))
             .with_key(NoticeKey::TerminalStart(card)),
         );
     }
@@ -1400,6 +1405,7 @@ impl Cagents {
         self.terminal_close_state.hidden.remove(&card);
         self.terminal_close_state.closed_cards.remove(&card);
         self.terminal_close_state.proven_gone_cards.remove(&card);
+        self.input_focus.lost_terminals.remove(&card);
         if self.input_focus.keyboard_owed == Some(card) {
             self.input_focus.keyboard_owed = None;
         }
@@ -1629,7 +1635,12 @@ impl Cagents {
             Some(CardKind::Terminal(session))
                 if crate::account::install::installs(&session.launch).is_some()
         );
-        if !already_ended && !intentional && !installs && (exit_code != 0 || signal.is_some()) {
+        let ended_unasked = !already_ended && !intentional;
+        if self.card_clones(card) {
+            if ended_unasked {
+                self.clone_ended(card);
+            }
+        } else if ended_unasked && !installs && (exit_code != 0 || signal.is_some()) {
             match self.card_signs_in_to(card) {
                 // In view, it says so itself, with the way to start it over.
                 Some(_) if self.workspace.visibility(card) == Some(VisibilityClass::Visible) => {}

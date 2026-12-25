@@ -16,7 +16,7 @@
           <p class="lede">
             Point a cagents window at a build server, a workstation or a Mac you
             can SSH into. Terminals and chats run there, the window runs here,
-            and the work carries on when you disconnect.
+            and the work can carry on when you disconnect.
           </p>
           <!--feature-actions-->
         </div>
@@ -53,7 +53,7 @@
           </p>
         </header>
         <ul class="points">
-          <li><h3>Survives disconnects</h3><p>Close the window or lose Wi-Fi, and the device's agents keep going. Reconnect to pick them up.</p></li>
+          <li><h3>Goes on without the window</h3><p>Close the window or lose Wi-Fi, and the device's agents keep going. On Linux, first run <code>loginctl enable-linger</code> once on the device, or it may stop them when you disconnect.</p></li>
           <li><h3>Its files and Git</h3><p>Browse the device, edit text files, and stage and commit with Git.</p></li>
           <li><h3>Its load in the status bar</h3><p>Processor, memory and disk rings in the status bar turn amber at 80% and red at 90%.</p></li>
           <li><h3>Pasted images go with it</h3><p>Images pasted into a chat upload to the device, with progress shown.</p></li>
@@ -82,9 +82,9 @@
         </header>
         <div class="faq-answers">
           <details><summary>Does the device need a desktop?</summary><p>No. cagents runs its background process on the device without a display; the window stays on your computer.</p></details>
-          <details><summary>Do agents stop if SSH drops?</summary><p>No. They run on the device and keep going. The window reconnects when SSH is back.</p></details>
+          <details><summary>Do agents stop if SSH drops?</summary><p>Not by themselves. But a Linux device may stop your programs, agents included, soon after your last connection ends, unless you run <code>loginctl enable-linger</code> there once. The window reconnects when SSH is back.</p></details>
           <details><summary>Does it open a port on the device?</summary><p>No. The window talks to the device only over SSH, without a network listener.</p></details>
-          <details><summary>What doesn't work remotely yet?</summary><p>The full editor with language servers, pull request review, the history picker and some worktree tools still need a local window. Use a terminal on the device for those.</p></details>
+          <details><summary>What doesn't work remotely yet?</summary><p>Language servers and searching the text of a project's files need a local window, and a commit, push, pull or fetch can't be cancelled once it has started. A device on an older cagents may do less until you update it.</p></details>
         </div>
       </section>
 

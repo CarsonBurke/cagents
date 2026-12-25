@@ -2569,8 +2569,11 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for CardSurface<'_, Messag
         };
         // Observe before the child can capture the press, but do not capture it
         // ourselves: text selection, caret placement and controls still get it.
+        // One on a resize handle only resizes. The pane it is in may not be
+        // the one being typed in.
         if !shell.is_event_captured()
             && let Event::Mouse(mouse::Event::ButtonPressed(button)) = event
+            && !(*button == mouse::Button::Left && crate::input_trace::on_resize_handle())
             && cursor.is_over(clipped)
             && let Some((primary, other)) = &self.on_pointer_focus
         {

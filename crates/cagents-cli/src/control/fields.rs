@@ -129,13 +129,6 @@ pub(super) fn seconds(milliseconds: u64) -> u64 {
     milliseconds / 1000
 }
 
-/// A fraction in 0..=1 as the whole percentage a listing shows, rounded
-/// down, so the `0.74` a provider reports, which reads `0.7400000095367432`
-/// once widened, is `74`.
-pub(super) fn percent(fraction: f32) -> u32 {
-    (fraction.clamp(0.0, 1.0) * 100.0).floor() as u32
-}
-
 /// Complete `rows` with only the `fields` named, each stated: a field a
 /// row's kind does not carry reads `null`.
 pub(super) fn select(rows: Vec<Value>, fields: &[String]) -> Vec<Value> {
@@ -197,7 +190,7 @@ mod tests {
     }
 
     #[test]
-    fn words_are_snake_case_times_seconds_and_fractions_whole_percentages() {
+    fn words_are_snake_case_and_times_seconds() {
         #[derive(Serialize)]
         enum Example {
             InProgress,
@@ -210,11 +203,6 @@ mod tests {
         assert_eq!(word(Example::Ok), json!("ok"));
         assert_eq!(word(Example::Project("/r")), json!({"project": "/r"}));
         assert_eq!(seconds(1_794_865_909_660), 1_794_865_909);
-        assert_eq!(percent(0.74), 74);
-        assert_eq!(percent(0.26), 26);
-        assert_eq!(percent(0.299), 29);
-        assert_eq!(percent(1.5), 100);
-        assert_eq!(percent(-0.1), 0);
     }
 
     #[test]

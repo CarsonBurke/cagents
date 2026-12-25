@@ -39,15 +39,7 @@ impl Cagents {
         } else if let Some(recreate_reader) = attach_history_resume {
             history_resume::attach(endpoint, session, recreate_reader, wake)
         } else {
-            ClientHandle::connect(
-                endpoint,
-                session,
-                intent,
-                source,
-                terminate_source,
-                None,
-                wake,
-            )
+            ClientHandle::connect(endpoint, session, intent, source, terminate_source, wake)
         }
     }
 
@@ -1626,8 +1618,7 @@ impl Cagents {
         runtime.replace_edited_draft(text_editor::Content::new());
         runtime.error = None;
         runtime.view_refused = None;
-        runtime.model_picker = None;
-        runtime.close_account_picker();
+        runtime.close_start_pickers();
         runtime.set_session(pending.candidate.clone());
         // The checkpoint saves the candidate here. Only the host's reservation
         // publishes it to the shared pane, together with its draft lineage.
@@ -2303,8 +2294,7 @@ impl Cagents {
             }
             (QueuedStep::Prompt, Ok(())) => Some(None),
             (QueuedStep::Prompt, Err(error))
-                if provider == Provider::Omp
-                    && error.starts_with(chat::failure::OMP_PROMPT_REFUSED) =>
+                if provider == Provider::Omp && chat::failure::omp_prompt_returned(&error) =>
             {
                 let queued = runtime.queued.take().expect("first prompt still pending");
                 runtime.restore_refused_omp_prompt(queued.prompt, pending.prompt_source.take());
@@ -3614,7 +3604,7 @@ impl Cagents {
             let Some(key) = receipt.key else {
                 continue;
             };
-            let ids = receipt
+            let ids: Vec<_> = receipt
                 .messages
                 .iter()
                 .map(|message| message.id.clone())
@@ -3643,7 +3633,11 @@ impl Cagents {
             self.restore_saved_exit_queue(card, source, &messages, delivery);
         }
         if complete_current {
-            self.chat_ui.waiting.remove(&card);
+            self.chat_ui.settle_waiting(card, |id| {
+                releases
+                    .iter()
+                    .any(|(_, _, ids)| ids.iter().any(|named| named == id))
+            });
         }
         self.persist();
         Task::batch(releases.into_iter().map(|(source, key, ids)| {
@@ -3721,7 +3715,8 @@ impl Cagents {
             self.restore_saved_exit_queue(card, source, messages, delivery);
         }
         if complete || returned {
-            self.chat_ui.waiting.remove(&card);
+            self.chat_ui
+                .settle_waiting(card, |id| messages.iter().any(|message| message.id == id));
         }
         if !returned && let Some(key) = key {
             self.checkpoint_returned_chat_queue(card, key, card);
