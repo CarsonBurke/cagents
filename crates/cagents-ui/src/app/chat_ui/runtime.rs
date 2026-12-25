@@ -2347,7 +2347,6 @@ impl Runtime {
             saved_view: None,
             connect: saved_view::Connect::default(),
             rejoin: reattach::Rejoin::Left,
-            waited_for: false,
             listed_models: 0,
             visible: AtomicBool::new(visible),
             warm: None,

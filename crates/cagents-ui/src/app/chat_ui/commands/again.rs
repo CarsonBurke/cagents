@@ -4,8 +4,8 @@
 //! A service that leaves says so as its last word, and what it hasn't answered
 //! by then it hasn't taken. The next one is there within a moment. So a command
 //! caught between the two is put off rather than failed: it stays on its way,
-//! and what shows it stays as it is, for as long as a service may take to be
-//! replaced.
+//! and what shows it stays as it is, for as long as the chat reconnects
+//! quietly.
 //!
 //! Once the chat is back, each goes again, once, in the order they were given
 //! and ahead of what was given since. A message goes under the key it had, by
@@ -17,6 +17,7 @@
 //! that fails.
 
 use super::*;
+use crate::daemon_health::UNMENTIONED;
 use chat::client::{CommandFailure, Fate};
 
 /// How soon a command goes again that a connected chat turned away, as it does
@@ -397,7 +398,7 @@ impl Cagents {
         // The end of the connection can be heard of only after this. It then
         // decides whether the chat is coming back.
         let coming_back =
-            runtime.is_waited_for() || (!runtime.disconnected && runtime.reopening.is_none());
+            runtime.reconnects_quietly() || (!runtime.disconnected && runtime.reopening.is_none());
         let Some(pending) = [&mut runtime.commands.in_flight, &mut runtime.commands.ahead]
             .into_iter()
             .flatten()
@@ -414,7 +415,7 @@ impl Cagents {
                 .attempts
                 .turned_away
                 .get_or_insert_with(Instant::now);
-            goes_again = failure.fate == Fate::NotTaken && since.elapsed() < reattach::WAITED_FOR;
+            goes_again = failure.fate == Fate::NotTaken && since.elapsed() < UNMENTIONED;
         }
         if !goes_again {
             return Err(pending.ends_with(failure));

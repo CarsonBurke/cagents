@@ -473,8 +473,13 @@ pub(super) fn present_update_complete(
     }
 
     let headline = format!("Updated to cagents {}", job.version);
-    let notice =
-        TransientNotice::success(Raised::Asked, headline.clone()).with_details(job.message.clone());
+    // The message opens with the headline; details hold only what it adds.
+    let added = raw.strip_prefix(&headline).unwrap_or(&raw).trim_start();
+    let added = (!added.is_empty()).then(|| added.to_owned());
+    let mut notice = TransientNotice::success(Raised::Asked, headline);
+    if let Some(added) = added {
+        notice = notice.with_details(added);
+    }
     (notice, None)
 }
 

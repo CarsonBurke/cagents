@@ -23936,7 +23936,7 @@ fn sending_a_parked_chat_resumes_with_the_composer_intact() {
     assert_eq!(
         runtime.idle_resume,
         Some((
-            attempt.target,
+            Some(attempt.target),
             IdleResumeAction::Submit {
                 revision,
                 mode: PromptMode::Send,
@@ -23974,7 +23974,7 @@ fn a_send_refused_during_idle_retirement_resumes_the_original_draft() {
     assert_eq!(
         runtime.idle_resume,
         Some((
-            attempt.target,
+            Some(attempt.target),
             IdleResumeAction::Submit {
                 revision: runtime.revision,
                 mode: PromptMode::Send,
@@ -24403,6 +24403,7 @@ fn non_parked_stopped_auth_disconnected_and_saved_history_keep_recovery_controls
         target,
         Wake::Disconnected("Connection closed".into()),
     )));
+    app.chat_loss_shows_for_test(card);
     assert!(!chat_runtime(&app, card).silently_parked());
     let labels = visible_text(&app, card);
     assert!(
@@ -31512,7 +31513,7 @@ fn a_draft_back_from_a_lost_start_keeps_its_own_model() {
         target,
         Wake::Disconnected("fixture: gone".into()),
     )));
-    reattach::tests::end_the_wait(&mut app);
+    reattach::tests::end_the_silence(&mut app);
     reattach::tests::nobody_is_there(&mut app, card);
 
     let runtime = chat_runtime(&app, card);
@@ -32676,7 +32677,7 @@ fn a_conversation_lost_before_its_first_message_leaves_a_draft() {
         target,
         Wake::Disconnected("fixture: gone".into()),
     )));
-    reattach::tests::end_the_wait(&mut app);
+    reattach::tests::end_the_silence(&mut app);
     assert!(
         chat_runtime(&app, card).queued.is_some(),
         "the conversation can still come back"

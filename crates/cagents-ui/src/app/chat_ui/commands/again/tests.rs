@@ -1,5 +1,5 @@
 use super::super::super::reattach::tests::{
-    attempt, end_the_wait, make_attempt, nobody_is_there, test_app,
+    attempt, end_the_silence, make_attempt, nobody_is_there, test_app,
 };
 use super::super::super::tests::{
     KNOWN_THREAD, answer_start, chat_runtime, chat_runtime_mut, fixture_handle_continuing,
@@ -188,7 +188,7 @@ impl Chat {
         if !before {
             self.connection_ends();
         }
-        assert!(self.runtime().is_waited_for());
+        assert!(self.runtime().reconnects_quietly());
         assert!(self.going().is_empty());
     }
 
@@ -461,7 +461,7 @@ fn a_chat_that_stays_away_gives_up_what_waited() {
         let mut chat = Chat::open();
         chat.say("Run the tests");
         chat.service_goes(fate, true);
-        end_the_wait(&mut chat.app);
+        end_the_silence(&mut chat.app);
         let runtime = chat.runtime();
         assert!(runtime.commands.is_idle(), "{fate:?}");
         let (draft, unconfirmed) = match fate {
@@ -474,7 +474,7 @@ fn a_chat_that_stays_away_gives_up_what_waited() {
         let mut chat = Chat::open();
         chat.give(Command::Compact);
         chat.service_goes(fate, true);
-        end_the_wait(&mut chat.app);
+        end_the_silence(&mut chat.app);
         let said = match fate {
             Fate::NotTaken => refused::not_taken(&Command::Compact).unwrap(),
             _ => refused::untold(&Command::Compact),
@@ -482,7 +482,7 @@ fn a_chat_that_stays_away_gives_up_what_waited() {
         let runtime = chat.runtime();
         assert!(runtime.commands.is_idle());
         assert_eq!(runtime.error.as_deref(), Some(&*said));
-        end_the_wait(&mut chat.app);
+        end_the_silence(&mut chat.app);
         assert_eq!(chat.runtime().failures.len(), 1, "it is said once");
     }
 }
@@ -509,7 +509,7 @@ fn a_message_that_may_have_arrived_never_comes_back_to_be_sent_anew() {
             settle(&mut chat.app, chat.card, Err(refusal.into()));
         } else {
             chat.service_goes(Fate::NotTaken, true);
-            end_the_wait(&mut chat.app);
+            end_the_silence(&mut chat.app);
             if first {
                 nobody_is_there(&mut chat.app, chat.card);
             }
@@ -581,7 +581,7 @@ fn what_waits_behind_an_answered_command_is_given_up_too() {
     assert!(chat.going().is_empty());
     chat.says_nothing();
 
-    end_the_wait(&mut chat.app);
+    end_the_silence(&mut chat.app);
     settle(
         &mut chat.app,
         chat.card,
@@ -621,7 +621,7 @@ fn a_command_turned_away_goes_again() {
     let sent = &mut chat_runtime_mut(&mut chat.app, chat.card)
         .commands
         .in_flight;
-    sent.as_mut().unwrap().attempts.turned_away = Instant::now().checked_sub(reattach::WAITED_FOR);
+    sent.as_mut().unwrap().attempts.turned_away = Instant::now().checked_sub(UNMENTIONED);
     chat.update(Action::CommandFinished(target, id, Err(turned_away)));
     let runtime = chat.runtime();
     assert!(runtime.commands.is_idle());
@@ -650,7 +650,7 @@ fn a_first_message_goes_again_before_its_draft_is_back() {
             chat.says_nothing();
         } else {
             // An attempt that is out decides whether there is a chat.
-            end_the_wait(&mut chat.app);
+            end_the_silence(&mut chat.app);
             assert!(chat.runtime().queued.is_some());
             nobody_is_there(&mut chat.app, chat.card);
             let runtime = chat.runtime();
@@ -663,7 +663,7 @@ fn a_first_message_goes_again_before_its_draft_is_back() {
 /// Another device's service is waited for once it said that it gives way to
 /// the next.
 #[test]
-fn a_remote_service_that_leaves_is_waited_for() {
+fn a_remote_chat_reconnects_quietly_once_its_service_left() {
     for leaves in [true, false] {
         let mut chat = Chat::open();
         crate::app::device_keys::place_card_on(
@@ -678,6 +678,6 @@ fn a_remote_service_that_leaves_is_waited_for() {
             handle.disconnect_for_test();
         }
         chat.connection_ends();
-        assert_eq!(chat.runtime().is_waited_for(), leaves);
+        assert_eq!(chat.runtime().reconnects_quietly(), leaves);
     }
 }

@@ -575,8 +575,6 @@ impl Cagents {
                 self.decision_inbox
                     .note_disconnected(session.id, pending_before_disconnect);
                 self.commit_chat_session(target.card, session);
-                self.observe_agent_activity_for_card(target.card, None);
-                self.sync_decision_inbox_summary();
                 let rejoin = if lost {
                     // Nobody has to find this pane's Reconnect: the window
                     // tries the connection again by itself.
@@ -584,12 +582,10 @@ impl Cagents {
                 } else {
                     Task::none()
                 };
-                if self
-                    .chat_runtime(target)
-                    .is_some_and(Runtime::is_waited_for)
-                {
+                if self.chat_reconnects_quietly(target.card) {
                     return rejoin;
                 }
+                self.chat_loss_shows(target.card);
                 let given_up = if first_not_taken {
                     self.reattach_forget(target.card);
                     self.revert_chat_draft(target, Some(error))
@@ -605,6 +601,14 @@ impl Cagents {
     pub(super) fn handle_chat_submit(&mut self, target: Target, mode: PromptMode) -> Task<Message> {
         if let Some(runtime) = self.chat_runtime(target) {
             runtime.find_navigation.reader_moved();
+        }
+        // It is on its way already and goes once the chat is back.
+        if self.waits_for_chat_return(target.card)
+            && self
+                .chat_runtime(target)
+                .is_some_and(Runtime::send_under_way)
+        {
+            return Task::none();
         }
         // Sending while dictating waits for the last words.
         if let Some(task) = self.dictation_send(target, mode) {

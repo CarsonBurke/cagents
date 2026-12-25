@@ -4542,8 +4542,10 @@ pub(super) struct Runtime {
     /// Whether each subagent status counts has a row in the transcript, for
     /// the snapshot and grouping it was read from.
     helper_rows: std::cell::RefCell<Option<(std::sync::Weak<Snapshot>, revised::Stamp, bool)>>,
-    /// The user action awaiting an exact idle resume of a silently parked chat.
-    idle_resume: Option<(Target, IdleResumeAction)>,
+    /// The user action awaiting an exact idle resume of a silently parked chat,
+    /// or this chat's next connection, with the start it waits for. `None` is
+    /// whichever start brings back a chat that reconnects quietly.
+    idle_resume: Option<(Option<Target>, IdleResumeAction)>,
     /// The first message of a draft, while its conversation starts.
     queued: Option<Queued>,
     /// Messages held here for the next turn, oldest first.
@@ -4878,8 +4880,6 @@ pub(super) struct Runtime {
     /// How the window is putting this disconnected conversation back by
     /// itself (see `reattach`), as its pane says it.
     rejoin: reattach::Rejoin,
-    /// Whether it may still be back in time for what was on its way to it.
-    waited_for: bool,
     /// A fingerprint of the models this conversation last listed to the
     /// catalog, which takes each list once rather than on every change.
     listed_models: u64,

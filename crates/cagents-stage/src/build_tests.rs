@@ -5,7 +5,7 @@ use crate::{
     only_one,
 };
 use cagents_install::{
-    FileList, Wanted,
+    FileList, State, Wanted,
     signature::{Purpose, sign_for_test},
 };
 use serde_json::{Value, json};
@@ -522,6 +522,37 @@ fn the_version_somebody_asked_for_comes_first() {
     drop(lock);
     let tree = only.prepare(&only_one(&world.install).unwrap(), &mut |_| {});
     assert_eq!(tree.unwrap().unwrap().version(), "0.2.20");
+}
+
+#[test]
+fn one_that_somebody_named_is_fetched_though_nobody_is_offered_it() {
+    let world = World::new("0.2.19", &old());
+    world.publish("0.2.20", &old(), &old());
+    world.publish("0.2.21", &new(), &old());
+    world.latest("0.2.20");
+    let lock = world.install.lock().unwrap();
+    let wanted = Wanted {
+        version: "0.2.21".into(),
+        named: true,
+        ..Wanted::default()
+    };
+    let press = |state: &mut State| assert!(state.want(wanted));
+    world.install.update_state(&lock, press).unwrap();
+    drop(lock);
+    let tree = world.prepare().unwrap().unwrap();
+    assert_eq!(tree.version(), "0.2.21");
+}
+
+#[test]
+fn a_look_without_an_answer_forgets_nothing() {
+    let world = World::new("0.2.19", &old());
+    world.publish("0.2.20", &new(), &old());
+    assert!(world.prepare().unwrap().is_some());
+    *world.server.cuts.borrow_mut() = vec![0; 10];
+    assert!(world.prepare().unwrap_err().offline());
+    let checked = world.install.state().checked.unwrap();
+    assert!(checked.error.is_some());
+    assert_eq!(checked.version.as_deref(), Some("0.2.20"));
 }
 
 #[test]
