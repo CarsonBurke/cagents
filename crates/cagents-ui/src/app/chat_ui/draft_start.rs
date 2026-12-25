@@ -3021,6 +3021,11 @@ impl Cagents {
         target: Target,
         pending: IdleResumeAction,
     ) -> Task<Message> {
+        if self.chat_rejoins_quietly(target.card) {
+            // It goes with the attempt that is already on its way.
+            self.run_once_started(target, pending, true);
+            return Task::none();
+        }
         if self.chat_start_pending(target.card) {
             return Task::none();
         }

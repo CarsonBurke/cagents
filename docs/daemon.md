@@ -602,6 +602,14 @@ recognizes it from the first time. Otherwise the command says that it may have
 been carried out. None of them starts a daemon while another process holds the
 daemon's lock.
 
+A window says nothing of it for those 10 seconds. Its chats and terminals show
+what they last knew while it attaches them again, and a message written in the
+meantime goes once its chat is back. Keys typed into a terminal arrive in order
+once it is back, unless some typed just before were lost with the connection:
+those are reported lost, with what followed them until the next pause. A
+daemon that stays away longer is named in the window as before, and one on
+another device at once.
+
 ### When the daemon stops without an upgrade
 
 A daemon that crashes or is killed first restores authenticated same-boot

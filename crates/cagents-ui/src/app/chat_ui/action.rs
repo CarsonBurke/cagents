@@ -1902,6 +1902,23 @@ impl Action {
         }
     }
 
+    /// Whether this only writes in the pane, or moves through it. Nothing of
+    /// it goes to the agent, and nothing it reads comes back later, as what is
+    /// on the clipboard does, for a pane that has moved on by then.
+    pub(super) fn only_writes(&self) -> bool {
+        match self {
+            Self::Composer(..)
+            | Self::ComposerUndo(..)
+            | Self::Complete(..)
+            | Self::Field(..)
+            | Self::Choice(..)
+            | Self::DenialNote(..)
+            | Self::CloseDenialNote(..)
+            | Self::Scrolled(..) => true,
+            _ => false,
+        }
+    }
+
     /// The chat whose draft the person changes with this, or whose request
     /// they answer.
     pub(super) fn writes_or_answers(&self) -> Option<Target> {
