@@ -181,15 +181,18 @@ impl<Message> Widget<Message, Theme, Renderer> for LabeledControls<'_, Message> 
     ) {
         operation.container(None, layout.bounds());
         operation.traverse(&mut |operation| {
-            for ((child, state), layout) in self
+            for ((child, state), child_layout) in self
                 .children
                 .iter_mut()
                 .zip(&mut tree.children)
                 .zip(layout.children())
             {
-                child
-                    .as_widget_mut()
-                    .operate(state, layout, renderer, operation);
+                child.as_widget_mut().operate(
+                    state,
+                    child_layout.with_virtual_offset(layout.virtual_offset()),
+                    renderer,
+                    operation,
+                );
             }
         });
     }
