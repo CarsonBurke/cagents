@@ -43,6 +43,13 @@ fn command() -> clap::Command {
                 .hide(true),
         )
         .arg(
+            clap::Arg::new("first")
+                .long("first")
+                .value_name("VERSION")
+                .requires("prepare-update")
+                .hide(true),
+        )
+        .arg(
             clap::Arg::new("base-only")
                 .long("base-only")
                 .requires("prepare-update")
@@ -138,6 +145,7 @@ fn main() -> std::process::ExitCode {
                 .get_one::<std::path::PathBuf>("from")
                 .map(std::path::PathBuf::as_path),
             matches.get_flag("base-only"),
+            matches.get_one::<String>("first").map(String::as_str),
         );
     }
     if matches.get_flag("stored-schema") {
@@ -257,12 +265,13 @@ mod tests {
     #[test]
     fn preparing_an_update_is_asked_for_by_its_own_name() {
         let parse = |arguments: &[&str]| {
-            super::command().try_get_matches_from([&["cagentsd"], arguments].concat())
+            super::command().try_get_matches_from([&["cagentsd"][..], arguments].concat())
         };
         let prepare = cagents_host::host::next_version::PREPARE;
-        let matches = parse(&[prepare, "--from", "/some/folder", "--base-only"]).unwrap();
+        let options = ["--from", "/some/folder", "--first", "0.2.21", "--base-only"];
+        let matches = parse(&[&[prepare][..], &options].concat()).unwrap();
         assert!(matches.get_flag("prepare-update") && matches.get_flag("base-only"));
-        for serving in [&["--from", "/some/folder"][..], &["--base-only"]] {
+        for serving in [&options[..2], &options[2..4], &options[4..]] {
             assert!(parse(serving).is_err());
         }
     }

@@ -3,7 +3,7 @@ use crate::{
     build::tests::{TARGET, World},
     narrate,
 };
-use cagents_install::signature::Purpose;
+use cagents_install::{Wanted, signature::Purpose};
 use serde_json::json;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
@@ -107,7 +107,12 @@ fn a_version_that_cannot_use_the_copies_is_not_offered() {
     let lock = world.install.lock().unwrap();
     world
         .install
-        .update_state(&lock, |state| state.want("0.2.21", None))
+        .update_state(&lock, |state| {
+            state.want(Wanted {
+                version: "0.2.21".into(),
+                ..Wanted::default()
+            });
+        })
         .unwrap();
     drop(lock);
     assert_eq!(

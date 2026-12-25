@@ -4,7 +4,7 @@ use crate::{
     frame::tests::{noise, pack},
 };
 use cagents_install::{
-    FileList,
+    FileList, Wanted,
     signature::{Purpose, sign_for_test},
 };
 use serde_json::{Value, json};
@@ -185,6 +185,7 @@ impl World {
             install: &self.install,
             feed: &self.feed,
             base_only,
+            first: None,
         }
     }
 
@@ -455,9 +456,15 @@ fn the_version_somebody_asked_for_comes_first() {
     world.publish("0.2.20", &old(), &old());
     let ask = |version: &str| {
         let lock = world.install.lock().unwrap();
+        let wanted = Wanted {
+            version: version.into(),
+            ..Wanted::default()
+        };
         world
             .install
-            .update_state(&lock, |state| state.want(version, None))
+            .update_state(&lock, |state| {
+                state.want(wanted);
+            })
             .unwrap();
     };
     let offered = || world.prepare().unwrap().unwrap().version().to_owned();
@@ -468,6 +475,20 @@ fn the_version_somebody_asked_for_comes_first() {
         ask(useless);
         assert_eq!(offered(), "0.2.20");
     }
+    // Another computer runs that one, and it is to be ready here as well.
+    let only = Stager {
+        first: Some("0.2.21"),
+        ..world.stager(false)
+    };
+    let tree = only.prepare(&only.only_one().unwrap(), &mut |_| {});
+    let tree = tree.unwrap().unwrap();
+    assert_eq!(tree.version(), "0.2.21");
+    let lock = world.install.lock().unwrap();
+    let refuse = world.install.refuse(&lock, &tree, "it died", None);
+    refuse.unwrap();
+    drop(lock);
+    let tree = only.prepare(&only.only_one().unwrap(), &mut |_| {});
+    assert_eq!(tree.unwrap().unwrap().version(), "0.2.20");
 }
 
 #[test]

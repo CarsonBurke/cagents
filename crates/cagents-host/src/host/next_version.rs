@@ -43,10 +43,11 @@ const SAID_LIMIT: u64 = 1 << 20;
 /// Looks for a newer version once, gets it ready to run and says on standard
 /// output how that goes, one line of JSON for each event. `from` is a folder
 /// to read instead of the public releases; its contents need the same
-/// signature.
-pub fn prepare(from: Option<&Path>, base_only: bool) -> ExitCode {
+/// signature. `first` is a version somebody wants to have ready, see
+/// [`Stager::first`].
+pub fn prepare(from: Option<&Path>, base_only: bool, first: Option<&str>) -> ExitCode {
     cagents_stage::let_others_go_first();
-    match prepare_from(from, base_only) {
+    match prepare_from(from, base_only, first) {
         Ok(Event::Ready { .. } | Event::Current | Event::Busy) => ExitCode::SUCCESS,
         Ok(_) => ExitCode::FAILURE,
         Err(reason) => {
@@ -62,7 +63,11 @@ pub fn prepare(from: Option<&Path>, base_only: bool) -> ExitCode {
     }
 }
 
-fn prepare_from(from: Option<&Path>, base_only: bool) -> Result<Event, String> {
+fn prepare_from(
+    from: Option<&Path>,
+    base_only: bool,
+    first: Option<&str>,
+) -> Result<Event, String> {
     let (install, running) = Install::of_running().map_err(|error| error.to_string())?;
     // The next one has to work together with the version that is selected,
     // and that is this one once it has proven itself.
@@ -75,6 +80,7 @@ fn prepare_from(from: Option<&Path>, base_only: bool) -> Result<Event, String> {
         install: &install,
         feed: &feed,
         base_only: base_only || running.base_only(),
+        first,
     };
     Ok(cagents_stage::narrate(&stager, &mut io::stdout()))
 }
@@ -111,6 +117,7 @@ pub fn taken_back() -> Option<String> {
         install: &install,
         feed: &feed,
         base_only: running.base_only(),
+        first: None,
     };
     match stager.taken_back(crate::version()) {
         Ok(Some(it)) => Some(format!(

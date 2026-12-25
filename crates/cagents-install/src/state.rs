@@ -18,13 +18,18 @@ const STATE: &str = "state.json";
 const LIMIT: u64 = 1 << 20;
 /// Only the newest matter: older versions are not offered again anyway.
 const MAX_FAILED: usize = 16;
+/// Another computer repeats a press for days at most.
+const MAX_PRESSES: usize = 16;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct State {
     /// The version being fetched or waiting to be tried out.
     pub staged: Option<Staged>,
-    /// The version somebody asked for, before the feed offers it.
+    /// The version somebody wants this computer to run, also before the feed
+    /// offers it. It stays until that version is selected or did not work.
     pub wanted: Option<Wanted>,
+    /// The presses that were counted already.
+    pub presses: Vec<String>,
     /// Versions that did not work here, or that somebody went back from.
     pub failed: Vec<Failed>,
     /// Versions their publisher took back.
@@ -49,12 +54,16 @@ pub struct Staged {
     pub tried: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Wanted {
     pub version: String,
     /// Who asked, such as another computer's name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub by: Option<String>,
+    /// The one press of a button this comes from, which may arrive here
+    /// several times.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub press: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -104,13 +113,25 @@ impl State {
         }) || self.withdrawn.iter().any(|it| it.version == version)
     }
 
-    /// Somebody asks for `version`, even if it did not work here before.
-    pub fn want(&mut self, version: &str, by: Option<String>) {
-        self.failed.retain(|failed| failed.version != version);
-        self.wanted = Some(Wanted {
-            version: version.to_owned(),
-            by,
-        });
+    /// Somebody asks for a version, even if it did not work here before.
+    /// Returns false, and changes nothing, for a press that was counted
+    /// already: whatever came of it stands.
+    pub fn want(&mut self, wanted: Wanted) -> bool {
+        if let Some(press) = &wanted.press {
+            if self.presses.contains(press) {
+                return false;
+            }
+            self.presses.push(press.clone());
+        }
+        self.failed
+            .retain(|failed| failed.version != wanted.version);
+        self.wanted = Some(wanted);
+        true
+    }
+
+    /// `version` is selected, or did not work: nobody waits for it any more.
+    pub(crate) fn settled(&mut self, version: &str) {
+        self.wanted.take_if(|wanted| wanted.version == version);
     }
 
     fn read(bytes: &[u8]) -> Self {
@@ -118,6 +139,7 @@ impl State {
         Self {
             staged: take(&mut fields, "staged"),
             wanted: take(&mut fields, "wanted"),
+            presses: take(&mut fields, "presses").unwrap_or_default(),
             failed: take_each(&mut fields, "failed"),
             withdrawn: take_each(&mut fields, "withdrawn"),
             status_number: take(&mut fields, "status_number").unwrap_or_default(),
@@ -136,6 +158,8 @@ impl State {
         };
         put("staged", json(&self.staged));
         put("wanted", json(&self.wanted));
+        let old = self.presses.len().saturating_sub(MAX_PRESSES);
+        put("presses", json(&self.presses[old..]));
         let old = self.failed.len().saturating_sub(MAX_FAILED);
         put("failed", json(&self.failed[old..]));
         put("withdrawn", json(&self.withdrawn));
@@ -208,6 +232,7 @@ impl Install {
         let unset = self.unset_next(tree.name());
         let at = now().as_secs();
         self.update_state(lock, |state| {
+            state.settled(tree.version());
             state.failed.retain(|failed| failed.tree != tree.name());
             state.failed.push(Failed {
                 tree: tree.name().to_owned(),
@@ -347,8 +372,30 @@ mod tests {
         assert!(refused(Some(Duration::MAX)));
         assert!(refused(None));
         // Unless somebody asks for it.
-        let state = install.update_state(&lock, |state| state.want("0.2.21", None));
-        assert!(!state.unwrap().refuses(trees[1].name(), "0.2.21"));
+        let want = |press: Option<&str>| {
+            let mut counted = false;
+            let state = install.update_state(&lock, |state| {
+                counted = state.want(Wanted {
+                    version: "0.2.21".into(),
+                    by: None,
+                    press: press.map(Into::into),
+                });
+            });
+            let refused = state.unwrap().refuses(trees[1].name(), "0.2.21");
+            (counted, refused)
+        };
+        assert_eq!(want(None), (true, false));
+        assert!(refused(None));
+        assert_eq!(install.state().wanted, None);
+        // A press counts once, however often it arrives.
+        assert_eq!(want(Some("a")), (true, false));
+        assert!(refused(None));
+        assert_eq!(want(Some("a")), (false, true));
+        assert_eq!(install.state().wanted, None);
+        assert_eq!(want(Some("b")), (true, false));
+        install.keep(&lock, &trees[1]).unwrap();
+        assert_eq!(install.state().wanted, None);
+        assert_eq!(install.state().presses, ["a", "b"]);
     }
 
     #[test]
@@ -357,6 +404,7 @@ mod tests {
         fixture
             .install
             .update_state(&fixture.lock(), |state| {
+                state.presses = (0..40).map(|number| number.to_string()).collect();
                 state.failed = (0..40)
                     .map(|number| Failed {
                         tree: number.to_string(),
@@ -371,5 +419,8 @@ mod tests {
         let failed = fixture.install.state().failed;
         assert_eq!(failed.len(), MAX_FAILED);
         assert_eq!(failed.last().unwrap().at, 39);
+        let presses = fixture.install.state().presses;
+        assert_eq!(presses.len(), MAX_PRESSES);
+        assert_eq!(presses.last().unwrap(), "39");
     }
 }

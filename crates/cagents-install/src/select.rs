@@ -45,6 +45,7 @@ impl Install {
         self.sync()?;
         // It may have failed before, on a day the disk was full.
         self.update_state(lock, |state| {
+            state.settled(tree.version());
             state.failed.retain(|failed| failed.tree != tree.name());
         })?;
         Ok(())
