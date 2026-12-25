@@ -2302,6 +2302,7 @@ These variables add failures:
 | --- | --- |
 | `FAKE_ACP_AUTH=initialize`, `new`, `load`, `list` or `prompt` | that request answers that sign-in is required |
 | `FAKE_ACP_LIST_PAGE=N` | `session/list` answers `N` conversations a page, each with the `nextCursor` of the next |
+| `FAKE_ACP_LIST_ORDER=oldest` | `session/list` answers the oldest conversation first instead of the newest |
 | `FAKE_ACP_NO_LOAD=1` | the agent does not offer to load a session |
 | `FAKE_ACP_NOISE=1` | a banner line that is not JSON comes before the first reply |
 | `FAKE_ACP_REPLAY=N` | loading a session first replays `N` invented exchanges |

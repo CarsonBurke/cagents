@@ -121,6 +121,8 @@ Environment switches:
                             its work first (default 0)
   FAKE_ACP_LIST_PAGE=N      list N conversations a page, each page after
                             the first by the `nextCursor` of the one before
+  FAKE_ACP_LIST_ORDER=oldest  list the oldest conversation first (default the
+                            newest)
   FAKE_ACP_PRESENCE=1       hold the lock the agent holds on a conversation
                             while it has it open, under $HOME as the real
                             agent does: Antigravity's
@@ -834,7 +836,7 @@ class Agent:
             {"sessionId": sid, "cwd": entry["cwd"], "title": entry.get("title"),
              "updatedAt": entry["updatedAt"]}
             for sid, entry in sorted(index.items(), key=lambda kv: kv[1]["updatedAt"],
-                                     reverse=True)
+                                     reverse=os.environ.get("FAKE_ACP_LIST_ORDER") != "oldest")
             if not params.get("cwd") or entry["cwd"] == params["cwd"]]
         page = int(os.environ.get("FAKE_ACP_LIST_PAGE") or 0)
         if page <= 0:
