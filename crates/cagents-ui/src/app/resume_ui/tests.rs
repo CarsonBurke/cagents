@@ -3922,7 +3922,7 @@ fn a_chat_is_opened_at_the_words_said_in_it() {
             Some("marmalade clause"),
         ),
         (
-            "marmalade clause",
+            "marmalade left",
             vec![first, last],
             false,
             Some("marmalade"),
