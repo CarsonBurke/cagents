@@ -1081,7 +1081,9 @@ enum Pending {
     /// queue took it.
     QueueAdd,
     /// Starting the turn of a message the queue already holds.
-    QueueStart,
+    /// With the ID of the message where cagents goes on with the queue by
+    /// itself, and not the reader.
+    QueueStart(Option<String>),
     /// The effective configuration, for where the conversation compacts.
     Config,
     /// Removing the named entry, whose answer says whether it left the queue
