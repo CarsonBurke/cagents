@@ -1289,6 +1289,10 @@ present, the peer reports each prompt and steer as a `userMessage` item of its
 turn, as Codex does, so the reader's own messages appear in the transcript.
 Without it, a sent prompt and its attachments never show, so create it before
 capturing anything sent from the composer.
+While `home/.codex/fixture-hold-thread-resume` is present, and for at most 30
+seconds, the peer leaves each `thread/resume` unanswered and appends its thread
+to that file, as when Codex reads a long conversation it reopens. Remove the
+file to let it answer.
 `home/.codex/fixture-turn.json` replaces the peer's tool and subagent rows with
 one ordinary turn: `{"name", "items", "answer"}` name the thread, list completed
 app-server items such as `commandExecution` and `fileChange`, and give the
