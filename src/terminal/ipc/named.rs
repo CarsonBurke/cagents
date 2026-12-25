@@ -1836,6 +1836,17 @@ impl Operation for SearchFiles {
     type Reply = String;
 }
 
+/// Searches the text of files on the daemon's computer: a
+/// `crate::file_search::text::remote::Request` as JSON, answered by its
+/// `Reply` as JSON. Closing the connection ends the search.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SearchText(pub String);
+
+impl Operation for SearchText {
+    const CAPABILITY: Capability = Capability::SearchText;
+    type Reply = String;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5959,6 +5970,17 @@ mod tests {
                 r#"{"Names":{"paths":["src/plan.rs"],"hidden":3,"coverage":{"stopped":{"Entries":50000},"skipped_folders":false}}}"#,
             ],
             |text| file_search::Reply::decode(text)?.encode(),
+        );
+        json_exchanges_match_their_recording(
+            SearchText,
+            &[
+                r#"{"root":"/project","query":"plan","options":{"find":{"case_sensitive":false,"regex":true,"whole_word":false},"only":"*.rs","except":"target","include_ignored":false,"include_hidden":true},"held":["src/plan.rs"]}"#,
+            ],
+            |text| file_search::text::remote::Request::decode(text)?.encode(),
+            &[
+                r#"{"matches":[{"path":"src/a.rs","line":3,"range":{"start":7,"end":11},"snippet":"let a, plan;","snippet_start":0,"to_line_end":true,"neighbours":18446744073709551615}],"held":[{"file":0,"before":1}],"summary":{"truncated":true,"skipped":2,"too_large":1}}"#,
+            ],
+            |text| file_search::text::remote::Reply::decode(text)?.encode(),
         );
     }
 

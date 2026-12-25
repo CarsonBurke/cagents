@@ -1,12 +1,13 @@
-//! Searching a folder's file names on the computer it is on.
+//! Searching a folder's file names, and the [`text`] of its files, on the
+//! computer it is on.
 //!
 //! A window on this computer walks the folder itself. A device window sends
 //! the search to the device's daemon, which walks it there and answers once
 //! with a bounded result. Whoever stops waiting closes the connection, and
 //! the walk ends.
 //!
-//! [`Request`] and [`Reply`] cross the wire as JSON inside
-//! [`SearchFiles`](crate::terminal_ipc::named::SearchFiles).
+//! [`Request`] and [`Reply`] are a search by name. They cross the wire as
+//! JSON inside [`SearchFiles`](crate::terminal_ipc::named::SearchFiles).
 
 pub mod names;
 pub mod text;

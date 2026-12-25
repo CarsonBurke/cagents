@@ -6,7 +6,7 @@ use super::{
 };
 use crate::{
     control::{ControlClient, ControlError},
-    file_search,
+    file_search::{self, text},
     file_watch::{self, Observed, Target, Watched},
 };
 
@@ -174,5 +174,57 @@ fn a_window_searches_the_names_of_files_here() {
             limit: 10,
         };
         assert!(search(&mut window.client, &relative).is_err());
+    });
+}
+
+fn search_text(
+    client: &mut ControlClient,
+    request: &text::remote::Request,
+) -> Result<text::remote::Reply, ControlError> {
+    let reply = client
+        .search_text(request.encode().unwrap(), SOON)?
+        .expect("this daemon searches the text of files for a window");
+    Ok(text::remote::Reply::decode(&reply).unwrap())
+}
+
+#[test]
+fn a_window_searches_the_text_of_files_here() {
+    isolated(|window| {
+        let root = window.root.clone();
+        std::fs::create_dir(root.join("src")).unwrap();
+        std::fs::write(root.join("src/later.rs"), "one\n// tide later\n").unwrap();
+        std::fs::write(root.join("src/open.rs"), "// tide\n").unwrap();
+        let mut request = text::remote::Request {
+            root,
+            query: "TIDE".into(),
+            options: text::Options::default(),
+            held: vec!["src/open.rs".into()],
+        };
+        let reply = search_text(&mut window.client, &request).unwrap();
+        let [found] = &reply.matches[..] else {
+            panic!("one file is read here: {reply:?}");
+        };
+        assert_eq!(found.path, Path::new("src/later.rs"));
+        assert_eq!((found.line, found.range.clone()), (1, 3..7));
+        // The window holds the other's text, and is told where it belongs.
+        let held = text::remote::Held { file: 0, before: 1 };
+        assert_eq!(reply.held, [held]);
+
+        // What can't be searched for is said, and the connection still serves.
+        request.options.find.regex = true;
+        request.query = "(".into();
+        let refused = search_text(&mut window.client, &request);
+        assert!(
+            matches!(
+                refused,
+                Err(ControlError::Remote {
+                    code: crate::terminal_ipc::ProtocolErrorCode::InvalidRequest,
+                    ..
+                })
+            ),
+            "{refused:?}"
+        );
+        request.query = "tide$".into();
+        assert!(search_text(&mut window.client, &request).is_ok());
     });
 }

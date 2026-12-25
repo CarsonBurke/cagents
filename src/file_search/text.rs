@@ -1,5 +1,8 @@
 //! Searching the text of a folder's files: a blocking search for a
-//! caller-owned worker.
+//! caller-owned worker. See [`remote`] for a window that searches another
+//! computer's.
+
+pub mod remote;
 
 use std::{
     collections::HashMap,
@@ -16,6 +19,7 @@ use std::{
 
 use crossbeam_channel::{Receiver, Sender};
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
+use serde::{Deserialize, Serialize};
 
 pub use crate::settings::EditorFindOptions as FindOptions;
 use crate::{
@@ -37,8 +41,12 @@ const AHEAD: usize = 128;
 /// How much of a file too large to search is read to tell text from data.
 const SNIFF_BYTES: usize = 8 * 1024;
 
-#[derive(Clone, Debug, Default)]
+/// An option a daemon doesn't know is refused, since a search without it
+/// would find something else.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Options {
+    #[serde(with = "Find")]
     pub find: FindOptions,
     /// The files to look in, as comma-separated path patterns; every file
     /// when empty.
@@ -49,11 +57,38 @@ pub struct Options {
     pub include_hidden: bool,
 }
 
+/// [`FindOptions`] as [`Options`] sends them. Read from the settings file, it
+/// passes over what it doesn't know.
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "FindOptions", deny_unknown_fields)]
+struct Find {
+    case_sensitive: bool,
+    regex: bool,
+    whole_word: bool,
+}
+
 /// The text of files with unsaved changes, by path in the worktree, searched
 /// in place of what the disk has: it is what the reader sees.
 pub type Buffers = HashMap<PathBuf, String>;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// The files with unsaved changes, as a search knows them.
+#[derive(Clone, Copy)]
+enum Unsaved<'a> {
+    /// By their text, which is searched.
+    Text(&'a Buffers),
+    /// By their place among those the asker holds. It has their text, so it
+    /// is told where their matches belong and finds them itself.
+    Held(&'a HashMap<&'a Path, usize>),
+}
+
+/// What a search comes to, in the order it lists files.
+enum Found {
+    Match(Match),
+    /// A file of [`Unsaved::Held`].
+    Held(usize),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Match {
     pub path: PathBuf,
     /// Zero-based editor line and UTF-8 byte range within that line.
@@ -132,7 +167,7 @@ pub fn pattern(query: &str, options: FindOptions) -> Result<regex::Regex, String
         })
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Summary {
     /// At least one match was omitted by the count, byte or per-file limit.
     pub truncated: bool,
@@ -193,6 +228,46 @@ impl Limits {
         matches_per_file: 200,
         file_bytes: 2 * 1024 * 1024,
     };
+
+    /// Whether there is room for `found` among the results, which it takes.
+    fn admit(&mut self, found: &Match) -> bool {
+        let cost = size_of::<Match>() + found.path.as_os_str().len() + found.snippet.len();
+        if self.matches == 0 || cost > self.result_bytes {
+            return false;
+        }
+        self.matches -= 1;
+        self.result_bytes -= cost;
+        true
+    }
+}
+
+/// What a search looks for, and in which files.
+struct Terms {
+    lines: Lines,
+    only: Option<Gitignore>,
+    except: Option<Gitignore>,
+}
+
+impl Terms {
+    /// Refuses what can't be searched for, in words for the person who typed
+    /// it.
+    fn read(query: &str, options: &Options) -> Result<Self, String> {
+        let escaped;
+        let expression = if options.find.regex {
+            query
+        } else {
+            escaped = regex::escape(query);
+            &escaped
+        };
+        Ok(Self {
+            lines: Lines {
+                pattern: pattern(expression, options.find)?,
+                by_file: !options.find.regex || reads_the_same_across_lines(query),
+            },
+            only: path_patterns(&options.only)?,
+            except: path_patterns(&options.except)?,
+        })
+    }
 }
 
 fn search_with_limits(
@@ -201,7 +276,30 @@ fn search_with_limits(
     options: &Options,
     buffers: &Buffers,
     cancellation: &CancellationToken,
-    publish: impl FnMut(Match) -> ControlFlow<()>,
+    mut publish: impl FnMut(Match) -> ControlFlow<()>,
+    limits: Limits,
+) -> Result<Outcome, String> {
+    look(
+        root,
+        query,
+        options,
+        Unsaved::Text(buffers),
+        cancellation,
+        |found| match found {
+            Found::Match(found) => publish(found),
+            Found::Held(_) => ControlFlow::Continue(()),
+        },
+        limits,
+    )
+}
+
+fn look(
+    root: &Path,
+    query: &str,
+    options: &Options,
+    unsaved: Unsaved<'_>,
+    cancellation: &CancellationToken,
+    publish: impl FnMut(Found) -> ControlFlow<()>,
     limits: Limits,
 ) -> Result<Outcome, String> {
     if cancellation.is_cancelled() {
@@ -210,17 +308,11 @@ fn search_with_limits(
     if query.is_empty() {
         return Ok(Outcome::Complete(Summary::default()));
     }
-    let escaped;
-    let expression = if options.find.regex {
-        query
-    } else {
-        escaped = regex::escape(query);
-        &escaped
-    };
-    let pattern = pattern(expression, options.find)?;
-    let by_file = !options.find.regex || reads_the_same_across_lines(query);
-    let only = path_patterns(&options.only)?;
-    let except = path_patterns(&options.except)?;
+    let Terms {
+        lines,
+        only,
+        except,
+    } = Terms::read(query, options)?;
     let directory = Root::open(root)
         .map_err(|error| format!("Could not search {}: {error}", root.display()))?;
     let halt = &Halt {
@@ -234,10 +326,9 @@ fn search_with_limits(
         for _ in 0..readers() {
             let mut reader = Reader {
                 root: &directory,
-                buffers,
+                unsaved,
                 halt,
-                pattern: pattern.clone(),
-                by_file,
+                lines: lines.clone(),
                 limits,
                 bytes: Vec::new(),
             };
@@ -312,6 +403,8 @@ struct Listed {
 struct Scanned {
     place: usize,
     matches: Vec<Match>,
+    /// It is this one of [`Unsaved::Held`], and wasn't read.
+    held: Option<usize>,
     /// It has more matches than a file may.
     truncated: bool,
     skipped: bool,
@@ -324,7 +417,7 @@ fn deliver(
     results: Receiver<Scanned>,
     mut limits: Limits,
     cancellation: &CancellationToken,
-    mut publish: impl FnMut(Match) -> ControlFlow<()>,
+    mut publish: impl FnMut(Found) -> ControlFlow<()>,
     summary: &mut Summary,
 ) -> ControlFlow<()> {
     // Those read before one listed ahead of them.
@@ -337,18 +430,18 @@ fn deliver(
             summary.truncated |= file.truncated;
             summary.skipped += usize::from(file.skipped);
             summary.too_large += usize::from(file.too_large);
+            if let Some(held) = file.held {
+                publish(Found::Held(held))?;
+            }
             for found in file.matches {
                 if cancellation.is_cancelled() {
                     return ControlFlow::Break(());
                 }
-                let cost = size_of::<Match>() + found.path.as_os_str().len() + found.snippet.len();
-                if limits.matches == 0 || cost > limits.result_bytes {
+                if !limits.admit(&found) {
                     summary.truncated = true;
                     return ControlFlow::Continue(());
                 }
-                limits.matches -= 1;
-                limits.result_bytes -= cost;
-                publish(found)?;
+                publish(Found::Match(found))?;
             }
         }
     }
@@ -481,12 +574,9 @@ impl Walk<'_> {
 /// Reads the files listed, one at a time.
 struct Reader<'a> {
     root: &'a Root,
-    buffers: &'a Buffers,
+    unsaved: Unsaved<'a>,
     halt: &'a Halt<'a>,
-    pattern: regex::Regex,
-    /// Whether a file without a match of the pattern in its whole text has
-    /// none in its lines, so most files needn't be read by the line.
-    by_file: bool,
+    lines: Lines,
     limits: Limits,
     bytes: Vec<u8>,
 }
@@ -502,9 +592,21 @@ impl Reader<'_> {
             place,
             ..Scanned::default()
         };
-        if let Some(text) = self.buffers.get(&path) {
-            self.scan(&path, text, &mut scanned);
-            return scanned;
+        match self.unsaved {
+            Unsaved::Text(buffers) => {
+                if let Some(text) = buffers.get(&path) {
+                    self.scan(&path, text, &mut scanned);
+                    return scanned;
+                }
+            }
+            Unsaved::Held(held) => {
+                scanned.held = held.get(path.as_path()).copied();
+                // The answer is text, and so is every name it can carry.
+                scanned.skipped = path.to_str().is_none();
+                if scanned.held.is_some() || scanned.skipped {
+                    return scanned;
+                }
+            }
         }
         let mut bytes = std::mem::take(&mut self.bytes);
         let too_large = metadata.len() > self.limits.file_bytes as u64;
@@ -550,19 +652,36 @@ impl Reader<'_> {
     }
 
     fn scan(&self, path: &Path, text: &str, scanned: &mut Scanned) {
+        let limit = self.limits.matches_per_file;
+        self.lines.scan(path, text, limit, self.halt, scanned);
+    }
+}
+
+/// Finds a pattern in the lines of a file.
+#[derive(Clone)]
+struct Lines {
+    pattern: regex::Regex,
+    /// Whether a file without a match of the pattern in its whole text has
+    /// none in its lines, so most files needn't be read by the line.
+    by_file: bool,
+}
+
+impl Lines {
+    /// Adds the matches in `text`, up to `limit`, to what `scanned` holds.
+    fn scan(&self, path: &Path, text: &str, limit: usize, halt: &Halt<'_>, scanned: &mut Scanned) {
         if self.by_file && !self.pattern.is_match(text) {
             return;
         }
         let mut lines = lines(text).enumerate().peekable();
         let mut before = "";
         while let Some((line, text)) = lines.next() {
-            if self.halt.is_set() {
+            if halt.is_set() {
                 return;
             }
             let after = lines.peek().map_or("", |(_, text)| *text);
             let mut around = None;
             for matched in self.pattern.find_iter(text) {
-                if scanned.matches.len() == self.limits.matches_per_file {
+                if scanned.matches.len() == limit {
                     scanned.truncated = true;
                     return;
                 }

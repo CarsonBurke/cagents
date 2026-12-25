@@ -109,6 +109,21 @@ impl ControlClient {
         )
     }
 
+    /// Searches the text of files, as a window on another computer does; see
+    /// [`crate::file_search::text::remote`]. `Ok(None)` from a daemon that
+    /// predates it.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn search_text(
+        &mut self,
+        request: String,
+        timeout: Duration,
+    ) -> Result<Option<String>, ControlError> {
+        self.request_named_until(
+            crate::terminal_ipc::named::SearchText(request),
+            Instant::now() + timeout,
+        )
+    }
+
     /// Whether a landed worktree may be cleared with others. `Ok(None)` from
     /// a daemon that predates it.
     pub fn plan_worktree_clearing(

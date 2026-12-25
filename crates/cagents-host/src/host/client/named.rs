@@ -18,7 +18,7 @@ use crate::terminal_ipc::named::{
     Operation, PendingRequestLine, PhoneWatching, PhoneWatchingReply, PrepareTerminalTranscript,
     PresentNotices, PresentNoticesReply, Recorded, RecoverTerminal, RemoveAgentName,
     ReopenObservedProject, ReopenObservedProjectReply, ResolveExistingChat, RoutingUsage,
-    SearchFiles, SendOnce, SessionListing, SessionListingV2, ShowDeviceNotices,
+    SearchFiles, SearchText, SendOnce, SessionListing, SessionListingV2, ShowDeviceNotices,
     ShowDeviceNoticesReply, StartAgent, StartAgentReply, StartAttached, StartAttachedReply,
     StewardQueue, StewardQueueReply, TerminalHookActivity, UpdateInterruptionImpact, UsageReport,
     UsageReportReply, WatchFiles, WorkHolders, WorkHoldersReply, WorkSentBack, WorkSentBackReply,
@@ -294,6 +294,11 @@ fn dispatch(
             let SearchFiles(request) = payload::<SearchFiles>(frame)?;
             let answer = device_files::search(host, client_id, stream, &request)?;
             reply::<SearchFiles>(frame, proof, answer, Vec::new())
+        }
+        Some(SearchText::CAPABILITY) => {
+            let SearchText(request) = payload::<SearchText>(frame)?;
+            let answer = device_files::search_text(host, client_id, stream, &request)?;
+            reply::<SearchText>(frame, proof, answer, Vec::new())
         }
         Some(crate::work::PlanClearing::CAPABILITY) => {
             worktrees::plan_clearing(host, client_id, frame, proof)
