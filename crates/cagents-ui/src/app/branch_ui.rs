@@ -12,9 +12,9 @@ use std::sync::Arc;
 /// The fixed shortcut that stages or unstages, which a diff's header action
 /// answers to.
 const STAGE_SHORTCUT: &str = "Stage / unstage the open file";
-/// How soon after the last file a press is still part of the click that
-/// staged it.
-const DOUBLE_PRESS: Duration = Duration::from_millis(400);
+/// How soon after a press another is still part of the same double click, and
+/// not meant for what the first one brought up.
+pub(super) const DOUBLE_PRESS: Duration = Duration::from_millis(400);
 
 /// A "Save and stage" waiting on its save: what to stage when the save
 /// lands, and where to go next.
@@ -49,6 +49,10 @@ fn comparison_state(
         return Some(match shown {
             DiffBasis::HeadToIndex => ("Staged", "This change is staged now"),
             DiffBasis::IndexToWorktree => ("Unstaged", "This change isn’t staged any more"),
+            _ if runtime.followed_commit_is_gone() => (
+                "Not on this branch",
+                "The commit this change was in isn’t on the branch that’s checked out",
+            ),
             _ => ("Committed", "This change is committed now"),
         });
     }
@@ -555,7 +559,7 @@ impl Cagents {
         if let Some(CardRuntime::Repository(runtime)) =
             card.and_then(|card| self.cards.get_mut(&card))
         {
-            runtime.review_origin = Some((origin, area));
+            runtime.review_origins.insert(origin, area);
         }
         (task, card)
     }
@@ -599,10 +603,10 @@ impl Cagents {
                         .is_some_and(|group| group.rows().iter().any(|row| row.entry.path == path))
                 };
                 let origin = runtime
-                    .review_origin
-                    .as_ref()
-                    .filter(|(origin, area)| origin == selected && *area != ChangeArea::Staged)
-                    .map(|(_, area)| *area);
+                    .review_origins
+                    .get(selected)
+                    .copied()
+                    .filter(|area| *area != ChangeArea::Staged);
                 let area = origin
                     .filter(|area| holds(*area))
                     .or_else(|| {
@@ -1535,6 +1539,7 @@ mod tests {
             remote_heads: Vec::new(),
             operation: None,
             upstream_replaced: 0,
+            upstream_others: None,
             created_base: None,
         }
     }

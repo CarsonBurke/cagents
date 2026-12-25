@@ -17,6 +17,7 @@ use crate::{
     terminal_ipc::{ClientRequest, ServerResponse},
 };
 use std::{
+    borrow::Cow,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -50,14 +51,14 @@ pub(super) mod terminals;
 mod transcript;
 pub(super) use transcript::{Conversation, Rollouts, conversation, conversation_id, sessions};
 pub(super) mod working_directory;
-#[cfg(target_os = "linux")]
-pub(in crate::host) use ownership::claims_deferred_interaction;
 pub(super) use ownership::{
     AutomationRelease, Reconciliation, cancel_agent_run_under_control, interactive_unless,
     reconcile_agent_run_under_control, take_over,
 };
 #[cfg(test)]
 pub(super) use ownership::{cancel_agent_run, interactive, reconcile_agent_run};
+#[cfg(target_os = "linux")]
+pub(in crate::host) use ownership::{claim_from_owner, claims_deferred_interaction};
 
 // Client IDs allocated to external sockets begin at one. This subscriber owns
 // only accepted execution sessions and never requests presentation delivery.
@@ -686,6 +687,8 @@ pub(super) fn spawn<E: From<AcceptanceError>>(
         (routed, routing)
     };
     let account = routed.account;
+    super::account_lifecycle::admit_agent(host, &account)
+        .map_err(|error| invalid(error.message))?;
     let reservation = routing.reserve(
         &account,
         accounts.proposal().autonomous,
@@ -718,7 +721,9 @@ pub(super) fn spawn<E: From<AcceptanceError>>(
                 spec: Some(&selected),
                 directory: Some(recorded),
                 attachments,
-                ..Default::default()
+                // The courier starts what waited, and knows nothing of a
+                // sandbox its parent keeps.
+                waits_for_slot: !inherit_sandbox,
             },
             None,
             now(),
@@ -1237,6 +1242,9 @@ fn start_with_interrupt(
     if resumes && host.execution().reopening_waits(agent.id, id, now()) {
         return Ok((Start::Queued { behind: None }, None));
     }
+    if cut_off && host.execution().cut_run_waits(now()) {
+        return Ok((Start::Queued { behind: None }, None));
+    }
     let provider = provider(host, &registry, &agent, interrupt)?;
     // One accepted without an agent slot takes one here, before anything of it
     // starts or anything is stopped for it. The courier asks again whenever a
@@ -1246,6 +1254,13 @@ fn start_with_interrupt(
         Some(Provider::Busy(None | Some(FollowUpInterrupt::Nothing(_))))
     ) {
         let mut store = registry.lock().unwrap_or_else(|p| p.into_inner());
+        // A new agent's channel may be gone since; it must not wait for good.
+        if agent.session.is_none()
+            && let Err(error) = store.require_agent_place(&agent)
+        {
+            drop(store);
+            return Err(fail(format!("Not started: {error}")));
+        }
         if !store.take_agent_slot(id)? {
             return Ok((Start::Queued { behind: None }, None));
         }
@@ -1279,6 +1294,7 @@ fn start_with_interrupt(
                 refuse_limited(usage_limit(host, &registry, agent.id)?.as_ref()).map_err(&fail)?;
             }
             if cut_off {
+                host.execution().cut_run_goes_on(now());
                 // It was opened again without this, as for a person to read.
                 if let Err(error) = continuation::owe_chosen_mode(host, &agent) {
                     return give_up(hosted_chat(&agent), error);
@@ -1303,6 +1319,9 @@ fn start_with_interrupt(
             if let Some(agent) = unused {
                 dispatch_accepted(host, current(agent))?;
                 return Ok((Start::Sent { resumed: false }, None));
+            }
+            if cut_off {
+                host.execution().cut_run_goes_on(now());
             }
             // A process this daemon never had left no settings with it.
             let unseen = !host
@@ -1779,6 +1798,11 @@ fn dispatch_accepted_with_options(
     directory: Option<Arc<std::fs::File>>,
     inherit_sandbox: bool,
 ) -> Result<(), String> {
+    // One that waits for an agent slot is the courier's to start, which may
+    // have begun to. Its account's reservation stays, for as long as one lasts.
+    if accepted.run.result.diagnostic.as_deref() == Some(crate::agent_execution::WAITS_FOR_SLOT) {
+        return Ok(());
+    }
     let registry = registry(host)
         .inspect_err(|_| account_selection::release_run(host, accepted.run.id, false))?;
     let claimed = registry
@@ -1787,6 +1811,16 @@ fn dispatch_accepted_with_options(
         .claim_agent_dispatch(&accepted, now());
     if !claimed.inspect_err(|_| account_selection::release_run(host, accepted.run.id, false))? {
         account_selection::release_run(host, accepted.run.id, false);
+        let ended = registry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .agent_run(accepted.run.id)?
+            .state
+            .is_terminal();
+        if ended {
+            // Its scheduler has yet to let go of its agent.
+            announce(host, &registry);
+        }
         return Ok(());
     }
     if matches!(accepted.agent.origin, Origin::Automation { .. }) {
@@ -2145,12 +2179,22 @@ fn dispatch(
     // What asks the conversation to carry on, where the run does.
     let carry_on = if resumes {
         continues_after_update(&registry, accepted)?;
-        let past_limit = registry
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .held_run_prompt(accepted.run.id)
-            .map_err(before)?;
-        Some(past_limit.unwrap_or_else(|| CONTINUE_AFTER_UPDATE.into()))
+        let (past_limit, cut) = {
+            let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+            (
+                registry.held_run_prompt(accepted.run.id).map_err(before)?,
+                registry.agent_run_cut(accepted.run.id).map_err(before)?,
+            )
+        };
+        Some(match (past_limit, cut) {
+            // Says to whoever reads the conversation that nobody asked this.
+            (Some(asked), Some(cut)) if asked == chat::CONTINUE_AFTER_CUT => {
+                let calendar = crate::moment::Calendar::now();
+                chat::continue_after_cut(&calendar.dated(calendar.at()), &cut)
+            }
+            (Some(asked), _) => asked,
+            (None, _) => CONTINUE_AFTER_UPDATE.into(),
+        })
     } else {
         None
     };
@@ -2188,6 +2232,8 @@ fn dispatch(
         } else {
             host.chat_presentation()
                 .running_chat_for_process(session)
+                // Its helper is gone, so it could take nothing.
+                .filter(|(_, handle)| !handle.lost_helper())
                 .ok_or("The exact hosted conversation is unavailable; its prompt was not resent")
         };
         match running {
@@ -2674,6 +2720,40 @@ enum CutTurn {
     Stopped,
 }
 
+/// `chat`, or the pane's descriptor of it where only that names its
+/// conversation: an agent's record keeps the one it launched, which may not.
+fn named_chat<'a>(
+    registry: &SharedRegistry,
+    chat: &'a chat::Session,
+) -> Result<Cow<'a, chat::Session>, String> {
+    if chat.launch.session_id.is_some() {
+        return Ok(Cow::Borrowed(chat));
+    }
+    let pane = registry
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .chat_pane_descriptor(chat.id)?;
+    Ok(pane
+        .filter(|pane| crate::agent_execution::same_chat_process(pane, chat))
+        .map_or(Cow::Borrowed(chat), Cow::Owned))
+}
+
+/// What `agent` said after `run`'s own turn was over, as its provider saved
+/// it, before what the run says so far; see [`transcript::after_turn`]. It takes
+/// a while for a long conversation, so the caller holds no lock on the registry.
+pub(super) fn said_after(
+    host: &SharedHost,
+    registry: &SharedRegistry,
+    agent: &Agent,
+    run: &Run,
+) -> Result<Option<String>, String> {
+    let (Some(chat), Some(key)) = (hosted_chat(agent), run.provider_key.as_deref()) else {
+        return Ok(None);
+    };
+    let chat = named_chat(registry, chat)?;
+    transcript::after_turn(host, &chat, key, &run.result.text)
+}
+
 /// Reads the turn `run` was cut off in from the conversation its provider
 /// saved, unless it was read before or the run wasn't cut off. Where the
 /// provider completed it, as when its process outlived the daemon, the run
@@ -2694,36 +2774,31 @@ fn settle_cut_turn(
     let settled = (|| {
         let uncounted = locked().uncounted_cut_turn(run)?;
         let Some(key) = uncounted else {
-            return Ok(false);
+            return Ok(None);
         };
-        // An agent's record keeps the descriptor it launched, which may not
-        // name the conversation; the pane that shows it does.
-        let pane = match chat.launch.session_id {
-            Some(_) => None,
-            None => locked().chat_pane_descriptor(chat.id)?,
-        };
-        let chat = pane
-            .as_ref()
-            .filter(|pane| crate::agent_execution::same_chat_process(pane, chat))
-            .unwrap_or(chat);
+        let chat = named_chat(registry, chat)?;
         // Read outside the registry: a long conversation takes a while.
-        let Some(saved) = transcript::turn(host, chat, &key)? else {
-            return Ok(false);
+        let Some(saved) = transcript::turn(host, &chat, &key)? else {
+            return Ok(None);
         };
         if saved.answered && turn != CutTurn::Stopped {
-            return locked().finish_cut_turn(run, &key, saved.did, now());
+            let ended = locked().finish_cut_turn(run, &key, saved.did, now())?;
+            return Ok(ended.then(|| chat.into_owned()));
         }
         if turn != CutTurn::MayGoOn {
             locked().count_cut_turn(run, &key, saved.did)?;
         }
-        Ok::<_, String>(false)
+        Ok::<_, String>(None)
     })();
     match settled {
         Ok(ended) => {
-            if ended {
+            if let Some(chat) = &ended {
+                if let Some(unfinished) = host.services().unfinished() {
+                    unfinished.completed(host, chat);
+                }
                 announce(host, registry);
             }
-            ended
+            ended.is_some()
         }
         Err(error) => {
             tracing::warn!(%run, %error, "cannot read what a run did before it was cut off");
@@ -3018,6 +3093,19 @@ fn note_takeover(registry: &Registry, run: &mut Run) -> Result<(), String> {
             || TAKEN_OVER_AFTER_INTERRUPTION.into(),
             |ended| format!("{TAKEN_OVER_AFTER_INTERRUPTION}\n{ended}"),
         ));
+    }
+    Ok(())
+}
+
+/// Tells whoever reads an unfinished `run` that it was cut off and cagents has
+/// it go on by itself. One that ended says so in its result.
+fn note_cut(registry: &Registry, run: &mut Run) -> Result<(), String> {
+    if let Some(cut) = registry.agent_run_cut(run.id)? {
+        let said = cut.said(&crate::moment::Calendar::now());
+        run.result.diagnostic = Some(match run.result.diagnostic.take() {
+            Some(other) => format!("{other}\n{said}"),
+            None => said,
+        });
     }
     Ok(())
 }
@@ -4241,10 +4329,9 @@ pub(super) fn process(
         Operation::Status(id) => {
             let (agent, mut run) = answerable_status(host, &authority, id)?;
             let registry = registry(host)?;
-            note_takeover(
-                &registry.lock().unwrap_or_else(|p| p.into_inner()),
-                &mut run,
-            )?;
+            let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+            note_takeover(&registry, &mut run)?;
+            note_cut(&registry, &mut run)?;
             Ok(Reply::Status { agent, run })
         }
         Operation::Run(id) => {
@@ -4257,6 +4344,7 @@ pub(super) fn process(
                 return Err(unowned_status(agent.id));
             }
             note_takeover(&registry, &mut run)?;
+            note_cut(&registry, &mut run)?;
             Ok(Reply::Status { agent, run })
         }
         Operation::Submitted(key) => {
@@ -4812,6 +4900,11 @@ fn control(
                         }
                     } else {
                         let handle = handle.as_ref().ok_or_else(|| {
+                            // Its process just ended, or can't be reached: once
+                            // it is found gone, the run doesn't go on.
+                            if let Some(chat) = chat {
+                                super::unfinished::ask_agent_to_stop(host, chat, true);
+                            }
                             stopped(unreachable.unwrap_or_else(|| NO_LIVE_PROVIDER.into()))
                         })?;
                         let stop = super::unfinished::stopping(host, chat, handle, || {
@@ -5248,19 +5341,22 @@ fn console(
             let accepted = registry
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
-                .submit_agent(&agent.origin, &request, now())?;
+                .submit_agent_with_spec(
+                    &agent.origin,
+                    &request,
+                    Selection {
+                        waits_for_slot: true,
+                        ..Default::default()
+                    },
+                    None,
+                    now(),
+                )?;
             registry
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .claim_agent_interaction(id, Some(accepted.run.id))?;
             super::unfinished::wrote(host, terminal.id, Who::Person, stops);
-            // One that waits for an agent slot is the courier's to start, which
-            // may have begun to: a refused dispatch would call it unsent.
-            if accepted.run.result.diagnostic.as_deref()
-                != Some(crate::agent_execution::WAITS_FOR_SLOT)
-            {
-                dispatch_accepted(host, accepted.clone())?;
-            }
+            dispatch_accepted(host, accepted.clone())?;
             Ok(Reply::Accepted(accepted))
         }
         ConsoleCommand::Interrupt {
@@ -5326,7 +5422,7 @@ fn console(
                     .find(|request| request.id == *request_id)
                     .ok_or_else(|| format!("No pending request {request_id}"))?;
                 if answer_outlasts_chat(request, action) {
-                    use crate::pull_request_signals::shell_quote;
+                    use crate::process::shell_quote;
                     return Err(format!(
                         "The answer {action} is kept for later chats too, so it can't be given in this console. Choose one that ends with this chat, or run `cagents agent answer {id} {} {}` in a terminal you opened yourself.",
                         shell_quote(request_id),

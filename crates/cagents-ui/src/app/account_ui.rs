@@ -773,6 +773,23 @@ impl State {
         several.then_some(position + 1)
     }
 
+    /// What keeps `account` from being used until it is signed in again.
+    fn sign_in_lapsed(&self, account: &AccountState) -> Option<SignInLapsed> {
+        if account
+            .usage()
+            .snapshot
+            .as_ref()
+            .is_some_and(|snapshot| snapshot.status == UsageStatus::NeedsLogin)
+        {
+            return Some(SignInLapsed::SignedOut);
+        }
+        matches!(
+            self.login_conflict(account),
+            Some(LoginConflict::Changed { .. })
+        )
+        .then_some(SignInLapsed::OtherLogin)
+    }
+
     /// Why `account` cannot be trusted to be the login it is listed as, if
     /// it cannot: each account is a home of its own holding a login of its
     /// own, and two rows that are one home, or one login, count one
@@ -1685,6 +1702,14 @@ enum LoginConflict {
     },
 }
 
+/// Why a listed account can't be used until it is signed in again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SignInLapsed {
+    SignedOut,
+    /// Its home is signed in to another login than the one it was added with.
+    OtherLogin,
+}
+
 /// What contradicts two rows reporting one login.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Contradiction {
@@ -2029,6 +2054,9 @@ struct Login {
     phase: LoginPhase,
     /// How many times the home has been asked who it is signed in as.
     attempts: u32,
+    /// The terminal whose end the home was last asked about, if it ran. A
+    /// tab that runs another since was started over.
+    asked_of: Option<TerminalId>,
     /// Not before this is the home asked again.
     next_check: Millis,
     /// When the sign-in began, as the registry's pending entry records it.
@@ -2056,7 +2084,7 @@ struct Login {
 }
 
 /// How many times a sign-in's home is asked who it is signed in as before
-/// the question is left for the next start.
+/// the person is asked whether to try again.
 const LOGIN_ATTEMPTS: u32 = 3;
 /// How long after a failed question the home is asked again, per attempt.
 const LOGIN_RETRY: Millis = 5_000;
@@ -2077,6 +2105,15 @@ enum LoginPhase {
     Verifying,
     /// The answer is in; the home is being registered.
     Settling,
+    /// The terminal ended with nothing signed in, and its tab still offers to
+    /// try again. The pending entry stays for that until the tab closes:
+    /// without it, a second try that works would have nothing to save.
+    Unfinished,
+    /// The home could not say who signed in; it is asked again on request.
+    Unconfirmed,
+    /// The home is signed in, but saving the account failed; it is tried
+    /// again on request.
+    SaveFailed,
     /// Nothing signed in; the home's pending entry is being abandoned.
     Discarding,
     /// The home is signed in, and the daemon refused to save it before doing
@@ -2114,6 +2151,7 @@ impl Login {
             home,
             phase: LoginPhase::Waiting,
             attempts: 0,
+            asked_of: None,
             next_check: 0,
             started_at: now_ms(),
             recovered: false,
@@ -2123,6 +2161,15 @@ impl Login {
             discard_failures: 0,
             discard_cancelled_code: false,
         }
+    }
+
+    /// Follows the sign-in from the start again, with every attempt ahead.
+    fn wait_again(&mut self) {
+        self.phase = LoginPhase::Waiting;
+        self.attempts = 0;
+        self.next_check = 0;
+        self.after_busy = false;
+        self.refusal_noticed = false;
     }
 
     fn account(&self) -> Account {
@@ -2322,9 +2369,19 @@ pub enum Action {
         provider: Provider,
         device: bool,
         recovery: Option<BlockedCodeRecovery>,
+        /// The settings its copy was made without, by name.
+        left_out: Vec<String>,
         result: Result<(uuid::Uuid, PathBuf, PathBuf, Option<std::ffi::OsString>), String>,
     },
+    /// The settings, by name, that the account of a sign-in taken up from an
+    /// earlier run was made without.
+    LoginLeftOut {
+        key: uuid::Uuid,
+        left_out: Vec<String>,
+    },
     LoginTick,
+    /// Asks once more who a sign-in signed in, and saves the account.
+    CheckLogin(uuid::Uuid),
     LoginCallbackBlocked(uuid::Uuid),
     /// A busy daemon refused to say who a sign-in's home is signed in as;
     /// nothing was asked of the home.
@@ -2428,6 +2485,7 @@ impl Action {
                 | Self::SignIn(_)
                 | Self::SignInWithCode(_)
                 | Self::CancelLogin(_)
+                | Self::CheckLogin(_)
                 | Self::UseReportedLogin { .. }
                 | Self::ResetStart(..)
                 | Self::ResetConfirm(_)
@@ -2457,6 +2515,7 @@ impl Action {
                 | Self::RelinkAntigravityHome(_)
                 | Self::LinkCommit
                 | Self::CancelLogin(_)
+                | Self::CheckLogin(_)
                 | Self::SetDefault(_)
                 | Self::SetAutomatic(_)
                 | Self::SetProjectDefault(_, _)
@@ -2559,6 +2618,22 @@ fn window_is_stale(snapshot: &UsageSnapshot, window: &UsageWindow, now: Millis) 
         || snapshot.window_has_reset(window, now)
 }
 
+/// When the figure of `window` is from, once it is too old to pass for
+/// current: `updated 40 minutes ago`.
+fn updated(snapshot: &UsageSnapshot, window: &UsageWindow, now: Millis) -> Option<String> {
+    window_is_stale(snapshot, window, now)
+        .then(|| crate::ui_controls::recorded_ms(snapshot.window_observed_at(window)))
+        .flatten()
+        .map(|observed| {
+            format!(
+                "updated {}",
+                crate::ui_controls::Calendar::at_unix_ms(now)
+                    .recent(observed)
+                    .in_sentence()
+            )
+        })
+}
+
 /// One account usage figure: its label and gauge always describe the same
 /// whole percentage, regardless of which display mode the reader chose.
 #[derive(Debug, Clone, PartialEq)]
@@ -2568,14 +2643,12 @@ struct UsageFigure {
 }
 
 fn usage_figure(used: f32, mode: AccountUsageDisplay) -> UsageFigure {
-    // Round toward caution: 42.4% used is shown as 43% used or 57% left.
-    // Float noise must not turn an exact 43% into 44% used. Providers can
-    // report over-cap consumption; only the remaining amount is capped.
-    // Gauge geometry already saturates at full for fractions above one.
-    let used = (used * 100.0 - 0.001).ceil().max(0.0);
+    // Providers can report over-cap consumption; only the remaining amount
+    // is capped. Gauge geometry already saturates at full for fractions
+    // above one.
     let (percent, suffix) = match mode {
-        AccountUsageDisplay::Left => ((100.0 - used).clamp(0.0, 100.0) as u32, "left"),
-        AccountUsageDisplay::Used => (used as u32, "used"),
+        AccountUsageDisplay::Left => (account::percent_left(used), "left"),
+        AccountUsageDisplay::Used => (account::percent_used(used), "used"),
     };
     UsageFigure {
         text: format!("{percent}% {suffix}"),
@@ -2730,16 +2803,19 @@ impl Chip {
 }
 
 /// What an account that is out of usage says wherever it is named: until
-/// when, where that is known. One with a limit of its own names when that
-/// limit resets; an account waits for every limit it has used up.
+/// when, where that is known.
 ///
-/// `shown` is the window its summary leads with.
+/// `shown` is the window its summary leads with, or one the reader chose for
+/// the bar. For a model's own, the time is when that model is back, which
+/// other limits can put off.
 fn out_of_usage(snapshot: &UsageSnapshot, shown: Option<&UsageWindow>, now: Millis) -> String {
     let back = match shown {
-        Some(window) if window.kind == account::WindowKind::Scoped => window.reset_ms(),
-        _ => account::routing::back_at(snapshot, now),
+        Some(window) if window.kind == account::WindowKind::Scoped => {
+            snapshot.model_back_at(window, now)
+        }
+        _ => snapshot.back_at(now),
     };
-    match back.filter(|at| *at > now) {
+    match back {
         Some(at) => format!(
             "Out of usage until {}",
             account::format_local_moment(unix_seconds(at), unix_seconds(now))
@@ -3147,7 +3223,6 @@ fn chip_with_window(
                     }
                 };
             };
-            let stale = window_is_stale(snapshot, window, now);
             let figure = usage_figure(window.used, mode);
             let now_seconds = unix_seconds(now);
             let remaining = window
@@ -3159,17 +3234,7 @@ fn chip_with_window(
                         account::format_remaining(reset - now_seconds)
                     )
                 });
-            let as_of = stale
-                .then(|| crate::ui_controls::recorded_ms(snapshot.window_observed_at(window)))
-                .flatten()
-                .map(|observed| {
-                    format!(
-                        "updated {}",
-                        crate::ui_controls::Calendar::at_unix_ms(now)
-                            .recent(observed)
-                            .in_sentence()
-                    )
-                });
+            let as_of = updated(snapshot, window, now);
             // Out of usage already says until when.
             let (text, when) = if is_out(snapshot, Some(window), now) {
                 (out_of_usage(snapshot, Some(window), now), as_of.clone())
@@ -3400,8 +3465,8 @@ fn account_gauge(
     let now_seconds = unix_seconds(now);
     let lead = snapshot.lead_window(now);
     // As the status bar's chip reads it: a provider that says ordinary use is
-    // not allowed, or a limit with no window to show, is limited whatever
-    // the figures say. A window that could lead and has refilled since then
+    // not allowed, or a limit its windows don't show, is limited whatever the
+    // figures say. A window that could lead and has refilled since then
     // may have lifted either.
     let limited = snapshot.limited_beyond(lead, now);
     let old = lead.map_or_else(
@@ -3517,7 +3582,7 @@ fn account_gauge(
             "Usage refilled since last checked".to_owned(),
         ),
     };
-    if limited && lead.is_some() {
+    if lead.is_some() && is_out(snapshot, lead, now) {
         label = format!("{}, {label}", out());
     }
     if stale && lead.is_some() {
@@ -3967,6 +4032,12 @@ impl ProviderChoices {
                 }
                 _ => {}
             }
+            // An old figure says its age, as the status bar's list does.
+            detail.extend(
+                snapshot
+                    .zip(window)
+                    .and_then(|(snapshot, window)| updated(snapshot, window, state.now_ms)),
+            );
             choices.accounts.push(Choice {
                 id: account.id.clone(),
                 label: state.display_name(account),
@@ -4096,10 +4167,50 @@ fn missing_device_cli(provider: Provider, device: &str) -> String {
     format!("{} isn’t installed on {device}", probe::cli_name(provider))
 }
 
+/// The settings, by name, that the new account at `home` was made without.
+/// Reads its files, so never on the interface thread.
+fn left_out_names(provider: Provider, system: Option<&Path>, home: &Path) -> Vec<String> {
+    account::home::left_out(provider, system, home)
+        .into_iter()
+        .map(str::to_owned)
+        .collect()
+}
+
+/// What to do about settings that kept an account from being added. Trying
+/// again wouldn't help.
+fn settings_to_correct_first(error: &str) -> Option<String> {
+    let file = account::home::settings_to_correct(error)?;
+    Some(format!("Correct your {file}, then add the account again."))
+}
+
+/// Asks for [`left_out_names`] of a sign-in an earlier run left open.
+fn read_left_out(provider: Provider, key: uuid::Uuid, home: PathBuf) -> Task<Message> {
+    cosmic::task::future(async move {
+        let left_out = tokio::task::spawn_blocking(move || {
+            let system = Account::system(provider).resolved_home();
+            left_out_names(provider, system.as_deref(), &home)
+        })
+        .await
+        .unwrap_or_default();
+        Message::AccountUi(Action::LoginLeftOut { key, left_out })
+    })
+}
+
 fn browser_login_available() -> Result<(), String> {
     let path = crate::terminal::ipc::daemon_socket_path().map_err(|error| error.to_string())?;
     check_browser_login_host(&path)?;
     account::login::check_callback_port()
+}
+
+/// Whether another sign-in, or another program, holds what Codex's browser
+/// sign-in needs, so that only a code can sign in now.
+fn browser_login_blocked() -> Result<bool, String> {
+    let path = crate::terminal::ipc::daemon_socket_path().map_err(|error| error.to_string())?;
+    match check_browser_login_host(&path) {
+        Ok(()) => Ok(account::login::check_callback_port().is_err()),
+        Err(error) if error == account::login::BUSY => Ok(true),
+        Err(error) => Err(error),
+    }
 }
 
 fn check_browser_login_host(path: &Path) -> Result<(), String> {

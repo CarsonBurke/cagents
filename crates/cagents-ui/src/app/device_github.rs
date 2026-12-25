@@ -293,6 +293,7 @@ impl Cagents {
             }
             GitHubAvailability::Loading { .. } | GitHubAvailability::Failed { .. } => {}
         }
+        let mut avatar = Task::none();
         if let Some(row) = self
             .sidebar_model
             .projects
@@ -320,6 +321,9 @@ impl Cagents {
                 row.revoke_github();
             }
             row.github_status = availability.label().into();
+            avatar = self
+                .project_ui
+                .project_avatar_task(row, &availability, None);
         }
         // A device's successful read confirms its pull requests' states, as
         // this computer's polls do, for every list and link that shows them.
@@ -338,15 +342,15 @@ impl Cagents {
         // availability to bind their source and open any saved PR number.
         let pending = self.open_pending_pull_requests(project_id);
         if again {
-            return Task::batch([pending, self.read_device_github(project_id, false)]);
+            return Task::batch([avatar, pending, self.read_device_github(project_id, false)]);
         }
-        pending
+        Task::batch([avatar, pending])
     }
 
     /// Gives each of a project's checkout rows the repository its branch
     /// pushes to and the pull request of that branch, as the device last
     /// read them.
-    fn show_device_github(&mut self, project_id: ProjectId) {
+    pub(super) fn show_device_github(&mut self, project_id: ProjectId) {
         let Some(state) = self.device_github.projects.get(&project_id) else {
             return;
         };
