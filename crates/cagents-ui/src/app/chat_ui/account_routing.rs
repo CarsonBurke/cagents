@@ -59,6 +59,23 @@ fn remembered_model<'a>(
         .then_some((model, choice.reasoning.as_deref()))
 }
 
+/// A Codex draft whose permissions its shown account's configuration chose,
+/// and the launch each account it could start on would give it.
+pub(super) struct PermissionsElsewhere {
+    shown: String,
+    launches: HashMap<AccountId, chat::Launch>,
+}
+
+impl PermissionsElsewhere {
+    /// Whether the draft can start on `account` with the permissions it
+    /// shows. Reads that account's configuration, so it blocks.
+    pub(super) fn kept_on(mut self, account: &AccountId) -> bool {
+        self.launches.remove(account).is_some_and(|launch| {
+            codex_keeps_shown_mode(&self.shown, launch_permission_mode(launch).as_deref())
+        })
+    }
+}
+
 /// A key that is for the list or menu open over the composer rather than for
 /// the draft: it moves through the list, or would send the message from under
 /// it. Letters go on into the draft.
@@ -91,7 +108,6 @@ impl MenuKey {
         }
     }
 }
-
 impl Runtime {
     /// Answers `key` for an open menu whose rows are not a picker's ring: the
     /// `+` menu, its fork chooser, the models, and the permission forms.
@@ -1893,11 +1909,11 @@ impl Cagents {
         let Some(runtime) = self.chat_card_runtime_mut(target) else {
             // A draft that isn't shown, such as a parked one, says why it
             // can't start where a Send would.
-            return self.start_chat_draft_as(target, None, TerminalId::new());
+            return self.start_chat_draft_as(target, None, false, TerminalId::new());
         };
         let chat = *runtime.routed_chat.get_or_insert_with(TerminalId::new);
         let Some(request) = self.capacity_route_request(target, chat) else {
-            return self.start_routed_draft(target, None, chat);
+            return self.start_routed_draft(target, None, false, chat);
         };
         let Some(runtime) = self.chat_runtime(target) else {
             return Task::none();
@@ -1913,9 +1929,11 @@ impl Cagents {
             skills: runtime.snapshot.skills.clone(),
             cancel: cancel.clone(),
         };
+        let elsewhere = self.permissions_elsewhere(runtime);
         let skilled = self.skilled_draft(runtime);
         let shown = request.preferred.clone();
         self.chat_ui.capacity_routes.insert(target, route);
+        let own = shown.clone();
         self.note_send_waits(target.card, true);
         cosmic::task::future(async move {
             let outcome = tokio::task::spawn_blocking(move || {
@@ -1990,7 +2008,47 @@ impl Cagents {
                 tracing::warn!(%error, "couldn't route a new chat's account; starting on its own");
                 CapacityRouteOutcome::Fallback
             });
+            let outcome = match (outcome, elsewhere) {
+                (CapacityRouteOutcome::Routed(reply), Some(draft)) if reply.account != own => {
+                    tokio::task::spawn_blocking(move || {
+                        if draft.kept_on(&reply.account) {
+                            CapacityRouteOutcome::Routed(reply)
+                        } else {
+                            CapacityRouteOutcome::OtherPermissions
+                        }
+                    })
+                    .await
+                    .unwrap_or(CapacityRouteOutcome::OtherPermissions)
+                }
+                (outcome, _) => outcome,
+            };
             Message::ChatUi(Action::CapacityRouted(target, receipt, outcome))
+        })
+    }
+
+    /// What tells whether another account can start `runtime`'s draft with the
+    /// permissions it shows, or `None` where it shows none or they were chosen
+    /// for it, and so go with it.
+    pub(super) fn permissions_elsewhere(&self, runtime: &Runtime) -> Option<PermissionsElsewhere> {
+        let launch = &runtime.session.launch;
+        let recipe = &launch.recipe;
+        let shown = runtime.chosen_permission_mode()?;
+        if launch.provider != Provider::Codex
+            || recipe.environment.contains_key(REMEMBERED_DRAFT_PERMISSION)
+            || recipe_permission_mode(recipe, launch.provider) != PermissionPreview::ReadConfig
+        {
+            return None;
+        }
+        Some(PermissionsElsewhere {
+            shown: shown.to_owned(),
+            launches: self
+                .listed_accounts(launch.provider)
+                .filter_map(|account| {
+                    let mut launch = launch.clone();
+                    bind_chat_account(&mut launch.recipe, account).ok()?;
+                    Some((account.id(), launch))
+                })
+                .collect(),
         })
     }
 
@@ -2209,6 +2267,7 @@ impl Cagents {
             .as_ref()
             .and_then(|id| self.known_account(id))
             .filter(|account| self.routing_account_blocked(account));
+        let permissions_read = matches!(outcome, CapacityRouteOutcome::Routed(_));
         let account = match outcome {
             CapacityRouteOutcome::Refused { refusal, note } => {
                 return self.decline_send(target, refusal, note);
@@ -2297,12 +2356,22 @@ impl Cagents {
                     Some(account)
                 }
             }
+            CapacityRouteOutcome::OtherPermissions => {
+                if shown_out.is_some() {
+                    return self.decline_send(
+                        target,
+                        SendRefusal::PermissionModeChanged,
+                        "The account with usage left may start with other permissions. Choose this chat's permissions and send again.",
+                    );
+                }
+                None
+            }
         };
         let held_for_update = self.chat_held_for_update(target);
         if let Some(runtime) = self.chat_card_runtime_mut(target) {
             runtime.update_holds = held_for_update;
         }
-        self.start_routed_draft(target, account, route.chat)
+        self.start_routed_draft(target, account, permissions_read, route.chat)
     }
 
     /// Keeps `target`'s message where the account it shows is out and no other
@@ -2321,9 +2390,10 @@ impl Cagents {
         &mut self,
         target: Target,
         account: Option<Account>,
+        permissions_read: bool,
         chat: TerminalId,
     ) -> Task<Message> {
-        let task = self.start_chat_draft_as(target, account, chat);
+        let task = self.start_chat_draft_as(target, account, permissions_read, chat);
         let began = self.chat_ui.phases.contains_key(&target.card)
             || self.chat_ui.draft_checkpoints.contains_key(&target.card);
         if let Some(runtime) = self.chat_card_runtime_mut(target)
@@ -3279,12 +3349,7 @@ impl Cagents {
                     // The provider's configuration is the device's, which its
                     // daemon reads. A device that can't say shows no mode
                     // rather than one it may not start in.
-                    return cagents_conversation_history::remote::draft_permission(launch)
-                        .unwrap_or_else(|error| {
-                            tracing::warn!(%error, "the device's draft permissions could not be read");
-                            None
-                        })
-                        .into();
+                    return launch_permission_mode(launch).into();
                 }
                 if remote {
                     use crate::device_service::{Operation, request};

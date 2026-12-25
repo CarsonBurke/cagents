@@ -471,7 +471,7 @@ fn a_key_that_chooses_in_a_footer_picker_twice_sends_no_draft() {
                 let account = crate::account::Account::system(Provider::Codex).id();
                 Action::ChooseAccount(target, account)
             } else if runtime.permission_picker {
-                Action::PermissionMode(target, modes[0].clone())
+                Action::PermissionMode(target, modes[0].clone(), true)
             } else {
                 assert!(runtime.model_picker.is_some());
                 Action::DraftModel(target, Provider::Codex, None)

@@ -25,6 +25,7 @@ pub(super) struct SessionControls<'a> {
     pub(super) account: Option<Element<'a, Message>>,
     pub(super) model: Option<Element<'a, Message>>,
     pub(super) permissions: Option<Element<'a, Message>>,
+    pub(super) allow_edits: Option<Element<'a, Message>>,
 }
 
 impl Runtime {
@@ -1178,16 +1179,21 @@ impl Runtime {
                     })
                 })
                 .map(|mode| chat::permission_mode::label(provider, mode));
-            let label: Cow<'a, str> = match mode {
-                Some(mode) => mode.to_owned().into(),
-                None if must_choose => "Choose permissions".into(),
-                None if chosen.is_none() => chat::permission_mode::own(provider).into(),
-                None => "Permissions".into(),
+            let known: Option<Cow<'a, str>> = match mode {
+                Some(mode) => Some(mode.to_owned().into()),
+                None if !must_choose && self.keeps_own_permissions() => {
+                    Some(chat::permission_mode::own(provider).into())
+                }
+                None => None,
             };
             let waits = self.permission_mode_from_next_turn().is_some();
             let (label, name) = if must_choose {
-                (label, "Choose permissions".to_owned())
+                (
+                    known.unwrap_or(Cow::Borrowed("Choose permissions")),
+                    "Choose permissions".to_owned(),
+                )
             } else if waits {
+                let label = known.unwrap_or(Cow::Borrowed("Permissions"));
                 let now = snapshot.permission_mode.as_deref().map_or_else(
                     || chat::permission_mode::own(provider).into(),
                     |now| Cow::Borrowed(chat::permission_mode::label(provider, now)),
@@ -1196,7 +1202,11 @@ impl Runtime {
                 // What a narrow footer cuts off is the name's end.
                 (format!("Next turn: {label}").into(), name)
             } else {
-                let name = format!("Choose permissions, now {label}");
+                let name = known.as_ref().map_or_else(
+                    || "Choose permissions".to_owned(),
+                    |mode| format!("Choose permissions, now {mode}"),
+                );
+                let label = known.unwrap_or(Cow::Borrowed("Permissions"));
                 (label, name)
             };
             controls.permissions = Some(if transitioning {
@@ -1235,10 +1245,49 @@ impl Runtime {
                     let now = snapshot.permission_mode.as_deref();
                     tooltip = tooltip.note(chat::permission_mode::this_turn_keeps(provider, now));
                 }
+                // A narrower pane has no room for it beside the mode, whose
+                // menu offers the same.
+                if fit == FooterFit::Wide && self.offers_edits() {
+                    controls.allow_edits = Some(self.allow_edits());
+                }
                 crate::interaction::menu_tooltip_above(anchor, tooltip, open)
             });
         }
         controls
+    }
+
+    /// Lets a read-only Codex chat edit files in one press, as choosing
+    /// "Workspace write" in the menu beside it does. It says why when the
+    /// chat can't change now.
+    pub(super) fn allow_edits(&self) -> Element<'_, Message> {
+        let refusal = if !self.composer_available(false) {
+            Some(permissions::UNAVAILABLE.to_owned())
+        } else {
+            self.permission_mode_refusal(EDITING_MODE)
+        };
+        let enabled = refusal.is_none();
+        let tip = refusal.unwrap_or_else(|| {
+            format!(
+                "Switch to {}: allow changes inside the chat's folder",
+                chat::permission_mode::label(Provider::Codex, EDITING_MODE)
+            )
+        });
+        let button = widget::button::custom(
+            design::caption("Allow edits").wrapping(iced::widget::text::Wrapping::None),
+        )
+        .name("Allow edits")
+        .description(tip.clone())
+        .id(card_control_id(self.target.card, ALLOW_EDITS_CONTROL))
+        .class(crate::ui_controls::control_style(false, None))
+        .padding(CONTROL_PADDING)
+        .on_press_maybe(enabled.then(|| {
+            action(Action::PermissionMode(
+                self.target,
+                EDITING_MODE.to_owned(),
+                true,
+            ))
+        }));
+        crate::interaction::tooltip_above(button, tip)
     }
 
     /// A draft can explicitly pin its account. Started conversations display

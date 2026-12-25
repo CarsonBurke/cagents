@@ -468,7 +468,11 @@ fn a_device_reads_a_drafts_permission_mode_from_its_own_configuration() {
         session_id: None,
         draft_model: None,
     };
-    assert_eq!(ask_mode(&launch), None, "nothing configured names no mode");
+    assert_eq!(
+        ask_mode(&launch).as_deref(),
+        Some("readOnly"),
+        "nothing configured starts read-only"
+    );
     std::fs::write(
         codex.join("config.toml"),
         "approval_policy = \"never\"\nsandbox_mode = \"danger-full-access\"\n",

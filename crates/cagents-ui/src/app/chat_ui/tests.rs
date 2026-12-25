@@ -2078,7 +2078,11 @@ fn a_muse_drafts_chosen_mode_is_saved_and_used_for_the_terminal() {
         let card = app.workspace.focused().unwrap();
         assert!(app.chat_is_unused_default(card));
         let target = chat_runtime(&app, card).target;
-        drop(app.update(Message::ChatUi(Action::PermissionMode(target, mode.into()))));
+        drop(app.update(Message::ChatUi(Action::PermissionMode(
+            target,
+            mode.into(),
+            true,
+        ))));
 
         let saved = app.persistent_workspace();
         let mut restored = reload_draft_model_workspace(&saved);
@@ -2105,6 +2109,7 @@ fn a_muse_permission_choice_keeps_its_draft_when_muse_is_missing() {
     drop(app.update(Message::ChatUi(Action::PermissionMode(
         target,
         "auto".into(),
+        true,
     ))));
     let session = chat_runtime(&app, card).session.clone();
     assert!(!app.chat_is_unused(card));
@@ -10608,6 +10613,14 @@ fn automatic_first_send_refuses_a_different_inherited_permission_mode_on_the_bac
     drop(app.update(Message::ChatUi(Action::DraftStartCheckpointed(
         target, attempt, result,
     ))));
+    // Codex on the backup is told the mode the draft showed.
+    assert_eq!(
+        recipe_permission_mode(
+            &chat_runtime(&app, card).session.launch.recipe,
+            Provider::Codex
+        ),
+        PermissionPreview::Known(Some("readOnly".into()))
+    );
     let start = chat_runtime_attempt(&app, card);
     let handle = fixture_handle(&app, card, None);
     handle.replace_snapshot_for_test(Snapshot {
@@ -10632,6 +10645,36 @@ fn automatic_first_send_refuses_a_different_inherited_permission_mode_on_the_bac
             .as_deref()
             .is_some_and(|error| error.contains("different permissions"))
     );
+    assert_eq!(
+        recipe_permission_mode(&runtime.session.launch.recipe, Provider::Codex),
+        PermissionPreview::ReadConfig,
+        "the draft comes back with no mode chosen"
+    );
+}
+
+/// An account the window finds by itself may have a stricter configuration
+/// than the draft shows, which naming the draft's mode would replace.
+#[test]
+fn a_read_only_draft_names_no_mode_on_an_account_nobody_read() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let directory = tempfile::tempdir().unwrap();
+    open_session(&mut app, directory.path());
+    let backup = app.account_ui.add_managed_fixture(Provider::Codex, 105);
+    let backup = app.known_account(&backup).unwrap();
+    let card = draft_chat(&mut app);
+    write(&mut app, card, "Ask as this account does");
+    let runtime = chat_runtime_mut(&mut app, card);
+    Arc::make_mut(&mut runtime.snapshot).permission_mode = Some("readOnly".into());
+    let target = runtime.target;
+
+    drop(app.start_chat_draft_for_account(target, Some(backup)));
+    let pending = &app.chat_ui.draft_checkpoints[&card];
+    assert_eq!(
+        recipe_permission_mode(&pending.candidate.launch.recipe, Provider::Codex),
+        PermissionPreview::ReadConfig
+    );
+    // Codex says what it started in before it gets the message.
+    assert_eq!(pending.expected_permission.as_deref(), Some("readOnly"));
 }
 
 #[test]
@@ -15799,7 +15842,7 @@ fn permission_keyboard_traverses_visible_approvals_pages_retry_and_close_both_wa
             }
             Message::ChatUi(Action::PermissionRetry(_, id)) => format!("retry:{id}"),
             Message::ChatUi(Action::PermissionDismiss(_, id)) => format!("dismiss:{id}"),
-            Message::ChatUi(Action::PermissionMode(_, mode)) => format!("mode:{mode}"),
+            Message::ChatUi(Action::PermissionMode(_, mode, _)) => format!("mode:{mode}"),
             _ => panic!("unexpected popup action"),
         }
     };
@@ -15962,7 +16005,7 @@ fn permission_picker_keyboard_navigation_selects_a_mode_on_enter() {
             &viewport,
         );
     }
-    assert!(messages.iter().any(|message| matches!(message, Message::ChatUi(Action::PermissionMode(_, mode)) if mode == &chosen)));
+    assert!(messages.iter().any(|message| matches!(message, Message::ChatUi(Action::PermissionMode(_, mode, _)) if mode == &chosen)));
     for message in messages {
         drop(app.update(message));
     }
@@ -25331,7 +25374,7 @@ fn a_parked_chat_wakes_to_send_with_an_attachment() {
 fn a_parked_chat_wakes_to_change_its_permission_mode() {
     let (mut app, card, target) = parked_claude_chat();
     app.chat_runtime_mut(target).unwrap().permission_picker = true;
-    drop(app.handle_chat_ui(Action::PermissionMode(target, "plan".into())));
+    drop(app.handle_chat_ui(Action::PermissionMode(target, "plan".into(), true)));
     assert_eq!(chat_runtime(&app, card).composer_note(), None);
     let _live = finish_parked_resume(&mut app, card, true);
     let runtime = chat_runtime(&app, card);
@@ -38999,7 +39042,7 @@ fn composer_menu_plan_row_enters_and_leaves_plan_mode() {
         Some(PLAN_MODE.into());
     assert_eq!(toggle(&app).as_deref(), Some("acceptEdits"));
     // Choosing plan again while in it keeps the mode to return to.
-    drop(app.handle_chat_ui(Action::PermissionMode(target, PLAN_MODE.into())));
+    drop(app.handle_chat_ui(Action::PermissionMode(target, PLAN_MODE.into(), false)));
     assert_eq!(toggle(&app).as_deref(), Some("acceptEdits"));
 
     // A mode the provider no longer offers falls back to its default.
@@ -44115,7 +44158,7 @@ fn a_provisional_discovery_moves_no_draft() {
 fn a_draft_with_chosen_permissions_stays_on_an_agent_that_goes_missing() {
     let (mut app, card, target) = draft_app_for(Provider::Codex);
     drop(app.handle_chat_ui(Action::PermissionPicker(target, true)));
-    drop(app.handle_chat_ui(Action::PermissionMode(target, "readOnly".into())));
+    drop(app.handle_chat_ui(Action::PermissionMode(target, "readOnly".into(), true)));
     assert!(chat_runtime(&app, card).draft_mode_chosen);
     app.account_ui.set_cli_for_test(Provider::Codex, false);
     app.account_ui.set_cli_for_test(Provider::Claude, true);
@@ -47758,7 +47801,7 @@ fn a_choice_a_disconnected_conversation_cannot_take_says_why_at_the_composer() {
     for action in [
         Action::Model(target, "other-model".into()),
         Action::Reasoning(target, "fixture-model".into(), Some("low".into())),
-        Action::PermissionMode(target, "auto".into()),
+        Action::PermissionMode(target, "auto".into(), true),
     ] {
         let name = action.name();
         drop(app.handle_chat_ui(action));
@@ -47786,7 +47829,7 @@ fn a_refused_permission_choice_says_why_and_changes_nothing() {
     snapshot.permission_mode = Some("default".into());
     runtime.mode_before_plan = Some("auto".into());
     runtime.disconnected = true;
-    drop(app.handle_chat_ui(Action::PermissionMode(target, PLAN_MODE.into())));
+    drop(app.handle_chat_ui(Action::PermissionMode(target, PLAN_MODE.into(), false)));
     let runtime = chat_runtime(&app, card);
     assert_eq!(
         runtime.composer_note(),
@@ -47796,7 +47839,11 @@ fn a_refused_permission_choice_says_why_and_changes_nothing() {
     assert!(runtime.commands.is_idle());
 
     app.chat_runtime_mut(target).unwrap().disconnected = false;
-    drop(app.handle_chat_ui(Action::PermissionMode(target, "bypassPermissions".into())));
+    drop(app.handle_chat_ui(Action::PermissionMode(
+        target,
+        "bypassPermissions".into(),
+        true,
+    )));
     let runtime = chat_runtime(&app, card);
     assert!(
         runtime
@@ -47956,7 +48003,7 @@ fn a_permission_choice_racing_a_codex_turn_explains_the_wait() {
     snapshot.permission_mode = Some("workspaceWrite".into());
     runtime.permission_picker = true;
 
-    drop(app.handle_chat_ui(Action::PermissionMode(target, "yolo".into())));
+    drop(app.handle_chat_ui(Action::PermissionMode(target, "yolo".into(), true)));
     let runtime = chat_runtime(&app, card);
     assert_eq!(
         runtime.composer_note(),
@@ -47969,7 +48016,7 @@ fn a_permission_choice_racing_a_codex_turn_explains_the_wait() {
     assert_eq!(runtime.chosen_permission_mode(), Some("workspaceWrite"));
 
     // One that allows less is taken, for the next turn.
-    drop(app.handle_chat_ui(Action::PermissionMode(target, "readOnly".into())));
+    drop(app.handle_chat_ui(Action::PermissionMode(target, "readOnly".into(), true)));
     let runtime = chat_runtime(&app, card);
     assert!(!runtime.commands.is_idle());
     assert_eq!(runtime.permission_mode_from_next_turn(), Some("readOnly"));

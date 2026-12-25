@@ -472,7 +472,7 @@ impl Runtime {
                     .selected(current)
                     .on_press_maybe(
                         (enabled && self.permission_mode_refusal(mode).is_none())
-                            .then(|| action(Action::PermissionMode(target, mode.clone()))),
+                            .then(|| action(Action::PermissionMode(target, mode.clone(), true))),
                     )
                     .into()
             });

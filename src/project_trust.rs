@@ -911,6 +911,48 @@ pub fn codex_unanswered(recipe: &LaunchRecipe, place: &Place) -> Option<CodexTru
     })
 }
 
+/// The sandbox and approval policy a new Codex thread of `recipe` starts with
+/// where neither its launch nor a configuration chooses them, by their names
+/// in `thread/start`. One that something else chooses, or that can't be told,
+/// is left out. `system` is where the computer's administrator configures
+/// Codex.
+///
+/// It is what [`codex_trust`] and [`codex_unanswered`] send. In a project the
+/// person answered Codex about they send nothing, and Codex goes by the answer.
+pub fn codex_starts_in(
+    recipe: &LaunchRecipe,
+    system: &Path,
+) -> BTreeMap<&'static str, &'static str> {
+    let Some(place) = Place::alone(&recipe.working_directory, None) else {
+        return BTreeMap::new();
+    };
+    let (sandbox, approval) = match codex::answer(recipe, &place, system) {
+        codex::Answer::None => codex::UNKNOWN_FOLDER,
+        codex::Answer::Trusted => ("workspace-write", "on-request"),
+        codex::Answer::Untrusted => ("workspace-write", "untrusted"),
+        codex::Answer::Unclear => return BTreeMap::new(),
+    };
+    let Ok(mut own) = codex::Own::read(recipe, system) else {
+        return BTreeMap::new();
+    };
+    // Whether the project is trusted isn't known here, so what its own
+    // configuration chooses is left out too.
+    for directory in place.directories() {
+        let Ok(mut configuration) = codex::table(&directory.join(".codex/config.toml")) else {
+            return BTreeMap::new();
+        };
+        configuration.remove("profile");
+        own.configurations.push(configuration);
+    }
+    own.defaults_with(sandbox, approval)
+}
+
+/// The settings in one of Codex's files, none where there is no file. `None`
+/// when it can't be read.
+pub fn codex_file(path: &Path) -> Option<toml::Table> {
+    codex::table(path).ok()
+}
+
 /// The options that let Codex load a configuration with a policy it no longer
 /// takes from one, and still takes for a thread.
 pub const CODEX_ALWAYS_ASKS: [&str; 2] = ["-c", "approval_policy=\"on-request\""];
@@ -1605,6 +1647,20 @@ mod codex {
     /// Where the computer's administrator configures Codex.
     pub(super) const SYSTEM: &str = "/etc/codex";
 
+    /// The sandbox and approval policy Codex uses in a folder it knows
+    /// nothing of.
+    pub(super) const UNKNOWN_FOLDER: (&str, &str) = ("read-only", "on-request");
+
+    /// What Codex finds recorded of a project's trust when a chat starts.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(super) enum Answer {
+        None,
+        Trusted,
+        Untrusted,
+        /// Its files can't be read, or they say more than one thing.
+        Unclear,
+    }
+
     pub(super) fn home(recipe: &LaunchRecipe) -> Option<PathBuf> {
         directory_from(recipe, "CODEX_HOME")
             .or_else(|| Some(directory_from(recipe, "HOME")?.join(".codex")))
@@ -1675,7 +1731,7 @@ mod codex {
     pub(super) struct Own {
         /// The person's, and the computer's, whose last one is its
         /// administrator's.
-        configurations: Vec<toml::Table>,
+        pub(super) configurations: Vec<toml::Table>,
         requirements: toml::Table,
     }
 
@@ -1735,7 +1791,18 @@ mod codex {
         /// The modes Codex uses in a folder it knows nothing of, where no
         /// configuration chooses them.
         pub(super) fn defaults(&self) -> BTreeMap<&'static str, &'static str> {
-            [(&SANDBOX, "read-only"), (&APPROVAL, "on-request")]
+            let (sandbox, approval) = UNKNOWN_FOLDER;
+            self.defaults_with(sandbox, approval)
+        }
+
+        /// `sandbox` and `approval`, each where no configuration chooses
+        /// another and policy allows it.
+        pub(super) fn defaults_with(
+            &self,
+            sandbox: &'static str,
+            approval: &'static str,
+        ) -> BTreeMap<&'static str, &'static str> {
+            [(&SANDBOX, sandbox), (&APPROVAL, approval)]
                 .into_iter()
                 .filter(|(choice, mode)| {
                     !self.named(&[choice.key])
@@ -2231,6 +2298,47 @@ mod codex {
             return Ok(true);
         }
         says(recipe, place, directories, system, |_| true)
+    }
+
+    /// What the person or the administrator answered for the two directories
+    /// Codex looks an answer up by. Where they differ, which one counts is
+    /// left to Codex.
+    pub(super) fn answer(recipe: &LaunchRecipe, place: &Place, system: &Path) -> Answer {
+        let Some(home) = home(recipe) else {
+            return Answer::Unclear;
+        };
+        let consulted = [place.directory.as_path(), place.root.as_path()];
+        let names = place.spellings(&recipe.working_directory, &consulted);
+        let mut found = Answer::None;
+        for path in [home.join("config.toml")]
+            .into_iter()
+            .chain(computer(system))
+        {
+            let Ok(configuration) = table(&path) else {
+                return Answer::Unclear;
+            };
+            let Some(projects) = configuration
+                .get("projects")
+                .and_then(toml::Value::as_table)
+            else {
+                continue;
+            };
+            for level in names
+                .iter()
+                .filter_map(|name| projects.get(name)?.get("trust_level"))
+            {
+                let level = match level.as_str() {
+                    Some("trusted") => Answer::Trusted,
+                    Some("untrusted") => Answer::Untrusted,
+                    _ => return Answer::Unclear,
+                };
+                if found != Answer::None && found != level {
+                    return Answer::Unclear;
+                }
+                found = level;
+            }
+        }
+        found
     }
 
     /// Whether Codex's own record trusts `place`. One that can't be read may.

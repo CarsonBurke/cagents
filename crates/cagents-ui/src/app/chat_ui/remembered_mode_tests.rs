@@ -8,7 +8,11 @@ fn choose_mode(app: &mut Cagents, card: CardId, mode: &str) {
     let target = chat_runtime(app, card).target;
     drop(app.update(Message::ChatUi(Action::PermissionPicker(target, true))));
     assert!(chat_runtime(app, card).permission_picker);
-    drop(app.update(Message::ChatUi(Action::PermissionMode(target, mode.into()))));
+    drop(app.update(Message::ChatUi(Action::PermissionMode(
+        target,
+        mode.into(),
+        true,
+    ))));
 }
 
 /// Presses the `+` menu's plan row, which enters plan mode or leaves it.
@@ -149,6 +153,85 @@ fn a_mode_a_running_conversation_takes_starts_new_drafts() {
     );
 }
 
+/// Presses "Allow edits" beside `card`'s mode, which has to be there.
+fn allow_edits(app: &mut Cagents, card: CardId) {
+    let runtime = chat_runtime(app, card);
+    assert!(runtime.offers_edits());
+    let action = Action::PermissionMode(runtime.target, EDITING_MODE.into(), true);
+    drop(app.update(Message::ChatUi(action)));
+}
+
+/// "Allow edits" is a choice like the menu's: a draft takes it at once, and a
+/// running chat's counts once Codex takes it.
+#[test]
+fn allowing_edits_is_remembered_once_the_chat_takes_it() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let live = live_codex(&mut app, "refused-edits", "readOnly");
+    allow_edits(&mut app, live);
+    assert!(!chat_runtime(&app, live).offers_edits(), "it is on its way");
+    assert_eq!(app.settings.chat_permission_mode(Provider::Codex), None);
+    settle(&mut app, live, Err("not allowed by requirements".into()));
+    assert_eq!(app.settings.chat_permission_mode(Provider::Codex), None);
+    allow_edits(&mut app, live);
+    settle(&mut app, live, Ok(()));
+    assert_eq!(
+        app.settings.chat_permission_mode(Provider::Codex),
+        Some(EDITING_MODE)
+    );
+
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let draft = draft_chat_for_provider(&mut app, Provider::Codex);
+    choose_mode(&mut app, draft, "readOnly");
+    allow_edits(&mut app, draft);
+    assert_eq!(draft_mode(&app, draft), both(EDITING_MODE));
+    assert!(!chat_runtime(&app, draft).offers_edits());
+    assert_eq!(
+        app.settings.chat_permission_mode(Provider::Codex),
+        Some(EDITING_MODE)
+    );
+}
+
+/// A press that reaches a chat mid-turn sends nothing, then or later.
+#[test]
+fn allowing_edits_during_a_turn_changes_nothing() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let card = live_codex(&mut app, "busy-edits", "readOnly");
+    let target = chat_runtime(&app, card).target;
+    Arc::make_mut(&mut app.chat_runtime_mut(target).unwrap().snapshot).busy = true;
+    allow_edits(&mut app, card);
+    let runtime = chat_runtime(&app, card);
+    assert_eq!(
+        runtime.composer_note(),
+        runtime.permission_mode_refusal(EDITING_MODE).as_deref()
+    );
+    assert!(runtime.commands.is_idle());
+    assert_eq!(runtime.mode_to_remember, None);
+    assert_eq!(runtime.chosen_permission_mode(), Some("readOnly"));
+    assert_eq!(app.settings.chat_permission_mode(Provider::Codex), None);
+}
+
+/// Someone who made "Read only" the default isn't asked to leave it, and
+/// leaving it in one chat changes no default.
+#[test]
+fn allowing_edits_leaves_a_made_default_alone() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let card = live_codex(&mut app, "default-edits", "readOnly");
+    assert!(!app.read_only_is_default(chat_runtime(&app, card)));
+    app.settings
+        .set_chat_permission_mode(Provider::Codex, "readOnly");
+    assert!(
+        !app.read_only_is_default(chat_runtime(&app, card)),
+        "used last is no default"
+    );
+    set_defaults(&mut app, |_| {});
+    assert!(app.read_only_is_default(chat_runtime(&app, card)));
+
+    let defaults = app.new_chat_defaults();
+    allow_edits(&mut app, card);
+    settle(&mut app, card, Ok(()));
+    assert_eq!(app.new_chat_defaults(), defaults);
+}
+
 /// A Codex thread may run in an approval and sandbox pair that isn't one of
 /// the modes a draft starts in. Choosing it is not where new conversations
 /// start, so the mode chosen before stays.
@@ -208,6 +291,7 @@ fn plan_mode_and_leaving_it_are_not_remembered() {
     drop(app.update(Message::ChatUi(Action::PermissionMode(
         target,
         "readOnly".into(),
+        false,
     ))));
     settle(&mut app, live, Ok(()));
     assert_eq!(app.settings.chat_permission_mode(Provider::Codex), None);
@@ -1569,4 +1653,131 @@ fn permissions_to_choose_are_told_before_an_unlisted_model() {
     runtime.note_unlisted_model(unlisted());
     assert_eq!(runtime.composer_note(), Some("Work doesn't list early."));
     assert_eq!(runtime.noted_replacement(), None);
+}
+
+/// Two Codex homes don't have to trust the same projects. A draft that shows
+/// what its own home allows starts there, rather than coming back from the
+/// other on every Send.
+#[test]
+fn a_codex_draft_stays_where_its_permissions_hold() {
+    use super::tests::{assert_send_refusal, report_codex_quota};
+    use crate::account::{AccountHome, registry::Registry};
+
+    let provider = Provider::Codex;
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    let project = root.join("project");
+    std::fs::create_dir(&project).unwrap();
+    let trusted = format!(
+        "[projects.\"{}\"]\ntrust_level = \"trusted\"\n",
+        project.display()
+    );
+    let mut registry = Registry::default();
+    let mut linked = |label, config: &str| {
+        let path = root.join(label);
+        std::fs::create_dir(&path).unwrap();
+        std::fs::write(path.join("config.toml"), config).unwrap();
+        let key = registry
+            .link(provider, uuid::Uuid::new_v4(), path.clone(), None, None, 1)
+            .unwrap();
+        Account {
+            provider,
+            home: AccountHome::Linked { key, path },
+        }
+    };
+    let shown = linked("shown", &trusted);
+    let other = linked("other", "");
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let (writer, _) = crate::session::SessionRuntime::open(
+        root.join("state.sqlite3"),
+        crate::model::BootId::new("codex-permissions-elsewhere"),
+    )
+    .unwrap();
+    app.session = Some(writer);
+    app.account_ui.set_registry(registry);
+    let card = draft_chat_for_provider(&mut app, provider);
+    let target = chat_runtime(&app, card).target;
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    let recipe = &mut runtime.session.launch.recipe;
+    recipe.working_directory.clone_from(&project);
+    recipe
+        .environment
+        .insert(account::routing::AUTOMATIC_MARKER.into(), "1".into());
+    bind_chat_account(recipe, &shown).unwrap();
+    let mode = chat::draft_permission::draft(recipe, provider);
+    assert_eq!(mode.as_deref(), Some("workspaceWrite"));
+    runtime
+        .draft_permission
+        .select(provider, &runtime.session.launch.recipe, mode.clone());
+    Arc::make_mut(&mut runtime.snapshot).permission_mode = mode;
+    let prompt = "Edit where this project is trusted";
+    runtime.replace_draft(text_editor::Content::with_text(prompt));
+    let session = runtime.session.clone();
+    app.replace_chat_conversation(card, session);
+    assert!(app.draft_routes_through_daemon(target));
+
+    let elsewhere = |app: &Cagents| app.permissions_elsewhere(chat_runtime(app, card));
+    assert!(!elsewhere(&app).unwrap().kept_on(&other.id()));
+    assert!(elsewhere(&app).unwrap().kept_on(&shown.id()));
+    let configure_other =
+        |config: &str| std::fs::write(root.join("other").join("config.toml"), config).unwrap();
+    configure_other(&trusted);
+    assert!(elsewhere(&app).unwrap().kept_on(&other.id()));
+    let set_mode = |app: &mut Cagents, mode: &str| {
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        Arc::make_mut(&mut runtime.snapshot).permission_mode = Some(mode.into());
+    };
+    // Naming read-only narrows what allows changes without weakening its
+    // approval policy, and won't stand in for permissions nobody can tell.
+    let untrusted = format!(
+        "[projects.\"{}\"]\ntrust_level = \"untrusted\"\n",
+        project.display()
+    );
+    set_mode(&mut app, "readOnly");
+    for (config, kept) in [
+        ("", true),
+        (trusted.as_str(), true),
+        (untrusted.as_str(), false),
+        (
+            "approval_policy = \"untrusted\"\nsandbox_mode = \"read-only\"\n",
+            false,
+        ),
+        ("default_permissions = \":read-only\"\n", false),
+    ] {
+        configure_other(config);
+        assert_eq!(
+            elsewhere(&app).unwrap().kept_on(&other.id()),
+            kept,
+            "{config}"
+        );
+    }
+    set_mode(&mut app, "never/read-only");
+    configure_other(&trusted);
+    assert!(!elsewhere(&app).unwrap().kept_on(&other.id()));
+    set_mode(&mut app, "workspaceWrite");
+
+    let send = |app: &mut Cagents| {
+        drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Send)));
+        let receipt = Arc::clone(&app.chat_ui.capacity_routes[&target].receipt);
+        drop(app.handle_chat_ui(Action::CapacityRouted(
+            target,
+            receipt,
+            CapacityRouteOutcome::OtherPermissions,
+        )));
+    };
+    // The account shown is out, so nothing starts and the message stays.
+    report_codex_quota(&mut app, &shown.id(), false);
+    assert_send_refusal(target, SendRefusal::PermissionModeChanged, prompt, || {
+        send(&mut app);
+    });
+    assert!(!app.chat_ui.draft_checkpoints.contains_key(&card));
+
+    report_codex_quota(&mut app, &shown.id(), true);
+    send(&mut app);
+    let checkpoint = &app.chat_ui.draft_checkpoints[&card];
+    assert_eq!(
+        app.chat_account(provider, &checkpoint.candidate.launch.recipe),
+        Some(shown.id())
+    );
+    assert!(!checkpoint.automatic_account);
 }

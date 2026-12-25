@@ -4645,9 +4645,14 @@ impl Runtime {
             })
         } else {
             widget::row::with_children(
-                [controls.model, permissions_control, spend]
-                    .into_iter()
-                    .flatten(),
+                [
+                    controls.model,
+                    permissions_control,
+                    controls.allow_edits,
+                    spend,
+                ]
+                .into_iter()
+                .flatten(),
             )
             .spacing(step::GAP_XS)
             .align_y(Alignment::Center)

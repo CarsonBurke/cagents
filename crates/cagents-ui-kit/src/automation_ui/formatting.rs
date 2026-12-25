@@ -182,6 +182,10 @@ pub(super) fn while_asking(stewards: bool, merges: bool) -> &'static str {
 /// What an agent of `provider` started with permission `mode` may do.
 pub fn permission_allows(provider: Provider, mode: Option<&str>) -> String {
     match mode {
+        // Codex reads only until something chooses more.
+        None if provider == Provider::Codex => {
+            "Reads files without changing them, unless Codex's own settings allow more".to_owned()
+        }
         None => format!("What {}'s own settings allow", provider.label()),
         Some(mode) => permission_mode::spec_description(provider, mode).to_owned(),
     }
