@@ -897,6 +897,10 @@ impl<'a, E: ProcessExecutor> Stashes<'a, E> {
         // still whole.
         let differing_here = |only: &[&str]| {
             let mut arguments = vec![
+                // Reads turn this off, and Git then names every file that was
+                // written again, also with what it had.
+                "-c",
+                "diff.autoRefreshIndex=true",
                 "diff",
                 "--no-ext-diff",
                 "--no-textconv",

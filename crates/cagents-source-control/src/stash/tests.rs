@@ -80,8 +80,13 @@ impl Fixture {
     }
 }
 
+/// Prints what happened instead, for the assertion that fails on it.
 fn applied(outcome: &MutationOutcome) -> bool {
-    matches!(outcome, MutationOutcome::Applied { .. })
+    let applied = matches!(outcome, MutationOutcome::Applied { .. });
+    if !applied {
+        eprintln!("not applied: {outcome:?}");
+    }
+    applied
 }
 
 fn refused(outcome: MutationOutcome) -> String {
@@ -488,6 +493,23 @@ fn a_submodule_where_the_stash_has_a_file_is_never_lost() {
         assert!(aside.join(".git").is_dir());
         assert!(fixture.list().is_empty());
     }
+}
+
+#[test]
+fn a_file_written_again_with_the_same_text_is_no_change() {
+    let fixture = Fixture::new();
+    fixture.write("tracked", "two\n");
+    assert!(applied(&fixture.push("file")));
+
+    let tracked = fs::File::options()
+        .write(true)
+        .open(fixture.work.join("tracked"))
+        .unwrap();
+    tracked.set_modified(std::time::UNIX_EPOCH).unwrap();
+    let stash = fixture.list().remove(0);
+    assert!(applied(&fixture.restore(&stash)));
+    assert_eq!(fixture.read("tracked").as_deref(), Some("two\n"));
+    assert!(fixture.list().is_empty());
 }
 
 #[test]
