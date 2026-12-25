@@ -205,10 +205,15 @@ struct Receipt {
     paired_holder: Option<crate::terminal::holder::Record>,
     launch_account_scope: Result<crate::account::scope::LaunchAccountScope, String>,
     confirmed_session: Option<String>,
+    #[serde(deserialize_with = "super::reading::told")]
     snapshot: Snapshot,
     /// Absent where the snapshot holds the newest messages itself, where both
     /// would not fit, and from an older helper.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "super::reading::newest"
+    )]
     newest: Option<Newest>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     claude_settings: Option<crate::chat::protocol::claude::ResumeSettings>,
