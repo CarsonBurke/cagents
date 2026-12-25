@@ -2679,11 +2679,31 @@ impl Registry {
             .map_err(|error| error.to_string())?;
         let run: Run = decode(&stored)?;
         let agent = read_agent(&tx, accepted.agent.id)?;
-        if run != accepted.run
-            || run.revision != accepted.run.revision
-            || !same_dispatch_agent(&agent, &accepted.agent)
-            || !is_live_agent(&tx, agent.id)?
-        {
+        let run_changed = run != accepted.run || run.revision != accepted.run.revision;
+        let agent_changed = !same_dispatch_agent(&agent, &accepted.agent);
+        let live = if run_changed || agent_changed {
+            None
+        } else {
+            Some(is_live_agent(&tx, agent.id)?)
+        };
+        if run_changed || agent_changed || live == Some(false) {
+            let agent_diffs = if agent_changed {
+                dispatch_agent_differences(&agent, &accepted.agent)
+            } else {
+                Vec::new()
+            };
+            tracing::warn!(
+                agent = %accepted.agent.id,
+                run = %accepted.run.id,
+                ?live,
+                run_changed,
+                run_state = ?run.state,
+                accepted_run_state = ?accepted.run.state,
+                run_revision = run.revision,
+                accepted_run_revision = accepted.run.revision,
+                agent_diffs = ?agent_diffs,
+                "accepted agent run changed before staged dispatch claim"
+            );
             return Err(
                 "The accepted agent run changed before dispatch; nothing was submitted".into(),
             );
@@ -3462,13 +3482,33 @@ impl Registry {
             .map_err(|error| error.to_string())
     }
 
-    pub(crate) fn validate_agent_dispatch(&self, accepted: &Accepted) -> Result<(), String> {
+    pub(crate) fn validate_agent_dispatch(&self, accepted: &Accepted) -> Result<Agent, String> {
         let agent = self.agent(accepted.agent.id)?;
         let run = self.agent_run(accepted.run.id)?;
-        if agent.closed || run != accepted.run || !same_dispatch_agent(&agent, &accepted.agent) {
+        let run_changed = run != accepted.run;
+        let agent_changed = !same_dispatch_agent(&agent, &accepted.agent);
+        if agent.closed || run_changed || agent_changed {
+            let agent_diffs = if agent_changed {
+                dispatch_agent_differences(&agent, &accepted.agent)
+            } else {
+                Vec::new()
+            };
+            tracing::warn!(
+                agent = %accepted.agent.id,
+                run = %accepted.run.id,
+                closed = agent.closed,
+                run_changed,
+                run_state = ?run.state,
+                accepted_run_state = ?accepted.run.state,
+                run_revision = run.revision,
+                accepted_run_revision = accepted.run.revision,
+                agent_diffs = ?agent_diffs,
+                "accepted execution changed before provider dispatch"
+            );
             return Err("The accepted execution changed before provider dispatch".into());
         }
-        require_placement(&self.db, &agent.placement, &agent.spec.target.repository)
+        require_placement(&self.db, &agent.placement, &agent.spec.target.repository)?;
+        Ok(agent)
     }
 
     pub(crate) fn agent_request(&self, run: RunId) -> Result<Submit, String> {
@@ -6406,12 +6446,122 @@ fn apply_run_update(
     Ok(run)
 }
 
-/// Moving a pane changes presentation membership, not execution authority.
-/// Compare every other field, including the exact session, launch and owner.
+/// Whether `current` is `accepted` with only its provider-confirmed first
+/// conversation identity (and for Codex, durable continuity) learned on the
+/// exact same process.
+fn learned_confirmed_session_identity(
+    current: Option<&HostedSession>,
+    accepted: Option<&HostedSession>,
+) -> bool {
+    matches!(
+        (current, accepted),
+        (
+            Some(HostedSession::Chat(current)),
+            Some(HostedSession::Chat(accepted))
+        ) if accepted.launch.session_id.is_none() && confirmed_identity_update(accepted, current)
+    )
+}
+
+/// Moving a pane changes presentation membership, not execution authority, and
+/// a running chat may learn its provider-confirmed first conversation identity
+/// after a run is accepted. Compare every other field, including the exact
+/// process, launch and owner.
 pub(super) fn same_dispatch_agent(current: &Agent, accepted: &Agent) -> bool {
     let mut expected = accepted.clone();
     expected.placement = current.placement.clone();
+    if learned_confirmed_session_identity(current.session.as_ref(), accepted.session.as_ref()) {
+        expected.session = current.session.clone();
+    }
     current == &expected
+}
+
+/// Names the fields of `current` that differ from `accepted` when
+/// [`same_dispatch_agent`] rejects a dispatch.
+fn dispatch_agent_differences(current: &Agent, accepted: &Agent) -> Vec<&'static str> {
+    let Agent {
+        name,
+        id,
+        origin,
+        spec,
+        placement: _,
+        session,
+        console,
+        created_ms,
+        closed,
+    } = current;
+    let mut diffs = Vec::new();
+    if name != &accepted.name {
+        diffs.push("name");
+    }
+    if id != &accepted.id {
+        diffs.push("id");
+    }
+    if origin != &accepted.origin {
+        diffs.push("origin");
+    }
+    if spec != &accepted.spec {
+        diffs.push("spec");
+    }
+    if session != &accepted.session
+        && !learned_confirmed_session_identity(session.as_ref(), accepted.session.as_ref())
+    {
+        match (session, &accepted.session) {
+            (Some(HostedSession::Chat(cur)), Some(HostedSession::Chat(acc))) => {
+                let crate::chat::Session {
+                    id: cur_id,
+                    launch:
+                        crate::chat::Launch {
+                            provider: cur_provider,
+                            recipe: cur_recipe,
+                            session_id: cur_session_id,
+                            draft_model: cur_draft_model,
+                        },
+                    proof: cur_proof,
+                    terminal: cur_terminal,
+                    owned_codex_listener: cur_listener,
+                    native_continuity: cur_continuity,
+                } = cur;
+                if cur_id != &acc.id {
+                    diffs.push("session.id");
+                }
+                if cur_proof != &acc.proof {
+                    diffs.push("session.proof");
+                }
+                if cur_provider != &acc.launch.provider {
+                    diffs.push("session.launch.provider");
+                }
+                if cur_recipe != &acc.launch.recipe {
+                    diffs.push("session.launch.recipe");
+                }
+                if cur_session_id != &acc.launch.session_id {
+                    diffs.push("session.launch.session_id");
+                }
+                if cur_draft_model != &acc.launch.draft_model {
+                    diffs.push("session.launch.draft_model");
+                }
+                if cur_terminal != &acc.terminal {
+                    diffs.push("session.terminal");
+                }
+                if cur_listener != &acc.owned_codex_listener {
+                    diffs.push("session.owned_codex_listener");
+                }
+                if cur_continuity != &acc.native_continuity {
+                    diffs.push("session.native_continuity");
+                }
+            }
+            _ => diffs.push("session"),
+        }
+    }
+    if console != &accepted.console {
+        diffs.push("console");
+    }
+    if created_ms != &accepted.created_ms {
+        diffs.push("created_ms");
+    }
+    if closed != &accepted.closed {
+        diffs.push("closed");
+    }
+    diffs
 }
 
 fn state_key(state: State) -> &'static str {

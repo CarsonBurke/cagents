@@ -10492,3 +10492,288 @@ fn adopt_and_register_native_actor_commits_atomically_and_rolls_back_on_ownershi
         .unwrap();
     assert_eq!(seq_after_commit, seq_before + 1);
 }
+
+#[test]
+fn same_dispatch_agent_accepts_confirmed_identity_learning_and_rejects_mutations() {
+    let agent_with = |session: Option<HostedSession>| {
+        let mut agent = Agent::fixture_placed_in(ChannelId::new());
+        agent.session = session;
+        agent
+    };
+
+    // ACP providers (ReconnectOnly and retained actor): first identity learning is allowed.
+    for provider in [Provider::Antigravity, Provider::Muse] {
+        for continuity in [
+            crate::chat::NativeContinuity::ReconnectOnly,
+            crate::chat::NativeContinuity::RetainedClaudeActor {
+                protocol: crate::chat::NativeContinuity::RETAINED_ACTOR_PROTOCOL,
+            },
+        ] {
+            let HostedSession::Chat(mut unnamed) = source() else {
+                unreachable!()
+            };
+            unnamed.launch.provider = provider;
+            unnamed.launch.recipe.program = provider.executable().into();
+            unnamed.launch.session_id = None;
+            unnamed.native_continuity = continuity;
+
+            let mut named = unnamed.clone();
+            named.launch.session_id = Some("acp-session-1".into());
+
+            let accepted = agent_with(Some(HostedSession::Chat(unnamed)));
+            let mut current = accepted.clone();
+            current.session = Some(HostedSession::Chat(named.clone()));
+            assert!(same_dispatch_agent(&current, &accepted));
+            assert!(dispatch_agent_differences(&current, &accepted).is_empty());
+
+            // Moving placement simultaneously with identity learning is still allowed.
+            let mut moved = current.clone();
+            moved.placement = Placement::Channel(ChannelId::new());
+            assert!(same_dispatch_agent(&moved, &accepted));
+            assert!(dispatch_agent_differences(&moved, &accepted).is_empty());
+
+            // Already-bound conversation changing to another ID is rejected.
+            let mut other = named.clone();
+            other.launch.session_id = Some("acp-session-2".into());
+            let mut rebound = current.clone();
+            rebound.session = Some(HostedSession::Chat(other));
+            assert!(!same_dispatch_agent(&rebound, &current));
+            assert_eq!(
+                dispatch_agent_differences(&rebound, &current),
+                vec!["session.launch.session_id"]
+            );
+
+            // Clearing an already-bound conversation ID is rejected.
+            assert!(!same_dispatch_agent(&accepted, &current));
+            assert_eq!(
+                dispatch_agent_differences(&accepted, &current),
+                vec!["session.launch.session_id"]
+            );
+
+            // Promoting an ACP session to Codex Durable continuity is rejected.
+            let mut durable_acp = named.clone();
+            durable_acp.native_continuity = crate::chat::NativeContinuity::Durable {
+                provider_version: "0.157.1".into(),
+            };
+            let mut bad_continuity = current.clone();
+            bad_continuity.session = Some(HostedSession::Chat(durable_acp));
+            assert!(!same_dispatch_agent(&bad_continuity, &accepted));
+            assert!(
+                dispatch_agent_differences(&bad_continuity, &accepted)
+                    .contains(&"session.native_continuity")
+            );
+        }
+    }
+
+    // Codex on its own listener: learning first UUID and optional Durable promotion.
+    let codex_unnamed = owned_codex();
+    let codex_accepted = agent_with(Some(HostedSession::Chat(codex_unnamed.clone())));
+    let mut codex_named = with_thread(&codex_unnamed, &Uuid::new_v4().to_string());
+    let mut codex_current = codex_accepted.clone();
+    codex_current.session = Some(HostedSession::Chat(codex_named.clone()));
+    assert!(same_dispatch_agent(&codex_current, &codex_accepted));
+    assert!(dispatch_agent_differences(&codex_current, &codex_accepted).is_empty());
+
+    codex_named.native_continuity = crate::chat::NativeContinuity::Durable {
+        provider_version: "0.157.1".into(),
+    };
+    codex_current.session = Some(HostedSession::Chat(codex_named.clone()));
+    assert!(same_dispatch_agent(&codex_current, &codex_accepted));
+    assert!(dispatch_agent_differences(&codex_current, &codex_accepted).is_empty());
+
+    // Codex without an owned listener cannot learn an identity.
+    let mut shared_codex = codex_unnamed.clone();
+    shared_codex.owned_codex_listener = None;
+    let mut shared_named = shared_codex.clone();
+    shared_named.launch.session_id = Some(Uuid::new_v4().to_string());
+    let shared_accepted = agent_with(Some(HostedSession::Chat(shared_codex)));
+    let mut shared_current = shared_accepted.clone();
+    shared_current.session = Some(HostedSession::Chat(shared_named));
+    assert!(!same_dispatch_agent(&shared_current, &shared_accepted));
+
+    // Claude / Omp retained actors: first UUID learning is allowed, changing an existing UUID is rejected.
+    for provider in [Provider::Claude, Provider::Omp] {
+        let HostedSession::Chat(mut unnamed) = source() else {
+            unreachable!()
+        };
+        unnamed.launch.provider = provider;
+        unnamed.launch.recipe.program = provider.executable().into();
+        unnamed.launch.session_id = None;
+        unnamed.native_continuity = crate::chat::NativeContinuity::RetainedClaudeActor {
+            protocol: crate::chat::NativeContinuity::RETAINED_ACTOR_PROTOCOL,
+        };
+        let mut first_named = unnamed.clone();
+        first_named.launch.session_id = Some(Uuid::new_v4().to_string());
+        let mut second_named = unnamed.clone();
+        second_named.launch.session_id = Some(Uuid::new_v4().to_string());
+
+        let accepted = agent_with(Some(HostedSession::Chat(unnamed)));
+        let mut current = accepted.clone();
+        current.session = Some(HostedSession::Chat(first_named));
+        assert!(same_dispatch_agent(&current, &accepted));
+
+        let mut switched = current.clone();
+        switched.session = Some(HostedSession::Chat(second_named));
+        assert!(!same_dispatch_agent(&switched, &current));
+        assert_eq!(
+            dispatch_agent_differences(&switched, &current),
+            vec!["session.launch.session_id"]
+        );
+    }
+
+    // Plain (non-retained) Claude cannot learn an identity.
+    let HostedSession::Chat(mut plain_claude) = source() else {
+        unreachable!()
+    };
+    plain_claude.launch.session_id = None;
+    let mut plain_named = plain_claude.clone();
+    plain_named.launch.session_id = Some(Uuid::new_v4().to_string());
+    let plain_accepted = agent_with(Some(HostedSession::Chat(plain_claude)));
+    let mut plain_current = plain_accepted.clone();
+    plain_current.session = Some(HostedSession::Chat(plain_named));
+    assert!(!same_dispatch_agent(&plain_current, &plain_accepted));
+
+    // Process, provider, recipe, ownership, spec, and unbound->bound changes must all fail.
+    let HostedSession::Chat(mut base_session) = source() else {
+        unreachable!()
+    };
+    base_session.launch.provider = Provider::Antigravity;
+    base_session.launch.recipe.program = Provider::Antigravity.executable().into();
+    base_session.launch.session_id = None;
+    let base = agent_with(Some(HostedSession::Chat(base_session.clone())));
+
+    let mut diff_terminal = base.clone();
+    let mut next = base_session.clone();
+    next.id = TerminalId::new();
+    next.launch.session_id = Some("acp-session-1".into());
+    diff_terminal.session = Some(HostedSession::Chat(next));
+    assert!(!same_dispatch_agent(&diff_terminal, &base));
+    assert!(dispatch_agent_differences(&diff_terminal, &base).contains(&"session.id"));
+
+    let mut diff_proof = base.clone();
+    let mut next = base_session.clone();
+    next.proof = Some(HostSessionProof {
+        host_incarnation: HostIncarnation::new("other"),
+        ..base_session.proof.clone().unwrap()
+    });
+    next.launch.session_id = Some("acp-session-1".into());
+    diff_proof.session = Some(HostedSession::Chat(next));
+    assert!(!same_dispatch_agent(&diff_proof, &base));
+    assert!(dispatch_agent_differences(&diff_proof, &base).contains(&"session.proof"));
+
+    let mut diff_provider = base.clone();
+    let mut next = base_session.clone();
+    next.launch.provider = Provider::Muse;
+    next.launch.session_id = Some("acp-session-1".into());
+    diff_provider.session = Some(HostedSession::Chat(next));
+    assert!(!same_dispatch_agent(&diff_provider, &base));
+    assert!(dispatch_agent_differences(&diff_provider, &base).contains(&"session.launch.provider"));
+
+    let mut diff_cwd = base.clone();
+    let mut next = base_session.clone();
+    next.launch.recipe.working_directory = "/elsewhere".into();
+    next.launch.session_id = Some("acp-session-1".into());
+    diff_cwd.session = Some(HostedSession::Chat(next));
+    assert!(!same_dispatch_agent(&diff_cwd, &base));
+    assert!(dispatch_agent_differences(&diff_cwd, &base).contains(&"session.launch.recipe"));
+
+    let mut diff_origin = base.clone();
+    diff_origin.origin = Origin::Automation { id: Uuid::new_v4() };
+    assert!(!same_dispatch_agent(&diff_origin, &base));
+    assert_eq!(
+        dispatch_agent_differences(&diff_origin, &base),
+        vec!["origin"]
+    );
+
+    let mut diff_spec = base.clone();
+    diff_spec.spec.target.directory = "/elsewhere".into();
+    assert!(!same_dispatch_agent(&diff_spec, &base));
+    assert_eq!(dispatch_agent_differences(&diff_spec, &base), vec!["spec"]);
+
+    let mut unbound = base.clone();
+    unbound.session = None;
+    assert!(!same_dispatch_agent(&base, &unbound));
+    assert_eq!(dispatch_agent_differences(&base, &unbound), vec!["session"]);
+}
+
+#[test]
+fn validate_and_claim_dispatch_accept_confirmed_identity_learning_and_return_current_agent() {
+    let (mut registry, _directory, mut request) = fixture();
+    let Destination::New(spec) = &mut request.destination else {
+        unreachable!()
+    };
+    spec.provider = Provider::Antigravity;
+    let first = registry.submit_agent(&Origin::User, &request, 1).unwrap();
+
+    let HostedSession::Chat(mut unnamed) = source() else {
+        unreachable!()
+    };
+    unnamed.launch.provider = Provider::Antigravity;
+    unnamed.launch.recipe.program = Provider::Antigravity.executable().into();
+    unnamed.launch.session_id = None;
+    let proof = unnamed.proof.clone().unwrap();
+
+    registry
+        .bind_agent(first.agent.id, None, HostedSession::Chat(unnamed.clone()))
+        .unwrap();
+    registry
+        .report_agent_run(
+            first.run.id,
+            first.run.revision,
+            Update::Finished {
+                state: State::Failed,
+                result: Default::default(),
+            },
+            2,
+        )
+        .unwrap();
+
+    let follow_up = registry
+        .submit_agent(
+            &Origin::User,
+            &Submit {
+                name: None,
+                destination: Destination::Existing(first.agent.id),
+                prompt: "Retry first prompt".into(),
+                idempotency_key: "identity-learning-followup".into(),
+            },
+            3,
+        )
+        .unwrap();
+    assert_eq!(
+        follow_up.agent.session,
+        Some(HostedSession::Chat(unnamed.clone()))
+    );
+
+    let mut named = unnamed.clone();
+    named.launch.session_id = Some("acp-confirmed-1".into());
+    assert!(
+        registry
+            .adopt_authenticated_agent_session(
+                &[HostedSession::Chat(unnamed)],
+                &HostedSession::Chat(named.clone()),
+            )
+            .unwrap()
+    );
+
+    let current = registry.validate_agent_dispatch(&follow_up).unwrap();
+    assert_eq!(current.session, Some(HostedSession::Chat(named.clone())));
+
+    let mut wrong_id = follow_up.clone();
+    let mut other = named;
+    other.launch.session_id = Some("acp-confirmed-2".into());
+    wrong_id.agent.session = Some(HostedSession::Chat(other));
+    assert!(registry.validate_agent_dispatch(&wrong_id).is_err());
+    assert!(
+        registry
+            .claim_agent_dispatch_staged(&wrong_id, &proof, 4)
+            .is_err()
+    );
+
+    assert!(
+        registry
+            .claim_agent_dispatch_staged(&follow_up, &proof, 5)
+            .unwrap()
+            .is_some()
+    );
+}

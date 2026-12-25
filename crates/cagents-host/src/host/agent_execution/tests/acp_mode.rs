@@ -2472,3 +2472,113 @@ fn an_owner_changes_its_agent_s_model_and_effort_between_runs() {
     assert_eq!(taken_over.message, super::super::settings::TAKEN_OVER);
     crate::host::finish_chat_shutdown(&host).unwrap();
 }
+
+#[test]
+fn dispatch_accepts_confirmed_identity_learned_between_accept_and_send() {
+    if isolated(
+        "host::agent_execution::tests::acp_mode::dispatch_accepts_confirmed_identity_learned_between_accept_and_send",
+    )
+    .is_some()
+    {
+        return;
+    }
+    let (host, mut request, path) = fixture();
+    let root = path.parent().unwrap();
+    install_fixture_scripts(root);
+    let provider = install_fixture_provider(root, "agy", "agy");
+    std::fs::create_dir_all(root.join("home/.gemini")).unwrap();
+    let Destination::New(spec) = &mut request.destination else {
+        unreachable!()
+    };
+    spec.provider = Provider::Antigravity;
+    spec.permission_mode = Some("plan".into());
+    let person = Authority::default();
+    let initial = submit(&host, &person, request).unwrap();
+    let first = settled(&host, initial.run.id);
+    assert_eq!(first.state, State::Succeeded, "{first:?}");
+    let store = registry(&host).unwrap();
+    let named = {
+        let agent = store.lock().unwrap().agent(initial.agent.id).unwrap();
+        let Some(HostedSession::Chat(session)) = agent.session else {
+            panic!("expected the Antigravity chat session");
+        };
+        session
+    };
+    assert!(
+        named.launch.session_id.is_some(),
+        "first turn should persist the confirmed ACP conversation ID"
+    );
+    let handle = host.lock().unwrap().chats[&named.id].handle();
+    eventually(|| handle.is_idle(), "first turn stayed busy");
+
+    let follow_up = {
+        let mut store = store.lock().unwrap();
+        store
+            .submit_agent(
+                &Origin::User,
+                &Submit {
+                    name: None,
+                    destination: Destination::Existing(initial.agent.id),
+                    prompt: "Prompt accepted before identity commit".into(),
+                    idempotency_key: "confirmed-identity-dispatch-race".into(),
+                },
+                now(),
+            )
+            .unwrap()
+    };
+    let mut unnamed = named.clone();
+    unnamed.launch.session_id = None;
+    let mut accepted_before_identity = follow_up.clone();
+    accepted_before_identity.agent.session = Some(HostedSession::Chat(unnamed));
+
+    // A mismatch against a different already-bound conversation must still fail.
+    let mut different_conversation = follow_up.clone();
+    let mut other = named.clone();
+    other.launch.session_id = Some("different-acp-conversation".into());
+    different_conversation.agent.session = Some(HostedSession::Chat(other));
+    assert!(
+        store
+            .lock()
+            .unwrap()
+            .validate_agent_dispatch(&different_conversation)
+            .is_err()
+    );
+
+    // Validation accepts the learned identity and returns the current agent.
+    let validated = store
+        .lock()
+        .unwrap()
+        .validate_agent_dispatch(&accepted_before_identity)
+        .unwrap();
+    assert_eq!(validated.session, Some(HostedSession::Chat(named.clone())));
+
+    // Keep the presentation stream unnamed (as retained helpers do) while the
+    // agent row holds the confirmed identity, then claim and dispatch.
+    host.lock()
+        .unwrap()
+        .chats
+        .get_mut(&named.id)
+        .unwrap()
+        .set_launch_session_id(None);
+    let claim = store
+        .lock()
+        .unwrap()
+        .claim_agent_dispatch_staged(&accepted_before_identity, host.proof(), now())
+        .unwrap()
+        .expect("staged claim should accept confirmed identity learning");
+    let mut active_claim = Some(claim);
+    super::super::dispatch_with_claim(&host, &accepted_before_identity, None, &mut active_claim)
+        .unwrap();
+    let second = settled(&host, follow_up.run.id);
+    assert_eq!(second.state, State::Succeeded, "{second:?}");
+    let prompts: Vec<Value> = frames(&provider)
+        .into_iter()
+        .filter(|frame| frame["method"] == "session/prompt")
+        .collect();
+    assert_eq!(prompts.len(), 2, "{prompts:?}");
+    assert_eq!(
+        prompts[1]["params"]["prompt"][0]["text"],
+        "Prompt accepted before identity commit"
+    );
+    crate::host::finish_chat_shutdown(&host).unwrap();
+}

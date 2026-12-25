@@ -2564,6 +2564,13 @@ fn dispatch(
     dispatch_with_claim(host, accepted, directory, &mut staged_claim)
 }
 
+fn apply_confirmed_identity(session: &mut chat::Session, current: &chat::Session) {
+    if session.launch.session_id.is_none() && chat::is_confirmed_identity_update(session, current) {
+        session.launch.session_id = current.launch.session_id.clone();
+        session.native_continuity = current.native_continuity.clone();
+    }
+}
+
 fn dispatch_with_claim(
     host: &SharedHost,
     accepted: &Accepted,
@@ -2577,11 +2584,17 @@ fn dispatch_with_claim(
     let gate = agent_gate(host, accepted.agent.id);
     let mut dispatch = gate.lock().unwrap_or_else(|p| p.into_inner());
     let registry = registry(host).map_err(before)?;
-    registry
+    let current = registry
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .validate_agent_dispatch(accepted)
         .map_err(before)?;
+    let current = Accepted {
+        agent: current,
+        run: accepted.run.clone(),
+        created: accepted.created,
+    };
+    let accepted = &current;
     let resumes = registry
         .lock()
         .unwrap_or_else(|p| p.into_inner())
@@ -2628,7 +2641,9 @@ fn dispatch_with_claim(
             store.agent_request_attachments(run).map_err(before)?,
         )
     };
-    let (session, handle) = if let Some(HostedSession::Chat(session)) = &accepted.agent.session {
+    let (mut session, handle) = if let Some(HostedSession::Chat(current_session)) =
+        &accepted.agent.session
+    {
         let ended = registry
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -2642,13 +2657,19 @@ fn dispatch_with_claim(
             })
         } else {
             host.chat_presentation()
-                .running_chat_for_process(session)
+                .running_chat_for_process(current_session)
                 // Its helper is gone, so it could take nothing.
                 .filter(|(_, handle)| !handle.lost_helper())
                 .ok_or("The exact hosted conversation is unavailable; its prompt was not resent")
         };
         match running {
-            Ok(running) => running,
+            Ok((mut running_session, handle)) => {
+                // The presentation stream can keep the unnamed launch alias
+                // after the agent row learned its confirmed identity; carry
+                // the current session forward for downstream dispatch work.
+                apply_confirmed_identity(&mut running_session, current_session);
+                (running_session, handle)
+            }
             // A provider can end as soon as it is opened again.
             Err(error)
                 if waits_to_reopen(
@@ -3008,9 +3029,10 @@ fn dispatch_with_claim(
     save_identity();
     let automatic_dispatch_permitted =
         automatic_dispatch_is_authorized(host, &registry, accepted).map_err(before)?;
-    {
+    let current_agent = {
         let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
-        if registry.agent(accepted.agent.id).map_err(before)?.closed
+        let current_agent = registry.agent(accepted.agent.id).map_err(before)?;
+        if current_agent.closed
             || registry.agent_run(accepted.run.id).map_err(before)? != accepted.run
             || !automatic_dispatch_permitted
         {
@@ -3018,6 +3040,10 @@ fn dispatch_with_claim(
                 "Execution ownership changed while the provider initialized".into(),
             ));
         }
+        current_agent
+    };
+    if let Some(HostedSession::Chat(learned)) = &current_agent.session {
+        apply_confirmed_identity(&mut session, learned);
     }
     if resumes {
         // No turn is under way, so the one it was cut off in is over, and
