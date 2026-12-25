@@ -390,6 +390,16 @@ pub enum Request {
     },
 }
 
+impl Request {
+    /// Whether asking twice does no more than asking once.
+    pub fn only_reads(&self) -> bool {
+        matches!(
+            self,
+            Self::List { .. } | Self::Show { .. } | Self::Timeline { .. } | Self::ByChannel { .. }
+        )
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Response {
     Candidate(Box<Candidate>),

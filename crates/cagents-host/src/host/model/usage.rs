@@ -1,6 +1,8 @@
 //! The conversations cagents ran, for the counts of what they used.
+#[cfg(test)]
 use super::Registry;
 use crate::agent::Provider;
+use rusqlite::Connection;
 
 /// A provider's conversation that a chat, open or closed, ran.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -12,46 +14,50 @@ pub(in crate::host) struct Ran {
     pub created_ms: Option<i64>,
 }
 
+pub(super) fn conversations_ran(db: &Connection) -> Result<Vec<Ran>, String> {
+    let mut statement = db
+        .prepare_cached(
+            "SELECT '\"' || p.provider || '\"', p.provider_session,
+                    coalesce(p.user_title, p.agent_title, p.title), NULL
+             FROM panes p
+             WHERE p.kind = 'chat' AND p.provider IS NOT NULL
+                 AND p.provider_session IS NOT NULL
+             UNION ALL
+             SELECT record -> '$.session.Chat.launch.provider',
+                    record ->> '$.session.Chat.launch.session_id',
+                    record ->> '$.name', record ->> '$.created_ms'
+             FROM agents
+             WHERE record ->> '$.session.Chat.launch.session_id' IS NOT NULL",
+        )
+        .map_err(|error| error.to_string())?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get(1)?,
+                row.get::<_, Option<String>>(2)?,
+                row.get(3)?,
+            ))
+        })
+        .and_then(Iterator::collect::<rusqlite::Result<Vec<_>>>)
+        .map_err(|error| error.to_string())?;
+    Ok(rows
+        .into_iter()
+        .filter_map(|(provider, session, title, created_ms)| {
+            Some(Ran {
+                // One a later version added has no figures here either.
+                provider: serde_json::from_str(&provider).ok()?,
+                session,
+                title: title.filter(|title| !title.is_empty()),
+                created_ms,
+            })
+        })
+        .collect())
+}
+
+#[cfg(test)]
 impl Registry {
     pub(in crate::host) fn conversations_ran(&self) -> Result<Vec<Ran>, String> {
-        let mut statement = self
-            .db
-            .prepare_cached(
-                "SELECT '\"' || p.provider || '\"', p.provider_session,
-                        coalesce(p.user_title, p.agent_title, p.title), NULL
-                 FROM panes p
-                 WHERE p.kind = 'chat' AND p.provider IS NOT NULL
-                     AND p.provider_session IS NOT NULL
-                 UNION ALL
-                 SELECT record -> '$.session.Chat.launch.provider',
-                        record ->> '$.session.Chat.launch.session_id',
-                        record ->> '$.name', record ->> '$.created_ms'
-                 FROM agents
-                 WHERE record ->> '$.session.Chat.launch.session_id' IS NOT NULL",
-            )
-            .map_err(|error| error.to_string())?;
-        let rows = statement
-            .query_map([], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get(1)?,
-                    row.get::<_, Option<String>>(2)?,
-                    row.get(3)?,
-                ))
-            })
-            .and_then(Iterator::collect::<rusqlite::Result<Vec<_>>>)
-            .map_err(|error| error.to_string())?;
-        Ok(rows
-            .into_iter()
-            .filter_map(|(provider, session, title, created_ms)| {
-                Some(Ran {
-                    // One a later version added has no figures here either.
-                    provider: serde_json::from_str(&provider).ok()?,
-                    session,
-                    title: title.filter(|title| !title.is_empty()),
-                    created_ms,
-                })
-            })
-            .collect())
+        conversations_ran(&self.db)
     }
 }

@@ -86,7 +86,7 @@ impl Cagents {
         };
         self.reconcile_completion_intent(card);
         match task {
-            Some(task) => repository_task(task),
+            Some(task) => Task::batch([repository_task(task), self.note_editor_place(card)]),
             None => {
                 self.status = Some(TransientNotice::warning(
                     Raised::Asked,

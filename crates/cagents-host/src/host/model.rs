@@ -78,6 +78,9 @@ pub(in crate::host) use late_sync::LateSync;
 pub(super) use limit_waits::{AutomationWait, KeptSettings, LimitWait, WaitPhase, WaitsFor};
 pub(super) use mailbox::{ClaimOutcome, ConversationClaim, MESSAGE_RUN_KEY, MessageHandoff};
 pub(crate) use mailbox::{DeliveredFrames, MailPosted};
+pub(in crate::host) use mailbox::{
+    delivered_frames_beside, try_delivered_frames, try_writing_delivered_frames,
+};
 pub(super) mod automation_prompts;
 mod native_actor;
 mod native_actor_collection;
@@ -87,7 +90,8 @@ pub(in crate::host) mod usage;
 pub(super) use native_actor::NativeActorEvent;
 pub(in crate::host) use native_actor_collection::collectable as collectable_native_actors;
 pub(super) use native_actor_retirement::{
-    ActorCensus, NativeActorOwnership, NativeActorRetirement,
+    ActorCensus, NativeActorOwnership, NativeActorRetirement, PreparedNativeActorOwnership,
+    unknown_providers_owner,
 };
 pub(crate) use pane_chat_starts::Succession;
 pub(super) use pane_chat_starts::{
@@ -101,6 +105,7 @@ mod page_titles;
 mod project_order;
 #[cfg(test)]
 mod public_delta_tests;
+mod records;
 mod retired_automation_steward;
 mod retired_channel_work;
 mod schema;
@@ -116,6 +121,8 @@ mod workspace_snapshot_tests;
 mod worktree_repair;
 pub(in crate::host) use worktree_repair::strip_checkout;
 
+/// The projects' database in the data directory.
+pub(in crate::host) const FILE_NAME: &str = "workspace-model.sqlite3";
 /// The number this version leaves a store at: the oldest schema that may use it.
 /// Added tables [don't raise it](schema).
 const SCHEMA_VERSION: u32 = 73;
@@ -362,6 +369,7 @@ pub(super) enum ChatSourceEdit<'a> {
 pub(crate) struct Registry {
     db: Connection,
     path: PathBuf,
+    validated_schema_cookie: schema::CookieCache,
     reserved_terminal_ids: std::collections::VecDeque<crate::model::TerminalId>,
     provisional_channels: HashMap<ChannelId, Weak<AtomicBool>>,
     /// The agent concurrency limit, shared by every connection opened from
@@ -378,6 +386,91 @@ pub(crate) struct Registry {
     /// Whether the daemon is closing its providers to exit, which is why a
     /// turn cancelled from then on ended.
     stopping: bool,
+    /// Bumped when `automation_prompt_settled` is updated outside the prompt
+    /// ledger (for example, on automation enable/disable or session opt-in).
+    prompt_settled_generation: u64,
+    /// The chats whose provider this daemon saw to have ended, each with the
+    /// daemon that ran it.
+    ended_providers: HashMap<crate::model::TerminalId, crate::model::HostSessionProof>,
+}
+
+/// A read-only WAL snapshot verified to hold the current published schema.
+pub(in crate::host) struct ReadonlySnapshot<'a> {
+    db: &'a Connection,
+}
+
+impl ReadonlySnapshot<'_> {
+    pub(in crate::host) fn projects(&self) -> Result<Vec<ModelProject>, String> {
+        project_rows(self.db)
+    }
+
+    pub(in crate::host) fn conversations_ran(&self) -> Result<Vec<usage::Ran>, String> {
+        usage::conversations_ran(self.db)
+    }
+
+    pub(in crate::host) fn names_directory(&self, directories: &[&Path]) -> Result<bool, String> {
+        views::names_directory(self.db, directories)
+    }
+}
+
+/// A read-only handle to the workspace registry that validates the current
+/// published schema without taking a writer lock or writing WAL frames.
+pub(in crate::host) struct ReadonlyRegistry {
+    db: Connection,
+    validated_schema_cookie: schema::CookieCache,
+}
+
+impl ReadonlyRegistry {
+    pub(in crate::host) fn open(path: &Path) -> Result<Self, String> {
+        let db = schema::open_readonly(path)?;
+        let registry = Self {
+            db,
+            validated_schema_cookie: schema::CookieCache::new(None),
+        };
+        schema::require_current_with_cache(&registry.db, &registry.validated_schema_cookie)?;
+        Ok(registry)
+    }
+
+    pub(in crate::host) fn read_snapshot<T>(
+        path: &Path,
+        read: impl FnOnce(&ReadonlySnapshot<'_>) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let db = schema::open_readonly(path)?;
+        let tx = db
+            .unchecked_transaction()
+            .map_err(|error| error.to_string())?;
+        schema::validate_current(&tx)?;
+        let value = read(&ReadonlySnapshot { db: &tx })?;
+        tx.commit().map_err(|error| error.to_string())?;
+        Ok(value)
+    }
+
+    fn in_snapshot<T>(
+        &self,
+        read: impl FnOnce(&ReadonlySnapshot<'_>) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let tx = self
+            .db
+            .unchecked_transaction()
+            .map_err(|error| error.to_string())?;
+        schema::require_current_with_cache(&tx, &self.validated_schema_cookie)?;
+        let value = read(&ReadonlySnapshot { db: &tx })?;
+        tx.commit().map_err(|error| error.to_string())?;
+        Ok(value)
+    }
+
+    pub(in crate::host) fn saved_session_inventory_sequence(&self) -> Result<u64, String> {
+        self.in_snapshot(|snapshot| floor::saved_session_inventory_sequence(snapshot.db))
+    }
+
+    pub(in crate::host) fn saved_session_inventory(
+        &self,
+    ) -> Result<BTreeSet<crate::model::TerminalId>, String> {
+        let mut referenced =
+            self.in_snapshot(|snapshot| floor::session_inventory_from_db(snapshot.db, false))?;
+        floor::append_window_database_sessions(&mut referenced, false)?;
+        Ok(referenced)
+    }
 }
 
 /// An edit's precondition refusal survives the transaction boundary, while
@@ -464,12 +557,31 @@ impl Registry {
         &mut self,
         write: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<T, String>,
     ) -> Result<T, String> {
+        self.commit_without_sync_with(false, write)
+    }
+
+    fn commit_current_without_sync<T>(
+        &mut self,
+        write: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<T, String>,
+    ) -> Result<T, String> {
+        self.commit_without_sync_with(true, write)
+    }
+
+    fn commit_without_sync_with<T>(
+        &mut self,
+        check_schema: bool,
+        write: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<T, String>,
+    ) -> Result<T, String> {
         let mut db = PragmaOverride::set(&mut self.db, "synchronous", "NORMAL")
             .map_err(|error| error.to_string())?;
+        let validated_schema_cookie = &self.validated_schema_cookie;
         let committed = (|| {
             let tx = db
                 .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
                 .map_err(|error| error.to_string())?;
+            if check_schema {
+                schema::require_current_with_cache(&tx, validated_schema_cookie)?;
+            }
             let result = write(&tx)?;
             tx.commit().map_err(|error| error.to_string())?;
             Ok(result)
@@ -520,22 +632,24 @@ impl Registry {
 
     /// Opens or creates the registry at `path`.
     pub(crate) fn at(path: &Path) -> Result<Self, String> {
-        let db = schema::open(path)?;
+        let (db, cookie) = schema::open(path)?;
         execution_deltas::install(&db)?;
         automation_changes::watch(&db, AutomationsChanged::for_database(path))?;
         // Opening admits the schema in a write transaction. The daemon opens
         // its connections before it locks the host; watch what follows.
         #[cfg(debug_assertions)]
         crate::host::lock::write_order::watch(&db);
-        Ok(Self::with_connection(path, db))
+        Ok(Self::with_connection(path, db, Some(cookie)))
     }
 
-    fn with_connection(path: &Path, db: Connection) -> Self {
+    fn with_connection(path: &Path, db: Connection, validated_schema_cookie: Option<i64>) -> Self {
         Self {
             db,
             path: path.to_owned(),
+            validated_schema_cookie: schema::CookieCache::new(validated_schema_cookie),
             reserved_terminal_ids: Default::default(),
             stopping: false,
+            ended_providers: Default::default(),
             provisional_channels: Default::default(),
             concurrency: std::sync::Arc::new(crate::agent_execution::concurrency::Setting::fixed(
                 crate::agent_execution::concurrency::DEFAULT_TOTAL,
@@ -543,6 +657,7 @@ impl Registry {
             mail_posted: Default::default(),
             write_turn: super::lock::WriteTurn::for_database(path),
             unsynced: std::sync::Arc::new(late_sync::Unsynced::new(path)),
+            prompt_settled_generation: 0,
         }
     }
 
@@ -554,7 +669,7 @@ impl Registry {
     ) -> Result<T, String> {
         let dirs = crate::instance::project_dirs()
             .ok_or_else(|| "the data directory is unavailable".to_owned())?;
-        let path = dirs.data_dir().join("workspace-model.sqlite3");
+        let path = dirs.data_dir().join(FILE_NAME);
         Self::read_reopening_workspace_at(&path, read)
     }
 
@@ -563,7 +678,7 @@ impl Registry {
         path: &Path,
         read: impl FnOnce(&Self) -> Result<T, String>,
     ) -> Result<T, String> {
-        let registry = Self::with_connection(path, schema::open_readonly(path)?);
+        let registry = Self::with_connection(path, schema::open_readonly(path)?, None);
         registry
             .db
             .busy_timeout(Duration::from_millis(250))
@@ -599,7 +714,7 @@ impl Registry {
     fn installed_path() -> Result<std::path::PathBuf, String> {
         let dirs = crate::instance::project_dirs()
             .ok_or_else(|| "the data directory is unavailable".to_owned())?;
-        Ok(dirs.data_dir().join("workspace-model.sqlite3"))
+        Ok(dirs.data_dir().join(FILE_NAME))
     }
 
     /// The schema of this installation's store, or `None` if it has none; see
@@ -624,7 +739,6 @@ impl Registry {
         schema::downgrade(&Self::installed_path()?, target)
     }
 
-    #[cfg(test)]
     pub(crate) fn stored_schema_at(path: &Path) -> Result<Option<u32>, String> {
         schema::stored_version(path)
     }
@@ -1055,13 +1169,14 @@ impl Registry {
             .and_then(Iterator::collect::<rusqlite::Result<Vec<_>>>)
             .map_err(|error| error.to_string())?
             .into_iter()
-            .map(|(repository, items)| {
-                Ok(crate::workspace_model::NavigationOrder {
+            .filter_map(|(repository, items)| {
+                let items = serde_json::from_str(&items);
+                Some(crate::workspace_model::NavigationOrder {
+                    items: records::readable("navigation_orders", &repository, items)?,
                     repository: PathBuf::from(repository),
-                    items: serde_json::from_str(&items).map_err(|error| error.to_string())?,
                 })
             })
-            .collect::<Result<Vec<_>, String>>()?;
+            .collect();
         Ok(WorkspaceModel {
             navigation_orders,
             project_order: project_order::read(&self.db)?,
@@ -1236,7 +1351,7 @@ impl Registry {
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(|error| error.to_string())?;
         if check_schema {
-            schema::require_current(&transaction)?;
+            schema::require_current_with_cache(&transaction, &self.validated_schema_cookie)?;
         }
         let seen = match edit {
             ModelEdit::ChangeView { operation, .. } => {

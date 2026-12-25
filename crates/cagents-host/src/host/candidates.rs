@@ -101,10 +101,57 @@ pub(super) fn repair_pending_feedback(host: &SharedHost) {
     }
 }
 
+pub(super) const FILE_NAME: &str = "candidates.sqlite3";
+
+/// Opens the copy at `path` as a start does and reads what goes on from it.
+pub(super) fn try_out(path: &Path) -> Result<(), String> {
+    let store = store::Store::open(path)?;
+    store.active()?;
+    store.pending_feedback()?;
+    Ok(())
+}
+
+/// Writes to the copy at `path` as agents and windows do. Nothing deletes a
+/// candidate.
+pub(super) fn try_writing(path: &Path) -> Result<(), String> {
+    let mut store = store::Store::open(path)?;
+    let ids = [Uuid::new_v4(), Uuid::new_v4()];
+    for id in ids {
+        let candidate = Candidate {
+            id,
+            title: "New".into(),
+            description: String::new(),
+            project: "/try-out".into(),
+            worktree: "/try-out".into(),
+            branch: "try-out".into(),
+            base_branch: "main".into(),
+            author: None,
+            created_ms: 1,
+            updated_ms: 1,
+            state: State::Open,
+            channel: None,
+            last_viewed_ms: None,
+            worktree_gone: false,
+            session_ended: false,
+        };
+        store.create(candidate, "try-out")?;
+    }
+    for id in ids {
+        let edited = store.edit(id, |candidate| {
+            candidate.title = "Changed".into();
+            Ok(vec![EventKind::Edited])
+        })?;
+        if store.candidate(id)? != edited {
+            return Err("a candidate isn't kept as it was saved".into());
+        }
+    }
+    Ok(())
+}
+
 impl Handle {
     pub(super) fn open() -> Result<Self, String> {
         let dirs = crate::instance::project_dirs().ok_or("The data directory is unavailable")?;
-        Self::at(&dirs.data_dir().join("candidates.sqlite3"))
+        Self::at(&dirs.data_dir().join(FILE_NAME))
     }
 
     pub(super) fn at(path: &Path) -> Result<Self, String> {

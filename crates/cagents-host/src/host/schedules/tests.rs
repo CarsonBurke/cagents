@@ -650,6 +650,46 @@ mod service {
                 .unwrap_or_default()
         }
 
+        /// Adds a job in `chat` that is due now; recurring jobs use a cron
+        /// whose next occurrence is safely beyond the test window.
+        fn due_job(&self, chat: &Conversation, prompt: &str, recurring: bool) -> ScheduledJob {
+            let lineage = lineage(&self.host, chat.id).unwrap();
+            let now = chat::now_ms().unwrap();
+            let cron = ["0 0 1 1 *", "0 0 1 7 *"]
+                .into_iter()
+                .find(|cron| next_after(cron, now).is_some_and(|next| next > now + MINUTE))
+                .unwrap();
+            let mut work = self.service.work();
+            let mut schedule = work.schedules.get(&lineage).cloned().unwrap_or_default();
+            let Outcome::Created(mut job) = apply(
+                &mut schedule,
+                Request::Create {
+                    cron: cron.into(),
+                    prompt: prompt.into(),
+                    recurring,
+                },
+                now,
+            )
+            .unwrap() else {
+                panic!("not created");
+            };
+            job.next_at = Some(now - 1);
+            schedule.jobs.last_mut().unwrap().next_at = Some(now - 1);
+            work.save(lineage, schedule);
+            job
+        }
+
+        /// Reads the persisted schedule for `chat` directly from disk.
+        fn persisted_schedule(&self, chat: &Conversation) -> Schedule {
+            let lineage = lineage(&self.host, chat.id).unwrap();
+            store::Store::open(&self.directory.path().join(FILE_NAME))
+                .unwrap()
+                .load()
+                .unwrap()
+                .remove(&lineage)
+                .unwrap_or_default()
+        }
+
         /// Sets a wakeup in `chat` that is due now.
         fn due_wakeup(&self, chat: &Conversation, prompt: &str) {
             self.wakeup_at(chat, prompt, chat::now_ms().unwrap() - 1);
@@ -1028,7 +1068,7 @@ mod service {
                 prompt: "check the mail".into(),
                 at: 0,
             };
-            work.loop_turn(&job, 0);
+            work.loop_turn(&job, 0, None);
             assert_eq!(work.loops[&Lineage(chat.id)].failures, 3);
         }
         chat.provided.refuses_runs.store(true, Ordering::SeqCst);
@@ -2285,5 +2325,560 @@ mod service {
         until("the service never woke", || {
             chat.handle.schedule_outline().jobs.len() == 1
         });
+    }
+
+    #[test]
+    fn a_crash_after_firing_a_scheduled_run_never_fires_it_twice() {
+        let fixture = Fixture::new();
+        let path = fixture.directory.path().join(FILE_NAME);
+        let chat = fixture.chat(true, false);
+        let lineage = Lineage(chat.id);
+        let now = chat::now_ms().unwrap();
+
+        // 1. One-shot job: already removed on disk before the provider runs it.
+        let mut schedule = Schedule::default();
+        let Outcome::Created(mut once) = apply(
+            &mut schedule,
+            Request::Create {
+                cron: "* * * * *".into(),
+                prompt: "run once".into(),
+                recurring: false,
+            },
+            now,
+        )
+        .unwrap() else {
+            panic!("expected created job");
+        };
+        once.next_at = Some(now - 1);
+        schedule.jobs = vec![once];
+        fixture.service.work().save(lineage, schedule);
+
+        let disk_at_run = Arc::new(Mutex::new(None));
+        let capture = Arc::clone(&disk_at_run);
+        let store_path = path.clone();
+        *chat.provided.on_run.lock().unwrap() = Some(Box::new(move || {
+            let saved = Store::open(&store_path).unwrap().load().unwrap();
+            *capture.lock().unwrap() = Some(saved.get(&lineage).cloned().unwrap_or_default());
+        }));
+        fixture.tick();
+        assert_eq!(chat.provided.runs(), ["run once"]);
+        let saved_mid_fire = disk_at_run
+            .lock()
+            .unwrap()
+            .take()
+            .expect("on_run must capture on-disk state");
+        assert!(
+            saved_mid_fire.jobs.is_empty(),
+            "one-shot job must already be removed on disk when the provider receives it, or a SIGKILL here fires it twice: {saved_mid_fire:?}"
+        );
+
+        // Simulate restart right after provider went idle: a fresh Handle reading
+        // what was on disk at `on_run` must not fire it a second time.
+        chat.handle.try_command(Command::Refresh).unwrap();
+        until("the conversation never settled", || {
+            chat.handle.takes_courier()
+        });
+        let restarted = Handle::open(&fixture.host, &path).unwrap();
+        restarted.tick(&fixture.host).unwrap();
+        assert_eq!(chat.provided.runs(), ["run once"]);
+
+        // 2. Wakeup: already cleared on disk before the provider runs it.
+        fixture.due_wakeup(&chat, "wake once");
+        let capture = Arc::clone(&disk_at_run);
+        let store_path = path.clone();
+        *chat.provided.on_run.lock().unwrap() = Some(Box::new(move || {
+            let saved = Store::open(&store_path).unwrap().load().unwrap();
+            *capture.lock().unwrap() = Some(saved.get(&lineage).cloned().unwrap_or_default());
+        }));
+        fixture.tick();
+        assert_eq!(chat.provided.runs(), ["run once", "wake once"]);
+        let saved_mid_fire = disk_at_run.lock().unwrap().take().unwrap();
+        assert!(
+            saved_mid_fire.wakeup.is_none(),
+            "wakeup must already be cleared on disk when the provider receives it: {saved_mid_fire:?}"
+        );
+
+        chat.handle.try_command(Command::Refresh).unwrap();
+        until("the conversation never settled", || {
+            chat.handle.takes_courier()
+        });
+
+        // 3. Recurring job: already advanced past `now` on disk before firing.
+        let now = chat::now_ms().unwrap();
+        let mut schedule = Schedule::default();
+        let Outcome::Created(mut recurring) = apply(
+            &mut schedule,
+            Request::Create {
+                cron: "*/10 * * * *".into(),
+                prompt: "repeat".into(),
+                recurring: true,
+            },
+            now,
+        )
+        .unwrap() else {
+            panic!("expected created job");
+        };
+        recurring.next_at = Some(now - 1);
+        schedule.jobs = vec![recurring];
+        fixture.service.work().save(lineage, schedule);
+
+        let capture = Arc::clone(&disk_at_run);
+        let store_path = path.clone();
+        *chat.provided.on_run.lock().unwrap() = Some(Box::new(move || {
+            let saved = Store::open(&store_path).unwrap().load().unwrap();
+            *capture.lock().unwrap() = Some(saved.get(&lineage).cloned().unwrap_or_default());
+        }));
+        fixture.tick();
+        let saved_mid_fire = disk_at_run.lock().unwrap().take().unwrap();
+        assert_eq!(saved_mid_fire.jobs.len(), 1);
+        assert!(
+            saved_mid_fire.jobs[0].next_at.unwrap() > now,
+            "recurring job must already be advanced on disk when the provider receives it: {saved_mid_fire:?}"
+        );
+    }
+
+    #[test]
+    fn a_refused_scheduled_run_restores_its_claimed_item_unless_stopped() {
+        let fixture = Fixture::new();
+        let path = fixture.directory.path().join(FILE_NAME);
+        let chat = fixture.chat(true, false);
+        let lineage = Lineage(chat.id);
+        let now = chat::now_ms().unwrap();
+
+        // One-shot job refused by provider is restored in memory and on disk.
+        let mut schedule = Schedule::default();
+        let Outcome::Created(mut once) = apply(
+            &mut schedule,
+            Request::Create {
+                cron: "* * * * *".into(),
+                prompt: "retry once".into(),
+                recurring: false,
+            },
+            now,
+        )
+        .unwrap() else {
+            panic!("expected created job");
+        };
+        once.next_at = Some(now - 1);
+        schedule.jobs = vec![once.clone()];
+        fixture.service.work().save(lineage, schedule);
+
+        chat.provided.refuses_runs.store(true, Ordering::SeqCst);
+        fixture.tick();
+        assert_eq!(fixture.schedule(&chat).jobs, vec![once.clone()]);
+        let saved = Store::open(&path).unwrap().load().unwrap();
+        assert_eq!(saved[&lineage].jobs, vec![once.clone()]);
+
+        // Recurring job refused by provider restores its due `next_at`.
+        fixture.service.work().run_refused.clear();
+        let mut schedule = Schedule::default();
+        let Outcome::Created(mut recurring) = apply(
+            &mut schedule,
+            Request::Create {
+                cron: "*/10 * * * *".into(),
+                prompt: "retry repeat".into(),
+                recurring: true,
+            },
+            now,
+        )
+        .unwrap() else {
+            panic!("expected created job");
+        };
+        recurring.next_at = Some(now - 1);
+        schedule.jobs = vec![recurring.clone()];
+        fixture.service.work().save(lineage, schedule);
+        fixture.tick();
+        assert_eq!(fixture.schedule(&chat).jobs[0].next_at, Some(now - 1));
+        let saved = Store::open(&path).unwrap().load().unwrap();
+        assert_eq!(saved[&lineage].jobs[0].next_at, Some(now - 1));
+
+        // If the user stops the one-shot job while it is being handed over and
+        // the provider then refuses it, it stays stopped and is not restored.
+        fixture.service.work().run_refused.clear();
+        let schedule = Schedule {
+            jobs: vec![once.clone()],
+            ..Schedule::default()
+        };
+        fixture.service.work().save(lineage, schedule);
+        let host = fixture.host.clone();
+        let id = chat.id;
+        let job_id = once.id.clone();
+        *chat.provided.on_run.lock().unwrap() = Some(Box::new(move || {
+            stop(&host, id, &Stop::Job(job_id)).unwrap();
+        }));
+        fixture.tick();
+        assert!(fixture.schedule(&chat).jobs.is_empty());
+        assert!(Store::open(&path).unwrap().load().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_scheduled_run_does_not_fire_when_its_claim_cannot_be_saved() {
+        let fixture = Fixture::new();
+        let chat = fixture.chat(true, false);
+        fixture.due_wakeup(&chat, "must commit first");
+
+        fixture.service.work().store.break_for_test();
+        fixture.tick();
+        assert!(
+            chat.provided.runs().is_empty(),
+            "must not fire a scheduled run if advancing the schedule could not commit to disk"
+        );
+        assert!(fixture.schedule(&chat).wakeup.is_some());
+        assert!(fixture.service.work().firing.is_empty());
+
+        fixture.service.work().store.mend_for_test();
+        fixture.service.work().run_refused.clear();
+        fixture.tick();
+        assert_eq!(chat.provided.runs(), ["must commit first"]);
+        assert!(fixture.schedule(&chat).wakeup.is_none());
+    }
+
+    /// Deleting a one-time job while its handover is in flight reports
+    /// deletion once, refuses a second delete, and prevents a subsequent
+    /// provider refusal from resurrecting it. Once the handover is accepted
+    /// (`Fired::Ran`)—before `TurnStarted`, during the scheduled turn, or in
+    /// a later user turn before `work.firing` is pruned—deleting the consumed
+    /// job reports that it is gone.
+    #[test]
+    fn a_delete_during_handover_of_a_one_time_job_succeeds_once_and_prevents_restoration() {
+        let fixture = Fixture::new();
+        let chat = fixture.chat(true, false);
+        let authority = fixture.authority(&chat);
+        let once = fixture.due_job(&chat, "delete once", false);
+        let id = once.id.clone();
+
+        chat.provided.refuses_runs.store(true, Ordering::SeqCst);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let host = fixture.host.clone();
+        let delete_authority = authority.clone();
+        let delete_id = once.id;
+        *chat.provided.on_run.lock().unwrap() = Some(Box::new(move || {
+            let id = delete_id;
+            let first = Request::Delete { id: id.clone() };
+            let first = request(&host, &delete_authority, first);
+            let second = request(&host, &delete_authority, Request::Delete { id });
+            tx.send((first, second)).unwrap();
+        }));
+        fixture.tick();
+
+        let (first, second) = rx.recv().unwrap();
+        assert_eq!(first, Ok(Outcome::Deleted { id: id.clone() }));
+        assert_eq!(second, Err(format!("No scheduled job with id '{id}'")));
+        assert!(fixture.service.work().firing.is_empty());
+        assert!(fixture.schedule(&chat).is_empty());
+        assert!(fixture.persisted_schedule(&chat).is_empty());
+
+        // Once `Fired::Ran` returns (even while `work.firing` still waits for
+        // `Event::TurnStarted`), the job is no longer in handover.
+        fixture.service.work().run_refused.clear();
+        chat.provided.refuses_runs.store(false, Ordering::SeqCst);
+        chat.provided.delays_turns.store(true, Ordering::SeqCst);
+        let started = fixture.due_job(&chat, "started once", false);
+        let id = started.id;
+        fixture.tick();
+        assert!(
+            fixture
+                .service
+                .work()
+                .firing
+                .get(&Lineage(chat.id))
+                .is_some_and(|firing| firing.accepted && !firing.stopped)
+        );
+        let delete = Request::Delete { id: id.clone() };
+        assert_eq!(
+            request(&fixture.host, &authority, delete),
+            Err(format!("No scheduled job with id '{id}'"))
+        );
+
+        // Nor during the delayed scheduled turn itself.
+        chat.handle
+            .try_command(Command::SetFastMode { enabled: true })
+            .unwrap();
+        until("the delayed scheduled turn never started", || {
+            chat.handle.turn_generation() == 1
+        });
+        assert_eq!(chat.handle.turn_state().scheduled, Some(true));
+        let delete = Request::Delete { id: id.clone() };
+        assert_eq!(
+            request(&fixture.host, &authority, delete),
+            Err(format!("No scheduled job with id '{id}'"))
+        );
+
+        // Nor if the scheduled turn completes and a user turn starts
+        // (`scheduled == Some(false)`) before `settle()` clears `work.firing`.
+        chat.handle.try_command(Command::Refresh).unwrap();
+        until("the delayed scheduled turn never settled", || {
+            chat.handle.takes_courier()
+        });
+        chat.handle
+            .try_command(Command::Prompt {
+                text: "person next turn".into(),
+                attachments: Vec::new(),
+                mode: chat::PromptMode::Send,
+            })
+            .unwrap();
+        until("the person's next turn never started", || {
+            chat.handle.turn_generation() == 2
+        });
+        assert_eq!(chat.handle.turn_state().scheduled, Some(false));
+        assert!(
+            fixture
+                .service
+                .work()
+                .firing
+                .get(&Lineage(chat.id))
+                .is_some_and(|firing| firing.accepted && !firing.stopped)
+        );
+        let delete = Request::Delete { id: id.clone() };
+        assert_eq!(
+            request(&fixture.host, &authority, delete),
+            Err(format!("No scheduled job with id '{id}'"))
+        );
+    }
+
+    /// Stopping a wakeup while its handover is in flight reports
+    /// `pending: true` once, `pending: false` on a second stop, and prevents
+    /// a subsequent provider refusal from resurrecting it. Once the handover
+    /// is accepted (`Fired::Ran`)—before `TurnStarted`, during the scheduled
+    /// turn, or in a later user turn before `work.firing` is pruned—stopping
+    /// reports `pending: false`.
+    #[test]
+    fn a_stop_wakeup_during_handover_reports_pending_once_and_prevents_restoration() {
+        let fixture = Fixture::new();
+        let chat = fixture.chat(true, false);
+        let authority = fixture.authority(&chat);
+        fixture.due_wakeup(&chat, "stop wakeup by agent");
+
+        chat.provided.refuses_runs.store(true, Ordering::SeqCst);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let host = fixture.host.clone();
+        let stop_authority = authority.clone();
+        *chat.provided.on_run.lock().unwrap() = Some(Box::new(move || {
+            let first = request(&host, &stop_authority, Request::StopWakeup);
+            let second = request(&host, &stop_authority, Request::StopWakeup);
+            tx.send((first, second)).unwrap();
+        }));
+        fixture.tick();
+
+        let (first, second) = rx.recv().unwrap();
+        assert_eq!(first, Ok(Outcome::WakeupStopped { pending: true }));
+        assert_eq!(second, Ok(Outcome::WakeupStopped { pending: false }));
+        assert!(fixture.service.work().firing.is_empty());
+        assert!(fixture.service.work().loops.is_empty());
+        assert!(fixture.schedule(&chat).is_empty());
+        assert!(fixture.persisted_schedule(&chat).is_empty());
+
+        // If the delayed scheduled turn completes and a user turn starts
+        // (`scheduled == Some(false)`) before `settle()` clears `work.firing`,
+        // `firing.accepted` still keeps `StopWakeup` from reporting pending.
+        fixture.service.work().run_refused.clear();
+        chat.provided.refuses_runs.store(false, Ordering::SeqCst);
+        chat.provided.delays_turns.store(true, Ordering::SeqCst);
+        fixture.due_wakeup(&chat, "started wakeup");
+        fixture.tick();
+        assert!(
+            fixture
+                .service
+                .work()
+                .firing
+                .get(&Lineage(chat.id))
+                .is_some_and(|firing| firing.accepted && !firing.stopped)
+        );
+        chat.handle
+            .try_command(Command::SetFastMode { enabled: true })
+            .unwrap();
+        until("the delayed scheduled turn never started", || {
+            chat.handle.turn_generation() == 1
+        });
+        assert_eq!(chat.handle.turn_state().scheduled, Some(true));
+        chat.handle.try_command(Command::Refresh).unwrap();
+        until("the delayed scheduled turn never settled", || {
+            chat.handle.takes_courier()
+        });
+        chat.handle
+            .try_command(Command::Prompt {
+                text: "person next turn".into(),
+                attachments: Vec::new(),
+                mode: chat::PromptMode::Send,
+            })
+            .unwrap();
+        until("the person's next turn never started", || {
+            chat.handle.turn_generation() == 2
+        });
+        assert_eq!(chat.handle.turn_state().scheduled, Some(false));
+        assert!(
+            fixture
+                .service
+                .work()
+                .firing
+                .get(&Lineage(chat.id))
+                .is_some_and(|firing| firing.accepted && !firing.stopped)
+        );
+        assert_eq!(
+            request(&fixture.host, &authority, Request::StopWakeup),
+            Ok(Outcome::WakeupStopped { pending: false })
+        );
+
+        // Likewise immediately after `Fired::Ran`, before `Event::TurnStarted`
+        // arrives (`turn.generation == firing.turn`).
+        chat.handle.try_command(Command::Refresh).unwrap();
+        until("the person's turn never settled", || {
+            chat.handle.takes_courier()
+        });
+        fixture.due_wakeup(&chat, "accepted wakeup");
+        fixture.tick();
+        assert_eq!(chat.handle.turn_generation(), 2);
+        assert!(
+            fixture
+                .service
+                .work()
+                .firing
+                .get(&Lineage(chat.id))
+                .is_some_and(|firing| firing.accepted && !firing.stopped)
+        );
+        assert_eq!(
+            request(&fixture.host, &authority, Request::StopWakeup),
+            Ok(Outcome::WakeupStopped { pending: false })
+        );
+    }
+
+    /// Replacing a wakeup while the prior wakeup's handover is in flight
+    /// marks the in-flight claim superseded and keeps the replacement wakeup
+    /// in memory and on disk if the superseded run is refused. An invalid
+    /// replacement leaves the in-flight claim intact so refusal restores it.
+    #[test]
+    fn a_wakeup_replacing_an_in_handover_wakeup_survives_refusal() {
+        let fixture = Fixture::new();
+        let chat = fixture.chat(true, false);
+        let authority = fixture.authority(&chat);
+        fixture.due_wakeup(&chat, "old wakeup");
+
+        chat.provided.refuses_runs.store(true, Ordering::SeqCst);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let host = fixture.host.clone();
+        let service = fixture.service.clone();
+        let replace_authority = authority.clone();
+        let lineage = Lineage(chat.id);
+        *chat.provided.on_run.lock().unwrap() = Some(Box::new(move || {
+            request(&host, &replace_authority, wakeup("new wakeup")).unwrap();
+            let stopped = service
+                .work()
+                .firing
+                .get(&lineage)
+                .is_some_and(|firing| firing.stopped);
+            tx.send(stopped).unwrap();
+        }));
+        fixture.tick();
+
+        assert!(rx.recv().unwrap());
+        assert!(fixture.service.work().firing.is_empty());
+        assert!(fixture.service.work().loops.is_empty());
+        assert_eq!(
+            fixture
+                .schedule(&chat)
+                .wakeup
+                .as_ref()
+                .map(|w| w.prompt.as_str()),
+            Some("new wakeup")
+        );
+        assert_eq!(
+            fixture
+                .persisted_schedule(&chat)
+                .wakeup
+                .as_ref()
+                .map(|w| w.prompt.as_str()),
+            Some("new wakeup")
+        );
+
+        // A rejected replacement request does not mark the in-flight claim
+        // stopped, so refusal still restores the original wakeup.
+        stop(&fixture.host, chat.id, &Stop::All).unwrap();
+        fixture.service.work().run_refused.clear();
+        fixture.due_wakeup(&chat, "keep on invalid replace");
+        let (err_tx, err_rx) = std::sync::mpsc::channel();
+        let host = fixture.host.clone();
+        *chat.provided.on_run.lock().unwrap() = Some(Box::new(move || {
+            let err = request(&host, &authority, wakeup("   "));
+            err_tx.send(err).unwrap();
+        }));
+        fixture.tick();
+
+        assert!(err_rx.recv().unwrap().is_err());
+        assert_eq!(
+            fixture
+                .schedule(&chat)
+                .wakeup
+                .as_ref()
+                .map(|w| w.prompt.as_str()),
+            Some("keep on invalid replace")
+        );
+        assert_eq!(
+            fixture
+                .persisted_schedule(&chat)
+                .wakeup
+                .as_ref()
+                .map(|w| w.prompt.as_str()),
+            Some("keep on invalid replace")
+        );
+    }
+
+    /// Stopping a one-time job while its handover is in flight still holds
+    /// the turn it starts from recreating the same job, even though the job
+    /// was already removed from the schedule before handover.
+    #[test]
+    fn a_stop_during_handover_of_a_one_time_job_still_holds_its_turn() {
+        let fixture = Fixture::new();
+        let chat = fixture.chat(true, false);
+        let authority = fixture.authority(&chat);
+        let job = fixture.due_job(&chat, "check the build", false);
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        chat.provided
+            .on_pause
+            .lock()
+            .unwrap()
+            .push_back(Box::new(move || {
+                entered_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+            }));
+
+        let pause_handle = chat.handle.clone();
+        let pause_thread = std::thread::spawn(move || {
+            pause_handle
+                .try_command(Command::SetFastMode { enabled: false })
+                .unwrap();
+        });
+        entered_rx.recv().unwrap();
+
+        let tick_host = fixture.host.clone();
+        let tick_service = fixture.service.clone();
+        let tick_thread = std::thread::spawn(move || {
+            tick_service.tick(&tick_host).unwrap();
+        });
+        until("the one-time job never entered handover", || {
+            fixture
+                .service
+                .work()
+                .firing
+                .contains_key(&Lineage(chat.id))
+        });
+
+        // The one-time job is already removed on disk and in `work.schedules`,
+        // yet stopping it by ID still matches the in-flight handover and holds
+        // the turn it starts.
+        assert!(fixture.schedule(&chat).is_empty());
+        assert!(fixture.persisted_schedule(&chat).is_empty());
+        stop(&fixture.host, chat.id, &Stop::Job(job.id)).unwrap();
+        release_tx.send(()).unwrap();
+        pause_thread.join().unwrap();
+        tick_thread.join().unwrap();
+
+        assert_eq!(chat.provided.runs(), ["check the build"]);
+        assert_eq!(
+            request(&fixture.host, &authority, create("check the build")).unwrap_err(),
+            Held::STOPPED
+        );
+        request(&fixture.host, &authority, create("something else")).unwrap();
     }
 }

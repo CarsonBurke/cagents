@@ -50,6 +50,10 @@ pub(super) enum BranchDeleteFailure {
 pub(super) fn git_command(repository: &std::path::Path) -> crate::repository::CommandSpec {
     crate::repository::RepositoryService::system("git")
         .git_base(repository, false)
+        .args([
+            "-c",
+            crate::repository::git_read::bare_repositories(repository),
+        ])
         .timeout(std::time::Duration::from_secs(30))
 }
 
