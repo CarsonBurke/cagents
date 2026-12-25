@@ -2585,6 +2585,19 @@ impl Runtime {
                 .is_some()
     }
 
+    /// Whether the provider has yet to come up for its first turn here, by the
+    /// latest snapshot, which only one [on screen](Self::is_hydrated_live) keeps
+    /// current. It reports itself idle all the same.
+    pub(in crate::app) fn first_start_unfinished(&self) -> bool {
+        let snapshot = self.latest_snapshot();
+        !snapshot.ready
+            && !snapshot.exited
+            && !snapshot.provider_parked
+            && snapshot.turn_generation == 0
+            && snapshot.error.is_none()
+            && snapshot.read_only_reason.is_none()
+    }
+
     /// The requests on screen that an answer can still reach.
     pub(in crate::app) fn snapshot_requests(&self) -> &[crate::chat::Request] {
         self.snapshot.open_requests()

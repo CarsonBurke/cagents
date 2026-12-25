@@ -37,7 +37,13 @@ impl Cagents {
                     && (matches!(runtime, None | Some(CardRuntime::Loading))
                         || self.chat_awaiting_admission(card.id)
                             && self.chat_opens_by_itself(card.id));
-                let starting = !lost && (opening || self.chat_start_pending(card.id));
+                // Its provider reports itself idle before it is up. Only a chat
+                // on screen has a snapshot that says so.
+                let coming_up = !ended
+                    && matches!(runtime, Some(CardRuntime::Chat(runtime))
+                        if runtime.is_hydrated_live()
+                            && runtime.first_start_unfinished());
+                let starting = !lost && (opening || coming_up || self.chat_start_pending(card.id));
                 let connected = matches!(runtime, Some(CardRuntime::Chat(runtime))
                     if runtime.is_connected_live());
                 // Only a chat on screen has a current snapshot: another's may
