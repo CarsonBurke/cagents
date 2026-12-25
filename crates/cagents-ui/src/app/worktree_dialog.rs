@@ -813,7 +813,12 @@ impl Cagents {
                 self.status = Some(
                     TransientNotice::warning(
                         Raised::Asked,
-                        "Created the worktree, but couldn't finish setting it up.",
+                        format!(
+                            "Created the worktree, but couldn't finish setting it up. To do it yourself, run `cagents work setup prepare {}` in a terminal: it copies the files and prints the setup command.",
+                            cagents::pull_request_signals::shell_quote(
+                                &worktree.display().to_string()
+                            ),
+                        ),
                     )
                     .with_cause(error),
                 );
@@ -3312,6 +3317,23 @@ mod tests {
         assert_eq!(notice.severity, NoticeSeverity::Warning);
     }
 
+    /// Setup isn't offered again after it failed, so the notice names the
+    /// command that does it, ready to paste.
+    #[test]
+    fn a_setup_that_failed_names_the_command_that_does_it() {
+        let mut app = fixture().app;
+        drop(app.update(Message::WorktreeSetupPrepared {
+            worktree: "/tmp/my worktree".into(),
+            result: Err("The disk is full.".into()),
+        }));
+        let notice = &app.notices.entries.back().expect("a notice").notice;
+        assert_eq!(
+            notice.message,
+            "Created the worktree, but couldn't finish setting it up. To do it yourself, run `cagents work setup prepare '/tmp/my worktree'` in a terminal: it copies the files and prints the setup command."
+        );
+        assert_eq!(notice.details.as_deref(), Some("The disk is full."));
+    }
+
     /// Creating on a device is the same dialog and the same row: Create waits
     /// for the device to say how it is set up, a lost connection leaves the
     /// row in place, and the worktree opens once the device lists it.
@@ -3479,6 +3501,16 @@ mod tests {
             })),
         }));
         assert!(row(&app).detail.contains("Created"));
+
+        // The device keeps the journal, so a dismissal has nothing to outlast
+        // here, and nothing would forget it.
+        app.report_notice(
+            TransientNotice::warning(Raised::Background, "It couldn't be confirmed.")
+                .with_key(NoticeKey::WorktreeCreate(operation)),
+        );
+        assert!(app.notice_stands(NoticeKey::WorktreeCreate(operation)));
+        drop(app.acknowledge_notices(None));
+        assert!(app.project_ui.dismissed_creations.is_empty());
     }
 
     #[test]

@@ -789,13 +789,17 @@ impl Cagents {
         {
             changed |= !std::mem::replace(&mut self.device_ui.disk_notice.seen, true);
         }
-        for entry in self
-            .notices
-            .recent()
-            .filter(|entry| entry_id.is_none_or(|id| entry.id == id))
-        {
-            if let Some(NoticeKey::WorktreeCreate(creation)) = entry.notice.key {
-                changed |= self.project_ui.dismissed_creations.insert(creation);
+        // A device keeps the journal of what is created there, and a window on
+        // it reports none of it again.
+        if !crate::device::is_remote() {
+            for entry in self
+                .notices
+                .recent()
+                .filter(|entry| entry_id.is_none_or(|id| entry.id == id))
+            {
+                if let Some(NoticeKey::WorktreeCreate(creation)) = entry.notice.key {
+                    changed |= self.project_ui.dismissed_creations.insert(creation);
+                }
             }
         }
         let declined = self.decline_worktree_setups(entry_id);

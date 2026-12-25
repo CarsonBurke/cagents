@@ -112,7 +112,9 @@ doesn't record when a folder was made, there is none. Cagents never runs setup b
 itself, commands still need trust, and dismissing the notice is remembered. A
 worktree that was deleted since, or a pull request checkout that changed since it
 was reviewed, is not set up, here or on a device; the window says why. This is
-checked before copying and again before the commands are handed over.
+checked before copying and again before the commands are handed over. When setup
+is refused or its copying fails, the notice also gives the
+`cagents work setup prepare` command for that worktree, to do it yourself.
 
 Creation requests retain `WorktreeSetupIntent`: the reviewed plan, primary
 checkout, Skip choice, and whether the setup was handled, which is to say handed
