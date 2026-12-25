@@ -864,6 +864,20 @@ impl LocalHandle {
                 }
                 completed.store(native_closed && direct_closed, Ordering::Release);
                 if native_closed && direct_closed {
+                    if !parked
+                        && !matches!(
+                            actor.adapter.provider_metadata(),
+                            super::super::protocol::ProviderMetadata::Claude { .. }
+                        )
+                    {
+                        // Whether the chat can start again here depends on
+                        // that flag, so whoever read the exit without it
+                        // reads once more.
+                        let mut state = actor.state.lock().unwrap_or_else(|p| p.into_inner());
+                        if state.error.is_some() {
+                            state.generation += 1;
+                        }
+                    }
                     // Completion can leave a detached daemon with no other
                     // event. Publish once after the ownership flag, even when
                     // its hidden observation was already consumed. Reuse the

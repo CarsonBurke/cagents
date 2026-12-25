@@ -1288,9 +1288,12 @@ fn current_session_snapshot(
     handle: Handle,
     execution_instance: uuid::Uuid,
 ) -> Result<ServerResponse, ProtocolError> {
-    let response =
+    let mut response =
         installed_session_snapshot(&host.services().sandbox_approvals(), &session, &handle)
             .map_err(retryable_unavailable)?;
+    if let ServerResponse::ChatAttached { snapshot, .. } = &mut response {
+        crashed::tell(host, session.id, &handle, snapshot);
+    }
     if host.shutting_down() {
         return Err(retryable_unavailable(
             "Native attachment changed while its exact snapshot was loading",
@@ -3404,8 +3407,21 @@ pub(super) fn read_presentation(
     let response = handle
         .presentation_wire(chat_id, plan.actor_after())
         .map_err(read_failure)?;
-    let (response, applied) =
+    let (mut response, applied) =
         super::sandbox_approvals::SandboxApprovals::apply_to_response(&plan, response);
+    // A chat another process runs isn't reopened this way.
+    if let crate::terminal_ipc::PreparedResponse::Decoded(response) = &mut response {
+        match response {
+            ServerResponse::ChatSnapshot {
+                snapshot: Some(snapshot),
+                ..
+            } => crashed::tell(host, chat_id, &handle, snapshot),
+            ServerResponse::ChatUpdate { update, .. } => {
+                crashed::tell(host, chat_id, &handle, &mut update.metadata);
+            }
+            _ => {}
+        }
+    }
     // A close, detach, replacement actor, or visibility change during
     // hydration must not publish data under the old attachment.
     require_current_read_attachment(

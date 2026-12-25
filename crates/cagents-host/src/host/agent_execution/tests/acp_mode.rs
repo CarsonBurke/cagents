@@ -940,6 +940,26 @@ fn a_crashed_acp_chat_resumes_in_place_without_repeating_its_message() {
                 mode: PromptMode::Send,
             });
         };
+        // What a window showing the chat is told.
+        let offered = || {
+            request(ClientRequest::ChatVisibility {
+                chat_id: id,
+                visible: true,
+            })
+            .unwrap();
+            let ServerResponse::ChatSnapshot {
+                snapshot: Some(snapshot),
+                ..
+            } = request(ClientRequest::ChatRead {
+                chat_id: id,
+                after_generation: None,
+            })
+            .unwrap()
+            else {
+                panic!("the chat had nothing to show");
+            };
+            snapshot.resumes_after_stop
+        };
         request(ClientRequest::ChatStart {
             session,
             source: None,
@@ -965,12 +985,14 @@ fn a_crashed_acp_chat_resumes_in_place_without_repeating_its_message() {
             None,
             "a running provider was offered a second one"
         );
+        assert!(!offered());
         say("hold this thought");
         eventually(
             || prompts_with(&state, "hold this thought") == 1,
             "the provider did not take the message",
         );
         crash(&old);
+        assert!(offered(), "the window was not told it can resume");
         let loaded = loads(&state);
 
         let source = host.lock().unwrap().chats[&id].current_session();
@@ -995,6 +1017,7 @@ fn a_crashed_acp_chat_resumes_in_place_without_repeating_its_message() {
         };
         assert_eq!(session, source);
         assert!(snapshot.ready && !snapshot.exited);
+        assert!(!snapshot.resumes_after_stop && !offered());
         assert_eq!(snapshot.permission_mode.as_deref(), Some(mode));
         let reopened = host.lock().unwrap().chats[&id].handle();
         assert!(!reopened.same_actor(&old));

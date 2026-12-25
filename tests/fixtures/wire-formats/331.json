@@ -8076,6 +8076,10 @@
           {
             "Container": "cagents::agent::background::Tasks"
           }
+        ],
+        [
+          "resumes_after_stop",
+          "Bool"
         ]
       ]
     },

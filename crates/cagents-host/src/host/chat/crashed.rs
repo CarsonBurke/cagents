@@ -5,8 +5,8 @@
 //! it is, to be closed and opened again from its history.
 
 use super::{
-    DirectResume, HostState, ModelSettings, Provider, ResumeBasis, ResumeExecution, Session,
-    SharedHost, chat, direct_resume_source_matches,
+    DirectResume, Handle, HostState, ModelSettings, Provider, ResumeBasis, ResumeExecution,
+    Session, SharedHost, TerminalId, chat, direct_resume_source_matches,
 };
 
 pub(super) fn candidate(state: &HostState, source: &Session) -> Option<DirectResume> {
@@ -115,6 +115,23 @@ pub(in crate::host) fn crash_resume(host: &SharedHost, source: &Session) -> Opti
         ResumeBasis::Crashed { repeated: true, .. } => Some(CrashResume::Repeated),
         _ => Some(CrashResume::Ready),
     }
+}
+
+/// Tells whoever reads `snapshot` whether the chat it shows can be reopened
+/// where it stopped. Only `handle`, still that chat's, can answer for it.
+pub(super) fn tell(
+    host: &SharedHost,
+    chat_id: TerminalId,
+    handle: &Handle,
+    snapshot: &mut chat::Snapshot,
+) {
+    if !snapshot.exited {
+        return;
+    }
+    let state = host.lock().unwrap_or_else(|p| p.into_inner());
+    snapshot.resumes_after_stop = state.chats.get(&chat_id).is_some_and(|record| {
+        record.handle().same_actor(handle) && candidate(&state, &record.current_session()).is_some()
+    });
 }
 
 /// The replacement's provider is about to start. Should it not get as far as
