@@ -109,9 +109,6 @@ fn main() -> std::process::ExitCode {
             }
         };
     }
-    // A rate limit the daemon meets pauses the windows and the agents on
-    // the account too, and theirs pause the daemon.
-    cagents::github::polling::share_cooldowns();
     // Informational flags exit before opening runtime state or taking its
     // daemon lease; the store maintenance flags below hold the lease only for
     // maintenance and never serve. Internal precheck owners keep their
@@ -141,6 +138,9 @@ fn main() -> std::process::ExitCode {
             }
         };
     }
+    // A rate limit the daemon meets pauses the windows and the agents on
+    // the account too, and theirs pause the daemon.
+    cagents::github::polling::share_cooldowns();
     if matches.get_flag("stored-schema") {
         return match cagents_host::host::stored_schema() {
             Ok(schema) => {

@@ -43,7 +43,10 @@ pub fn start_in(directory: &Path) -> Result<(), HostError> {
             Some(refusal) => HostError::StateInUse(refusal.clone()),
             None => error.into(),
         })?;
-    if let Some(schema) = model::Registry::newer_schema().map_err(io::Error::other)? {
+    let newer = model::Registry::newer_schema().map_err(|error| {
+        io::Error::other(format!("cannot read the projects and agents: {error}"))
+    })?;
+    if let Some(schema) = newer {
         return Err(HostError::NewerStore(schema));
     }
     let host: SharedHost = Arc::new(HostLock::new(HostState::new(DaemonRun {

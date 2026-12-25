@@ -138,7 +138,8 @@ pub fn keep_to(directory: &Path) -> std::io::Result<()> {
         .map_err(|_| std::io::Error::other("this process already keeps to a directory"))
 }
 
-pub(crate) fn kept_to() -> Option<&'static Path> {
+/// The directory that this process [keeps to](keep_to), if it does.
+pub fn kept_to() -> Option<&'static Path> {
     KEPT_TO.get().map(PathBuf::as_path)
 }
 
