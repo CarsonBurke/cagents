@@ -8,7 +8,7 @@ use super::Registry;
 use crate::{
     agent_execution::{
         AcceptanceError, Lineage,
-        mailbox::{Inbox, MAX_PENDING, Message, Party, Receipt, State},
+        mailbox::{FrameEvidence, Inbox, MAX_PENDING, Message, Party, Receipt, State},
     },
     model::{MIN_ID_PREFIX, MessageId, TerminalId, id_prefix},
 };
@@ -570,6 +570,26 @@ fn open_delivered_frames(path: &std::path::Path) -> Result<DeliveredFrames, Stri
 /// Opens the copy at `path` as a start does.
 pub(in crate::host) fn try_delivered_frames(path: &std::path::Path) -> Result<(), String> {
     open_delivered_frames(path).map(drop)
+}
+
+/// Writes to the copy at `path` as deliveries do, which never change a row.
+pub(in crate::host) fn try_writing_delivered_frames(path: &std::path::Path) -> Result<(), String> {
+    let frames = open_delivered_frames(path)?;
+    let (first, second) = (TerminalId::new(), TerminalId::new());
+    let rows = [(first, [1; 32]), (first, [2; 32]), (second, [1; 32])];
+    for (recipient, digest) in rows {
+        let evidence = FrameEvidence {
+            digest,
+            lengths: vec![1],
+        };
+        if !frames.record(recipient, &evidence)? {
+            return Err("a delivery isn't recorded".into());
+        }
+    }
+    for (recipient, digest) in rows {
+        frames.forget(recipient, digest)?;
+    }
+    Ok(())
 }
 
 impl Registry {

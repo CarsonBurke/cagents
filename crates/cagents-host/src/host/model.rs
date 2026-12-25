@@ -78,7 +78,9 @@ pub(in crate::host) use late_sync::LateSync;
 pub(super) use limit_waits::{AutomationWait, KeptSettings, LimitWait, WaitPhase, WaitsFor};
 pub(super) use mailbox::{ClaimOutcome, ConversationClaim, MESSAGE_RUN_KEY, MessageHandoff};
 pub(crate) use mailbox::{DeliveredFrames, MailPosted};
-pub(in crate::host) use mailbox::{delivered_frames_beside, try_delivered_frames};
+pub(in crate::host) use mailbox::{
+    delivered_frames_beside, try_delivered_frames, try_writing_delivered_frames,
+};
 pub(super) mod automation_prompts;
 mod native_actor;
 mod native_actor_collection;
