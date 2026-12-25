@@ -12503,7 +12503,7 @@ pub(super) fn draft_chat_in(app: &mut Cagents, provider: Provider, directory: &P
     card
 }
 
-pub(super) fn chat_runtime(app: &Cagents, card: CardId) -> &Runtime {
+pub(in crate::app) fn chat_runtime(app: &Cagents, card: CardId) -> &Runtime {
     match app.cards.get(&card) {
         Some(CardRuntime::Chat(runtime)) => runtime,
         _ => panic!("the card holds a chat"),
@@ -22119,7 +22119,7 @@ fn cancel_confirmation_does_not_cross_a_coalesced_turn_boundary() {
 }
 
 /// Answers the command `card` is waiting on with `result`.
-pub(super) fn settle(app: &mut Cagents, card: CardId, result: Result<(), String>) {
+pub(in crate::app) fn settle(app: &mut Cagents, card: CardId, result: Result<(), String>) {
     let runtime = chat_runtime(app, card);
     let id = runtime
         .commands
@@ -42314,6 +42314,19 @@ pub(in crate::app) fn sent(app: &Cagents, card: CardId) -> Option<String> {
         .commands
         .iter()
         .find_map(|pending| pending.sent.clone())
+}
+
+/// Holds what is in the composer of `card` for the turn after the one at work.
+pub(in crate::app) fn hold_for_the_next_turn(app: &mut Cagents, card: CardId) {
+    let runtime = chat_runtime(app, card);
+    let (target, handle) = (runtime.target, runtime.handle().unwrap().clone());
+    publish(app, target, &handle, |snapshot| {
+        snapshot.capabilities.queue = false;
+        snapshot.busy = true;
+        snapshot.turn_generation += 1;
+    });
+    drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Queue))));
+    assert!(held(app, card).is_some());
 }
 
 /// What the conversation in `card` holds to send once its provider can

@@ -26,13 +26,14 @@
 //! ([`HostState::hold_agent`]): its provider and accepted work go on in their
 //! helper, and attaching its pane or conversation tries the console once more.
 use super::state::{HeldAgent, Hold, HostState, SharedHost};
+use super::taking_up::ask_again;
 use crate::{
     agent::Provider,
     agent_execution::Operation as AgentOperation,
     chat::Session,
     device_service::{GitOperation, Operation as DeviceOperation},
     model::{LaunchRecipe, TerminalId, TerminalSession, agent_recovery},
-    terminal_ipc::{ClientRequest, DAEMON_TAKING_OVER, ProtocolError, ProtocolErrorCode},
+    terminal_ipc::{ClientRequest, ProtocolError, ProtocolErrorCode},
     workspace_model::ModelEdit,
 };
 use std::borrow::Cow;
@@ -501,15 +502,17 @@ fn admit_access(
     }
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     if state.publishing_startup() && !matches!(access, Access::Open | Access::Close(_)) {
-        return Err(ProtocolError::new(
-            ProtocolErrorCode::TerminalUnavailable,
-            DAEMON_TAKING_OVER,
-            true,
-        ));
+        return Err(ask_again());
     }
     let Some(detail) = state.startup_recovery().map(str::to_owned) else {
         return admit_beside_held(state, &access);
     };
+    // Each original that is only being adopted holds itself.
+    if let Access::Target(id) | Access::Attach(id) = access
+        && state.is_back(id)
+    {
+        return admit_beside_held(state, &access);
+    }
     let admitted = match access {
         Access::Open => true,
         Access::Close(target) => {
@@ -582,7 +585,13 @@ fn admit_access(
     if admitted {
         return Ok(());
     }
-    Err(refusal(&detail))
+    // Adopting an original ends without anybody's help. A recovery that failed
+    // doesn't.
+    Err(if state.failed_recovery().is_some() {
+        refusal(&detail)
+    } else {
+        ask_again()
+    })
 }
 
 /// Refuses what reaches an original held by itself once startup is otherwise

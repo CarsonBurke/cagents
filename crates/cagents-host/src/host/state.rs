@@ -562,10 +562,17 @@ impl SharedLifecycle {
 
     pub(in crate::host) fn startup_state_before_publication(&self) -> StartupState {
         #[cfg(debug_assertions)]
-        if let Some(held) = super::fixture_startup_recovery::held() {
+        if let Some(held) = self.fixture_recovery() {
             return held.state();
         }
         self.startup_ownership_state()
+    }
+
+    /// The startup recovery that a development fixture has this daemon report
+    /// once it has started. The start itself doesn't go by it.
+    #[cfg(debug_assertions)]
+    fn fixture_recovery(&self) -> Option<super::fixture_startup_recovery::Held> {
+        super::fixture_startup_recovery::held().filter(|_| self.taking_up().is_open())
     }
 
     pub(in crate::host) fn startup_ready_from_state(&self) -> bool {
@@ -4522,10 +4529,18 @@ impl HostState {
     /// being adopted, since each one's outcome is its own.
     pub(super) fn failed_recovery(&self) -> Option<&str> {
         #[cfg(debug_assertions)]
-        if let Some(held) = super::fixture_startup_recovery::held() {
+        if let Some(held) = self.lifecycle.fixture_recovery() {
             return Some(held.detail());
         }
         self.startup_recovery.as_deref()
+    }
+
+    /// Whether the session `id` was taken up, though others still are being. A
+    /// recovery that failed as a whole holds that one too.
+    pub(super) fn is_back(&self, id: TerminalId) -> bool {
+        self.failed_recovery().is_none()
+            && (self.terminals.contains_key(&id) || self.chats.contains_key(&id))
+            && !self.startup_custody_contains(id)
     }
 
     /// Whether a terminal this daemon was asked to start runs, or may yet.

@@ -401,7 +401,7 @@ class ReleaseMetadata(unittest.TestCase):
         for subject in ("chore: bump", "fix(chat): keep drafts across a restart (#2)",
                         "feat(update)!: update from the app (#1)", "perf: draw less (#3)", "docs: explain"):
             git("commit", "-q", "--allow-empty", "-m", subject)
-        for tag in ("v1.2.9", "v1.2.11", "v1.2.12", "v1.2.11-rc1"):
+        for tag in ("v1.2.9", "v1.2.11", "v1.2.12", "v1.2.11-rc1", "update-status"):
             git("tag", tag)
         expected = ("### New\n- Update from the app (#1)\n\n### Fixed\n"
                     "- Keep drafts across a restart (#2)\n\n### Faster\n- Draw less (#3)\n")
