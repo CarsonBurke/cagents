@@ -207,6 +207,7 @@ impl RepositoryRuntime {
             RepositoryAction::NewTerminal { .. }
             | RepositoryAction::AskAboutLines { .. }
             | RepositoryAction::OpenInDeviceFiles { .. }
+            | RepositoryAction::OpenDeviceFileHere { .. }
             | RepositoryAction::CopyImage { .. }
             | RepositoryAction::DirectorySearchLoaded { .. } => Task::none(),
             RepositoryAction::Clipboard { card, op } => {

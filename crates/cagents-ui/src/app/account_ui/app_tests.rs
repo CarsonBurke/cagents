@@ -1493,7 +1493,7 @@ fn sign_in_through_update(app: &mut Cagents, id: &AccountId) -> CardId {
 /// only what every update runs at its end can bring the index up.
 fn end_bare_update(app: &mut Cagents) {
     assert!(app.dialogs.transient_work_close.is_none());
-    let _ = app.update(Message::ReturnToDeviceBeforeClose);
+    let _ = app.update(Message::ReturnToAutomationBeforeClose);
 }
 
 /// Asks after `account`'s sign-in before the update that changed what it

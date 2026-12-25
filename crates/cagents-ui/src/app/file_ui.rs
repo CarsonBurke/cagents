@@ -85,8 +85,10 @@ pub(super) struct DeviceFileOpen {
     device: String,
     /// How far its notice last said the copy had come, in tenths.
     tenths: u64,
-    /// Set when the device dialog's Files started the copy.
-    pub(super) dialog: Option<DialogOpen>,
+    /// Whether the device dialog's Files started the copy: its notices go to
+    /// the dialog while the dialog is open, since the window's notices can't
+    /// be opened over it.
+    pub(super) in_dialog: bool,
     /// The pane it was opened from, which ends the copy when it closes;
     /// none for a copy asked for elsewhere, or from more than one pane.
     asker: Option<CardId>,
@@ -129,18 +131,6 @@ impl DeviceFileSource {
     }
 }
 
-/// A copy the device dialog's Files started: its notices go to the dialog
-/// while the dialog is open, since the window's notices can't be opened
-/// over it.
-pub(super) struct DialogOpen {
-    /// The digest of the text the dialog last read or saved, so a press after
-    /// a save copies the saved file again rather than joining an older copy;
-    /// none for a file the dialog hasn't loaded, such as one it can't show.
-    pub(super) saved: Option<blake3::Hash>,
-    /// Whether the dialog held unsaved edits, which the copy leaves out.
-    pub(super) unsaved: bool,
-}
-
 /// A device file copied here, with the save-back result for ordinary files.
 #[derive(Clone, Debug)]
 pub struct Fetched {
@@ -172,39 +162,6 @@ fn read_only_reason(reason: &ReadOnly, device: &str) -> String {
         ),
         ReadOnly::Unreadable(error) => format!("{device} can't save it ({error})"),
         ReadOnly::Local(error) => format!("this computer couldn't make it writable ({error})"),
-    }
-}
-
-/// What the device dialog says once a copy it asked for has opened.
-fn dialog_opened(
-    name: &str,
-    device: &str,
-    dialog: &DialogOpen,
-    writable: Result<(), &ReadOnly>,
-) -> String {
-    match (dialog.unsaved, writable) {
-        (false, Ok(())) => {
-            format!("Opened {name} in this computer's app. Saves there go back to {device}.")
-        }
-        (true, Ok(())) => format!(
-            "Opened {name} as saved on {device}, without your unsaved edits here; save first \
-             to include them. Saves in this computer's app go back to {device}."
-        ),
-        // Files can save a file it shows; one it can't show has no other
-        // way back.
-        (false, Err(reason)) if dialog.saved.is_some() => format!(
-            "Opened a read-only copy of {name}: {}. To save on {device}, edit here in Files.",
-            read_only_reason(reason, device)
-        ),
-        (false, Err(reason)) => format!(
-            "Opened a read-only copy of {name}: {}.",
-            read_only_reason(reason, device)
-        ),
-        (true, Err(reason)) => format!(
-            "Opened {name} as saved on {device}, without your unsaved edits here; save first \
-             to include them. The copy is read-only: {}.",
-            read_only_reason(reason, device)
-        ),
     }
 }
 
@@ -371,7 +328,7 @@ impl Cagents {
             }
             return self.copy_device_item_to_system(
                 DeviceFileSource::ShownPage(shown.path.clone()),
-                None,
+                false,
                 Some(asker),
             );
         }
@@ -534,7 +491,7 @@ impl Cagents {
         if self.workspace_inputs_blocked() || self.refuse_in_deleting_worktree(&path) {
             return Task::none();
         }
-        self.copy_device_item_to_system(DeviceFileSource::File(path), None, asker)
+        self.copy_device_item_to_system(DeviceFileSource::File(path), false, asker)
     }
 
     /// [`Self::open_device_file_in_system`] for a control in the dialog that
@@ -543,26 +500,22 @@ impl Cagents {
     pub(super) fn copy_device_file_to_system(
         &mut self,
         path: PathBuf,
-        dialog: DialogOpen,
+        in_dialog: bool,
     ) -> Task<Message> {
-        self.copy_device_item_to_system(DeviceFileSource::File(path), Some(dialog), None)
+        self.copy_device_item_to_system(DeviceFileSource::File(path), in_dialog, None)
     }
 
     fn copy_device_item_to_system(
         &mut self,
         source: DeviceFileSource,
-        dialog: Option<DialogOpen>,
+        in_dialog: bool,
         asker: Option<CardId>,
     ) -> Task<Message> {
-        let saved = dialog.as_ref().map(|dialog| dialog.saved);
-        if let Some((id, open)) =
-            self.external_opens
-                .device_file_opens
-                .iter_mut()
-                .find(|(_, open)| {
-                    open.source == source
-                        && open.dialog.as_ref().map(|dialog| dialog.saved) == saved
-                })
+        if let Some((id, open)) = self
+            .external_opens
+            .device_file_opens
+            .iter_mut()
+            .find(|(_, open)| open.source == source && open.in_dialog == in_dialog)
         {
             if open.asker != asker {
                 open.asker = None;
@@ -570,7 +523,7 @@ impl Cagents {
             // Already on its way: say again how far it has come, in case
             // its notice was dismissed.
             let notice = open.notice(*id, (open.tenths > 0).then_some(open.tenths * 10));
-            self.report_file_open(dialog.is_some(), notice);
+            self.report_file_open(in_dialog, notice);
             return Task::none();
         }
         let id = uuid::Uuid::new_v4();
@@ -580,13 +533,13 @@ impl Cagents {
                 .map_or_else(|| "the device".to_owned(), |device| device.name.clone()),
             source: source.clone(),
             tenths: 0,
-            dialog,
+            in_dialog,
             asker,
             fetch: FetchHold::default(),
         };
         let device = open.device.clone();
         let cancel = open.fetch.token();
-        self.report_file_open(open.dialog.is_some(), open.notice(id, None));
+        self.report_file_open(in_dialog, open.notice(id, None));
         self.external_opens.device_file_opens.insert(id, open);
         use cosmic::iced::futures::SinkExt;
         cosmic::task::stream(cosmic::iced::stream::channel(
@@ -670,7 +623,7 @@ impl Cagents {
         {
             open.tenths = tenths;
             let notice = open.notice(id, Some(tenths * 10));
-            let in_dialog = open.dialog.is_some();
+            let in_dialog = open.in_dialog;
             self.report_file_open(in_dialog, notice);
         }
     }
@@ -692,7 +645,7 @@ impl Cagents {
                 },
             );
         };
-        let in_dialog = open.dialog.is_some();
+        let in_dialog = open.in_dialog;
         match fetched {
             Ok(fetched) => {
                 let Fetched { copy, save_back } = *fetched;
@@ -701,26 +654,27 @@ impl Cagents {
                 let Some(writable) = save_back else {
                     return self.hand_to_system(&copy, in_dialog);
                 };
-                if let Some(dialog) = &open.dialog
-                    && self.device_ui.open
-                {
-                    self.device_ui.notice = Some(dialog_opened(
-                        &open.name,
-                        &open.device,
-                        dialog,
-                        writable.as_ref().map(|_| ()),
-                    ));
-                } else if let Err(reason) = &writable {
-                    // A file someone may expect to edit: say why its
-                    // copy is read-only.
-                    self.status = Some(TransientNotice::warning(
-                        Raised::Asked,
-                        format!(
-                            "Opened a read-only copy of {}: {}.",
-                            open.name,
-                            read_only_reason(reason, &open.device)
-                        ),
-                    ));
+                // Whether edits made there come back, for someone who may
+                // expect to edit it.
+                let said = match &writable {
+                    Ok(_) => format!(
+                        "Opened {} in this computer's app. Saves there go back to {}.",
+                        open.name, open.device
+                    ),
+                    Err(reason) => format!(
+                        "Opened a read-only copy of {}: {}.",
+                        open.name,
+                        read_only_reason(reason, &open.device)
+                    ),
+                };
+                if in_dialog && self.device_ui.open {
+                    self.device_ui.notice = Some(said);
+                } else {
+                    self.status = Some(if writable.is_ok() {
+                        TransientNotice::success(Raised::Asked, said)
+                    } else {
+                        TransientNotice::warning(Raised::Asked, said)
+                    });
                 }
                 if let Ok(writable) = writable {
                     self.watch_device_copy(copy.clone(), writable, in_dialog);
@@ -791,18 +745,20 @@ impl Cagents {
         if source.is_some_and(|card| self.refuse_card_elsewhere(card)) {
             return Task::none();
         }
-        // With nothing to place it beside, it opens in the active channel.
-        if source.is_none()
-            && let Some(channel) = self.durable.active_channel
-            && self.refuse_channel_elsewhere(channel)
-        {
+        // With nothing to place it beside, as in a channel with no panes, it
+        // opens in the active channel.
+        let active = self.durable.active_channel.filter(|_| source.is_none());
+        if active.is_some_and(|channel| self.refuse_channel_elsewhere(channel)) {
             return Task::none();
         }
         let channel = self
             .durable
             .channels
             .iter()
-            .find(|channel| source.is_some_and(|source| channel.cards.contains(&source)))
+            .find(|channel| match source {
+                Some(source) => channel.cards.contains(&source),
+                None => active == Some(channel.id),
+            })
             .map(|channel| (channel.id, channel.project_id));
         let scope = if channel.is_some() {
             None
@@ -887,11 +843,14 @@ impl Cagents {
             .or_else(|| beside.map(|card| (card, false)));
         if let Some((card, true)) = candidate {
             self.shared_views.pending_reveals.remove(&card);
-            let jump = match (self.cards.get_mut(&card), fragment) {
-                (Some(CardRuntime::Repository(runtime)), Some(fragment)) => {
+            let jump = if let Some(CardRuntime::Repository(runtime)) = self.cards.get_mut(&card) {
+                let load = repository_task(runtime.retry_failed_open(card));
+                let jump = fragment.map_or_else(Task::none, |fragment| {
                     repository_task(runtime.preview_fragment(card, &fragment))
-                }
-                _ => Task::none(),
+                });
+                Task::batch([load, jump])
+            } else {
+                Task::none()
             };
             let update = self
                 .workspace
@@ -1033,6 +992,15 @@ mod tests {
     use super::*;
     use crate::app::tests::repository_runtime as runtime;
     use cosmic::iced::futures::StreamExt;
+
+    #[test]
+    fn a_device_too_old_to_take_edits_back_says_so() {
+        assert_eq!(
+            read_only_reason(&ReadOnly::Outdated, "mini"),
+            "mini runs an older cagents that can't take edits back; update it from the device \
+             banner"
+        );
+    }
 
     fn app() -> Cagents {
         let mut app = super::super::tests::context_inspector_test_app(true);

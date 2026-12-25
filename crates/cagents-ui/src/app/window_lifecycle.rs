@@ -1198,11 +1198,6 @@ impl Cagents {
         {
             return Some(blocker);
         }
-        if self.device_ui.dirty() {
-            return Some(
-                "The device file has unsaved edits. Return to the file to save or discard them.",
-            );
-        }
         if self.device_ui.busy() {
             return Some("Wait for the device operation to finish.");
         }

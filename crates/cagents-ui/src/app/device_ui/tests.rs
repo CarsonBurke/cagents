@@ -4,6 +4,7 @@ use crate::workspace_model::{
     ModelProject,
     delta::{EditEffects, EditReceipt},
 };
+use cosmic::widget::text_editor;
 use iced::advanced::widget::{Operation as WidgetOperation, operation};
 use iced::runtime::{UserInterface, user_interface::Cache};
 use workspace_model_sync::{ModelRequest, ModelUpdate, test_server};
@@ -111,12 +112,7 @@ fn tab_from_a_wheel_scrolled_file_focuses_the_next_file_in_directory_order() {
         .replace_file_entries("/remote/docs".into(), file_list_entries());
     let size = iced::Size::new(1200.0, 850.0);
     let mut renderer = super::super::tests::headless_renderer();
-    let mut ui = UserInterface::build(
-        app.device_file_list(false),
-        size,
-        Cache::new(),
-        &mut renderer,
-    );
+    let mut ui = UserInterface::build(app.device_file_list(), size, Cache::new(), &mut renderer);
     let original = entry_id("file-3.txt");
     ui.operate(
         &renderer,
@@ -162,7 +158,7 @@ fn tab_from_a_wheel_scrolled_file_focuses_the_next_file_in_directory_order() {
             .built(app.device_ui.entries.len())
             .contains(&3)
     );
-    let mut ui = UserInterface::build(app.device_file_list(false), size, cache, &mut renderer);
+    let mut ui = UserInterface::build(app.device_file_list(), size, cache, &mut renderer);
     let mut after_wheel = MountedFileList::default();
     ui.operate(&renderer, &mut after_wheel);
     assert_eq!(after_wheel.focus, Some(original));
@@ -1576,6 +1572,19 @@ fn remote_row_navigation_and_metadata_keep_daemon_paths() {
     assert!(links.device_ui.open);
     assert_eq!(links.device_ui.path, "/remote/folder");
     assert_eq!(links.device_ui.panel, Panel::Files);
+    // A file chosen from the folder opens in such a pane too, which reads it
+    // on the device.
+    let generation = links.device_ui.generation;
+    drop(links.update_device(Action::Loaded {
+        generation,
+        result: Ok(Reply::Directory {
+            path: "/remote/folder".into(),
+            entries: Vec::new(),
+        }),
+    }));
+    drop(links.update_device(Action::Read("notes.md".into())));
+    assert!(!links.device_ui.open);
+    assert!(device_pane(&links, "/remote/folder", "notes.md"));
 
     let mut navigation = super::super::tests::context_inspector_test_app(false);
     drop(
@@ -1759,17 +1768,17 @@ fn picking_a_linked_checkout_does_not_replace_a_known_primary() {
 #[test]
 fn opening_a_project_replaces_the_previous_directory_listing_even_on_failure() {
     for succeeds in [true, false] {
-        let mut app = loaded_file();
+        let mut app = browsed_folder();
         app.workspace_model.identity = uuid::Uuid::new_v4();
         let (publisher, requests) = super::super::workspace_model_sync::test_model_channel();
         app.workspace_model_tx = publisher;
-        drop(app.update_device(Action::DiscardChanges));
         app.device_ui.entries = vec![crate::device_service::Entry {
             name: "old-file".into(),
             directory: false,
             symlink: false,
         }];
         app.device_ui.output = "old Git output".into();
+        app.device_ui.pathspec = "src/lib.rs".into();
         drop(app.update_device(Action::Path("/remote/other".into())));
         drop(app.update_device(Action::OpenProject));
         drop(app.update_device(Action::Path("/remote/draft".into())));
@@ -1791,9 +1800,12 @@ fn opening_a_project_replaces_the_previous_directory_listing_even_on_failure() {
         accept_device_project_pick(&mut app, request);
         assert_eq!(app.device_ui.directory, Path::new("/remote/other"));
         assert_eq!(app.device_ui.path, "/remote/draft");
-        assert!(app.device_ui.file.is_none());
         assert!(app.device_ui.entries.is_empty());
         assert!(app.device_ui.output.is_empty());
+        assert!(
+            app.device_ui.pathspec.is_empty(),
+            "a path of the last folder"
+        );
         assert!(
             matches!(&app.device_ui.pending, Some(Operation::List { path })
             if path == Path::new("/remote/other"))
@@ -2041,7 +2053,7 @@ fn a_device_discovery_cannot_open_its_result_in_a_replacement_registry() {
 
 #[test]
 fn git_uses_the_browsed_directory_while_the_address_is_a_draft() {
-    let mut app = loaded_file();
+    let mut app = browsed_folder();
     drop(app.update_device(Action::Path("/remote/other-checkout".into())));
     drop(app.update_device(Action::Git(GitOperation::Commit {
         message: "change".into(),
@@ -2051,171 +2063,6 @@ fn git_uses_the_browsed_directory_while_the_address_is_a_draft() {
         if root == Path::new("/remote/project"))
     );
     assert_eq!(app.device_ui.directory, Path::new("/remote/project"));
-    assert_eq!(app.device_ui.content.text(), "unsaved draft");
-}
-
-#[test]
-fn linked_file_browses_its_parent_then_reads_and_positions_the_file() {
-    let mut app = super::super::tests::context_inspector_test_app(false);
-    drop(app.update_device(Action::OpenFile {
-        path: "/remote/project/src/main.rs".into(),
-        fragment: Some("L2:3".into()),
-    }));
-    assert!(app.device_ui.open);
-    assert!(
-        matches!(&app.device_ui.pending, Some(Operation::List { path })
-        if path == Path::new("/remote/project/src"))
-    );
-    drop(app.update_device(Action::Loaded {
-        generation: app.device_ui.generation,
-        result: Ok(Reply::Directory {
-            path: "/remote/project/src".into(),
-            entries: vec![],
-        }),
-    }));
-    assert!(
-        matches!(&app.device_ui.pending, Some(Operation::Read { root, path })
-        if root == Path::new("/remote/project/src") && path == Path::new("main.rs"))
-    );
-    assert_eq!(
-        app.device_ui.linked_file.as_deref(),
-        Some(Path::new("main.rs")),
-        "The link keeps focus intent until its read succeeds"
-    );
-    drop(app.update_device(Action::Loaded {
-        generation: app.device_ui.generation,
-        result: Ok(Reply::Text("first\nsecond\nthird".into())),
-    }));
-    assert_eq!(app.device_ui.file.as_deref(), Some(Path::new("main.rs")));
-    assert_eq!(
-        app.device_ui.content.cursor().position,
-        text_editor::Position { line: 1, column: 2 }
-    );
-    assert!(app.device_ui.linked_file.is_none());
-    assert!(app.device_ui.linked_fragment.is_none());
-    assert!(!app.device_ui.dirty());
-}
-
-#[test]
-fn a_refused_link_read_scrolls_the_new_directory_to_the_top() {
-    use iced::futures::{FutureExt, StreamExt};
-    use iced::runtime::{Action as RuntimeAction, task};
-
-    let mut app = super::super::tests::context_inspector_test_app(false);
-    app.device_ui.open = true;
-    let entries = file_list_entries();
-    app.device_ui
-        .replace_file_entries("/remote/old".into(), entries.clone());
-    let offset = FILE_ROWS.top(300);
-    drop(app.update_device(Action::FilesScrolled {
-        offset,
-        height: 680.0,
-    }));
-    drop(app.update_device(Action::OpenFile {
-        path: "/remote/deleting/file-0.txt".into(),
-        fragment: Some("L2".into()),
-    }));
-    app.project_ui.begin_deleting("/remote/deleting".into());
-
-    let mut renderer = super::super::tests::headless_renderer();
-    let size = iced::Size::new(1200.0, 850.0);
-    let mut ui = UserInterface::build(
-        app.device_file_list(false),
-        size,
-        Cache::new(),
-        &mut renderer,
-    );
-    ui.operate(
-        &renderer,
-        &mut operation::scrollable::scroll_to(
-            widget::Id::new(FILE_LIST_SCROLL),
-            iced::widget::scrollable::AbsoluteOffset {
-                x: None,
-                y: Some(offset),
-            },
-        ),
-    );
-    let cache = ui.into_cache();
-    let effect = app.update_device(Action::Loaded {
-        generation: app.device_ui.generation,
-        result: Ok(Reply::Directory {
-            path: "/remote/deleting".into(),
-            entries,
-        }),
-    });
-    assert_eq!(app.device_ui.directory, Path::new("/remote/deleting"));
-    assert!(app.device_ui.pending.is_none());
-    assert!(app.device_ui.linked_file.is_none());
-    assert!(app.device_ui.linked_fragment.is_none());
-    assert!(app.status.is_some());
-    assert_eq!(app.device_ui.file_list.scroll.current(), 0.0);
-
-    let mut ui = UserInterface::build(app.device_file_list(false), size, cache, &mut renderer);
-    let mut before = MountedFileList::default();
-    ui.operate(&renderer, &mut before);
-    assert_eq!(before.offset, Some(offset));
-    let mut effects = task::into_stream(effect).expect("reset the mounted scrollable");
-    let Some(RuntimeAction::Widget(mut scroll)) = effects.next().now_or_never().flatten() else {
-        panic!("the directory reply must emit a scroll operation");
-    };
-    ui.operate(&renderer, scroll.as_mut());
-    let mut after = MountedFileList::default();
-    ui.operate(&renderer, &mut after);
-    assert_eq!(after.offset, Some(0.0));
-}
-
-#[test]
-fn browsing_away_while_a_link_loads_drops_the_linked_file_read() {
-    let mut app = super::super::tests::context_inspector_test_app(false);
-    drop(app.update_device(Action::OpenFile {
-        path: "/remote/project/src/main.rs".into(),
-        fragment: Some("L2:3".into()),
-    }));
-    drop(app.update_device(Action::Path("/remote/other".into())));
-    drop(app.update_device(Action::Browse));
-    for path in ["/remote/project/src", "/remote/other"] {
-        drop(app.update_device(Action::Loaded {
-            generation: app.device_ui.generation,
-            result: Ok(Reply::Directory {
-                path: path.into(),
-                entries: Vec::new(),
-            }),
-        }));
-    }
-    assert_eq!(app.device_ui.directory, Path::new("/remote/other"));
-    assert!(!app.device_ui.busy);
-    assert!(app.device_ui.linked_file.is_none());
-    assert!(app.device_ui.linked_fragment.is_none());
-}
-
-#[test]
-fn linked_image_reads_the_exact_device_file_without_listing_its_parent() {
-    let mut app = super::super::tests::context_inspector_test_app(false);
-    let path = PathBuf::from("/remote/worktree/docs/界 #% literal-*.PNG");
-    let task = app.update_device(Action::OpenFile {
-        path: path.clone(),
-        fragment: None,
-    });
-    assert!(app.device_ui.open && app.device_ui.busy && app.device_ui.can_close());
-    assert!(
-        matches!(&app.device_ui.pending, Some(Operation::ReadImage { root, path: sent })
-        if root == Path::new("/") && *sent == path)
-    );
-    assert_eq!(app.device_ui.image.as_ref().unwrap().path, path);
-    assert!(app.device_ui.linked_file.is_none());
-    let handle = iced::widget::image::Handle::from_rgba(1, 1, vec![3, 240, 3, 255]);
-    drop(app.update_device(Action::ImageLoaded {
-        generation: app.device_ui.generation,
-        result: Ok(handle),
-    }));
-    assert!(!app.device_ui.open && !app.device_ui.busy);
-    assert!(app.device_ui.pending.is_none() && app.device_ui.image.is_none());
-    assert!(app.chat_ui.image_dialog.is_some());
-    assert!(
-        app.device_ui.file.is_none(),
-        "an image never becomes editable text"
-    );
-    drop(task);
 }
 
 /// An image chosen from the Files list closes back into that list, with
@@ -2288,7 +2135,7 @@ fn closing_a_listed_image_returns_to_its_row() {
     );
     // The row it names is the one drawn for that file.
     let size = iced::Size::new(1200.0, 800.0);
-    let mut view = app.device_file_list(false);
+    let mut view = app.device_file_list();
     let renderer = super::super::tests::headless_renderer();
     let mut tree = iced::advanced::widget::Tree::new(view.as_widget());
     let node = view.as_widget_mut().layout(
@@ -2327,10 +2174,9 @@ fn closing_a_listed_image_returns_to_its_row() {
 #[test]
 fn cancelled_device_image_cannot_reopen_or_replace_a_newer_request() {
     let mut app = super::super::tests::context_inspector_test_app(false);
-    let old = app.update_device(Action::OpenFile {
-        path: "/remote/old.png".into(),
-        fragment: None,
-    });
+    app.device_ui.open = true;
+    app.device_ui.directory = "/remote".into();
+    let old = app.update_device(Action::Read("old.png".into()));
     let old_generation = app.device_ui.generation;
     let aborted = app.device_ui.image.as_ref().unwrap().task.clone();
     drop(app.update_device(Action::Close));
@@ -2346,10 +2192,7 @@ fn cancelled_device_image_cannot_reopen_or_replace_a_newer_request() {
         result: Ok(handle()),
     }));
     assert!(app.chat_ui.image_dialog.is_none());
-    let new = app.update_device(Action::OpenFile {
-        path: "/remote/new.png".into(),
-        fragment: None,
-    });
+    let new = app.update_device(Action::Read("new.png".into()));
     let new_generation = app.device_ui.generation;
     drop(app.update_device(Action::ImageLoaded {
         generation: old_generation,
@@ -2385,85 +2228,58 @@ fn browsing_an_image_uses_its_device_directory_and_the_same_read_only_gallery() 
         matches!(&app.device_ui.pending, Some(Operation::ReadImage { path, .. })
         if path == Path::new("/remote/selected-worktree/docs/image #%.png"))
     );
-    assert!(app.device_ui.file.is_none());
     drop(app.update_device(Action::Close));
     drop(task);
 }
 
 #[test]
-fn closing_device_tools_discards_late_file_and_project_reads() {
-    for action in [
-        Action::Read("/remote/old-project/notes.md".into()),
-        Action::OpenProject,
-    ] {
-        let mut app = super::super::tests::context_inspector_test_app(false);
-        app.device_ui.open = true;
-        app.device_ui.directory = "/remote/old-project".into();
-        app.device_ui.path = "/remote/old-project".into();
-        drop(app.update_device(action));
-        assert!(matches!(
-            &app.device_ui.pending,
-            Some(Operation::Read { path, .. } | Operation::Discover { path })
-                if path.starts_with("/remote/old-project")
-        ));
-        assert!(app.device_ui.busy && app.device_ui.can_close());
-        let abandoned = app.device_ui.generation;
-        drop(app.update_device(Action::Close));
-        assert!(!app.device_ui.open && !app.device_ui.busy);
-        assert!(app.device_ui.pending.is_none());
+fn closing_device_tools_discards_a_late_project_read() {
+    let mut app = browsed_folder();
+    drop(app.update_device(Action::OpenProject));
+    assert!(matches!(
+        &app.device_ui.pending,
+        Some(Operation::Discover { path }) if path == Path::new("/remote/project")
+    ));
+    assert!(app.device_ui.busy && app.device_ui.can_close());
+    let abandoned = app.device_ui.generation;
+    drop(app.update_device(Action::Close));
+    assert!(!app.device_ui.open && !app.device_ui.busy);
+    assert!(app.device_ui.pending.is_none());
 
-        drop(app.update_device(Action::OpenAt("/remote/new-project".into())));
-        let current = app.device_ui.generation;
-        assert_ne!(current, abandoned);
-        assert!(matches!(
-            &app.device_ui.pending,
-            Some(Operation::List { path }) if path == Path::new("/remote/new-project")
-        ));
-        drop(app.update_device(Action::Loaded {
-            generation: abandoned,
-            result: Err("abandoned read failed".into()),
-        }));
-        assert!(app.device_ui.open && app.device_ui.busy);
-        assert_eq!(app.device_ui.generation, current);
-        assert!(app.device_ui.notice.is_none());
-    }
+    drop(app.update_device(Action::OpenAt("/remote/new-project".into())));
+    let current = app.device_ui.generation;
+    assert_ne!(current, abandoned);
+    assert!(matches!(
+        &app.device_ui.pending,
+        Some(Operation::List { path }) if path == Path::new("/remote/new-project")
+    ));
+    drop(app.update_device(Action::Loaded {
+        generation: abandoned,
+        result: Err("abandoned read failed".into()),
+    }));
+    assert!(app.device_ui.open && app.device_ui.busy);
+    assert_eq!(app.device_ui.generation, current);
+    assert!(app.device_ui.notice.is_none());
 }
 
+/// A press on a file while the device works opens nothing, and closing
+/// abandons a listing but not Git's work.
 #[test]
-fn linked_image_preserves_unsaved_device_text_and_busy_operation_guards() {
-    let mut app = loaded_file();
-    let generation = app.device_ui.generation;
-    drop(app.update_device(Action::OpenFile {
-        path: "/remote/image.png".into(),
-        fragment: None,
-    }));
-    assert!(app.device_ui.dirty() && app.device_ui.image.is_none());
-    assert_eq!(app.device_ui.content.text(), "unsaved draft");
-    assert_eq!(app.device_ui.generation, generation);
-    assert!(
-        app.device_ui
-            .notice
-            .as_deref()
-            .unwrap()
-            .contains("Unsaved changes")
-    );
-
-    drop(app.update_device(Action::DiscardChanges));
+fn a_busy_dialog_opens_no_file_and_sees_git_work_through() {
+    let mut app = browsed_folder();
+    let panes = app.cards.len();
     drop(app.update_device(Action::Git(GitOperation::Status)));
     let generation = app.device_ui.generation;
-    drop(app.update_device(Action::OpenFile {
-        path: "/remote/image.png".into(),
-        fragment: None,
-    }));
+    for name in ["image.png", "notes.md"] {
+        drop(app.update_device(Action::Read(name.into())));
+    }
     assert_eq!(app.device_ui.generation, generation);
     assert!(app.device_ui.image.is_none());
+    assert_eq!(app.cards.len(), panes);
     assert!(matches!(app.device_ui.pending, Some(Operation::Git { .. })));
     assert!(!app.device_ui.can_close());
     drop(app.update_device(Action::Close));
-    assert!(
-        app.device_ui.busy,
-        "Git work cannot be cancelled using the image path"
-    );
+    assert!(app.device_ui.open && app.device_ui.busy);
     // A listing is only a read, so closing abandons it.
     drop(app.update_device(Action::Loaded {
         generation,
@@ -2473,32 +2289,6 @@ fn linked_image_preserves_unsaved_device_text_and_busy_operation_guards() {
     assert!(app.device_ui.busy && app.device_ui.can_close());
     drop(app.update_device(Action::Close));
     assert!(!app.device_ui.busy && !app.device_ui.open);
-    // A linked file abandoned while its folder lists isn't read later,
-    // into whatever folder the dialog lists next.
-    drop(app.update_device(Action::OpenFile {
-        path: "/remote/notes.md".into(),
-        fragment: None,
-    }));
-    assert!(matches!(
-        app.device_ui.pending,
-        Some(Operation::List { .. })
-    ));
-    drop(app.update_device(Action::Close));
-    assert!(!app.device_ui.open);
-    drop(app.update_device(Action::Open));
-    drop(app.update_device(Action::Loaded {
-        generation: app.device_ui.generation,
-        result: Ok(Reply::Directory {
-            path: "/elsewhere".into(),
-            entries: Vec::new(),
-        }),
-    }));
-    assert!(
-        app.device_ui.pending.is_none(),
-        "{:?}",
-        app.device_ui.pending
-    );
-    assert!(app.device_ui.notice.is_none());
 }
 
 #[test]
@@ -3812,234 +3602,13 @@ fn remote_sidebar_commands_create_channels_and_open_the_matching_device_tool() {
     assert_eq!(project_ui::scope_resolutions(), resolutions);
 }
 
-#[test]
-fn linked_coordinates_preserve_unicode_boundaries_and_clamp_to_the_file() {
-    let mut state = State {
-        content: text_editor::Content::with_text("first\néx"),
-        ..State::default()
-    };
-    state.jump_to_fragment("L2:2");
-    assert_eq!(
-        state.content.cursor().position,
-        text_editor::Position { line: 1, column: 2 }
-    );
-    state.jump_to_fragment("L99:99");
-    assert_eq!(
-        state.content.cursor().position,
-        text_editor::Position { line: 1, column: 3 }
-    );
-}
-
-fn editor_revision(inode: u64) -> FileRevision {
-    serde_json::from_value(serde_json::json!({
-        "device": 3, "inode": inode, "changed_seconds": 7, "changed_nanoseconds": 9,
-    }))
-    .unwrap()
-}
-
-fn acknowledge_editor_save(app: &mut Cagents, durability_error: Option<&str>) {
-    let generation = app.device_ui.generation;
-    drop(app.update_device(Action::EditorLoaded {
-        generation,
-        result: Ok(editor::Reply::Saved(editor::Saved {
-            revision: Some(editor_revision(generation + 10)),
-            durability_error: durability_error.map(str::to_owned),
-        })),
-    }));
-}
-
-fn loaded_file() -> Cagents {
+/// The dialog on `/remote/project`, listed and idle.
+fn browsed_folder() -> Cagents {
     let mut app = super::super::tests::context_inspector_test_app(false);
     app.device_ui.open = true;
     app.device_ui.directory = "/remote/project".into();
     app.device_ui.path = "/remote/project".into();
-    drop(app.update_device(Action::Read("first".into())));
-    drop(app.update_device(Action::EditorLoaded {
-        generation: app.device_ui.generation,
-        result: Ok(editor::Reply::Read(editor::Loaded {
-            text: "original".into(),
-            revision: Some(editor_revision(1)),
-        })),
-    }));
-    assert!(!app.device_ui.dirty());
-    app.device_ui.replace_content_text("unsaved draft");
     app
-}
-
-/// Files shows a file a copy saved again however it names it: from the
-/// file's own folder, or from a folder above it as a project or a chat
-/// link opens it. A different file, or one with edits in Files, stays.
-#[test]
-fn files_reloads_the_file_a_copy_saved_by_its_whole_path() {
-    for (directory, file) in [
-        ("/remote/project/docs", "notes.md"),
-        ("/remote/project", "docs/notes.md"),
-    ] {
-        let mut app = super::super::tests::context_inspector_test_app(false);
-        app.device_ui.open = true;
-        app.device_ui.directory = directory.into();
-        app.device_ui.path = directory.into();
-        drop(app.update_device(Action::Read(file.into())));
-        drop(app.update_device(Action::EditorLoaded {
-            generation: app.device_ui.generation,
-            result: Ok(editor::Reply::Read(editor::Loaded {
-                text: "notes".into(),
-                revision: Some(editor_revision(1)),
-            })),
-        }));
-        assert!(!app.device_ui.busy);
-
-        drop(app.reload_device_file_saved_elsewhere(
-            Path::new("/remote/project/docs"),
-            Path::new("other.md"),
-        ));
-        assert!(!app.device_ui.busy, "another file stays");
-
-        app.device_ui.replace_content_text("edited in Files");
-        drop(app.reload_device_file_saved_elsewhere(
-            Path::new("/remote/project/docs"),
-            Path::new("notes.md"),
-        ));
-        assert!(!app.device_ui.busy, "edits in Files stay");
-
-        app.device_ui.replace_content_text("notes");
-        drop(app.reload_device_file_saved_elsewhere(
-            Path::new("/remote/project/docs"),
-            Path::new("notes.md"),
-        ));
-        assert!(
-            matches!(
-                &app.device_ui.pending,
-                Some(Operation::Read { root, path })
-                    if root == Path::new(directory) && path == Path::new(file)
-            ),
-            "{directory} {file}: {:?}",
-            app.device_ui.pending
-        );
-    }
-}
-
-#[test]
-fn markdown_opens_rendered_and_toggles_to_its_text_and_back() {
-    let mut app = super::super::tests::context_inspector_test_app(false);
-    app.device_ui.open = true;
-    app.device_ui.directory = "/remote/project".into();
-    app.device_ui.path = "/remote/project".into();
-    drop(app.update_device(Action::Read("notes.md".into())));
-    drop(app.update_device(Action::Loaded {
-        generation: app.device_ui.generation,
-        result: Ok(Reply::Text("# Plan\n\nFirst".into())),
-    }));
-    assert!(app.device_ui.preview.is_some(), "Markdown opens rendered");
-
-    drop(app.update_device(Action::Preview(false)));
-    assert!(app.device_ui.preview.is_none());
-    app.device_ui.replace_content_text("# Plan\n\nSecond");
-    drop(app.update_device(Action::Preview(true)));
-    let rendered = |app: &Cagents| format!("{:?}", app.device_ui.preview.as_ref().unwrap().items);
-    assert!(
-        rendered(&app).contains("Second"),
-        "the preview shows the draft"
-    );
-
-    drop(app.update_device(Action::DiscardChanges));
-    assert!(app.device_ui.preview.is_some(), "discarding keeps the mode");
-    assert!(
-        rendered(&app).contains("First"),
-        "and renders the saved text"
-    );
-}
-
-#[test]
-fn plain_text_and_markdown_opened_at_a_place_show_their_text() {
-    let mut app = loaded_file();
-    assert!(
-        app.device_ui.preview.is_none(),
-        "a plain file has no preview"
-    );
-    drop(app.update_device(Action::Preview(true)));
-    assert!(app.device_ui.preview.is_none());
-
-    drop(app.update_device(Action::DiscardChanges));
-    drop(app.update_device(Action::OpenFile {
-        path: "/remote/project/notes.md".into(),
-        fragment: Some("L2".into()),
-    }));
-    if matches!(&app.device_ui.pending, Some(Operation::List { .. })) {
-        drop(app.update_device(Action::Loaded {
-            generation: app.device_ui.generation,
-            result: Ok(Reply::Directory {
-                path: "/remote/project".into(),
-                entries: vec![],
-            }),
-        }));
-    }
-    assert!(matches!(
-        &app.device_ui.pending,
-        Some(Operation::Read { .. })
-    ));
-    drop(app.update_device(Action::Loaded {
-        generation: app.device_ui.generation,
-        result: Ok(Reply::Text("# Plan\n\nFirst".into())),
-    }));
-    assert_eq!(app.device_ui.file, Some("notes.md".into()));
-    assert!(
-        app.device_ui.preview.is_none(),
-        "a link to a line opens the text, where the line is"
-    );
-}
-
-#[test]
-fn git_output_and_back_preserve_the_loaded_file_and_unsaved_draft() {
-    let mut app = loaded_file();
-    drop(app.update_device(Action::Git(GitOperation::Status)));
-    assert_eq!(app.device_ui.panel, Panel::Changes);
-    drop(app.update_device(Action::Loaded {
-        generation: app.device_ui.generation,
-        result: Ok(Reply::Text("git status output".into())),
-    }));
-    assert_eq!(app.device_ui.output, "git status output");
-    drop(app.update_device(Action::BackToFile));
-    assert_eq!(app.device_ui.panel, Panel::Files);
-    assert_eq!(app.device_ui.file, Some("first".into()));
-    assert_eq!(app.device_ui.directory, PathBuf::from("/remote/project"));
-    assert_eq!(app.device_ui.original, "original");
-    assert_eq!(app.device_ui.content.text(), "unsaved draft");
-    drop(app.update_device(Action::Save));
-    assert!(
-        matches!(&app.device_ui.pending, Some(Operation::Write { path, expected, content, .. })
-        if path == &PathBuf::from("first") && expected == "original" && content == "unsaved draft")
-    );
-}
-
-#[test]
-fn derived_stage_path_follows_selection_but_keeps_an_explicit_path_within_its_root() {
-    let mut app = loaded_file();
-    drop(app.update_device(Action::DiscardChanges));
-    drop(app.update_device(Action::Read("second".into())));
-    drop(app.update_device(Action::Loaded {
-        generation: app.device_ui.generation,
-        result: Ok(Reply::Text("second content".into())),
-    }));
-    assert_eq!(app.device_ui.pathspec, "second");
-    drop(app.update_device(Action::Pathspec("explicit".into())));
-    drop(app.update_device(Action::Read("third".into())));
-    drop(app.update_device(Action::Loaded {
-        generation: app.device_ui.generation,
-        result: Ok(Reply::Text("third content".into())),
-    }));
-    assert_eq!(app.device_ui.pathspec, "explicit");
-    app.device_ui.path = "/another/project".into();
-    drop(app.update_device(Action::Browse));
-    drop(app.update_device(Action::Loaded {
-        generation: app.device_ui.generation,
-        result: Ok(Reply::Directory {
-            path: "/another/project".into(),
-            entries: Vec::new(),
-        }),
-    }));
-    assert!(app.device_ui.pathspec.is_empty());
-    assert!(app.device_ui.pathspec_auto);
 }
 
 #[test]
@@ -4087,7 +3656,6 @@ fn changes_keeps_drafts_typed_while_loading_the_root_and_git_status() {
         }),
     }));
     assert_eq!(app.device_ui.pathspec, "src/lib.rs");
-    assert!(!app.device_ui.pathspec_auto);
     assert_eq!(app.device_ui.commit_message, "Fix startup");
 
     let generation = app.device_ui.generation;
@@ -4214,12 +3782,11 @@ fn worktrees_keeps_drafts_typed_while_listing_worktrees() {
 }
 
 #[test]
-fn tool_modes_request_their_context_without_losing_an_unsaved_editor() {
-    let mut app = loaded_file();
+fn tool_modes_request_their_context_and_keep_their_output() {
+    let mut app = browsed_folder();
     app.device_ui.output = "Old output".into();
     drop(app.update_device(Action::Panel(Panel::Changes)));
     assert_eq!(app.device_ui.panel, Panel::Changes);
-    assert_eq!(app.device_ui.pathspec, "first");
     assert_eq!(app.device_ui.output, "Old output");
     assert!(matches!(
         app.device_ui.pending,
@@ -4249,192 +3816,59 @@ fn tool_modes_request_their_context_without_losing_an_unsaved_editor() {
     }));
     drop(app.update_device(Action::Panel(Panel::Files)));
     assert_eq!(app.device_ui.panel, Panel::Files);
-    assert_eq!(app.device_ui.content.text(), "unsaved draft");
     assert_eq!(app.device_ui.output, "Git status");
     assert_eq!(app.device_ui.worktree_output, "Worktrees");
     assert!(app.device_ui.pending.is_none());
 }
 
 #[test]
-fn window_close_preserves_device_edits_until_explicit_resolution() {
-    let mut app = loaded_file();
+fn closing_the_window_waits_for_the_device_to_finish() {
+    let mut app = browsed_folder();
     let window = cosmic::iced::window::Id::unique();
     app.core.set_main_window_id(Some(window));
+    drop(app.update_device(Action::Git(GitOperation::Commit {
+        message: "Fix startup".into(),
+    })));
     drop(app.update(Message::WindowCloseRequested(window)));
     assert!(app.window_exit.exit.is_none());
     assert_eq!(app.dialogs.transient_work_close, Some(window));
-    assert_eq!(app.device_ui.content.text(), "unsaved draft");
-    drop(app.update(Message::ReturnToDeviceBeforeClose));
+    drop(app.update(Message::CancelTransientWorkClose));
     assert!(app.dialogs.transient_work_close.is_none());
     assert!(app.device_ui.open);
-    drop(app.update_device(Action::Save));
-    drop(app.update(Message::WindowCloseRequested(window)));
-    assert!(
-        app.window_exit.exit.is_none(),
-        "an in-flight save must keep the UI alive"
-    );
     drop(app.update_device(Action::Loaded {
         generation: app.device_ui.generation,
-        result: Err("write failed".into()),
+        result: Err("Commit rejected".into()),
     }));
-    drop(app.update(Message::CancelTransientWorkClose));
-    assert!(
-        app.device_ui.dirty(),
-        "failed save must not clear the dirty buffer"
-    );
-    drop(app.update(Message::WindowCloseRequested(window)));
-    assert!(app.window_exit.exit.is_none());
-    drop(app.update(Message::CancelTransientWorkClose));
-    drop(app.update_device(Action::DiscardChanges));
     drop(app.update(Message::WindowCloseRequested(window)));
     assert!(app.window_exit.exit.is_some());
 }
 
+/// Files opens a listed file in this computer's app from the device's path
+/// while its dialog covers the workspace. The copy's progress, its failure
+/// and the opener's go to the dialog while it is open, since the window's
+/// notices can't be opened over it, and so does why a copy is read-only.
 #[test]
-fn unsaved_file_blocks_navigation_and_close_until_explicit_save_or_discard() {
-    for action in [
-        Action::Close,
-        Action::Open,
-        Action::OpenFile {
-            path: "/other/file.rs".into(),
-            fragment: Some("L2".into()),
-        },
-        Action::OpenIn {
-            path: Some("/other".into()),
-            panel: Panel::Changes,
-        },
-        Action::Configure,
-        Action::EditDevice(1),
-        Action::Browse,
-        Action::Visit("/elsewhere".into()),
-        Action::Read("second".into()),
-        Action::OpenProject,
-        Action::ChooseProject,
-    ] {
-        let mut app = loaded_file();
-        let generation = app.device_ui.generation;
-        drop(app.update_device(action));
-        assert_eq!(app.device_ui.generation, generation);
-        assert!(!app.device_ui.busy);
-        assert!(app.device_ui.open);
-        assert_eq!(app.device_ui.file, Some("first".into()));
-        assert_eq!(app.device_ui.content.text(), "unsaved draft");
-        assert!(
-            app.device_ui
-                .notice
-                .as_deref()
-                .unwrap()
-                .contains("Unsaved changes")
-        );
-    }
-    let mut app = loaded_file();
-    // Escape follows the application's shared modal cancellation path.
-    drop(app.cancel_form_dialog());
-    assert!(app.device_ui.open);
-    assert_eq!(app.device_ui.content.text(), "unsaved draft");
-    drop(app.update_device(Action::DiscardChanges));
-    assert_eq!(app.device_ui.content.text(), "original");
-    assert!(!app.device_ui.dirty());
-    drop(app.update_device(Action::Close));
-    assert!(!app.device_ui.open);
-    let mut app = loaded_file();
-    drop(app.update_device(Action::Save));
-    acknowledge_editor_save(&mut app, None);
-    assert!(!app.device_ui.dirty());
-    drop(app.update_device(Action::Read("second".into())));
-    assert!(
-        matches!(&app.device_ui.pending, Some(Operation::Read { path, .. }) if path == &PathBuf::from("second"))
-    );
-}
-
-#[test]
-fn save_acknowledgement_leaves_edits_made_during_the_write_dirty() {
-    for (durability_error, notice) in [
-        // The later edits aren't on the device, so it doesn't say saved.
-        (None, None),
-        (
-            Some("directory sync failed"),
-            Some(
-                "Saved on the device, but it might not survive a power cut there, because its disk didn't confirm it: directory sync failed",
-            ),
-        ),
-    ] {
-        let mut app = loaded_file();
-        drop(app.update_device(Action::Save));
-        let generation = app.device_ui.generation;
-        drop(app.update_device(Action::Edit(text_editor::Action::Move(
-            text_editor::Motion::DocumentEnd,
-        ))));
-        drop(app.update_device(Action::Edit(text_editor::Action::Edit(
-            text_editor::Edit::Insert('!'),
-        ))));
-        assert_eq!(app.device_ui.content.text(), "unsaved draft!");
-
-        drop(app.update_device(Action::Save));
-        assert_eq!(app.device_ui.generation, generation);
-        assert!(matches!(&app.device_ui.pending,
-            Some(Operation::Write { expected, content, .. })
-                if expected == "original" && content == "unsaved draft"
-        ));
-        acknowledge_editor_save(&mut app, durability_error);
-        assert!(!app.device_ui.busy);
-        assert_eq!(app.device_ui.notice.as_deref(), notice);
-        assert_eq!(app.device_ui.content.text(), "unsaved draft!");
-        assert!(app.device_ui.dirty());
-
-        drop(app.update_device(Action::Save));
-        assert!(matches!(&app.device_ui.pending,
-            Some(Operation::Write { expected, content, .. })
-                if expected == "unsaved draft" && content == "unsaved draft!"
-        ));
-        acknowledge_editor_save(&mut app, None);
-        assert_eq!(app.device_ui.content.text(), "unsaved draft!");
-        assert!(!app.device_ui.dirty());
-    }
-}
-
-/// Files opens the open file in this computer's app from the device's
-/// path while its dialog covers the workspace. The copy's progress, its
-/// failure and the opener's go to the dialog while it is open, since
-/// the window's notices can't be opened over it; what the copy is, saving
-/// back to the device or read-only and with or without the unsaved edits,
-/// is said once it has opened.
-#[test]
-fn files_opens_the_saved_file_in_this_computers_app() {
-    let opening = |app: &Cagents| {
-        app.external_opens
-            .device_file_opens
-            .values()
-            .map(|open| open.source.path().to_owned())
-            .collect::<Vec<_>>()
-    };
+fn a_copy_opened_from_files_reports_to_the_dialog() {
     // What the window's notices hold, which `update` reports `status` to.
-    let in_window = |app: &Cagents, message: &str| {
-        app.status
-            .iter()
-            .chain(app.notices.recent().map(|entry| &entry.notice))
-            .any(|notice| notice.message == message)
-    };
     let only = |app: &Cagents| {
         let mut ids = app.external_opens.device_file_opens.keys().copied();
         let id = ids.next().unwrap();
         assert!(ids.next().is_none());
         id
     };
-    let mut app = loaded_file();
+    let open = || Action::OpenListedInSystemApp("report.pdf".into());
+    let mut app = listed_files();
     app.status = None;
-    drop(app.update_device(Action::OpenInSystemApp));
-    assert_eq!(opening(&app), [PathBuf::from("/remote/project/first")]);
+    drop(app.update_device(open()));
     assert_eq!(
         app.device_ui.notice.as_deref(),
-        Some("Opening first from the device…")
+        Some("Opening report.pdf from the device…")
     );
     assert!(app.status.is_none(), "the dialog says it, not the window");
     assert!(app.device_ui.open && !app.device_ui.busy);
-    assert_eq!(app.device_ui.content.text(), "unsaved draft");
-    drop(app.update_device(Action::OpenInSystemApp));
+    drop(app.update_device(open()));
     assert_eq!(
-        opening(&app).len(),
+        dialog_opens(&app).len(),
         1,
         "a copy under way isn't started twice"
     );
@@ -4443,16 +3877,15 @@ fn files_opens_the_saved_file_in_this_computers_app() {
     drop(app.update(Message::DeviceFileFetched(
         id,
         Ok(Box::new(super::file_ui::Fetched {
-            copy: "/cache/first".into(),
-            save_back: Some(Err(super::file_ui::ReadOnly::Outdated)),
+            copy: "/cache/report.pdf".into(),
+            save_back: Some(Err(super::file_ui::ReadOnly::NotText)),
         })),
     )));
     assert_eq!(
         app.device_ui.notice.as_deref(),
         Some(
-            "Opened first as saved on the device, without your unsaved edits here; \
-                 save first to include them. The copy is read-only: the device runs an older \
-                 cagents that can't take edits back; update it from the device banner."
+            "Opened a read-only copy of report.pdf: the device runs an older cagents that \
+             takes back only text files up to 512 KiB; update it from the device banner."
         )
     );
     assert!(
@@ -4460,90 +3893,37 @@ fn files_opens_the_saved_file_in_this_computers_app() {
         "a read-only copy isn't watched"
     );
     drop(app.update(Message::SystemFileOpened {
-        name: "first".into(),
+        name: "report.pdf".into(),
         in_dialog: true,
         result: Err("no application handles it".into()),
     }));
     assert_eq!(
         app.device_ui.notice.as_deref(),
-        Some("Couldn't open first in its default app.\nno application handles it")
+        Some("Couldn't open report.pdf in its default app.\nno application handles it")
     );
-    assert!(!in_window(&app, "Couldn't open first in its default app."));
-
-    // A press after a save copies the saved file again rather than
-    // joining the copy of what was saved before.
-    let mut app = loaded_file();
-    drop(app.update_device(Action::OpenInSystemApp));
-    drop(app.update_device(Action::Save));
-    drop(app.update_device(Action::Loaded {
-        generation: app.device_ui.generation,
-        result: Ok(Reply::Saved),
-    }));
-    assert!(!app.device_ui.dirty());
-    drop(app.update_device(Action::OpenInSystemApp));
-    assert_eq!(opening(&app).len(), 2);
-    let saved = blake3::hash(b"unsaved draft");
-    let (&id, _) = app
-        .external_opens
-        .device_file_opens
-        .iter()
-        .find(|(_, open)| open.dialog.as_ref().unwrap().saved == Some(saved))
-        .unwrap();
-    let test = super::device_copy::tests::writable("/remote/project", "first", "unsaved draft");
-    let copy = test.copy.clone();
-    drop(app.update(Message::DeviceFileFetched(
-        id,
-        Ok(Box::new(super::file_ui::Fetched {
-            copy: copy.clone(),
-            save_back: Some(Ok(test.writable.clone())),
-        })),
-    )));
-    assert_eq!(
-        app.device_ui.notice.as_deref(),
-        Some("Opened first in this computer's app. Saves there go back to the device.")
-    );
-    assert!(
-        app.external_opens
-            .device_copies
-            .values()
-            .any(|watched| watched.copy == copy),
-        "a writable copy is watched"
-    );
+    assert!(!in_window(
+        &app,
+        "Couldn't open report.pdf in its default app."
+    ));
 
     // A failed copy says why in the dialog, or in the window's notices
     // once the dialog has closed.
     for close in [false, true] {
-        let mut app = loaded_file();
+        let mut app = listed_files();
         app.status = None;
-        drop(app.update_device(Action::DiscardChanges));
-        drop(app.update_device(Action::OpenInSystemApp));
+        drop(app.update_device(open()));
         let id = only(&app);
         if close {
             drop(app.update_device(Action::Close));
             assert!(!app.device_ui.open);
         }
-        drop(app.update(Message::DeviceFileFetched(
-            id,
-            Err("first isn't on the device any more.".into()),
-        )));
-        let error = "first isn't on the device any more.";
+        let error = "report.pdf isn't on the device any more.";
+        drop(app.update(Message::DeviceFileFetched(id, Err(error.into()))));
         assert_eq!(in_window(&app, error), close);
         if !close {
             assert_eq!(app.device_ui.notice.as_deref(), Some(error));
         }
     }
-
-    let mut app = loaded_file();
-    app.device_ui.busy = true;
-    drop(app.update_device(Action::OpenInSystemApp));
-    assert!(
-        opening(&app).is_empty(),
-        "nothing opens while the dialog is busy"
-    );
-    let mut app = loaded_file();
-    app.device_ui.open = false;
-    drop(app.update_device(Action::OpenInSystemApp));
-    assert!(opening(&app).is_empty(), "only the open dialog asks");
 }
 
 /// A dialog on `/remote/project` listing a PDF, a text file, a linked
@@ -4567,115 +3947,184 @@ fn listed_files() -> Cagents {
     app
 }
 
-/// What the dialog is copying here, by device path, and whether each
-/// copy started from loaded text.
-fn dialog_opens(app: &Cagents) -> Vec<(PathBuf, Option<blake3::Hash>)> {
+/// Whether the window's notices, or the one it is about to post, say `message`.
+fn in_window(app: &Cagents, message: &str) -> bool {
+    app.status
+        .iter()
+        .chain(app.notices.recent().map(|entry| &entry.notice))
+        .any(|notice| notice.message == message)
+}
+
+/// What the dialog is copying here, by device path.
+fn dialog_opens(app: &Cagents) -> Vec<PathBuf> {
     app.external_opens
         .device_file_opens
         .values()
-        .map(|open| {
-            (
-                open.source.path().to_owned(),
-                open.dialog.as_ref().unwrap().saved,
-            )
-        })
+        .filter(|open| open.in_dialog)
+        .map(|open| open.source.path().to_owned())
         .collect()
 }
 
-/// A file Read refuses as binary, not UTF-8 or too large takes the open
-/// file's place, saying why and offering this computer's app, which
-/// copies the device's file at its absolute path. Any other failure
-/// stays a failure.
+/// Choosing a listed file closes the dialog and opens the file in a pane
+/// on the dialog's folder. Chosen again, the pane comes back with the text
+/// typed in it rather than opening twice or reading the file over it.
 #[test]
-fn a_file_files_cannot_show_offers_this_computers_app() {
-    use crate::device_service::ReadRefusal;
-    for refusal in [
-        ReadRefusal::Binary,
-        ReadRefusal::NotUtf8,
-        ReadRefusal::TooLarge,
-    ] {
-        let mut app = listed_files();
-        drop(app.update_device(Action::Read("notes.txt".into())));
-        drop(app.update_device(Action::EditorLoaded {
-            generation: app.device_ui.generation,
-            result: Ok(editor::Reply::Read(editor::Loaded {
-                text: "notes".into(),
-                revision: Some(editor_revision(1)),
-            })),
-        }));
-        drop(app.update_device(Action::Read("report.pdf".into())));
-        // An editor read reports the daemon's refusal as its message
-        // alone, from the editor operation or an older daemon's Read.
-        drop(app.update_device(Action::EditorLoaded {
-            generation: app.device_ui.generation,
-            result: Err(refusal.message().into()),
-        }));
-        let refused = app.device_ui.refused.as_ref().expect("shown as refused");
-        assert_eq!(refused.name, Path::new("report.pdf"));
-        assert_eq!(refused.refusal, refusal);
-        assert!(
-            app.device_ui.file.is_none(),
-            "nothing is left to edit or save"
-        );
-        assert!(app.device_ui.file_revision.is_none());
-        assert!(!app.device_ui.dirty());
-        assert_eq!(app.device_ui.content.text(), "");
-        assert!(app.device_ui.notice.is_none(), "the placeholder says why");
-
-        drop(app.update_device(Action::OpenListedInSystemApp("report.pdf".into())));
-        assert_eq!(
-            dialog_opens(&app),
-            [(PathBuf::from("/remote/project/report.pdf"), None)]
-        );
-        assert_eq!(
-            app.device_ui.notice.as_deref(),
-            Some("Opening report.pdf from the device…")
-        );
-        let id = *app.external_opens.device_file_opens.keys().next().unwrap();
-        drop(app.update(Message::DeviceFileFetched(
-            id,
-            Ok(Box::new(super::file_ui::Fetched {
-                copy: "/cache/report.pdf".into(),
-                save_back: Some(Err(super::file_ui::ReadOnly::NotText)),
-            })),
-        )));
-        // Files can't save it either, so the notice offers no way back.
-        assert_eq!(
-            app.device_ui.notice.as_deref(),
-            Some(
-                "Opened a read-only copy of report.pdf: the device runs an older cagents that \
-                     takes back only text files up to 512 KiB; update it from the device banner."
-            )
-        );
-
-        // A text file read next replaces it.
-        drop(app.update_device(Action::Read("notes.txt".into())));
-        drop(app.update_device(Action::EditorLoaded {
-            generation: app.device_ui.generation,
-            result: Ok(editor::Reply::Read(editor::Loaded {
-                text: "notes".into(),
-                revision: Some(editor_revision(1)),
-            })),
-        }));
-        assert!(app.device_ui.refused.is_none());
-        assert_eq!(app.device_ui.file.as_deref(), Some(Path::new("notes.txt")));
-    }
-
+fn choosing_a_listed_file_opens_it_in_a_pane() {
+    let shown = |app: &Cagents| {
+        app.cards
+            .iter()
+            .filter_map(|(card, runtime)| match runtime {
+                CardRuntime::Repository(runtime)
+                    if runtime.descriptor.worktree == Path::new("/remote/project")
+                        && runtime.descriptor.selected_file.as_deref()
+                            == Some(Path::new("notes.txt")) =>
+                {
+                    Some(*card)
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
     let mut app = listed_files();
-    drop(app.update_device(Action::Read("report.pdf".into())));
-    drop(app.update_device(Action::EditorLoaded {
+    drop(app.update(Message::Device(Action::Read("notes.txt".into()))));
+    assert!(!app.device_ui.open && !app.device_ui.busy);
+    assert!(app.device_ui.pending.is_none(), "the pane reads the file");
+    let [card] = shown(&app)[..] else {
+        panic!("the file opens in one pane");
+    };
+    assert_eq!(app.workspace.focused(), Some(card));
+
+    // Unsaved text in that pane, with another pane in front of it.
+    super::super::tests::insert_dirty_repository(&mut app, card);
+    let Some(CardRuntime::Repository(runtime)) = app.cards.get_mut(&card) else {
+        unreachable!("just inserted");
+    };
+    runtime.descriptor.repository = "/remote/project".into();
+    runtime.descriptor.worktree = "/remote/project".into();
+    runtime.descriptor.selected_file = Some("notes.txt".into());
+    app.device_ui.open = true;
+    drop(app.update(Message::Device(Action::Read("report.pdf".into()))));
+    assert_ne!(
+        app.workspace.focused(),
+        Some(card),
+        "a pane with unsaved text is not replaced"
+    );
+    app.device_ui.open = true;
+    drop(app.update(Message::Device(Action::Read("notes.txt".into()))));
+    assert!(!app.device_ui.open);
+    assert_eq!(shown(&app), [card]);
+    assert_eq!(app.workspace.focused(), Some(card));
+    assert!(matches!(
+        &app.cards[&card],
+        CardRuntime::Repository(runtime) if runtime.is_dirty()
+    ));
+}
+
+/// A pane that can't show the device's file copies it here for this
+/// computer's app, and the window says that saves there go back.
+#[test]
+fn a_pane_opens_its_devices_file_in_this_computers_app() {
+    let mut app = super::super::tests::context_inspector_test_app(true);
+    let card = app.workspace.focused().unwrap();
+    drop(
+        app.update(Message::Repository(RepositoryAction::OpenDeviceFileHere {
+            card,
+            path: "/remote/project/data.bin".into(),
+        })),
+    );
+    let opens: Vec<_> = app
+        .external_opens
+        .device_file_opens
+        .values()
+        .map(|open| (open.source.path().to_owned(), open.in_dialog))
+        .collect();
+    assert_eq!(opens, [(PathBuf::from("/remote/project/data.bin"), false)]);
+
+    let id = *app.external_opens.device_file_opens.keys().next().unwrap();
+    let test = super::device_copy::tests::writable("/remote/project", "data.bin", "data");
+    drop(app.update(Message::DeviceFileFetched(
+        id,
+        Ok(Box::new(super::file_ui::Fetched {
+            copy: test.copy.clone(),
+            save_back: Some(Ok(test.writable.clone())),
+        })),
+    )));
+    assert!(in_window(
+        &app,
+        "Opened data.bin in this computer's app. Saves there go back to the device."
+    ));
+}
+
+/// Coming back to the folder a file was opened from puts the keyboard on
+/// that file's row.
+#[test]
+fn device_files_comes_back_to_the_file_last_opened() {
+    let mut app = listed_files();
+    let entries = app.device_ui.entries.clone();
+    drop(app.update_device(Action::Read("notes.txt".into())));
+    assert!(!app.device_ui.open);
+    drop(app.update_device(Action::Open));
+    drop(app.update_device(Action::Loaded {
         generation: app.device_ui.generation,
-        result: Err("No such file or directory (os error 2)".into()),
+        result: Ok(Reply::Directory {
+            path: "/remote/project".into(),
+            entries: entries.clone(),
+        }),
     }));
-    assert!(app.device_ui.refused.is_none());
+    let focused = app.device_ui.file_list.focused.get();
     assert_eq!(
-        app.device_ui.notice.as_deref(),
-        Some("No such file or directory (os error 2)")
+        focused.map(|index| entries[index].name.as_str()),
+        Some("notes.txt")
     );
 }
 
-/// A listed file's menu opens it in this computer's app without reading
-/// it first; the open file opens as saved, as the header's button does.
+/// Another folder starts at the top of its list and with no path to stage,
+/// which would name a file of the folder before it. The same folder read
+/// again keeps both.
+#[test]
+fn listing_another_folder_starts_afresh() {
+    let mut app = browsed_folder();
+    let entries = file_list_entries();
+    app.device_ui
+        .replace_file_entries("/remote/project".into(), entries.clone());
+    let offset = FILE_ROWS.top(300);
+    drop(app.update_device(Action::FilesScrolled {
+        offset,
+        height: 680.0,
+    }));
+    drop(app.update_device(Action::Pathspec("src/lib.rs".into())));
+    for (folder, pathspec, scrolled) in [
+        ("/remote/project", "src/lib.rs", offset),
+        ("/remote/other", "", 0.0),
+    ] {
+        drop(app.update_device(Action::Visit(folder.into())));
+        drop(app.update_device(Action::Loaded {
+            generation: app.device_ui.generation,
+            result: Ok(Reply::Directory {
+                path: folder.into(),
+                entries: entries.clone(),
+            }),
+        }));
+        assert_eq!(app.device_ui.directory, Path::new(folder));
+        assert_eq!(app.device_ui.pathspec, pathspec, "{folder}");
+        assert_eq!(app.device_ui.file_list.scroll.current(), scrolled);
+    }
+}
+
+/// A file of a worktree being deleted opens nothing, and the dialog stays.
+#[test]
+fn a_listed_file_of_a_worktree_being_deleted_stays_closed() {
+    let mut app = listed_files();
+    app.project_ui.begin_deleting("/remote/project".into());
+    let panes = app.cards.len();
+    drop(app.update_device(Action::Read("notes.txt".into())));
+    assert!(app.device_ui.open);
+    assert_eq!(app.cards.len(), panes);
+    assert!(app.status.is_some());
+}
+
+/// A listed file's menu opens it in this computer's app without opening
+/// it in a pane first.
 /// Folders, linked files and names the listing doesn't show open nothing.
 #[test]
 fn a_listed_files_menu_opens_it_in_this_computers_app() {
@@ -4687,11 +4136,11 @@ fn a_listed_files_menu_opens_it_in_this_computers_app() {
     drop(app.update_device(Action::OpenListedInSystemApp("report.pdf".into())));
     assert_eq!(
         dialog_opens(&app),
-        [(PathBuf::from("/remote/project/report.pdf"), None)]
+        [PathBuf::from("/remote/project/report.pdf")]
     );
     assert!(app.status.is_none(), "the dialog says it, not the window");
 
-    // A text file opened from its menu saves back as one Files read.
+    // A text file opened from its menu saves back to the device.
     let mut app = listed_files();
     drop(app.update_device(Action::OpenListedInSystemApp("notes.txt".into())));
     let id = *app.external_opens.device_file_opens.keys().next().unwrap();
@@ -4713,16 +4162,6 @@ fn a_listed_files_menu_opens_it_in_this_computers_app() {
             .values()
             .any(|watched| watched.copy == test.copy),
         "a writable copy is watched"
-    );
-
-    let mut app = loaded_file();
-    drop(app.update_device(Action::OpenListedInSystemApp("first".into())));
-    assert_eq!(
-        dialog_opens(&app),
-        [(
-            PathBuf::from("/remote/project/first"),
-            Some(blake3::hash(b"original"))
-        )]
     );
 
     let mut app = listed_files();
@@ -4855,323 +4294,6 @@ async fn a_copy_that_arrives_after_its_pane_closed_is_removed() {
     while stream.next().await.is_some() {}
     assert!(!folder.exists());
     assert!(cache.path().exists());
-}
-
-fn fail_device_save(app: &mut Cagents, message: &str, outcome_unknown: bool) {
-    drop(app.update_device(Action::SaveFailed {
-        generation: app.device_ui.generation,
-        failure: FileSaveFailure {
-            message: message.into(),
-            outcome_unknown,
-        },
-    }));
-}
-
-#[test]
-fn a_legacy_file_keeps_selection_but_cannot_be_edited_until_reopened() {
-    let mut app = super::super::tests::context_inspector_test_app(false);
-    app.device_ui.directory = "/remote/project".into();
-    drop(app.update_device(Action::Read("notes".into())));
-    drop(app.update_device(Action::EditorLoaded {
-        generation: app.device_ui.generation,
-        result: Ok(editor::Reply::Read(editor::Loaded {
-            text: "legacy text".into(),
-            revision: None,
-        })),
-    }));
-    drop(app.update_device(Action::Edit(text_editor::Action::SelectAll)));
-    assert_eq!(
-        app.device_ui.content.selection().as_deref(),
-        Some("legacy text")
-    );
-    drop(app.update_device(Action::Edit(text_editor::Action::Edit(
-        text_editor::Edit::Insert('!'),
-    ))));
-    drop(app.update_device(Action::Save));
-    assert_eq!(app.device_ui.content.text(), "legacy text");
-    assert!(!app.device_ui.dirty());
-    assert!(app.device_ui.pending.is_none());
-
-    drop(app.update_device(Action::Read("notes".into())));
-    drop(app.update_device(Action::EditorLoaded {
-        generation: app.device_ui.generation,
-        result: Ok(editor::Reply::Read(editor::Loaded {
-            text: "after upgrade".into(),
-            revision: Some(editor_revision(1)),
-        })),
-    }));
-    drop(app.update_device(Action::Edit(text_editor::Action::SelectAll)));
-    drop(app.update_device(Action::Edit(text_editor::Action::Edit(
-        text_editor::Edit::Insert('!'),
-    ))));
-    assert!(app.device_ui.dirty());
-    assert_eq!(app.device_ui.content.text(), "!");
-}
-
-#[test]
-fn a_legacy_read_cannot_resolve_an_unconfirmed_device_save() {
-    let mut app = loaded_file();
-    drop(app.update_device(Action::Save));
-    fail_device_save(&mut app, "connection closed before replying", true);
-    drop(app.update_device(Action::Save));
-    drop(app.update_device(Action::SaveVerified {
-        generation: app.device_ui.generation,
-        result: Ok(editor::Loaded {
-            text: "unsaved draft".into(),
-            revision: None,
-        }),
-    }));
-    assert!(app.device_ui.pending.is_none());
-    assert!(app.device_ui.unconfirmed_save.is_some());
-    assert_eq!(app.device_ui.file_revision, Some(editor_revision(1)));
-    assert_eq!(app.device_ui.original, "original");
-    assert_eq!(app.device_ui.content.text(), "unsaved draft");
-    assert!(app.device_ui.dirty());
-}
-
-#[test]
-fn a_lost_device_save_reply_reconciles_the_submitted_bytes_before_writing_new_edits() {
-    for observed in ["unsaved draft", "original"] {
-        let mut app = loaded_file();
-        drop(app.update_device(Action::Save));
-        fail_device_save(&mut app, "connection closed before replying", true);
-        assert_eq!(app.device_ui.original, "original");
-
-        app.device_ui.replace_content_text("second draft");
-        drop(app.update_device(Action::Save));
-        let verifying = app.device_ui.generation;
-        assert!(!app.device_ui.can_close());
-        app.device_ui.replace_content_text("third draft");
-        drop(app.update_device(Action::SaveVerified {
-            generation: verifying,
-            result: Ok(editor::Loaded {
-                text: observed.into(),
-                revision: Some(editor_revision(if observed == "original" { 1 } else { 2 })),
-            }),
-        }));
-        assert_ne!(app.device_ui.generation, verifying);
-        assert_eq!(app.device_ui.original, observed);
-        assert!(matches!(&app.device_ui.pending,
-            Some(Operation::Write { expected, content, .. })
-                if expected == observed && content == "second draft"
-        ));
-
-        acknowledge_editor_save(&mut app, None);
-        assert_eq!(app.device_ui.original, "second draft");
-        assert_eq!(app.device_ui.content.text(), "third draft");
-        assert!(app.device_ui.dirty());
-    }
-}
-
-#[test]
-fn verification_can_recognize_a_prior_save_that_published_while_a_retry_was_waiting() {
-    let mut app = loaded_file();
-    drop(app.update_device(Action::Save));
-    fail_device_save(&mut app, "connection closed before replying", true);
-
-    app.device_ui.replace_content_text("second draft");
-    drop(app.update_device(Action::Save));
-    drop(app.update_device(Action::SaveVerified {
-        generation: app.device_ui.generation,
-        result: Ok(editor::Loaded {
-            text: "original".into(),
-            revision: Some(editor_revision(1)),
-        }),
-    }));
-    assert!(matches!(&app.device_ui.pending,
-        Some(Operation::Write { expected, content, .. })
-            if expected == "original" && content == "second draft"
-    ));
-    fail_device_save(&mut app, "file changed on the device", false);
-
-    assert_eq!(
-        app.device_ui.unconfirmed_save.as_ref().unwrap().submissions,
-        HashSet::from([blake3::hash(b"unsaved draft")])
-    );
-
-    drop(app.update_device(Action::Save));
-    drop(app.update_device(Action::SaveVerified {
-        generation: app.device_ui.generation,
-        result: Ok(editor::Loaded {
-            text: "unsaved draft".into(),
-            revision: Some(editor_revision(2)),
-        }),
-    }));
-    assert!(matches!(&app.device_ui.pending,
-        Some(Operation::Write { expected, content, .. })
-            if expected == "unsaved draft" && content == "second draft"
-    ));
-    acknowledge_editor_save(&mut app, None);
-    assert_eq!(app.device_ui.original, "second draft");
-    assert!(!app.device_ui.dirty());
-}
-
-#[test]
-fn a_lost_device_save_reply_keeps_an_edit_back_to_the_original_dirty() {
-    let mut app = loaded_file();
-    drop(app.update_device(Action::Save));
-    drop(app.update_device(Action::Edit(text_editor::Action::SelectAll)));
-    drop(app.update_device(Action::Edit(text_editor::Action::Edit(
-        text_editor::Edit::Paste(std::sync::Arc::new("original".into())),
-    ))));
-    assert_eq!(app.device_ui.content.text(), "original");
-
-    fail_device_save(&mut app, "connection closed before replying", true);
-    assert!(app.device_ui.dirty());
-    drop(app.update_device(Action::Close));
-    assert!(app.device_ui.open);
-
-    drop(app.update_device(Action::Save));
-    drop(app.update_device(Action::SaveVerified {
-        generation: app.device_ui.generation,
-        result: Ok(editor::Loaded {
-            text: "unsaved draft".into(),
-            revision: Some(editor_revision(2)),
-        }),
-    }));
-    assert!(matches!(
-        &app.device_ui.pending,
-        Some(Operation::Write { expected, content, .. })
-            if expected == "unsaved draft" && content == "original"
-    ));
-    fail_device_save(&mut app, "connection closed before replying again", true);
-    assert!(app.device_ui.dirty());
-    drop(app.update_device(Action::DiscardChanges));
-    assert!(!app.device_ui.dirty());
-    drop(app.update_device(Action::Close));
-    assert!(!app.device_ui.open);
-}
-
-#[test]
-fn verification_of_a_lost_device_save_reply_never_reloads_a_dirty_editor() {
-    let mut app = loaded_file();
-    drop(app.update_device(Action::Save));
-    fail_device_save(&mut app, "connection closed before replying", true);
-    app.device_ui.replace_content_text("new edits");
-
-    drop(app.update_device(Action::Save));
-    let generation = app.device_ui.generation;
-    drop(app.update_device(Action::SaveVerified {
-        generation: generation.wrapping_sub(1),
-        result: Ok(editor::Loaded {
-            text: "unsaved draft".into(),
-            revision: Some(editor_revision(2)),
-        }),
-    }));
-    assert!(app.device_ui.busy());
-    drop(app.update_device(Action::SaveVerified {
-        generation,
-        result: Err("device offline".into()),
-    }));
-    assert!(!app.device_ui.busy());
-
-    drop(app.update_device(Action::Save));
-    drop(app.update_device(Action::SaveVerified {
-        generation: app.device_ui.generation,
-        result: Ok(editor::Loaded {
-            text: "other person's edits".into(),
-            revision: Some(editor_revision(3)),
-        }),
-    }));
-    assert!(!app.device_ui.busy());
-    assert!(app.device_ui.pending.is_none());
-    assert_eq!(app.device_ui.original, "original");
-    assert_eq!(app.device_ui.content.text(), "new edits");
-    assert!(app.device_ui.dirty());
-    assert!(
-        app.device_ui
-            .notice
-            .as_deref()
-            .unwrap()
-            .contains("changed on the device")
-    );
-
-    app.device_ui.replace_content_text("unsaved draft");
-    drop(app.update_device(Action::Save));
-    drop(app.update_device(Action::SaveVerified {
-        generation: app.device_ui.generation,
-        result: Ok(editor::Loaded {
-            text: "unsaved draft".into(),
-            revision: Some(editor_revision(2)),
-        }),
-    }));
-    assert!(!app.device_ui.busy());
-    assert!(app.device_ui.pending.is_none());
-    assert!(!app.device_ui.dirty());
-}
-
-#[test]
-fn device_save_verification_checks_the_revision_even_when_the_bytes_match() {
-    for submitted_baseline in [false, true] {
-        let mut app = loaded_file();
-        let original = editor_revision(4);
-        let replacement = editor_revision(5);
-        app.device_ui.file_revision = Some(original);
-        if submitted_baseline {
-            app.device_ui.replace_content_text("original");
-        }
-        drop(app.update_device(Action::Save));
-        fail_device_save(&mut app, "connection closed before replying", true);
-        drop(app.update_device(Action::Save));
-        drop(app.update_device(Action::SaveVerified {
-            generation: app.device_ui.generation,
-            result: Ok(editor::Loaded {
-                text: "original".into(),
-                revision: Some(replacement),
-            }),
-        }));
-        assert!(app.device_ui.pending.is_none());
-        if submitted_baseline {
-            assert_eq!(app.device_ui.file_revision, Some(replacement));
-            assert!(!app.device_ui.dirty());
-        } else {
-            assert_eq!(app.device_ui.file_revision, Some(original));
-            assert_eq!(app.device_ui.content.text(), "unsaved draft");
-            assert!(
-                app.device_ui
-                    .notice
-                    .as_deref()
-                    .unwrap()
-                    .contains("changed on the device")
-            );
-        }
-    }
-}
-
-#[test]
-fn queued_reads_cannot_rebind_a_pending_file_or_accept_a_stale_reply() {
-    let mut app = super::super::tests::context_inspector_test_app(false);
-    app.device_ui.directory = "/remote/project".into();
-    drop(app.update_device(Action::Read("first".into())));
-    let generation = app.device_ui.generation;
-    drop(app.update_device(Action::Read("second".into())));
-    drop(app.update_device(Action::Path("/remote/other".into())));
-    assert!(!app.device_ui.can_browse());
-    drop(app.update_device(Action::Browse));
-    assert_eq!(app.device_ui.generation, generation);
-    assert!(app.device_ui.queued_browse_caption().is_none());
-    assert!(app.device_ui.file.is_none());
-    drop(app.update_device(Action::Loaded {
-        generation: generation.wrapping_add(1),
-        result: Ok(Reply::Text("wrong".into())),
-    }));
-    assert!(app.device_ui.busy);
-    drop(app.update_device(Action::Loaded {
-        generation,
-        result: Ok(Reply::Text("first content".into())),
-    }));
-    assert_eq!(app.device_ui.file, Some("first".into()));
-    assert_eq!(app.device_ui.original, "first content");
-    assert!(!app.device_ui.busy);
-    assert_eq!(app.device_ui.path, "/remote/other");
-    drop(app.update_device(Action::Read("second".into())));
-    let generation = app.device_ui.generation;
-    drop(app.update_device(Action::Loaded {
-        generation,
-        result: Err("unreadable".into()),
-    }));
-    assert_eq!(app.device_ui.file, Some("first".into()));
-    assert_eq!(app.device_ui.original, "first content");
 }
 
 #[test]
@@ -6842,109 +5964,6 @@ fn an_answer_from_the_device_probes_at_once_and_closed_projects_are_dropped() {
     );
 }
 
-#[test]
-fn dirty_tracks_edits_undo_save_and_reload_without_recomputing_on_reads() {
-    let mut app = super::super::tests::context_inspector_test_app(false);
-    app.device_ui.open = true;
-    app.device_ui.directory = "/remote/project".into();
-    app.device_ui.path = "/remote/project".into();
-
-    // Loading a file starts clean with zero recomputes.
-    drop(app.update_device(Action::Read("notes.txt".into())));
-    drop(app.update_device(Action::EditorLoaded {
-        generation: app.device_ui.generation,
-        result: Ok(editor::Reply::Read(editor::Loaded {
-            text: "alpha\nbeta".into(),
-            revision: Some(editor_revision(1)),
-        })),
-    }));
-    assert!(!app.device_ui.dirty());
-    assert_eq!(app.device_ui.dirty_recomputes, 0);
-
-    // Repeated dirty() calls and non-edit actions (cursor moves,
-    // selection, scrolling) never recompute or serialize the buffer.
-    for _ in 0..32 {
-        assert!(!app.device_ui.dirty());
-    }
-    drop(app.update_device(Action::Edit(text_editor::Action::Move(
-        text_editor::Motion::DocumentEnd,
-    ))));
-    drop(app.update_device(Action::Edit(text_editor::Action::SelectWord)));
-    drop(app.update_device(Action::Edit(text_editor::Action::ClearSelection)));
-    assert!(!app.device_ui.dirty());
-    assert_eq!(app.device_ui.dirty_recomputes, 0);
-
-    // Typing makes it dirty; repeated dirty() reads stay cached.
-    drop(app.update_device(Action::Edit(text_editor::Action::Move(
-        text_editor::Motion::DocumentEnd,
-    ))));
-    drop(app.update_device(Action::Edit(text_editor::Action::Edit(
-        text_editor::Edit::Insert('!'),
-    ))));
-    assert!(app.device_ui.dirty());
-    let after_insert = app.device_ui.dirty_recomputes;
-    assert_eq!(after_insert, 1);
-    for _ in 0..32 {
-        assert!(app.device_ui.dirty());
-    }
-    assert_eq!(app.device_ui.dirty_recomputes, after_insert);
-
-    // Editing back to the exact original text clears dirty cleanly.
-    drop(app.update_device(Action::Edit(text_editor::Action::Edit(
-        text_editor::Edit::Backspace,
-    ))));
-    assert!(!app.device_ui.dirty());
-    assert_eq!(app.device_ui.dirty_recomputes, after_insert + 1);
-
-    // Edit again, save, and verify clean after acknowledgement.
-    drop(app.update_device(Action::Edit(text_editor::Action::Edit(
-        text_editor::Edit::Insert('?'),
-    ))));
-    assert!(app.device_ui.dirty());
-    drop(app.update_device(Action::Save));
-    acknowledge_editor_save(&mut app, None);
-    assert!(!app.device_ui.dirty());
-    let after_save = app.device_ui.dirty_recomputes;
-    for _ in 0..16 {
-        assert!(!app.device_ui.dirty());
-    }
-    assert_eq!(app.device_ui.dirty_recomputes, after_save);
-
-    // Reloading a new version resets dirty without scanning.
-    drop(app.update_device(Action::Read("notes.txt".into())));
-    drop(app.update_device(Action::EditorLoaded {
-        generation: app.device_ui.generation,
-        result: Ok(editor::Reply::Read(editor::Loaded {
-            text: "alpha\nbeta?\ngamma".into(),
-            revision: Some(editor_revision(3)),
-        })),
-    }));
-    assert!(!app.device_ui.dirty());
-    assert_eq!(app.device_ui.dirty_recomputes, after_save);
-}
-
-#[test]
-fn content_matches_str_agrees_with_serialized_text() {
-    let samples = [
-        "",
-        "single",
-        "alpha\nbeta",
-        "trailing\n",
-        "windows\r\nlines\r\n",
-        "unicode café 雪\nsecond",
-    ];
-    for sample in samples {
-        let content = text_editor::Content::with_text(sample);
-        let serialized = content.text();
-        assert!(content_matches_str(&content, &serialized));
-        assert!(!content_matches_str(&content, &format!("{serialized}x")));
-        if !serialized.is_empty() {
-            let shorter = &serialized[..serialized.floor_char_boundary(serialized.len() - 1)];
-            assert!(!content_matches_str(&content, shorter));
-        }
-    }
-}
-
 /// Connect says what it still needs, rather than sending what SSH or the
 /// device list would refuse.
 #[test]
@@ -7082,45 +6101,6 @@ fn a_saved_device_can_be_edited_and_removed() {
     drop(app.update(Message::Device(Action::EditDevice(here))));
     drop(app.update(Message::Device(Action::AskRemoveDevice(true))));
     assert!(!app.device_ui.removing);
-}
-
-/// While a save is on its way the open file says so, in place of the
-/// dialog's "Connecting…"; once acknowledged it says it is saved, until the
-/// next edit makes that untrue.
-#[test]
-fn a_save_says_it_is_saving_then_saved_until_the_next_edit() {
-    let shown = |app: &Cagents| {
-        super::super::chat_ui::tests::texts(app.device_dialog(), iced::Size::new(1200.0, 800.0))
-    };
-    let says = |texts: &[String], text: &str| texts.iter().any(|shown| shown == text);
-    let mut app = loaded_file();
-    let texts = shown(&app);
-    assert!(says(&texts, "Unsaved changes"), "{texts:?}");
-    assert!(!says(&texts, "Saving…"), "{texts:?}");
-
-    drop(app.update_device(Action::Save));
-    let texts = shown(&app);
-    assert!(says(&texts, "Saving…"), "{texts:?}");
-    for stale in ["Unsaved changes", "Connecting…", "Saved on device"] {
-        assert!(!says(&texts, stale), "{stale}: {texts:?}");
-    }
-
-    acknowledge_editor_save(&mut app, None);
-    let texts = shown(&app);
-    assert!(says(&texts, "Saved on device"), "{texts:?}");
-    assert!(!says(&texts, "Saving…"), "{texts:?}");
-
-    // Moving the cursor changes nothing that was saved.
-    drop(app.update_device(Action::Edit(text_editor::Action::Move(
-        text_editor::Motion::DocumentEnd,
-    ))));
-    assert_eq!(app.device_ui.notice.as_deref(), Some("Saved on device"));
-    drop(app.update_device(Action::Edit(text_editor::Action::Edit(
-        text_editor::Edit::Insert('!'),
-    ))));
-    let texts = shown(&app);
-    assert!(says(&texts, "Unsaved changes"), "{texts:?}");
-    assert!(!says(&texts, "Saved on device"), "{texts:?}");
 }
 
 /// A server a device's agent started prints `localhost`, which in the
