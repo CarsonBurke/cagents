@@ -1,5 +1,7 @@
 use crate::control::{
-    AppError, CommandOutput, connect_control_socket, format::daemon_diagnostic, protocol_error,
+    AppError, CommandOutput, connect_control_socket,
+    format::{self, daemon_diagnostic},
+    protocol_error,
 };
 use cagents::{
     agent_execution::{Authority, ConsoleCommand, Operation, Reply, Run, State},
@@ -10,7 +12,7 @@ use cagents::{
 use imara_diff::{Algorithm, Diff, InternedInput};
 use serde_json::json;
 use std::{
-    io::{self, BufRead, Read, Write},
+    io::{self, BufRead, IsTerminal, Read, Write},
     path::{Path, PathBuf},
     thread,
     time::{Duration, Instant},
@@ -167,30 +169,13 @@ pub(super) fn run(agent: AgentId) -> Result<CommandOutput, AppError> {
         .name("console-input".into())
         .spawn(move || {
             let stdin = io::stdin();
+            let terminal = stdin.is_terminal();
             let mut reader = stdin.lock();
             loop {
-                let mut line = String::new();
-                let result = reader
-                    .by_ref()
-                    .take((cagents::agent_execution::MAX_PROMPT_BYTES + 1) as u64)
-                    .read_line(&mut line);
-                match result {
-                    Ok(0) | Err(_) => {
-                        let _ = sender.send(None);
-                        break;
-                    }
-                    Ok(_) if line.len() > cagents::agent_execution::MAX_PROMPT_BYTES => {
-                        let _ = sender.send(Some(Err("Input exceeds the prompt limit".to_owned())));
-                        break;
-                    }
-                    Ok(_) => {
-                        if sender
-                            .send(Some(Ok(line.trim_end_matches(['\r', '\n']).to_owned())))
-                            .is_err()
-                        {
-                            break;
-                        }
-                    }
+                let line = read_line(&mut reader, terminal);
+                let ended = matches!(line, Line::Ended(_));
+                if sender.send(line).is_err() || ended {
+                    break;
                 }
             }
         })
@@ -283,10 +268,15 @@ pub(super) fn run(agent: AgentId) -> Result<CommandOutput, AppError> {
             },
         }
         match input.recv_timeout(Duration::from_millis(250)) {
-            Ok(None) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            Ok(Line::Ended(None)) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
-            Ok(Some(Err(error))) => return Err(AppError::new("console_input", error)),
-            Ok(Some(Ok(line))) => {
+            Ok(Line::Ended(Some(error))) => return Err(AppError::new("console_input", error)),
+            Ok(Line::Cut) => eprintln!(
+                "Nothing was sent: this terminal passes on at most {TERMINAL_LINE_BYTES} bytes of a line, so the end of yours may be missing. Put the prompt in a file and run `{} agent send {agent} --prompt-file FILE`, or send it in shorter lines.",
+                format::program()
+            ),
+            Ok(Line::NotText) => eprintln!("Nothing was sent: that line isn't UTF-8 text."),
+            Ok(Line::Text(line)) => {
                 if line == "/quit" {
                     break;
                 }
@@ -326,6 +316,56 @@ pub(super) fn run(agent: AgentId) -> Result<CommandOutput, AppError> {
         data: json!({ "agent": agent, "detached": true }),
         human: "Console detached; the provider remains hosted until explicitly closed.".into(),
     })
+}
+
+/// The most a terminal passes on of one line, without its line break. What is
+/// typed or pasted past it is dropped, though it may still show on screen.
+const TERMINAL_LINE_BYTES: usize = if cfg!(target_os = "linux") {
+    4095
+} else {
+    1023
+};
+
+/// What came of reading a line of the console's input.
+#[derive(Debug, PartialEq, Eq)]
+enum Line {
+    Text(String),
+    /// As long as a terminal's line can be, so its end may be missing.
+    Cut,
+    /// Not UTF-8.
+    NotText,
+    /// No more is read, for this reason if the input didn't just end.
+    Ended(Option<String>),
+}
+
+/// The next line of `reader`, which is a `terminal` or not.
+fn read_line(reader: &mut impl BufRead, terminal: bool) -> Line {
+    use cagents::agent_execution::MAX_PROMPT_BYTES;
+    let mut line = Vec::new();
+    let read = reader
+        .by_ref()
+        .take((MAX_PROMPT_BYTES + 1) as u64)
+        .read_until(b'\n', &mut line);
+    if !matches!(read, Ok(1..)) {
+        return Line::Ended(None);
+    }
+    if line.len() > MAX_PROMPT_BYTES {
+        return Line::Ended(Some("Input exceeds the prompt limit".to_owned()));
+    }
+    if line.last() == Some(&b'\n') {
+        line.pop();
+    }
+    // Before anything else: the cut can fall inside a character.
+    if terminal && line.len() >= TERMINAL_LINE_BYTES {
+        return Line::Cut;
+    }
+    match String::from_utf8(line) {
+        Ok(mut line) => {
+            line.truncate(line.trim_end_matches('\r').len());
+            Line::Text(line)
+        }
+        Err(_) => Line::NotText,
+    }
 }
 
 /// What the terminal has shown of the agent's transcript, which it cannot take
