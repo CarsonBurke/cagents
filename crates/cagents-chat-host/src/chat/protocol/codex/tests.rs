@@ -2838,12 +2838,17 @@ fn a_message_queued_while_codex_is_idle_starts_a_turn_unless_others_wait() {
         .unwrap();
     let behind = adapter.command(queue()).unwrap();
     assert_eq!(behind.writes[0]["method"], "thread/queue/add");
+    assert!(behind.prompt_queued);
     assert!(!adapter.activity.is_busy());
 
     let mut adapter = super::tests::adapter();
     let alone = adapter.command(queue()).unwrap();
     assert_eq!(alone.writes[0]["method"], "turn/start");
-    assert!(alone.prompt_acknowledgement.is_none());
+    assert!(matches!(
+        &alone.prompt_acknowledgement,
+        Some(PromptAcknowledgement::Pending(request)) if *request == alone.writes[0]["id"]
+    ));
+    assert!(!alone.prompt_queued);
     assert!(adapter.activity.is_busy());
 }
 
@@ -2984,6 +2989,40 @@ fn a_message_codex_refuses_after_a_stop_does_not_start_the_queue() {
         queue_turn(&mut adapter, "first", "interrupted");
         let started = queue_started(&mut adapter, &queue);
         assert_eq!(started.is_some(), another);
+    }
+}
+
+/// Codex can refuse what would have started a turn after it closed the
+/// conversation, whose queue is then left alone.
+#[test]
+fn a_message_refused_after_codex_closes_the_conversation_does_not_read_the_queue() {
+    for closed in [false, true] {
+        let mut adapter = adapter();
+        let first = adapter
+            .command(Command::Prompt {
+                text: "first".into(),
+                attachments: Vec::new(),
+                mode: PromptMode::Send,
+            })
+            .unwrap();
+        adapter.command(Command::Interrupt).unwrap();
+        let (request, _) = queue_message(&mut adapter, "since");
+        adapter.receive(json!({"id":request,"result":{}})).unwrap();
+        if closed {
+            adapter
+                .receive(json!({"method":"thread/closed","params":{"threadId":"thread-exact"}}))
+                .unwrap();
+        }
+        let refused = adapter
+            .receive(json!({"id":first.writes[0]["id"],"error":{"code":-32600,"message":"no"}}))
+            .unwrap();
+        assert_eq!(adapter.stopped.is_none(), closed);
+        let read = |write: &Value| {
+            write["method"]
+                .as_str()
+                .is_some_and(|method| method.starts_with("thread/queue/"))
+        };
+        assert!(!closed || !refused.writes.iter().any(read));
     }
 }
 
@@ -3489,6 +3528,18 @@ fn codex_answers_each_steered_and_queued_message_by_its_own_request() {
         ));
         request
     };
+    // One that starts a turn waits for its answer too.
+    let mut idle = self::adapter();
+    let started = send(&mut idle, "first", PromptMode::Send);
+    let step = idle
+        .receive(
+            json!({"id":started,"result":{"turn":{"id":"first","status":"inProgress","items":[]}}}),
+        )
+        .unwrap();
+    assert!(matches!(
+        step.prompt_acknowledgement,
+        Some(PromptAcknowledgement::Settled { request, result: Ok(()) }) if request == started
+    ));
     for mode in [PromptMode::Steer, PromptMode::Queue] {
         let refused = send(&mut adapter, "refused", mode);
         let taken = send(&mut adapter, "taken", mode);
@@ -11415,7 +11466,7 @@ fn a_steer_that_starts_a_turn_is_answered_by_that_start() {
 }
 
 #[test]
-fn a_courier_steer_is_delivered_once_codex_takes_it_and_refused_quietly_otherwise() {
+fn a_courier_steer_is_delivered_once_codex_records_it_and_refused_quietly_otherwise() {
     let steer = |adapter: &mut Codex| {
         adapter
             .courier_steer(Command::Prompt {
@@ -11441,7 +11492,7 @@ fn a_courier_steer_is_delivered_once_codex_takes_it_and_refused_quietly_otherwis
         json!({"threadId":"thread-exact","expectedTurnId":"active","clientUserMessageId":client,
             "input":[{"type":"text","text":"from a peer"}]})
     );
-    // Undecided until Codex answers, and one at a time.
+    // Undecided until Codex records it, and one at a time.
     assert!(adapter.courier_steer_pending());
     assert!(!adapter.courier_steers());
     assert_eq!(adapter.take_courier_steer(), None);
@@ -11454,6 +11505,16 @@ fn a_courier_steer_is_delivered_once_codex_takes_it_and_refused_quietly_otherwis
             .iter()
             .any(|event| matches!(event, Event::Error { .. }))
     );
+    assert!(adapter.courier_steer_pending());
+    assert_eq!(adapter.take_courier_steer(), None);
+    adapter
+        .receive(
+            json!({"method":"item/completed","params":{"threadId":"thread-exact","turnId":"active",
+            "item":{"type":"userMessage","id":"u","clientId":client,
+                "content":[{"type":"text","text":"from a peer"}]}}}),
+        )
+        .unwrap();
+    assert!(!adapter.courier_steer_pending());
     assert_eq!(adapter.take_courier_steer(), Some(Ok(())));
     assert_eq!(adapter.take_courier_steer(), None);
     assert!(adapter.courier_steers());
