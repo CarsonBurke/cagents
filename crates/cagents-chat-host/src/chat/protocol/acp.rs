@@ -1205,6 +1205,16 @@ impl Acp {
         }
     }
 
+    /// Whether a saved receipt of `mode` counts as the reader's choice, which
+    /// outranks the mode the conversation's launch named. Once they chose to
+    /// be asked, so do the modes that ask about everything: one the agent
+    /// moved to, or fell back to, must not reopen in a launch's broader mode.
+    fn outranks_launch(&self, mode: &str) -> bool {
+        self.chosen_mode.as_deref().is_some_and(|chosen| {
+            chosen == mode || chosen != BYPASS && matches!(mode, "default" | "plan")
+        })
+    }
+
     fn guard_antigravity_mode_change(&mut self, requested: &str) -> std::io::Result<()> {
         let Some((records, session)) = self.antigravity_records.as_ref().zip(self.session.as_ref())
         else {
@@ -1220,16 +1230,11 @@ impl Acp {
         } else {
             "default"
         };
-        // Standing in for a mode the reader chose, it outranks a launch that
-        // names a broader one, as their choice does.
-        let asked = self
-            .chosen_mode
-            .as_deref()
-            .is_some_and(|mode| mode != BYPASS);
+        let chosen = self.outranks_launch(fallback);
         self.last_saved_antigravity_mode = records
-            .save_permission_mode(session, fallback, asked)?
+            .save_permission_mode(session, fallback, chosen)?
             .then(|| fallback.into());
-        self.last_saved_chosen = asked && self.last_saved_antigravity_mode.is_some();
+        self.last_saved_chosen = chosen && self.last_saved_antigravity_mode.is_some();
         Ok(())
     }
 
@@ -1256,7 +1261,7 @@ impl Acp {
         else {
             return;
         };
-        let chosen = self.chosen_mode.as_deref() == Some(mode);
+        let chosen = self.outranks_launch(mode);
         if self.stage != Stage::Ready
             // The asking mode saved for the next process stands until then.
             || self.restart_to.as_deref().is_some_and(|next| next != BYPASS)
@@ -1286,22 +1291,25 @@ impl Acp {
         };
         let fallback = if mode == "plan" { "plan" } else { "default" };
         let previous = self.last_saved_antigravity_mode.take();
-        self.last_saved_chosen = false;
+        let previously_chosen = std::mem::take(&mut self.last_saved_chosen);
         let protected = match previous.as_deref() {
             Some("plan") => true,
             Some("default") => fallback == "default",
             _ => false,
         } && records.permission_mode(session) == previous;
+        let fallback_chosen = self.outranks_launch(fallback);
         if protected {
             self.last_saved_antigravity_mode = previous;
+            self.last_saved_chosen = previously_chosen;
         } else {
             // An unsolicited change had no guard. Try to replace or clear the
             // older receipt before reporting a failure to save the new mode.
             if records
-                .save_permission_mode(session, fallback, false)
+                .save_permission_mode(session, fallback, fallback_chosen)
                 .is_ok_and(|saved| saved)
             {
                 self.last_saved_antigravity_mode = Some(fallback.into());
+                self.last_saved_chosen = fallback_chosen;
             } else if records.invalidate_permission_mode(session).is_ok() && fallback == "default" {
                 self.last_saved_antigravity_mode = None;
             } else {

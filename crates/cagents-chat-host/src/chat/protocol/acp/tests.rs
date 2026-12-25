@@ -9830,8 +9830,42 @@ fn a_choice_to_ask_again_is_kept_while_the_turn_still_runs() {
     acp.command(choose("default")).unwrap();
     acp.receive(reply(&running, json!({"stopReason":"end_turn"})))
         .unwrap();
-    assert!(acp.take_restart().unwrap().is_ok());
+    let restart = acp.take_restart().unwrap().unwrap();
+    let initialize = only_write(&restart.initial).clone();
+    let mut asking = restart.adapter;
     assert_eq!(reopened(), (false, Some("default".into())));
+
+    // Nor does a later change the agent refuses, or makes on its own, bring
+    // back what the launch named.
+    let opening = asking
+        .receive(reply(&initialize, agy_initialize()))
+        .unwrap();
+    let mut opened = agy_new();
+    opened["sessionId"] = json!(session);
+    let mut step = asking.receive(reply(only_write(&opening), opened)).unwrap();
+    // A reopened conversation also asks for its saved title.
+    step.writes
+        .retain(|write| write["method"] != "session/list");
+    while let Some(setting) = step.writes.first().cloned() {
+        step = asking
+            .receive(reply(
+                &setting,
+                json!({"configOptions": agy_new()["configOptions"]}),
+            ))
+            .unwrap();
+    }
+    let change = asking.command(choose("acceptEdits")).unwrap();
+    asking
+        .receive(refusal(only_write(&change), -32602, "Fixture refused"))
+        .unwrap();
+    assert_eq!(reopened(), (false, Some("default".into())));
+    asking
+        .receive(update(
+            &session,
+            json!({"sessionUpdate":"current_mode_update","currentModeId":"plan"}),
+        ))
+        .unwrap();
+    assert_eq!(reopened(), (false, Some("plan".into())));
 }
 
 /// The process a permission mode needs starts what was queued behind the turn
