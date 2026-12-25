@@ -3095,6 +3095,7 @@ impl Cagents {
         let queue = self.check_saved_reopened_queue_scope(card);
         // The message is refused while a dialog the picker covered is open.
         let focus = if self.resume_covers_dialog() {
+            self.set_terminal_review_owner(None);
             self.choose_workspace_card(card)
         } else {
             cosmic::task::message(Message::FocusCard(card))
