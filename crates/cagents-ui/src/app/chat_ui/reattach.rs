@@ -119,6 +119,10 @@ struct Lost {
     /// set out since, or is about to, has not answered yet. Nothing the
     /// reader presses could bring it back any sooner.
     returning: bool,
+    /// Its attempts ran out because the daemon did not answer rather than
+    /// refusing the chat, so the daemon becoming responsive again is worth
+    /// asking once more.
+    gave_up_unresponsive: bool,
     /// Until when nothing is said of it; see [`Rejoin::Quiet`].
     quiet_until: Option<Instant>,
 }
@@ -346,6 +350,7 @@ impl Cagents {
             away: false,
             stopped: false,
             returning: false,
+            gave_up_unresponsive: false,
             quiet_until: None,
         });
         match lost.step {
@@ -358,6 +363,7 @@ impl Cagents {
             Step::Waiting(_) | Step::GaveUp { .. } => {}
             Step::Held(since) => {
                 lost.returning = false;
+                lost.gave_up_unresponsive = false;
                 lost.coming_up = coming_up;
                 lost.quiet_until = quiet.then(|| now + UNMENTIONED);
                 if now.saturating_duration_since(since) >= SETTLED_AFTER {
@@ -405,10 +411,39 @@ impl Cagents {
                 // waited on it keeps its minute, and its pane says the chat
                 // is reconnecting rather than waiting for the daemon, with
                 // Reconnect now for the reader who would rather not wait.
+                // Local chats whose attempts ran out while the daemon did not
+                // answer are asked again now that it does.
+                let mut woke = false;
+                let soon = now + DELAYS[0];
+                let candidates: Vec<CardId> = reattach
+                    .chats
+                    .iter()
+                    .filter_map(|(card, lost)| {
+                        (lost.step == Step::GaveUp { again: true } && lost.gave_up_unresponsive)
+                            .then_some(*card)
+                    })
+                    .collect();
                 for lost in reattach.chats.values_mut() {
                     lost.away = false;
                 }
-                Task::none()
+                for card in candidates {
+                    if matches!(self.reattach_readiness(card), Readiness::Never(_)) {
+                        continue;
+                    }
+                    if let Some(lost) = self.chat_ui.reattach.chats.get_mut(&card) {
+                        lost.gave_up_unresponsive = false;
+                        lost.attempts = 0;
+                        lost.coming_up = false;
+                        lost.step = Step::Waiting(soon);
+                        lost.returning = true;
+                        woke = true;
+                    }
+                }
+                if woke {
+                    self.pump_reattach(now)
+                } else {
+                    Task::none()
+                }
             }
             State::Responsive => Task::none(),
         };
@@ -616,12 +651,14 @@ impl Cagents {
                 away: false,
                 stopped: false,
                 returning: false,
+                gave_up_unresponsive: false,
                 quiet_until: None,
             });
             // Whatever it waited on answers again; its next attempt says
             // whether it still does.
             lost.away = false;
             lost.stopped = false;
+            lost.gave_up_unresponsive = false;
             match lost.step {
                 Step::Waiting(due) => {
                     lost.attempts = 0;
@@ -739,6 +776,7 @@ impl Cagents {
                     lost.away = false;
                     lost.stopped = false;
                     lost.returning = false;
+                    lost.gave_up_unresponsive = false;
                     tracing::debug!(%card, automatic, "a chat reconnected");
                 }
                 // The reader's Reconnect did what the window gave up on.
@@ -769,6 +807,7 @@ impl Cagents {
             lost.stopped = refused == Some(chat::Recovery::DaemonStopped);
             // Its answer says where it stands now, whatever brought it on.
             lost.returning = false;
+            lost.gave_up_unresponsive = false;
             let away = lost.away;
             tracing::debug!(%card, ?refused, attempts = lost.attempts, away, "an automatic reconnect failed");
             if refused == Some(chat::Recovery::UpdateRecovery) {
@@ -787,6 +826,7 @@ impl Cagents {
                 // reach where it is hosted. It waits for that instead.
                 lost.step = Step::Waiting(now + WHILE_AWAY);
             } else {
+                lost.gave_up_unresponsive = again && unreached;
                 lost.step = Step::GaveUp { again };
             }
         }
@@ -945,6 +985,7 @@ impl Cagents {
         let open = self
             .card_state(card)
             .is_some_and(|state| state.existence.is_open());
+        let latest = runtime.latest_snapshot();
         let never = [
             (!runtime.disconnected, "it is connected"),
             (runtime.is_draft(), "it has not started"),
@@ -953,9 +994,13 @@ impl Cagents {
                 "it was closed elsewhere",
             ),
             // Its provider had stopped: there is nothing to rejoin, and
-            // starting it again is the reader's to ask for. The connection
+            // starting it again is the reader's to ask for. An idle-parked
+            // provider is still an ordinary chat to rejoin. The connection
             // may have reported that after the pane last read it.
-            (runtime.latest_snapshot().exited, "its agent had stopped"),
+            (
+                latest.exited && !(latest.provider_parked && latest.read_only_reason.is_none()),
+                "its agent had stopped",
+            ),
             (runtime.resume_failed, "its resume failed"),
             (
                 runtime.start_blocked.is_some() || self.chat_retry_blocked(card),
@@ -1187,7 +1232,7 @@ const FAILED_NEXT: &str = "Each one says why in its pane.";
 mod tests {
     use super::super::tests::{
         answer_start, chat_runtime, chat_runtime_mut, fixture_handle, live_chat,
-        live_chat_for_provider, submit, visible_text, write,
+        live_chat_for_provider, settle, submit, visible_text, write,
     };
     use super::*;
     use crate::daemon_health::State as Health;
@@ -1238,9 +1283,13 @@ mod tests {
         );
     }
 
+    /// The attempt that is out for `card` brings back the conversation it
+    /// asked for, or a first one.
     fn reconnect(app: &mut Cagents, card: CardId) {
-        let target = attempt(app, card).expect("an attempt is out");
-        let handle = fixture_handle(app, card, Some("thread"));
+        let attempt = app.chat_ui.attempt(card).expect("an attempt is out");
+        let target = attempt.target;
+        let thread = attempt.session.launch.session_id.clone();
+        let handle = fixture_handle(app, card, thread.as_deref().or(Some("thread")));
         answer_start(app, target, Ok(handle));
     }
 
@@ -3423,6 +3472,148 @@ mod tests {
                 .connection_failure()
                 .map(|incident| incident.summary.as_str()),
             Some("fixture: the daemon refused")
+        );
+    }
+
+    /// A local chat whose attempts ran out while the daemon was unresponsive
+    /// wakes once the daemon becomes responsive again, while a chat already
+    /// waiting on its next delay is not sped up by health flaps.
+    #[test]
+    fn a_local_chat_that_gave_up_while_daemon_was_unresponsive_wakes_when_responsive() {
+        let mut app = test_app();
+        let card = live_chat(&mut app, Some("thread"));
+        let unresponsive = || {
+            Message::DaemonHealth(Health::Unresponsive {
+                since: std::time::SystemTime::now(),
+                timeout: Duration::from_secs(5),
+                disk: false,
+            })
+        };
+        drop(app.update(unresponsive()));
+        lose(&mut app, card, Instant::now());
+        for _ in DELAYS {
+            make_attempt(&mut app, card);
+            refuse(&mut app, card, chat::Recovery::Unresponsive);
+        }
+        assert!(app.chat_ui.reattach.gave_up(card));
+        assert!(!chat_runtime(&app, card).rejoin.follows());
+
+        let back = Instant::now();
+        drop(app.update(Message::DaemonHealth(Health::Responsive)));
+        let due = app.chat_ui.reattach.due(card).expect("asked again");
+        assert!(back + DELAYS[0] <= due && due <= Instant::now() + DELAYS[0]);
+        assert_eq!(app.chat_ui.reattach.attempts(card), Some(0));
+        assert!(chat_runtime(&app, card).rejoin.follows());
+
+        // Flapping while the woken chat is waiting does not speed it up again.
+        make_attempt(&mut app, card);
+        refuse(&mut app, card, chat::Recovery::Unresponsive);
+        let next_due = app.chat_ui.reattach.due(card).expect("next delay");
+        drop(app.update(unresponsive()));
+        drop(app.update(Message::DaemonHealth(Health::Responsive)));
+        assert_eq!(app.chat_ui.reattach.due(card), Some(next_due));
+
+        make_attempt(&mut app, card);
+        reconnect(&mut app, card);
+        assert!(!chat_runtime(&app, card).disconnected);
+    }
+
+    /// An idle-parked chat still reconnects automatically when its daemon
+    /// connection drops, while a read-only exited snapshot remains left alone.
+    #[test]
+    fn an_idle_parked_chat_reconnects_automatically_after_losing_its_connection() {
+        let mut app = test_app();
+        let parked = live_chat(&mut app, Some("thread"));
+        let handle = Arc::clone(chat_runtime(&app, parked).handle().unwrap());
+        let mut snapshot = (*handle.snapshot()).clone();
+        snapshot.exited = true;
+        snapshot.provider_parked = true;
+        snapshot.read_only_reason = None;
+        snapshot.generation += 1;
+        handle.publish_snapshot_for_test(snapshot);
+        let target = chat_runtime(&app, parked).target;
+        app.chat_runtime_mut(target).unwrap().refresh();
+
+        let read_only = live_chat(&mut app, Some("thread"));
+        let ro_handle = Arc::clone(chat_runtime(&app, read_only).handle().unwrap());
+        let mut ro_snapshot = (*ro_handle.snapshot()).clone();
+        ro_snapshot.exited = true;
+        ro_snapshot.provider_parked = true;
+        ro_snapshot.read_only_reason = Some("Read-only history".into());
+        ro_snapshot.generation += 1;
+        ro_handle.publish_snapshot_for_test(ro_snapshot);
+        let ro_target = chat_runtime(&app, read_only).target;
+        app.chat_runtime_mut(ro_target).unwrap().refresh();
+
+        lose(&mut app, parked, Instant::now());
+        lose(&mut app, read_only, Instant::now());
+        assert!(app.chat_ui.reattach.waits(parked));
+        assert!(chat_runtime(&app, parked).rejoin.follows());
+        assert!(!app.chat_ui.reattach.tracks(read_only));
+
+        make_attempt(&mut app, parked);
+        reconnect(&mut app, parked);
+        assert!(!chat_runtime(&app, parked).disconnected);
+    }
+
+    /// Switching back from a terminal whose parked chat handle already closed
+    /// (even before `Wake::Disconnected` is processed) marks it disconnected
+    /// and starts automatic reattach.
+    #[test]
+    fn a_chat_whose_handle_closed_behind_its_terminal_reconnects_on_switch() {
+        let mut app = test_app();
+        let card = live_chat(&mut app, Some("thread"));
+        let handle = Arc::clone(chat_runtime(&app, card).handle().unwrap());
+        let Some(CardRuntime::Chat(runtime)) = app.cards.remove(&card) else {
+            panic!("chat runtime");
+        };
+        app.chat_ui.parked.insert(card, runtime);
+        handle.disconnect_for_test();
+        assert!(!app.chat_ui.reattach.tracks(card));
+
+        drop(app.handle_chat_ui(Action::Switch(card)));
+        assert!(chat_runtime(&app, card).disconnected);
+        assert!(app.chat_ui.reattach.waits(card));
+        assert!(chat_runtime(&app, card).rejoin.follows());
+    }
+
+    /// A chat that disconnects while a turn is settling and a queued message
+    /// waits behind it drains the waiting command and starts its reattach
+    /// attempt on schedule instead of spinning on `RECHECK`.
+    #[test]
+    fn a_chat_disconnected_while_a_turn_is_settling_reattaches_without_spinning() {
+        let mut app = test_app();
+        let card = live_chat(&mut app, Some("thread"));
+        let target = chat_runtime(&app, card).target;
+        let handle = Arc::clone(chat_runtime(&app, card).handle().unwrap());
+        let mut snapshot = (*handle.snapshot()).clone();
+        snapshot.capabilities.queue = true;
+        snapshot.generation += 1;
+        handle.publish_snapshot_for_test(snapshot);
+        app.chat_runtime_mut(target).unwrap().refresh();
+
+        app.chat_runtime_mut(target)
+            .unwrap()
+            .replace_draft(text_editor::Content::with_text("First prompt"));
+        drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Send))));
+        settle(&mut app, card, Ok(()));
+        app.chat_runtime_mut(target)
+            .unwrap()
+            .replace_draft(text_editor::Content::with_text("Second prompt"));
+        drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Queue))));
+        assert!(chat_runtime(&app, card).commands.in_flight().is_none());
+        assert_eq!(chat_runtime(&app, card).commands.waiting(), 1);
+
+        drop(app.update(Message::ChatUi(Action::Wake(
+            target,
+            Wake::Disconnected("fixture: daemon went away".into()),
+        ))));
+        make_attempt(&mut app, card);
+        reconnect(&mut app, card);
+        assert!(!chat_runtime(&app, card).disconnected);
+        assert_eq!(
+            chat_runtime(&app, card).composer.text().trim_end(),
+            "Second prompt"
         );
     }
 }

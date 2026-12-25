@@ -649,8 +649,12 @@ mod tests {
         assert!(!says(&app, card, "Failed") && !says(&app, card, stopped));
 
         let commands = &mut app.chat_runtime_mut(target).unwrap().commands;
-        let restarted = "second".into();
-        let returned = commands.became(key, chat::sent::Became::Unknown, Some(&restarted));
+        let restarted = crate::model::DaemonRun::from(crate::model::HostSessionProof {
+            host_session_id: "second-host".into(),
+            boot_id: "second".into(),
+            host_incarnation: "second-incarnation".into(),
+        });
+        let returned = commands.became(key, chat::sent::Became::Unknown, Some(&restarted), true);
         assert!(returned.is_none() && commands.unconfirmed()[0].outgoing.lost);
         assert!(says(&app, card, stopped));
         assert!(!says(&app, card, "Failed"));

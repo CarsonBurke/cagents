@@ -45,7 +45,8 @@ impl Cagents {
         if typing && runtime.is_dirty() {
             return Task::none();
         }
-        repository_task(runtime.preview_fragment(card, &format!("L{}", reveal.line)))
+        let task = repository_task(runtime.preview_fragment(card, &format!("L{}", reveal.line)));
+        Task::batch([task, self.note_editor_place(card)])
     }
 
     fn observe_shared_reveal(

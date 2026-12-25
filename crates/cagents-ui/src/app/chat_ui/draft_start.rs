@@ -3645,6 +3645,12 @@ impl Cagents {
         let Some(runtime) = self.chat_runtime_mut(target) else {
             return Task::none();
         };
+        // Only ask once this chat has a live connection whose daemon run is
+        // known; asking over a dead handle could query a freshly restarted
+        // daemon while evaluating the answer against the old handle's run.
+        if !runtime.is_connected_live() {
+            return Task::none();
+        }
         let questions = runtime.commands.ask_unconfirmed();
         if questions.is_empty() {
             return Task::none();

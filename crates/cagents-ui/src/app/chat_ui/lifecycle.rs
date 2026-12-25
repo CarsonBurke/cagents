@@ -812,6 +812,7 @@ impl Cagents {
                 }
             }
         }
+        self.carry_editor_places();
         self.carried.mark(&mut self.durable);
         let mut admission_sources = self
             .chat_ui

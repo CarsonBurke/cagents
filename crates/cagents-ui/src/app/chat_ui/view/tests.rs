@@ -857,6 +857,13 @@ fn missing_cli_controls_stay_visible_while_waiting_for_account_home_or_workspace
         &viewport,
         &mut messages,
     );
+    // A press anywhere else lets go of what is selected in the composer.
+    messages.retain(|message| {
+        !matches!(
+            message,
+            Message::ChatUi(Action::Composer(_, text_editor::Action::ClearSelection))
+        )
+    });
     assert!(
         matches!(
             messages.as_slice(),

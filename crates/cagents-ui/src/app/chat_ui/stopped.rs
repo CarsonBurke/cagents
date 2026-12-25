@@ -406,10 +406,12 @@ impl Runtime {
     }
 
     /// Whether the notice over the composer says that the window is bringing
-    /// this chat back, so its connecting isn't said again above it.
+    /// this chat back, so its connecting isn't said again above it. There is
+    /// no notice while it comes back quietly.
     pub(super) fn says_reconnecting(&self) -> bool {
         self.disconnected
             && self.rejoin.follows()
+            && !self.reconnects_quietly()
             && self.start_blocked.is_none()
             && !self.resumes_in_place()
             && !self.shows_failed_connection()
