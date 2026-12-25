@@ -406,6 +406,9 @@ impl Cagents {
             ) && attempt.recovery.is_none()
                 && attempt.shared_attachment.is_none()
                 && attempt.reopening_admission.is_none()
+                // Its agent has answered: a page made now would only flash by
+                // while the chat's new place is saved.
+                && !self.chat_ui.rebinding.contains(&attempt.target)
         }) else {
             return false;
         };

@@ -34244,8 +34244,22 @@ fn upgraded_identity_is_installed_only_after_its_exact_durable_receipt() {
             let _ = app.update(receipt);
             assert_eq!(app.chat_ui.attempt(card).unwrap().target, next);
             assert!(!app.chat_ui.attempt(card).unwrap().upgrade_committed);
-            assert_eq!(app.card_state(card).unwrap().kind, CardKind::Chat(source));
-            assert!(!app.cards.contains_key(&card));
+            assert_eq!(
+                app.card_state(card).unwrap().kind,
+                CardKind::Chat(source.clone())
+            );
+            // The newer start's agent hasn't answered, so the chat may show a
+            // page meanwhile, of the conversation the card still names. A
+            // chat paired with a terminal has none.
+            if legacy_paired {
+                assert!(!app.cards.contains_key(&card));
+            } else {
+                assert!(app.page_awaits_connection(card));
+                let page = chat_runtime(&app, card);
+                assert_eq!(page.session, source);
+                assert!(page.handle().is_none());
+                assert!(page.snapshot.items.is_empty());
+            }
         } else {
             let _ = app.update(receipt);
             assert!(!app.chat_start_pending(card));
@@ -41315,8 +41329,22 @@ fn retained_live_model_upgrade_leaves_an_unstarted_source_to_an_ordinary_attachm
                 && attempt.intent == chat::Intent::Restore
                 && attempt.shared_attachment.is_none()
     ));
-    assert_eq!(f.app.chat_ui.drafts.get(&f.card), Some(&f.draft));
     assert!(f.app.chat_ui.retiring.is_empty());
+    // The page that waits for the attachment has the draft in its message
+    // box, where nothing sends it.
+    assert!(f.app.page_awaits_connection(f.card));
+    let page = chat_runtime(&f.app, f.card);
+    assert_eq!(page.session, f.canonical);
+    assert_eq!(page.composer.text(), f.draft);
+    assert_eq!(page.persistent_draft().0, f.draft);
+    assert!(page.queued.is_none());
+    assert!(page.followups.is_empty());
+    // The other window may have sent the same text, so it is still to be
+    // checked against the conversation's first message.
+    assert!(matches!(
+        page.draft_echo,
+        Some((revision, DraftEcho::First)) if revision == page.revision
+    ));
 }
 
 #[test]
