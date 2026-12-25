@@ -78,6 +78,7 @@ pub(super) fn limit_waits(
     entered: Instant,
 ) -> Result<(NamedEnvelope, Vec<ServerMessage>), ProtocolError> {
     let request = payload::<LimitWaits>(frame)?;
+    let mut waited = false;
     let waits = loop {
         {
             let gate = control_gate(host);
@@ -100,12 +101,13 @@ pub(super) fn limit_waits(
                 // cut-off run can stop at once; a usage-limit wait still needs
                 // the courier, so release control and wait for startup to open.
                 Err(error)
-                    if error.code == ProtocolErrorCode::TerminalUnavailable
-                        && error.message == crate::terminal_ipc::DAEMON_TAKING_OVER
-                        && !host.lifecycle().taking_up().is_open() => {}
+                    if !waited
+                        && error.code == ProtocolErrorCode::TerminalUnavailable
+                        && error.message == crate::terminal_ipc::DAEMON_TAKING_OVER => {}
                 Err(error) => return Err(error),
             }
         }
+        waited = true;
         host.lifecycle().taking_up().wait_for_until(
             host,
             Needs::Everything,

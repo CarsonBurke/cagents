@@ -1428,6 +1428,8 @@ mod tests {
                 "conversation",
                 busy,
             );
+            #[cfg(target_os = "linux")]
+            let reopened_id = reopened.id;
             {
                 let registry = super::registry(&fixture.host).unwrap();
                 let mut registry = registry.lock().unwrap();
@@ -1436,7 +1438,7 @@ mod tests {
                     .bind_agent(
                         fixture.agent_id,
                         Some(&previous),
-                        HostedSession::Chat(reopened.clone()),
+                        HostedSession::Chat(reopened),
                     )
                     .unwrap();
                 let current = Accepted {
@@ -1467,8 +1469,8 @@ mod tests {
                 let mut state = fixture.host.lock().unwrap();
                 state
                     .workspace_deferred_interaction
-                    .insert(reopened.id, _instance);
-                assert!(deferred_interactive_record(&state, reopened.id).is_some());
+                    .insert(reopened_id, _instance);
+                assert!(deferred_interactive_record(&state, reopened_id).is_some());
             }
 
             assert_eq!(
