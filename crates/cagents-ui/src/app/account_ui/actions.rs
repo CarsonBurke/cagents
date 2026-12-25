@@ -3,6 +3,15 @@ use super::*;
 /// How long after an account's models could not be read to try again.
 const MODELS_RETRY_AFTER: Millis = 60_000;
 
+/// Says why a sign-in asked for in the browser shows a code. It is said once
+/// and goes by itself, as the terminal has the steps.
+fn code_instead_notice() -> TransientNotice {
+    TransientNotice::success(
+        Raised::Asked,
+        "Codex's browser sign-in is busy, so this sign-in uses a code. Follow the steps in its terminal.",
+    )
+}
+
 /// Applies `change` to the device's accounts, which this window last saw as
 /// `seen`. Nothing tells a window that they changed there since, and the
 /// device then refuses what was made of the old ones, so the change is made
@@ -1201,6 +1210,8 @@ impl Cagents {
                 .map_err(|error| error.to_string())
                 .and_then(|result| result)
                 .unwrap_or_else(|error| Outcome::Failed(error.into()))
+            } else if force && login_changed {
+                probe::run_after_sign_in(account, cache).await
             } else {
                 probe::run(account, cache, force).await
             };
@@ -2034,10 +2045,16 @@ impl Cagents {
                 device,
                 program,
             } => {
+                // Asked for in the browser, which turned out to be taken.
+                let code_instead = device && self.account_ui.preparing_browser_login == Some(owner);
                 if !self.finish_login_preparation(&id, owner) {
                     return Task::none();
                 }
-                self.open_login_prepared(&id, provider, device, program)
+                let opened = self.open_login_prepared(&id, provider, device, program);
+                if code_instead && self.status.is_none() {
+                    self.status = Some(code_instead_notice());
+                }
+                opened
             }
             Action::RegistryLoaded(result) => {
                 if let Ok(mut registry) = result {
@@ -2246,6 +2263,26 @@ impl Cagents {
                 Task::none()
             }
             Action::LoginTick => self.check_logins(),
+            Action::CheckLogin(key) => {
+                let Some(login) = self.account_ui.logins.iter_mut().find(|login| {
+                    login.key == key
+                        && matches!(
+                            login.phase,
+                            LoginPhase::Unconfirmed | LoginPhase::SaveFailed
+                        )
+                }) else {
+                    return Task::none();
+                };
+                login.wait_again();
+                // In place of the report that asked for this. Whatever comes
+                // of the check replaces or withdraws it.
+                self.status = Some(TransientNotice::progress(
+                    Raised::Asked,
+                    NoticeKey::SignIn(key),
+                    "Checking which account signed in…",
+                ));
+                self.verify_login(key)
+            }
             Action::LoginRefusedBusy(key) => {
                 if let Some(login) = self
                     .account_ui
@@ -2278,15 +2315,20 @@ impl Cagents {
                 Task::none()
             }
             Action::LoginCallbackBlocked(key) => {
-                if let Some(login) = self
+                let Some(index) = self
                     .account_ui
                     .logins
-                    .iter_mut()
-                    .find(|login| login.key == key)
-                    && login.phase == LoginPhase::Verifying
-                {
-                    login.phase = LoginPhase::CallbackBlocked;
+                    .iter()
+                    .position(|login| login.key == key && login.phase == LoginPhase::Verifying)
+                else {
+                    return Task::none();
+                };
+                if self.sign_in_started_over(&self.account_ui.logins[index]) {
+                    self.account_ui.logins[index].wait_again();
+                } else {
+                    self.account_ui.logins[index].phase = LoginPhase::CallbackBlocked;
                 }
+                self.resolve_notice(NoticeKey::SignIn(key));
                 Task::none()
             }
             Action::LoginsEnded(result) => {
@@ -2375,7 +2417,14 @@ impl Cagents {
                     login.discard_failures = 0;
                     return self.discard_home(key, provider);
                 }
-                if phase != LoginPhase::Waiting {
+                if matches!(phase, LoginPhase::Unconfirmed | LoginPhase::SaveFailed) {
+                    // Someone may well have signed in, so the pending entry
+                    // stays for a later start to ask about.
+                    let login = self.account_ui.logins.remove(index);
+                    self.resolve_notice(NoticeKey::SignIn(key));
+                    return self.close_settled_sign_in(login.provider, &login.home);
+                }
+                if !matches!(phase, LoginPhase::Waiting | LoginPhase::Unfinished) {
                     return Task::none();
                 }
                 let login = &self.account_ui.logins[index];
@@ -2959,6 +3008,25 @@ impl Cagents {
         })
     }
 
+    /// What `card`'s browser sign-in says while another one keeps it from
+    /// starting, naming the control that signs in to the same account.
+    pub(in crate::app) fn browser_sign_in_busy(&self, card: CardId) -> &'static str {
+        let listed = matches!(
+            self.card_state(card).map(|state| &state.kind),
+            Some(CardKind::Terminal(session))
+                if self
+                    .account_ui
+                    .accounts
+                    .iter()
+                    .any(|state| signs_in(&state.account, &session.launch))
+        );
+        if listed {
+            account::login::PORT_BUSY_AGAIN
+        } else {
+            account::login::PORT_BUSY
+        }
+    }
+
     /// Finds the CLI to sign in with off the interface thread, as probes do.
     pub(super) fn sign_in(&mut self, id: AccountId, device: bool) -> Task<Message> {
         // The computer this window shows signs Codex in with a code, so this
@@ -2984,13 +3052,15 @@ impl Cagents {
             .account(&id)
             .expect("account checked above")
             .owner;
-        if account.provider == Provider::Codex && !device && self.codex_browser_busy() {
-            self.status = Some(TransientNotice::warning(
-                Raised::Asked,
-                account::login::BUSY,
-            ));
-            return Task::none();
-        }
+        // The code signs in to the same home, so a taken browser sign-in is
+        // no reason to send the person looking for another control.
+        let device = if account.provider == Provider::Codex && !device && self.codex_browser_busy()
+        {
+            self.status = Some(code_instead_notice());
+            true
+        } else {
+            device
+        };
         self.account_ui.preparing_logins.insert(owner);
         if account.provider == Provider::Codex && !device {
             self.account_ui.preparing_browser_login = Some(owner);
@@ -3018,12 +3088,11 @@ impl Cagents {
         let provider = account.provider;
         cosmic::task::future(async move {
             let search_path = probe::search_path().await;
-            let program = tokio::task::spawn_blocking(move || {
-                if account.provider == Provider::Codex && !device {
-                    browser_login_available()?;
-                }
+            let prepared = tokio::task::spawn_blocking(move || {
+                let device =
+                    device || (account.provider == Provider::Codex && browser_login_blocked()?);
                 probe::find_executable(account.provider.executable(), search_path.as_deref())
-                    .map(|program| (program, search_path))
+                    .map(|program| (device, (program, search_path)))
                     .ok_or_else(|| {
                         format!("{} is not installed", probe::cli_name(account.provider))
                     })
@@ -3031,6 +3100,10 @@ impl Cagents {
             .await
             .map_err(|error| error.to_string())
             .and_then(|result| result);
+            let (device, program) = match prepared {
+                Ok((device, program)) => (device, Ok(program)),
+                Err(error) => (device, Err(error)),
+            };
             Message::AccountUi(Action::LoginReady {
                 owner,
                 id,
@@ -3278,6 +3351,7 @@ impl Cagents {
             return Task::none();
         }
         let mut worked = Vec::new();
+        let mut moved_on = false;
         if self.sign_ins.source.as_ptr() != Arc::as_ptr(&self.durable) {
             let running = self
                 .running_sign_ins()
@@ -3299,6 +3373,12 @@ impl Cagents {
             });
             self.sign_ins.returns = returns;
             self.sign_ins.source = Arc::downgrade(&self.durable);
+            // Nothing else looks at a sign-in that has stopped until its tab
+            // starts it over or closes, which is a change to the workspace.
+            moved_on =
+                self.account_ui.logins.iter().any(|login| {
+                    login.phase != LoginPhase::Waiting && self.sign_in_moved_on(login)
+                });
         }
         for sign_in in &mut self.sign_ins.running {
             sign_in.accounts = self
@@ -3313,7 +3393,10 @@ impl Cagents {
         Task::batch(
             worked
                 .into_iter()
-                .map(|card| cosmic::task::message(Message::AccountUi(Action::SignInWorked(card)))),
+                .map(|card| cosmic::task::message(Message::AccountUi(Action::SignInWorked(card))))
+                .chain(
+                    moved_on.then(|| cosmic::task::message(Message::AccountUi(Action::LoginTick))),
+                ),
         )
     }
 
@@ -3359,6 +3442,48 @@ impl Cagents {
             .map(|card| card.id)
     }
 
+    /// Whether `login`'s tab runs another terminal than the one its home was
+    /// last asked about: someone chose to try signing in again.
+    pub(super) fn sign_in_started_over(&self, login: &Login) -> bool {
+        let Some(card) = self.sign_in_card(login.provider, &login.home) else {
+            return false;
+        };
+        match login.asked_of {
+            Some(asked) => sign_in_terminal(self.card_state(card)) != Some(asked),
+            // That one never ran, and may start under the same id.
+            None => matches!(
+                self.cards.get(&card),
+                Some(CardRuntime::Loading | CardRuntime::Terminal(_))
+            ),
+        }
+    }
+
+    /// Whether what was last found out about `login` no longer holds: its tab
+    /// started it over, or it failed and its tab no longer offers another try.
+    pub(super) fn sign_in_moved_on(&self, login: &Login) -> bool {
+        match login.phase {
+            LoginPhase::Unfinished => {
+                // A tab off the strip says how its program ended only once it
+                // is shown. One that ended well offers no other try.
+                self.sign_in_card(login.provider, &login.home)
+                    .is_none_or(|card| self.sign_in_finished(card))
+                    || self.sign_in_started_over(login)
+            }
+            LoginPhase::Waiting => login.attempts > 0 && self.sign_in_started_over(login),
+            LoginPhase::Unconfirmed
+            | LoginPhase::SaveFailed
+            | LoginPhase::CallbackBlocked
+            | LoginPhase::CodeStarted => self.sign_in_started_over(login),
+            LoginPhase::Verifying
+            | LoginPhase::Settling
+            | LoginPhase::Discarding
+            | LoginPhase::SaveWaiting
+            | LoginPhase::DiscardWaiting
+            | LoginPhase::PreparingCode(_)
+            | LoginPhase::DiscardFailed => false,
+        }
+    }
+
     /// Takes up the sign-ins an earlier run left pending: one whose terminal
     /// this window restored carries on as if nothing happened, and one old
     /// enough that no window can still be running it is asked who it signed
@@ -3394,6 +3519,7 @@ impl Cagents {
                 home,
                 phase: LoginPhase::Waiting,
                 attempts: 0,
+                asked_of: None,
                 next_check: 0,
                 started_at: pending.started_at,
                 recovered: !restored,
@@ -3901,6 +4027,18 @@ impl Cagents {
     }
 
     pub(super) fn check_waiting_logins(&mut self, now: Millis) -> Task<Message> {
+        let moved_on: Vec<_> = self
+            .account_ui
+            .logins
+            .iter()
+            .enumerate()
+            .filter(|(_, login)| self.sign_in_moved_on(login))
+            .map(|(index, login)| (index, login.key))
+            .collect();
+        for (index, key) in moved_on {
+            self.account_ui.logins[index].wait_again();
+            self.resolve_notice(NoticeKey::SignIn(key));
+        }
         let mut ended = Vec::new();
         let mut unwatched = Vec::new();
         for login in self
@@ -4023,6 +4161,14 @@ impl Cagents {
     }
 
     pub(super) fn verify_login(&mut self, key: uuid::Uuid) -> Task<Message> {
+        let asked_of = self
+            .account_ui
+            .logins
+            .iter()
+            .find(|login| login.key == key)
+            .and_then(|login| self.sign_in_card(login.provider, &login.home))
+            .filter(|card| !matches!(self.cards.get(card), Some(CardRuntime::Failed(_))))
+            .and_then(|card| sign_in_terminal(self.card_state(card)));
         let browser_terminal = self.account_ui.logins.iter()
             .find(|login| login.key == key)
             .and_then(|login| self.sign_in_card(login.provider, &login.home))
@@ -4042,8 +4188,10 @@ impl Cagents {
             return Task::none();
         };
         login.phase = LoginPhase::Verifying;
+        login.asked_of = asked_of;
         if browser_terminal.is_some_and(|(_, blocked)| blocked) {
             login.phase = LoginPhase::CallbackBlocked;
+            self.resolve_notice(NoticeKey::SignIn(key));
             return Task::none();
         }
         if !std::mem::take(&mut login.after_busy) {
@@ -4129,6 +4277,12 @@ impl Cagents {
         else {
             return Task::none();
         };
+        let login = &self.account_ui.logins[index];
+        let started_over = self.sign_in_started_over(login);
+        // Its tab offers to try again unless its program said that it worked.
+        let retryable = self
+            .sign_in_card(login.provider, &login.home)
+            .is_some_and(|card| !self.sign_in_finished(card));
         let login = &mut self.account_ui.logins[index];
         let (identity, snapshot) = match outcome {
             Outcome::Answered {
@@ -4136,27 +4290,43 @@ impl Cagents {
             } => (identity, snapshot),
             // A CLI that cannot say who it signed in as right now is asked
             // again a little later. A login that cannot be confirmed at all
-            // is neither added nor thrown away: it stays pending, and the
-            // next start asks again.
-            Outcome::Failed(_) | Outcome::Busy => {
+            // is neither added nor thrown away: it stays pending, and its row
+            // offers to ask again.
+            outcome @ (Outcome::Failed(_) | Outcome::Busy) => {
+                // The answer was about a try that another has replaced.
+                if started_over {
+                    login.wait_again();
+                    self.resolve_notice(NoticeKey::SignIn(key));
+                    return Task::none();
+                }
                 if login.attempts < LOGIN_ATTEMPTS {
                     login.phase = LoginPhase::Waiting;
                     login.next_check = now + LOGIN_RETRY * Millis::from(login.attempts);
                     return Task::none();
                 }
-                let login = self.account_ui.logins.remove(index);
+                let (provider, recovered) = (login.provider, login.recovered);
                 // A sign-in left over from an earlier run is taken up quietly,
-                // unless this run already said something about it: that report
-                // would still claim cagents is trying, so it gives way to this.
-                if !login.recovered || self.notice_stands(NoticeKey::SignIn(key)) {
-                    self.status = Some(
-                        TransientNotice::warning(Raised::asked_if(!login.recovered), format!(
-                            "{} could not say which account signed in. cagents will check again the next time it starts.",
-                            probe::cli_name(login.provider)
-                        ))
-                        .with_key(NoticeKey::SignIn(key)),
-                    );
+                // and left for a later start, unless this run already said
+                // something about it: that report would still claim cagents is
+                // trying, so it gives way to this.
+                if recovered && !self.notice_stands(NoticeKey::SignIn(key)) {
+                    self.account_ui.logins.remove(index);
+                    return Task::none();
                 }
+                self.account_ui.logins[index].phase = LoginPhase::Unconfirmed;
+                let mut notice = TransientNotice::warning(
+                    Raised::asked_if(!recovered),
+                    format!(
+                        "{} could not say which account signed in. Choose Try again to check once more.",
+                        probe::cli_name(provider)
+                    ),
+                )
+                .with_key(NoticeKey::SignIn(key));
+                if let Outcome::Failed(failure) = outcome {
+                    notice =
+                        notice.with_details(self.account_ui.address_display.text(&failure.message));
+                }
+                self.status = Some(notice);
                 return Task::none();
             }
         };
@@ -4174,8 +4344,17 @@ impl Cagents {
                 self.resolve_notice(NoticeKey::SignIn(key));
                 return Task::none();
             }
-            login.phase = LoginPhase::Discarding;
-            return self.discard_home(key, provider);
+            if started_over {
+                login.wait_again();
+            } else if retryable {
+                login.phase = LoginPhase::Unfinished;
+            } else {
+                login.phase = LoginPhase::Discarding;
+                return self.discard_home(key, provider);
+            }
+            // Its tab says what happened, or is trying again.
+            self.resolve_notice(NoticeKey::SignIn(key));
+            return Task::none();
         }
         login.phase = LoginPhase::Settling;
         if crate::device::is_remote() {
@@ -4341,6 +4520,19 @@ impl Cagents {
                     .with_key(NoticeKey::SignIn(key)),
                 );
                 return Task::none();
+            } else {
+                login.phase = LoginPhase::SaveFailed;
+                self.status = Some(
+                    TransientNotice::error(
+                        Raised::asked_if(!login.recovered),
+                        format!(
+                            "The new {provider} account could not be saved. Choose Try again to save it."
+                        ),
+                    )
+                    .with_details(error.to_string())
+                    .with_key(NoticeKey::SignIn(key)),
+                );
+                return Task::none();
             }
         }
         let login = self.account_ui.logins.remove(index);
@@ -4384,17 +4576,35 @@ impl Cagents {
                 if let Some(registry) = registry {
                     self.account_ui.set_registry(registry);
                 }
-                let name = self
-                    .account_ui
-                    .account(&existing)
-                    .map(|state| self.account_ui.display_name(state))
-                    .unwrap_or_else(|| "an account you already have".into());
-                self.status = Some(
-                    TransientNotice::warning(
-                        Raised::asked_if(!login.recovered),
+                // Whatever is said here replaces what was said while saving.
+                self.resolve_notice(NoticeKey::SignIn(key));
+                let state = self.account_ui.account(&existing);
+                let name = state.map_or_else(
+                    || "an account you already have".into(),
+                    |state| self.account_ui.display_name(state),
+                );
+                // This sign-in doesn't reach the listed account's own home,
+                // so one that needs it still does.
+                let lapsed = state.and_then(|state| self.account_ui.sign_in_lapsed(state));
+                let (message, notice_key) = match lapsed {
+                    Some(lapsed) => (
+                        format!(
+                            "{name} is already in cagents, but {}. Choose Sign in again to use it.",
+                            match lapsed {
+                                SignInLapsed::SignedOut => "signed out",
+                                SignInLapsed::OtherLogin => "now signed in to a different login",
+                            }
+                        ),
+                        NoticeKey::AccountSignIn(existing),
+                    ),
+                    None => (
                         format!("That login is already added as {name}."),
-                    )
-                    .with_key(NoticeKey::SignIn(key)),
+                        NoticeKey::SignIn(key),
+                    ),
+                };
+                self.status = Some(
+                    TransientNotice::warning(Raised::asked_if(!login.recovered), message)
+                        .with_key(notice_key),
                 );
                 self.close_settled_sign_in(login.provider, &login.home)
             }
@@ -4404,22 +4614,38 @@ impl Cagents {
                 }
                 // Nothing is left to save, so an earlier retry warning is moot.
                 self.resolve_notice(NoticeKey::SignIn(key));
+                // Its program said that it worked, or its home did a moment
+                // ago, so nothing else says that no account came of it.
+                if login.phase == LoginPhase::Settling
+                    || self
+                        .sign_in_card(login.provider, &login.home)
+                        .is_some_and(|card| self.sign_in_finished(card))
+                {
+                    self.status = Some(
+                        TransientNotice::warning(
+                            Raised::asked_if(!login.recovered),
+                            format!(
+                                "Signing in to {} didn't finish, so no account was added. Choose Add account to try again.",
+                                sign_in_name(login.provider)
+                            ),
+                        )
+                        .with_key(NoticeKey::SignIn(key)),
+                    );
+                }
                 self.close_settled_sign_in(login.provider, &login.home)
             }
+            // Only a discard is given up; a save that failed keeps its row.
             Err(error) => {
-                let provider = login.provider.label();
-                let message = if matches!(
-                    login.phase,
-                    LoginPhase::Discarding | LoginPhase::CallbackBlocked
-                ) {
-                    format!("The unfinished {provider} sign-in could not be discarded.")
-                } else {
-                    format!("The new {provider} account could not be saved.")
-                };
                 self.status = Some(
-                    TransientNotice::error(Raised::asked_if(!login.recovered), message)
-                        .with_details(error.to_string())
-                        .with_key(NoticeKey::SignIn(key)),
+                    TransientNotice::error(
+                        Raised::asked_if(!login.recovered),
+                        format!(
+                            "The unfinished {} sign-in could not be discarded.",
+                            login.provider.label()
+                        ),
+                    )
+                    .with_details(error.to_string())
+                    .with_key(NoticeKey::SignIn(key)),
                 );
                 Task::none()
             }

@@ -15,6 +15,8 @@ use crate::account::{Account, AccountId, install};
 use crate::agent::Provider;
 use crate::ui_controls::{FadeText, button};
 
+pub(super) mod clone;
+
 /// The widest the page's one column grows, so its lines stay easy to read.
 const COLUMN_WIDTH: f32 = 600.0;
 /// How many saved conversations the page lists before "Show all".
@@ -61,6 +63,11 @@ pub(super) struct State {
     /// is said while the page is there, and its button stays while the check
     /// runs.
     checked_again: Option<CheckedAgain>,
+    clone: Option<clone::Form>,
+    /// The clone that this update learned has worked.
+    cloned: Option<CardId>,
+    /// The clone whose project is opening, and whose pane closes after it.
+    opened_clone: Option<CardId>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -144,14 +151,16 @@ pub enum Action {
     /// Every agent turned out to need installing or signing in to, after a
     /// conversation had opened by itself.
     NoAgentUsable,
+    Clone(clone::Action),
 }
 
 impl Action {
     pub(super) fn is_from_reader(&self) -> bool {
-        matches!(
-            self,
-            Self::SignIn { .. } | Self::Install(_) | Self::CheckAgain { .. }
-        )
+        match self {
+            Self::SignIn { .. } | Self::Install(_) | Self::CheckAgain { .. } => true,
+            Self::AgentsShown | Self::AgentReady | Self::NoAgentUsable => false,
+            Self::Clone(action) => action.is_from_reader(),
+        }
     }
 }
 
@@ -290,6 +299,7 @@ impl Cagents {
                 let removed = self.workspace.remove_cards(&HashSet::from([card]));
                 self.apply_viewport(removed, true, DurableChange::None)
             }
+            Action::Clone(action) => self.update_clone(action),
         }
     }
 
@@ -320,6 +330,12 @@ impl Cagents {
         if self.default_chat_without_agent().is_some() {
             tasks.push(cosmic::task::message(Message::Start(Action::NoAgentUsable)));
         }
+        if let Some(card) = self.start_ui.cloned.take() {
+            tasks.push(cosmic::task::message(Message::Start(Action::Clone(
+                clone::Action::Worked(card),
+            ))));
+        }
+        tasks.extend(self.tidy_opened_clone());
         let lists_agents = self.start_page_lists_agents();
         if lists_agents && !self.start_ui.lists_agents {
             tasks.push(cosmic::task::message(Message::Start(Action::AgentsShown)));
@@ -513,7 +529,7 @@ impl Cagents {
             section(
                 "1. Open a project folder",
                 Some("Agents read and edit the files in it. A Git repository works best."),
-                open_folder("Open folder…"),
+                self.with_clone(open_folder("Open folder…")),
             ),
             section(
                 "2. Check your agents",
@@ -597,12 +613,15 @@ impl Cagents {
         if !rows.is_empty() {
             content.push(list(rows));
         }
-        content.push(
-            button::secondary("Open another folder…")
-                .icon(Icon::OpenFolder)
-                .on_press(Message::Sidebar(SidebarAction::OpenRepositoryPicker))
-                .into(),
-        );
+        let open_folder = button::secondary("Open another folder…")
+            .icon(Icon::OpenFolder)
+            .on_press(Message::Sidebar(SidebarAction::OpenRepositoryPicker))
+            .into();
+        content.push(if crate::device::is_remote() {
+            open_folder
+        } else {
+            self.with_clone(open_folder)
+        });
         content.extend(self.conversations_section());
         content
     }

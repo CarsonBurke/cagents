@@ -98,6 +98,8 @@ pub(super) struct State {
     results: crate::interaction::ListScroll,
     /// The row the reader chose. With no choice, highlight the best match.
     selected: Option<usize>,
+    /// The conversation listed first, and since when.
+    top: Option<(CardId, std::time::Instant)>,
     /// The chosen conversation's last reply, parsed for its preview.
     preview: Option<view::Preview>,
     /// What earlier openings read, so reopening reads only what changed.
@@ -1387,6 +1389,7 @@ impl Cagents {
         state.listening.clear();
         state.rows.clear();
         state.visible.clear();
+        state.top = None;
         state.seeds = Arc::from([]);
         state.seed_accounts.clear();
         state.seed_homes.clear();
@@ -1932,6 +1935,7 @@ impl Cagents {
             }
         }
         if std::mem::take(&mut self.resume_ui.ask_agents_when_writable) && self.resume_ui.open {
+            self.resume_ui.keep_highlight();
             let selected = self.resume_ui.selection_to_keep();
             tasks.push(self.ask_agents());
             self.resume_rows_changed(selected);
@@ -1964,6 +1968,7 @@ impl Cagents {
     }
 
     fn resume_indexed(&mut self, progress: Progress) -> Task<Message> {
+        self.resume_ui.keep_highlight();
         let selected = self.resume_ui.selection_to_keep();
         let mut asking = Task::none();
         match progress {
@@ -2297,6 +2302,7 @@ impl Cagents {
             return Task::none();
         };
         state.asking.retain(|asking| *asking != seed);
+        state.keep_highlight();
         let selected = state.selection_to_keep();
         self.apply_listing(seed, &listing);
         self.resume_rows_changed(selected);
@@ -2374,6 +2380,7 @@ impl Cagents {
     /// Orders and filters the rows again, restoring a choice made before the change.
     fn resume_rows_changed(&mut self, selected: Option<Selection>) {
         let state = &mut self.resume_ui;
+        let highlighted = state.selected_index();
         // Stable, so rows already listed keep their order among equals.
         state
             .rows
@@ -2393,6 +2400,18 @@ impl Cagents {
         state.selected = selected.and_then(|selection| {
             selection.position(state.visible.iter().map(|&index| &state.rows[index]))
         });
+        if !state.query.trim().is_empty()
+            && let Some(now) = state.selected
+        {
+            // The row stays where it is as well, and the others rank around
+            // it, so matches found later neither scroll it out of view nor
+            // move under the pointer.
+            let row = state.visible.remove(now);
+            let at = highlighted.min(state.visible.len());
+            state.visible.insert(at, row);
+            state.selected = Some(at);
+        }
+        state.note_top();
     }
 
     /// The agents being asked for their conversations, named for the header.
@@ -2468,6 +2487,7 @@ impl Cagents {
         );
         state.visible = visible;
         state.counts = counts;
+        state.note_top();
     }
 
     /// The conversations this window's open terminals hold, which choosing

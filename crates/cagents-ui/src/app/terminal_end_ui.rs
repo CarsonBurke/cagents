@@ -7,6 +7,7 @@
 //! it does the card fall back to saying so.
 
 use super::account_ui::{InstallEnd, SignInEnd, sign_in_name};
+use super::start_ui::clone::{self, CloneEnd, clone_end, clone_name};
 use super::*;
 use crate::account::login::sign_in_provider;
 use cagents_terminal_client::HostedTerminalHandle;
@@ -80,6 +81,10 @@ pub(super) enum TerminalRelaunch {
     InstallAgain,
     /// The agent an install was to bring is looked for again.
     LookAgain,
+    /// The repository a clone brought opens as a project.
+    OpenProject,
+    /// A clone that didn't work runs again.
+    CloneAgain,
     /// A sign-in that worked goes back to the conversation it was for.
     BackToChat,
     /// A sign-in that worked, or that another one has settled, with no
@@ -96,7 +101,8 @@ impl TerminalRelaunch {
             Self::Restart => "Restart",
             Self::NewTerminal => "Open new terminal",
             Self::SignInAgain => "Try signing in again",
-            Self::InstallAgain => "Try again",
+            Self::InstallAgain | Self::CloneAgain => "Try again",
+            Self::OpenProject => "Open project",
             Self::LookAgain => "Check again",
             Self::BackToChat => "Back to chat",
             Self::Done => "Done",
@@ -128,6 +134,8 @@ impl TerminalRelaunch {
             ),
             Self::SignInAgain => "Start this sign-in over".into(),
             Self::InstallAgain => "Run this install again".into(),
+            Self::OpenProject => "Open the cloned folder as a project".into(),
+            Self::CloneAgain => "Run this clone again".into(),
             Self::LookAgain => "See whether it is there now, without installing again".into(),
             Self::BackToChat => "Close this and go back to the chat you signed in for".into(),
             Self::Done => "Close this tab".into(),
@@ -146,7 +154,11 @@ impl TerminalRelaunch {
             | Self::Choose
             | Self::Restart
             | Self::SignInAgain
-            | Self::InstallAgain => Message::RetryCard(card),
+            | Self::InstallAgain
+            | Self::CloneAgain => Message::RetryCard(card),
+            Self::OpenProject => Message::Start(super::start_ui::Action::Clone(
+                clone::Action::OpenProject(card),
+            )),
             Self::LookAgain => Message::Start(super::start_ui::Action::CheckAgain {
                 provider: None,
                 account: None,
@@ -240,6 +252,33 @@ impl TerminalEndReport {
                 format!("Couldn't check whether {name} was installed"),
                 "Not checked",
                 TerminalOutcome::Unknown,
+            ),
+        };
+        self.headline = headline;
+        self.status = status.to_owned();
+        self.outcome = outcome;
+    }
+
+    /// Says of a clone what became of the repository. Without its final screen,
+    /// what there was to look at first is only known by running it again.
+    fn settle_clone(&mut self, folder: &Path, end: CloneEnd, screen_is_gone: bool) {
+        let name = clone_name(folder);
+        let (headline, status, outcome) = match end {
+            CloneEnd::Cloned => (format!("Cloned {name}"), "Finished", TerminalOutcome::Clean),
+            CloneEnd::LookFirst if screen_is_gone => (
+                format!("{name} is in its folder. Try again to check it"),
+                "May be incomplete",
+                TerminalOutcome::Unknown,
+            ),
+            CloneEnd::LookFirst => (
+                format!("{name} is in its folder"),
+                "Look above",
+                TerminalOutcome::Unknown,
+            ),
+            CloneEnd::Failed => (
+                format!("{name} wasn't cloned"),
+                "Not finished",
+                TerminalOutcome::Failed,
             ),
         };
         self.headline = headline;
@@ -644,6 +683,18 @@ fn footer_surface(content: Element<'_, Message>) -> Element<'_, Message> {
 }
 
 impl Cagents {
+    /// Whether the card says that it can't show `session`'s final screen.
+    fn final_screen_is_gone(&self, session: &TerminalSession) -> bool {
+        matches!(
+            self.terminal_recovery.retained_outputs.get(&session.id),
+            Some(
+                RetainedOutput::Discarded
+                    | RetainedOutput::Missing { .. }
+                    | RetainedOutput::Attaching { again: Some(_) }
+            )
+        )
+    }
+
     /// The primary action an ended terminal's card offers.
     pub(super) fn terminal_relaunch(
         &self,
@@ -666,6 +717,15 @@ impl Cagents {
                 InstallEnd::Installed => TerminalRelaunch::Done,
                 InstallEnd::Missing => TerminalRelaunch::InstallAgain,
                 InstallEnd::Looking | InstallEnd::Unknown => TerminalRelaunch::LookAgain,
+            };
+        }
+        if let Some((_, end)) = clone_end(session) {
+            return match end {
+                CloneEnd::LookFirst if self.final_screen_is_gone(session) => {
+                    TerminalRelaunch::CloneAgain
+                }
+                CloneEnd::Cloned | CloneEnd::LookFirst => TerminalRelaunch::OpenProject,
+                CloneEnd::Failed => TerminalRelaunch::CloneAgain,
             };
         }
         if self.completed_terminal_has_native_owner(card) {
@@ -723,6 +783,7 @@ impl Cagents {
                 self.account_ui.look_again();
                 self.locate_accounts()
             }
+            TerminalRelaunch::OpenProject => self.open_clone(card),
             _ => self.retry_card(card),
         }
     }
@@ -878,6 +939,10 @@ impl Cagents {
         if let Some((provider, end)) = install {
             report.settle_install(provider, end);
         }
+        let clone = clone_end(session);
+        if let Some((folder, end)) = clone {
+            report.settle_clone(folder, end, self.final_screen_is_gone(session));
+        }
         let ended_time = report
             .at_unix_ms
             .filter(|at| *at > 0)
@@ -898,6 +963,8 @@ impl Cagents {
                     "sign-in".to_owned()
                 } else if install.is_some() {
                     "install".to_owned()
+                } else if clone.is_some() {
+                    "clone".to_owned()
                 } else {
                     terminal_process_name(session).into_owned()
                 },

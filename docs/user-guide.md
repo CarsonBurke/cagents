@@ -50,6 +50,14 @@ are listed there too, if there are any.
 
 ### Open a project or folder
 
+- **Clone a repository…**, beside **Open folder…** while no project is open, takes
+  an `https://` or SSH address, or `owner/repository` for GitHub, and the folder to
+  put the copy in. Git runs in a terminal you can watch and answer. If you are still
+  looking at it when it is done, the project opens; otherwise a notice says how it
+  went, and the terminal offers **Open project**, or **Try again** if it failed.
+  Nothing already in the folder is changed. An address with a password or token in
+  it is refused, what the terminal shows isn't saved to a file, and submodules are not
+  fetched. This works on this computer, not in a window that shows a device.
 - **Projects** on the left lists your folders and repositories. Under a
   repository are its channels and the chats, terminals and other panes open in
   it; under a folder without Git, only its channels. A repository's worktrees are
@@ -1789,7 +1797,11 @@ what you typed for it. To place those yourself, as a slash command needs,
 write a name such as `{{pr.url}}` or `{{input}}`; the editor lists the ones a
 command can use. **Automatic**
 accounts lets the daemon pick the account with the most usage to spare for
-the time left in its window; you can pin it to chosen accounts instead.
+the time left in its window; you can pin it to chosen accounts instead, and it
+then picks among those. An account whose usage for the command's model is used
+up is passed over, and so is one that would charge you beyond its plan, that
+doesn't offer the model, or that is signed in as someone else than when you
+added it. When that leaves none for an agent, the command tries the next agent.
 A command's page lists its recent runs; press one to open its agent.
 Commands an agent asks to save wait under **Waiting for approval** until you
 approve or decline them.

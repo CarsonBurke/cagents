@@ -370,7 +370,6 @@ pub(super) fn user_message_blocked_during_update(message: &Message) -> bool {
             message,
             Message::KeyEvent { .. }
                 | Message::Viewport { .. }
-                | Message::NewWindow
                 | Message::WindowCloseRequested(_)
                 | Message::CancelTransientWorkClose
                 | Message::CloseWithoutSaving

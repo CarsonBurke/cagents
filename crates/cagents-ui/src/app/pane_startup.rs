@@ -1013,6 +1013,28 @@ impl Cagents {
         ])
     }
 
+    /// Opens a terminal titled `title` that runs what `recipe` makes of the
+    /// person's shell, in the home folder of the computer this window works
+    /// on: any other could belong to a project, which would take the pane.
+    pub(super) fn open_script_terminal(
+        &mut self,
+        title: String,
+        recipe: impl FnOnce(LaunchRecipe) -> LaunchRecipe,
+    ) -> Result<Task<Message>, String> {
+        let home = if crate::device::is_remote() {
+            crate::device::home().cloned()
+        } else {
+            std::env::var_os("HOME").map(PathBuf::from)
+        }
+        .ok_or("The home folder isn't known")?;
+        let mut shell = LaunchRecipe::shell(home).map_err(|error| error.to_string())?;
+        if let Some(program) = crate::device::shell() {
+            shell.program = program.to_owned();
+        }
+        let session = fresh_terminal_session(recipe(shell));
+        Ok(self.insert_filed_terminal_card(session, None, None, Some(title)))
+    }
+
     pub(super) fn clone_focused_pane(&mut self) -> Task<Message> {
         if self.workspace_inputs_blocked() || self.focused_repository_is_saving() {
             return Task::none();
@@ -1038,12 +1060,12 @@ impl Cagents {
 
     pub(super) fn duplicate_pane(&mut self, source: CardState) -> Task<Message> {
         if let CardKind::Terminal(session) = &source.kind
-            && crate::account::install::installs(&session.launch).is_some()
+            && runs_errand(&session.launch)
         {
-            // It would download and run the installer's script once more.
+            // It would run the installer once more, or clone over the first.
             self.status = Some(TransientNotice::warning(
                 Raised::Asked,
-                "An install can't be duplicated. Try again from its own tab.",
+                "An install or a clone can't be duplicated. Try again from its own tab.",
             ));
             return Task::none();
         }
