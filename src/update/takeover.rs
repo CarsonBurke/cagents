@@ -294,15 +294,6 @@ fn previous_root(candidate: &InstallLayout) -> Option<PathBuf> {
     })
 }
 
-fn stop(process: &PinnedProcess) -> Result<(), UpdateError> {
-    process.signal(libc::SIGKILL)?;
-    if process.wait_for_exit(STOP_WAIT)? {
-        Ok(())
-    } else {
-        Err(invalid("The background service didn't end"))
-    }
-}
-
 /// The new version, started but not yet serving.
 struct Prepared {
     stamp: installed::Stamp,
@@ -334,6 +325,16 @@ impl Takeover<'_> {
                 Err(error) if Instant::now() >= deadline => return Err(invalid(error.to_string())),
                 Err(_) => thread::sleep(Duration::from_millis(25)),
             }
+        }
+    }
+
+    /// Ends a service without a last word, so that what it hosts goes on, and
+    /// whoever would start it again.
+    fn stop(&self, service: &PinnedProcess) -> Result<(), UpdateError> {
+        if crate::daemon::for_good::kill_for_good(&self.paths, service, STOP_WAIT)? {
+            Ok(())
+        } else {
+            Err(invalid("The background service didn't end"))
         }
     }
 
@@ -444,7 +445,7 @@ impl Takeover<'_> {
                 eprintln!("Could not see all the previous version hosts: {error}");
             }
             self.kept.note_hosted(&hosted)?;
-            stop(&running)?;
+            self.stop(&running)?;
         }
         let lease = self.lease()?;
         let timeout = self.start_timeout()?;
@@ -469,7 +470,7 @@ impl Takeover<'_> {
             })
             .and_then(|()| self.confirm(Some(&standby)));
         if started.is_err() {
-            stop(&standby)?;
+            self.stop(&standby)?;
         }
         started
     }
@@ -614,7 +615,7 @@ impl Takeover<'_> {
             if !self.is_candidate(&running) {
                 return Ok(());
             }
-            stop(&running)?;
+            self.stop(&running)?;
         }
         {
             let _lease = self.lease()?;

@@ -196,6 +196,7 @@ impl Fixture {
         ] {
             command.env(name, root.path().join(leaf));
         }
+        command.env(cagents::daemon::supervision::SUPERVISOR_ENV, "off");
         // No env_clear, HOME override, or authority environment mutation.
         let mut daemon = OriginalDaemon(
             command
