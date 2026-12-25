@@ -2396,6 +2396,14 @@ impl Handle {
         } = entry;
         let session = claim.session;
         let handle = host.chat_presentation().handle(session);
+        if handle.is_none()
+            && host
+                .lifecycle()
+                .taking_up()
+                .may_return(crate::daemon::holder_registry::Kind::Native, session)
+        {
+            return false;
+        }
         let mut kept_taken = true;
 
         if let Some(handle) = handle
