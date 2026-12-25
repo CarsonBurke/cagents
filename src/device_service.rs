@@ -1180,7 +1180,19 @@ fn create_worktree_command(
     };
     let directory = root.join(crate::settings::DEFAULT_MANAGED_WORKTREE_DIRECTORY);
     prepare_managed_directory(&root, &directory)?;
+    // A checkout that was stopped keeps the branch it made. Asking for the
+    // same again means that branch; Git refuses one another worktree has.
+    let kept = match branch_oid(&command, &root, branch)? {
+        None => false,
+        Some(kept) => match &start {
+            Some(start) => kept == *start,
+            None => reference_oid(&command, &root, "HEAD")?.is_some_and(|head| head == kept),
+        },
+    };
     let mut command = checking_out(command, deadline)?.args(["worktree", "add"]);
+    if kept {
+        return Ok(command.arg("--").arg(directory.join(name)).arg(branch));
+    }
     if start.is_some() {
         command = command.arg("--no-track");
     }
@@ -1400,10 +1412,21 @@ fn branch_oid(
     root: &std::path::Path,
     branch: &str,
 ) -> Result<Option<String>, String> {
+    reference_oid(command, root, &format!("refs/heads/{branch}"))
+}
+
+/// The object `reference`, a full name or `HEAD`, names in `root`, or `None`
+/// when there is no such reference.
+#[cfg(feature = "host")]
+fn reference_oid(
+    command: &crate::process::CommandSpec,
+    root: &std::path::Path,
+    reference: &str,
+) -> Result<Option<String>, String> {
     use crate::process::{CancellationToken, ProcessExecutor, SystemProcessExecutor};
     let mut find = git_read_command(root)
         .args(["show-ref", "--hash", "--verify", "--"])
-        .arg(format!("refs/heads/{branch}"));
+        .arg(reference);
     find.timeout = command.timeout;
     let output = SystemProcessExecutor
         .execute(&find, &CancellationToken::new())

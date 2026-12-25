@@ -1040,6 +1040,62 @@ fn a_stopped_checkout_says_whether_the_worktree_is_there() {
     }
 }
 
+/// Git leaves the branch of a checkout that was stopped, and refuses to make
+/// it again.
+#[cfg(feature = "host")]
+#[test]
+fn a_branch_a_stopped_checkout_left_is_used_when_asked_again() {
+    let Some(_git_fixture) = crate::repository::isolated_git_test(concat!(
+        module_path!(),
+        "::a_branch_a_stopped_checkout_left_is_used_when_asked_again"
+    )) else {
+        return;
+    };
+    let directory = crate::repository::retained_managed_fixture_directory();
+    let root = directory.path().canonicalize().unwrap();
+    git_output(&root, &["init", "-q", "-b", "main"]);
+    git_output(&root, &["config", "user.name", "Test"]);
+    git_output(&root, &["config", "user.email", "test@example.invalid"]);
+    git_output(&root, &["commit", "--allow-empty", "-m", "initial"]);
+    let ask = |name: &str, base: Option<&str>| {
+        execute(Operation::Git {
+            root: root.clone(),
+            operation: match base {
+                None => GitOperation::CreateWorktree {
+                    name: name.into(),
+                    branch: name.into(),
+                },
+                Some(base) => GitOperation::CreateWorktreeFromBranch {
+                    repository: root.join(".git"),
+                    name: name.into(),
+                    branch: name.into(),
+                    base: base.into(),
+                },
+            },
+        })
+    };
+    git_output(&root, &["branch", "left"]);
+    git_output(&root, &["branch", "base"]);
+    git_output(&root, &["branch", "left-from-base"]);
+    git_output(&root, &["branch", "older"]);
+    ask("left", None).unwrap();
+    git_output(&root, &["commit", "--allow-empty", "-m", "later"]);
+    ask("left-from-base", Some("base")).unwrap();
+    for name in ["left", "left-from-base"] {
+        assert_eq!(
+            git_output(
+                &root.join(".worktrees").join(name),
+                &["branch", "--show-current"]
+            ),
+            format!("{name}\n").into_bytes()
+        );
+    }
+
+    // A branch that stands elsewhere isn't what was asked for.
+    assert!(ask("older", None).unwrap_err().contains("already exists"));
+    assert!(!root.join(".worktrees/older").exists());
+}
+
 /// A checkout writes the repository's files, which can take longer than any
 /// other Git command here, but not longer than whoever asked waits.
 #[cfg(feature = "host")]
