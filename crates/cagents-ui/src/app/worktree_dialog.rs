@@ -54,6 +54,7 @@ impl WorktreeDraft {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WorktreeField {
     Branch,
+    Prefix,
     Base,
     Destination,
 }
@@ -62,6 +63,7 @@ impl WorktreeField {
     fn focus_id(self) -> widget::Id {
         match self {
             Self::Branch => worktree_dialog_focus_id(),
+            Self::Prefix => widget::Id::new("dialog.worktree.prefix"),
             Self::Base => widget::Id::new("dialog.worktree.base"),
             Self::Destination => widget::Id::new("dialog.worktree.destination"),
         }
@@ -244,6 +246,8 @@ pub struct WorktreeDialog {
     project_id: ProjectId,
     repository: PathBuf,
     pub(super) draft: WorktreeDraft,
+    /// Optional per-project prefix prepended to new branch names.
+    branch_prefix: String,
     advanced: bool,
     checkout_notice: Option<String>,
     resolving: Option<Resolution>,
@@ -296,6 +300,7 @@ impl WorktreeDialog {
                 .as_ref()
                 .map(|origin| origin.notice.clone()),
             draft,
+            branch_prefix: String::new(),
             resolving: None,
             setup_probe: None,
             setup: WorktreeSetupView::Absent,
@@ -312,6 +317,13 @@ impl WorktreeDialog {
             error: None,
             replaces: None,
         }
+    }
+
+    /// Sets the optional per-project branch prefix shown and applied by this
+    /// dialog.
+    pub fn with_branch_prefix(mut self, prefix: impl Into<String>) -> Self {
+        self.branch_prefix = prefix.into();
+        self
     }
 
     /// Shows `error` beside its field, opening the options when the field is
@@ -333,7 +345,11 @@ impl WorktreeDialog {
     pub fn edit(&mut self, field: WorktreeField, value: String) {
         if self.busy()
             || (self.checkout_notice.is_some()
-                && matches!(field, WorktreeField::Branch | WorktreeField::Base))
+                && matches!(
+                    field,
+                    WorktreeField::Branch | WorktreeField::Prefix | WorktreeField::Base
+                ))
+            || (self.draft.recreates.is_some() && field == WorktreeField::Prefix)
         {
             return;
         }
@@ -349,14 +365,14 @@ impl WorktreeDialog {
         self.create_when_answered = false;
         *match field {
             WorktreeField::Branch => &mut self.draft.branch,
+            WorktreeField::Prefix => &mut self.branch_prefix,
             WorktreeField::Base => &mut self.draft.base,
             WorktreeField::Destination => &mut self.draft.destination,
         } = value;
-        if self
-            .error
-            .as_ref()
-            .is_some_and(|error| error.field == Some(field))
-        {
+        if self.error.as_ref().is_some_and(|error| {
+            error.field == Some(field)
+                || (field == WorktreeField::Prefix && error.field == Some(WorktreeField::Branch))
+        }) {
             self.error = None;
         }
         self.edited = Some(field);
@@ -406,9 +422,58 @@ impl WorktreeDialog {
         })
     }
 
+    /// Whether this dialog creates a freely named branch that can take a
+    /// project prefix.
+    fn can_use_branch_prefix(&self) -> bool {
+        self.checkout_notice.is_none() && self.draft.recreates.is_none()
+    }
+
+    /// The project's trimmed branch prefix when non-empty and applicable.
+    pub(super) fn active_branch_prefix(&self) -> Option<&str> {
+        self.can_use_branch_prefix()
+            .then(|| self.branch_prefix.trim())
+            .filter(|prefix| !prefix.is_empty())
+    }
+
+    /// The branch name the request will ask Git for, after normalizing spaces /
+    /// Linear URLs and applying any per-project prefix to new branches.
+    pub(super) fn resolved_branch_input(&self) -> Result<String, ValidationError> {
+        let requested = self.draft.requested_branch();
+        let normalized = crate::repository::worktree_branch_input(requested)?;
+        // Linear already supplies a full branch name for found issues.
+        if self.draft.found_issue().is_some() {
+            return Ok(normalized);
+        }
+        let Some(prefix) = self.active_branch_prefix() else {
+            return Ok(normalized);
+        };
+        if normalized.starts_with(prefix)
+            || self
+                .refs
+                .as_ref()
+                .is_some_and(|refs| refs.matches_existing(&normalized))
+        {
+            return Ok(normalized);
+        }
+        crate::repository::ValidatedBranchName::parse(format!("{prefix}{normalized}"))
+            .map(String::from)
+    }
+
     /// What can be checked without Git: that there is a branch, and that it
-    /// is one Git would accept.
+    /// (plus any configured prefix) is one Git would accept.
     fn validate(&self) -> Result<(), WorktreeInputError> {
+        if self.can_use_branch_prefix()
+            && !crate::settings::is_valid_worktree_branch_prefix(&self.branch_prefix)
+        {
+            return Err(WorktreeInputError::at(
+                WorktreeField::Prefix,
+                invalid_value(
+                    self.branch_prefix.trim(),
+                    &self.branch_prefix,
+                    "branch prefix",
+                ),
+            ));
+        }
         let branch = self.draft.requested_branch().trim();
         if branch.is_empty() {
             return Err(WorktreeInputError::at(
@@ -416,17 +481,17 @@ impl WorktreeDialog {
                 "Enter a branch name or a Linear issue.",
             ));
         }
-        crate::repository::worktree_branch_input(branch)
+        self.resolved_branch_input()
             .map(drop)
             .map_err(|error| WorktreeInputError::from_resolution(&error.into(), &self.draft))
     }
 
     /// The branch the input stands for where that isn't what was typed, as
-    /// for a Linear issue URL or a name with spaces, shown before it is
-    /// created.
+    /// for a Linear issue URL, a name with spaces, or a project prefix, shown
+    /// before it is created.
     fn branch_preview(&self) -> Option<String> {
         let typed = self.draft.branch.trim();
-        crate::repository::worktree_branch_input(typed)
+        self.resolved_branch_input()
             .ok()
             .filter(|branch| branch != typed)
     }
@@ -438,9 +503,8 @@ impl WorktreeDialog {
         if self.checkout_notice.is_some() || self.draft.recreates.is_some() {
             return None;
         }
-        self.refs
-            .as_ref()?
-            .outcome(self.draft.requested_branch(), &self.draft.base)
+        let branch = self.resolved_branch_input().ok()?;
+        self.refs.as_ref()?.outcome(&branch, &self.draft.base)
     }
 
     /// What a screen reader hears while the fields keep the keyboard: an
@@ -456,8 +520,21 @@ impl WorktreeDialog {
         let words = [
             self.issue_words(),
             // How many there are changes as they are narrowed down.
-            self.offered()
-                .map(|_| "Existing branches are offered below.".to_owned()),
+            self.offered().map(|(field, names)| {
+                let is_tag = |name: &String| {
+                    field == WorktreeField::Base
+                        && self.refs.as_ref().is_some_and(|refs| refs.is_tag(name))
+                };
+                let has_tags = names.iter().any(is_tag);
+                let all_tags = has_tags && names.iter().all(is_tag);
+                if all_tags {
+                    "Tags are offered below.".to_owned()
+                } else if has_tags {
+                    "Existing branches and tags are offered below.".to_owned()
+                } else {
+                    "Existing branches are offered below.".to_owned()
+                }
+            }),
             self.outcome()
                 .map(|outcome| outcome_text(&outcome, &self.compared).0),
         ];
@@ -499,10 +576,14 @@ impl Cagents {
         if let Some(replaced) = self.dialogs.worktree.take() {
             replaced.cancel();
         }
-        let dialog = self
-            .dialogs
-            .worktree
-            .insert(WorktreeDialog::new(project_id, repository, draft));
+        let branch_prefix = self
+            .settings
+            .worktree_branch_prefix(project_id)
+            .unwrap_or_default()
+            .to_owned();
+        let dialog = self.dialogs.worktree.insert(
+            WorktreeDialog::new(project_id, repository, draft).with_branch_prefix(branch_prefix),
+        );
         let focus = match error {
             Some(error) => dialog.show_error(error),
             None => WorktreeField::Branch.focus(),
@@ -901,6 +982,15 @@ impl Cagents {
                 self.load_worktree_project()
             };
         }
+        let resolved_branch = match dialog.resolved_branch_input() {
+            Ok(branch) => branch,
+            Err(error) => {
+                return dialog.show_error(WorktreeInputError::from_resolution(
+                    &error.into(),
+                    &dialog.draft,
+                ));
+            }
+        };
         let operation_id = OperationId::new();
         let token = CancellationToken::new();
         dialog.error = None;
@@ -909,16 +999,36 @@ impl Cagents {
             token: token.clone(),
         });
         let project_id = dialog.project_id;
+        let save_prefix = dialog
+            .can_use_branch_prefix()
+            .then(|| dialog.branch_prefix.trim().to_owned());
         let draft = dialog.draft.clone();
         let input = WorktreeInput {
             repository: dialog.repository.clone(),
-            input: draft.requested_branch().to_owned(),
+            input: resolved_branch,
             base: draft.base.clone(),
             managed_directory,
             destination: draft.destination.clone(),
             operation_id,
         };
-        cosmic::task::future(async move {
+        let prefix_save = if let Some(desired) = save_prefix
+            && self
+                .settings
+                .worktree_branch_prefix(project_id)
+                .unwrap_or("")
+                != desired
+        {
+            self.settings
+                .set_worktree_branch_prefix(project_id, &desired);
+            if self.settings_path.is_some() && !self.settings_write_blocked {
+                self.save_settings_task(false)
+            } else {
+                Task::none()
+            }
+        } else {
+            Task::none()
+        };
+        let resolve = cosmic::task::future(async move {
             let result = tokio::task::spawn_blocking(move || {
                 worktree_creation::resolve_input(
                     input,
@@ -938,7 +1048,8 @@ impl Cagents {
                 operation_id,
                 result: result.map(Box::new),
             }
-        })
+        });
+        Task::batch([prefix_save, resolve])
     }
 
     /// Hands a resolved request to the journal, or puts the refusal back in
@@ -1083,7 +1194,10 @@ impl Cagents {
                 .on_submit(|_| Message::SubmitWorktree);
             if editable
                 && !(dialog.checkout_notice.is_some()
-                    && matches!(field, WorktreeField::Branch | WorktreeField::Base))
+                    && matches!(
+                        field,
+                        WorktreeField::Branch | WorktreeField::Prefix | WorktreeField::Base
+                    ))
             {
                 input = input.on_input(on_input);
             }
@@ -1104,7 +1218,8 @@ impl Cagents {
             .and_then(|error| error.existing.as_ref());
         let branch_note = field_error(WorktreeField::Branch)
             .map(|message| {
-                let note = error_note(message);
+                // The dialog's own region says it.
+                let note = error_text(message).into();
                 match existing {
                     Some(path) => existing_worktree_row(note, path, editable),
                     None => note,
@@ -1122,6 +1237,16 @@ impl Cagents {
                 dialog
                     .branch_preview()
                     .map(|branch| design::caption(format!("Branch: {branch}")).into())
+            })
+            .or_else(|| {
+                dialog
+                    .draft
+                    .branch
+                    .trim()
+                    .is_empty()
+                    .then(|| dialog.active_branch_prefix())
+                    .flatten()
+                    .map(|prefix| design::caption(format!("Prefix: {prefix}")).into())
             });
         let heading: Vec<Element<'_, Message>> = match &dialog.draft.recreates {
             Some(name) => vec![
@@ -1170,16 +1295,20 @@ impl Cagents {
                 ),
                 branch_note,
             ),
-            crate::ui_controls::button::quiet("Base branch & destination")
-                .instead("Hide options", dialog.advanced)
-                .icon(if dialog.advanced {
-                    Icon::ChevronDown
-                } else {
-                    Icon::ChevronRight
-                })
-                .id(widget::Id::new("dialog.worktree.options"))
-                .on_press_maybe(editable.then_some(Message::ToggleWorktreeAdvanced))
-                .into(),
+            crate::ui_controls::button::quiet(if dialog.can_use_branch_prefix() {
+                "Prefix, base & destination"
+            } else {
+                "Base branch & destination"
+            })
+            .instead("Hide options", dialog.advanced)
+            .icon(if dialog.advanced {
+                Icon::ChevronDown
+            } else {
+                Icon::ChevronRight
+            })
+            .id(widget::Id::new("dialog.worktree.options"))
+            .on_press_maybe(editable.then_some(Message::ToggleWorktreeAdvanced))
+            .into(),
         ];
         if let Some(suggestions) = dialog.suggestions(WorktreeField::Branch, editable) {
             rows.insert(2, suggestions);
@@ -1188,15 +1317,35 @@ impl Cagents {
             rows.insert(1, design::caption(notice).into());
         }
         if dialog.advanced {
+            if dialog.can_use_branch_prefix() {
+                rows.push(field(
+                    "Branch prefix (optional)",
+                    input(
+                        WorktreeField::Prefix,
+                        "e.g. agent/ or feat/",
+                        &dialog.branch_prefix,
+                        Message::WorktreePrefixChanged,
+                    ),
+                    Some(field_error(WorktreeField::Prefix).map_or_else(
+                        || {
+                            design::caption(format!(
+                                "Saved for {project}. Added to new branch names."
+                            ))
+                            .into()
+                        },
+                        |message| error_text(message).into(),
+                    )),
+                ));
+            }
             rows.push(field(
-                "Base branch (optional)",
+                "Base branch or tag (optional)",
                 input(
                     WorktreeField::Base,
                     "Repository default",
                     &dialog.draft.base,
                     Message::WorktreeBaseChanged,
                 ),
-                field_error(WorktreeField::Base).map(error_note),
+                field_error(WorktreeField::Base).map(|message| error_text(message).into()),
             ));
             rows.extend(dialog.suggestions(WorktreeField::Base, editable));
             rows.push(field(
@@ -1222,7 +1371,7 @@ impl Cagents {
                         ))
                         .into()
                     },
-                    error_note,
+                    |message| error_text(message).into(),
                 )),
             ));
         }
@@ -1428,11 +1577,15 @@ pub(super) fn field<'a>(
 }
 
 pub(super) fn error_note(message: &str) -> Element<'_, Message> {
+    design::announced(error_text(message)).into()
+}
+
+/// [`error_note`], but for what a region beside it says.
+pub(super) fn error_text(message: &str) -> iced::widget::Text<'_, cosmic::Theme, cosmic::Renderer> {
     widget::text::caption(message)
         .size(design::TEXT_CAPTION)
         .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
         .class(cosmic::theme::Text::Custom(design::destructive_text))
-        .into()
 }
 
 /// The worktree dialog's first field, focused when it opens.
@@ -1699,6 +1852,23 @@ mod tests {
     };
     use crate::worktree_creation::{Project, Setup};
 
+    /// What is wrong with a field is drawn beneath it with the keyboard still
+    /// in the field, so a screen reader says it.
+    #[test]
+    fn what_is_wrong_with_a_field_is_said() {
+        let nodes = crate::app::tests::accessible_nodes(
+            &mut error_note("Enter an SSH host."),
+            &crate::app::tests::headless_renderer(),
+            iced::Size::new(400.0, 200.0),
+        );
+        assert!(
+            nodes
+                .iter()
+                .map(|node| node.node())
+                .any(|node| node.label() == Some("Enter an SSH host.") && node.live().is_some())
+        );
+    }
+
     struct Fixture {
         app: Cagents,
         project: ProjectId,
@@ -1962,9 +2132,17 @@ mod tests {
                 ));
                 let active = app.active_workspace.clone();
                 let count = app.sidebar_model.project(project).unwrap().worktrees.len();
+                let load_generation = app
+                    .repository_load
+                    .generations
+                    .get(&project)
+                    .copied()
+                    .unwrap_or(0);
                 let WorktreeCreationOutcome::Created { worktree, warnings } = outcome else {
                     unreachable!();
                 };
+                let created_id = worktree.id;
+                let created_path = worktree.path.clone();
                 drop(app.update(Message::PrWorktreeCreated {
                     origin: Box::new(origin),
                     repository: request.repository,
@@ -1972,9 +2150,22 @@ mod tests {
                     warnings,
                 }));
                 assert_eq!(app.active_workspace, active);
-                assert_eq!(
-                    app.sidebar_model.project(project).unwrap().worktrees.len(),
-                    count
+                let project_row = app.sidebar_model.project(project).unwrap();
+                assert_eq!(project_row.worktrees.len(), count + 1);
+                assert!(
+                    project_row
+                        .worktrees
+                        .iter()
+                        .any(|row| row.id == created_id && row.path == created_path)
+                );
+                assert!(project_row.operations.is_empty());
+                assert!(
+                    app.repository_load
+                        .generations
+                        .get(&project)
+                        .copied()
+                        .unwrap_or(0)
+                        > load_generation
                 );
                 let said = &app.notices.recent().next().unwrap().notice.message;
                 assert!(said.contains("changed while it was being made"), "{said}");
@@ -3646,5 +3837,183 @@ mod tests {
         assert!(crate::upgrade::is_worktree_setup_recipe(&recipe));
         assert_eq!(recipe.program, "/bin/sh");
         assert_eq!(recipe.arguments, vec!["-c", "mise trust && npm ci"]);
+    }
+
+    #[test]
+    fn a_project_branch_prefix_applies_to_new_branches_without_double_prefixing_or_prefixing_existing_or_linear()
+     {
+        use crate::repository::test_fixture::git::{git, service};
+
+        let root = tempfile::tempdir().unwrap();
+        let origin = root.path().join("origin");
+        let clone = root.path().join("clone");
+        std::fs::create_dir(&origin).unwrap();
+        git(&origin, &["init", "-q", "-b", "main"]);
+        git(&origin, &["commit", "-q", "--allow-empty", "-m", "Start"]);
+        git(&origin, &["branch", "theirs"]);
+        git(
+            root.path(),
+            &[
+                "clone",
+                "-q",
+                origin.to_str().unwrap(),
+                clone.to_str().unwrap(),
+            ],
+        );
+        git(&clone, &["branch", "release/1.2"]);
+
+        let mut dialog =
+            WorktreeDialog::new(ProjectId::new(), clone.clone(), WorktreeDraft::default())
+                .with_branch_prefix("agent/");
+        dialog.refs_settled = true;
+        dialog.refs = Some(Box::new(
+            service()
+                .worktree_refs(&clone, &CancellationToken::new())
+                .unwrap(),
+        ));
+
+        // Typed name with spaces (editing a non-empty field) is normalized and prefixed.
+        dialog.edit(WorktreeField::Branch, "f".into());
+        dialog.edit(WorktreeField::Branch, "fix login".into());
+        assert_eq!(dialog.draft.branch, "fix login");
+        assert_eq!(dialog.branch_preview().as_deref(), Some("agent/fix-login"));
+        assert_eq!(
+            dialog.resolved_branch_input().as_deref(),
+            Ok("agent/fix-login")
+        );
+        assert!(dialog.validate().is_ok());
+        assert!(matches!(
+            dialog.outcome().map(|outcome| outcome.start),
+            Some(WorktreeStart::NewBranch { .. })
+        ));
+
+        // Pasting a title sanitizes and previews with the prefix.
+        dialog.edit(WorktreeField::Branch, String::new());
+        dialog.edit(WorktreeField::Branch, "Fix login: form".into());
+        assert_eq!(dialog.draft.branch, "Fix-login-form");
+        assert_eq!(
+            dialog.branch_preview().as_deref(),
+            Some("agent/Fix-login-form")
+        );
+
+        // Already-prefixed names are not double-prefixed.
+        dialog.edit(WorktreeField::Branch, "agent/fix-login".into());
+        assert_eq!(
+            dialog.resolved_branch_input().as_deref(),
+            Ok("agent/fix-login")
+        );
+        assert_eq!(dialog.branch_preview(), None);
+
+        // Existing local and remote branches are never prefixed.
+        for existing in ["release/1.2", "theirs", "origin/theirs"] {
+            dialog.edit(WorktreeField::Branch, existing.into());
+            assert_eq!(
+                dialog.resolved_branch_input().as_deref(),
+                Ok(existing),
+                "{existing}"
+            );
+            assert!(!matches!(
+                dialog.outcome().map(|outcome| outcome.start),
+                Some(WorktreeStart::NewBranch { .. })
+            ));
+        }
+
+        // Invalid branch component is still rejected with a prefix active.
+        dialog.edit(WorktreeField::Branch, "feat/.x".into());
+        assert_eq!(
+            dialog.validate().unwrap_err().field,
+            Some(WorktreeField::Branch)
+        );
+
+        // Invalid prefix is rejected on the Prefix field.
+        dialog.edit(WorktreeField::Branch, "valid-task".into());
+        dialog.edit(WorktreeField::Prefix, ".bad/".into());
+        assert_eq!(
+            dialog.validate().unwrap_err().field,
+            Some(WorktreeField::Prefix)
+        );
+        dialog.edit(WorktreeField::Prefix, "agent/".into());
+        assert!(dialog.validate().is_ok());
+
+        // Found Linear issues keep their full branch_name unprefixed; fallback
+        // Unknown issues receive the project prefix.
+        dialog.edit(WorktreeField::Branch, "ENG-123".into());
+        dialog
+            .draft
+            .settle(IssueAnswer::Found(Box::new(crate::linear::IssuePreview {
+                id: "issue-1".into(),
+                identifier: "ENG-123".into(),
+                title: "Fix login".into(),
+                branch_name: "sam/eng-123-fix-login".into(),
+                url: "https://linear.app/acme/issue/ENG-123".into(),
+                state: "In Progress".into(),
+            })));
+        assert_eq!(
+            dialog.resolved_branch_input().as_deref(),
+            Ok("sam/eng-123-fix-login")
+        );
+        dialog
+            .draft
+            .settle(IssueAnswer::Unknown("Linear is offline".into()));
+        assert_eq!(
+            dialog.resolved_branch_input().as_deref(),
+            Ok("agent/ENG-123")
+        );
+    }
+
+    #[test]
+    fn submitting_with_a_branch_prefix_resolves_the_prefixed_name_and_saves_it_for_the_project() {
+        let Fixture {
+            mut app, project, ..
+        } = fixture();
+        let settings_dir = tempfile::tempdir().unwrap();
+        app.settings_path = Some(settings_dir.path().join("settings.toml"));
+        app.settings_write_blocked = false;
+
+        // Cancelling after editing the prefix leaves saved settings untouched.
+        drop(app.update(Message::WorktreePrefixChanged("temp/".into())));
+        drop(app.update(Message::CancelDialog));
+        assert_eq!(app.settings.worktree_branch_prefix(project), None);
+
+        let _ = app.open_worktree_dialog(
+            project,
+            PathBuf::from("/repo"),
+            WorktreeDraft::default(),
+            None,
+        );
+        app.dialogs.worktree.as_mut().unwrap().refs_settled = true;
+
+        drop(app.update(Message::WorktreePrefixChanged("agent/".into())));
+        drop(app.update(Message::WorktreeBranchChanged("task-one".into())));
+        assert_eq!(
+            dialog(&app).resolved_branch_input().as_deref(),
+            Ok("agent/task-one")
+        );
+        drop(app.update(Message::SubmitWorktree));
+        assert_eq!(app.settings.worktree_branch_prefix(project), Some("agent/"));
+
+        // Reopening for the same project prefills the saved prefix; clearing it
+        // and submitting removes the saved entry; another project starts empty.
+        let _ = app.open_worktree_dialog(
+            project,
+            PathBuf::from("/repo"),
+            WorktreeDraft::default(),
+            None,
+        );
+        assert_eq!(dialog(&app).active_branch_prefix(), Some("agent/"));
+        app.dialogs.worktree.as_mut().unwrap().refs_settled = true;
+        drop(app.update(Message::WorktreePrefixChanged(String::new())));
+        drop(app.update(Message::WorktreeBranchChanged("task-two".into())));
+        drop(app.update(Message::SubmitWorktree));
+        assert_eq!(app.settings.worktree_branch_prefix(project), None);
+
+        let other = ProjectId::new();
+        let _ = app.open_worktree_dialog(
+            other,
+            PathBuf::from("/other"),
+            WorktreeDraft::default(),
+            None,
+        );
+        assert_eq!(dialog(&app).active_branch_prefix(), None);
     }
 }

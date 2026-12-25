@@ -2249,6 +2249,62 @@ pub(super) fn accessible_nodes<M>(
         .collect()
 }
 
+/// A screen reader, which hears what the frames of a view say by themselves.
+pub(super) struct Listener {
+    cache: cosmic::iced::runtime::user_interface::Cache,
+    renderer: cosmic::Renderer,
+    now: Instant,
+}
+
+impl Listener {
+    pub(super) fn new() -> Self {
+        Self {
+            cache: Default::default(),
+            renderer: headless_renderer(),
+            now: Instant::now(),
+        }
+    }
+
+    /// What it has been given to say once `element`, drawn over what came
+    /// before it, has stood for `time`.
+    pub(super) fn hears<M>(
+        &mut self,
+        element: cosmic::Element<'_, M>,
+        time: Duration,
+    ) -> Vec<String> {
+        use cosmic::iced::{advanced::clipboard, mouse};
+        let mut ui = cosmic::iced::runtime::UserInterface::build(
+            element,
+            CLICK_WINDOW,
+            std::mem::take(&mut self.cache),
+            &mut self.renderer,
+        );
+        let drawn = self.now;
+        self.now += time;
+        for frame in [drawn, self.now] {
+            let _ = ui.update(
+                &[iced::Event::Window(iced::window::Event::RedrawRequested(
+                    frame,
+                ))],
+                mouse::Cursor::Unavailable,
+                &mut self.renderer,
+                &mut clipboard::Null,
+                &mut Vec::new(),
+            );
+        }
+        let nodes = ui.a11y_nodes(mouse::Cursor::Unavailable);
+        self.cache = ui.into_cache();
+        nodes
+            .root()
+            .iter()
+            .chain(nodes.children())
+            .map(|node| node.node())
+            .filter(|node| node.live().is_some())
+            .filter_map(|node| node.label().map(str::to_owned))
+            .collect()
+    }
+}
+
 /// Each focusable widget's bounds, by id.
 struct FocusableBounds(HashMap<String, iced::Rectangle>);
 
@@ -6570,6 +6626,22 @@ fn new_tab_menu_keys_step_from_the_row_the_keyboard_is_on() {
     frames.press(&mut app, Named::ArrowDown);
     assert_eq!(frames.focused.as_ref(), Some(&rows[3]));
     assert_eq!(app.chrome_ui.open_popup(), Some(chrome_ui::Popup::NewTab));
+
+    // Editor is unavailable with no project: Enter does nothing and keys step past it.
+    frames.press(&mut app, Named::Enter);
+    assert_eq!(app.chrome_ui.open_popup(), Some(chrome_ui::Popup::NewTab));
+    assert_eq!(frames.focused.as_ref(), Some(&rows[3]));
+    assert!(
+        app.notices.is_empty(),
+        "pressing Enter on unavailable Editor must not flash a warning notice"
+    );
+    assert!(app.workspace.cards().is_empty());
+    frames.press(&mut app, Named::ArrowDown);
+    assert_eq!(frames.focused.as_ref(), Some(&rows[4]));
+    frames.press(&mut app, Named::ArrowUp);
+    assert_eq!(frames.focused.as_ref(), Some(&rows[3]));
+    frames.press(&mut app, Named::ArrowUp);
+    assert_eq!(frames.focused.as_ref(), Some(&rows[2]));
 }
 
 /// A project with its main checkout at `/repo` and a `feature` worktree.
@@ -7820,6 +7892,73 @@ fn modal_rejects_editor_input_but_accepts_async_repository_completions() {
             result: Err(crate::editor::FileIoError::Io("fixture".into())),
         })
     ));
+}
+
+/// A wrapped comparison asks for its lines to be measured on every frame until
+/// they are, so a question dropped under what is open over it would redraw the
+/// window without end.
+#[test]
+fn a_wrapped_diff_is_measured_whatever_is_open_over_it() {
+    let measured = |task: Task<Message>| {
+        let mut stream = iced::runtime::task::into_stream(task)?;
+        current_thread_runtime().block_on(async {
+            while let Some(action) = stream.next().await {
+                if let iced::runtime::Action::Output(cosmic::Action::App(
+                    message @ Message::Repository(RepositoryAction::DiffWrapMeasured { .. }),
+                )) = action
+                {
+                    return Some(message);
+                }
+            }
+            None
+        })
+    };
+    let open: [fn(&mut Cagents); 3] = [
+        |app| app.settings_ui.reset_confirm = true,
+        |app| {
+            let card = app.workspace.focused().unwrap();
+            drop(app.update_chrome(chrome_ui::Action::Rename(card)));
+        },
+        |app| app.window_exit.update_prepared = true,
+    ];
+    for open in open {
+        let mut app = context_inspector_test_app(true);
+        let card = CardId::new();
+        app.cards.insert(
+            card,
+            CardRuntime::Repository(Box::new(RepositoryRuntime::shown_diff_fixture(card))),
+        );
+        if !repository_runtime(&app, card).wraps_diff() {
+            let wrap = RepositoryAction::ToggleDiffWrap { card };
+            drop(app.update(Message::Repository(wrap)));
+        }
+        open(&mut app);
+        let ask = || {
+            Message::Repository(RepositoryAction::MeasureDiffWrap {
+                card,
+                available: 240.0,
+            })
+        };
+        let answer = measured(app.update(ask())).expect("the lines are measured");
+        drop(app.update(answer));
+        assert!(
+            measured(app.update(ask())).is_none(),
+            "what was measured is kept"
+        );
+    }
+}
+
+/// The strip reports its width on every frame until the app has it, so an
+/// update being prepared holds the person's own scrolling and not that.
+#[test]
+fn the_window_keeps_its_width_while_an_update_is_prepared() {
+    let mut app = context_inspector_test_app(true);
+    app.window_exit.update_prepared = true;
+    drop(app.update(Message::Viewport {
+        generation: app.workspace_view_generation,
+        event: WorkspaceViewportEvent::Resized(777.0),
+    }));
+    assert_eq!(app.workspace.viewport_width(), 777.0);
 }
 
 /// Where `task` asks the tab strip to scroll to, if it asks at all.
@@ -12640,6 +12779,300 @@ mod repository_clone_navigation {
         assert!(action.message.is_none());
     }
 
+    /// A focused diff pane in Worktree B keeps its Stage/Unstage button, file
+    /// stepper, `Ctrl+Shift+S`, and stepping even while another pane's
+    /// inspector is open on Worktree A — both when the diff pane's own
+    /// inspector is closed (so Worktree B binds primary while Worktree A stays
+    /// live in `inspector_sources`) and when Worktree B is held in
+    /// `inspector_sources` behind Worktree A.
+    #[tokio::test]
+    async fn focused_diff_keeps_review_controls_with_another_worktrees_inspector_open() {
+        let fixture_a = Fixture::new().await;
+        let fixture_b = Fixture::new().await;
+        for name in ["current.txt", "other.txt"] {
+            std::fs::write(fixture_b.root.join(name), "changed\n").unwrap();
+        }
+        std::fs::write(fixture_b.root.join("new.txt"), "untracked\n").unwrap();
+
+        let (mut app, diff_pane) = fixture_b.app(false, false).await;
+        let project = runtime(&app, diff_pane).descriptor.project;
+
+        let mut pane_a = terminal_card_state();
+        pane_a.width_fraction = 0.5;
+        if let CardKind::Terminal(session) = &mut pane_a.kind {
+            session.launch.working_directory = fixture_a.root.clone();
+        }
+        let pane_a_id = pane_a.id;
+        let mut pane_b = app.card_state(diff_pane).unwrap().clone();
+        pane_b.width_fraction = 0.5;
+        install_workspace(&mut app, [pane_a, pane_b], Some(diff_pane));
+        app.cards.insert(pane_a_id, CardRuntime::Loading);
+        app.index_cards();
+        drop(app.workspace.resize_viewport(1800.0));
+
+        app.sidebar_model = SidebarModel::ready(
+            sidebar::SidebarMode::Expanded,
+            vec![SidebarProject::new(
+                project,
+                RepositoryId::new(),
+                "two worktrees".into(),
+                fixture_a.root.join(".git"),
+                vec![
+                    SidebarWorktree::from_durable(
+                        WorktreeId::new(),
+                        fixture_a.root.clone(),
+                        Some("main".into()),
+                    ),
+                    SidebarWorktree::from_durable(
+                        WorktreeId::new(),
+                        fixture_b.root.clone(),
+                        Some("feature".into()),
+                    ),
+                ],
+                Vec::new(),
+            )],
+        );
+        let key_a = app.sidebar_model.worktree_at(&fixture_a.root).unwrap();
+        let key_b = app.sidebar_model.worktree_at(&fixture_b.root).unwrap();
+
+        // Pane 1 (Worktree A) has its inspector open; focused Pane 2 (Worktree
+        // B) has its inspector closed.
+        app.context_sections
+            .set_open(context_sections::Section::Workspace, true);
+        app.open_pane_inspector_now(pane_a_id);
+        drop(app.workspace.focus(diff_pane));
+        app.sync_pane_inspectors();
+        drop(app.rebind_source_control());
+
+        assert!(app.pane_inspectors.is_open(pane_a_id));
+        assert!(!app.pane_inspectors.is_open(diff_pane));
+        assert_eq!(
+            app.inspector_panel_pin().as_deref(),
+            Some(fixture_b.root.as_path()),
+            "focused diff pane binds its own listed worktree"
+        );
+        assert_eq!(app.sidebar_state.active_worktree(), Some(&key_b));
+        assert!(
+            app.inspector_sources.entries.contains_key(&key_a),
+            "Worktree A's open inspector stays live in inspector_sources"
+        );
+
+        let snap_a = snapshot(&fixture_a);
+        let snap_b = snapshot(&fixture_b);
+        app.sidebar_model.source_control = Some(SourceControlModel::ready(key_b.clone(), &snap_b));
+        app.inspector_sources.entries.insert(
+            key_a.clone(),
+            source_control_ui::SecondarySource {
+                model: SourceControlModel::ready(key_a.clone(), &snap_a),
+                generation: 1,
+                cancel: None,
+                dirty: false,
+            },
+        );
+
+        async fn finish(app: &mut Cagents, task: Task<Message>) {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                let mut pending = VecDeque::from([task]);
+                while let Some(task) = pending.pop_front() {
+                    let Some(mut stream) = iced::runtime::task::into_stream(task) else {
+                        continue;
+                    };
+                    while let Some(action) = stream.next().await {
+                        if let iced::runtime::Action::Output(cosmic::Action::App(
+                            message @ (Message::Repository(_)
+                            | Message::SourceControlMutated { .. }),
+                        )) = action
+                        {
+                            pending.push_back(app.update(message));
+                        }
+                    }
+                }
+            })
+            .await
+            .expect("the stage and the loads it starts finish");
+        }
+
+        let task = open_change(&mut app, &key_b, "current.txt", ChangeArea::Unstaged);
+        settle(&mut app, task).await;
+        assert_eq!(app.workspace.focused(), Some(diff_pane));
+        assert_shows(&app, diff_pane, "current.txt", &DiffBasis::IndexToWorktree);
+
+        let chords = crate::shortcut_hints::EditorChords::default();
+        assert!(app.finishes_file(diff_pane));
+        let review = app.diff_review(diff_pane, &chords);
+        assert!(
+            review
+                .action
+                .as_ref()
+                .is_some_and(|action| action.message.is_some()),
+            "focused diff pane keeps its Stage button while Worktree A's inspector is open"
+        );
+        assert_eq!(review.stepper.as_ref().unwrap().position, "1 of 2 unstaged");
+
+        // Ctrl+Shift+S stages current.txt and advances to other.txt.
+        let chord = KeyPress::character("S")
+            .modifiers(keyboard::Modifiers::CTRL | keyboard::Modifiers::SHIFT);
+        let task = app.update(chord.message(false));
+        finish(&mut app, task).await;
+        assert_eq!(
+            git(&fixture_b, &["diff", "--cached", "--name-only"]),
+            "current.txt"
+        );
+        assert_shows(&app, diff_pane, "other.txt", &DiffBasis::IndexToWorktree);
+        app.sidebar_model.source_control = Some(SourceControlModel::ready(
+            key_b.clone(),
+            &snapshot(&fixture_b),
+        ));
+
+        // Step forward from Unstaged into Untracked.
+        let task = app.step_review_file(diff_pane, true);
+        settle(&mut app, task).await;
+        assert_shows(&app, diff_pane, "new.txt", &DiffBasis::IndexToWorktree);
+
+        // Secondary-inspector case: open Pane 2's inspector and focus Pane 1
+        // so Worktree A becomes primary and Worktree B moves into
+        // `inspector_sources`.
+        app.open_pane_inspector_now(diff_pane);
+        drop(app.workspace.focus(pane_a_id));
+        app.sync_pane_inspectors();
+        drop(app.rebind_source_control());
+        assert_eq!(app.sidebar_state.active_worktree(), Some(&key_a));
+        assert!(
+            app.sidebar_model
+                .source_control
+                .as_ref()
+                .is_some_and(|source| source.key == key_a)
+        );
+        assert!(app.inspector_sources.entries.contains_key(&key_b));
+
+        assert!(app.finishes_file(diff_pane));
+        let review = app.diff_review(diff_pane, &chords);
+        assert!(
+            review
+                .action
+                .as_ref()
+                .is_some_and(|action| action.message.is_some()),
+            "diff review action stays enabled when Worktree B is in inspector_sources"
+        );
+        let stepper = review.stepper.as_ref().unwrap();
+        assert_eq!(stepper.position, "1 of 1 untracked");
+        assert!(stepper.previous.is_some());
+
+        // Step backward from Untracked -> Unstaged via secondary `review_neighbor`.
+        let task = app.step_review_file(diff_pane, false);
+        settle(&mut app, task).await;
+        assert_shows(&app, diff_pane, "other.txt", &DiffBasis::IndexToWorktree);
+        assert_eq!(position(&app, diff_pane), "1 of 1 unstaged");
+
+        // Re-focus Pane 1 so Worktree B is again secondary in `inspector_sources`,
+        // then confirm `finish_review_file` starts staging Worktree B.
+        drop(app.workspace.focus(pane_a_id));
+        app.sync_pane_inspectors();
+        drop(app.rebind_source_control());
+        assert_eq!(app.sidebar_state.active_worktree(), Some(&key_a));
+        assert!(app.inspector_sources.entries.contains_key(&key_b));
+        app.review_advanced = None;
+        let _task = app.finish_review_file(diff_pane);
+        assert!(
+            app.source_control_mutations.contains_key(&fixture_b.root),
+            "staging from a diff pane whose worktree is in inspector_sources must start the mutation"
+        );
+    }
+
+    /// Saving a file in Worktree B while Worktree A is primary and Worktree B
+    /// is held in `inspector_sources` triggers a reload of Worktree B's
+    /// secondary inspector without reloading Worktree A.
+    #[tokio::test]
+    async fn saving_in_secondary_inspector_worktree_reloads_secondary_source_control() {
+        let fixture_a = Fixture::new().await;
+        let fixture_b = Fixture::new().await;
+        let (mut app, editor_pane) = fixture_b.app(true, false).await;
+        let project = runtime(&app, editor_pane).descriptor.project;
+        edit(&mut app, editor_pane);
+
+        let mut pane_a = terminal_card_state();
+        pane_a.width_fraction = 0.5;
+        if let CardKind::Terminal(session) = &mut pane_a.kind {
+            session.launch.working_directory = fixture_a.root.clone();
+        }
+        let pane_a_id = pane_a.id;
+        let mut pane_b = app.card_state(editor_pane).unwrap().clone();
+        pane_b.width_fraction = 0.5;
+        install_workspace(&mut app, [pane_a, pane_b], Some(pane_a_id));
+        app.cards.insert(pane_a_id, CardRuntime::Loading);
+        app.index_cards();
+        drop(app.workspace.resize_viewport(1800.0));
+
+        app.sidebar_model = SidebarModel::ready(
+            sidebar::SidebarMode::Expanded,
+            vec![SidebarProject::new(
+                project,
+                RepositoryId::new(),
+                "two worktrees".into(),
+                fixture_a.root.join(".git"),
+                vec![
+                    SidebarWorktree::from_durable(
+                        WorktreeId::new(),
+                        fixture_a.root.clone(),
+                        Some("main".into()),
+                    ),
+                    SidebarWorktree::from_durable(
+                        WorktreeId::new(),
+                        fixture_b.root.clone(),
+                        Some("feature".into()),
+                    ),
+                ],
+                Vec::new(),
+            )],
+        );
+        let key_a = app.sidebar_model.worktree_at(&fixture_a.root).unwrap();
+        let key_b = app.sidebar_model.worktree_at(&fixture_b.root).unwrap();
+
+        app.context_sections
+            .set_open(context_sections::Section::Workspace, true);
+        app.open_pane_inspector_now(pane_a_id);
+        app.open_pane_inspector_now(editor_pane);
+        drop(app.workspace.focus(pane_a_id));
+        app.sync_pane_inspectors();
+        drop(app.rebind_source_control());
+        assert_eq!(app.sidebar_state.active_worktree(), Some(&key_a));
+        assert!(app.inspector_sources.entries.contains_key(&key_b));
+
+        let snap_a = snapshot(&fixture_a);
+        let snap_b = snapshot(&fixture_b);
+        app.sidebar_model.source_control = Some(SourceControlModel::ready(key_a.clone(), &snap_a));
+        let secondary_gen = app.inspector_sources.next_generation();
+        app.inspector_sources.entries.insert(
+            key_b.clone(),
+            source_control_ui::SecondarySource {
+                model: SourceControlModel::ready(key_b.clone(), &snap_b),
+                generation: secondary_gen,
+                cancel: None,
+                dirty: false,
+            },
+        );
+        let primary_gen = app.refresh_ui.source_generation;
+
+        let save = app.update(Message::Repository(RepositoryAction::Save {
+            card: editor_pane,
+            overwrite: false,
+        }));
+        settle(&mut app, save).await;
+
+        assert!(!runtime(&app, editor_pane).is_dirty());
+        let entry = &app.inspector_sources.entries[&key_b];
+        assert!(
+            entry.generation > secondary_gen,
+            "saving in Worktree B must reload Worktree B's secondary inspector"
+        );
+        assert!(entry.cancel.is_some());
+        assert!(entry.model.is_reloading());
+        assert_eq!(
+            app.refresh_ui.source_generation, primary_gen,
+            "saving in Worktree B must not reload primary Worktree A"
+        );
+    }
+
     /// The palette goes to the line a query names, and back undoes it.
     #[tokio::test]
     async fn a_line_named_in_the_palette_is_gone_to_and_back_from() {
@@ -16727,7 +17160,31 @@ pub(super) struct Keyboard<'a> {
     pub(super) app: &'a mut Cagents,
     cache: cosmic::iced::runtime::user_interface::Cache,
     renderer: cosmic::Renderer,
-    executor: tokio::runtime::Runtime,
+    executor: Executor,
+}
+
+/// Runs what a [`Keyboard`]'s tasks do in the background. A command sent to a
+/// chat waits 40 seconds for a daemon that never answers a fixture, and a
+/// runtime waits for its threads when it is dropped, so this one leaves those
+/// behind. Work that ends by itself still ends before the test does.
+struct Executor(Option<tokio::runtime::Runtime>);
+
+impl Executor {
+    fn new() -> Self {
+        Self(Some(current_thread_runtime()))
+    }
+
+    fn handle(&self) -> &tokio::runtime::Handle {
+        self.0.as_ref().expect("the window is open").handle()
+    }
+}
+
+impl Drop for Executor {
+    fn drop(&mut self) {
+        if let Some(runtime) = self.0.take() {
+            runtime.shutdown_timeout(Duration::from_secs(1));
+        }
+    }
 }
 
 impl<'a> Keyboard<'a> {
@@ -16736,7 +17193,7 @@ impl<'a> Keyboard<'a> {
             app,
             cache: Default::default(),
             renderer: headless_renderer(),
-            executor: current_thread_runtime(),
+            executor: Executor::new(),
         }
     }
 

@@ -216,6 +216,8 @@ impl Action {
                 | Self::MemoryLoaded(..)
                 | Self::SaveMemory
                 | Self::MemorySaved(..)
+                // A timer that fires once.
+                | Self::CopySettled { .. }
         )
     }
 }
@@ -1200,23 +1202,43 @@ impl Cagents {
     }
 
     /// The worktree the source-control and file panels are pinned to, in
-    /// place of the focused card's: the one the inspector that draws them
-    /// shows of its conversation's work, or that inspector's pane's own
-    /// worktree while the pane is not the focused one or is an editor. An
-    /// editor names the worktree it shows, which need not be its channel's:
-    /// its file may be from another worktree's changes, and the focused
-    /// card's worktree is the channel's first. Only a worktree Projects lists
-    /// is pinned, so the panels never show one thing under another's name.
+    /// place of the focused card's: a focused repository pane's own listed Git
+    /// worktree so its diff review stays bound while another pane's open
+    /// inspector keeps its worktree in `inspector_sources`; otherwise the
+    /// worktree the inspector that draws them shows of its conversation's
+    /// work, or that inspector's pane's own worktree while the pane is not
+    /// the focused one or is an editor. An editor names the worktree it
+    /// shows, which need not be its channel's: its file may be from another
+    /// worktree's changes, and the focused card's worktree is the channel's
+    /// first. Only a worktree Projects lists is pinned, so the panels never
+    /// show one thing under another's name.
     pub(super) fn inspector_panel_pin(&self) -> Option<PathBuf> {
-        let owner = self.pane_inspectors.source_control()?;
         // Another device's work isn't this computer's checkout, and while
         // another device's channel is open the panel shows none.
-        if self.card_elsewhere(owner)
-            || self
-                .durable
-                .active_channel
-                .is_some_and(|channel| self.channel_elsewhere(channel))
+        if self
+            .durable
+            .active_channel
+            .is_some_and(|channel| self.channel_elsewhere(channel))
         {
+            return None;
+        }
+        if let Some(focused) = self.workspace.focused()
+            && !self.card_elsewhere(focused)
+            && matches!(
+                self.card_state(focused).map(|card| &card.kind),
+                Some(CardKind::Repository(_))
+            )
+            && self.work_summary(focused).scope == WorkScope::Focus
+            && let Some(directory) = self.inspected_directory(focused)
+            && self
+                .sidebar_model
+                .worktree_at(directory)
+                .is_some_and(|key| !self.folder_scope(&key))
+        {
+            return Some(directory.to_path_buf());
+        }
+        let owner = self.pane_inspectors.source_control()?;
+        if self.card_elsewhere(owner) {
             return None;
         }
         let editor = matches!(
@@ -1626,7 +1648,12 @@ pub(super) mod tests {
             at: at - Duration::from_millis(1),
         }));
         assert!(app.work_copied(chat), "an earlier copy's timer leaves it");
-        drop(app.handle_pull_request_ui(Action::CopySettled { card: chat, at }));
+        // The timer fires once, also under a dialog opened since.
+        app.settings_ui.reset_confirm = true;
+        drop(app.update(Message::PullRequestUi(Action::CopySettled {
+            card: chat,
+            at,
+        })));
         assert!(!app.work_copied(chat));
     }
 
@@ -2477,6 +2504,69 @@ pub(super) mod tests {
         app.open_pane_inspector_now(terminal);
         assert!(app.pane_shows_source_control(terminal));
         assert_eq!(app.inspector_panel_pin(), None);
+    }
+
+    /// Focusing a repository pane on a listed non-Git folder project (with its
+    /// inspector closed) must not hijack the primary source-control pin away
+    /// from another pane's open Git inspector; opening the folder pane's own
+    /// inspector still pins it as usual.
+    #[test]
+    fn a_closed_folder_repository_pane_keeps_an_open_git_inspectors_pin() {
+        let (mut app, Panes { chat, terminal, .. }) = conversation_app();
+        app.sidebar_model = crate::sidebar::test_support::panel_model();
+        let folder_path = PathBuf::from("/notes");
+        let folder_project = crate::model::ProjectId::new();
+        app.sidebar_model.projects.push(
+            crate::sidebar::SidebarProject::new(
+                folder_project,
+                crate::repository::RepositoryId::new(),
+                "Notes".into(),
+                folder_path.clone(),
+                Vec::new(),
+                Vec::new(),
+            )
+            .with_kind(crate::model::ProjectKind::Folder),
+        );
+        let folder_key = app.sidebar_model.worktree_at(&folder_path).unwrap();
+        assert!(app.folder_scope(&folder_key));
+        if let Some(card) = Arc::make_mut(&mut app.durable)
+            .cards
+            .iter_mut()
+            .find(|card| card.id == chat)
+            && let CardKind::Chat(session) = &mut card.kind
+        {
+            session.launch.recipe.working_directory = PathBuf::from("/repo/main");
+        }
+        if let Some(card) = Arc::make_mut(&mut app.durable)
+            .cards
+            .iter_mut()
+            .find(|card| card.id == terminal)
+        {
+            card.kind = CardKind::Repository(RepositoryView {
+                project: folder_project,
+                repository: folder_path.clone(),
+                worktree: folder_path.clone(),
+                selected_file: None,
+                reveal: None,
+            });
+        }
+        app.index_cards();
+        drop(app.refresh_sidebar_worktree_panes());
+        app.sync_pull_request_inspector();
+        assert!(app.pane_shows_source_control(chat));
+
+        // Focus moves to the folder repository pane whose inspector is closed:
+        // the open Git inspector keeps the pin on `/repo/main`.
+        drop(app.workspace.focus(terminal));
+        app.sync_pane_inspectors();
+        assert!(app.pane_shows_source_control(chat));
+        assert!(!app.pane_inspectors.is_open(terminal));
+        assert_eq!(app.inspector_panel_pin(), Some(PathBuf::from("/repo/main")));
+
+        // Opening the folder pane's own inspector pins it via `owner == focused`.
+        app.open_pane_inspector_now(terminal);
+        assert!(app.pane_shows_source_control(terminal));
+        assert_eq!(app.inspector_panel_pin(), Some(folder_path));
     }
 
     /// Escape closing an inspector that covers a narrow chat pane, while it

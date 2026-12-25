@@ -1,6 +1,6 @@
 use super::{
     super::{
-        test_support::{a11y_nodes, button_bounds, laid_out},
+        test_support::{a11y_nodes, announced, bring_in_sight, button_bounds, laid_out},
         tests::{
             chat_runtime, limited_automatic_chat, live_chat, live_chat_for_provider,
             report_codex_quota,
@@ -47,10 +47,10 @@ fn answer(app: &mut Cagents, target: Target, answer: Result<Vec<LimitWaitView>, 
 /// What the notice announces at `now`, with the names of the buttons it can be
 /// answered by.
 fn notice(app: &Cagents, target: Target, now: &str, width: f32) -> Option<(String, Vec<String>)> {
-    let mut view = app
-        .chat_runtime(target)
-        .unwrap()
-        .limit_wait_notice(None, &calendar(now))?;
+    let runtime = app.chat_runtime(target).unwrap();
+    // The whole of it, as someone hears who comes to the chat now.
+    runtime.limit_wait.heard.take();
+    let mut view = runtime.limit_wait_notice(None, &calendar(now))?;
     let renderer = crate::app::tests::headless_renderer();
     let (tree, node) = laid_out(&mut view, &renderer, iced::Size::new(width, 800.0));
     let accessible = view.as_widget().a11y_nodes(
@@ -373,6 +373,148 @@ fn notices(app: &Cagents, target: Target) -> usize {
         .sum()
 }
 
+/// A wait that goes on for another hour, whatever the time is.
+fn waits_an_hour(app: &Cagents, target: Target) -> LimitWaitView {
+    LimitWaitView {
+        until_ms: chat::now_ms().map(|now| now + 3_600_000),
+        ..view(app, target)
+    }
+}
+
+/// The daemon hasn't said in time that the chat waits.
+fn answer_is_late(app: &mut Cagents, target: Target) {
+    let waits = &app.chat_runtime(target).unwrap().limit_wait;
+    let awaited = waits.awaited.clone().expect("an answer waited for");
+    drop(app.handle_chat_ui(Action::LimitAnswerLate(target, awaited)));
+}
+
+/// What a limit did is heard from the line above the composer or, where the
+/// daemon has nothing go on or doesn't answer, from the transcript's region:
+/// never from both. The daemon tells of the limit before it has decided, so
+/// its first answer can be that nothing waits.
+#[test]
+fn a_limit_is_heard_from_one_place() {
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Daemon {
+        Waits,
+        DecidesToWait,
+        LeavesIt,
+        IsLate,
+    }
+    for daemon in [
+        Daemon::Waits,
+        Daemon::DecidesToWait,
+        Daemon::LeavesIt,
+        Daemon::IsLate,
+    ] {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let (card, target) = limited_automatic_chat(&mut app, "");
+        let says = |app: &Cagents, words: &str| {
+            announced(app, card).iter().any(|said| said.contains(words))
+        };
+        let said = |app: &Cagents| says(app, "weekly limit");
+        bring_in_sight(&mut app, target);
+        let handle = chat_runtime(&app, card).handle().unwrap().clone();
+        super::super::tests::publish(&mut app, target, &handle, |snapshot| {
+            snapshot.busy = true;
+        });
+        assert!(!said(&app));
+
+        drop(app.await_limit_answer(target));
+        drop(app.ask_limit_wait(target));
+        super::super::tests::publish(&mut app, target, &handle, |snapshot| {
+            snapshot.busy = false;
+            snapshot.finished_at = chat::now_ms();
+            snapshot.error = Some(REPORT.into());
+            snapshot.items = vec![
+                said_item("ask", chat::Role::User, "Carry on"),
+                said_item("answer", chat::Role::Assistant, REPORT),
+            ];
+        });
+        assert!(chat_runtime(&app, card).failure_closes());
+        assert!(!said(&app), "the answer may say it");
+
+        let waiting = waits_an_hour(&app, target);
+        match daemon {
+            Daemon::Waits => answer(&mut app, target, Ok(vec![waiting.clone()])),
+            Daemon::DecidesToWait => {
+                answer(&mut app, target, Ok(Vec::new()));
+                assert!(!said(&app), "it may yet decide to");
+                drop(app.ask_limit_wait(target));
+                answer(&mut app, target, Ok(vec![waiting.clone()]));
+            }
+            Daemon::LeavesIt => {
+                answer(&mut app, target, Ok(Vec::new()));
+                assert!(!said(&app), "it may yet decide to");
+                answer_is_late(&mut app, target);
+            }
+            Daemon::IsLate => {
+                // An earlier limit's patience ends nothing.
+                drop(app.handle_chat_ui(Action::LimitAnswerLate(target, Arc::new(()))));
+                assert!(!said(&app));
+                answer_is_late(&mut app, target);
+            }
+        }
+        let by_the_line = matches!(daemon, Daemon::Waits | Daemon::DecidesToWait);
+        assert_eq!(said(&app), !by_the_line, "{daemon:?}");
+        assert_eq!(says(&app, "is out of usage"), by_the_line, "{daemon:?}");
+        if by_the_line {
+            assert!(chat_runtime(&app, card).limit_line_in_view());
+            drop(app.ask_limit_wait(target));
+            answer(&mut app, target, Ok(Vec::new()));
+            assert!(!chat_runtime(&app, card).limit_line_in_view());
+            assert!(!said(&app), "the line said it already");
+        } else {
+            // It decides after all, and only that is new.
+            drop(app.ask_limit_wait(target));
+            answer(&mut app, target, Ok(vec![waiting]));
+            assert!(chat_runtime(&app, card).limit_line_in_view());
+            assert!(says(&app, "Continues by itself"), "{daemon:?}");
+            assert!(!says(&app, "is out of usage"), "{daemon:?}");
+        }
+    }
+}
+
+/// Beside others, the line says which chat it is about, and all of it.
+#[test]
+fn the_line_of_a_chat_beside_the_one_in_use_says_its_name() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let target = asked(&mut app);
+    let card = target.card;
+    drop(app.workspace.resize_viewport(1600.0));
+    super::super::tests::draft_chat(&mut app);
+    app.chat_runtime_mut(target).unwrap().show(true);
+    assert!(!app.card_holds_keyboard(card));
+    let waiting = waits_an_hour(&app, target);
+    answer(&mut app, target, Ok(vec![waiting]));
+    let title = app.card_display_title(app.card_state(card).unwrap());
+    let begins = format!("{title}: Every Codex account is out of usage. Continues by itself ");
+    let said = announced(&app, card);
+    assert!(
+        said.iter().any(|said| said.starts_with(&begins)),
+        "{said:?}"
+    );
+}
+
+/// What changes in the line is heard without the rest of it.
+#[test]
+fn only_what_changed_in_the_line_is_heard() {
+    let mut heard = Heard::default();
+    let out = "Work is out of usage.";
+    let continues = "Continues by itself today at 15:30.";
+    let whole = format!("{out} {continues}");
+    assert_eq!(heard.say(out, continues, false, None), whole);
+    assert_eq!(
+        heard.say(out, continues, true, Some("Notes")),
+        whole,
+        "it stands"
+    );
+    let stays = "This chat won’t continue by itself.";
+    assert_eq!(heard.say(out, stays, false, None), stays);
+    let back = "Usage is due back.";
+    assert_eq!(heard.say(back, stays, false, None), back);
+}
+
 /// The limit is said once: by the line above the composer while the daemon
 /// waits, else by the transcript, and never also as the agent's answer.
 #[test]
@@ -601,4 +743,123 @@ fn the_composers_ring_makes_way_for_the_line() {
     };
     answer(&mut app, target, Ok(vec![overdue]));
     assert!(ring(&app), "the line says that usage came back");
+}
+
+/// The daemon says that `target`'s chat was cut off and waits to go on, or
+/// waits no more.
+fn told_waiting(app: &mut Cagents, target: Target, waits: bool) {
+    use chat::unfinished::{CUT_OFF, Chat, Fact, Reply};
+    let session = app.chat_runtime(target).unwrap().session.clone();
+    let waiting = waits.then(|| Chat {
+        session: session.id,
+        provider: session.launch.provider,
+        conversation: None,
+        title: None,
+        fact: Fact {
+            kind: CUT_OFF.into(),
+            words: "cut off".into(),
+            unfinished: true,
+            at_ms: Some(1),
+            restarted_at_ms: None,
+            detail: Some("1 command was still running: Run the suite".into()),
+            pull_request: None,
+        },
+    });
+    drop(
+        app.update_notifications(crate::app::notification_ui::Action::Unfinished(Reply {
+            waiting: waiting.into_iter().collect(),
+            ..Reply::default()
+        })),
+    );
+}
+
+/// A chat whose run was cut off and goes on by itself says so, also where
+/// nobody knows how its last turn ended, and one press leaves it stopped.
+#[test]
+fn a_chat_that_waits_to_go_on_after_it_was_cut_off_can_be_left_stopped() {
+    use super::super::tests::{history_app_for, publish, text, visible_text};
+    let (mut app, card, target, handle) = history_app_for(Provider::Claude);
+    publish(&mut app, target, &handle, |snapshot| {
+        snapshot.has_earlier = false;
+        snapshot.turn_generation = 1;
+        snapshot.items = vec![super::super::tests::item(
+            "ask:0",
+            chat::Role::User,
+            text("Run the suite"),
+        )];
+        snapshot.finished_at = chat::now_ms();
+        snapshot.detail = chat::TURN_OUTCOME_UNKNOWN.into();
+    });
+    let says = |app: &Cagents, words: &str| {
+        visible_text(app, card)
+            .iter()
+            .any(|text| text.contains(words))
+    };
+    assert!(says(&app, "without reporting whether its work finished"));
+
+    told_waiting(&mut app, target, true);
+    assert!(says(&app, "Claude Code was cut off"));
+    assert!(says(&app, "Run the suite. It continues by itself."));
+    assert!(says(&app, "Don’t continue"));
+    assert!(!says(&app, "without reporting whether its work finished"));
+    assert!(!says(&app, view::CHECK_AND_CONTINUE_LABEL));
+    // It is held up, which is no failure of its row.
+    let session = app.chat_runtime(target).unwrap().session.clone();
+    assert!(app.left_unfinished(&session).is_none());
+
+    let stop = |app: &mut Cagents| {
+        drop(app.handle_chat_ui(Action::ChangeLimitWait(target, LimitWaitChange::Stop)));
+        assert!(app.chat_runtime(target).unwrap().limit_wait.is_changing());
+    };
+    stop(&mut app);
+    answer(&mut app, target, Err("The daemon is busy".into()));
+    answer(&mut app, target, Ok(Vec::new()));
+    assert!(says(&app, "The daemon is busy"));
+    stop(&mut app);
+    assert!(!says(&app, "The daemon is busy"));
+    answer(&mut app, target, Ok(Vec::new()));
+    assert!(says(&app, "Claude Code won’t continue by itself."));
+    assert!(!says(&app, "Don’t continue"));
+    told_waiting(&mut app, target, false);
+    assert!(says(&app, "without reporting whether its work finished"));
+}
+
+/// It says so only until it goes on.
+#[test]
+fn a_chat_that_went_on_after_it_was_cut_off_no_longer_waits() {
+    use super::super::tests::{history_app_for, publish, visible_text};
+    let (mut app, card, target, handle) = history_app_for(Provider::Claude);
+    told_waiting(&mut app, target, true);
+    let waits = |app: &Cagents| {
+        visible_text(app, card)
+            .iter()
+            .any(|text| text == "Don’t continue")
+    };
+    assert!(waits(&app));
+    publish(&mut app, target, &handle, |snapshot| snapshot.busy = true);
+    assert!(!waits(&app));
+}
+
+/// Someone there as it was cut off hears what its card says, and not that
+/// nobody knows how its turn ended.
+#[test]
+fn a_reader_who_was_there_hears_that_a_cut_off_chat_continues() {
+    use super::super::tests::{history_app_for, publish};
+    let (mut app, card, target, handle) = history_app_for(Provider::Claude);
+    bring_in_sight(&mut app, target);
+    publish(&mut app, target, &handle, |snapshot| snapshot.busy = true);
+    announced(&app, card);
+    told_waiting(&mut app, target, true);
+    publish(&mut app, target, &handle, |snapshot| {
+        snapshot.busy = false;
+        snapshot.finished_at = chat::now_ms();
+        snapshot.detail = chat::TURN_OUTCOME_UNKNOWN.into();
+    });
+    let said = announced(&app, card);
+    let continues = "Claude Code was cut off. It continues by itself.";
+    assert!(said.iter().any(|words| words == continues), "{said:?}");
+    assert!(
+        !said.iter().any(|words| words.contains("without reporting")),
+        "{said:?}"
+    );
 }

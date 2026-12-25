@@ -334,12 +334,28 @@ impl Cagents {
             ModalLayer::SessionRecovery => self.session_recovery_key_event(event, captured),
             ModalLayer::DaemonHealth => self.daemon_health_key_event(event, captured),
             ModalLayer::Resume => self.resume_key_event(event),
+            ModalLayer::PullRequest => self.pull_request_dialog_key(event),
             ModalLayer::ChatImageGallery => {
                 return self.image_key(chat_ui::images::ViewerHost::Dialog, event);
             }
             _ => None,
         }?;
         Some((task, Projection::Full))
+    }
+
+    /// The description of a pull request is dictated by the shortcut its
+    /// microphone names, whichever pane is behind the dialog.
+    fn pull_request_dialog_key(&mut self, event: &keyboard::Event) -> Option<Task<Message>> {
+        let keyboard::Event::KeyPressed { physical_key, .. } = event else {
+            return None;
+        };
+        let shortcut = workspace_widget::global_shortcut(
+            event,
+            &self.settings.keyboard_shortcuts,
+            workspace_widget::FocusedPane::Chat,
+        );
+        (shortcut == Some(workspace_widget::GlobalShortcut::Dictate))
+            .then(|| self.pull_request_dictation_toggle(Some(*physical_key)))
     }
 
     /// Dismisses the topmost dialog in [`ModalLayer::ALL`] mount precedence,
@@ -549,6 +565,16 @@ impl Cagents {
     /// The dialog open over the window, if one is: its scrim and card, as
     /// wide and as tall as the window.
     pub(super) fn modal_view(&self) -> Option<Element<'_, Message>> {
+        let dialog = self.open_dialog_view()?;
+        // Nothing beneath a dialog is read, so what can't wait for it to
+        // close is said beside it.
+        Some(crate::interaction::layer(
+            dialog,
+            crate::interaction::said(widget::Id::new("dialog.phone.said"), self.phone_asks()),
+        ))
+    }
+
+    fn open_dialog_view(&self) -> Option<Element<'_, Message>> {
         for &layer in ModalLayer::ALL {
             if !self.is_modal_layer_open(layer) {
                 continue;

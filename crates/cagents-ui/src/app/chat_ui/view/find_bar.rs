@@ -4,7 +4,10 @@
 //! The matches are listed under it, newest first, so that down is always to
 //! an older one.
 use super::*;
-use find_navigation::whole::{Held, Missing};
+use find_navigation::{
+    Place, Spoken,
+    whole::{Held, Missing},
+};
 
 /// Below this width of the pane the bar gives the count in figures only.
 const ROOMY: f32 = 560.0;
@@ -169,6 +172,44 @@ impl Runtime {
             "step"
         };
         format!("Match {at} of {of} in this {row}. {held}")
+    }
+
+    /// What is said of the search once it has come to something: the count,
+    /// and what it leaves out or why it failed. Nothing of a search that goes
+    /// on, which each letter typed starts anew.
+    pub(in crate::app::chat_ui) fn find_said(&self) -> Option<String> {
+        let mut spoken = self.find_navigation.spoken.borrow_mut();
+        let Some(query) = self.find.as_deref().filter(|query| !query.is_empty()) else {
+            *spoken = None;
+            return None;
+        };
+        spoken.take_if(|spoken| spoken.query != query);
+        let whole = &self.find_navigation.whole;
+        if self.find_error().is_some() || (whole.settled() && !whole.awaits_first()) {
+            let at = Place {
+                item: whole.current().map(|hit| hit.item.clone()),
+                here: self.find_here().map(|(at, _)| at),
+                found: whole.len() > 0,
+                note: self.find_note().map(|(says, _)| says),
+            };
+            if let Some(spoken) = spoken.as_mut().filter(|spoken| !spoken.at.left_for(&at)) {
+                spoken.at.here = at.here.or(spoken.at.here);
+            } else {
+                let count = Some(self.find_counted(true)).filter(|count| !count.is_empty());
+                let words = match (count, &at.note) {
+                    (Some(count), Some(note)) => format!("{count}. {note}"),
+                    (Some(count), None) => count,
+                    (None, Some(note)) => note.clone(),
+                    (None, None) => return None,
+                };
+                *spoken = Some(Spoken {
+                    query: query.to_owned(),
+                    at,
+                    words,
+                });
+            }
+        }
+        spoken.as_ref().map(|spoken| spoken.words.clone())
     }
 
     /// What the search leaves out, or where a match that is not drawn is, and

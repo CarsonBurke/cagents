@@ -101,6 +101,8 @@ pub enum FailureKind {
     /// The process that keeps the conversation didn't answer a request in
     /// time, or its answer broke off. It is still running.
     Unresponsive,
+    /// The provider's CLI executable wasn't found.
+    NotInstalled,
 }
 
 /// Opens the runtime's report of a provider that memory exhaustion ended.
@@ -554,6 +556,8 @@ impl<'a> Failure<'a> {
             FailureKind::OutOfMemory
         } else if reports_command_out_of_memory(runtime_report) {
             FailureKind::CommandOutOfMemory
+        } else if not_installed_provider(runtime_report).is_some() {
+            FailureKind::NotInstalled
         } else if super::no_allowance_reason(provider, runtime_report).is_some() {
             // Before limits: the provider's reason may mention its quota.
             FailureKind::NoAllowance
@@ -672,7 +676,7 @@ impl<'a> Failure<'a> {
                 "Check the selected account and sign in again.",
             ),
             (FailureKind::NoAllowance, _) => (
-                format!("{name} has no usage allowance on this login"),
+                format!("{name} has no usage available on this login"),
                 "Add a subscription to this login, or sign in with one that has it, then send your message again.",
             ),
             (FailureKind::Capacity, _) => (
@@ -719,6 +723,10 @@ impl<'a> Failure<'a> {
                 // The actor is still running: nothing was lost, and a read
                 // it missed is asked for again until it answers.
                 "This can happen while the computer is very busy. The conversation is kept, and this clears once it answers.",
+            ),
+            (FailureKind::NotInstalled, _) => (
+                format!("{program} isn't installed"),
+                "Install it, then try again.",
             ),
         };
         if let Some(reset) = &reset {
@@ -1516,7 +1524,7 @@ mod tests {
         let message = format!("{}{reason}", crate::chat::ACP_NO_ALLOWANCE_PREFIX);
         let failure = Failure::parse(Provider::Muse, &message).unwrap();
         assert_eq!(failure.kind, FailureKind::NoAllowance);
-        assert_eq!(failure.summary, "Muse has no usage allowance on this login");
+        assert_eq!(failure.summary, "Muse has no usage available on this login");
         assert_eq!(failure.reason, Some(reason));
         assert_eq!(failure.reset, None);
         // Only an ACP adapter's own words are one; a quotation is not.
@@ -1555,6 +1563,14 @@ mod tests {
         // Text quoting the report is not one.
         assert_eq!(not_installed_provider(&format!("Earlier: {report}")), None);
         assert!(!is_notice(&report));
+        let parsed = Failure::parse(Provider::Claude, &claude)
+            .expect("missing provider report parses as NotInstalled");
+        assert_eq!(parsed.kind, FailureKind::NotInstalled);
+        assert_eq!(parsed.summary, "Claude Code isn't installed");
+        assert_eq!(
+            connection_cause(Provider::Claude, &claude),
+            "Claude Code isn't installed."
+        );
     }
 
     /// The message stays in the composer, and the answer above it is as

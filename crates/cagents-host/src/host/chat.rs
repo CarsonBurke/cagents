@@ -212,7 +212,7 @@ pub(super) fn hosted_transcript_sessions(
     }
     for launch in state
         .chat_spawning
-        .values()
+        .all()
         .map(|session| &session.launch)
         .chain(
             state
@@ -1690,7 +1690,7 @@ impl PublishedStart {
                 ..CloseTarget::capture(&state, record)?
             }
         };
-        close_captured_with_startup(host, target, self.admission.take()).map(|_| ())
+        close_captured_with_startup(host, target, self.admission.take(), false).map(|_| ())
     }
 }
 
@@ -1879,9 +1879,9 @@ fn reserve_unhosted_allocation(
     let fence = {
         let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
         // A terminal counts from its spawn reservation until its teardown
-        // completes, and a chat while any record of it remains.
+        // completes, and a chat while any record of its process remains.
         let held = |id: &TerminalId| {
-            state.chats.contains_key(id) || terminal_claim_pending(&state, *id) || state.is_live(id)
+            state.hosts_chat(*id) || terminal_claim_pending(&state, *id) || state.is_live(id)
         };
         if state.shutting_down() || held(&session.id) || terminals.iter().any(held) {
             return Err(());
@@ -2309,7 +2309,7 @@ pub(super) fn terminal_claim_pending(state: &HostState, terminal: TerminalId) ->
                 .as_ref()
                 .is_some_and(|source| source.id == terminal)
     };
-    state.chat_spawning.values().any(claims)
+    state.chat_spawning.all().any(claims)
         || state
             .native_actor_startups
             .values()
@@ -2348,7 +2348,7 @@ pub(super) fn shared_removal_in_transition(
         || state.chat_handoffs.contains_key(&source.id)
         || state
             .chat_spawning
-            .values()
+            .all()
             .filter(|session| claims(session))
             .any(|session| {
                 // An explicit Close's pane may name the conversation as it
@@ -3154,7 +3154,9 @@ impl RetainedStart {
             pending.failed_close = Some(target.clone());
             target
         };
-        if let Err(cleanup) = close_captured_with_startup(host, target, self.admission.take()) {
+        if let Err(cleanup) =
+            close_captured_with_startup(host, target, self.admission.take(), false)
+        {
             return Err(retryable_unavailable(format!(
                 "{message}. The exact startup cleanup owner is retained: {}. Retry finishes its normal close before another launch.",
                 cleanup.message
@@ -3924,13 +3926,24 @@ pub(super) fn close_captured(
     host: &SharedHost,
     target: CloseTarget,
 ) -> Result<ServerResponse, ProtocolError> {
-    close_captured_with_startup(host, target, None)
+    close_captured_with_startup(host, target, None, false)
+}
+
+/// As [`close_captured`], on the word of someone who wants the chat gone. An
+/// agent that is at work there doesn't go on in a daemon that starts before
+/// this has closed it, as its provider can end long before.
+pub(super) fn close_for_good(
+    host: &SharedHost,
+    target: CloseTarget,
+) -> Result<ServerResponse, ProtocolError> {
+    close_captured_with_startup(host, target, None, true)
 }
 
 fn close_captured_with_startup(
     host: &SharedHost,
     target: CloseTarget,
     mut startup: Option<capacity::Reservation>,
+    for_good: bool,
 ) -> Result<ServerResponse, ProtocolError> {
     let chat_id = target.source.id;
     let handle = target.handle.clone();
@@ -3965,7 +3978,19 @@ fn close_captured_with_startup(
         retained_actor::prove_local_startup_closed(host, &source, &current).map_err(unavailable)?;
     let detached = super::agent_execution::detached_work_on_close(host, source.id);
     handle.decide_detached_work(detached);
+    // Before its provider ends, or a daemon lost meanwhile would leave it to the
+    // next one as cut off.
+    super::unfinished::closing(host, chat_id, true);
+    if for_good {
+        super::unfinished::ask_agent_to_stop(host, chat_id, true);
+    }
+    // Only a provider that stays takes this back: past its end, whatever else
+    // of the close fails, there is nothing to go on.
     if let Err(error) = handle.close_for_resume() {
+        super::unfinished::closing(host, chat_id, false);
+        if for_good {
+            super::unfinished::ask_agent_to_stop(host, chat_id, false);
+        }
         // Its Release failed. When that is because the helper died while the
         // provider runs on, say what holds the conversation; the pane offers
         // to end it.
@@ -4179,7 +4204,7 @@ pub(super) fn chat_list_inventory(state: &HostState) -> Vec<Session> {
     sessions.extend(
         state
             .chat_spawning
-            .values()
+            .all()
             .filter(|pending| {
                 state.historical_chat_retirements.get(&pending.id) != Some(*pending)
                     && !state.chat_releases.contains(&pending.id)
