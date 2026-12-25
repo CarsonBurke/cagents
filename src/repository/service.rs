@@ -849,8 +849,12 @@ impl<E: ProcessExecutor> RepositoryService<E> {
                 );
             }
         }
-        Err(RepositoryError::NoWorkTree {
-            git_dir: git_dir.to_path_buf(),
+        // Git knows no way from a `--separate-git-dir` one to its checkout,
+        // but that is recorded where the checkout itself was opened.
+        crate::project_location::remembered_checkout(git_dir, cancellation).ok_or_else(|| {
+            RepositoryError::NoWorkTree {
+                git_dir: git_dir.to_path_buf(),
+            }
         })
     }
 
