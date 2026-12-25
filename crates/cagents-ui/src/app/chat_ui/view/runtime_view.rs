@@ -2908,6 +2908,7 @@ impl Runtime {
                         catalog,
                         request_context,
                         bookmark,
+                        menu_link: self.selection_menu_link.clone(),
                     });
                     let shell_for_layout = std::rc::Rc::clone(&shell);
                     let reset_controls_for_layout = std::rc::Rc::new(reset_controls);
@@ -3003,9 +3004,11 @@ impl Runtime {
                                     catalog,
                                     request_context,
                                     bookmark.clone(),
+                                    self.selection_menu_link.clone(),
                                 ),
                                 target,
                                 bookmark,
+                                self.selection_menu_link.clone(),
                             ),
                         )),
                     )

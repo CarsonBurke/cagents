@@ -1134,6 +1134,7 @@ struct MainTranscriptShell {
     catalog: Option<Arc<selection::Catalog>>,
     request_context: Option<selection::RequestContext>,
     bookmark: std::rc::Rc<std::cell::RefCell<selection::Bookmark>>,
+    menu_link: selection::MenuLink,
 }
 
 impl MainTranscriptShell {
@@ -1168,9 +1169,11 @@ impl MainTranscriptShell {
                     self.catalog.clone(),
                     self.request_context,
                     self.bookmark.clone(),
+                    self.menu_link.clone(),
                 ),
                 self.target,
                 self.bookmark.clone(),
+                self.menu_link.clone(),
             ),
         ))
     }
