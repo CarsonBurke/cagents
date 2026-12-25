@@ -1134,7 +1134,7 @@ pub enum PaneCommand {
     /// focusing it, scrolled to LINE. A file already open in an editor pane
     /// of the channel shows the line there instead.
     #[command(
-        after_help = "The file must be in the channel's project: its main checkout or one of its worktrees. From the person's own shell outside a cagents terminal, name the channel with --channel; `cagents channel list` lists them."
+        after_help = "The file must be in the channel's project: its main checkout or one of its worktrees. An agent whose own pane is in no channel, or in several, opens it in the channel it last belonged to, or else in that of the directory it was started in: a linked worktree's oldest, or the main checkout's only one. Where neither says which, and from the person's own shell outside a cagents terminal, name the channel with --channel; `cagents channel list` lists them."
     )]
     Open {
         /// The file, relative to the current directory, with an optional
@@ -1142,8 +1142,7 @@ pub enum PaneCommand {
         /// whose column is ignored.
         #[arg(value_parser = parse_file_target)]
         target: FileTarget,
-        /// Open it in this channel, by title or ID, rather than the one
-        /// showing your pane.
+        /// Open it in this channel, by title or ID, rather than your own.
         #[arg(long)]
         channel: Option<Handle<ChannelId>>,
     },
