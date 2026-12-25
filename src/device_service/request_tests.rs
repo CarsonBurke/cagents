@@ -3,8 +3,8 @@ use crate::{
     agent_execution::Authority,
     model::{BootId, HostIncarnation, HostSessionId, HostSessionProof},
     terminal_ipc::{
-        ClientEnvelope, ClientRequest, PROTOCOL_VERSION, ProtocolError, ProtocolErrorCode,
-        ServerEnvelope, ServerMessage, ServerResponse, read_frame, write_frame,
+        ClientEnvelope, ClientRequest, OLDEST_PROTOCOL, PROTOCOL_VERSION, ProtocolError,
+        ProtocolErrorCode, ServerEnvelope, ServerMessage, ServerResponse, read_frame, write_frame,
     },
 };
 use std::{
@@ -858,7 +858,7 @@ fn missing_selected_socket_never_starts_or_retries_as_user() {
 /// person is told which side to update rather than a generic failure.
 #[test]
 fn a_device_daemon_of_another_protocol_is_reported_as_incompatible() {
-    for (no_start, actual) in [(true, PROTOCOL_VERSION - 1), (false, PROTOCOL_VERSION + 1)] {
+    for (no_start, actual) in [(true, OLDEST_PROTOCOL - 1), (false, PROTOCOL_VERSION + 1)] {
         let directory = tempfile::Builder::new().prefix("dv-").tempdir().unwrap();
         let socket = directory.path().join("selected.sock");
         let listener = crate::descriptor::bind(&socket).unwrap();
@@ -1088,7 +1088,7 @@ fn a_cancelled_named_request_or_upload_stops_before_during_and_after_connect() {
     ); 4] = [
         (
             "named request",
-            Capabilities::only(Capability::ProjectTrust),
+            Capabilities::only(Capability::ProjectTrustV2),
             &named,
         ),
         ("chat file upload", Capabilities::default(), &chat_file),
@@ -1157,7 +1157,7 @@ fn a_cancelled_named_request_or_upload_stops_before_during_and_after_connect() {
                                         Frame::Named(asked) => assert!(matches!(
                                             asked.capability(),
                                             Some(
-                                                Capability::ProjectTrust
+                                                Capability::ProjectTrustV2
                                                     | Capability::DeviceTerminalFilePart
                                             )
                                         )),
@@ -1354,4 +1354,282 @@ fn file_replace_look_and_replace_use_the_file_digest_deadline() {
         ));
         peer_thread.join().unwrap();
     }
+}
+
+#[test]
+fn connect_described_with_socket_returns_reusable_authenticated_client() {
+    let (_directory, socket, worker) = server(|peer| {
+        successful_user(peer);
+        let second: ClientEnvelope = read_frame(peer).unwrap().unwrap();
+        assert_eq!(second.proof, Some(proof()));
+        assert!(matches!(
+            &second.request,
+            ClientRequest::DeviceOperation {
+                operation: Operation::Home
+            }
+        ));
+        reply(
+            peer,
+            &second,
+            ServerMessage::Response {
+                response: ServerResponse::DeviceOperation { reply: home() },
+            },
+        );
+    });
+    let expected_socket = socket.clone();
+    let (connected_socket, mut client) = super::connect_described_with_socket(
+        Authority::default(),
+        false,
+        || panic!("ordinary User retains the readiness path"),
+        || {
+            let client = crate::control::ControlClient::connect(&socket)
+                .map_err(super::ReadyError::Control)?;
+            Ok(crate::terminal::ReadyDaemon {
+                socket: socket.clone(),
+                client,
+            })
+        },
+        super::refusable,
+    )
+    .unwrap();
+    assert_eq!(connected_socket, expected_socket);
+    assert_eq!(client.device_operation(Operation::Home).unwrap(), home());
+    assert_eq!(client.device_operation(Operation::Home).unwrap(), home());
+    drop(client);
+    finished(worker);
+}
+
+#[test]
+fn control_and_startup_errors_classify_transport_loss_by_type() {
+    use crate::{
+        control::ControlError,
+        terminal::HostedTerminalStartError,
+        terminal_ipc::{DAEMON_STOPPING, DAEMON_TAKING_OVER, FrameError},
+    };
+
+    for error in [
+        ControlError::Connect(io::Error::new(
+            io::ErrorKind::ConnectionRefused,
+            "reworded ssh dial error",
+        )),
+        ControlError::Configure(io::Error::other("reworded socket option error")),
+        ControlError::ConnectionClosed,
+        ControlError::ConnectionRejected {
+            code: ProtocolErrorCode::TerminalUnavailable,
+            message: "reworded rejection".into(),
+            retryable: true,
+        },
+        ControlError::Frame(FrameError::Io(io::Error::new(
+            io::ErrorKind::ConnectionReset,
+            "reworded reset",
+        ))),
+        ControlError::ReplyTimeout {
+            timeout: Duration::from_secs(30),
+            error: FrameError::Io(io::Error::new(io::ErrorKind::TimedOut, "timed out")),
+        },
+        ControlError::NotSent(Box::new(ControlError::ConnectionClosed)),
+        ControlError::Unacknowledged(Box::new(ControlError::ReplyTimeout {
+            timeout: Duration::from_secs(5),
+            error: FrameError::Io(io::Error::new(io::ErrorKind::TimedOut, "timed out")),
+        })),
+        ControlError::Remote {
+            code: ProtocolErrorCode::DaemonShutdownCommitted,
+            message: "completely reworded shutdown wording".into(),
+            retryable: true,
+        },
+        ControlError::Remote {
+            code: ProtocolErrorCode::StartupRecoveryHeld,
+            message: "completely reworded recovery wording".into(),
+            retryable: false,
+        },
+        ControlError::Remote {
+            code: ProtocolErrorCode::TerminalUnavailable,
+            message: format!("{DAEMON_STOPPING} Waiting for sessions."),
+            retryable: true,
+        },
+        ControlError::Remote {
+            code: ProtocolErrorCode::TerminalUnavailable,
+            message: DAEMON_TAKING_OVER.into(),
+            retryable: true,
+        },
+    ] {
+        assert!(error.is_transport_loss(), "{error:?}");
+    }
+
+    for error in [
+        ControlError::Remote {
+            code: ProtocolErrorCode::InvalidRequest,
+            message: "gh: Bad credentials (HTTP 401)".into(),
+            retryable: false,
+        },
+        ControlError::Remote {
+            code: ProtocolErrorCode::InvalidRequest,
+            message: "lost the connection to something".into(),
+            retryable: false,
+        },
+        ControlError::Remote {
+            code: ProtocolErrorCode::PermissionDenied,
+            message: "forbidden".into(),
+            retryable: false,
+        },
+        ControlError::UnsupportedVersion { actual: 1 },
+        ControlError::DeviceAccess("access denied".into()),
+        ControlError::IncompleteProof,
+        ControlError::ProofMismatch,
+        ControlError::Frame(FrameError::InvalidLength {
+            actual: 0,
+            maximum: 64,
+        }),
+    ] {
+        assert!(!error.is_transport_loss(), "{error:?}");
+    }
+
+    for error in [
+        HostedTerminalStartError::SocketPath(io::Error::other("device connection is closed")),
+        HostedTerminalStartError::StillStopping,
+        HostedTerminalStartError::UpdateInProgress(crate::instance::UpdateInProgress),
+        HostedTerminalStartError::HostProtocol(ControlError::ConnectionRejected {
+            code: ProtocolErrorCode::DaemonShutdownCommitted,
+            message: "reworded".into(),
+            retryable: true,
+        }),
+    ] {
+        assert!(error.is_transport_loss(), "{error:?}");
+        assert!(matches!(
+            super::ready_error(error, true),
+            super::ReadyError::Transport(_)
+        ));
+    }
+
+    for error in [
+        HostedTerminalStartError::NewerStore,
+        HostedTerminalStartError::HostProtocol(ControlError::IncompleteProof),
+    ] {
+        assert!(!error.is_transport_loss(), "{error:?}");
+        assert!(matches!(
+            super::ready_error(error, true),
+            super::ReadyError::Other(_)
+        ));
+    }
+}
+
+#[cfg(feature = "ui")]
+#[test]
+fn request_for_reader_typed_preserves_transport_drops_and_remote_answers() {
+    use super::{ReaderError, ReadyError, request_for_reader_typed_with};
+    use crate::{control::ControlError, terminal_ipc::FrameError};
+
+    assert!(matches!(
+        ReaderError::from_control(ControlError::DeviceReadTimeout),
+        ReaderError::TransportDrop(_)
+    ));
+    assert!(matches!(
+        ReaderError::from_control(ControlError::Frame(FrameError::Io(io::Error::new(
+            io::ErrorKind::ConnectionReset,
+            "reset",
+        )))),
+        ReaderError::TransportDrop(_)
+    ));
+    assert_eq!(
+        ReaderError::from_control(ControlError::Remote {
+            code: ProtocolErrorCode::DaemonShutdownCommitted,
+            message: "reworded shutdown notice".into(),
+            retryable: true,
+        }),
+        ReaderError::TransportDrop("reworded shutdown notice".into())
+    );
+    assert_eq!(
+        ReaderError::from_control(ControlError::Remote {
+            code: ProtocolErrorCode::InvalidRequest,
+            message: "lost the connection to upstream".into(),
+            retryable: false,
+        }),
+        ReaderError::Other("lost the connection to upstream".into())
+    );
+
+    // A closed device bridge socket surfaces as a typed TransportDrop.
+    let closed = request_for_reader_typed_with(
+        Operation::Home,
+        Authority::default(),
+        true,
+        || Err(io::Error::other("device connection is closed")),
+        || panic!("no-start path does not call ready_client"),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(closed, ReaderError::TransportDrop(_)),
+        "{closed:?}"
+    );
+
+    // A readiness transport error surfaces as a typed TransportDrop.
+    let updating = request_for_reader_typed_with(
+        Operation::Home,
+        Authority::default(),
+        false,
+        || panic!("ready_client path does not call selected_socket"),
+        || Err(ReadyError::Transport("reworded update in progress".into())),
+    )
+    .unwrap_err();
+    assert_eq!(
+        updating,
+        ReaderError::TransportDrop("reworded update in progress".into())
+    );
+
+    // A remote daemon error reply surfaces as ReaderError::Other.
+    let (_directory, socket, worker) = server(|peer| {
+        let auth = authenticate(peer, &Authority::default());
+        accepted(peer, &auth);
+        let operation: ClientEnvelope = read_frame(peer).unwrap().unwrap();
+        assert_eq!(operation.proof, Some(proof()));
+        assert!(matches!(
+            &operation.request,
+            ClientRequest::DeviceOperation {
+                operation: Operation::Home
+            }
+        ));
+        reply(
+            peer,
+            &operation,
+            ServerMessage::Error(ProtocolError::new(
+                ProtocolErrorCode::InvalidRequest,
+                "The device checkout could not be found",
+                false,
+            )),
+        );
+    });
+    let refused = request_for_reader_typed_with(
+        Operation::Home,
+        Authority::default(),
+        true,
+        || Ok(socket),
+        || panic!("no-start path does not call ready_client"),
+    )
+    .unwrap_err();
+    finished(worker);
+    assert_eq!(
+        refused,
+        ReaderError::Other("The device checkout could not be found".into())
+    );
+
+    // Dropping the stream after receiving the request surfaces as TransportDrop.
+    let (_directory, socket, worker) = server(|peer| {
+        let auth = authenticate(peer, &Authority::default());
+        accepted(peer, &auth);
+        let operation: ClientEnvelope = read_frame(peer).unwrap().unwrap();
+        assert_eq!(operation.proof, Some(proof()));
+        peer.shutdown(std::net::Shutdown::Write).unwrap();
+    });
+    let dropped = request_for_reader_typed_with(
+        Operation::Home,
+        Authority::default(),
+        true,
+        || Ok(socket),
+        || panic!("no-start path does not call ready_client"),
+    )
+    .unwrap_err();
+    finished(worker);
+    assert!(
+        matches!(dropped, ReaderError::TransportDrop(_)),
+        "{dropped:?}"
+    );
 }

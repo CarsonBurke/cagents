@@ -85,6 +85,7 @@ impl RestoreFixture {
             schema_version: 1,
             id: WorkspaceId::new(),
             generation: 0,
+            carried: None,
             existence: Existence::Open,
             active_worktree: Some(worktree_path.clone()),
             worktree_focus: HashMap::from([(worktree_path.clone(), terminal_card_id)]),

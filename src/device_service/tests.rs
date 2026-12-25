@@ -2724,20 +2724,6 @@ fn final_device_worktree_removal_fences_detached_head() {
         git_output(root, &["worktree", "add", "--detach", ".worktrees/feature"]);
         let checkout = root.join(".worktrees/feature");
         let head = git_output(&checkout, &["rev-parse", "HEAD"]);
-        if format == "reftable" {
-            // Only its log may know some commits, and nothing here reads it.
-            let removal = PreparedWorktreeRemoval::prepare(root.into(), "feature").unwrap();
-            for error in [
-                removal.ensure_removable(in_a_minute()).unwrap_err(),
-                removal
-                    .remove(Instant::now() + Duration::from_secs(60), || Ok(()))
-                    .unwrap_err(),
-            ] {
-                assert!(error.contains("reftable"), "{error}");
-            }
-            assert!(checkout.exists());
-            continue;
-        }
         PreparedWorktreeRemoval::prepare(root.into(), "feature")
             .unwrap()
             .remove(Instant::now() + Duration::from_secs(60), || {
@@ -3418,14 +3404,14 @@ fn repository_reads_carry_the_shared_settings() {
     assert_ne!(settings(&bare), git_read::NO_FOUND_BARE_REPOSITORY);
 }
 
-/// `daemon upgrade` works only in an installation on Linux; elsewhere the
+/// `update` goes on to an installed version only on Linux; elsewhere the
 /// command's own service has to be started in place of the older one.
 #[test]
 fn an_older_service_is_updated_by_the_command_that_can() {
     let terminal = "in a terminal outside cagents";
     assert_eq!(
         update_command(true, terminal),
-        "Run `cagents daemon upgrade` in a terminal outside cagents to update it."
+        "Run `cagents update` in a terminal outside cagents to update it."
     );
     assert_eq!(
         update_command(false, terminal),

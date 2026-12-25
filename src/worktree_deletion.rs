@@ -184,8 +184,9 @@ fn refusal(blocker: &Blocker) -> String {
             format!("{version} is too old to check what would be lost. Update Git, then try again.")
         }
         Blocker::RefStorage => {
-            "This repository stores its branches in a format cagents can't protect while \
-             deleting. Use git worktree remove in a terminal."
+            "This repository uses an unsupported Git reference storage format. cagents can't lock \
+             its refs while deleting, so nothing was deleted. To delete the worktree, run git \
+             worktree remove in a terminal."
                 .into()
         }
         Blocker::NotRegistered => "Git no longer lists this worktree.".into(),
@@ -267,4 +268,28 @@ pub struct Deleted {
     pub deleted_branch: Option<String>,
     /// Why the branch was kept although its deletion was confirmed.
     pub branch_error: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The person can't tell from the worktree why it is refused, and a
+    /// detached worktree has no branch, so the words claim neither.
+    #[test]
+    fn a_ref_storage_refusal_says_why_and_that_nothing_was_deleted() {
+        for refusal in [
+            refusal(&Blocker::RefStorage),
+            Blocker::RefStorage.to_string(),
+        ] {
+            for part in [
+                "unsupported Git reference storage format",
+                "nothing was deleted",
+                "git worktree remove",
+            ] {
+                assert!(refusal.contains(part), "{refusal}");
+            }
+            assert!(!refusal.contains("and its branch"), "{refusal}");
+        }
+    }
 }

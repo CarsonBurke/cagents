@@ -260,6 +260,7 @@ impl Actor {
         self.output_read = false;
         self.write_started = None;
         self.started = Instant::now();
+        let policy = ProviderPolicy::of(self.adapter.as_ref(), spec);
         let child = spawn_provider(spec, &self.stop, wake, self.adapter.needs_private_temp())?
             .ok_or("Provider process unavailable")?;
         let process = crate::daemon::holder_registry::Process::read(child.child.id() as i32)
@@ -271,7 +272,7 @@ impl Actor {
         *self
             .provider_policy
             .lock()
-            .unwrap_or_else(|p| p.into_inner()) = ProviderPolicy::of(self.adapter.as_ref());
+            .unwrap_or_else(|p| p.into_inner()) = policy;
         Ok(initial)
     }
 
@@ -324,6 +325,9 @@ impl Actor {
             if !provider_exited && self.stop.load(Ordering::Acquire) {
                 if closing.is_none() {
                     closing = Some(Instant::now());
+                }
+                if let Some(step) = self.adapter.leave_stopped_prompt() {
+                    self.provider_step(step)?;
                 }
                 // A provider that holds only a courier message, for a turn
                 // it has yet to start, is closed as it is: no turn to stop.
@@ -379,6 +383,9 @@ impl Actor {
                 }
             }
             let idle_close_granted = self.drain_commands(provider_exited || closing.is_some())?;
+            if stdin_closed.is_some() {
+                self.fail_pending_acks();
+            }
             // Parse every frame that already arrived. Gating this on an empty stdin
             // queue froze streaming for a whole turn against any provider that reads
             // stdin only between turns, then killed the session by blaming its
@@ -764,6 +771,7 @@ impl Actor {
             }
             if fds[4].revents != 0 {
                 provider_exited = true;
+                self.fail_pending_acks();
                 // The bounded drain replaces the late read used for a
                 // provider we close ourselves. An inherited writer can stay
                 // open without providing the EOF proof that read looks for.
@@ -793,13 +801,16 @@ impl Actor {
                             if let Some(prompt) = &write.queued_turn {
                                 self.adapter.queued_turn_written(prompt.request);
                             }
-                            self.pending.pop_front();
+                            let flushed = self.pending.pop_front();
                             self.offset = 0;
                             self.write_started = if self.pending.is_empty() {
                                 None
                             } else {
                                 Some(Instant::now())
                             };
+                            if let Some(flushed) = flushed {
+                                self.complete_flushed(flushed.on_flush);
+                            }
                         }
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
@@ -810,6 +821,7 @@ impl Actor {
                     // data, so they no longer hold the actor busy either.
                     Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => {
                         self.drop_expendable_writes();
+                        self.fail_pending_acks();
                         stdin_closed = Some(format!("Provider stdin: {e}"));
                     }
                     Err(e) => return Err(format!("Provider stdin: {e}")),
@@ -867,6 +879,59 @@ impl Actor {
         self.queued -= unsent;
         if self.pending.is_empty() {
             self.write_started = None;
+        }
+    }
+
+    /// Returns the last non-expendable write staged since `pending_before`,
+    /// falling back to the last staged write if all of them are expendable.
+    pub(super) fn staged_flush_target(
+        pending: &mut VecDeque<QueuedWrite>,
+        pending_before: usize,
+    ) -> Option<&mut QueuedWrite> {
+        let target = (pending_before..pending.len())
+            .rev()
+            .find(|&index| !pending[index].expendable);
+        if let Some(index) = target {
+            pending.get_mut(index)
+        } else if pending.len() > pending_before {
+            pending.back_mut()
+        } else {
+            None
+        }
+    }
+
+    /// Records any deferred review notes and acknowledges callers whose staged
+    /// writes have now been flushed to the provider transport.
+    pub(super) fn complete_flushed(&mut self, flushed: impl IntoIterator<Item = FlushedCommand>) {
+        for command in flushed {
+            match command {
+                FlushedCommand::Acknowledge {
+                    reply,
+                    review_note,
+                    hold_written,
+                } => {
+                    // The note says who answered only once the answer went.
+                    if let Some(note) = review_note
+                        && let Err(error) = self.record_note(*note)
+                    {
+                        tracing::warn!(%error, "cannot note who answered a prompt");
+                    }
+                    let _ = reply.send(Ok(()));
+                    drop(hold_written);
+                }
+                FlushedCommand::NotifyWritten(written) => {
+                    let _ = written.send(());
+                }
+            }
+        }
+    }
+
+    /// Drops deferred command acknowledgements for writes that can no longer be
+    /// flushed, so waiting callers fail fast with `Rejection::Unacknowledged`
+    /// while leaving queued-write metadata intact for exit recovery.
+    pub(super) fn fail_pending_acks(&mut self) {
+        for write in &mut self.pending {
+            write.on_flush.clear();
         }
     }
     /// The provider read input or wrote more than text, so it may be about
@@ -963,9 +1028,13 @@ impl Actor {
     /// Refuses every command the ended actor never took up, then closes the
     /// queue, so that one sent from now on is refused as it is sent.
     pub(super) fn refuse_queued(&mut self, reason: &str) {
+        self.fail_pending_acks();
         while let Ok(request) = self.incoming.try_recv() {
             match request {
                 CommandRequest::Actor(command, reply) => {
+                    if command.chooses_mode() {
+                        self.mode_refused.store(true, Ordering::Release);
+                    }
                     let _effects = InputEffects(match &command {
                         ActorCommand::RetainedProvider { effects, .. } => Some(effects.clone()),
                         _ => None,
@@ -1048,6 +1117,7 @@ impl Actor {
         }
         state.requests.clear();
         state.request_readings.clear();
+        state.request_declines.clear();
         state.generation = state.generation.saturating_add(1);
         self.dirty = true;
         self.resident_dirty = true;
@@ -1117,6 +1187,9 @@ impl Actor {
             let effects = InputEffects(effects);
             let refuse = |error| reply.send(Err(Rejection::Refused(error)));
             if closing || self.stop.load(Ordering::Acquire) {
+                if command.chooses_mode() {
+                    self.mode_refused.store(true, Ordering::Release);
+                }
                 let _ = refuse("Chat is closing".into());
                 continue;
             }
@@ -1399,9 +1472,6 @@ impl Actor {
                         CourierEntry::Prompt => (!accepts_courier(&state)
                             || self.adapter.stop_unconfirmed())
                         .then_some(COURIER_BUSY),
-                        // Steered into a turn that answers a correlated run,
-                        // a message would change the reply its caller waits
-                        // for.
                         CourierEntry::Steer => {
                             (!self.courier_may_steer(&state)).then_some(COURIER_NOT_STEERABLE)
                         }
@@ -1660,6 +1730,11 @@ impl Actor {
             // composer, not the conversation's error.
             let side_question = matches!(command, Command::SideQuestion(_));
             let was_selecting_first_model = self.adapter.first_model_pending();
+            if matches!(command, Command::SetPermissionMode { .. }) {
+                // Whoever asks reads only the answer to this.
+                let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                state.refused_permission_mode = None;
+            }
             let prepared = if scoped_interrupt {
                 self.adapter.interrupt_interactive_turn()
             } else if let Some(subagents) = owner_interrupt {
@@ -1724,16 +1799,10 @@ impl Actor {
                     } else if clears_pending_scheduled {
                         self.pending_scheduled_turn = false;
                     }
+                    let pending_before = self.pending.len();
                     let result = self.step(step);
                     if result.is_err() {
                         self.pending_scheduled_turn = false;
-                    }
-                    // The note says who answered only once the answer went.
-                    if result.is_ok()
-                        && let Some(note) = review_note.take()
-                        && let Err(error) = self.record_note(note)
-                    {
-                        tracing::warn!(%error, "cannot note who answered a prompt");
                     }
                     // Busy before the caller hears back, so whoever checks
                     // for an idle conversation next sees this turn.
@@ -1765,9 +1834,34 @@ impl Actor {
                         self.courier_reply = Some(reply);
                         self.publish_activity();
                         if let Some(written) = written.take() {
-                            let _ = written.send(());
+                            if let Some(write) =
+                                Self::staged_flush_target(&mut self.pending, pending_before)
+                            {
+                                write.on_flush.push(FlushedCommand::NotifyWritten(written));
+                            } else {
+                                let _ = written.send(());
+                            }
                         }
+                    } else if result.is_ok()
+                        && let Some(write) =
+                            Self::staged_flush_target(&mut self.pending, pending_before)
+                    {
+                        // Wait until the command's last non-expendable staged
+                        // frame has flushed to the provider before recording
+                        // any review note or acknowledging the caller.
+                        write.on_flush.push(FlushedCommand::Acknowledge {
+                            reply,
+                            review_note: review_note.take().map(Box::new),
+                            hold_written: written.take(),
+                        });
                     } else {
+                        // The note says who answered only once the answer went.
+                        if result.is_ok()
+                            && let Some(note) = review_note.take()
+                            && let Err(error) = self.record_note(note)
+                        {
+                            tracing::warn!(%error, "cannot note who answered a prompt");
+                        }
                         let _ = reply.send(result.clone().map_err(Rejection::Unacknowledged));
                     }
                     result?;
@@ -2041,6 +2135,7 @@ impl Actor {
             || !self.output.is_empty()
             || self.adapter.compaction_pending()
             || self.adapter.first_model_pending()
+            || self.adapter.queue_pending()
             // Closed now, the provider could go on with what was stopped the
             // next time it opens the conversation. A turn under way keeps it
             // open by itself.
@@ -2145,7 +2240,7 @@ impl Actor {
             && let Some(peer) = self.native_peer.as_ref()
             && let Some(holder) = self.native_holder.as_mut()
             && self.adapter.server_identity().is_some_and(|server| {
-                super::super::native_holder::verified_codex_version(&server.user_agent).is_none()
+                super::super::native_holder::codex_version(&server.user_agent).is_none()
             })
             && !self.reconnect_only_reported
             && let Err(error) = holder.observe_update_server(peer)
@@ -2155,28 +2250,27 @@ impl Actor {
         if let Some(Some(thread)) = &identity
             && self.native_holder.is_some()
             && let Some(identity) = self.adapter.server_identity()
-            && super::super::native_holder::verified_codex_version(&identity.user_agent).is_none()
+            && super::super::native_holder::codex_version(&identity.user_agent).is_none()
             && !std::mem::replace(&mut self.reconnect_only_reported, true)
         {
-            // The holder of an unconfirmed server ends it when the daemon
-            // connection is lost, so say which conversation that leaves
-            // without the continuity the holder otherwise provides.
+            // Without a version there is nothing to recognize the server by
+            // later, so its holder ends it when the daemon's connection is
+            // lost. Say which conversation that leaves without continuity.
             tracing::warn!(
                 %thread,
-                version = super::super::native_holder::codex_version(&identity.user_agent)
-                    .unwrap_or("unrecognized"),
                 user_agent = %identity.user_agent,
-                verified = ?super::super::native_holder::VERIFIED_CODEX_VERSIONS,
-                "Codex version is not verified for durable continuity; this conversation's \
+                "This Codex server doesn't say which version it is; this conversation's \
                  server ends if the daemon exits or restarts, and the conversation then \
                  resumes from disk without its running turn"
             );
         }
+        // The holder keeps one conversation for good. One that was never used
+        // gets its thread, and with it another ID, only once it starts.
         if let Some(Some(thread)) = &identity
+            && self.adapter.thread_loaded()
             && let Some(holder) = &mut self.native_holder
             && let Some(identity) = self.adapter.server_identity()
-            && let Some(version) =
-                super::super::native_holder::verified_codex_version(&identity.user_agent)
+            && let Some(version) = super::super::native_holder::codex_version(&identity.user_agent)
         {
             let process = self
                 .native_peer
@@ -2448,6 +2542,7 @@ impl Actor {
                 bytes,
                 expendable,
                 queued_turn: None,
+                on_flush: Vec::new(),
             });
             if self.write_started.is_none() {
                 self.write_started = Some(Instant::now());
@@ -3072,6 +3167,7 @@ impl Actor {
             .map(|store| store.lock().unwrap_or_else(|p| p.into_inner()));
         let shared_state = self.state.clone();
         let mut state = shared_state.lock().unwrap_or_else(|p| p.into_inner());
+        let count_stands = self.retained <= STATE_LIMIT && lengthens_child_item(&state, &event);
         let name_changed = self.project_resident_event(&mut state, event, preview_observed);
         if let Some(store) = &mut diagnostic_store {
             if reset {
@@ -3089,7 +3185,11 @@ impl Actor {
             state = shared_state.lock().unwrap_or_else(|p| p.into_inner());
             store.diagnostics.publish(&mut state);
         }
-        let error_changed = self.account_projection(&mut state);
+        let error_changed = if count_stands {
+            self.publish_projection(&mut state)
+        } else {
+            self.account_projection(&mut state)
+        };
         drop(state);
         drop(diagnostic_store);
         self.notify_projection(name_changed, error_changed);
@@ -3121,6 +3221,12 @@ impl Actor {
                             .map(|reading| (action.id.clone(), reading))
                     })
                     .collect();
+                let declines: Vec<String> = request
+                    .actions
+                    .iter()
+                    .filter(|action| self.adapter.answer_declines(&request.id, &action.id))
+                    .map(|action| action.id.clone())
+                    .collect();
                 let reading = crate::chat::RequestReading {
                     line: self.adapter.approval_line(request),
                     answers,
@@ -3139,6 +3245,7 @@ impl Actor {
                 // size.
                 self.change_files.carry(request, &state.requests);
                 state.request_readings.insert(request.id.clone(), reading);
+                state.request_declines.insert(request.id.clone(), declines);
             }
             Event::RequestResolved { id } => match self.request_ids.resolve(id) {
                 Some(shown) => *id = shown,
@@ -3195,6 +3302,12 @@ impl Actor {
                 .request_readings
                 .retain(|id, _| requests.iter().any(|request| &request.id == id));
         }
+        if !state.request_declines.is_empty() {
+            let requests = &state.requests;
+            state
+                .request_declines
+                .retain(|id, _| requests.iter().any(|request| &request.id == id));
+        }
         name_changed
     }
 
@@ -3209,6 +3322,12 @@ impl Actor {
             );
             self.retained = trimmed;
         }
+        self.publish_projection(state)
+    }
+
+    /// The rest of [`Self::account_projection`], for a change that leaves what
+    /// it counts as it was.
+    fn publish_projection(&mut self, state: &mut Snapshot) -> bool {
         let error_changed = self.published_error != state.error;
         if error_changed {
             self.published_error.clone_from(&state.error);
@@ -3243,18 +3362,20 @@ impl Actor {
         Some((reply, outcome))
     }
     /// Whether the courier may steer messages into the running turn: the
-    /// snapshot allows it, the provider takes them into this turn, the turn
-    /// answers no correlated run, whose reply they would change, it is
+    /// snapshot allows it, the provider takes them into this turn, it is
     /// neither compacting nor being stopped, and no earlier steer awaits the
     /// provider's answer. What the courier is told and what the actor admits
     /// are this one judgement.
+    ///
+    /// A turn that answers a correlated run takes them too. The run stays
+    /// that turn's, which its provider names, and its reply is all the agent
+    /// says in it.
     pub(super) fn courier_may_steer(&self, state: &Snapshot) -> bool {
         accepts_courier_steer(state)
             && !self.adapter.compaction_pending()
             && !self.adapter.stop_unconfirmed()
             && !self.stop.load(Ordering::Acquire)
             && self.adapter.courier_steers()
-            && self.execution.active().is_none()
             && self.courier_reply.is_none()
     }
 
@@ -3322,10 +3443,14 @@ impl Actor {
         self.courier_available = courier_available;
         // A running turn can come to take messages with no change of
         // activity: what the person queued is taken, a question is
-        // answered, or a correlated run's reply is sent.
+        // answered, or the provider takes an earlier message.
         let courier_steers = self.courier_may_steer(&state);
-        self.courier_steerable
+        self.courier_steering
+            .now
             .store(courier_steers, Ordering::Release);
+        self.courier_steering
+            .turns
+            .store(self.adapter.takes_courier_steers(), Ordering::Release);
         let steer_released = courier_steers && !self.courier_steers;
         self.courier_steers = courier_steers;
         let schedule = (state.schedule != self.published_schedule).then(|| {
@@ -3337,6 +3462,16 @@ impl Actor {
                 .clone_from(&state.background_commands);
             state.background_commands.clone()
         });
+        let left_changed = state.left_to_do != self.published_left;
+        if left_changed {
+            self.published_left.clone_from(&state.left_to_do);
+        }
+        let fork = if state.fork_made == self.published_fork {
+            None
+        } else {
+            self.published_fork.clone_from(&state.fork_made);
+            state.fork_made.clone()
+        };
         let latest = state
             .observe_latest(observed_at())
             .then(|| state.latest.clone());
@@ -3373,6 +3508,12 @@ impl Actor {
         if let Some(commands) = commands {
             (self.notify)(Update::BackgroundCommands(commands));
         }
+        if left_changed {
+            (self.notify)(Update::LeftToDo);
+        }
+        if let Some(fork) = fork {
+            (self.notify)(Update::ForkMade(fork));
+        }
         if let Some(latest) = latest {
             self.resident_dirty = true;
             (self.notify)(Update::Latest(latest));
@@ -3394,7 +3535,7 @@ impl Actor {
         if let Some(previous) = &mut self.followed_generation
             && std::mem::replace(previous, generation) != generation
             && let Some(observer) = &self.record_observer
-            && observer.swap(false, Ordering::AcqRel)
+            && observer.tell()
         {
             (self.notify)(Update::RecordChanged);
         }
@@ -3431,6 +3572,24 @@ impl Actor {
 /// What trimming aims for. It counts text before encoding, which can come to a
 /// little more, and leaves room for what follows.
 const TRIMMED_STATE: usize = STATE_LIMIT - 64 * 1024;
+
+/// Whether `event` only adds text to an item a listed subagent already has,
+/// as nearly every event of a working subagent does. [`presentation_bytes`]
+/// leaves items out, so beyond the digits of a length its count can't grow,
+/// and counting means writing out everything else the chat keeps. One that
+/// lists a subagent or an item is counted.
+fn lengthens_child_item(state: &Snapshot, event: &Event) -> bool {
+    let (Event::SubagentTextDelta { id, item_id, .. }
+    | Event::SubagentOutputDelta { id, item_id, .. }) = event
+    else {
+        return false;
+    };
+    state
+        .subagents
+        .iter()
+        .find(|agent| agent.id == *id)
+        .is_some_and(|agent| agent.items.iter().any(|item| item.id == *item_id))
+}
 
 /// How much a chat keeps in memory besides its transcript, which is on disk.
 fn presentation_bytes(state: &mut Snapshot) -> usize {
@@ -3485,7 +3644,67 @@ fn trim_presentation(state: &mut Snapshot, excess: usize) -> bool {
 #[cfg(test)]
 mod trim_tests {
     use super::*;
-    use crate::chat::{PermissionDenial, QueuedMessage};
+    use crate::chat::{
+        Item, ItemContent, PermissionDenial, Phase, QueuedMessage, Role, ToolStatus,
+    };
+
+    #[test]
+    fn a_subagents_text_is_not_counted_again_only_where_the_count_stays() {
+        let item = |id: &str, content| Event::SubagentItem {
+            id: "child".into(),
+            item: Item {
+                id: id.into(),
+                role: Role::Assistant,
+                content,
+                started_at: None,
+                at: None,
+            },
+        };
+        let text = |child: &str, id: &str, bytes: usize| Event::SubagentTextDelta {
+            id: child.into(),
+            item_id: id.into(),
+            role: Role::Assistant,
+            thinking: false,
+            delta: "x".repeat(bytes),
+        };
+        let mut state = Snapshot::default();
+        let mut apply = |event: Event| {
+            let before = presentation_bytes(&mut state);
+            let skipped = lengthens_child_item(&state, &event);
+            apply_event(&mut state, &mut BTreeMap::new(), event);
+            let after = presentation_bytes(&mut state);
+            (skipped, after.saturating_sub(before))
+        };
+        // What it lists is counted.
+        let (skipped, grown) = apply(text("child", "streamed", 10));
+        assert!(!skipped && grown > 0, "a subagent: {grown}");
+        let (skipped, grown) = apply(text("child", "next", 10));
+        assert!(!skipped && grown > 0, "an item: {grown}");
+        let whole = ItemContent::Text {
+            text: "x".into(),
+            thinking: false,
+            phase: Phase::Final,
+        };
+        assert!(!apply(item("whole", whole)).0);
+        let tool = ItemContent::Tool {
+            name: "Bash".into(),
+            input: String::new(),
+            output: String::new(),
+            status: ToolStatus::Running,
+        };
+        assert!(!apply(item("tool", tool)).0);
+
+        assert_eq!(apply(text("child", "streamed", 10_000)), (true, 0));
+        let output = Event::SubagentOutputDelta {
+            id: "child".into(),
+            item_id: "tool".into(),
+            offset: 0,
+            delta: "x".repeat(10_000),
+        };
+        assert_eq!(apply(output), (true, 0));
+        // An item it has whole also says how long it is: 1, then 10001.
+        assert_eq!(apply(text("child", "whole", 10_000)), (true, 4));
+    }
 
     #[test]
     fn a_chat_with_many_refused_calls_and_queued_messages_stays_within_its_limit() {

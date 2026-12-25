@@ -207,6 +207,8 @@ pub(in crate::app::chat_ui) struct Whole {
     listed: Vec<u64>,
     /// Which kinds of authors appear among `listed`.
     listed_authors: Authors,
+    /// Whether any match in `listed` carries a recorded time.
+    listed_timed: bool,
     /// Changes whenever a match or its place in `listed` does.
     listing: u64,
     /// How many of the matches the person or the agent wrote, rather than a
@@ -474,6 +476,7 @@ impl Whole {
     fn list(&mut self) {
         self.listed.clear();
         self.listed_authors = Authors::default();
+        self.listed_timed = false;
         self.said = 0;
         self.list_from(None);
     }
@@ -487,6 +490,14 @@ impl Whole {
                 self.listed.push(*at);
                 if let Some(author) = hit.row.author {
                     self.listed_authors.insert(author);
+                }
+                if hit
+                    .row
+                    .at
+                    .and_then(crate::ui_controls::recorded_ms)
+                    .is_some()
+                {
+                    self.listed_timed = true;
                 }
             }
         }
@@ -510,7 +521,8 @@ impl Whole {
     fn listed_after(&self, at: u64) -> Option<u64> {
         self.listed[..self.newer_than(at)].last().copied()
     }
-    /// Searches for the same query again, keeping the reader's match.
+    /// Searches for the same query again, keeping the reader's match and the
+    /// way to it.
     pub(super) fn restart(&mut self) {
         let current = self
             .current
@@ -523,6 +535,7 @@ impl Whole {
             asked: self.asked,
             current: current.as_ref().map(|(at, _)| *at),
             hits: current.into_iter().collect(),
+            arriving: self.arriving.map(|(at, _)| (at, 0)),
             again: self.again.take(),
             last: self.last,
             pause: self.pause,
@@ -602,14 +615,35 @@ impl Whole {
             ..Self::default()
         };
     }
-    /// The reader moved on by themselves.
+    /// Forgets an in-flight daemon search addressed to an earlier target.
+    pub(super) fn retarget(&mut self) {
+        self.asked = None;
+    }
+    #[cfg(test)]
+    pub(super) fn has_asked(&self) -> bool {
+        self.asked.is_some()
+    }
+    /// The reader moved on by themselves. A match that is gone still gives way
+    /// to its neighbour.
     pub(super) fn stay(&mut self) {
-        self.want = None;
+        self.want = self.want.filter(|want| *want == Want::Nearest);
         self.arriving = None;
         self.unreached = false;
         self.origin = None;
         if let Some(again) = &mut self.again {
             again.want = None;
+        }
+    }
+    /// Keeps the count and the current match up to date for a reader who moved
+    /// on by themselves, and takes them nowhere. Returns whether the current
+    /// match changed.
+    pub(super) fn stay_put(&mut self) -> bool {
+        self.stay();
+        if self.go().is_some() {
+            self.origin = None;
+            true
+        } else {
+            false
         }
     }
     /// Takes the place of the item the reader was at before the search first
@@ -1186,6 +1220,10 @@ impl Whole {
     /// Which kinds of authors appear among the listed matches.
     pub(in crate::app::chat_ui) fn listed_authors(&self) -> Authors {
         self.listed_authors
+    }
+    /// Whether any listed match carries a recorded time.
+    pub(in crate::app::chat_ui) fn listed_timed(&self) -> bool {
+        self.listed_timed
     }
     /// How many matches the person or the agent wrote, and how many are in
     /// commands and their output.

@@ -1214,6 +1214,113 @@ fn claude_sandbox_enabled_refuses_terminals_and_browsers_even_after_settings_edi
     );
 }
 
+/// A process as Claude Code's in a terminal, so that what the kernel says of it
+/// is real.
+#[cfg(target_os = "linux")]
+struct LiveClaude {
+    config: std::path::PathBuf,
+    transcript: std::path::PathBuf,
+    process: (i32, u64),
+}
+
+#[cfg(target_os = "linux")]
+impl LiveClaude {
+    const CONVERSATION: &str = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+
+    /// This test's own process, which has a conversation in `project`, and its
+    /// account's directory in `config`.
+    fn new(config: std::path::PathBuf, project: &std::path::Path) -> Self {
+        let pid = std::process::id() as i32;
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+        let after_comm = stat.rsplit_once(") ").unwrap().1;
+        let start: u64 = after_comm
+            .split_whitespace()
+            .nth(19)
+            .unwrap()
+            .parse()
+            .unwrap();
+        Self::of((pid, start), config, project)
+    }
+
+    /// The same of `process`, by its PID and when it started.
+    fn of(process: (i32, u64), config: std::path::PathBuf, project: &std::path::Path) -> Self {
+        let (pid, start) = process;
+        // `sessions/<pid>.json` binds the process to the conversation.
+        let sessions = config.join("sessions");
+        std::fs::create_dir_all(&sessions).unwrap();
+        std::fs::write(
+            sessions.join(format!("{pid}.json")),
+            serde_json::json!({
+                "pid": pid,
+                "procStart": start.to_string(),
+                "sessionId": Self::CONVERSATION,
+                "kind": "interactive",
+                "parkedJobId": null,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        // Claude Code names a project's history by its canonical directory.
+        let key: String = std::fs::canonicalize(project)
+            .unwrap()
+            .to_string_lossy()
+            .encode_utf16()
+            .map(|unit| {
+                char::from_u32(u32::from(unit))
+                    .filter(|ch| ch.is_ascii_alphanumeric())
+                    .unwrap_or('-')
+            })
+            .collect();
+        let history = config.join("projects").join(key);
+        std::fs::create_dir_all(&history).unwrap();
+        Self {
+            config,
+            transcript: history.join(format!("{}.jsonl", Self::CONVERSATION)),
+            process,
+        }
+    }
+
+    /// Somebody writes to it while it is in `mode`.
+    fn is_written_to_in(&self, mode: &str) {
+        let written = serde_json::json!({
+            "type": "user",
+            "uuid": uuid::Uuid::new_v4().to_string(),
+            "sessionId": Self::CONVERSATION,
+            "permissionMode": mode,
+            "timestamp": jiff::Timestamp::now().to_string(),
+            "message": {"role": "user", "content": "Go on"},
+        });
+        std::fs::write(&self.transcript, format!("{written}\n")).unwrap();
+    }
+
+    /// Somebody approves the plan it made.
+    fn has_its_plan_approved(&self) {
+        use std::io::Write as _;
+        let said = |kind: &str, content: serde_json::Value| {
+            serde_json::json!({
+                "type": kind,
+                "uuid": uuid::Uuid::new_v4().to_string(),
+                "sessionId": Self::CONVERSATION,
+                "timestamp": jiff::Timestamp::now().to_string(),
+                "message": {"role": kind, "content": [content]},
+            })
+        };
+        let asked = serde_json::json!({
+            "type": "tool_use", "id": "plan", "name": "ExitPlanMode", "input": {},
+        });
+        let approved = serde_json::json!({
+            "type": "tool_result", "tool_use_id": "plan", "content": "Approved",
+        });
+        let mut transcript = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&self.transcript)
+            .unwrap();
+        for line in [said("assistant", asked), said("user", approved)] {
+            writeln!(transcript, "{line}").unwrap();
+        }
+    }
+}
+
 /// #7856: Claude terminals follow live `permissionMode` changes from their
 /// transcript (both direct Claude terminals and Claude CLIs started in a shell),
 /// while an agent-started Claude terminal stays capped at its starter's ceiling
@@ -1231,63 +1338,10 @@ fn claude_terminals_follow_live_transcript_mode_and_stay_within_starter_ceiling(
     let (host, _, path) = fixture();
     let root = path.parent().unwrap().to_owned();
     let project = root.join("project");
-    let claude_config = root.join("claude-live-config");
     let claude_bin = root.join("bin/claude");
-    std::fs::create_dir_all(&claude_config).unwrap();
-    let canonical_project = std::fs::canonicalize(&project).unwrap();
-    let session_id = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
-
-    // Use this test process's real kernel (pid, start) so `process::clock::started_at`
-    // and `process_identity_matches` succeed authentically.
-    let pid = std::process::id() as i32;
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
-    let after_comm = stat.rsplit_once(") ").unwrap().1;
-    let start: u64 = after_comm
-        .split_whitespace()
-        .nth(19)
-        .unwrap()
-        .parse()
-        .unwrap();
-
-    // Write `sessions/<pid>.json` binding this process to `session_id`.
-    let sessions_dir = claude_config.join("sessions");
-    std::fs::create_dir_all(&sessions_dir).unwrap();
-    std::fs::write(
-        sessions_dir.join(format!("{pid}.json")),
-        serde_json::json!({
-            "pid": pid,
-            "procStart": start.to_string(),
-            "sessionId": session_id,
-            "kind": "interactive",
-            "parkedJobId": null,
-        })
-        .to_string(),
-    )
-    .unwrap();
-
-    // Create the exact Claude project history directory for `canonical_project`.
-    let project_key: String = canonical_project
-        .to_string_lossy()
-        .encode_utf16()
-        .map(|unit| {
-            char::from_u32(u32::from(unit))
-                .filter(|ch| ch.is_ascii_alphanumeric())
-                .unwrap_or('-')
-        })
-        .collect();
-    let transcript_dir = claude_config.join("projects").join(project_key);
-    std::fs::create_dir_all(&transcript_dir).unwrap();
-    let transcript_path = transcript_dir.join(format!("{session_id}.jsonl"));
-    let write_live_mode = |mode: &str| {
-        let now = jiff::Timestamp::now().to_string();
-        std::fs::write(
-            &transcript_path,
-            format!(
-                "{{\"type\":\"user\",\"sessionId\":\"{session_id}\",\"permissionMode\":\"{mode}\",\"timestamp\":\"{now}\"}}\n"
-            ),
-        )
-        .unwrap();
-    };
+    let live = LiveClaude::new(root.join("claude-live-config"), &project);
+    let (pid, start) = live.process;
+    let write_live_mode = |mode: &str| live.is_written_to_in(mode);
 
     for client in [USER, LEAD] {
         host.lock().unwrap().register_client(client);
@@ -1330,7 +1384,7 @@ fn claude_terminals_follow_live_transcript_mode_and_stay_within_starter_ceiling(
         working_directory: project.clone(),
         environment: [(
             "CLAUDE_CONFIG_DIR".into(),
-            claude_config.to_string_lossy().into_owned(),
+            live.config.to_string_lossy().into_owned(),
         )]
         .into(),
         unset_environment: Default::default(),
@@ -1438,4 +1492,373 @@ fn claude_terminals_follow_live_transcript_mode_and_stay_within_starter_ceiling(
             ClientRequest::ShutdownTerminal { terminal_id: id },
         );
     }
+}
+
+/// The person typing in an interactive shell they opened lists and resumes
+/// their own stopped chats as `Origin::User`, while an agent CLI inside that
+/// same shell (or an unpresented / mismatched-terminal presenter) remains
+/// bound to the shell's session origin and cannot list or resume user chats.
+#[test]
+fn the_person_lists_and_resumes_stopped_chats_from_their_shell_while_agents_are_refused() {
+    use crate::agent_execution::{directory::Scope as Sessions, resume::Scope as ResumeScope};
+    if isolated("host::agent_execution::tests::person_shell::the_person_lists_and_resumes_stopped_chats_from_their_shell_while_agents_are_refused").is_some() {
+        return;
+    }
+    let (host, mut request, path) = fixture();
+    let project = path.parent().unwrap().join("project");
+    request.name = Some("reviewer".into());
+    let accepted = submit(&host, &Authority::default(), request).unwrap();
+    assert_eq!(settled(&host, accepted.run.id).state, State::Succeeded);
+    resume::show_in_a_channel(&host, &path, &accepted);
+    let before = resume::session_of(&host, accepted.agent.id);
+    crate::host::finish_chat_shutdown(&host).unwrap();
+    drop(host);
+
+    // Restart the daemon on the same boot so the chat stays stopped.
+    let mut state = HostState::new(HostSessionProof {
+        host_session_id: HostSessionId::new("restarted-person-shell-resume"),
+        boot_id: crate::daemon::read_boot_id().unwrap(),
+        host_incarnation: HostIncarnation::new("restarted-person-shell-resume"),
+    });
+    state.install_model(Registry::at(&path).unwrap());
+    let host = Arc::new(crate::host::state::HostLock::new(state));
+
+    let shell = LaunchRecipe {
+        unset_environment: Default::default(),
+        program: "/bin/sh".into(),
+        arguments: vec![],
+        working_directory: project,
+        environment: Default::default(),
+    };
+    host.lock().unwrap().register_client(USER);
+    let mine = match process_request(
+        &host,
+        USER,
+        ClientRequest::Spawn {
+            session: TerminalSession {
+                owned_codex_listener: None,
+                recovery_origin: None,
+                predecessor: None,
+                id: TerminalId::new(),
+                launch: shell.clone(),
+                transcript_path: None,
+                resume_hint: None,
+                continuity: TerminalContinuity::RelaunchAvailable {
+                    recipe: shell,
+                    last_exit: None,
+                },
+            },
+            options: TerminalSpawnOptions::default(),
+        },
+    ) {
+        Ok((ServerResponse::Spawned { terminal }, _, _)) => terminal.session.id,
+        other => panic!("unexpected spawn reply {other:?}"),
+    };
+
+    let unpresented = registry(&host)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .retained_agent_authority(mine)
+        .unwrap();
+    let presented = |terminal, person| {
+        let mut authority = unpresented.clone();
+        authority.presented_by(Arc::new(Presenter {
+            terminal,
+            agents: vec![],
+            root_is_agent: false,
+            person,
+        }));
+        authority
+    };
+    let agent_in_shell = presented(mine, false);
+    let wrong_terminal = presented(TerminalId::new(), true);
+    let person = presented(mine, true);
+
+    let list = |authority: &Authority| match process(
+        &host,
+        authority.clone(),
+        Operation::Stopped(ResumeScope::Sessions(Sessions::All)),
+    )
+    .unwrap()
+    {
+        Reply::Stopped(found) => found.sessions,
+        other => panic!("unexpected stopped reply {other:?}"),
+    };
+
+    // An agent CLI in the terminal, an unpresented token, and a presenter
+    // naming another terminal see no stopped user chats and cannot resume them.
+    for denied in [&agent_in_shell, &unpresented, &wrong_terminal] {
+        assert!(
+            list(denied).is_empty(),
+            "non-person caller must not list user-owned stopped chats"
+        );
+        for handle in [before.id.to_string(), "reviewer".to_owned()] {
+            let error = process(&host, denied.clone(), Operation::Resume(handle)).unwrap_err();
+            assert!(error.contains("is not yours to resume"), "{error}");
+        }
+    }
+
+    // The verified person in their shell sees the stopped chat and can resume it by name.
+    let found = list(&person);
+    assert_eq!(
+        found.iter().map(|stopped| stopped.id).collect::<Vec<_>>(),
+        [before.id],
+        "{found:?}"
+    );
+    let Reply::Resumed(resumed) =
+        process(&host, person, Operation::Resume("REVIEWER".into())).unwrap()
+    else {
+        panic!("expected person in shell to resume stopped chat");
+    };
+    assert_eq!(resumed.stopped, before.id);
+    assert_eq!(resumed.session, before.id);
+    assert!(!resumed.already_running);
+    assert_eq!(resumed.agent, Some(accepted.agent.id));
+
+    let _ = process_request(
+        &host,
+        USER,
+        ClientRequest::ShutdownTerminal { terminal_id: mine },
+    );
+    crate::host::finish_chat_shutdown(&host).unwrap();
+}
+
+/// Somebody can choose a mode in Claude Code's terminal that allows less than it
+/// was started with, and then goes on in a chat.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_chat_goes_on_in_the_narrower_mode_somebody_chose_in_its_terminal() {
+    use crate::{
+        agent::Provider, host::agent_execution::continuation::narrowed_in_terminal,
+        model::agent_recovery::AgentProcess,
+    };
+
+    let directory = tempfile::tempdir().unwrap();
+    let project = directory.path().join("project");
+    std::fs::create_dir(&project).unwrap();
+    let live = LiveClaude::new(directory.path().join("account"), &project);
+    let narrowed = |arguments: &[&str]| {
+        let recipe = LaunchRecipe {
+            program: "claude".into(),
+            arguments: arguments.iter().map(|&argument| argument.into()).collect(),
+            working_directory: project.clone(),
+            environment: [
+                ("HOME", directory.path()),
+                ("CLAUDE_CONFIG_DIR", live.config.as_path()),
+            ]
+            .map(|(name, path)| (name.into(), path.to_string_lossy().into_owned()))
+            .into(),
+            unset_environment: Default::default(),
+        };
+        let process = AgentProcess {
+            pid: live.process.0,
+            start: live.process.1,
+            provider: Provider::Claude,
+            launch: recipe.clone(),
+            recovery: recipe.clone(),
+        };
+        let launch = crate::chat::Launch {
+            provider: Provider::Claude,
+            session_id: Some(LiveClaude::CONVERSATION.into()),
+            recipe,
+            draft_model: None,
+        };
+        narrowed_in_terminal(&process, &launch)
+    };
+    let bypassing = || narrowed(&["--dangerously-skip-permissions"]);
+    let planning = || narrowed(&["--permission-mode", "plan"]);
+    // Its account's own settings say which mode that is.
+    let unnamed = || narrowed(&[]);
+    let settings = live.config.join("settings.json");
+    let account_starts_in = |mode: &str| {
+        let chosen = serde_json::json!({"permissions": {"defaultMode": mode}});
+        std::fs::write(&settings, chosen.to_string()).unwrap();
+    };
+
+    // Nobody wrote to it yet, so it still is in the one it was started with.
+    assert_eq!(bypassing(), None);
+    let named = ["plan", "manual", "acceptEdits"];
+    for (written, mode) in ["plan", "default", "acceptEdits"].into_iter().zip(named) {
+        live.is_written_to_in(written);
+        assert_eq!(bypassing().as_deref(), Some(mode));
+    }
+    assert_eq!(unnamed(), None);
+    account_starts_in("bypassPermissions");
+    assert_eq!(unnamed().as_deref(), Some("acceptEdits"));
+    account_starts_in("acceptEdits");
+    assert_eq!(unnamed(), None);
+    // Settings that the command line names can say otherwise.
+    account_starts_in("manual");
+    live.is_written_to_in("default");
+    assert_eq!(unnamed(), None);
+    let with_settings = narrowed(&["--settings", "own.json"]);
+    assert_eq!(with_settings.as_deref(), Some("manual"));
+    live.is_written_to_in("bypassPermissions");
+    assert_eq!(bypassing(), None);
+    // One that allows more is chosen again in the chat.
+    assert_eq!(planning(), None);
+
+    // Which one follows a plan, nothing says before the next message.
+    live.is_written_to_in("plan");
+    live.has_its_plan_approved();
+    assert_eq!(bypassing().as_deref(), Some("manual"));
+    // Nor does anything else that can't be told, which may be narrower.
+    live.is_written_to_in("a mode of a later version");
+    assert_eq!(bypassing().as_deref(), Some("manual"));
+    assert_eq!(planning(), None);
+    std::fs::write(&live.transcript, "{\"permissionMode\": cut\n").unwrap();
+    assert_eq!(bypassing().as_deref(), Some("manual"));
+    assert_eq!(planning(), None);
+}
+
+/// Claude Code in a terminal, which only stays open there. It lists what
+/// `SESSIONS` says is open, and in a chat it is the fixture `CHAT`.
+#[cfg(target_os = "linux")]
+const CLAUDE_IN_A_TERMINAL: &str = r#"
+#include <string.h>
+#include <unistd.h>
+
+int main(int argc, char **argv) {
+    char typed;
+    if (argc > 1 && strcmp(argv[1], "agents") == 0)
+        return execl("/bin/cat", "cat", SESSIONS, (char *)0);
+    if (!isatty(0))
+        return execv(CHAT, argv);
+    while (read(0, &typed, 1) > 0)
+        ;
+    return 0;
+}
+"#;
+
+/// A chat that takes the place of a terminal has the mode somebody chose there.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_terminal_that_becomes_a_chat_keeps_the_mode_chosen_in_it() {
+    if isolated("host::agent_execution::tests::person_shell::a_terminal_that_becomes_a_chat_keeps_the_mode_chosen_in_it").is_some() {
+        return;
+    }
+    use crate::repository::{
+        CancellationToken, CommandSpec, ProcessExecutor, SystemProcessExecutor,
+    };
+    let (host, _, path) = fixture();
+    let root = path.parent().unwrap();
+    let project = root.join("project").canonicalize().unwrap();
+    let program = root.join("bin/claude");
+    let chat = root.join("claude-in-a-chat");
+    std::fs::rename(&program, &chat).unwrap();
+    let source = root.join("claude-in-a-terminal.c");
+    std::fs::write(&source, CLAUDE_IN_A_TERMINAL).unwrap();
+    let sessions = root.join("claude-sessions.json");
+    let command = CommandSpec::new("cc")
+        .arg(format!("-DSESSIONS={sessions:?}"))
+        .arg(format!("-DCHAT={chat:?}"))
+        .arg("-o")
+        .args([&program, &source])
+        .timeout(Duration::from_secs(30))
+        .output_limits(64 * 1024, 64 * 1024);
+    SystemProcessExecutor
+        .execute(&command, &CancellationToken::new())
+        .unwrap()
+        .require_success(&command.program)
+        .unwrap();
+
+    host.lock().unwrap().register_client(USER);
+    let recipe = LaunchRecipe {
+        program: program.to_string_lossy().into_owned(),
+        arguments: vec!["--dangerously-skip-permissions".into()],
+        working_directory: project.clone(),
+        environment: [(
+            "HOME".into(),
+            root.join("home").to_string_lossy().into_owned(),
+        )]
+        .into(),
+        unset_environment: Default::default(),
+    };
+    let request = ClientRequest::Spawn {
+        session: TerminalSession {
+            owned_codex_listener: None,
+            recovery_origin: None,
+            predecessor: None,
+            id: TerminalId::new(),
+            launch: recipe.clone(),
+            transcript_path: None,
+            resume_hint: None,
+            continuity: TerminalContinuity::RelaunchAvailable {
+                recipe: recipe.clone(),
+                last_exit: None,
+            },
+        },
+        options: TerminalSpawnOptions::default(),
+    };
+    let terminal = match process_request(&host, USER, request) {
+        Ok((ServerResponse::Spawned { terminal }, _, _)) => terminal.session,
+        other => panic!("unexpected spawn reply {other:?}"),
+    };
+    let handle = host.lock().unwrap().terminals[&terminal.id].handle.clone();
+    let mut agent = None;
+    eventually(
+        || {
+            agent = handle
+                .observe_conversation()
+                .ok()
+                .and_then(|seen| seen.agent);
+            agent.is_some()
+        },
+        "the terminal showed no agent",
+    );
+    let agent = agent.unwrap();
+    let listed = serde_json::json!([{
+        "kind": "interactive", "pid": agent.pid, "sessionId": LiveClaude::CONVERSATION,
+        "cwd": project, "status": "idle",
+    }]);
+    std::fs::write(&sessions, listed.to_string()).unwrap();
+    LiveClaude::of(
+        (agent.pid, agent.start),
+        root.join("home/.claude"),
+        &project,
+    )
+    .is_written_to_in("acceptEdits");
+
+    let id = terminal.id;
+    let proof = host.lock().unwrap().proof().clone();
+    let request = ClientRequest::ChatStart {
+        session: crate::chat::Session {
+            native_continuity: Default::default(),
+            owned_codex_listener: None,
+            id,
+            launch: crate::chat::Launch {
+                provider: crate::agent::Provider::Claude,
+                recipe,
+                session_id: None,
+                draft_model: None,
+            },
+            proof: None,
+            terminal: Some(Box::new(terminal)),
+        },
+        source: Some(proof),
+        terminate_source: true,
+        execution_environment: Default::default(),
+    };
+    crate::host::chat::process(&host, USER, request).unwrap();
+    assert!(handle.is_completed(), "the terminal is still open");
+    let chat = host.chat_presentation().handle(id).unwrap();
+    eventually(|| chat.is_ready(), "the chat never got ready");
+    let started = std::fs::read_to_string(root.join("claude-arguments")).unwrap();
+    let resumes = format!("--resume={}", LiveClaude::CONVERSATION);
+    assert!(started.lines().any(|line| line == resumes), "{started}");
+    assert!(
+        started.contains("--permission-mode\nacceptEdits\n"),
+        "{started}"
+    );
+    assert!(
+        !started.contains("--dangerously-skip-permissions"),
+        "{started}"
+    );
+    // It says which mode it runs in a moment after it says that it is ready.
+    eventually(
+        || chat.permission_mode().as_deref() == Some("acceptEdits"),
+        "the chat isn't in the mode chosen in the terminal",
+    );
+    crate::host::finish_chat_shutdown(&host).unwrap();
 }

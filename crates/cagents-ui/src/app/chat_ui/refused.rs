@@ -168,7 +168,7 @@ impl IdleResumeAction {
     /// [`command_undone`] of what waited for its chat to come back.
     fn undone(&self) -> Option<&'static str> {
         match self {
-            Self::Submit { .. } => Some(NOT_SENT),
+            Self::Submit { .. } | Self::RetrySideQuestion => Some(NOT_SENT),
             Self::PermissionMode { .. } => Some("the permissions didn't change"),
             // The picker reads them by itself in a chat that runs, but only a
             // press starts one for them.
@@ -185,14 +185,23 @@ impl Runtime {
     /// `error`, which leaves the chat set as it was.
     pub(super) fn choice_refused(&self, choice: &commands::Choice, error: &str) -> String {
         let what = match choice {
-            // Chosen while the chat rested, refused as a turn had begun.
-            commands::Choice::PermissionMode(_) if self.permission_change_waits_for_turn() => {
-                return self.permission_change_turn_refusal();
+            commands::Choice::PermissionMode(mode) => {
+                // Chosen while the chat rested, refused as a turn had begun.
+                if let Some(refusal) = self.permission_mode_refusal(mode) {
+                    return refusal;
+                }
+                "the permissions"
             }
-            commands::Choice::PermissionMode(_) => "the permissions",
             commands::Choice::Model { .. } => "the model",
         };
-        let error = error.trim_end();
+        let plain = chat::failure::internal_failure(self.session.launch.provider, error);
+        if plain.is_some() {
+            // This note has no Details to keep the report under.
+            tracing::warn!(%error, "a chosen setting was refused");
+        }
+        let error = plain
+            .as_ref()
+            .map_or(error.trim_end(), |(summary, _)| summary.as_str());
         let stop = if error.ends_with(['.', '!', '?']) {
             ""
         } else {
@@ -243,7 +252,7 @@ impl Cagents {
                 "This chat was still moving to another account",
                 ONCE_READY,
             )),
-            _ if self.chat_start_pending(card) => {
+            _ if self.chat_start_pending(card) || self.waits_for_chat_return(card) => {
                 Some(Refusal::new("This chat was still starting", ONCE_READY))
             }
             _ => None,
@@ -255,7 +264,7 @@ impl Cagents {
     /// that one, which the pane already shows.
     pub(super) fn say_chat_takes_nothing(&mut self, card: CardId, action: &Action) {
         if action.asks_to_start()
-            && self.chat_start_pending(card)
+            && (self.chat_start_pending(card) || self.waits_for_chat_return(card))
             && !self.chat_awaiting_admission(card)
             && !self.chat_closed_elsewhere(card)
         {
@@ -380,6 +389,8 @@ impl Cagents {
     /// Ends what waits for the start `attempted` to bring its chat's provider
     /// up, now that it won't, and says what that came to.
     pub(super) fn end_idle_resume(&mut self, attempted: Target) {
+        // Another start may be under way already, which the queue waits for.
+        let connecting = self.chat_opens_to_page(attempted.card);
         let runtime = match self.cards.get_mut(&attempted.card) {
             Some(CardRuntime::Chat(runtime)) => Some(runtime),
             _ => self.chat_ui.parked.get_mut(&attempted.card),
@@ -387,8 +398,18 @@ impl Cagents {
         let Some(runtime) = runtime else {
             return;
         };
+        if !runtime.reconnects_quietly() {
+            runtime.clear_stop_on_return();
+        }
         let target = runtime.target;
-        if let Some(pending) = runtime.take_idle_resume(attempted) {
+        let returned = !connecting && runtime.return_unconnected_followups();
+        let pending = runtime.take_idle_resume(attempted).or_else(|| {
+            returned.then_some(IdleResumeAction::Submit {
+                revision: runtime.revision,
+                mode: PromptMode::Send,
+            })
+        });
+        if let Some(pending) = pending {
             self.say_wake_refused(target, &pending);
         }
     }
@@ -403,6 +424,25 @@ impl Cagents {
         );
         if !starting && self.chat_runtime(attempted).is_none() {
             self.end_idle_resume(attempted);
+        }
+    }
+
+    /// `card`'s pane says from now on that its chat is away. What waited for
+    /// the chat's return goes with the attempt that is out, or not at all.
+    pub(super) fn end_wait_for_return(&mut self, card: CardId) {
+        let attempted = self.chat_ui.attempt(card).map(|attempt| attempt.target);
+        let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&card) else {
+            return;
+        };
+        runtime.clear_stop_on_return();
+        if let Some((waits_for @ None, _)) = &mut runtime.idle_resume {
+            let target = runtime.target;
+            *waits_for = Some(attempted.unwrap_or(target));
+            if attempted.is_none()
+                && let Some(pending) = runtime.take_idle_resume(target)
+            {
+                self.say_wake_refused(target, &pending);
+            }
         }
     }
 
@@ -433,7 +473,13 @@ impl Cagents {
                 .note(undone)
             });
             runtime.composer_notes.declined = submits;
-        } else if submits && runtime.disconnected && runtime.connect == saved_view::Connect::Failed
+        } else if submits
+            && runtime.disconnected
+            && runtime.connect == saved_view::Connect::Failed
+            && matches!(
+                runtime.rejoin,
+                reattach::Rejoin::Left | reattach::Rejoin::Lingering
+            )
         {
             // The card that says it didn't connect says this too.
             runtime.mark_unconnected_send();
@@ -596,6 +642,14 @@ mod tests {
         let runtime = chat_runtime(&app, card);
         assert!(runtime.error.is_none());
         assert!(note(&app, card).contains("permissions"));
+
+        // cagents' own reason is said in plain words.
+        drop(app.chat_send(target, mode(), false));
+        settle(&mut app, card, Err("Chat command queue is full".into()));
+        assert_eq!(
+            note(&app, card),
+            "Couldn't change the permissions: Codex is still busy with earlier requests, so this wasn't done."
+        );
 
         drop(app.chat_send(target, mode(), false));
         settle(

@@ -19,6 +19,8 @@ pub(super) struct CutOff {
     restarted_at: Option<u64>,
     /// The daemon has it go on by itself.
     waits: bool,
+    /// It waits for a newer version of cagents before it goes on.
+    needs_update: bool,
 }
 
 impl CutOff {
@@ -34,7 +36,17 @@ impl CutOff {
             commands: fact.detail.clone(),
             restarted_at: fact.restarted_at_ms,
             waits: false,
+            needs_update: false,
         })
+    }
+
+    /// When one that waits goes on.
+    pub(super) fn goes_on(&self) -> &'static str {
+        if self.needs_update {
+            "It continues after the next cagents update."
+        } else {
+            "It continues by itself."
+        }
     }
 
     /// That the computer restarted since, without a full stop.
@@ -71,15 +83,16 @@ impl CutOff {
 impl Runtime {
     /// Takes what the daemon says this chat, or an earlier session of its
     /// conversation, left unfinished, and how it was cut off where it `waits`
-    /// to go on by itself.
-    pub(super) fn left_unfinished(&self, fact: Option<&Fact>, waits: Option<&Fact>) {
-        let cut_off = match waits.and_then(CutOff::of) {
-            Some(cut_off) => Some(CutOff {
+    /// to go on by itself, with whether that needs a newer cagents.
+    pub(super) fn left_unfinished(&self, fact: Option<&Fact>, waits: Option<(&Fact, bool)>) {
+        let waiting = waits.and_then(|(fact, needs_update)| {
+            Some(CutOff {
                 waits: true,
-                ..cut_off
-            }),
-            None => fact.and_then(CutOff::of),
-        };
+                needs_update,
+                ..CutOff::of(fact)?
+            })
+        });
+        let cut_off = waiting.or_else(|| fact.and_then(CutOff::of));
         if *self.cut_off.borrow() != cut_off {
             self.cut_off.replace(cut_off);
         }
@@ -162,6 +175,7 @@ impl Runtime {
         let heading = self.cut_off_heading(&cut_off);
         let mut text: Vec<String> = Vec::new();
         let restarted = cut_off.restarted();
+        let goes_on = cut_off.goes_on();
         text.extend(
             cut_off
                 .commands
@@ -173,7 +187,7 @@ impl Runtime {
         let again = self.runs_again();
         text.extend(again.as_ref().map(|again| format!("This chat {again}.")));
         if cut_off.waits {
-            text.push("It continues by itself.".into());
+            text.push(goes_on.into());
             text.extend(self.limit_wait.refused().map(str::to_owned));
         } else if !untouched {
             text.push("Send what you've written to continue.".into());

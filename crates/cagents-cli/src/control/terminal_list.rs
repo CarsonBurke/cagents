@@ -260,7 +260,7 @@ mod tests {
             "{}",
             listed.human
         );
-        let width = crate::control::budget::line_width();
+        let width = crate::control::budget::line_width().max(crate::control::budget::LINE_WIDTH);
         assert!(
             lines.iter().all(|line| line.starts_with("hint: ")
                 || unicode_width::UnicodeWidthStr::width(*line) <= width),

@@ -1125,7 +1125,7 @@ fn normal_terminal_holder_close_returns_its_original_child_credit() {
     assert_eq!(reaper.free(), 0);
     // Normal worker shutdown waits for the holder's post-reap root report
     // before releasing the holder. Raw Held drop only promises a hangup.
-    let root_identity = super::super::RootIdentity::capture(root.pid, None, None).unwrap();
+    let root_identity = super::super::RootIdentity::capture(root.pid, None, None, None).unwrap();
     super::super::shutdown_child_exit(
         &held.child,
         Some(&root_identity),
@@ -1186,6 +1186,12 @@ fn a_holder_whose_daemon_vanishes_releases_itself() {
     wait_gone(root);
 }
 
+/// What a Claude terminal in `mode` was allowed when it started.
+fn launched_in(mode: &str) -> Option<crate::agent_execution::permission::LaunchedCeiling> {
+    use crate::agent_execution::permission::Ceiling;
+    Some((&Ceiling::confirmed(crate::agent::Provider::Claude, Some(mode))).into())
+}
+
 #[test]
 fn registered_holder_survives_sigkill_and_repeated_adoption_without_restarting_root() {
     const CHILD: &str = "CAGENTS_HOLDER_CRASH_FIXTURE";
@@ -1239,6 +1245,7 @@ fn registered_holder_survives_sigkill_and_repeated_adoption_without_restarting_r
             execution_environment: None,
             execution_recipe: None,
             archived_history: None,
+            launched_ceiling: launched_in("plan"),
         };
         let (exits, _exited) = crossbeam_channel::bounded(1);
         assert!(
@@ -1361,6 +1368,9 @@ fn registered_holder_survives_sigkill_and_repeated_adoption_without_restarting_r
     let (mut recovery, screen_lost) = inspect(&socket, &record, &replacement).unwrap();
     assert_eq!(screen_lost, cfg!(not(target_os = "linux")));
     assert_eq!((recovery.options.columns, recovery.options.rows), (120, 40));
+    assert_eq!(recovery.launched_ceiling, launched_in("plan"));
+    // A daemon of a version without it takes the terminal over.
+    recovery.launched_ceiling = None;
     let original = recovery.source.clone();
     recovery.previous_sources.push(original.clone());
     recovery.source.continuity = crate::model::TerminalContinuity::DetachedSameBoot {
@@ -1370,8 +1380,24 @@ fn registered_holder_survives_sigkill_and_repeated_adoption_without_restarting_r
     };
     let mut changed = recovery.clone();
     changed.source.launch.arguments.push("different".into());
+    assert!(
+        recent_inspections()
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|entry| entry.socket == socket && entry.record == record),
+        "inspect must populate the one-shot adoption inspection cache"
+    );
     let (exits, _exited) = crossbeam_channel::bounded(1);
     assert!(adopt_recoverable(&socket, exits, Some(changed)).is_err());
+    assert!(
+        !recent_inspections()
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|entry| entry.socket == socket || entry.record.terminal == record.terminal),
+        "attach must consume the cached inspection one-shot even on refusal"
+    );
     assert!(
         record.root.is_current(),
         "refusing a changed launch must not release the holder"
@@ -1412,8 +1438,12 @@ fn registered_holder_survives_sigkill_and_repeated_adoption_without_restarting_r
     let lease = crate::daemon::HostLease::acquire(&paths, &third).unwrap();
     let (mut next, _) = inspect(&socket, &record, &third).unwrap();
     assert_eq!(next.previous_sources, vec![original.clone()]);
+    assert_eq!(next.launched_ceiling, launched_in("plan"));
     let (current_only, _) = inspect_current(&socket, &record, &third).unwrap();
     assert_eq!(current_only.source, next.source);
+    assert_eq!(current_only.launched_ceiling, next.launched_ceiling);
+    // One that makes more of it doesn't change what the terminal started with.
+    next.launched_ceiling = launched_in("bypassPermissions");
     assert!(current_only.previous_sources.is_empty());
     assert!(current_only.relaunches.is_empty());
     next.previous_sources.push(next.source.clone());
@@ -1470,6 +1500,31 @@ fn registered_holder_survives_sigkill_and_repeated_adoption_without_restarting_r
     assert!(archives_history);
     assert_eq!(wire.previous_sources, next.previous_sources[1..]);
     assert!(wire.archived_history.is_some());
+    // The next owner follows the one there is, not one of its own making.
+    let owned = |host: &str| crate::model::TerminalSession {
+        continuity: crate::model::TerminalContinuity::DetachedSameBoot {
+            host_session_id: crate::model::HostSessionId::new(host),
+            boot_id: boot.clone(),
+            host_incarnation: crate::model::HostIncarnation::new(host),
+        },
+        ..wire.source.clone()
+    };
+    let follows = |previous: crate::model::TerminalSession| {
+        let current = Recovery {
+            source: previous.clone(),
+            ..wire.clone()
+        };
+        let next = Recovery {
+            source: owned("fourth"),
+            previous_sources: vec![previous],
+            archived_history: None,
+            ..wire.clone()
+        };
+        let next = next.transfer_history_from(&current).unwrap();
+        next.preserves_history(&wire).unwrap()
+    };
+    assert!(follows(wire.source.clone()));
+    assert!(!follows(owned("stranger")));
     assert_eq!(
         wire.with_history().unwrap().previous_sources,
         next.previous_sources
@@ -1586,6 +1641,7 @@ fn registered_holder_survives_sigkill_and_repeated_adoption_without_restarting_r
     };
     let _lease = crate::daemon::HostLease::acquire(&paths, &final_proof).unwrap();
     let (mut completed, _) = inspect(&socket, &record, &final_proof).unwrap();
+    assert_eq!(completed.launched_ceiling, launched_in("plan"));
     completed.previous_sources.push(completed.source.clone());
     completed.source.continuity = crate::model::TerminalContinuity::DetachedSameBoot {
         host_session_id: final_proof.host_session_id.clone(),
@@ -1660,6 +1716,7 @@ fn registered_holder_survives_sigkill_and_repeated_adoption_without_restarting_r
         execution_environment: None,
         execution_recipe: None,
         archived_history: None,
+        launched_ceiling: None,
     };
     let (exits, _exited) = crossbeam_channel::bounded(1);
     let mut held = spawn_recoverable(
@@ -2060,4 +2117,362 @@ fn held_child_live_pinned_family_blocks_exited_confirmation_until_job_ends() {
     assert!(!held.child.has_live_pinned_family());
     super::super::confirm_exited_family(&held.child, Instant::now() + Duration::from_secs(5))
         .unwrap();
+}
+
+#[test]
+fn cached_inspection_is_one_shot_and_invalidates_on_mismatch_or_terminal() {
+    let terminal = crate::model::TerminalId::new();
+    let socket = PathBuf::from(format!(
+        "/var/tmp/cagents-cached-inspection-{terminal}.sock"
+    ));
+    let boot = crate::daemon::read_boot_id().unwrap();
+    let proof = crate::model::HostSessionProof {
+        host_session_id: crate::model::HostSessionId::new("cache-host-1"),
+        boot_id: boot.clone(),
+        host_incarnation: crate::model::HostIncarnation::new("cache-inc-1"),
+    };
+    let other_proof = crate::model::HostSessionProof {
+        host_session_id: crate::model::HostSessionId::new("cache-host-2"),
+        boot_id: boot.clone(),
+        host_incarnation: crate::model::HostIncarnation::new("cache-inc-2"),
+    };
+    let self_process = registry::Process::read(std::process::id() as libc::pid_t).unwrap();
+    let record = Record {
+        version: 4,
+        build: None,
+        kind: crate::daemon::holder_registry::Kind::Terminal,
+        application: crate::instance::APPLICATION_ID.into(),
+        boot: boot.clone(),
+        terminal,
+        holder: self_process.clone(),
+        root: self_process,
+    };
+    let recovery = Recovery {
+        source: crate::model::TerminalSession {
+            id: terminal,
+            launch: crate::model::LaunchRecipe::shell("/".into()).unwrap(),
+            owned_codex_listener: None,
+            recovery_origin: None,
+            predecessor: None,
+            transcript_path: None,
+            resume_hint: None,
+            continuity: crate::model::TerminalContinuity::DetachedSameBoot {
+                host_session_id: proof.host_session_id.clone(),
+                boot_id: boot,
+                host_incarnation: proof.host_incarnation.clone(),
+            },
+        },
+        previous_sources: Vec::new(),
+        relaunches: Vec::new(),
+        options: crate::terminal::TerminalSpawnOptions::default(),
+        execution_environment: None,
+        execution_recipe: None,
+        archived_history: None,
+        launched_ceiling: None,
+    };
+
+    // Exact match returns once and consumes the cached entry.
+    cache_inspection(&socket, &record, &proof, recovery.clone(), true);
+    let (cached, archives_history) = take_cached_inspection(&socket, &record, &proof).unwrap();
+    assert_eq!(cached.source, recovery.source);
+    assert!(archives_history);
+    assert!(take_cached_inspection(&socket, &record, &proof).is_none());
+
+    // Proof mismatch returns None and still invalidates the terminal's entry.
+    cache_inspection(&socket, &record, &proof, recovery.clone(), false);
+    assert!(take_cached_inspection(&socket, &record, &other_proof).is_none());
+    assert!(take_cached_inspection(&socket, &record, &proof).is_none());
+
+    // Explicit invalidation clears the cached entry.
+    cache_inspection(&socket, &record, &proof, recovery.clone(), true);
+    invalidate_cached_inspection(&socket, terminal);
+    assert!(take_cached_inspection(&socket, &record, &proof).is_none());
+
+    // A stale holder process is rejected even on an otherwise matching entry.
+    let mut stale = record.clone();
+    stale.holder.start = stale.holder.start.wrapping_add(1);
+    cache_inspection(&socket, &stale, &proof, recovery, true);
+    assert!(take_cached_inspection(&socket, &stale, &proof).is_none());
+}
+
+/// An earlier version adopts only holders with a number it knows, and holders
+/// outlive the version that started them.
+#[test]
+fn the_protocol_numbers_are_the_ones_every_version_adopts() {
+    assert_eq!((PROTOCOL, HISTORY_VERSION), (5, 2));
+}
+
+/// A service of another version repeats what it knows of a terminal, which can
+/// be less than its holder does. Another launch or owner is still another one.
+#[test]
+fn a_lineage_told_with_less_is_still_the_same() {
+    let owned = |host: &str| crate::model::TerminalContinuity::DetachedSameBoot {
+        host_session_id: crate::model::HostSessionId::new(host),
+        boot_id: crate::model::BootId::new("boot"),
+        host_incarnation: crate::model::HostIncarnation::new(host),
+    };
+    let known = crate::model::TerminalSession {
+        id: crate::model::TerminalId::new(),
+        owned_codex_listener: None,
+        recovery_origin: None,
+        predecessor: None,
+        launch: crate::model::LaunchRecipe {
+            program: "sh".into(),
+            arguments: Vec::new(),
+            working_directory: "/".into(),
+            environment: Default::default(),
+            unset_environment: Default::default(),
+        },
+        transcript_path: Some("/transcript".into()),
+        resume_hint: Some("hint".into()),
+        continuity: owned("first"),
+    };
+    let recovery = |source: crate::model::TerminalSession, previous_sources| Recovery {
+        source,
+        previous_sources,
+        relaunches: Vec::new(),
+        options: Default::default(),
+        execution_environment: None,
+        execution_recipe: None,
+        archived_history: None,
+        launched_ceiling: None,
+    };
+    let second = crate::model::TerminalSession {
+        continuity: owned("second"),
+        ..known.clone()
+    };
+    let current = recovery(second.clone(), vec![known.clone()]);
+    let next = |previous| {
+        let third = crate::model::TerminalSession {
+            continuity: owned("third"),
+            ..known.clone()
+        };
+        recovery(third, vec![previous, second.clone()])
+    };
+    let less = crate::model::TerminalSession {
+        transcript_path: None,
+        resume_hint: None,
+        ..known.clone()
+    };
+    assert!(next(less.clone()).preserves_history(&current).unwrap());
+    let mut launched = less.clone();
+    launched.launch.arguments.push("different".into());
+    assert!(!next(launched).preserves_history(&current).unwrap());
+    let another = crate::model::TerminalSession {
+        continuity: owned("another"),
+        ..less
+    };
+    assert!(!next(another).preserves_history(&current).unwrap());
+}
+
+#[test]
+fn protective_replay_clears_sticky_flag_keeps_d2_budget_and_clears_on_second_commit() {
+    // 1. hand_over_with must not make `protective` sticky for a subsequent
+    // non-protective adopter.
+    let (successor, holder) = UnixStream::pair().unwrap();
+    send(
+        &successor,
+        &Request::Attach {
+            protocol: PROTOCOL,
+            recovery: None,
+            protect_replay: false,
+            history_version: 0,
+            conversation_reports: false,
+        },
+        &[],
+    )
+    .unwrap();
+    let directory = pin_launch_directory(&command("true")).unwrap();
+    let master = tempfile::tempfile().unwrap();
+    let root_pin = PinnedProcess::open(std::process::id()).unwrap();
+    assert_eq!(
+        hand_over(
+            &holder,
+            master.as_raw_fd(),
+            std::process::id() as i32,
+            &root_pin,
+            None,
+            &[],
+            &Replay {
+                protective: true,
+                ..Replay::default()
+            },
+            None,
+            &mut None,
+            &directory,
+            false,
+            None,
+            None,
+        )
+        .unwrap(),
+        Some(false)
+    );
+    let _ = receive::<Report>(&successor).unwrap();
+
+    // 2. First CommitAdoption on a protective replay with D1 == 1 MiB keeps
+    // pending_replay for rollback, clears protective, leaves full DETACHED_OUTPUT
+    // budget for D2, and a second CommitAdoption (clear_retained_replay) clears it.
+    let (successor, holder) = UnixStream::pair().unwrap();
+    send(&successor, &Request::CommitAdoption, &[]).unwrap();
+    send(&successor, &Request::Release, &[]).unwrap();
+    let mut replay = Some(Replay {
+        screen: STANDARD.encode(b"screen"),
+        output: vec![b'x'; DETACHED_OUTPUT],
+        protective: true,
+        ..Replay::default()
+    });
+    let mut root = PtyRoot {
+        pid: 0,
+        pin: reaped_child_pin(),
+        exit: Some(0),
+        exited_survivors: Vec::new(),
+        private_tmp: None,
+        activity: None,
+        orphans: None,
+        conversation_reports: None,
+    };
+    let result = attend(&holder, &mut root, &mut None, &mut replay, None);
+    assert!(matches!(result, Attendance::Release));
+    assert!(matches!(
+        receive::<Report>(&successor).unwrap(),
+        Some((Report::AdoptionCommitted, _))
+    ));
+    let retained = replay.as_ref().expect("protective replay stays retained");
+    assert_eq!(retained.acknowledged_prefix, DETACHED_OUTPUT);
+    assert!(retained.screen_lost);
+    assert!(!retained.protective, "protective must not stay sticky");
+    // D1 == 1 MiB must not starve D2 in await_successor.
+    let fresh = retained
+        .output
+        .len()
+        .saturating_sub(retained.acknowledged_prefix);
+    let remaining_budget = DETACHED_OUTPUT.saturating_sub(fresh).min(
+        DETACHED_OUTPUT
+            .saturating_mul(2)
+            .saturating_sub(retained.output.len()),
+    );
+    assert_eq!(remaining_budget, DETACHED_OUTPUT);
+
+    // Second CommitAdoption (clear_retained_replay) frees pending_replay.
+    let (successor, holder) = UnixStream::pair().unwrap();
+    send(&successor, &Request::CommitAdoption, &[]).unwrap();
+    send(&successor, &Request::Release, &[]).unwrap();
+    let result = attend(&holder, &mut root, &mut None, &mut replay, None);
+    assert!(matches!(result, Attendance::Release));
+    assert!(matches!(
+        receive::<Report>(&successor).unwrap(),
+        Some((Report::AdoptionCommitted, _))
+    ));
+    assert!(replay.is_none());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn history_fallback_replay_keeps_pending_until_live_writes_advance_history() {
+    let history = History::create(size()).unwrap();
+    history.invalidate();
+    let (successor, holder) = UnixStream::pair().unwrap();
+    send(&successor, &Request::CommitAdoption, &[]).unwrap();
+    send(&successor, &Request::Release, &[]).unwrap();
+    let mut replay = Some(Replay {
+        screen: STANDARD.encode(b"screen"),
+        output: b"detached-d1".to_vec(),
+        uses_history: true,
+        protective: false,
+        ..Replay::default()
+    });
+    let mut root = PtyRoot {
+        pid: 0,
+        pin: reaped_child_pin(),
+        exit: Some(0),
+        exited_survivors: Vec::new(),
+        private_tmp: None,
+        activity: None,
+        orphans: None,
+        conversation_reports: None,
+    };
+    let result = attend(&holder, &mut root, &mut None, &mut replay, Some(&history));
+    assert!(matches!(result, Attendance::Release));
+    assert!(matches!(
+        receive::<Report>(&successor).unwrap(),
+        Some((Report::AdoptionCommitted, _))
+    ));
+    let retained = replay
+        .as_ref()
+        .expect("unavailable history keeps fallback replay");
+    assert_eq!(retained.acknowledged_prefix, b"detached-d1".len());
+    assert_eq!(retained.committed_written, Some(history.written()));
+    // Unchanged history.written() preserves pending_replay on Attendance::Lost.
+    let unchanged = replay.clone().filter(|replay| {
+        !replay
+            .committed_written
+            .is_some_and(|written| history.written() != written)
+    });
+    assert!(unchanged.is_some());
+    // Advancing history.written() (as live PTY reads do) discards stale replay.
+    history.commit_detached(b"live-byte");
+    let after_live = replay.filter(|replay| {
+        !replay
+            .committed_written
+            .is_some_and(|written| history.written() != written)
+    });
+    assert!(after_live.is_none());
+}
+
+#[test]
+fn mid_attach_exit_fallback_accepts_exited_report_and_rejects_missing_exit() {
+    let (holder, client) = UnixStream::pair().unwrap();
+    let status = 42 << 8;
+    send(
+        &holder,
+        &Report::Exited {
+            wait_status: status,
+            survivors: Vec::new(),
+        },
+        &[],
+    )
+    .unwrap();
+    assert_eq!(
+        await_mid_attach_exit(&client, Instant::now() + Duration::from_millis(500)),
+        Some((status, Vec::new()))
+    );
+
+    // Closed control without Report::Exited is rejected.
+    let (holder, client) = UnixStream::pair().unwrap();
+    drop(holder);
+    assert_eq!(
+        await_mid_attach_exit(&client, Instant::now() + Duration::from_millis(500)),
+        None
+    );
+
+    // Unrelated report is rejected.
+    let (holder, client) = UnixStream::pair().unwrap();
+    send(&holder, &Report::Detached, &[]).unwrap();
+    assert_eq!(
+        await_mid_attach_exit(&client, Instant::now() + Duration::from_millis(500)),
+        None
+    );
+
+    // Silent peer times out cleanly.
+    let (_holder, client) = UnixStream::pair().unwrap();
+    assert_eq!(
+        await_mid_attach_exit(&client, Instant::now() + Duration::from_millis(50)),
+        None
+    );
+}
+
+#[test]
+fn cleanup_error_classification_separates_non_transient_from_transient_errnos() {
+    for errno in [libc::ENOENT, libc::EROFS, libc::EACCES, libc::ENOTDIR] {
+        assert!(is_non_transient_cleanup_errno(errno));
+        assert!(is_non_transient_cleanup_error(
+            &io::Error::from_raw_os_error(errno).to_string()
+        ));
+    }
+    for errno in [libc::EISDIR, libc::ENOSPC, libc::EAGAIN] {
+        assert!(!is_non_transient_cleanup_errno(errno));
+        assert!(!is_non_transient_cleanup_error(
+            &io::Error::from_raw_os_error(errno).to_string()
+        ));
+    }
 }

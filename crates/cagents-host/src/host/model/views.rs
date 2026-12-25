@@ -6,6 +6,7 @@ use crate::workspace_model::{
 
 pub(in crate::host::model) mod bindings;
 mod compaction;
+pub(super) use compaction::names_directory;
 mod foreign_proof;
 mod resumed_pane;
 pub(super) use resumed_pane::migrate_chat_pane_successions;
@@ -637,6 +638,27 @@ fn transfer_agent(
     }
     Ok(())
 }
+#[cfg(test)]
+pub(super) fn browser_pane(title: &str) -> crate::workspace_model::views::Pane {
+    crate::workspace_model::views::Pane {
+        id: crate::model::CardId::new(),
+        title: title.into(),
+        user_title: None,
+        agent_title: None,
+        pending_terminal_start: false,
+        width_fraction: 0.5,
+        scope: None,
+        kind: crate::model::CardKind::Browser(crate::model::BrowserSession {
+            id: crate::model::BrowserId::new(),
+            current_url: "https://example.com".parse().unwrap(),
+            history: vec![],
+            history_index: 0,
+            scroll_x: 0.,
+            scroll_y: 0.,
+            fidelity: crate::model::BrowserRestoreFidelity::UrlOnly,
+        }),
+    }
+}
 
 fn place_agent(
     db: &Connection,
@@ -653,14 +675,13 @@ fn place_agent(
          WHERE id=?1",
         params![
             agent.id.to_string(),
-            serde_json::to_string(&agent).map_err(|error| error.to_string())?
+            super::records::agent_over_stored(db, &agent)?
         ],
     )
     .map_err(|error| error.to_string())?;
     recorder.agents.push(agent.id);
     Ok(())
 }
-
 /// A channel whose view was emptied by closing its only pane, as nearly every
 /// view in a long-lived store is.
 #[cfg(test)]
@@ -688,24 +709,7 @@ impl EmptiedView {
             })
             .unwrap();
         let scope = Scope::Channel(channel);
-        let pane = crate::workspace_model::views::Pane {
-            id: crate::model::CardId::new(),
-            title: "closed".into(),
-            user_title: None,
-            agent_title: None,
-            pending_terminal_start: false,
-            width_fraction: 0.5,
-            scope: None,
-            kind: crate::model::CardKind::Browser(crate::model::BrowserSession {
-                id: crate::model::BrowserId::new(),
-                current_url: "https://example.com".parse().unwrap(),
-                history: vec![],
-                history_index: 0,
-                scroll_x: 0.,
-                scroll_y: 0.,
-                fidelity: crate::model::BrowserRestoreFidelity::UrlOnly,
-            }),
-        };
+        let pane = browser_pane("closed");
         let id = pane.id;
         for change in [Change::Insert { pane, before: None }, Change::Remove { id }] {
             registry
@@ -1306,7 +1310,7 @@ impl Registry {
         &self,
         candidates: &std::collections::BTreeSet<crate::model::TerminalId>,
     ) -> Result<std::collections::BTreeSet<crate::model::TerminalId>, String> {
-        terminal_retention::pinned_terminals(&self.db, candidates)
+        terminal_retention::pinned_terminals(&self.db, &self.validated_schema_cookie, candidates)
     }
 
     #[cfg(test)]
@@ -1973,6 +1977,8 @@ fn record_scope_removal(
     if db.is_autocommit() {
         return Err("Scope removal requires the canonical view transaction".into());
     }
+    // Its panes go with it, so none may go unnamed.
+    store::require_readable(db, scope)?;
     let Some(before) = store::read_stored(db, scope)? else {
         return Ok(());
     };

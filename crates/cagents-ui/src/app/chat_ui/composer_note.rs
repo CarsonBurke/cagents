@@ -432,6 +432,12 @@ impl Runtime {
         });
     }
 
+    /// What moves as [`Self::may_have_arrived`] may, along with the draft.
+    pub(super) fn maybe_sent_mark(&self) -> Option<(usize, bool, u64)> {
+        let sent = self.composer_notes.sent.as_ref()?;
+        Some((sent.lines.len(), sent.files, sent.revision))
+    }
+
     /// Whether the draft still holds a message that may have been sent
     /// already. Looking through sent prompts sets the draft aside, with that.
     pub(super) fn may_have_arrived(&self) -> bool {
@@ -608,7 +614,7 @@ impl Runtime {
     /// Whether what a note about `cause` says is still so.
     fn lasts(&self, cause: Cause) -> bool {
         match cause {
-            Cause::Stopping => self.commands.stopping(),
+            Cause::Stopping => self.stopping(),
             Cause::Recalling => self.awaits_recall(),
             Cause::Sending(id) => self.followup_sending(id),
             Cause::ProviderStopped => self.provider_stopped(),

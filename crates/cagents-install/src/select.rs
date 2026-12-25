@@ -55,15 +55,23 @@ impl Install {
         self.check(lock)?;
         self.owns(tree)?;
         tree.complete()?;
-        // The one before may be older than what runs, or unable to follow it.
         if !self.leads_to(CURRENT, tree) {
-            self.remove(NEXT)?;
-            self.remove(PREVIOUS)?;
+            self.leave_current(lock)?;
             self.point(CURRENT, tree)?;
         }
         self.sync()?;
         self.update_state(lock, |state| state.worked(tree))?;
         Ok(())
+    }
+
+    /// Comes before pointing `current` at a version that has not run, also
+    /// for whoever does that without [`Install::select`]. What waits was tried
+    /// out together with the version that is left, and that one may be older
+    /// than what runs, or unable to follow it.
+    pub fn leave_current(&self, lock: &Lock) -> Result<()> {
+        self.check(lock)?;
+        self.remove(NEXT)?;
+        self.remove(PREVIOUS)
     }
 }
 

@@ -5,6 +5,7 @@
 //! GitHub.
 
 use super::*;
+use crate::device_service::ReaderError;
 use crate::repository::{GitHubRead, RepositoryRequest};
 
 #[derive(Default)]
@@ -247,20 +248,31 @@ impl Cagents {
         }
         cosmic::task::future(async move {
             let result = tokio::task::spawn_blocking(move || {
-                cagents_source_control::answer_repository(request, &CancellationToken::default())?
-                    .into_github()
+                cagents_source_control::read_device_github(request, &CancellationToken::default())
             })
             .await
-            .map_err(|error| error.to_string())
+            .map_err(|error| ReaderError::Other(error.to_string()))
             .and_then(|result| result);
             Message::DeviceGitHubRead { project_id, result }
         })
     }
 
+    /// Drops the pull requests and owner picture of a project whose repository
+    /// went from its folder.
+    pub(super) fn leave_device_github(&mut self, project_id: ProjectId) -> Task<Message> {
+        self.device_github_read(
+            project_id,
+            Ok(GitHubRead {
+                availability: GitHubAvailability::NotAssociated,
+                head_repositories: Vec::new(),
+            }),
+        )
+    }
+
     pub(super) fn device_github_read(
         &mut self,
         project_id: ProjectId,
-        result: Result<GitHubRead, String>,
+        result: Result<GitHubRead, ReaderError>,
     ) -> Task<Message> {
         let prior_host = self.device_github_host(project_id);
         let Some(state) = self.device_github.projects.get_mut(&project_id) else {
@@ -269,17 +281,23 @@ impl Cagents {
         state.reading = false;
         let again = std::mem::take(&mut state.again);
         let reread_after_return = std::mem::take(&mut state.reread_after_return);
-        if self.sidebar_model.project(project_id).is_none() {
+        let Some(project) = self.sidebar_model.project(project_id) else {
             self.device_github.projects.remove(&project_id);
             return Task::none();
-        }
+        };
         let availability = match result {
+            // Asked before its repository went, and Git may have found the one
+            // around the folder.
+            _ if project.kind == ProjectKind::Folder => {
+                state.heads.clear();
+                GitHubAvailability::NotAssociated
+            }
             Ok(read) => {
                 state.transport_lost = false;
                 state.heads = read.head_repositories.into_iter().collect();
                 read.availability
             }
-            Err(error) if cagents_source_control::predates_request(&error) => {
+            Err(ReaderError::Other(error)) if cagents_source_control::predates_request(&error) => {
                 state.transport_lost = false;
                 let reason = outdated(crate::device::selected().map(|device| device.name.as_str()));
                 state.outdated = Some((reason.clone(), Instant::now()));
@@ -299,7 +317,7 @@ impl Cagents {
                 self.show_device_github(project_id);
                 return self.open_pending_pull_requests(project_id);
             }
-            Err(detail) if crate::github::is_device_transport_failure(&detail) => {
+            Err(ReaderError::TransportDrop(detail)) => {
                 state.transport_lost = true;
                 if matches!(
                     self.repository_load.github_availability.get(&project_id),
@@ -318,9 +336,9 @@ impl Cagents {
                         Task::none()
                     };
                 }
-                GitHubAvailability::Failed { detail }
+                GitHubAvailability::DeviceDisconnected { detail }
             }
-            Err(detail) => {
+            Err(ReaderError::Other(detail)) => {
                 state.transport_lost = false;
                 GitHubAvailability::Failed { detail }
             }
@@ -349,7 +367,9 @@ impl Cagents {
             | GitHubAvailability::NotAssociated => {
                 self.repository_load.review_repositories.remove(&project_id);
             }
-            GitHubAvailability::Loading { .. } | GitHubAvailability::Failed { .. } => {}
+            GitHubAvailability::Loading { .. }
+            | GitHubAvailability::DeviceDisconnected { .. }
+            | GitHubAvailability::Failed { .. } => {}
         }
         let mut avatar = Task::none();
         if let Some(row) = self

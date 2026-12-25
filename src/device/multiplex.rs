@@ -936,6 +936,14 @@ struct Waiting {
     retried: bool,
 }
 
+/// Since when the carrier has said to wait for another session's dial, and
+/// whether that wait began for an unattended attempt.
+#[derive(Clone, Copy)]
+struct AdmissionWait {
+    since: std::time::SystemTime,
+    unattended: bool,
+}
+
 struct Connected {
     relay: Relay,
     status: Arc<StreamStatus>,
@@ -981,6 +989,23 @@ enum Ended {
     /// streams.
     Unsupported,
     Failed,
+}
+
+/// Outcome of a session's [`Session::keepalive`] check.
+struct Keepalive {
+    waiting: Vec<Waiting>,
+    /// When this session started, if it was abandoned because it failed to
+    /// reach the device within its link's `reach_within` limit.
+    unreached_started: Option<Instant>,
+}
+
+/// Remaining connect timeout after an unreached shared-master attempt
+/// elapsed `elapsed`, clamped to whole seconds in `1..=CONNECT_TIMEOUT` so
+/// the fallback dial never extends total connect time past
+/// [`CONNECT_TIMEOUT`].
+fn remaining_connect_timeout(elapsed: Duration) -> Duration {
+    let remaining = CONNECT_TIMEOUT.saturating_sub(elapsed);
+    Duration::from_secs(remaining.as_secs().max(1))
 }
 
 impl Session {
@@ -1160,7 +1185,7 @@ impl Session {
     ///
     /// With `prove` the session is asked at once, even without streams: a
     /// silent one lets go of its own only if the device answers here.
-    fn keepalive(&mut self, now: Instant, token: u64, prove: bool) -> Vec<Waiting> {
+    fn keepalive(&mut self, now: Instant, token: u64, prove: bool) -> Keepalive {
         if let Some(ping) = self.ping
             && self.answer_by().is_some_and(|by| now >= by)
             && !self.retiring
@@ -1169,13 +1194,19 @@ impl Session {
             tracing::warn!(
                 "the device did not answer within {waited:?}; new connections use another session"
             );
-            return self.abandon();
+            return Keepalive {
+                waiting: self.abandon(),
+                unreached_started: None,
+            };
         }
         if self.unreached(now) && !self.retiring {
             tracing::warn!(
                 "the shared SSH connection did not reach the device in time; new connections use another"
             );
-            return self.abandon();
+            return Keepalive {
+                waiting: self.abandon(),
+                unreached_started: Some(self.started),
+            };
         }
         if self.greeting == Greeting::Accepted
             && self.ping.is_none()
@@ -1183,7 +1214,10 @@ impl Session {
         {
             self.ask(now, token, PING_DEADLINE);
         }
-        Vec::new()
+        Keepalive {
+            waiting: Vec::new(),
+            unreached_started: None,
+        }
     }
 
     fn ask(&mut self, now: Instant, token: u64, within: Duration) {
@@ -1516,7 +1550,10 @@ fn run_noticing(
     let mut failures: u32 = 0;
     let mut start_after: Option<Instant> = None;
     // Since when the carrier has said to wait for another session's dial.
-    let mut admitting_since: Option<std::time::SystemTime> = None;
+    let mut admitting: Option<AdmissionWait> = None;
+    // When an unreached shared-master attempt started, so the fallback dial
+    // uses only the remaining `CONNECT_TIMEOUT` budget.
+    let mut unreached_join_started: Option<Instant> = None;
     let mut queued: VecDeque<Waiting> = VecDeque::new();
     // When the device may next be tried for the sake of connections on a
     // session that stopped answering.
@@ -1607,7 +1644,12 @@ fn run_noticing(
             .any(|session| session.strands(now) && session.outlived.is_none());
         for session in &mut sessions {
             let prove = unproven && !session.retiring;
-            queued.extend(session.keepalive(now, next_token, prove));
+            let outcome = session.keepalive(now, next_token, prove);
+            if let Some(started) = outcome.unreached_started {
+                unreached_join_started =
+                    Some(unreached_join_started.map_or(started, |earlier| earlier.min(started)));
+            }
+            queued.extend(outcome.waiting);
             next_token += 1;
         }
         // Connections on a silent session need another, to find out whether
@@ -1617,7 +1659,8 @@ fn run_noticing(
             && sessions.iter().any(|session| session.strands(now));
         let mut replace = stranded && replace_after.is_none();
         if queued.is_empty() && !replace {
-            admitting_since = None;
+            admitting = None;
+            unreached_join_started = None;
         }
         // Connections waiting for a session go to the newest that takes
         // them, starting one if none does.
@@ -1636,47 +1679,63 @@ fn run_noticing(
                 // A probe for a silent session when nothing new is waiting is
                 // unattended even on a bridge that may start the daemon.
                 let unattended = transport.no_start || queued.is_empty();
-                let plan =
-                    match transport
-                        .carrier
-                        .admit(&transport.device, unattended, admitting_since)
-                    {
-                        Admission::Start(plan) => {
-                            admitting_since = None;
-                            plan
+                // An explicit connection joining a probe that was already
+                // waiting must not inherit the probe's earlier start time and
+                // be told down by a dial that began before it asked.
+                if !unattended && admitting.is_some_and(|wait| wait.unattended) {
+                    admitting = None;
+                }
+                let mut plan = match transport.carrier.admit(
+                    &transport.device,
+                    unattended,
+                    admitting.map(|wait| wait.since),
+                ) {
+                    Admission::Start(plan) => {
+                        admitting = None;
+                        plan
+                    }
+                    Admission::Wait => {
+                        admitting.get_or_insert_with(|| AdmissionWait {
+                            since: std::time::SystemTime::now(),
+                            unattended,
+                        });
+                        start_after = Some(now + DIAL_POLL);
+                        break;
+                    }
+                    Admission::Down(reason, retry_after) => {
+                        // Found down by a recent dial, here or in another
+                        // process: say so at once rather than dial again.
+                        admitting = None;
+                        unreached_join_started = None;
+                        replace = false;
+                        replace_after = Some(now + REPLACE_RETRY);
+                        let failure = StreamFailure {
+                            unreachable: Some(reason),
+                            down_until: Some(retry_after),
+                            ..StreamFailure::default()
+                        };
+                        let carrier = transport.carrier.diagnostics();
+                        for waiting in queued.drain(..) {
+                            let _ = waiting.status.dial_failure_carrier.set(carrier);
+                            *waiting
+                                .status
+                                .failure
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner()) = failure.clone();
+                            waiting
+                                .status
+                                .awaiting
+                                .store(false, std::sync::atomic::Ordering::Release);
+                            let _ = waiting.socket.shutdown(std::net::Shutdown::Both);
                         }
-                        Admission::Wait => {
-                            admitting_since.get_or_insert_with(std::time::SystemTime::now);
-                            start_after = Some(now + DIAL_POLL);
-                            break;
-                        }
-                        Admission::Down(reason) => {
-                            // Found down by a recent dial, here or in another
-                            // process: say so at once rather than dial again.
-                            admitting_since = None;
-                            replace = false;
-                            replace_after = Some(now + REPLACE_RETRY);
-                            let failure = StreamFailure {
-                                unreachable: Some(reason),
-                                ..StreamFailure::default()
-                            };
-                            let carrier = transport.carrier.diagnostics();
-                            for waiting in queued.drain(..) {
-                                let _ = waiting.status.dial_failure_carrier.set(carrier);
-                                *waiting
-                                    .status
-                                    .failure
-                                    .lock()
-                                    .unwrap_or_else(|p| p.into_inner()) = failure.clone();
-                                waiting
-                                    .status
-                                    .awaiting
-                                    .store(false, std::sync::atomic::Ordering::Release);
-                                let _ = waiting.socket.shutdown(std::net::Shutdown::Both);
-                            }
-                            break;
-                        }
-                    };
+                        break;
+                    }
+                };
+                if let Some(started) = unreached_join_started.take() {
+                    plan.connect_timeout = Some(remaining_connect_timeout(
+                        now.saturating_duration_since(started),
+                    ));
+                }
                 replace = false;
                 let retry = if woken.take().is_some() {
                     WAKE_RETRY
@@ -1880,6 +1939,7 @@ fn run_noticing(
                         if session.greeting == Greeting::Accepted {
                             failures = 0;
                             start_after = None;
+                            unreached_join_started = None;
                         }
                         queued.extend(again);
                         if session.output_done {

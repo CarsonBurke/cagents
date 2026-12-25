@@ -64,6 +64,10 @@ fn presented(response: &mut ServerResponse) -> Option<&mut Snapshot> {
     }
 }
 
+/// A helper told what changed though it was asked for the conversation itself.
+const ONLY_CHANGES: &str =
+    "Another version of cagents runs this chat and didn\u{2019}t give all of it";
+
 impl RemoteActor {
     /// The conversation as the reader should show it. A read changes nothing
     /// in the helper, so a connection the live helper breaks off is tried
@@ -421,13 +425,38 @@ impl RemoteActor {
             let _ = self.0.own_window_codec.set(codec);
             codec
         };
+        let shared = || {
+            self.presentation_until(ask.chat, ask.after, deadline)
+                .map(|answer| answer.map(|response| (Scope::SharedOnly, response)))
+        };
         match codec {
-            None => Ok(self
-                .presentation_until(ask.chat, ask.after, deadline)?
-                .map(|response| (Scope::SharedOnly, response))),
-            Some(false) => Ok(self
-                .answer_until::<(Scope, ServerResponse)>("own_window", json!([ask]), deadline)?
-                .map(|(scope, response)| (scope, response.into()))),
+            None => shared(),
+            Some(false) => {
+                let present = |ask: &Ask| {
+                    self.answer_until::<(reading::Shown, reading::Presented)>(
+                        "own_window",
+                        json!([ask]),
+                        deadline,
+                    )
+                };
+                let mut answer = present(ask)?;
+                if matches!(answer, Ok((_, reading::Presented::UnknownChange))) {
+                    answer = present(&Ask {
+                        after: None,
+                        ..ask.clone()
+                    })?;
+                }
+                Ok(match answer {
+                    // Which rows a window of an unknown kind has is anybody's
+                    // guess, so this reader follows the one all share.
+                    Ok((reading::Shown(None), _)) => return shared(),
+                    Ok((reading::Shown(Some(scope)), reading::Presented::Known(response))) => {
+                        Ok((scope, response.into()))
+                    }
+                    Ok((_, reading::Presented::UnknownChange)) => Err(ONLY_CHANGES.into()),
+                    Err(refusal) => Err(refusal),
+                })
+            }
             Some(true) => {
                 let bytes = match self.encoded_until(
                     "own_window_binary",
@@ -504,20 +533,29 @@ impl RemoteActor {
             binary
         };
         if !binary {
-            return match self.answer_until::<Option<ServerResponse>>(
-                "presentation",
-                json!([id, after]),
-                deadline,
-            )? {
-                Ok(response) => {
-                    let response = response.unwrap_or(ServerResponse::ChatSnapshot {
-                        chat_id: id,
-                        snapshot: None,
-                    });
-                    self.bind_presented(response.into()).map(Ok)
-                }
-                Err(refusal) => Ok(Err(refusal)),
+            let present = |after: Option<u64>| {
+                self.answer_until::<Option<reading::Presented>>(
+                    "presentation",
+                    json!([id, after]),
+                    deadline,
+                )
             };
+            let mut answer = present(after)?;
+            if matches!(answer, Ok(Some(reading::Presented::UnknownChange))) {
+                answer = present(None)?;
+            }
+            let response = match answer {
+                Ok(Some(reading::Presented::Known(response))) => response,
+                Ok(None) => ServerResponse::ChatSnapshot {
+                    chat_id: id,
+                    snapshot: None,
+                },
+                Ok(Some(reading::Presented::UnknownChange)) => {
+                    return Ok(Err(ONLY_CHANGES.into()));
+                }
+                Err(refusal) => return Ok(Err(refusal)),
+            };
+            return self.bind_presented(response.into()).map(Ok);
         }
         match self.encoded_until(
             "presentation_binary",

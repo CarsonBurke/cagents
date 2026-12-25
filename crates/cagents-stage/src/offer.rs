@@ -136,11 +136,22 @@ impl Stager<'_> {
         }
         match tried {
             Ok(()) => {
+                let mut refused = false;
                 install.update_state(&lock, |state| {
+                    if state.refuses(tree.name(), tree.version()) {
+                        refused = true;
+                        return;
+                    }
                     if let Some(staged) = &mut state.staged {
                         staged.tried = staged.tree == tree.name();
                     }
+                    state
+                        .failed
+                        .retain(|failed| failed.tree != tree.name() || failed.retry.is_none());
                 })?;
+                if refused {
+                    return Err(Error::Busy);
+                }
                 install.set_next(&lock, Some(&tree))?;
                 Ok(tree)
             }
@@ -162,7 +173,7 @@ impl Stager<'_> {
     fn tidy(&self) -> Result<()> {
         let install = self.install;
         let lock = install.lock()?;
-        // Unknown without a network.
+        // Without a network, what was offered last.
         let state = install.state();
         let latest = state.checked.as_ref();
         let latest = latest.and_then(|checked| checked.version.as_deref());

@@ -21,6 +21,8 @@ pub(super) struct Dialogs {
     pub(super) unsent_pull_requests: Vec<crate::model::UnsentPullRequest>,
     /// Opening or dismissing a newer draft supersedes in-flight draft recovery.
     pub(super) pull_request_generation: u64,
+    /// The latest read of the open draft's branch.
+    pub(super) pull_request_reads: u64,
     pub(super) dirty_repository_close: Option<DirtyRepositoryClose>,
     pub(super) chat_close_confirm: Option<chat_close::ChatCloseConfirm>,
     pub(super) transient_work_close: Option<window::Id>,
@@ -568,10 +570,10 @@ impl Cagents {
         let dialog = self.open_dialog_view()?;
         // Nothing beneath a dialog is read, so what can't wait for it to
         // close is said beside it.
-        Some(crate::interaction::layer(
+        Some(self.carried.watching_places(crate::interaction::layer(
             dialog,
             crate::interaction::said(widget::Id::new("dialog.phone.said"), self.phone_asks()),
-        ))
+        )))
     }
 
     fn open_dialog_view(&self) -> Option<Element<'_, Message>> {
@@ -687,7 +689,7 @@ impl Cagents {
                     dialog_ui::overlay(
                         sidebar::git_confirmation_dialog(
                             pending,
-                            self.sidebar_model.source_control.as_ref(),
+                            self.source_control_model(pending.key()),
                             pending.question().surface_id(),
                         )
                         .map(Message::Sidebar),
@@ -1067,13 +1069,19 @@ impl Cagents {
         } else {
             format!("{head} → {base}{draft}")
         };
-        let context = match dialog.worktree.as_deref() {
-            Some(path) => format!("{} · {route}", checkout_name(path)),
-            None => route,
+        let repository = dialog.repository.gh_selector();
+        let context: Element<'_, Message> = match dialog.worktree.as_deref() {
+            // Checkouts in different folders can share a name; the whole path
+            // tells them apart.
+            Some(path) => crate::interaction::tooltip(
+                design::caption(format!("{repository} · {} · {route}", checkout_name(path))),
+                crate::ui_controls::display_path(path),
+            ),
+            None => design::caption(format!("{repository} · {route}")).into(),
         };
         let mut rows: Vec<Element<'_, Message>> = vec![
             design::title("Create pull request").into(),
-            design::caption(format!("{} · {context}", dialog.repository.gh_selector())).into(),
+            context,
             widget::column::with_children(vec![
                 design::caption("Title").into(),
                 crate::ui_controls::field::text("Title", &dialog.title)
@@ -1164,6 +1172,27 @@ impl Cagents {
                     .into(),
             );
         }
+        if let Some(mut line) = dialog.branch_line() {
+            let uncommitted = self
+                .sidebar_model
+                .project(dialog.project_id)
+                .and_then(|project| {
+                    project
+                        .worktrees
+                        .iter()
+                        .find(|row| dialog.worktree.as_ref() == Some(&row.path))
+                })
+                .and_then(|row| row.dirty.as_ref())
+                .is_some_and(|dirty| dirty.is_dirty());
+            if uncommitted && dialog.push().is_some() {
+                line.push_str(" Uncommitted changes stay here.");
+            }
+            rows.push(
+                design::caption(line)
+                    .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
+                    .into(),
+            );
+        }
         let refusal = self.pull_request_refusal(dialog).map(|why| {
             let read_again = self.pull_request_unread_project().map(|project| {
                 crate::ui_controls::button::quiet("Try again")
@@ -1179,7 +1208,7 @@ impl Cagents {
         let actions = dialog_ui::confirmation_actions_beside(
             refusal,
             crate::ui_controls::button::secondary("Cancel").on_press(Message::CancelDialog),
-            crate::ui_controls::button::primary("Create").on_press_maybe(
+            crate::ui_controls::button::primary(dialog.create_label()).on_press_maybe(
                 self.pull_request_submission_allowed()
                     .then_some(Message::SubmitPullRequest),
             ),
@@ -1472,7 +1501,42 @@ mod tests {
             retry_confirmation: None,
             candidate: None,
             edited: false,
+            reading: None,
         }
+    }
+
+    /// Two checkouts can end in the same folder name, which is all the line
+    /// has room for.
+    #[test]
+    fn create_pull_request_tells_which_folder_the_checkout_is_in() {
+        let context = |worktree: Option<&str>| {
+            let mut app = crate::app::tests::context_inspector_test_app(false);
+            app.dialogs.pull_request = Some(PullRequestDialog {
+                worktree: worktree.map(PathBuf::from),
+                ..pull_request_dialog()
+            });
+            let nodes = crate::app::tests::accessible_nodes(
+                &mut app.pull_request_dialog_view().unwrap(),
+                &crate::app::tests::headless_renderer(),
+                iced::Size::new(1280.0, 900.0),
+            );
+            nodes
+                .iter()
+                .map(|node| node.node())
+                .find_map(|node| {
+                    let line = node
+                        .label()
+                        .filter(|label| label.contains("topic → main"))?;
+                    Some((line.to_owned(), node.description().map(str::to_owned)))
+                })
+                .expect("the dialog says where the pull request goes")
+        };
+        for path in ["/first/checkout", "/second/checkout"] {
+            let (line, described) = context(Some(path));
+            assert!(line.contains(" · checkout · "), "{line}");
+            assert_eq!(described.as_deref(), Some(path));
+        }
+        assert_eq!(context(None).1, None);
     }
 
     #[test]
@@ -1797,5 +1861,109 @@ mod tests {
                 "a question asked: {asked}"
             );
         }
+    }
+
+    #[test]
+    fn git_confirmation_dialog_uses_secondary_worktree_branch_name() {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let project = ProjectId::new();
+        let key_a = ActiveWorktreeKey {
+            project_id: project,
+            worktree_id: crate::model::WorktreeId::new(),
+            canonical_path: PathBuf::from("/repo/dir-a"),
+        };
+        let key_b = ActiveWorktreeKey {
+            project_id: project,
+            worktree_id: crate::model::WorktreeId::new(),
+            canonical_path: PathBuf::from("/repo/dir-b"),
+        };
+        let branch_snapshot = |branch: &str| crate::repository::RepositorySnapshot {
+            status: crate::repository::StatusSnapshot {
+                head: crate::repository::HeadState::Branch {
+                    name: branch.into(),
+                    oid: "ab".repeat(20),
+                },
+                ..Default::default()
+            },
+            files: crate::repository::WorkingFiles::default(),
+            remotes: Vec::new(),
+            local_refs: vec![crate::repository::LocalRefRecord {
+                name: crate::repository::ValidatedRefName::parse(format!("refs/heads/{branch}"))
+                    .unwrap(),
+                oid: crate::repository::Oid::parse_object("ab".repeat(20)).unwrap(),
+                upstream: None,
+                head: true,
+            }],
+            remote_refs: Vec::new(),
+            remote_heads: Vec::new(),
+            operation: None,
+            upstream_replaced: 0,
+            upstream_others: None,
+            created_base: None,
+        };
+        let snap_a = branch_snapshot("main");
+        let snap_b = branch_snapshot("feature-conflict");
+
+        app.sidebar_model = SidebarModel::ready(
+            sidebar::SidebarMode::Expanded,
+            vec![sidebar::SidebarProject::new(
+                project,
+                crate::repository::RepositoryId::new(),
+                "repo".into(),
+                PathBuf::from("/repo/.git"),
+                vec![
+                    sidebar::test_support::panel_worktree(&key_a, "main"),
+                    sidebar::test_support::panel_worktree(&key_b, "feature-conflict"),
+                ],
+                Vec::new(),
+            )],
+        );
+        let mut state = SidebarState::default();
+        assert!(state.sync_active_worktree(
+            &app.sidebar_model,
+            &sidebar::SidebarFocus::Repository {
+                worktree: key_a.canonical_path.clone(),
+            },
+        ));
+        app.sidebar_state = state;
+        app.sidebar_model.source_control = Some(SourceControlModel::ready(key_a.clone(), &snap_a));
+        app.inspector_sources.entries.insert(
+            key_b.clone(),
+            source_control_ui::SecondarySource {
+                model: SourceControlModel::ready(key_b.clone(), &snap_b),
+                generation: 1,
+                cancel: None,
+                dirty: false,
+                read_for: None,
+            },
+        );
+        app.sidebar_state
+            .set_secondary_worktrees(HashSet::from([key_b.clone()]));
+
+        let path = RepoPath::parse("src/conflict.rs").unwrap();
+        app.sidebar_state
+            .apply(&SidebarAction::RequestStageConflictMarkers {
+                key: key_b,
+                selection: vec![crate::repository::PathSelection::new(path.clone())],
+                paths: vec![path],
+            });
+        let mut dialog = app
+            .render_modal_layer(ModalLayer::SidebarGitConfirmation)
+            .expect("secondary worktree conflict confirmation dialog renders");
+        let nodes = crate::app::tests::accessible_nodes(
+            &mut dialog,
+            &crate::app::tests::headless_renderer(),
+            iced::Size::new(900.0, 600.0),
+        );
+        let labels: Vec<String> = nodes
+            .iter()
+            .filter_map(|node| node.node().label().map(str::to_owned))
+            .collect();
+        assert!(
+            labels.iter().any(|label| {
+                label.contains("in feature-conflict still contains conflict markers")
+            }),
+            "confirmation dialog must name the secondary worktree's branch; saw {labels:?}"
+        );
     }
 }

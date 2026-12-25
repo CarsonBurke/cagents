@@ -619,6 +619,9 @@ jobs:
     timeout-minutes: 240
     permissions:
       contents: read
+    outputs:
+      failed_ui: ${{ steps.failed.outputs.ui }}
+      failed_core: ${{ steps.failed.outputs.core }}
     steps:
       - name: Check out the release source
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -723,6 +726,13 @@ jobs:
           if-no-files-found: ignore
           overwrite: true
           retention-days: 7
+      - name: Tell a failure from having had no runner
+        id: failed
+        if: failure()
+        shell: bash
+        env:
+          SHARD: ${{ matrix.shard }}
+        run: echo "$SHARD=true" >> "$GITHUB_OUTPUT"
 
   build-macos:
     name: Qualify the Apple Silicon bundle
@@ -738,6 +748,7 @@ jobs:
       contents: read
     outputs:
       artifact_id: ${{ steps.upload.outputs.artifact-id }}
+      failed: ${{ steps.failed.outputs.failed }}
     steps:
       - name: Check out the release source
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -892,18 +903,30 @@ jobs:
           if-no-files-found: ignore
           overwrite: true
           retention-days: 7
+      - name: Tell a failure from having had no runner
+        id: failed
+        if: failure()
+        shell: bash
+        run: echo 'failed=true' >> "$GITHUB_OUTPUT"
 
   build-macos-fallback:
     name: Qualify the Apple Silicon bundle (fallback)
     needs: [admit, qualify, build-macos-shard, build-macos]
-    # Run on macos-14 (Apple Silicon) only when macos-15 runner acquisition was
-    # cancelled by capacity constraints, never when the workflow itself was
-    # cancelled or when a build/verification step failed (#8118).
+    # Run on macos-26 (Apple Silicon) when GitHub had no macos-15 runner to give,
+    # never when the workflow itself was cancelled or when a build or
+    # verification step failed (#8118), which sets a `failed` output. A job that
+    # got no runner is `cancelled` on its page. No run has shown what `result` it
+    # has here (`failure`, as far as the past ones tell), so this asks only for a
+    # bundle that is missing. A job that hit its time limit sets no output
+    # either: building once more is then wasted, but harmless.
     if: >-
       !cancelled() && (((needs.admit.result == 'success' && needs.admit.outputs.sign == 'true')
       || (needs.qualify.result == 'success' && inputs.verify_macos))
-      && (needs.build-macos-shard.result == 'cancelled' || needs.build-macos.result == 'cancelled'))
-    runs-on: macos-14
+      && needs.build-macos.result != 'success'
+      && needs.build-macos-shard.outputs.failed_ui != 'true'
+      && needs.build-macos-shard.outputs.failed_core != 'true'
+      && needs.build-macos.outputs.failed != 'true')
+    runs-on: macos-26
     timeout-minutes: 350
     permissions:
       actions: read

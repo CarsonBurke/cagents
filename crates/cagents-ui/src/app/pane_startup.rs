@@ -3,6 +3,13 @@
 use super::*;
 use cosmic::app::Task;
 
+enum TerminalStartOutcome {
+    Started(Box<StartedTerminal>),
+    AlreadyClosed {
+        directory: saved_terminal::Directory,
+    },
+}
+
 /// What the page in pane `opener` asked to open.
 #[cfg(target_os = "linux")]
 pub(super) struct OpenedByPage {
@@ -192,6 +199,7 @@ impl Cagents {
                     } else {
                         attach_initial_terminal(endpoint, card, session, sender)
                     }
+                    .map(|started| TerminalStartOutcome::Started(Box::new(started)))
                     .map_err(RestoredAttachError::into_reason);
                 };
                 let mut created = false;
@@ -238,19 +246,44 @@ impl Cagents {
                     }
                 } else if route == TerminalStartRoute::Device {
                     let requested = intent != TerminalStartIntent::Background;
-                    recover_device_terminal(
+                    match recover_device_terminal(
                         endpoint,
-                        session,
+                        session.clone(),
                         requested.then(|| crate::terminal_ipc::named::TerminalRecoveryOpen {
                             explicit_retry,
                             options: config.clone().into(),
                             capture: retry_source.clone().map(Box::new),
                         }),
-                    )?
-                    .ok_or("The device no longer hosts this terminal. Reconnect it to continue.")?
+                    )? {
+                        Some(recovered) => recovered,
+                        None if !explicit_retry => {
+                            let socket = endpoint.existing_socket_path().ok();
+                            let directory = saved_terminal::saved_directory_for(
+                                &session.launch.working_directory,
+                                socket.as_deref(),
+                                true,
+                            );
+                            return Ok(TerminalStartOutcome::AlreadyClosed { directory });
+                        }
+                        None => {
+                            return Err(
+                                "The device no longer hosts this terminal. Reconnect it to continue."
+                                    .into(),
+                            );
+                        }
+                    }
                 } else {
                     recover_terminal(endpoint, session, explicit_retry)?
                 };
+                if mode == TerminalStartMode::AlreadyClosed {
+                    let directory = saved_terminal::saved_directory_for(
+                        &recovered.session.launch.working_directory,
+                        recovered.socket.as_deref(),
+                        endpoint.is_remote(),
+                    );
+                    drop(recovered);
+                    return Ok(TerminalStartOutcome::AlreadyClosed { directory });
+                }
                 tracing::debug!(target: "cagents::pane_open", stage = "recovered", ?card, ?route, terminal = %recovered.session.id);
                 let mut started = open_terminal(
                     endpoint,
@@ -265,16 +298,31 @@ impl Cagents {
                 )?;
                 started.save_failure = save_failure;
                 tracing::debug!(target: "cagents::pane_open", stage = "attached", ?card, terminal = %started.session.id);
-                Ok(started)
+                Ok(TerminalStartOutcome::Started(Box::new(started)))
             })
             .await
             .map_err(|error| format!("terminal worker join failed: {error}"))
             .and_then(|result| result);
-            Message::TerminalStarted {
-                card,
-                intent,
-                terminal,
-                result: result.map(Box::new),
+            match result {
+                Ok(TerminalStartOutcome::Started(started)) => Message::TerminalStarted {
+                    card,
+                    intent,
+                    terminal,
+                    result: Ok(started),
+                },
+                Ok(TerminalStartOutcome::AlreadyClosed { directory }) => {
+                    Message::TerminalAlreadyClosed {
+                        card,
+                        terminal,
+                        directory,
+                    }
+                }
+                Err(error) => Message::TerminalStarted {
+                    card,
+                    intent,
+                    terminal,
+                    result: Err(error),
+                },
             }
         })
     }
@@ -437,6 +485,41 @@ impl Cagents {
                 .push_front(card);
         }
         task
+    }
+
+    pub(super) fn terminal_already_closed(
+        &mut self,
+        card: CardId,
+        terminal: TerminalId,
+        directory: saved_terminal::Directory,
+    ) -> Task<Message> {
+        let accept = can_accept_terminal_start(
+            self.durable.cards.iter().find(|state| state.id == card),
+            self.lifecycle.state(card).is_some(),
+            matches!(self.cards.get(&card), Some(CardRuntime::Loading)),
+        ) && self.card_state(card).is_some_and(
+            |state| matches!(&state.kind, CardKind::Terminal(session) if session.id == terminal),
+        );
+        if !accept {
+            return self.finish_terminal_start(card);
+        }
+        let Some(CardKind::Terminal(source)) = self.card_state(card).map(|state| &state.kind)
+        else {
+            return self.finish_terminal_start(card);
+        };
+        let source = source.clone();
+        self.resolve_terminal_notices(card);
+        self.startup_terminal_confirmed_absent(card, source.clone());
+        self.terminal_recovery.recovery_attempts.remove(&terminal);
+        self.lifecycle.remove(card);
+        self.set_residency(card, Residency::Hibernated);
+        if !self.offer_saved_terminal_relaunch(card, &source, directory) {
+            self.fail_runtime(
+                card,
+                "This terminal already closed. Use Retry to launch it again.".into(),
+            );
+        }
+        self.finish_terminal_start(card)
     }
 
     pub(super) fn terminal_started(
@@ -639,15 +722,17 @@ impl Cagents {
                 tasks.push(cosmic::task::message(Message::LifecycleSweep));
             }
             Err(error) => {
-                self.status = Some(
-                    self.fail_runtime_notice(
+                let notice = self
+                    .fail_runtime_notice(
                         Raised::asked_if(requested),
                         card,
                         error,
                         PaneFailure::Open,
                     )
-                    .with_key(NoticeKey::TerminalStart(card)),
-                );
+                    .with_key(NoticeKey::TerminalStart(card));
+                if requested || !self.startup_pane_notice_covers(card) {
+                    self.status = Some(notice);
+                }
                 tasks.push(cosmic::task::message(Message::LifecycleSweep));
             }
         }
@@ -762,20 +847,38 @@ impl Cagents {
     /// Reads whether the main window is maximized or fullscreen from the
     /// windowing backend, which is what the shell's resize border consults.
     /// Wayland reports this through window states, which make the query
-    /// redundant; X11 has no such event, so there every resize asks again.
-    pub(super) fn query_window_filled(&self) -> Task<Message> {
+    /// redundant; elsewhere each resize and X11 `_NET_WM_STATE` change asks
+    /// again.
+    pub(super) fn query_window_filled(&mut self) -> Task<Message> {
         if self.window_geometry.state_observed {
             return Task::none();
         }
         let Some(window) = self.core.main_window_id() else {
             return Task::none();
         };
+        let asked_at = self.window_geometry.size_there;
+        let generation = self.window_geometry.next_fill_query_generation();
+        let was_fullscreen = self.window_geometry.fill.fullscreen;
         iced::window::is_maximized(window)
             .then(move |maximized| {
-                iced::window::mode(window)
-                    .map(move |mode| maximized || mode == iced::window::Mode::Fullscreen)
+                iced::window::mode(window).map(move |mode| window_lifecycle::WindowFill {
+                    maximized,
+                    fullscreen: match mode {
+                        iced::window::Mode::Fullscreen => true,
+                        iced::window::Mode::Windowed => false,
+                        // It isn't shown yet, and doesn't say.
+                        iced::window::Mode::Hidden => was_fullscreen,
+                    },
+                })
             })
-            .map(move |filled| cosmic::Action::App(Message::WindowFilled(window, filled)))
+            .map(move |fill| {
+                cosmic::Action::App(Message::WindowFilled {
+                    window,
+                    fill,
+                    asked_at,
+                    generation,
+                })
+            })
     }
 
     /// The most panes the person lets share the workspace's width.
@@ -1330,6 +1433,7 @@ impl Cagents {
         runtime.set_diff_ignore_whitespace(self.settings.diff_ignore_whitespace);
         let mut review = pull_request_review::State::with_git(api, git)
             .with_merging()
+            .with_agents()
             .with_descriptions(self.settings.expand_description_sections)
             .with_pictures(Arc::new(pull_request_cards::read_picture))
             .with_cache(self.session.as_ref().map(|session| {
@@ -1856,6 +1960,24 @@ impl Cagents {
             return self.open_document_link(anchor, url.as_str());
         }
         self.open_link_in(url, self.settings.link_destination(gesture))
+    }
+
+    /// Opens a clicked web or file link, routing exact GitHub pull request
+    /// links to the native review pane when the setting sends pull requests
+    /// there, no browser-link gesture is held, and an open local project
+    /// reviews that repository.
+    pub(super) fn open_clicked_pull_request_or_link(
+        &mut self,
+        source: Option<CardId>,
+        url: Url,
+    ) -> Task<Message> {
+        if self.clicked_link_gesture().is_none()
+            && let Ok(key) = crate::github_identity::PullRequestKey::from_url(url.as_str())
+            && let Some(project) = self.reviewable_project(&key.repository)
+        {
+            return self.review_pull_request(project, key.number, false);
+        }
+        self.open_clicked_link_from(source, url)
     }
 
     /// The link gesture held with a click: Ctrl on Linux, Command on macOS,

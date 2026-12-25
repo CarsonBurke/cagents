@@ -3,8 +3,9 @@
 
   scripts/rust-ci plan LANE --event workflow_run
   scripts/rust-ci plan LANE --event workflow_dispatch --lanes LANE,... --sha SHA
-        print `true` when LANE has to run, else `false`. A commit of main that
-        compiled needs every lane. A dispatch needs the lanes it names, and is
+        print `true` when LANE has to run, else `false`. A commit of main needs
+        every lane, and one that `Rust compile` found not to compile there is
+        refused with its verdict. A dispatch needs the lanes it names, and is
         refused unless it runs on a branch at exactly SHA
   scripts/rust-ci request NUMBER|BRANCH [--lanes LANE,...]
         start that dispatch, for the `ui` and `host` lanes unless --lanes says
@@ -62,11 +63,12 @@ Logs and the verdict go to the directory RUST_CI_OUT names. verdict.json has:
                  to fail: run it again, and blame no change unless `stopped`
                  names the same test twice
   step           the step that decided it: null, `setup`, `build`, `tests`,
-                 `check`, `lint` when only warnings failed the lane, or `shipped`
-                 when only the check of the executable as it ships did
+                 `check`, `lint` when only warnings failed the lane, `shipped`
+                 when only the check of the executable as it ships did, or
+                 `compile` when the lane was not tested as `Rust compile` failed it
   diagnostics    [{level, message, path, line}] from the compiler
   failed_tests   [{target, test}]; `target` is Cargo's selection of the
-                 harness, or null when the log does not settle which it was
+                 harness, or null when that was stopped before its end
   failed_targets Cargo's selection of each harness that failed, including one
                  that crashed without naming a test
   skipped_tests  [{test, says}]: each test that passed without checking what it is
@@ -90,8 +92,10 @@ import resource
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 from urllib.parse import quote, urlencode
+import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = str(Path(__file__).resolve().parent)
@@ -120,7 +124,7 @@ REPOSITORY = "CarsonBurke/cagents"
 WAITING = ("queued", "pending", "requested", "waiting")
 # Branches' jobs run in this many concurrency groups, one at a time in each. GitHub
 # runs 20 jobs of the account at once and gives a free machine to any that waits, so
-# without them the lanes of main, up to eight at once, would wait among all of those.
+# without them the lanes of main, up to eleven at once, would wait among all of those.
 PLACES = tuple(f"place-{number}" for number in range(1, 13))
 # The step that decides whether a lane has to run, and refuses a bad request.
 PLAN_STEP = "Decide whether the lane has to run"
@@ -134,9 +138,13 @@ HOST_HELPER = "CAGENTS_TEST_RETAINED_ACTOR_HELPER"
 # The test program that takes the most of a lane's time. It runs beside the
 # lane's others, as together they leave cores idle.
 LONGEST = {"ui": "cagents_ui", "host": "cagents_host"}
-# How many of its tests run at once where that is more than there are cores,
-# since most of their time goes to waiting for processes.
-LONGEST_THREADS = {"cagents_host": 8}
+# What it runs with. More of the daemon's tests at once than there are cores,
+# since most of their time goes to waiting for processes. The UI's tests change
+# and draw the whole window, which the application does on its main thread, so
+# each gets that thread's stack in place of the 2 MiB of any other: one that
+# overflows ends the program, and the tests after it never run.
+LONGEST_SETTINGS = {"cagents_host": {"RUST_TEST_THREADS": "8"},
+                    "cagents_ui": {"RUST_MIN_STACK": str(lane_manifest.WINDOW_STACK)}}
 # What makes Cargo start a test program through another.
 RUNNER = "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER"
 # What stands in a part's log for a test program the other part runs.
@@ -172,9 +180,34 @@ def dispatched_lanes(names, sha, environment):
     return lanes
 
 
+def uncompiled(lane, run):
+    """The verdict on LANE where main's `Rust compile` RUN found that it does not compile, else None.
+    The tests run beside warnings, so those are no reason, and a lane it left no answer for is built to see."""
+    if run["conclusion"] != "failure":
+        return None
+    github = warm_target.GitHub(REPOSITORY)
+    try:
+        [kept] = github.read(f"actions/runs/{run['id']}/artifacts?name=rust-compile-{lane}-{run['run_attempt']}")["artifacts"]
+        with tempfile.TemporaryDirectory() as scratch:
+            github.download(kept, packed := Path(scratch, "kept.zip"))
+            with zipfile.ZipFile(packed) as files:
+                found = json.loads(files.read("verdict.json"))
+        if (found["result"], found["step"]) != ("failed", "check"):
+            return None
+        return found | {"result": "none", "step": "compile", "diagnostics": []}
+    except (warm_target.Cold, zipfile.BadZipFile, subprocess.SubprocessError, OSError, ValueError, KeyError) as error:
+        print(f"rust-ci: building the lane to see whether it compiles: {error}", file=sys.stderr)
+        return None
+
+
 def needed(lane, event, names, sha, environment):
     """Whether the event calls for LANE."""
     if event == "workflow_run":
+        run = json.loads(Path(environment["GITHUB_EVENT_PATH"]).read_text())["workflow_run"]
+        if found := uncompiled(lane, run):
+            # The job's log then ends with its verdict, as any other's does.
+            print(json.dumps(found), file=sys.stderr)
+            raise Refused(f"the {lane} lane does not compile at {run['head_sha']}, as {run['html_url']} says")
         return True
     if event == "workflow_dispatch":
         return lane in dispatched_lanes(names, sha, environment)
@@ -437,8 +470,8 @@ def run_in_two(command, out, environment, longest):
     and for the others. Each has its own log and exit status, and the job's
     output has the others' once both have ended."""
     def part(name):
-        threads = {"RUST_TEST_THREADS": str(LONGEST_THREADS[longest])} if name == "longest" and longest in LONGEST_THREADS else {}
-        return {**environment, **threads, RUNNER: f"{sys.executable} -I -B {ROOT / 'scripts/rust-ci'} program {name} {longest}"}
+        settings = LONGEST_SETTINGS.get(longest, {}) if name == "longest" else {}
+        return {**environment, **settings, RUNNER: f"{sys.executable} -I -B {ROOT / 'scripts/rust-ci'} program {name} {longest}"}
 
     log = out / "test-others.log"
     with open(log, "wb") as copy, subprocess.Popen(
@@ -459,12 +492,12 @@ def worst(statuses):
 
 
 DIAGNOSTIC = re.compile(r"^(error|warning)(?:\[\w+\])?: (.+)\n\s*--> ([^:\n]+):(\d+)", re.MULTILINE)
-# A harness ends with its failed tests' names, then its result.
-FAILURES = re.compile(r"^failures:\n((?:    \S.*\n)+)\ntest result: FAILED", re.MULTILINE)
-# Cargo ends with every harness that failed, in the order they ran.
+# A harness ends with its failed tests' names and its result, and Cargo then names it. A test
+# that runs a harness of its own prints such names too, but another result follows those.
+FAILURES = re.compile(r"^failures:\n((?:    \S.*\n)+)\ntest result: FAILED.*\n(?:(?!test result: ).*\n)*?"
+                      r"error: test failed, to rerun pass `(.+)`$", re.MULTILINE)
+# Cargo ends with every harness that failed, also one that crashed.
 TARGETS = re.compile(r"^error: \d+ targets? failed:\n((?:    `.+`\n?)+)", re.MULTILINE)
-# Cargo says this of a harness that ended other than by reporting failed tests.
-CRASHED = "process didn't exit successfully"
 # How Cargo ends when a compile or a test failed.
 CARGO_FAILED = 101
 # How cargo-lane ends when only the workspace's own warnings failed the lane.
@@ -509,13 +542,7 @@ def failures(log):
     """The failed tests, each with its harness, and the failed harnesses."""
     listed = TARGETS.findall(log)
     targets = [line.strip().strip("`") for line in listed[-1].splitlines()] if listed else []
-    blocks = [[name.strip() for name in block.splitlines()] for block in FAILURES.findall(log)]
-    # Cargo and the harnesses write to different streams, so only their order
-    # pairs them; a harness that crashed, or one whose test printed another
-    # harness's result, leaves the pairing unknown.
-    paired = len(targets) == len(blocks) and CRASHED not in log
-    owners = targets if paired else [None] * len(blocks)
-    return [{"target": owner, "test": test} for owner, block in zip(owners, blocks) for test in block], targets
+    return [{"target": target, "test": name.strip()} for names, target in FAILURES.findall(log) for name in names.splitlines()], targets
 
 
 def skips(log):
@@ -590,7 +617,7 @@ def verdict(sha, lane, out):
     test_log = "\n".join(test_logs)
     build, statuses = ended(out, "build"), [ended(out, part) for part in parts]
     result, step = judge(build, worst(statuses), build_log, test_log)
-    # Cargo's closing list pairs only with the results in its own log.
+    # Each log ends with a closing list of its own.
     tests, targets = (sum(found, []) for found in zip(*map(failures, test_logs)))
     judged = [judge(build, status, build_log, log) for status, log in zip(statuses, test_logs)]
     unanswered = [(part, status, log) for part, status, log, found in zip(parts, statuses, test_logs, judged)
@@ -715,7 +742,7 @@ def main(arguments=None):
                 if not os.access(helper, os.X_OK):
                     raise Refused(f"no daemon for the tests to start: {helper!r}")
             # A passing test that skipped what it is for says so only in its own output.
-            command = [*USER_SCOPE, *lane_command(ROOT, options.lane), "--", "--show-output"]
+            command = [*USER_SCOPE, *lane_command(ROOT, options.lane, "--in-order"), "--", "--show-output"]
             if options.lane in LONGEST:
                 return run_in_two(command, out, environment, LONGEST[options.lane])
             return run(command, out / "test.log", environment)

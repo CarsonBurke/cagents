@@ -41,10 +41,16 @@ struct Fixture {
 
 impl Fixture {
     fn new(root: &Path) -> Self {
+        Self::with_init(root, &[])
+    }
+
+    fn with_init(root: &Path, init_options: &[&str]) -> Self {
         let repository = root.join("project/repo");
         std::fs::create_dir_all(&repository).unwrap();
         let repository = repository.canonicalize().unwrap();
-        git(&repository, &["init", "-q", "-b", "main"]);
+        let mut init = vec!["init", "-q", "-b", "main"];
+        init.extend_from_slice(init_options);
+        git(&repository, &init);
         std::fs::write(repository.join(".gitignore"), "build/\n").unwrap();
         std::fs::write(repository.join("readme"), "one\n").unwrap();
         git(&repository, &["add", "."]);
@@ -606,7 +612,8 @@ fn a_write_in_an_ignored_folder_after_the_check_stops_it() {
         delete_branch: false,
     };
     let cancellation = CancellationToken::new();
-    let remove = |meanwhile: &dyn Fn()| {
+    let decided = std::cell::Cell::new(0usize);
+    let remove = |meanwhile: &dyn Fn(), after_verify: &dyn Fn()| {
         let allows = || -> Result<_, String> {
             let found = crate::worktree_cleanup::survey(&landed)?;
             meanwhile();
@@ -614,21 +621,36 @@ fn a_write_in_an_ignored_folder_after_the_check_stops_it() {
         };
         let care = Care::Unattended {
             allows: &allows,
-            begins: &|| Ok(()),
+            verified: &|| {
+                after_verify();
+                Ok(())
+            },
+            before_decide: &|| {
+                decided.set(decided.get() + 1);
+                Ok(())
+            },
             cancellation: &cancellation,
         };
         handle.remove_judged(&fixture.host, &subject, &removal, care)
     };
-    let refusal = remove(&|| std::fs::write(&output, "two\n").unwrap()).unwrap_err();
+    let refusal = remove(&|| std::fs::write(&output, "two\n").unwrap(), &|| ()).unwrap_err();
     assert_eq!(refusal, WRITTEN_MEANWHILE);
+    assert_eq!(decided.get(), 0);
     assert_eq!(std::fs::read_to_string(&output).unwrap(), "two\n");
+    // A write after verify stops before `before_decide` runs.
+    let refusal = remove(&|| (), &|| std::fs::write(&output, "three\n").unwrap()).unwrap_err();
+    assert_eq!(refusal, WRITTEN_MEANWHILE);
+    assert_eq!(decided.get(), 0);
+    assert_eq!(std::fs::read_to_string(&output).unwrap(), "three\n");
     // Nor does a discard made since go with it.
     let admin = fixture.repository.join(".git/worktrees/landed");
-    let refusal = remove(&|| drop(discards::leave(&admin, &landed, "late"))).unwrap_err();
+    let refusal = remove(&|| drop(discards::leave(&admin, &landed, "late")), &|| ()).unwrap_err();
     assert!(refusal.contains("1 discarded file, draft,"), "{refusal}");
+    assert_eq!(decided.get(), 0);
     assert!(landed.exists());
     std::fs::remove_dir_all(discards::leave(&admin, &landed, "late")).unwrap();
-    remove(&|| ()).unwrap();
+    remove(&|| (), &|| ()).unwrap();
+    assert_eq!(decided.get(), 1);
     assert!(!landed.exists());
 }
 
@@ -1105,6 +1127,89 @@ fn a_landed_worktree_goes_with_its_branch() {
     assert_eq!(error, "The primary worktree is never removed");
 }
 
+#[cfg(target_os = "linux")] // Success requires the live checkout-process census.
+#[test]
+fn a_landed_worktree_in_a_reftable_repository_goes_with_its_branch() {
+    let Some(root) = isolated("a_landed_worktree_in_a_reftable_repository_goes_with_its_branch")
+    else {
+        return;
+    };
+    let fixture = Fixture::with_init(&root, &["--ref-format=reftable"]);
+    let landed = fixture.repository.join(".worktrees/landed");
+
+    // Clearing plans also allow a clean landed worktree in a reftable repo.
+    let clearing = fixture
+        .service
+        .handle()
+        .clearing_plan(
+            &fixture.host,
+            &crate::work::PlanClearing {
+                scope: Scope::All,
+                item: "landed".into(),
+            },
+        )
+        .unwrap();
+    assert_eq!(clearing.stays, None);
+
+    let plan = fixture.plan("landed");
+    assert_eq!(plan.inspection.verdict, Verdict::Landed);
+    assert_eq!(plan.inspection.branch.as_deref(), Some("landed"));
+    let token = plan.inspection.token.clone().unwrap();
+    plan.permits(Keep::Nothing, true).unwrap();
+
+    // Moving the branch after the plan refuses removal and keeps both worktree
+    // and branch intact.
+    let before = git(&landed, &["rev-parse", "HEAD"]);
+    git(
+        &fixture.repository,
+        &["commit", "-q", "--allow-empty", "-m", "main ahead"],
+    );
+    let ahead = git(&fixture.repository, &["rev-parse", "HEAD"]);
+    git(&landed, &["reset", "-q", "--hard", &ahead]);
+    let error = fixture
+        .remove("landed", &token, Keep::Nothing, true)
+        .unwrap_err();
+    assert_eq!(error, CHANGED);
+    assert!(landed.exists());
+    assert_eq!(
+        git(&fixture.repository, &["rev-parse", "refs/heads/landed"]),
+        ahead
+    );
+    assert!(
+        !fixture
+            .repository
+            .join(".git/reftable/tables.list.lock")
+            .exists()
+    );
+
+    // Resetting back to the landed commit (with `ahead` still reachable from
+    // `main`, so no abandoned commits remain) deletes both the worktree and
+    // its branch cleanly under `Keep::Nothing` with no leftover locks.
+    git(&landed, &["reset", "-q", "--hard", &before]);
+    fixture.refresh();
+    let plan = fixture.plan("landed");
+    assert_eq!(plan.inspection.verdict, Verdict::Landed);
+    let token = plan.inspection.token.clone().unwrap();
+
+    let removed = fixture
+        .remove("landed", &token, Keep::Nothing, true)
+        .unwrap();
+    assert_eq!(removed.deleted_branch.as_deref(), Some("landed"));
+    assert_eq!(removed.branch_error, None);
+    assert!(removed.snapshot.is_none());
+    assert!(!landed.exists());
+    assert!(
+        git(&fixture.repository, &["branch", "--list", "landed"]).is_empty(),
+        "the branch is deleted"
+    );
+    assert!(
+        !fixture
+            .repository
+            .join(".git/reftable/tables.list.lock")
+            .exists()
+    );
+}
+
 #[cfg(target_os = "linux")] // APFS refuses the invalid UTF-8 ref fixture.
 #[test]
 fn invalid_byte_branch_removal_is_disabled_without_affecting_literal_branch() {
@@ -1148,6 +1253,119 @@ fn invalid_byte_branch_removal_is_disabled_without_affecting_literal_branch() {
         fixture.plan("legacy-\u{fffd}").inspection.branch.as_deref(),
         Some("legacy-\u{fffd}")
     );
+}
+
+#[test]
+fn fetch_scope_fetches_remotes_and_refreshes_next_fresh_board() {
+    let root = tempfile::tempdir().unwrap();
+    let fixture = Fixture::new(root.path());
+    let upstream = root.path().join("upstream.git");
+    git(
+        root.path(),
+        &[
+            "clone",
+            "--quiet",
+            "--bare",
+            fixture.repository.to_str().unwrap(),
+            upstream.to_str().unwrap(),
+        ],
+    );
+    git(
+        &fixture.repository,
+        &["remote", "add", "origin", upstream.to_str().unwrap()],
+    );
+    git(&fixture.repository, &["fetch", "--quiet", "origin"]);
+    git(
+        &fixture.repository,
+        &[
+            "symbolic-ref",
+            "refs/remotes/origin/HEAD",
+            "refs/remotes/origin/main",
+        ],
+    );
+
+    let handle = fixture.service.handle();
+    let scope = Scope::Project(fixture.repository.clone());
+    let before = handle.board(&fixture.host, &scope, true).unwrap();
+    assert_eq!(
+        Handle::card(&before, "landed")
+            .unwrap()
+            .comparison
+            .as_ref()
+            .unwrap()
+            .behind,
+        0
+    );
+
+    let pusher = root.path().join("pusher");
+    git(
+        root.path(),
+        &[
+            "clone",
+            "--quiet",
+            upstream.to_str().unwrap(),
+            pusher.to_str().unwrap(),
+        ],
+    );
+    git(
+        &pusher,
+        &["commit", "-q", "--allow-empty", "-m", "upstream commit"],
+    );
+    let upstream_head = git(&pusher, &["rev-parse", "HEAD"]);
+    git(&pusher, &["push", "--quiet", "origin", "main"]);
+
+    handle.fetch_scope(&fixture.host, &scope).unwrap();
+    assert_eq!(
+        git(
+            &fixture.repository,
+            &["rev-parse", "refs/remotes/origin/main"]
+        ),
+        upstream_head
+    );
+    // Even immediately after the earlier fresh board, the post-fetch fresh
+    // board must re-scan so the newly fetched remote ref is reflected.
+    let after = handle.board(&fixture.host, &scope, true).unwrap();
+    assert_eq!(
+        Handle::card(&after, "landed")
+            .unwrap()
+            .comparison
+            .as_ref()
+            .unwrap()
+            .behind,
+        1
+    );
+
+    // Bare repositories must remain fetchable even when safe.bareRepository=explicit.
+    {
+        use crate::process::ProcessExecutor;
+        let bare_fetch = branch::git_command(&upstream)
+            .env("GIT_CONFIG_COUNT", "1")
+            .env("GIT_CONFIG_KEY_0", "safe.bareRepository")
+            .env("GIT_CONFIG_VALUE_0", "explicit")
+            .args([
+                "fetch",
+                "--all",
+                "--no-tags",
+                "--quiet",
+                "--no-auto-maintenance",
+            ]);
+        crate::process::SystemProcessExecutor
+            .execute(&bare_fetch, &CancellationToken::new())
+            .and_then(|output| output.require_success(&bare_fetch.program))
+            .unwrap();
+    }
+
+    git(
+        &fixture.repository,
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            root.path().join("missing.git").to_str().unwrap(),
+        ],
+    );
+    let error = handle.fetch_scope(&fixture.host, &scope).unwrap_err();
+    assert!(error.starts_with("Fetching failed:"), "{error}");
 }
 
 #[cfg(target_os = "macos")]

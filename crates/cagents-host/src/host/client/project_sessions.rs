@@ -10,15 +10,14 @@ use crate::{
         state::{ClientId, HostState},
         work::removal::discards,
         workspace,
-        worktree_removal::Reservation,
+        worktree_removal::{RemovalCaller, Reservation},
     },
     model::{ProjectKind, TerminalContinuity},
     persistence::add_saved_owners,
     project_sessions::{
-        ProjectSessionClosure, ProjectSessionOwnership, ProjectSessionScope,
+        ProjectSessionClosure, ProjectSessionOwnership, ProjectSessionScope, project_worktrees,
         shared_project_session_scope,
     },
-    repository::{CancellationToken, RepositoryService},
     terminal_ipc::TerminalCloseResult,
     worktree_deletion::{Session, SessionKind},
 };
@@ -88,7 +87,9 @@ pub(super) fn remove_worktree(
         })?;
         reservation.await_automations(host).map_err(refusal)?;
     }
-    reservation.ensure_unoccupied(host).map_err(refusal)?;
+    reservation
+        .ensure_unoccupied_for(host, RemovalCaller::of_client(host, client_id))
+        .map_err(refusal)?;
     let checkout = removal.checkout().path().to_owned();
     removal
         .remove(deadline, || {
@@ -307,28 +308,16 @@ fn project_closure(
         .unwrap_or_else(|p| p.into_inner())
         .projects()
         .map_err(refusal)?;
-    let git = RepositoryService::system("git");
-    let cancellation = CancellationToken::default();
-    let worktrees = |repository: &Path| {
-        git.list_worktrees(repository, &cancellation)
-            .map(|records| {
-                records
-                    .into_iter()
-                    .map(|record| record.path)
-                    .collect::<Vec<_>>()
-            })
-            .map_err(|error| error.to_string())
-    };
     // A removed or missing checkout still has sessions at its saved paths.
     if kind == ProjectKind::Git
-        && let Ok(current) = worktrees(repository)
+        && let Ok(current) = project_worktrees(repository)
     {
         roots.extend(current);
         roots.sort();
         roots.dedup();
     }
-    let mut scope =
-        shared_project_session_scope(&roots, repository, &projects, worktrees).map_err(refusal)?;
+    let mut scope = shared_project_session_scope(&roots, repository, &projects, project_worktrees)
+        .map_err(refusal)?;
     add_saved_owners(&mut ownership, repository, saved_windows(), |id| {
         registry
             .lock()
@@ -349,7 +338,7 @@ fn project_closure(
             )
             .collect::<Vec<_>>()
     };
-    scope.protect_worktrees_of_missing(
+    scope.protect_checkouts_of_others(
         running
             .iter()
             .chain(ownership.directories.values().flatten())

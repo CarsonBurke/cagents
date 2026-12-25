@@ -407,8 +407,8 @@ fn only_the_daemons_busy_refusal_is_typed_busy() {
     );
 }
 
-/// A window asks again by itself only for the refusal that says the daemon is
-/// still bringing the chat up.
+/// A window asks again by itself only for the refusals that say the daemon is
+/// still bringing the chat up or taking it over.
 #[test]
 fn only_a_chat_coming_up_is_worth_asking_for_again_unasked() {
     use super::super::OWNERSHIP_CHANGING;
@@ -423,6 +423,7 @@ fn only_a_chat_coming_up_is_worth_asking_for_again_unasked() {
         .is_ownership_changing()
     };
     assert!(refused(OWNERSHIP_CHANGING, true));
+    assert!(refused(ipc::DAEMON_TAKING_OVER, true));
     assert!(!refused(OWNERSHIP_CHANGING, false));
     assert!(!refused("Exact native chat not found", true));
 }
@@ -2437,13 +2438,30 @@ fn resume_stranded_exchange(
 }
 
 fn stranded_claude(session_id: Option<&str>) -> Session {
+    stranded(crate::agent::Provider::Claude, session_id)
+}
+
+/// A card whose conversation ran in a helper under an earlier daemon.
+fn stranded(provider: crate::agent::Provider, session_id: Option<&str>) -> Session {
     let mut source = omp_card(session_id, Some(host_proof("previous")));
-    source.launch.provider = crate::agent::Provider::Claude;
-    source.launch.recipe.program = "claude".into();
+    source.launch.provider = provider;
+    source.launch.recipe.program = provider.executable().into();
     source.launch.recipe.arguments = vec!["--model".into(), "haiku".into()];
     source.native_continuity = super::super::NativeContinuity::RetainedClaudeActor { protocol: 2 };
     assert!(source.has_valid_native_continuity());
     source
+}
+
+/// Each provider whose conversations run in helpers, and one it can name.
+fn retained_conversations() -> [(crate::agent::Provider, &'static str); 4] {
+    use crate::agent::Provider::{Antigravity, Claude, Muse, Omp};
+    const NAMED: &str = "6f1f6f1e-4a4b-4c4d-8e8f-909192939495";
+    [
+        (Claude, NAMED),
+        (Omp, NAMED),
+        (Antigravity, NAMED),
+        (Muse, "a-name-of-muse"),
+    ]
 }
 
 #[test]
@@ -3302,11 +3320,37 @@ fn stranded_retained_claude_card_never_replaces_a_live_or_unproved_owner() {
 }
 
 #[test]
-fn stranded_retained_claude_card_without_a_conversation_id_asks_the_daemon() {
+fn a_stranded_card_of_any_helper_resumes_its_exact_conversation() {
+    for (provider, named) in retained_conversations() {
+        let source = stranded(provider, Some(named));
+        let (result, resumed, asked) = resume_stranded(source.clone(), |source| {
+            let mut successor = source.clone();
+            successor.id = TerminalId::new();
+            successor.proof = None;
+            successor.native_continuity = Default::default();
+            ServerMessage::Response {
+                response: ServerResponse::ChatResumePrepared { session: successor },
+            }
+        });
+        let Ok(ClientRequest::ChatStart { session, .. }) = result else {
+            panic!("the prepared {provider:?} successor must be started: {result:?}");
+        };
+        assert_eq!(asked, 2, "upgrade lineage, then resume preparation");
+        assert_ne!(session.id, source.id);
+        assert_eq!(session.launch, source.launch);
+        assert_eq!(resumed, Some(source));
+    }
+}
+
+#[test]
+fn stranded_retained_card_without_a_conversation_id_asks_the_daemon() {
     // The daemon names what the ended actor confirmed, or proves it
     // confirmed nothing; the card starts that successor either way.
-    for learned in [Some("6f1f6f1e-4a4b-4c4d-8e8f-909192939495"), None] {
-        let source = stranded_claude(None);
+    for (provider, learned) in retained_conversations()
+        .into_iter()
+        .flat_map(|(provider, named)| [(provider, Some(named)), (provider, None)])
+    {
+        let source = stranded(provider, None);
         let (result, resumed, asked) = resume_stranded(source.clone(), move |source| {
             let mut successor = source.clone();
             successor.id = TerminalId::new();
@@ -4368,6 +4412,7 @@ fn parked_codex_retry_prepares_the_exact_saved_pane_or_managed_chat() {
             ChatStream::Proven {
                 stream,
                 run: live.into(),
+                protocol: PROTOCOL_VERSION,
                 capabilities: Capabilities::only(ipc::named::ResolveExistingChat::CAPABILITY),
             },
             source.clone(),
@@ -4435,6 +4480,7 @@ fn parked_codex_restore_existing_and_older_retry_never_prepare() {
             ChatStream::Proven {
                 stream,
                 run: live.into(),
+                protocol: PROTOCOL_VERSION,
                 capabilities: Capabilities::only(ipc::named::ResolveExistingChat::CAPABILITY),
             },
             source,
@@ -9578,9 +9624,8 @@ fn retirement_worker_start_failure_refuses_before_handshake_or_payload_admission
         panic!("thread factory failure must refuse the client");
     };
     assert!(error.message.contains("retirement worker startup failed"));
-    let mut byte = [0];
     assert_eq!(
-        server.read(&mut byte).unwrap(),
+        server.read_to_end(&mut Vec::new()).unwrap(),
         0,
         "no Connect/ChatStart or body ownership may precede retirement admission"
     );
@@ -10223,4 +10268,50 @@ fn a_local_chat_handshake_offers_the_identity_only_once_asked() {
         (today.with(Capability::DeviceIdentity), None)
     );
     assert_eq!(DeviceEndpoint::LOCAL.device_id(), Some(id));
+}
+
+/// A window newer than the daemon greets it once more on the same connection,
+/// in the daemon's protocol, and its codec keeps to that.
+#[test]
+fn a_chat_greets_an_older_daemon_again_in_its_own_protocol() {
+    let next = PROTOCOL_VERSION + 1;
+    let (mut stream, mut server) = UnixStream::pair().unwrap();
+    let daemon = thread::spawn(move || {
+        for version in [next, PROTOCOL_VERSION] {
+            let greeting: ClientEnvelope = ipc::read_frame(&mut server).unwrap().unwrap();
+            assert_eq!(greeting.version, version);
+            let proof = host_proof("older");
+            let message = if version == next {
+                ServerMessage::Error(ipc::ProtocolError::new(
+                    ipc::ProtocolErrorCode::UnsupportedVersion,
+                    "refused",
+                    false,
+                ))
+            } else {
+                ServerMessage::Response {
+                    response: ServerResponse::Connected {
+                        proof: proof.clone(),
+                        resumed: Vec::new(),
+                    },
+                }
+            };
+            ipc::write_frame(
+                &mut server,
+                &ServerEnvelope {
+                    version: PROTOCOL_VERSION,
+                    request_id: Some(greeting.request_id),
+                    proof,
+                    message,
+                },
+            )
+            .unwrap();
+        }
+    });
+    let mut codec = FrameCodec::new(ipc::MAX_FRAME_BYTES);
+    codec.speak(next);
+    let (run, _) = connect_handshake(&mut stream, &mut codec, None, CHAT_ATTACH_TIMEOUT)
+        .unwrap_or_else(|_| panic!("the older daemon takes the second greeting"));
+    assert_eq!(run.proof, host_proof("older"));
+    assert_eq!(codec.protocol(), PROTOCOL_VERSION);
+    daemon.join().unwrap();
 }

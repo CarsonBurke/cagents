@@ -79,10 +79,29 @@ fn reported_directory(printed: &[u8]) -> Option<PathBuf> {
 }
 
 /// The end of the transcript at `path`, and whether that lacks its start.
-fn recorded(path: &std::path::Path) -> std::io::Result<(bool, Vec<u8>)> {
+pub(super) fn recorded(path: &std::path::Path) -> std::io::Result<(bool, Vec<u8>)> {
+    last_recorded(path, READ)
+}
+
+/// The last `most` bytes of the transcript at `path`, and whether they lack
+/// its start.
+pub(super) fn last_recorded(path: &std::path::Path, most: u64) -> std::io::Result<(bool, Vec<u8>)> {
+    if let Some(staged) = super::transcript::staged_compaction_path(path) {
+        match end_of_file(&staged, most) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                tracing::warn!(%error, "could not read compacted terminal output");
+            }
+            Err(_) => {}
+            recorded => return recorded,
+        }
+    }
+    end_of_file(path, most)
+}
+
+fn end_of_file(path: &std::path::Path, most: u64) -> std::io::Result<(bool, Vec<u8>)> {
     let file = crate::secure_file::open_existing_private_file_readonly(path)?;
     let length = file.metadata()?.len();
-    let start = length.saturating_sub(READ);
+    let start = length.saturating_sub(most);
     let mut end = vec![0; (length - start) as usize];
     file.read_exact_at(&mut end, start)?;
     Ok((start > 0, end))

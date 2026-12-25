@@ -36,6 +36,30 @@ impl RetirementUnconfirmed {
     }
 }
 
+impl RecordReads {
+    /// Reads the snapshot a helper left when it ended, which holds whatever
+    /// changed since the read before.
+    fn after_the_end(&mut self, last: &Snapshot, again: &[String]) -> Unread {
+        let ended = std::mem::replace(&mut self.ended, true);
+        Unread {
+            items: last
+                .items
+                .iter()
+                .filter(|item| !ended || again.contains(&item.id))
+                .map(|item| item.as_ref().clone())
+                .collect(),
+            has_earlier: self.received == 0 && last.has_earlier,
+            newest: last.items.last().map(|item| item.id.clone()),
+            gone: again
+                .iter()
+                .filter(|id| !last.items.iter().any(|item| item.id == **id))
+                .cloned()
+                .collect(),
+            ..Unread::default()
+        }
+    }
+}
+
 impl From<String> for RetirementUnconfirmed {
     fn from(error: String) -> Self {
         Self {
@@ -330,7 +354,7 @@ impl RemoteActor {
         if self.0.stop.load(Ordering::Acquire) {
             return Err(UNAVAILABLE_INPUT.into());
         }
-        if self.0.recovering_inputs.load(Ordering::Acquire) {
+        if settle.is_zero() && self.0.recovering_inputs.load(Ordering::Acquire) {
             return Err(RECONNECTING_INPUT.into());
         }
         #[cfg(debug_assertions)]
@@ -345,23 +369,21 @@ impl RemoteActor {
         let payload = serde_json::to_value(payload).map_err(|error| error.to_string())?;
         let bytes = serde_json::to_vec(&payload).map_err(|error| error.to_string())?;
         let settle_deadline = Instant::now() + settle;
+        let mut woke_retiring = false;
         let identity;
         let response;
         loop {
+            self.await_input_recovery(settle_deadline)?;
             self.await_settled_input(settle_deadline)?;
+            if self.0.stop.load(Ordering::Acquire) {
+                return Err(UNAVAILABLE_INPUT.into());
+            }
+            if self.0.recovering_inputs.load(Ordering::Acquire) {
+                continue;
+            }
             let mut pending = self.0.pending.lock().unwrap_or_else(|p| p.into_inner());
             if pending.len() >= 65 {
                 return Err(CROWDED_INPUT.into());
-            }
-            if pending.len().saturating_add(
-                self.0
-                    .retiring_inputs
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .len(),
-            ) >= journal::MAX_INPUTS
-            {
-                return Err(RETIRING_INPUT.into());
             }
             let mut uncertain = self
                 .0
@@ -370,6 +392,40 @@ impl RemoteActor {
                 .unwrap_or_else(|p| p.into_inner());
             if uncertain.is_some() {
                 // Another caller was admitted first; wait for that input too.
+                continue;
+            }
+            let retiring_len = self
+                .0
+                .retiring_inputs
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .len();
+            if pending.len().saturating_add(retiring_len) >= journal::MAX_INPUTS {
+                if retiring_len == 0 {
+                    return Err(RETIRING_INPUT.into());
+                }
+                // Release `pending` before waiting so receipts can still be
+                // applied, while keeping `uncertain_input` held until the
+                // condvar wait begins so a concurrent flush notification
+                // cannot be missed.
+                drop(pending);
+                if self.0.stop.load(Ordering::Acquire) {
+                    return Err(UNAVAILABLE_INPUT.into());
+                }
+                let now = Instant::now();
+                if now >= settle_deadline || self.stopping_input_wait() {
+                    return Err(RETIRING_INPUT.into());
+                }
+                if !woke_retiring {
+                    woke_retiring = true;
+                    self.0.wake.notify();
+                }
+                let (uncertain, _) = self
+                    .0
+                    .input_settled
+                    .wait_timeout(uncertain, (settle_deadline - now).min(RETRANSMIT_DELAY))
+                    .unwrap_or_else(|p| p.into_inner());
+                drop(uncertain);
                 continue;
             }
             let retained: usize = pending
@@ -504,6 +560,69 @@ impl RemoteActor {
         }
         self.0.wake.notify();
     }
+    /// Whether this daemon is handing over or stopping, so a caller waiting
+    /// to admit an input should receive a clean refusal right away rather than
+    /// holding up shutdown or missing the handover window.
+    fn stopping_input_wait(&self) -> bool {
+        self.0.parting.load(Ordering::Acquire) || crate::daemon::termination_requested()
+    }
+
+    /// Wakes callers waiting to admit an input once recovery, retirement, or
+    /// shutdown changes. Takes `uncertain_input` so the update cannot race
+    /// between a waiter's check and its condvar wait.
+    pub(super) fn notify_input_settled(&self) {
+        let _guard = self
+            .0
+            .uncertain_input
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        self.0.input_settled.notify_all();
+    }
+
+    /// Ends waits to admit new inputs on this attachment, as when another
+    /// daemon takes this one's place. Callers already waiting hear that their
+    /// request was not sent before the connection closes.
+    pub(in crate::chat::runtime) fn stop_waiting_for_input(&self) {
+        self.0.parting.store(true, Ordering::Release);
+        self.notify_input_settled();
+    }
+
+    /// Waits for an adopted helper's unretired terminal receipts to drain
+    /// before admitting new inputs, rather than refusing callers that arrive
+    /// during the brief recovery window right after adoption.
+    fn await_input_recovery(&self, deadline: Instant) -> Result<(), String> {
+        if !self.0.recovering_inputs.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let mut uncertain = self
+            .0
+            .uncertain_input
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let mut woke = false;
+        while self.0.recovering_inputs.load(Ordering::Acquire) {
+            if self.0.stop.load(Ordering::Acquire) {
+                return Err(UNAVAILABLE_INPUT.into());
+            }
+            let now = Instant::now();
+            if now >= deadline || self.stopping_input_wait() {
+                return Err(RECONNECTING_INPUT.into());
+            }
+            if !woke {
+                woke = true;
+                self.0.wake.notify();
+            }
+            // Stopping does not always signal this condition; recheck it regularly.
+            uncertain = self
+                .0
+                .input_settled
+                .wait_timeout(uncertain, (deadline - now).min(RETRANSMIT_DELAY))
+                .unwrap_or_else(|p| p.into_inner())
+                .0;
+        }
+        Ok(())
+    }
+
     /// Inputs reach the helper one at a time, so a caller who arrives while
     /// an earlier input is unconfirmed waits for it to be settled rather
     /// than being refused for the other input's delay.
@@ -529,7 +648,7 @@ impl RemoteActor {
                 .into());
             }
             let now = Instant::now();
-            if now >= deadline {
+            if now >= deadline || self.stopping_input_wait() {
                 // A caller that does not wait retries on its own schedule.
                 if waited {
                     tracing::warn!(
@@ -791,10 +910,13 @@ impl RemoteActor {
         self.0.wake.notify();
     }
 
-    pub(super) fn reconcile_terminal_inputs(&self) -> Result<(), String> {
+    /// Returns `true` when a non-empty final page (`< INPUT_RETIRE_BATCH`)
+    /// was fetched, so clearing `recovering_inputs` is safe once
+    /// [`Self::flush_input_retirements`] empties `retiring_inputs`.
+    pub(super) fn reconcile_terminal_inputs(&self) -> Result<bool, String> {
         let state = self.state();
         if !state.has_retirable_inputs() && !self.0.recovering_inputs.load(Ordering::Acquire) {
-            return Ok(());
+            return Ok(false);
         }
         let retire_unknown = state.terminal_input_count.is_some();
         let method = if retire_unknown {
@@ -803,7 +925,7 @@ impl RemoteActor {
             "acknowledged_inputs"
         };
         let receipts: Vec<InputReceipt> = self.call(method, Value::Null)?;
-        if receipts.len() > 64
+        if receipts.len() > journal::INPUT_RETIRE_BATCH
             || receipts.iter().any(|receipt| match &receipt.state {
                 InputState::Accepted => true,
                 InputState::Acknowledged(_) => false,
@@ -826,34 +948,48 @@ impl RemoteActor {
                 retiring.push(receipt.identity.clone());
             }
         }
+        drop(retiring);
         if receipts.is_empty() {
-            self.0.recovering_inputs.store(false, Ordering::Release);
+            if self.0.recovering_inputs.swap(false, Ordering::AcqRel) {
+                self.notify_input_settled();
+            }
+            return Ok(false);
         }
-        Ok(())
+        Ok(receipts.len() < journal::INPUT_RETIRE_BATCH)
     }
 
-    pub(super) fn flush_input_retirements(&self) -> Result<(), String> {
+    /// Retires up to one batch of completed input receipts on the helper and
+    /// returns `true` when `retiring_inputs` is empty afterward.
+    pub(super) fn flush_input_retirements(&self) -> Result<bool, String> {
         let identities: Vec<_> = self
             .0
             .retiring_inputs
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .iter()
-            .take(64)
+            .take(journal::INPUT_RETIRE_BATCH)
             .cloned()
             .collect();
         if identities.is_empty() {
-            return Ok(());
+            return Ok(true);
         }
         // No pending/receipt guard is held over the socket. On a lost reply,
         // keep this bounded metadata and repeat only this idempotent ACK.
         self.call::<()>("retire_acknowledged_inputs", json!([identities]))?;
-        self.0
-            .retiring_inputs
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .retain(|identity| !identities.contains(identity));
-        Ok(())
+        let (shrunk, empty) = {
+            let mut retiring = self
+                .0
+                .retiring_inputs
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let before = retiring.len();
+            retiring.retain(|identity| !identities.contains(identity));
+            (retiring.len() < before, retiring.is_empty())
+        };
+        if shrunk {
+            self.notify_input_settled();
+        }
+        Ok(empty)
     }
 
     pub fn submit(
@@ -962,6 +1098,18 @@ impl RemoteActor {
         names: &[String],
     ) -> Result<Vec<String>, String> {
         self.call("taken", json!([names]))
+    }
+    /// See [`super::super::super::Handle::taken_and_pending`]. Falls back to
+    /// `already_taken` for older helpers that predate `"taken_or_pending"`.
+    pub(in crate::chat::runtime) fn taken_and_pending(
+        &self,
+        names: &[String],
+    ) -> Result<(Vec<String>, Vec<String>), String> {
+        match self.call("taken_or_pending", json!([names])) {
+            Ok(answer) => Ok(answer),
+            Err(error) if error == UNKNOWN_METHOD => Ok((self.already_taken(names)?, Vec::new())),
+            Err(error) => Err(error),
+        }
     }
     /// `input` under `names`, for a helper that takes nothing twice under
     /// one name.
@@ -1217,6 +1365,33 @@ impl RemoteActor {
         }
         snapshot
     }
+    /// The items changed since the last read this attachment received, whole,
+    /// and whether the conversation is working. The helper is told how many
+    /// that were, so nothing is missed by a new attachment, nor where the
+    /// answer to a read was lost.
+    pub(in crate::chat::runtime) fn unread(
+        &self,
+        again: &[String],
+    ) -> Result<(Unread, bool), String> {
+        let mut reads = self
+            .0
+            .record_reads
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let last = self
+            .0
+            .final_snapshot
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        if let Some(last) = last {
+            return Ok((reads.after_the_end(&last, again), false));
+        }
+        let (Reading(unread), busy): (Reading<Unread>, bool) =
+            self.call("unread", json!([reads.received, again]))?;
+        reads.received += 1;
+        Ok((unread, busy))
+    }
     /// Notes a snapshot the helper gave, and shows the prompts in it that
     /// cagents or another agent sent as what they are.
     pub(super) fn received(&self, snapshot: &mut Snapshot) {
@@ -1318,6 +1493,7 @@ impl RemoteActor {
         self.0.preserved.store(true, Ordering::Release);
         self.0.stop.store(true, Ordering::Release);
         self.0.wake.notify();
+        self.notify_input_settled();
         self.abandon_replies();
         Ok(())
     }
@@ -1421,13 +1597,29 @@ impl RemoteActor {
     ) -> Result<bool, String> {
         self.try_close_if_idle_with(json!([generation, detached == DetachedWork::Spare]))
     }
+    /// What the helper says restricts the agents its conversation starts, or
+    /// what was found of it when this daemon attached to one that predates the
+    /// answer.
+    pub(in crate::chat::runtime) fn delegation_restrictions(&self) -> Vec<Restriction> {
+        // Asked for, as the mode they go with is: the published state may
+        // still be of the process that ran in the mode before.
+        let published = self.state();
+        let restrictions = match self.read_state(published.waiting_state_cursor()) {
+            Ok(Some(state)) => state.delegation_restrictions,
+            Ok(None) | Err(_) => published.delegation_restrictions.clone(),
+        };
+        restrictions.unwrap_or_else(|| self.0.untold_restrictions.clone())
+    }
     pub(in crate::chat::runtime) fn supports_provider_retirement(&self) -> bool {
-        self.0.identity.record.build.as_ref().is_some_and(|build| {
+        let retires = self.0.identity.record.build.as_ref().is_some_and(|build| {
             build
                 .capabilities
                 .iter()
                 .any(|capability| capability == PROVIDER_RETIREMENT)
-        })
+        });
+        retires
+            && (self.0.source.launch.provider != crate::agent::Provider::Antigravity
+                || self.state().preserves_tool_rules)
     }
 
     pub(in crate::chat::runtime) fn try_retire_idle_provider(

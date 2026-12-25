@@ -154,10 +154,11 @@ impl Install {
             Some(tree) => {
                 self.owns(tree)?;
                 tree.complete()?;
-                self.point(NEXT, tree)
+                self.point(NEXT, tree)?;
             }
-            None => self.remove(NEXT),
+            None => self.remove(NEXT)?,
         }
+        self.sync()
     }
 
     /// The version in the folder `name`, whatever it is linked as. One whose
@@ -230,8 +231,13 @@ impl Install {
 
     /// Waits a moment for whoever else changes this installation.
     pub fn lock(&self) -> Result<Lock> {
+        self.lock_within(LOCK_PATIENCE)
+    }
+
+    /// [`Install::lock`] for a change that can't be put off as easily.
+    pub fn lock_within(&self, patience: Duration) -> Result<Lock> {
         let path = self.prefix.join(LOCK);
-        let deadline = Instant::now() + LOCK_PATIENCE;
+        let deadline = Instant::now() + patience;
         loop {
             let file = OpenOptions::new()
                 .read(true)
@@ -320,9 +326,13 @@ impl Install {
     /// Points `link` at `tree` in one step.
     pub(crate) fn point(&self, link: &str, tree: &Tree) -> Result<()> {
         let path = self.prefix.join(link);
-        let new = self.temporary(link)?;
+        let new = temporary_in(&self.prefix, link)?;
         symlink(tree.target(), &new).at(&new)?;
-        self.rename(&new, &path)
+        let pointed = self.rename(&new, &path);
+        if pointed.is_err() {
+            let _ = fs::remove_file(&new);
+        }
+        pointed
     }
 
     pub(crate) fn rename(&self, from: &Path, to: &Path) -> Result<()> {
@@ -352,7 +362,8 @@ impl Install {
     /// Replaces a small file in one step, for good once this returns.
     pub(crate) fn replace(&self, name: &str, bytes: &[u8], mode: u32) -> Result<()> {
         let path = self.prefix.join(name);
-        let new = self.temporary(name)?;
+        let parent = path.parent().unwrap_or(&self.prefix);
+        let new = temporary_in(parent, name)?;
         let write = || -> io::Result<()> {
             let mut file = OpenOptions::new()
                 .write(true)
@@ -366,7 +377,7 @@ impl Install {
         let written = write()
             .at(&path)
             .and_then(|()| self.rename(&new, &path))
-            .and_then(|()| self.sync());
+            .and_then(|()| self.sync_at(parent));
         if written.is_err() {
             // On a full disk every byte helps.
             let _ = fs::remove_file(&new);
@@ -374,22 +385,16 @@ impl Install {
         written
     }
 
-    /// Where the next `name` is made, under the lock, cleared of what an
-    /// earlier attempt left.
-    fn temporary(&self, name: &str) -> Result<PathBuf> {
-        let file = name.rsplit('/').next().unwrap_or(name);
-        let new = self.prefix.join(format!(".{file}.new"));
-        match fs::remove_file(&new) {
-            Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error).at(&new),
-            _ => Ok(new),
-        }
+    /// Makes the renames in `folder` survive a power cut.
+    pub(crate) fn sync_at(&self, folder: &Path) -> Result<()> {
+        #[cfg(test)]
+        crate::cut::here().at(folder)?;
+        sync_folder(folder)
     }
 
     /// Makes the renames so far survive a power cut.
     pub(crate) fn sync(&self) -> Result<()> {
-        #[cfg(test)]
-        crate::cut::here().at(&self.prefix)?;
-        sync_folder(&self.prefix)
+        self.sync_at(&self.prefix)
     }
 }
 
@@ -441,6 +446,19 @@ impl Tree {
     /// The protocol its service speaks; versions without a list don't say.
     pub fn protocol(&self) -> Option<u32> {
         self.list.as_ref().map(|list| list.protocol)
+    }
+
+    /// The protocols its service answers; versions without a list don't say.
+    pub fn protocols(&self) -> Option<std::ops::RangeInclusive<u32>> {
+        self.list
+            .as_ref()
+            .map(|list| list.oldest_protocol.unwrap_or(list.protocol)..=list.protocol)
+    }
+
+    /// Whether its service answers a program that speaks `protocol`; not
+    /// known of a version without a list.
+    pub fn serves(&self, protocol: u32) -> Option<bool> {
+        self.protocols().map(|served| served.contains(&protocol))
     }
 
     pub fn list(&self) -> Option<&FileList> {
@@ -495,6 +513,17 @@ fn check_file(path: &Path, matches: impl Fn(&fs::Metadata) -> bool) -> Result<()
         Ok(())
     } else {
         Err(invalid(format!("{} is damaged", path.display())))
+    }
+}
+
+/// Where the next `name` is made inside `folder`, under the lock, cleared of
+/// what an earlier attempt left.
+fn temporary_in(folder: &Path, name: &str) -> Result<PathBuf> {
+    let file = name.rsplit('/').next().unwrap_or(name);
+    let new = folder.join(format!(".{file}.new"));
+    match fs::remove_file(&new) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error).at(&new),
+        _ => Ok(new),
     }
 }
 
@@ -603,6 +632,10 @@ pub(crate) mod tests {
         assert_eq!(install.prefix(), fixture.install.prefix());
         assert_eq!(tree.version(), "0.2.21");
         assert_eq!(tree.protocol(), Some(332));
+        assert_eq!(
+            [330, 331, 332, 333].map(|protocol| tree.serves(protocol)),
+            [Some(false), Some(true), Some(true), Some(false)]
+        );
         assert_ne!(tree.name(), tree.version());
         // Through the link a person's shell uses, too.
         let through = fixture.install.prefix().join("current/bin/cagents");
@@ -623,6 +656,7 @@ pub(crate) mod tests {
         let tree = fixture.install.tree("0.2.19").unwrap();
         assert_eq!(tree.version(), "0.2.19");
         assert_eq!(tree.protocol(), None);
+        assert_eq!(tree.serves(331), None);
         tree.complete().unwrap();
         fixture.install.select(&fixture.lock(), &tree).unwrap();
         assert_eq!(fixture.install.current().unwrap().name(), "0.2.19");
@@ -774,5 +808,31 @@ pub(crate) mod tests {
         assert!(install.add(&lock, added.root(), "../out").is_err());
         added.complete().unwrap();
         trees[0].complete().unwrap();
+    }
+
+    #[test]
+    fn setting_and_clearing_next_syncs_the_prefix_directory() {
+        let (fixture, trees) = Fixture::new(&["0.2.20", "0.2.21"]);
+        let (install, lock) = (&fixture.install, fixture.lock());
+        // Step 0 is the symlink rename; step 1 is the prefix directory sync.
+        crate::cut::after(1);
+        let err = install.set_next(&lock, Some(&trees[1])).unwrap_err();
+        assert!(crate::cut::never());
+        assert!(
+            matches!(&err, Error::Io { path, .. } if Path::new(path) == install.prefix()),
+            "{err:?}"
+        );
+        install.set_next(&lock, Some(&trees[1])).unwrap();
+
+        // Step 0 is the unlink; step 1 is the prefix directory sync.
+        crate::cut::after(1);
+        let err = install.set_next(&lock, None).unwrap_err();
+        assert!(crate::cut::never());
+        assert!(
+            matches!(&err, Error::Io { path, .. } if Path::new(path) == install.prefix()),
+            "{err:?}"
+        );
+        install.set_next(&lock, None).unwrap();
+        assert!(install.next().unwrap().is_none());
     }
 }

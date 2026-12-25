@@ -163,10 +163,14 @@ impl ReportedLimits {
                 continue;
             };
             let known = readings.get(&key);
-            // A reading that failed says nothing of what is left.
+            // A reading that failed says nothing of what is left. One of an
+            // account that draws on no plan says that a plan's limit reached
+            // before it doesn't hold the work back any more.
             let read = known
                 .map(R::snapshot)
-                .filter(|snapshot| snapshot.status != UsageStatus::Unavailable)
+                .filter(|snapshot| {
+                    snapshot.status != UsageStatus::Unavailable || snapshot.plan_unused()
+                })
                 .map(|snapshot| snapshot.observed_at);
             reports.retain(|report| match read {
                 Some(read) => read < report.at,
@@ -331,7 +335,7 @@ impl Report {
             // Each pool of models has allowances of its own.
             let Some(group) = model
                 .and_then(AntigravityPool::for_model)
-                .and_then(|pool| pool.group(snapshot))
+                .and_then(|pool| pool.group(&snapshot.windows))
                 .map(str::to_owned)
             else {
                 return false;
@@ -623,6 +627,30 @@ mod tests {
         assert!(!told(UsageStatus::Ok, NOW));
         assert!(!told(UsageStatus::NeedsLogin, NOW));
         assert!(told(UsageStatus::Unavailable, NOW));
+    }
+
+    /// A key added because the plan ran out works at once.
+    #[test]
+    fn a_plans_limit_ends_once_the_account_is_off_the_plan() {
+        let told = |provider, summary, snapshot| {
+            told(provider, snapshot, &[(summary, NOW - 5_000)]).is_some()
+        };
+        for at in [NOW, NOW - 10_000] {
+            // Refused since, the key itself may be out.
+            let refused = at < NOW - 5_000;
+            let mut key = read(UsageStatus::Limited, at, Vec::new());
+            key.charge_to_setting("ANTHROPIC_API_KEY");
+            assert_eq!(
+                told(Provider::Claude, "Claude weekly limit reached", key),
+                refused
+            );
+            let mut key = read(UsageStatus::Unavailable, at, Vec::new());
+            key.off_plan = true;
+            assert_eq!(
+                told(Provider::Codex, "Codex weekly limit reached", key),
+                refused
+            );
+        }
     }
 
     /// Where every reading since fails, a limit ends when it was to reset, or

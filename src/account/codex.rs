@@ -123,6 +123,9 @@ pub fn parse_rate_limits(result: &Value, observed_at: u64) -> UsageSnapshot {
         rate_limit_tier: None,
         detail,
         resets_unread: None,
+        key_setting: None,
+        off_plan: false,
+        shell_key: None,
     }
 }
 

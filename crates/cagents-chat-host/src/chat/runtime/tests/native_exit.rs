@@ -3,12 +3,15 @@
 use super::{Echo, LocalHandle, Snapshot, preflight};
 use crate::{
     agent::Provider,
+    agent_execution::{ProviderEvent, ProviderExit, State, Update as RunUpdate},
     chat::{
+        Event,
         failure::{self, Failure, FailureKind},
         native_holder::fixture_recovery,
         protocol::{Adapter, ExecutionContext, ProcessSpec, TransportSpec},
-        runtime::{NativeOwnership, native_exit_report, with_printed_errors},
+        runtime::{NativeOwnership, Update, native_exit_report, with_printed_errors},
     },
+    model::RunId,
 };
 use std::{path::Path, sync::Arc, time::Instant};
 
@@ -41,7 +44,13 @@ if sys.argv[2] == "killed":
 os._exit(3)
 "#;
 
-fn ended(directory: &Path, program: &str, arguments: impl Fn(&Path) -> Vec<String>) -> Snapshot {
+/// What the chat shows once its server ended during a run, and how that run
+/// ended, with its diagnostic.
+fn ended(
+    directory: &Path,
+    program: &str,
+    arguments: impl Fn(&Path) -> Vec<String>,
+) -> (Snapshot, Vec<(State, Option<String>)>) {
     let mut source = fixture_recovery().source;
     let boot = crate::daemon::read_boot_id().unwrap();
     let listener = source.owned_codex_listener.as_mut().unwrap();
@@ -68,11 +77,31 @@ fn ended(directory: &Path, program: &str, arguments: impl Fn(&Path) -> Vec<Strin
     };
     let mut adapter: Box<dyn Adapter> = Box::new(Echo);
     let mut initial = adapter.initialize().unwrap();
+    initial.events.push(Event::Execution {
+        run: RunId::new(),
+        event: ProviderEvent::Started { key: "turn".into() },
+    });
     let store = preflight(&spec, &mut initial).unwrap();
     let ownership = NativeOwnership::New(Box::new(source), Default::default(), None);
-    let handle =
-        LocalHandle::start_inner(spec, adapter, initial, store, None, Some(ownership), |_| {})
-            .unwrap();
+    let (send, receive) = crossbeam_channel::unbounded();
+    let handle = LocalHandle::start_inner(
+        spec,
+        adapter,
+        initial,
+        store,
+        None,
+        Some(ownership),
+        move |update| {
+            if let Update::Execution {
+                update: RunUpdate::Finished { state, result },
+                ..
+            } = update
+            {
+                let _ = send.send((state, result.diagnostic));
+            }
+        },
+    )
+    .unwrap();
     let deadline = Instant::now() + crate::test_timing::EVENTUALLY;
     while !handle.is_completed() {
         assert!(Instant::now() < deadline, "the server's end went unnoticed");
@@ -81,7 +110,7 @@ fn ended(directory: &Path, program: &str, arguments: impl Fn(&Path) -> Vec<Strin
     let snapshot = handle.snapshot(None).unwrap();
     context.installed();
     handle.close().unwrap();
-    snapshot
+    (snapshot, receive.try_iter().collect())
 }
 
 #[test]
@@ -119,7 +148,16 @@ fn a_chat_says_how_its_server_ended_and_what_it_printed_last() {
         }
     };
 
-    let snapshot = ended(directory.path(), "/usr/bin/python3", serve("exited"));
+    // Its run ended with it, as one of any other provider that crashes.
+    let failed = |runs: &[(State, Option<String>)], exit: ProviderExit| {
+        let [(State::Failed, Some(diagnostic))] = runs else {
+            panic!("expected one failed run, got {runs:?}");
+        };
+        assert_eq!(ProviderExit::said_in(diagnostic), Some(exit));
+    };
+
+    let (snapshot, runs) = ended(directory.path(), "/usr/bin/python3", serve("exited"));
+    failed(&runs, ProviderExit::Status(3));
     let (summary, error) = said(&snapshot);
     assert_eq!(
         summary,
@@ -132,23 +170,22 @@ fn a_chat_says_how_its_server_ended_and_what_it_printed_last() {
     );
     assert_eq!(snapshot.items.len(), 1, "what it said before is kept");
 
-    let (summary, _) = said(&ended(
-        directory.path(),
-        "/usr/bin/python3",
-        serve("killed"),
-    ));
+    let (snapshot, runs) = ended(directory.path(), "/usr/bin/python3", serve("killed"));
+    failed(&runs, ProviderExit::Signal(libc::SIGKILL));
+    let (summary, _) = said(&snapshot);
     assert_eq!(summary, "Codex was force-stopped");
 
-    let snapshot = ended(directory.path(), "/usr/bin/python3", serve("unheard"));
+    let (snapshot, _) = ended(directory.path(), "/usr/bin/python3", serve("unheard"));
     said(&snapshot);
     assert_eq!(snapshot.items.len(), 1, "what it said last is lost");
 
     // One that never got as far as listening.
-    let (summary, error) = said(&ended(directory.path(), "/bin/sh", |_| {
+    let (snapshot, _) = ended(directory.path(), "/bin/sh", |_| {
         ["-c", "echo 'error: unknown option' >&2; exit 2"]
             .map(str::to_owned)
             .to_vec()
-    }));
+    });
+    let (summary, error) = said(&snapshot);
     assert_eq!(
         summary,
         "Codex quit unexpectedly with code 2: error: unknown option"

@@ -408,12 +408,15 @@ impl Handle {
             .as_ref()
             .map_or(path, |worktree| worktree.path.as_path());
         let ensure_unnamed = || {
-            // On its own connection, so that reading it holds nobody up.
-            let connection = agent_execution::registry(host)?
+            // On its own readonly snapshot, so that reading it holds nobody up.
+            let model_path = agent_execution::registry(host)?
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
-                .execution_connection()?;
-            if connection.names_directory(&[path, recorded])? {
+                .path()
+                .to_owned();
+            if crate::host::model::ReadonlyRegistry::read_snapshot(&model_path, |snapshot| {
+                snapshot.names_directory(&[path, recorded])
+            })? {
                 return Err("a pane, an agent or an automation opens in it".to_owned());
             }
             Ok(())
@@ -473,8 +476,14 @@ impl Handle {
                     ensure_unnamed()?;
                     Ok(found)
                 },
-                begins: &|| {
+                verified: &|| {
                     ensure_held()?;
+                    if cancellation.is_cancelled() {
+                        return Err("the daemon is about to stop".into());
+                    }
+                    Ok(())
+                },
+                before_decide: &|| {
                     if cancellation.is_cancelled() {
                         return Err("the daemon is about to stop".into());
                     }

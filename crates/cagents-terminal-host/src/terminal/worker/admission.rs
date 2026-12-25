@@ -2,6 +2,8 @@
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Instant;
 
+use super::typed::Typed;
+
 #[derive(Debug)]
 pub(super) struct Budget {
     capacity: usize,
@@ -14,6 +16,8 @@ pub(super) struct Permit {
     budget: Arc<Budget>,
     weight: usize,
     storage: Option<Arc<StoragePermit>>,
+    /// The numbered input it admits.
+    typed: Option<Arc<Typed>>,
 }
 
 impl Budget {
@@ -39,6 +43,7 @@ impl Budget {
             budget: self.clone(),
             weight,
             storage: None,
+            typed: None,
         }))
     }
     pub(super) fn acquire_until(self: &Arc<Self>, deadline: Instant) -> Option<Arc<Permit>> {
@@ -53,6 +58,7 @@ impl Budget {
                     budget: Arc::clone(self),
                     weight: 1,
                     storage: None,
+                    typed: None,
                 }));
             }
             let remaining = deadline.checked_duration_since(Instant::now())?;
@@ -125,6 +131,22 @@ impl Permit {
         Arc::get_mut(permit)
             .expect("new admission permit is unshared")
             .storage = Some(storage);
+    }
+    pub(super) fn attach_typed(permit: &mut Arc<Self>, typed: Arc<Typed>) {
+        Arc::get_mut(permit)
+            .expect("new admission permit is unshared")
+            .typed = Some(typed);
+    }
+    pub(super) fn typed(&self) -> Option<&Arc<Typed>> {
+        self.typed.as_ref()
+    }
+    /// The same storage for input that can be numbered.
+    pub(super) fn numbered(&self, typed: Option<Arc<Typed>>) -> Arc<Self> {
+        let mut permit = Budget::new(1).try_acquire().unwrap();
+        let numbered = Arc::get_mut(&mut permit).expect("new admission permit is unshared");
+        numbered.storage = self.storage.clone();
+        numbered.typed = typed;
+        permit
     }
     pub(super) fn has_storage(&self) -> bool {
         self.storage.is_some()

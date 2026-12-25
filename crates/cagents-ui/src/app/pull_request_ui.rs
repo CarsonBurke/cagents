@@ -614,9 +614,12 @@ impl Cagents {
             } => {
                 // It is what the user asked for last.
                 self.pull_request_inspector.unread_review = None;
-                match self.reviewable_project(&repository) {
-                    Some(project) => self.review_pull_request(project, number, changes),
-                    None => self.open_clicked_link(url),
+                if self.clicked_link_gesture().is_none()
+                    && let Some(project) = self.reviewable_project(&repository)
+                {
+                    self.review_pull_request(project, number, changes)
+                } else {
+                    self.open_clicked_link(url)
                 }
             }
         }
@@ -624,7 +627,7 @@ impl Cagents {
 
     /// The open project whose review pane opens `repository`'s pull requests,
     /// open or not, when the settings send them there and gh can read them.
-    fn reviewable_project(&self, repository: &GitHubRepoKey) -> Option<ProjectId> {
+    pub(super) fn reviewable_project(&self, repository: &GitHubRepoKey) -> Option<ProjectId> {
         if self.settings.pull_request_open_target != PullRequestOpenTarget::Review {
             return None;
         }
@@ -634,8 +637,10 @@ impl Cagents {
             .iter()
             .map(|project| project.id)
             .find(|project| {
-                load.read_repository(*project)
-                    .is_some_and(|own| own.same_repository(repository))
+                !self.project_elsewhere(*project)
+                    && load
+                        .read_repository(*project)
+                        .is_some_and(|own| own.same_repository(repository))
                     && !load.github_availability.get(project).is_some_and(|github| {
                         // A host gh isn't signed in to counts as not
                         // associated, whatever the remotes name. One gh
@@ -2067,8 +2072,9 @@ pub(super) mod tests {
             path: fix.canonical_path.clone(),
         };
         drop(app.handle_pull_request_ui(open()));
-        app.sidebar_model.source_control =
-            Some(SourceControlModel::failed(fix.clone(), "No such device"));
+        let mut unread = SourceControlModel::loading(fix.clone());
+        unread.read_failed("No such device");
+        app.sidebar_model.source_control = Some(unread);
         let failed = app.review_read_changes(&fix);
         assert_eq!(opened_change(failed, chat), None);
         assert_eq!(app.pull_request_inspector.unread_review, None);

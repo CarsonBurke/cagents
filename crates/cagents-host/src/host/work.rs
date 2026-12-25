@@ -305,6 +305,10 @@ struct Tracked {
     /// When a scan that re-read every worktree last finished. Most scans
     /// read only what an event moved, so a recent one is not a fresh board.
     last_full_scan: Option<Instant>,
+    /// The latest scan sequence invalidated by a fetch: a full scan whose
+    /// sequence is at most this started before the fetch and must not mark
+    /// `last_full_scan` fresh.
+    fetched_at_scan: u64,
     /// Whether the watcher has reported on this project yet.
     registered: bool,
     /// Whether the watcher covers everything this project asked it to.
@@ -372,6 +376,7 @@ impl Tracked {
             urgent: false,
             last_scan: None,
             last_full_scan: None,
+            fetched_at_scan: 0,
             registered: false,
             covered: false,
             unwatched: None,
@@ -1048,6 +1053,67 @@ struct Inner {
 
 pub(super) const FILE_NAME: &str = "work.sqlite3";
 
+/// Opens the copy at `path` and reads what a start does.
+pub(super) fn try_out(path: &Path) -> Result<(), String> {
+    let mut store = store::Store::open(path)?;
+    store.pins()?;
+    store.session_activity()?;
+    store.tickets()?;
+    Ok(())
+}
+
+/// Writes to the copy at `path` as the board does.
+pub(super) fn try_writing(path: &Path) -> Result<(), String> {
+    let mut store = store::Store::open(path)?;
+    let repositories = ["/try-out/1", "/try-out/2"].map(PathBuf::from);
+    let [first, second] = &repositories;
+    let pins = [
+        (first, "branch:1"),
+        (first, "branch:2"),
+        (second, "branch:1"),
+    ];
+    let tickets = ["try-out:1", "try-out:2"];
+    for (at, column) in [(1, Column::InReview), (2, Column::Stale)] {
+        for (repository, item) in pins {
+            store.set_pin(repository, item, Some(column))?;
+        }
+        let ticket = store::Ticket {
+            identifier: "TRY-1".into(),
+            title: format!("Try-out {at}"),
+            url: "https://linear.app".into(),
+        };
+        for reference in tickets {
+            store.save_ticket(reference, &ticket)?;
+        }
+        for repository in &repositories {
+            // Only its age ever deletes this one.
+            store.save_forge_snapshot(repository, at, "{}")?;
+        }
+        store.record_session_activity(&repositories.clone().map(|path| (path, at)), 0)?;
+        let (pinned, named, active) = (store.pins()?, store.tickets()?, store.session_activity()?);
+        if pins
+            .iter()
+            .any(|&(path, item)| pinned.get(&(path.clone(), item.to_owned())) != Some(&column))
+            || tickets
+                .iter()
+                .any(|&reference| named.get(reference) != Some(&ticket))
+            || repositories
+                .iter()
+                .any(|path| active.get(path) != Some(&at))
+        {
+            return Err("a change isn't kept".into());
+        }
+    }
+    for (repository, item) in pins {
+        store.set_pin(repository, item, None)?;
+    }
+    for reference in tickets {
+        store.forget_ticket(reference)?;
+    }
+    // Everything older than what was recorded above.
+    store.record_session_activity(&[], 3)
+}
+
 #[derive(Clone)]
 pub(in crate::host) struct Handle(Arc<Inner>);
 
@@ -1270,11 +1336,37 @@ fn pause_ends(until: u64) -> Instant {
     Instant::now() + Duration::from_secs(until.saturating_sub(crate::github::polling::now()))
 }
 
-fn open_projects(host: &SharedHost) -> Result<Vec<ModelProject>, String> {
+/// The open projects as they were saved, whatever is on disk now.
+fn saved_projects(host: &SharedHost) -> Result<Vec<ModelProject>, String> {
     agent_execution::registry(host)?
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .projects()
+}
+
+/// The common Git directory of the project kept under `key`, never of a
+/// repository around it.
+fn git_directory(key: &Path) -> Result<PathBuf, String> {
+    crate::project_location::recorded_repository(key)
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| format!("{} has no Git repository", key.display()))
+}
+
+/// The open projects as they are on disk: one whose folder no longer has a
+/// `.git` of its own is a plain folder. Not for use under a lock.
+fn open_projects(host: &SharedHost) -> Result<Vec<ModelProject>, String> {
+    let mut projects = saved_projects(host)?;
+    for project in &mut projects {
+        if project.kind == ProjectKind::Git
+            && matches!(
+                crate::project_location::recorded_repository(&project.repository),
+                Ok(None)
+            )
+        {
+            project.kind = ProjectKind::Folder;
+        }
+    }
+    Ok(projects)
 }
 
 /// Live sessions with their directories canonicalized, so a session started
@@ -1384,15 +1476,11 @@ impl Handle {
 
     /// Associations from the last successful local and forge reads. Candidate
     /// paging does not start or wait for a Work scan.
-    pub(super) fn candidate_pull_request_worktrees(
-        &self,
-        project: Option<&Path>,
-    ) -> Vec<(PathBuf, PathBuf, String)> {
+    pub(super) fn candidate_pull_request_worktrees(&self) -> Vec<(PathBuf, PathBuf, String)> {
         let projects: Vec<_> = self
             .shared()
             .projects
             .iter()
-            .filter(|(repository, _)| project.is_none_or(|key| *repository == key))
             .filter_map(|(repository, tracked)| {
                 Some((
                     repository.clone(),
@@ -1445,6 +1533,8 @@ impl Handle {
 
     /// Snapshot of open projects, which have completed both local and forge
     /// reads, and merged non-primary unlocked worktrees ready for inspection.
+    /// One whose last scan failed counts as unread: worktrees that are out of
+    /// reach with it are not gone.
     fn merged_worktree_scan(&self) -> MergedWorktreeScan {
         let shared = self.shared();
         let projects_loaded = shared.projects_loaded;
@@ -1452,6 +1542,7 @@ impl Handle {
         let scanned: Vec<_> = shared
             .projects
             .iter()
+            .filter(|(_, tracked)| tracked.scan_error.is_none())
             .filter_map(|(repository, tracked)| {
                 Some((
                     repository.clone(),
@@ -1576,7 +1667,21 @@ impl Handle {
         self.shared().refresh_tickets = true;
     }
 
+    #[cfg(test)]
     pub(super) fn process(&self, host: &SharedHost, request: Request) -> Result<Response, String> {
+        self.process_for(
+            host,
+            super::worktree_removal::RemovalCaller::Unknown,
+            request,
+        )
+    }
+
+    pub(super) fn process_for(
+        &self,
+        host: &SharedHost,
+        caller: super::worktree_removal::RemovalCaller,
+        request: Request,
+    ) -> Result<Response, String> {
         match request {
             Request::Board { scope, fresh } => self.board(host, &scope, fresh).map(Response::Board),
             Request::Pin {
@@ -1600,7 +1705,7 @@ impl Handle {
                 .removal_plan(host, &scope, &item, fetch)
                 .map(|plan| Response::RemovalPlan(Box::new(plan))),
             Request::Remove(removal) => self
-                .remove(host, &removal)
+                .remove_for(host, &removal, caller)
                 .map(|removed| Response::Removed(Box::new(removed))),
             Request::Snapshots { scope } => self.snapshots(host, &scope).map(Response::Snapshots),
         }
@@ -2213,11 +2318,12 @@ impl Handle {
         while let Some(job) = self.0.jobs.next() {
             let started = Instant::now();
             let result = super::service::attempt("Work board scan", || {
-                crate::worktree_cleanup::recover(&job.repository);
+                // These change files, so never in another repository that the
+                // project's `.git` names now.
+                let common = git_directory(&job.repository)?;
+                crate::worktree_cleanup::recover(&common);
                 #[cfg(target_os = "linux")]
-                self.0
-                    .dead_locks
-                    .clear(&job.repository, job.previous.is_none());
+                self.0.dead_locks.clear(&common, job.previous.is_none());
                 scan::scan(scan::Input {
                     id: job.id,
                     repository: &job.repository,
@@ -2260,7 +2366,9 @@ impl Handle {
             Ok(local) => {
                 let changed =
                     conversations::checkout_facts_changed(tracked.local.as_deref(), &local);
-                tracked.scan_error = None;
+                // Conversations may have been told the project has no
+                // repository while it could not be read.
+                let recovered = tracked.scan_error.take().is_some();
                 // Each scan tries again, and mostly fails the same way.
                 if let Some(error) = &local.plan_error
                     && tracked
@@ -2274,10 +2382,10 @@ impl Handle {
                 if job.change.directories {
                     tracked.directories_scan = job.sequence;
                 }
-                if job.full {
+                if job.full && job.sequence > tracked.fetched_at_scan {
                     tracked.last_full_scan = tracked.last_scan;
                 }
-                changed
+                changed || recovered
             }
             Err(error) => {
                 tracing::debug!(%error, project = %tracked.name, "Work board scan failed");
@@ -2732,16 +2840,21 @@ impl Scanner {
         self.next(handle)
     }
 
-    /// Tracks the open Git projects, forgetting closed ones.
+    /// Tracks the open Git projects, forgetting closed ones. One whose `.git`
+    /// is gone stays: its disk may only be unmounted, and nothing would track
+    /// it again once it is back. Until then its scans fail and are retried.
     fn refresh_projects(&self, handle: &Handle, host: &SharedHost) -> bool {
-        let (projects, mut shared) =
-            match handle.trackable_projects(true, || handle.resolve(host, &Scope::All)) {
-                Ok(tracked) => tracked,
-                Err(error) => {
-                    tracing::debug!(%error, "the Work board could not read the open projects");
-                    return false;
-                }
-            };
+        let (projects, mut shared) = match handle.trackable_projects(true, || {
+            let mut projects = saved_projects(host)?;
+            projects.retain(|project| project.kind == ProjectKind::Git);
+            Ok(projects)
+        }) {
+            Ok(tracked) => tracked,
+            Err(error) => {
+                tracing::debug!(%error, "the Work board could not read the open projects");
+                return false;
+            }
+        };
         shared.projects_loaded = true;
         let mut active: BTreeSet<_> = projects
             .into_iter()

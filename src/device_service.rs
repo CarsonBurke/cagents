@@ -403,7 +403,7 @@ fn with_update(state: &str, terminal: &str) -> String {
 
 fn update_command(upgrades: bool, terminal: &str) -> String {
     if upgrades {
-        format!("Run `cagents daemon upgrade` {terminal} to update it.")
+        format!("Run `cagents update` {terminal} to update it.")
     } else {
         // It starts the service that belongs to the command.
         format!(
@@ -546,6 +546,20 @@ pub struct Navigation {
     pub worktrees: Vec<NavigationWorktree>,
 }
 impl Navigation {
+    /// Whether this answers for the project kept under `folder` with the
+    /// repository in that folder's own `.git`.
+    pub fn is_of_checkout(&self, folder: &std::path::Path) -> bool {
+        crate::project_location::main_checkout_of(&self.repository) == Some(folder)
+    }
+
+    /// Whether this answers for a plain folder.
+    pub fn is_folder(&self) -> bool {
+        matches!(self.worktrees.as_slice(), [only] if *only == NavigationWorktree {
+            path: self.repository.clone(),
+            ..Default::default()
+        })
+    }
+
     /// A primary checkout that differs from the location implied by the key.
     /// The first row can stand for unresolved metadata, or a bare repository.
     pub fn separate_primary_checkout(&self) -> Option<&std::path::Path> {
@@ -953,7 +967,17 @@ fn navigation(directory: PathBuf, kind: crate::model::ProjectKind) -> Result<Nav
     use crate::process::{CancellationToken, ProcessExecutor, SystemProcessExecutor};
     use crate::repository::RepositoryService;
     let directory = std::fs::canonicalize(directory).map_err(|error| error.to_string())?;
-    if kind == crate::model::ProjectKind::Folder {
+    // A folder that has become a repository's main checkout is read as one.
+    // The answer names the `.git` inside it, which tells the client so.
+    // A client also asks this way for a Git project whose `.git` may be gone,
+    // which a key that is itself a Git directory never is.
+    if kind == crate::model::ProjectKind::Folder
+        && !crate::project_location::is_main_checkout(&directory)
+        && !matches!(
+            crate::project_location::recorded_repository(&directory),
+            Ok(Some(repository)) if repository == directory
+        )
+    {
         if !directory.is_dir() {
             return Err("Project directory is unavailable".into());
         }
@@ -1199,7 +1223,7 @@ fn git(root: PathBuf, operation: GitOperation) -> Result<Reply, String> {
             let actual = service
                 .common_dir(&root, &CancellationToken::new())
                 .map_err(|error| error.to_string())?;
-            if actual != repository {
+            if actual != crate::project_location::common_directory(&repository) {
                 return Err("The checkout no longer belongs to the selected repository.".into());
             }
             created = Some(
@@ -1217,7 +1241,7 @@ fn git(root: PathBuf, operation: GitOperation) -> Result<Reply, String> {
             let actual = service
                 .common_dir(&root, &CancellationToken::new())
                 .map_err(|error| error.to_string())?;
-            if actual != repository {
+            if actual != crate::project_location::common_directory(&repository) {
                 return Err("The checkout no longer belongs to the selected repository.".into());
             }
             let command =
@@ -2860,6 +2884,28 @@ pub fn request_worktree_deletion(
         .map_err(WorktreeDeletionError::after_asking)
 }
 
+/// The open candidates on the computer this window shows, newest first.
+#[cfg(feature = "ui")]
+pub fn request_open_candidates() -> Result<Vec<crate::candidates::Candidate>, String> {
+    editor_client()?
+        .open_candidates()
+        .map_err(reader_message)?
+        .ok_or_else(|| "cagents' background service is too old to say".into())
+}
+
+/// [`request_open_candidates`] for a review, which changes nothing, so
+/// `cancel` ends the wait for it at any time.
+#[cfg(feature = "ui")]
+pub fn request_open_candidates_unless(
+    cancel: &crate::process::CancellationToken,
+) -> Result<Vec<crate::candidates::Candidate>, String> {
+    let (mut client, _hang_up) = connect_unless(cancel, reader_message)?;
+    client
+        .open_candidates()
+        .map_err(reader_message)?
+        .ok_or_else(|| "cagents' background service is too old to say".into())
+}
+
 /// [`request_worktree_deletion`] for a review, which changes nothing, so
 /// `cancel` ends the wait for it at any time.
 #[cfg(feature = "ui")]
@@ -2873,7 +2919,6 @@ pub fn request_worktree_deletion_unless(
         .worktree_deletion(request)
         .map_err(WorktreeDeletionError::after_asking)
 }
-
 #[cfg(feature = "ui")]
 impl WorktreeDeletionError {
     /// For a daemon that was reached and asked.
@@ -3005,6 +3050,79 @@ pub fn request_worktree_removal_on(
             }
         }
     }
+}
+
+/// Why a reader's device operation returned no reply, keeping transport and
+/// daemon-lifecycle interruptions distinct from the device's own answer.
+#[cfg(feature = "ui")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReaderError {
+    /// The connection to the daemon or remote device dropped, timed out, or
+    /// reached a daemon that is stopping or updating before answering.
+    TransportDrop(String),
+    /// The device answered with an error, predates the request, or failed in a
+    /// way reconnecting alone won't resolve.
+    Other(String),
+}
+
+#[cfg(feature = "ui")]
+impl ReaderError {
+    pub fn from_control(error: crate::control::ControlError) -> Self {
+        if error.is_transport_loss() {
+            Self::TransportDrop(reader_message(error))
+        } else {
+            Self::Other(reader_message(error))
+        }
+    }
+}
+
+#[cfg(feature = "ui")]
+impl From<String> for ReaderError {
+    fn from(message: String) -> Self {
+        Self::Other(message)
+    }
+}
+
+/// [`request_for_reader`] preserving whether a failure was a lost daemon or
+/// device connection rather than the device's answer.
+#[cfg(feature = "ui")]
+pub fn request_for_reader_typed(operation: Operation) -> Result<Reply, ReaderError> {
+    let authority = crate::agent_execution::Authority::from_environment();
+    request_for_reader_typed_with(
+        operation,
+        authority,
+        crate::control::daemon_autostart_disabled(),
+        crate::terminal::ipc::daemon_socket_path,
+        ready_client,
+    )
+}
+
+#[cfg(feature = "ui")]
+fn request_for_reader_typed_with(
+    operation: Operation,
+    authority: crate::agent_execution::Authority,
+    no_start: bool,
+    selected_socket: impl FnOnce() -> std::io::Result<PathBuf>,
+    ready_client: impl FnOnce() -> Result<crate::control::ControlClient, ReadyError>,
+) -> Result<Reply, ReaderError> {
+    let mut client = if authority.token().is_some() || no_start {
+        let socket = selected_socket()
+            .map_err(crate::control::ControlError::Connect)
+            .map_err(ReaderError::from_control)?;
+        crate::control::ControlClient::connect(&socket).map_err(ReaderError::from_control)?
+    } else {
+        ready_client().map_err(|error| match error {
+            ReadyError::Control(error) => ReaderError::from_control(error),
+            ReadyError::Transport(message) => ReaderError::TransportDrop(message),
+            ReadyError::Other(message) => ReaderError::Other(message),
+        })?
+    };
+    client
+        .authenticate(authority)
+        .map_err(ReaderError::from_control)?;
+    client
+        .device_operation(operation)
+        .map_err(ReaderError::from_control)
 }
 
 /// [`request`] for an operation whose refusal is shown to the person who
@@ -3451,11 +3569,16 @@ pub fn request_unless_busy(operation: Operation) -> Result<Reply, crate::control
 }
 
 /// A User connection to the daemon, started if need be, on the connection
+/// whose handshake proved it ready, together with its socket path.
+fn ready_daemon() -> Result<crate::terminal::ReadyDaemon, ReadyError> {
+    crate::terminal::connect_ready_daemon()
+        .map_err(|error| ready_error(error, crate::device::is_remote()))
+}
+
+/// A User connection to the daemon, started if need be, on the connection
 /// whose handshake proved it ready.
 fn ready_client() -> Result<crate::control::ControlClient, ReadyError> {
-    crate::terminal::connect_ready_daemon()
-        .map(|ready| ready.client)
-        .map_err(|error| ready_error(error, crate::device::is_remote()))
+    ready_daemon().map(|ready| ready.client)
 }
 
 /// [`ready_client`] for an action a person asked for, on the selected
@@ -3481,6 +3604,7 @@ fn ready_error(error: crate::terminal::HostedTerminalStartError, remote: bool) -
         HostedTerminalStartError::HostIncompatible { actual } if remote => {
             ReadyError::Control(crate::control::ControlError::UnsupportedVersion { actual })
         }
+        error if error.is_transport_loss() => ReadyError::Transport(error.to_string()),
         error => ReadyError::Other(error.to_string()),
     }
 }
@@ -3489,6 +3613,7 @@ fn ready_error(error: crate::terminal::HostedTerminalStartError, remote: bool) -
 /// need to distinguish a device connection loss or say which side is older.
 enum ReadyError {
     Control(crate::control::ControlError),
+    Transport(String),
     Other(String),
 }
 
@@ -3561,7 +3686,7 @@ fn connect_described<E: From<String>>(
     } else {
         ready_client().map_err(|error| match error {
             ReadyError::Control(error) => describe(error),
-            ReadyError::Other(message) => E::from(message),
+            ReadyError::Transport(message) | ReadyError::Other(message) => E::from(message),
         })?
     };
     client.authenticate(authority).map_err(describe)?;
@@ -3584,19 +3709,52 @@ impl From<String> for Failure {
     }
 }
 
-/// [`request_with`] that tells a refusal from a failure to reach the device.
-pub(crate) fn request_refusable(
+/// An authenticated connection to the selected daemon, together with the
+/// socket path it connected to, for a caller that reuses the connection.
+fn connect_described_with_socket<E: From<String>>(
+    authority: crate::agent_execution::Authority,
+    no_start: bool,
+    selected_socket: impl FnOnce() -> Result<PathBuf, String>,
+    ready_daemon: impl FnOnce() -> Result<crate::terminal::ReadyDaemon, ReadyError>,
+    mut describe: impl FnMut(crate::control::ControlError) -> E,
+) -> Result<(PathBuf, crate::control::ControlClient), E> {
+    // A session's capability proves its lineage to the device as the
+    // connection authenticates (`ControlClient::for_device`); the device then
+    // admits only the path lookups a session needs, and refuses the rest.
+    // Presence, including an empty/invalid capability, must never become User
+    // startup or scope. Use the same captured authority after resolving a socket.
+    let (socket, mut client) = if authority.token().is_some() || no_start {
+        let socket = selected_socket()?;
+        let client = crate::control::ControlClient::connect(&socket).map_err(&mut describe)?;
+        (socket, client)
+    } else {
+        let ready = ready_daemon().map_err(|error| match error {
+            ReadyError::Control(error) => describe(error),
+            ReadyError::Transport(message) | ReadyError::Other(message) => E::from(message),
+        })?;
+        (ready.socket, ready.client)
+    };
+    client.authenticate(authority).map_err(describe)?;
+    Ok((socket, client))
+}
+
+/// [`request_with`] that tells a refusal from a failure to reach the device,
+/// returning the authenticated client and socket path so the caller can reuse
+/// the connection for its next request.
+pub(crate) fn request_refusable_client(
     operation: Operation,
     authority: crate::agent_execution::Authority,
-) -> Result<Reply, Failure> {
-    request_described(
-        operation,
+) -> Result<(Reply, PathBuf, crate::control::ControlClient), Failure> {
+    let mut describe = refusable;
+    let (socket, mut client) = connect_described_with_socket(
         authority,
         crate::control::daemon_autostart_disabled(),
         || crate::terminal::ipc::daemon_socket_path().map_err(|error| error.to_string()),
-        ready_client,
-        refusable,
-    )
+        ready_daemon,
+        &mut describe,
+    )?;
+    let reply = client.device_operation(operation).map_err(describe)?;
+    Ok((reply, socket, client))
 }
 
 fn refusable(error: crate::control::ControlError) -> Failure {
@@ -4412,5 +4570,18 @@ mod navigation_contract_tests {
             result.worktrees[0].path,
             root.path().canonicalize().unwrap()
         );
+        assert!(result.is_folder());
+
+        // Asked as a folder, one with a repository of its own answers with it
+        // for as long as it has it, and a Git directory always with itself.
+        let folder = repo.canonicalize().unwrap();
+        let ask = || navigation(repo.clone(), crate::model::ProjectKind::Folder).unwrap();
+        assert!(ask().is_of_checkout(&folder));
+        let metadata = folder.join(".git");
+        let result = navigation(metadata.clone(), crate::model::ProjectKind::Folder).unwrap();
+        assert_eq!(result.repository, metadata);
+        assert!(!result.is_folder());
+        std::fs::remove_dir_all(metadata).unwrap();
+        assert!(ask().is_folder());
     }
 }

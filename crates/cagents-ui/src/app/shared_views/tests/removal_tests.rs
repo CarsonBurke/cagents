@@ -1856,6 +1856,73 @@ fn a_refused_terminal_source_update_speaks_only_for_a_shown_pane() {
     }
 }
 
+/// What a terminal reports of itself is nothing a person did, so a report
+/// that comes too late says nothing: another window saw the same end first,
+/// an agent's pane shows its chat again, the terminal was started again, or
+/// the pane is gone.
+#[test]
+fn a_terminals_late_report_says_nothing() {
+    let directory = tempfile::tempdir_in("/var/tmp").unwrap();
+    for now in ["the same end", "its chat", "another terminal", "gone"] {
+        let (mut app, original) = close_fixture(directory.path(), true, false);
+        let CardKind::Terminal(terminal) = &original.kind else {
+            unreachable!()
+        };
+        app.retire_ended_terminal(original.id, 0, None, false);
+        app.publish_view_changes();
+        let (operation, scope, change) = app
+            .shared_views
+            .pending
+            .iter()
+            .find(|(_, _, change)| matches!(change, Change::UpdateTerminalSource { .. }))
+            .cloned()
+            .expect("the terminal's end is reported");
+        let mut held = view_holding(&app, &scope);
+        match now {
+            "the same end" => {
+                let CardKind::Terminal(seen) = &mut held.panes[0].kind else {
+                    unreachable!()
+                };
+                // Each window has its own clock's time of it.
+                seen.continuity = TerminalContinuity::RelaunchAvailable {
+                    recipe: terminal.launch.clone(),
+                    last_exit: Some(crate::model::TerminalExit {
+                        code: Some(0),
+                        signal: None,
+                        occurred_at_unix_ms: 1,
+                    }),
+                };
+            }
+            "its chat" => {
+                held.panes[0].kind = CardKind::Chat(crate::chat::Session {
+                    id: terminal.id,
+                    proof: terminal.continuity.live_proof(),
+                    terminal: None,
+                    owned_codex_listener: None,
+                    native_continuity: Default::default(),
+                    launch: crate::chat::Launch {
+                        provider: crate::agent::Provider::Claude,
+                        recipe: terminal.launch.clone(),
+                        session_id: Some("its-conversation".into()),
+                        draft_model: None,
+                    },
+                });
+            }
+            "another terminal" => held.panes[0].kind = moving_terminal_kind(),
+            _ => {
+                held.panes.clear();
+                held.retired.push(original.id);
+            }
+        }
+        assert!(
+            held.change_source_conflicts(&change),
+            "{now}: it is refused"
+        );
+        registry_refuses(&mut app, operation, change, held);
+        assert_eq!(notices(&app), Vec::<String>::new(), "{now}");
+    }
+}
+
 #[test]
 fn superseded_terminal_metadata_conflict_suppresses_warning_and_retries_presentation() {
     let directory = tempfile::tempdir_in("/var/tmp").unwrap();

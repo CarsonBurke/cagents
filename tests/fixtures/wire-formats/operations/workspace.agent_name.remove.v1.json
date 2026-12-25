@@ -1,0 +1,44 @@
+{
+  "client": {
+    "Container": "cagents::terminal::ipc::named::RemoveAgentName"
+  },
+  "server": {
+    "Container": "cagents::terminal::ipc::named::RemoveAgentNameReply"
+  },
+  "containers": {
+    "cagents::terminal::ipc::named::RemoveAgentName": {
+      "Enum": [
+        [
+          "Pane",
+          {
+            "Newtype": "Bytes"
+          }
+        ],
+        [
+          "Channel",
+          {
+            "Newtype": "Bytes"
+          }
+        ]
+      ]
+    },
+    "cagents::terminal::ipc::named::RemoveAgentNameReply": {
+      "Struct": [
+        [
+          "removed",
+          "Bool"
+        ],
+        [
+          "person",
+          {
+            "Option": "Str"
+          }
+        ],
+        [
+          "sequence",
+          "U64"
+        ]
+      ]
+    }
+  }
+}

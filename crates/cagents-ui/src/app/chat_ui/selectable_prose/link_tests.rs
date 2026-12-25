@@ -350,9 +350,11 @@ fn space_moves_to_a_pull_requests_card_and_escape_returns() {
         let (messages, _) = page.sends(space());
         assert!(matches!(
             messages.as_slice(),
-            [Message::PullRequestUi(
-                pull_request_ui::Action::OpenInBrowser(_)
-            )]
+            [Message::PullRequestUi(pull_request_ui::Action::Open {
+                number: 20,
+                changes: false,
+                ..
+            })]
         ));
 
         let (messages, captured) = page.sends(key(Named::Escape, Code::Escape));

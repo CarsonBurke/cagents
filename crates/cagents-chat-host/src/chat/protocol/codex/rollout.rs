@@ -343,10 +343,61 @@ impl Rollout {
                     items: self.parse(self.span(end, turn.bytes), line),
                     usage: turn.usage,
                     answered: turn.answered,
+                    stopped: turn.stopped,
                 }));
             }
         }
         Ok(None)
+    }
+
+    /// What the turn did that a service asked for at `asked_ms`, while Codex
+    /// had nothing else to do, before that service ended at `service_ended_ms`,
+    /// both Unix times in milliseconds. That is the last one begun before the
+    /// service ended, as Codex can begin others by itself since, or, where that
+    /// one was over before this was asked for, the next. `None` if there is none
+    /// yet, or if a turn doesn't say when it began or ended.
+    pub fn turn_asked_at(
+        &self,
+        asked_ms: u64,
+        service_ended_ms: u64,
+    ) -> std::io::Result<Option<After>> {
+        let mut reader = BufReader::with_capacity(64 * 1024, self.span(0, self.bytes()));
+        let mut record = Vec::new();
+        let mut end = 0;
+        let mut turn = None;
+        for line in 1.. {
+            record.clear();
+            let bytes = reader.read_until(b'\n', &mut record)?;
+            if bytes == 0 {
+                break;
+            }
+            end += bytes as u64;
+            let Some((begins, at_ms)) = turn_boundary(&record) else {
+                continue;
+            };
+            let Some(at_ms) = at_ms else {
+                return Ok(None);
+            };
+            if begins {
+                if turn.is_some() && at_ms >= service_ended_ms {
+                    break;
+                }
+                turn = Some((end, line));
+            } else if at_ms <= asked_ms {
+                turn = None;
+            }
+        }
+        let Some((start, line)) = turn else {
+            return Ok(None);
+        };
+        let rest = self.span(start, self.bytes() - start);
+        let turn = rest_of_turn(&mut BufReader::with_capacity(64 * 1024, rest))?;
+        Ok(Some(After {
+            items: self.parse(self.span(start, turn.bytes), line),
+            usage: turn.usage,
+            answered: turn.answered,
+            stopped: turn.stopped,
+        }))
     }
 
     /// Index whole turns and physical line numbers. Cold cursor reads also
@@ -933,7 +984,7 @@ fn push_explicit(ids: &mut Vec<IdHint>, hint: IdHint) -> bool {
     true
 }
 
-fn read_record(
+pub(super) fn read_record(
     reader: &mut impl BufRead,
     limit: u64,
     head: &mut Vec<u8>,
@@ -999,7 +1050,7 @@ struct IdentityItem {
     id: Option<String>,
 }
 
-/// What a rollout has of a turn after the message that began it.
+/// What a rollout has of a turn after what began it.
 pub struct After {
     /// Oldest first.
     pub items: Vec<Item>,
@@ -1009,6 +1060,8 @@ pub struct After {
     /// Whether Codex completed the turn with an answer. One that failed, was
     /// stopped or never ended did not.
     pub answered: bool,
+    /// Whether Codex stopped the turn, as it does when asked to.
+    pub stopped: bool,
 }
 
 #[derive(Default)]
@@ -1016,6 +1069,7 @@ struct RestOfTurn {
     bytes: u64,
     usage: Usage,
     answered: bool,
+    stopped: bool,
 }
 
 /// Reads on in `reader` to the end of the turn under way there: what ended
@@ -1053,7 +1107,10 @@ fn rest_of_turn(reader: &mut impl BufRead) -> std::io::Result<RestOfTurn> {
                     !failed && !payload["error"].is_object() && !answer.trim().is_empty();
                 return Ok(turn);
             }
-            RecordKind::Aborted => return Ok(turn),
+            RecordKind::Aborted => {
+                turn.stopped = true;
+                return Ok(turn);
+            }
             RecordKind::TurnStart => {
                 turn.bytes = before;
                 return Ok(turn);
@@ -1084,6 +1141,31 @@ fn starts_turn(line: &[u8]) -> bool {
         && serde_json::from_slice::<Value>(line).is_ok_and(|record| {
             record["type"] == "event_msg" && record["payload"]["type"] == "task_started"
         })
+}
+
+/// Whether the record in `line` begins a turn or ends one, if either, and when
+/// Codex wrote it, in Unix milliseconds.
+fn turn_boundary(line: &[u8]) -> Option<(bool, Option<u64>)> {
+    // Most records are long and neither.
+    let text = std::str::from_utf8(line).ok()?;
+    if !["\"task_started\"", "\"task_complete\"", "\"turn_aborted\""]
+        .iter()
+        .any(|kind| text.contains(kind))
+    {
+        return None;
+    }
+    let record: Value = serde_json::from_str(text).ok()?;
+    let kind = RecordKind::of(record["type"].as_str(), record["payload"]["type"].as_str());
+    let begins = match kind {
+        RecordKind::TurnStart => true,
+        RecordKind::TurnEnd | RecordKind::Aborted => false,
+        _ => return None,
+    };
+    let at_ms = record["timestamp"]
+        .as_str()
+        .and_then(|at| at.parse::<jiff::Timestamp>().ok())
+        .and_then(|at| at.as_millisecond().try_into().ok());
+    Some((begins, at_ms))
 }
 
 fn short_read() -> std::io::Error {
@@ -1135,7 +1217,7 @@ fn line_id(line: usize) -> String {
     format!("line-{line}")
 }
 
-fn open(path: &Path) -> Result<(File, Metadata), String> {
+pub(super) fn open(path: &Path) -> Result<(File, Metadata), String> {
     use std::os::unix::fs::OpenOptionsExt as _;
     crate::secure_file::reject_symlink_components(path).map_err(|error| error.to_string())?;
     let file = std::fs::OpenOptions::new()

@@ -1188,6 +1188,142 @@ fn unheld_corrupt_lock_recovers_without_parsing_metadata() {
     assert!(!paths.socket.exists());
 }
 
+#[test]
+fn unlinked_or_replaced_lock_inode_never_unlinks_stale_socket() {
+    #[cfg(target_os = "macos")]
+    if !isolated_handoff_coordinator() {
+        return;
+    }
+    let root = tempdir().unwrap();
+    let paths = paths(root.path().to_path_buf());
+    leave_stale_socket(&paths.socket);
+    let endpoint = fs::symlink_metadata(&paths.socket).unwrap();
+
+    // `daemon_pidfd_from_lock` with a renamed (replaced) lock inode must not
+    // unlink the current socket, whether another lock replaced it or not.
+    let replaced_backup = root.path().join("replaced.lock");
+    fs::write(&paths.lock, b"original").unwrap();
+    fs::set_permissions(&paths.lock, fs::Permissions::from_mode(PRIVATE_FILE_MODE)).unwrap();
+    let mut renamed_lock = File::open(&paths.lock).unwrap();
+    fs::rename(&paths.lock, &replaced_backup).unwrap();
+    fs::write(&paths.lock, b"replacement").unwrap();
+    fs::set_permissions(&paths.lock, fs::Permissions::from_mode(PRIVATE_FILE_MODE)).unwrap();
+
+    let pidfd = daemon_pidfd_from_lock(&mut renamed_lock, &paths).unwrap();
+    assert!(pidfd.is_none());
+    let after = fs::symlink_metadata(&paths.socket).unwrap();
+    assert_eq!((after.dev(), after.ino()), (endpoint.dev(), endpoint.ino()));
+    assert!(!HostLease::is_lock_held(&replaced_backup).unwrap());
+
+    fs::remove_file(&paths.lock).unwrap();
+    let pidfd = daemon_pidfd_from_lock(&mut renamed_lock, &paths).unwrap();
+    assert!(pidfd.is_none());
+    let after = fs::symlink_metadata(&paths.socket).unwrap();
+    assert_eq!((after.dev(), after.ino()), (endpoint.dev(), endpoint.ino()));
+    assert!(!HostLease::is_lock_held(&replaced_backup).unwrap());
+
+    // `open_daemon_pidfd_or_recover` and `remove_exited_owner_socket` with an
+    // unlinked lock inode must leave the socket untouched when the lock path is
+    // gone or has been recreated with a new inode.
+    fs::write(&paths.lock, b"unlinked").unwrap();
+    let unlinked_lock = File::open(&paths.lock).unwrap();
+    fs::remove_file(&paths.lock).unwrap();
+
+    let pidfd = open_daemon_pidfd_or_recover(&unlinked_lock, &paths, u32::MAX).unwrap();
+    assert!(pidfd.is_none());
+    let after = fs::symlink_metadata(&paths.socket).unwrap();
+    assert_eq!((after.dev(), after.ino()), (endpoint.dev(), endpoint.ino()));
+
+    remove_exited_owner_socket(&unlinked_lock, &paths).unwrap();
+    let after = fs::symlink_metadata(&paths.socket).unwrap();
+    assert_eq!((after.dev(), after.ino()), (endpoint.dev(), endpoint.ino()));
+
+    fs::write(&paths.lock, b"new-owner").unwrap();
+    assert_ne!(
+        unlinked_lock.metadata().unwrap().ino(),
+        fs::symlink_metadata(&paths.lock).unwrap().ino()
+    );
+    let pidfd = open_daemon_pidfd_or_recover(&unlinked_lock, &paths, u32::MAX).unwrap();
+    assert!(pidfd.is_none());
+    let after = fs::symlink_metadata(&paths.socket).unwrap();
+    assert_eq!((after.dev(), after.ino()), (endpoint.dev(), endpoint.ino()));
+
+    // When recovery fails on the current lock, the exclusive flock is still
+    // released before returning the error.
+    let current_lock = File::open(&paths.lock).unwrap();
+    fs::remove_file(&paths.socket).unwrap();
+    fs::write(&paths.socket, b"not-a-socket").unwrap();
+    assert!(matches!(
+        open_daemon_pidfd_or_recover(&current_lock, &paths, u32::MAX),
+        Err(PlatformError::UnsafeSocketPath { path }) if path == paths.socket
+    ));
+    assert!(!HostLease::is_held(&paths).unwrap());
+    drop(current_lock);
+}
+
+#[test]
+fn prepare_runtime_directory_handles_existing_concurrent_and_unsafe_paths() {
+    let root = tempdir().unwrap();
+
+    // Creating a fresh directory makes it private.
+    let created = root.path().join("fresh");
+    prepare_runtime_directory(&created).unwrap();
+    assert_eq!(mode(&created), PRIVATE_DIRECTORY_MODE);
+
+    // An already-existing directory owned by this user is tightened in place.
+    let existing = root.path().join("existing");
+    fs::create_dir(&existing).unwrap();
+    fs::set_permissions(&existing, fs::Permissions::from_mode(0o755)).unwrap();
+    prepare_runtime_directory(&existing).unwrap();
+    assert_eq!(mode(&existing), PRIVATE_DIRECTORY_MODE);
+
+    // Concurrent creation on the same missing directory tolerates AlreadyExists.
+    for index in 0..8 {
+        let shared = root.path().join(format!("concurrent-{index}"));
+        let barrier = std::sync::Barrier::new(4);
+        std::thread::scope(|scope| {
+            let mut workers = Vec::with_capacity(4);
+            for _ in 0..4 {
+                workers.push(scope.spawn(|| {
+                    barrier.wait();
+                    prepare_runtime_directory(&shared)
+                }));
+            }
+            for worker in workers {
+                worker.join().unwrap().unwrap();
+            }
+        });
+        assert_eq!(mode(&shared), PRIVATE_DIRECTORY_MODE);
+    }
+
+    // A symlink to a real directory is refused without touching the target.
+    let target = root.path().join("target");
+    fs::create_dir(&target).unwrap();
+    fs::set_permissions(&target, fs::Permissions::from_mode(0o755)).unwrap();
+    let linked = root.path().join("linked");
+    std::os::unix::fs::symlink(&target, &linked).unwrap();
+    assert!(matches!(
+        prepare_runtime_directory(&linked),
+        Err(PlatformError::UnsafeRuntimeDirectory { path }) if path == linked
+    ));
+    assert_eq!(mode(&target), 0o755);
+
+    // A dangling symlink and a regular file are also refused.
+    let dangling = root.path().join("dangling");
+    std::os::unix::fs::symlink(root.path().join("missing"), &dangling).unwrap();
+    assert!(matches!(
+        prepare_runtime_directory(&dangling),
+        Err(PlatformError::UnsafeRuntimeDirectory { path }) if path == dangling
+    ));
+    let regular = root.path().join("regular");
+    fs::write(&regular, b"untouched").unwrap();
+    assert!(matches!(
+        prepare_runtime_directory(&regular),
+        Err(PlatformError::UnsafeRuntimeDirectory { path }) if path == regular
+    ));
+    assert_eq!(fs::read(&regular).unwrap(), b"untouched");
+}
+
 #[cfg(feature = "host")]
 #[test]
 fn non_directory_runtime_path_and_mismatched_owners_are_rejected() {
@@ -1471,6 +1607,58 @@ fn rebuild_stop_recovers_unheld_corrupt_metadata_but_not_a_replaced_lock() {
     remove_exited_owner_socket(&named, &paths).unwrap();
     assert!(!paths.socket.exists());
     assert!(!HostLease::is_held(&paths).unwrap());
+}
+
+#[test]
+fn terminate_daemon_without_lock_protects_live_and_unowned_sockets() {
+    #[cfg(target_os = "macos")]
+    if !isolated_handoff_coordinator() {
+        return;
+    }
+    use std::time::Duration;
+
+    let root = tempdir().unwrap();
+    let paths = paths(root.path().to_path_buf());
+
+    // Neither lock nor socket exists: nothing to stop.
+    assert!(!terminate_daemon_at(&paths, Duration::from_secs(1)).unwrap());
+
+    // Missing lock with an inactive socket: never unlink without holding the
+    // current lock, so a concurrently starting daemon's socket cannot be lost.
+    leave_stale_socket(&paths.socket);
+    let stale_before = fs::symlink_metadata(&paths.socket).unwrap();
+    assert!(!terminate_daemon_at(&paths, Duration::from_secs(1)).unwrap());
+    let stale_after = fs::symlink_metadata(&paths.socket).unwrap();
+    assert_eq!(
+        (stale_after.dev(), stale_after.ino()),
+        (stale_before.dev(), stale_before.ino())
+    );
+    fs::remove_file(&paths.socket).unwrap();
+
+    // Missing lock with an actively listening socket: refuse rather than
+    // claiming no daemon is running or unlinking the live endpoint.
+    let live = crate::descriptor::bind(&paths.socket).unwrap();
+    let live_before = fs::symlink_metadata(&paths.socket).unwrap();
+    assert!(matches!(
+        terminate_daemon_at(&paths, Duration::from_secs(1)),
+        Err(PlatformError::AlreadyRunning { path }) if path == paths.socket
+    ));
+    let live_after = fs::symlink_metadata(&paths.socket).unwrap();
+    assert_eq!(
+        (live_after.dev(), live_after.ino()),
+        (live_before.dev(), live_before.ino())
+    );
+    assert!(std::os::unix::net::UnixStream::connect(&paths.socket).is_ok());
+    shut_down_test_listener(live);
+    fs::remove_file(&paths.socket).unwrap();
+
+    // Missing lock with a non-socket at the socket path: refuse and keep it.
+    fs::write(&paths.socket, b"untouched").unwrap();
+    assert!(matches!(
+        terminate_daemon_at(&paths, Duration::from_secs(1)),
+        Err(PlatformError::UnsafeSocketPath { path }) if path == paths.socket
+    ));
+    assert_eq!(fs::read(&paths.socket).unwrap(), b"untouched");
 }
 
 #[test]
@@ -1958,4 +2146,435 @@ fn handoff_survives_cli_forwarding_and_successor_exit_without_leaking_to_childre
         drop(handoff);
         let _manual_restart = HostLease::acquire(&paths, &proof()).unwrap();
     }
+}
+
+#[cfg(feature = "host")]
+#[test]
+fn concurrent_reader_never_sees_eof_or_parse_error_during_varying_length_rewrites() {
+    use std::{
+        sync::{
+            Arc,
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+            mpsc,
+        },
+        time::Duration,
+    };
+
+    #[derive(Deserialize)]
+    struct Metadata {
+        pid: u32,
+        proof: HostSessionProof,
+    }
+
+    let root = tempdir().unwrap();
+    let paths = paths(root.path().join("runtime"));
+    prepare_runtime_directory(&paths.directory).unwrap();
+
+    let file = OpenOptions::new()
+        .create_new(true)
+        .read(true)
+        .write(true)
+        .mode(PRIVATE_FILE_MODE)
+        .custom_flags(LOCK_OPEN_FLAGS | libc::O_CLOEXEC)
+        .open(&paths.lock)
+        .unwrap();
+    let held = instance::owned_file_lock(file, libc::LOCK_EX | libc::LOCK_NB).unwrap();
+
+    let long_proof = HostSessionProof {
+        host_incarnation: HostIncarnation::new(
+            "long-incarnation-0000000000000000000000000000000000000000",
+        ),
+        ..proof()
+    };
+    let short_proof = HostSessionProof {
+        host_incarnation: HostIncarnation::new("s"),
+        ..proof()
+    };
+    let medium_proof = HostSessionProof {
+        host_incarnation: HostIncarnation::new("medium-incarnation-123456"),
+        ..proof()
+    };
+    let long_record = lock_owner_bytes(9_999_999, &long_proof, DaemonTurn::FIRST).unwrap();
+    let short_record = lock_owner_bytes(42, &short_proof, DaemonTurn::FIRST.next()).unwrap();
+    let medium_record =
+        lock_owner_bytes(123_456, &medium_proof, DaemonTurn::FIRST.next().next()).unwrap();
+    assert!(short_record.len() < medium_record.len());
+    assert!(medium_record.len() < long_record.len());
+
+    write_lock_owner_bytes(&held, &long_record).unwrap();
+    assert_eq!(held.metadata().unwrap().len(), long_record.len() as u64);
+
+    let done = Arc::new(AtomicBool::new(false));
+    let reads = Arc::new(AtomicUsize::new(0));
+    let reader_done = Arc::clone(&done);
+    let reader_reads = Arc::clone(&reads);
+    let lock_path = paths.lock.clone();
+    let expected = [
+        (9_999_999, long_proof.clone()),
+        (42, short_proof.clone()),
+        (123_456, medium_proof.clone()),
+    ];
+    let (ready_tx, ready_rx) = mpsc::channel();
+    let reader_thread = std::thread::spawn(move || {
+        let mut reader = OpenOptions::new()
+            .read(true)
+            .custom_flags(LOCK_OPEN_FLAGS | libc::O_CLOEXEC)
+            .open(&lock_path)
+            .unwrap();
+        ready_tx.send(()).unwrap();
+        while !reader_done.load(Ordering::Acquire) || reader_reads.load(Ordering::Relaxed) == 0 {
+            let parsed: Metadata = read_lock_metadata_while_held(&mut reader)
+                .expect("concurrent rewrite must never yield EOF or parse error");
+            assert!(
+                expected
+                    .iter()
+                    .any(|(pid, expected_proof)| *pid == parsed.pid
+                        && expected_proof == &parsed.proof),
+                "unexpected lock metadata pid={}",
+                parsed.pid
+            );
+            reader_reads.fetch_add(1, Ordering::Relaxed);
+        }
+    });
+
+    ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    for _ in 0..60 {
+        for record in [
+            &long_record,
+            &short_record,
+            &medium_record,
+            &short_record,
+            &long_record,
+        ] {
+            write_lock_owner_bytes(&held, record).unwrap();
+        }
+    }
+    write_lock_owner_bytes(&held, &short_record).unwrap();
+    assert_eq!(
+        held.metadata().unwrap().len(),
+        short_record.len() as u64,
+        "set_len trims trailing padding after shrinking write"
+    );
+
+    done.store(true, Ordering::Release);
+    reader_thread.join().unwrap();
+    assert!(reads.load(Ordering::Relaxed) > 0);
+    drop(held);
+}
+
+#[test]
+fn trailing_spaces_from_interrupted_padded_write_parse_cleanly_while_garbage_is_rejected() {
+    use std::os::unix::fs::FileExt;
+
+    #[derive(Deserialize)]
+    struct Metadata {
+        pid: u32,
+        proof: HostSessionProof,
+    }
+
+    let root = tempdir().unwrap();
+    let paths = paths(root.path().join("runtime"));
+    prepare_runtime_directory(&paths.directory).unwrap();
+
+    let file = OpenOptions::new()
+        .create_new(true)
+        .read(true)
+        .write(true)
+        .mode(PRIVATE_FILE_MODE)
+        .custom_flags(LOCK_OPEN_FLAGS | libc::O_CLOEXEC)
+        .open(&paths.lock)
+        .unwrap();
+    let held = instance::owned_file_lock(file, libc::LOCK_EX | libc::LOCK_NB).unwrap();
+
+    let expected_proof = proof();
+    let mut padded = serde_json::to_vec(&serde_json::json!({
+        "pid": std::process::id(),
+        "proof": expected_proof,
+    }))
+    .unwrap();
+    padded.push(b'\n');
+    // Simulate a crash after the padded `write_all_at` and before `set_len`.
+    padded.extend_from_slice(b"                ");
+    held.write_all_at(&padded, 0).unwrap();
+
+    let mut reader = OpenOptions::new()
+        .read(true)
+        .custom_flags(LOCK_OPEN_FLAGS | libc::O_CLOEXEC)
+        .open(&paths.lock)
+        .unwrap();
+    let direct: Metadata = read_lock_metadata(&mut reader).unwrap();
+    assert_eq!(direct.pid, std::process::id());
+    assert_eq!(direct.proof, expected_proof);
+
+    let retried: Metadata = read_lock_metadata_while_held(&mut reader).unwrap();
+    assert_eq!(retried.pid, std::process::id());
+    assert_eq!(retried.proof, expected_proof);
+    assert_eq!(
+        locked_owner_pid_at(&paths.socket).unwrap(),
+        Some(std::process::id())
+    );
+    assert!(daemon_process_alive_at(&paths).unwrap());
+
+    // Non-whitespace trailing garbage must still be rejected.
+    let garbage = br#"{"pid":7} x"#;
+    held.set_len(0).unwrap();
+    held.write_all_at(garbage, 0).unwrap();
+    reader.seek(SeekFrom::Start(0)).unwrap();
+    assert!(matches!(
+        read_lock_metadata::<StoredLockMetadata>(&mut reader),
+        Err(PlatformError::LockMetadata(error)) if error.is_syntax()
+    ));
+    assert!(matches!(
+        read_lock_metadata_while_held_with::<StoredLockMetadata>(
+            &mut reader,
+            std::time::Duration::ZERO,
+            |_| {}
+        ),
+        Err(PlatformError::LockMetadata(error)) if error.is_syntax()
+    ));
+    drop(held);
+}
+
+#[test]
+fn reader_rides_out_transient_empty_and_syntax_errors_and_preserves_permanent_errors() {
+    use std::{os::unix::fs::FileExt, time::Duration};
+
+    let root = tempdir().unwrap();
+    let paths = paths(root.path().join("runtime"));
+    prepare_runtime_directory(&paths.directory).unwrap();
+
+    let file = OpenOptions::new()
+        .create_new(true)
+        .read(true)
+        .write(true)
+        .mode(PRIVATE_FILE_MODE)
+        .custom_flags(LOCK_OPEN_FLAGS | libc::O_CLOEXEC)
+        .open(&paths.lock)
+        .unwrap();
+    let held = instance::owned_file_lock(file, libc::LOCK_EX | libc::LOCK_NB).unwrap();
+    let record = serde_json::to_vec(&serde_json::json!({
+        "pid": std::process::id(),
+        "proof": proof(),
+    }))
+    .unwrap();
+    let mut reader = OpenOptions::new()
+        .read(true)
+        .custom_flags(LOCK_OPEN_FLAGS | libc::O_CLOEXEC)
+        .open(&paths.lock)
+        .unwrap();
+
+    // Transiently empty held lock (older version's `set_len(0)` before write).
+    let mut retries = 0;
+    let stored: StoredLockMetadata =
+        read_lock_metadata_while_held_with(&mut reader, Duration::from_secs(5), |_| {
+            retries += 1;
+            if retries == 1 {
+                held.write_all_at(&record, 0).unwrap();
+            }
+        })
+        .unwrap();
+    assert_eq!(retries, 1);
+    assert_eq!(stored.pid, std::process::id());
+    assert!(daemon_process_alive_at(&paths).unwrap());
+
+    // Transient JSON syntax error (partial overwrite from an older version).
+    let partial = br#"{"pid":7}trailing"#;
+    held.set_len(0).unwrap();
+    held.write_all_at(partial, 0).unwrap();
+    let mut syntax_retries = 0;
+    let stored: StoredLockMetadata =
+        read_lock_metadata_while_held_with(&mut reader, Duration::from_secs(5), |_| {
+            syntax_retries += 1;
+            if syntax_retries == 1 {
+                held.set_len(0).unwrap();
+                held.write_all_at(&record, 0).unwrap();
+            }
+        })
+        .unwrap();
+    assert_eq!(syntax_retries, 1);
+    assert_eq!(stored.pid, std::process::id());
+    assert_eq!(
+        locked_owner_pid_at(&paths.socket).unwrap(),
+        Some(std::process::id())
+    );
+
+    // Permanently empty or damaged held lock still fails with `LockMetadata`.
+    held.set_len(0).unwrap();
+    assert!(matches!(
+        daemon_process_alive_at(&paths),
+        Err(PlatformError::LockMetadata(error)) if error.is_eof()
+    ));
+    held.write_all_at(partial, 0).unwrap();
+    assert!(matches!(
+        daemon_process_alive_at(&paths),
+        Err(PlatformError::LockMetadata(error)) if error.is_syntax()
+    ));
+
+    drop(held);
+    assert_eq!(locked_owner_pid_at(&paths.socket).unwrap(), None);
+}
+
+#[cfg(feature = "host")]
+#[test]
+fn first_this_boot_survives_crash_before_epoch_is_settled() {
+    let root = tempdir().unwrap();
+    let paths = paths(root.path().join("runtime"));
+    let boot_a = HostSessionProof {
+        boot_id: BootId::new("00000000-0000-4000-8000-00000000000a"),
+        ..proof()
+    };
+    let boot_b = HostSessionProof {
+        boot_id: BootId::new("00000000-0000-4000-8000-00000000000b"),
+        ..proof()
+    };
+
+    // First start crashes before `open_instance_epoch` settles the boot epoch.
+    let lease1 = HostLease::acquire(&paths, &boot_a).unwrap();
+    assert!(lease1.first_this_boot());
+    drop(lease1);
+
+    // Retry on the same boot still sees `first_this_boot == true` until settled.
+    let lease2 = HostLease::acquire(&paths, &boot_a).unwrap();
+    assert!(lease2.first_this_boot());
+    settle_boot_epoch(&paths.directory);
+    drop(lease2);
+
+    // Subsequent start on the same boot sees `first_this_boot == false`.
+    let lease3 = HostLease::acquire(&paths, &boot_a).unwrap();
+    assert!(!lease3.first_this_boot());
+    drop(lease3);
+
+    // A new boot in a persistent runtime directory detects the boot change and
+    // preserves `first_this_boot` across a pre-settle crash too.
+    let lease4 = HostLease::acquire(&paths, &boot_b).unwrap();
+    assert!(lease4.first_this_boot());
+    drop(lease4);
+
+    let lease5 = HostLease::acquire(&paths, &boot_b).unwrap();
+    assert!(lease5.first_this_boot());
+    settle_boot_epoch(&paths.directory);
+    drop(lease5);
+
+    let lease6 = HostLease::acquire(&paths, &boot_b).unwrap();
+    assert!(!lease6.first_this_boot());
+    drop(lease6);
+}
+
+#[cfg(feature = "host")]
+#[test]
+fn older_daemon_lock_without_pending_marker_is_not_first_this_boot() {
+    let root = tempdir().unwrap();
+    let paths = paths(root.path().join("runtime"));
+    prepare_runtime_directory(&paths.directory).unwrap();
+
+    let mut dead = std::process::Command::new("true").spawn().unwrap();
+    let dead_pid = dead.id();
+    assert!(dead.wait().unwrap().success());
+
+    let boot_a = HostSessionProof {
+        boot_id: BootId::new("00000000-0000-4000-8000-00000000000a"),
+        ..proof()
+    };
+    fs::write(
+        &paths.lock,
+        lock_owner_bytes(dead_pid, &boot_a, DaemonTurn::FIRST).unwrap(),
+    )
+    .unwrap();
+    fs::set_permissions(&paths.lock, fs::Permissions::from_mode(PRIVATE_FILE_MODE)).unwrap();
+
+    let lease = HostLease::acquire(&paths, &boot_a).unwrap();
+    assert!(!lease.first_this_boot());
+    drop(lease);
+}
+
+#[cfg(feature = "host")]
+#[test]
+fn maintenance_before_first_daemon_preserves_first_this_boot() {
+    let root = tempdir().unwrap();
+    let same_boot = paths(root.path().join("same-boot"));
+    drop(HostLease::acquire_for_maintenance(&same_boot).unwrap());
+
+    let mut current = proof();
+    current.boot_id = read_boot_id().unwrap();
+    let lease = HostLease::acquire(&same_boot, &current).unwrap();
+    assert!(lease.first_this_boot());
+    settle_boot_epoch(&same_boot.directory);
+    drop(lease);
+
+    let second = HostLease::acquire(&same_boot, &current).unwrap();
+    assert!(!second.first_this_boot());
+    drop(second);
+
+    // A reboot in a persistent runtime directory after maintenance created a
+    // 0-byte `cagentsd.lock` also preserves `first_this_boot` across a crash.
+    let rebooted = paths(root.path().join("rebooted"));
+    drop(HostLease::acquire_for_maintenance(&rebooted).unwrap());
+    let next_boot = HostSessionProof {
+        boot_id: BootId::new("00000000-0000-4000-8000-00000000000c"),
+        ..proof()
+    };
+    let lease1 = HostLease::acquire(&rebooted, &next_boot).unwrap();
+    assert!(lease1.first_this_boot());
+    drop(lease1);
+
+    let lease2 = HostLease::acquire(&rebooted, &next_boot).unwrap();
+    assert!(lease2.first_this_boot());
+    settle_boot_epoch(&rebooted.directory);
+    drop(lease2);
+
+    let lease3 = HostLease::acquire(&rebooted, &next_boot).unwrap();
+    assert!(!lease3.first_this_boot());
+    drop(lease3);
+}
+
+#[cfg(feature = "host")]
+#[test]
+fn acquire_again_is_first_this_boot_only_while_pending_marker_matches_boot() {
+    let root = tempdir().unwrap();
+    let paths = paths(root.path().join("runtime"));
+    let boot_a = HostSessionProof {
+        boot_id: BootId::new("00000000-0000-4000-8000-00000000000a"),
+        ..proof()
+    };
+    let boot_b = HostSessionProof {
+        boot_id: BootId::new("00000000-0000-4000-8000-00000000000b"),
+        ..proof()
+    };
+
+    // First daemon starts, hands its lease copy to the supervisor, and ends
+    // before settling the boot epoch.
+    let mut lease1 = HostLease::acquire(&paths, &boot_a).unwrap();
+    assert!(lease1.first_this_boot());
+    let kept = lease1.copy().unwrap();
+    lease1.shared_handoff = true;
+    drop(lease1);
+
+    // Supervised restart on the same boot sees `first_this_boot == true`
+    // because the pending marker for `boot_a` is still present.
+    let mut lease2 = HostLease::acquire_again(&paths, &boot_a, kept.try_clone().unwrap()).unwrap();
+    assert!(lease2.first_this_boot());
+    assert_eq!(lease2.turn(), Some(DaemonTurn::FIRST.next()));
+    settle_boot_epoch(&paths.directory);
+    lease2.shared_handoff = true;
+    drop(lease2);
+
+    // Once settled, a supervised restart is no longer first of this boot.
+    let mut lease3 = HostLease::acquire_again(&paths, &boot_a, kept.try_clone().unwrap()).unwrap();
+    assert!(!lease3.first_this_boot());
+    lease3.shared_handoff = true;
+    drop(lease3);
+
+    // A pending marker naming a different boot does not make `acquire_again`
+    // report `first_this_boot`.
+    record_boot_epoch_pending(&paths.directory, &boot_b.boot_id).unwrap();
+    let mut lease4 = HostLease::acquire_again(&paths, &boot_a, kept.try_clone().unwrap()).unwrap();
+    assert!(!lease4.first_this_boot());
+    lease4.shared_handoff = true;
+    drop(lease4);
+
+    // Only a pending marker matching the acquiring proof's boot grants
+    // `first_this_boot` across an inherited supervisor handoff.
+    let lease5 = HostLease::acquire_again(&paths, &boot_b, kept).unwrap();
+    assert!(lease5.first_this_boot());
+    drop(lease5);
 }

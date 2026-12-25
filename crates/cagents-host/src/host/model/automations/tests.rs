@@ -118,6 +118,42 @@ fn legacy_saved_automation_defaults_to_visible_without_rewriting_its_records() {
     assert_eq!(raw, record.to_string());
 }
 
+/// Whoever sent it may not have heard that it was made.
+#[test]
+fn an_automation_sent_again_under_its_id_is_the_one_already_made() {
+    let (mut registry, _directory, definition) = fixture();
+    let id = Uuid::new_v4();
+    let made = registry
+        .create_automation_as(id, definition.clone(), 100, test_identity())
+        .unwrap();
+    assert_eq!(made.id, id);
+    let again = registry
+        .create_automation_as(id, definition.clone(), 200, test_identity())
+        .unwrap();
+    assert_eq!(again, made);
+    assert_eq!(registry.automations(None, 10).unwrap().len(), 1);
+
+    // What was written since is neither dropped nor made into another.
+    let mut other = definition.clone();
+    other.prompt.push_str(" And say so.");
+    let refusal = registry
+        .create_automation_as(id, other, 200, test_identity())
+        .unwrap_err();
+    assert_eq!(refusal, crate::automations::SAVED_OTHERWISE);
+    assert_eq!(registry.automation(id).unwrap(), made);
+
+    registry.remove_automation(id, made.revision, 300).unwrap();
+    let refusal = registry
+        .create_automation_as(id, definition, 400, test_identity())
+        .unwrap_err();
+    assert_eq!(refusal, crate::automations::REMOVED_SINCE);
+    assert_eq!(
+        registry.automation(id).unwrap_err(),
+        crate::automations::NOT_FOUND
+    );
+    assert!(registry.automations(None, 10).unwrap().is_empty());
+}
+
 #[test]
 fn automation_name_must_survive_pane_title_normalization() {
     let (mut registry, _directory, mut definition) = fixture();
@@ -2365,6 +2401,104 @@ fn succeed_run(registry: &mut Registry, run: &crate::agent_execution::Run, now: 
     registry.reconcile_automation_run(run.id, now + 1).unwrap();
 }
 
+/// Releases take turns on a store, and one that is older knows less of what
+/// the records say.
+#[test]
+fn a_run_its_agent_and_its_automation_keep_what_a_later_release_saved() {
+    use crate::agent_execution::State;
+    let (mut registry, _directory, mut definition) = fixture();
+    definition.session_mode = SessionMode::Fresh;
+    let automation = registry
+        .create_automation(definition, 100, test_identity())
+        .unwrap();
+    let (firing, agent, run) = started_run(&mut registry, &automation, 200);
+    let rows = [
+        (
+            "automations",
+            automation.id.to_string(),
+            "$.definition.agent",
+        ),
+        ("automation_firings", firing.to_string(), "$.trigger.manual"),
+        ("agents", agent.id.to_string(), "$.spec"),
+        ("agent_runs", run.id.to_string(), "$.result"),
+    ];
+    for (table, id, inside) in &rows {
+        let changed = registry
+            .db
+            .execute(
+                &format!(
+                    "UPDATE {table} SET record=json_set(record,'$.later','top','{inside}.later','inside')
+                     WHERE id=?1"
+                ),
+                [id],
+            )
+            .unwrap();
+        assert_eq!(changed, 1);
+    }
+
+    succeed_run(&mut registry, &run, 210);
+    let source = agent.session.as_ref().unwrap();
+    assert!(registry.retire_agent_process(source, 220).unwrap());
+    let agent = registry.agent(agent.id).unwrap();
+    registry
+        .finish_automation_release(firing, &agent, 230)
+        .unwrap();
+
+    assert!(agent.closed);
+    assert_eq!(registry.agent_run(run.id).unwrap().state, State::Succeeded);
+    assert_eq!(
+        registry.automation_firing(firing).unwrap().state,
+        FiringState::Succeeded
+    );
+    assert_eq!(
+        registry.automation(automation.id).unwrap().active_firing,
+        None
+    );
+    for (table, id, inside) in &rows {
+        let kept: (Option<String>, Option<String>) = registry
+            .db
+            .query_row(
+                &format!(
+                    "SELECT json_extract(record,'$.later'),json_extract(record,'{inside}.later')
+                     FROM {table} WHERE id=?1"
+                ),
+                [id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(kept, (Some("top".into()), Some("inside".into())), "{table}");
+    }
+}
+
+/// It is never due here either, and stays as it was saved.
+#[test]
+fn an_automation_that_cannot_be_read_hides_no_other() {
+    let (mut registry, _directory, definition) = fixture();
+    let [later, other] = [(); 2].map(|()| {
+        let created = registry
+            .create_automation(definition.clone(), 100, test_identity())
+            .unwrap();
+        enable_fixture(&mut registry, &created)
+    });
+    registry
+        .db
+        .execute(
+            "UPDATE automations SET next_due_ms=1,
+                 record=json_set(record,'$.definition.agent.provider','Later'),
+                 summary=json_set(summary,'$.provider','Later') WHERE id=?1",
+            [later.id.to_string()],
+        )
+        .unwrap();
+    let listed = registry.automations(None, 1).unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].id, other.id);
+    let due = registry.due_automations(60_000, 1).unwrap();
+    assert_eq!(due.len(), 1);
+    assert_eq!(due[0].id, other.id);
+    assert_eq!(registry.next_automation_deadline(0).unwrap(), Some(60_000));
+    assert!(registry.automation(later.id).is_err());
+}
+
 #[test]
 fn a_background_run_is_shown_only_while_it_needs_the_person() {
     use crate::{agent_execution::Update, model::CardId};
@@ -4580,6 +4714,31 @@ fn completed_interrupted_precheck_pauses_without_accepting_or_inventing_an_agent
         event
     );
     assert!(!event.enabled);
+}
+
+#[test]
+fn automations_stay_with_a_folder_that_becomes_a_git_project() {
+    let (mut registry, _directory, definition) = fixture();
+    let repository = definition.agent.target.repository.clone();
+    let created = registry
+        .create_automation(definition, 100, test_identity())
+        .unwrap();
+    let upgraded = registry
+        .apply(&ModelEdit::OpenProject {
+            repository: repository.clone(),
+            name: "Automation fixture".into(),
+            kind: ProjectKind::Git,
+        })
+        .unwrap();
+    assert_eq!(upgraded.model.projects[0].kind, ProjectKind::Git);
+    assert_eq!(registry.automation(created.id).unwrap(), created);
+    assert_eq!(
+        registry
+            .project_automations(&repository, None, 10)
+            .unwrap()
+            .len(),
+        1
+    );
 }
 
 #[test]

@@ -155,8 +155,8 @@ pub(super) enum NoticeKey {
     /// Sending a pasted image or dropped files to a terminal's device: one
     /// key per transfer, so the first to finish withdraws only its own.
     TerminalTransfer(uuid::Uuid),
-    /// Creating a pull request: one key per submission, so the first to be
-    /// answered withdraws only its own.
+    /// Creating a pull request, and publishing its branch first: one key per
+    /// submission, so the first to be answered withdraws only its own.
     PullRequestCreation(uuid::Uuid),
     /// An incoming shared change held behind this editor's unsaved work.
     SharedEditorChange(CardId),
@@ -177,11 +177,14 @@ pub(super) enum NoticeKey {
     /// Saved panes that still need attention after the window opens.
     StartupPaneRecovery,
     ClipboardRead,
-    /// Copying something that took a moment to prepare. The next such copy
+    /// What became of a copy, once the clipboard answered. The next such copy
     /// replaces this, or withdraws it.
     ClipboardWrite,
     /// A slot the workspace has no room for, past Panes side by side.
     SlotLimit,
+    /// Saving the window as it closed, which failed. Retrying the close, or
+    /// leaving the application, withdraws it so a repeated failure is
+    /// announced again.
     WindowCloseSave,
     /// An update waiting for this window to be ready, or for its review to be
     /// answered here once it is. The window getting ready, or the update
@@ -189,6 +192,12 @@ pub(super) enum NoticeKey {
     UpdateWaiting,
     /// A job whose update could not be verified.
     UpdateVerification(String),
+    /// cagents was updated to this version.
+    Updated(String),
+    /// This version didn't work here, so another one is back.
+    WentBack(String),
+    /// Updating couldn't begin. Trying again withdraws it.
+    UpdateRefused,
     /// Deleting this channel, which stopped short.
     ChannelDelete(crate::model::ChannelId),
     /// Opening this device file in this computer's app.
@@ -222,7 +231,7 @@ pub(super) enum NoticeKey {
     DiskNearlyFull,
     /// Preparing to check out the pull request reviewed in this card.
     PrCheckout(CardId),
-    /// Finding the chat to ask about the lines selected in this card.
+    /// Finding the chat to ask about something quoted from this card.
     AskedLines(CardId),
     /// Pinning a card of the Work board. Pinning again withdraws it.
     WorkPin,
@@ -927,7 +936,9 @@ impl TransientNotice {
     /// work still under way.
     fn lifetime(&self) -> Option<Duration> {
         (self.severity == NoticeSeverity::Success && !self.kept).then_some(match self.key {
-            Some(NoticeKey::PaneMoved | NoticeKey::KeptDraft(_)) => NOTICE_OFFER_LIFETIME,
+            Some(NoticeKey::PaneMoved | NoticeKey::KeptDraft(_) | NoticeKey::Updated(_)) => {
+                NOTICE_OFFER_LIFETIME
+            }
             _ => NOTICE_SUCCESS_LIFETIME,
         })
     }
