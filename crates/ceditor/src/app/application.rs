@@ -2228,7 +2228,12 @@ impl Application for Editor {
                     Task::none()
                 }
                 Message::NewTab => self.new_tab(),
-                Message::SavedAs(id, result) => self.finish_save_as(id, result),
+                Message::SavedAs(id, result, replaces) => {
+                    if let Some(pending) = self.pending_save_as.get_mut(&id) {
+                        pending.replaces = replaces;
+                    }
+                    self.finish_save_as(id, result)
+                }
                 Message::NoteSaved(note, result) => self.open_saved_note(*note, result),
                 Message::AutoSave(enabled) => {
                     self.settings.editor_auto_save = enabled;

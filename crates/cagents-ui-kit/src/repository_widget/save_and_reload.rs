@@ -358,7 +358,7 @@ impl RepositoryRuntime {
                 (
                     document.path.clone(),
                     document.source.clone(),
-                    document.content.text(),
+                    document.as_written(&document.content.text()),
                     document.disk_hash,
                     document.revision,
                     document.history.revision(),
@@ -572,7 +572,7 @@ impl RepositoryRuntime {
                 (
                     document.path.clone(),
                     document.source.clone(),
-                    document.content.text(),
+                    document.as_written(&document.content.text()),
                     disk_hash,
                     disk_revision,
                     overwrite_current,
@@ -753,7 +753,7 @@ impl RepositoryRuntime {
             ))));
             return Task::none();
         }
-        let before: Arc<str> = Arc::from(version.text.as_str());
+        let before: Arc<str> = Arc::from(crate::editor::without_byte_order_mark(&version.text));
         let source = document.source.clone();
         let (syntax_theme, font) = (self.syntax_theme, self.editor_font);
         self.disk_comparison = Some(comparison(DiffState::Loading {

@@ -520,13 +520,15 @@ impl LspCodeAction {
     }
 }
 
-/// Server progress report, forwarded for a status line.
+/// The task a server is working on, forwarded for a status line. Each says all
+/// that is known of it, so one may replace another that was never read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LspProgress {
     pub token: String,
-    pub title: Option<String>,
+    pub title: String,
     pub message: Option<String>,
     pub percentage: Option<u32>,
+    /// It has ended, and nothing else is running.
     pub done: bool,
 }
 

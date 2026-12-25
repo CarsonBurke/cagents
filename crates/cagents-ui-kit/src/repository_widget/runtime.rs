@@ -3963,6 +3963,16 @@ impl RepositoryRuntime {
         }
     }
 
+    /// The live buffer as saving it writes it.
+    pub fn written_text(&self) -> Option<String> {
+        match &self.document {
+            DocumentState::Editable(document) => {
+                Some(document.as_written(&document.content.text()))
+            }
+            _ => None,
+        }
+    }
+
     pub fn selected_staging_selection(
         &self,
         stage: bool,
@@ -4277,7 +4287,7 @@ impl RepositoryRuntime {
     }
 
     /// Replaces `span` of the comparison's new side, which is the buffer's
-    /// text while the comparison is current.
+    /// text as it is written while the comparison is current.
     fn revert(
         &mut self,
         card: CardId,
@@ -4295,9 +4305,22 @@ impl RepositoryRuntime {
         let DocumentState::Editable(document) = &mut self.document else {
             return Task::none();
         };
-        let start = caret_for_offset(&document.content, span.start);
-        let end = caret_for_offset(&document.content, span.end);
+        // The buffer has no mark before its first line.
+        let mark = document.mark.len();
+        let first = span.start < mark;
+        let restored = if first {
+            document.as_edited(restored)
+        } else {
+            restored
+        };
+        let start = caret_for_offset(&document.content, span.start.saturating_sub(mark));
+        let end = caret_for_offset(&document.content, span.end.saturating_sub(mark));
         let kept = replaced.and_then(|replaced| {
+            let replaced = if first {
+                document.as_edited(&replaced)
+            } else {
+                replaced.as_str()
+            };
             Some(document.with_buffer_endings(start.line, restored))
                 .filter(|kept| **kept != *replaced)
         });
@@ -4680,8 +4703,10 @@ impl RepositoryRuntime {
             .file(&document.source)
             .is_some_and(|file| !file.changed() && !file.directory)
         {
-            self.working_diff.clean_baseline =
-                Some((document.path.clone(), document.saved_text.as_str().into()));
+            self.working_diff.clean_baseline = Some((
+                document.path.clone(),
+                document.as_written(&document.saved_text).into(),
+            ));
         } else if matches!(self.files, FileListState::Ready(_)) {
             self.working_diff.without_clean_baseline = Some(generations);
         }
@@ -4721,7 +4746,9 @@ impl RepositoryRuntime {
         else {
             return;
         };
-        if document.dirty || *model.after != *document.saved_text {
+        if document.dirty
+            || model.after.strip_prefix(document.mark) != Some(document.saved_text.as_str())
+        {
             return;
         }
         self.working_diff.additions = self.editor_lines(added_source_lines(model));
@@ -4888,6 +4915,7 @@ impl RepositoryRuntime {
         // Capture an O(1) persistent line-tree snapshot on the UI thread;
         // materialization and diffing run off-thread inside spawn_blocking.
         let snapshot = document.content.text_snapshot();
+        let mark = document.mark;
         if snapshot.len() as u64 > MAX_DIFF_SIDE_BYTES {
             self.working_diff.applied = self.working_diff.desired.clone();
             self.working_diff.gutter_applied = self.working_diff.desired.clone();
@@ -4912,25 +4940,24 @@ impl RepositoryRuntime {
         });
         cosmic::task::future(async move {
             let baseline = Arc::clone(&before);
-            let result = tokio::task::spawn_blocking(move || match mode {
-                WorkingDiffMode::GutterOnly => {
-                    let after = snapshot.without_cached_text().to_string_uncached();
-                    diff_added_source_lines(&baseline, &after, &cancellation)
-                        .ok()
-                        .map(WorkingDiffOutcome::Gutter)
-                }
-                WorkingDiffMode::Full => {
-                    let after = snapshot.without_cached_text().text();
-                    build_working_diff(
+            let result = tokio::task::spawn_blocking(move || {
+                let after = [mark, &snapshot.without_cached_text().to_string_uncached()].concat();
+                match mode {
+                    WorkingDiffMode::GutterOnly => {
+                        diff_added_source_lines(&baseline, &after, &cancellation)
+                            .ok()
+                            .map(WorkingDiffOutcome::Gutter)
+                    }
+                    WorkingDiffMode::Full => build_working_diff(
                         baseline,
-                        after,
+                        after.into(),
                         &source,
                         syntax_theme,
                         font,
                         ignore_whitespace,
                         &cancellation,
                     )
-                    .map(|model| WorkingDiffOutcome::Full(Box::new(model)))
+                    .map(|model| WorkingDiffOutcome::Full(Box::new(model))),
                 }
             })
             .await

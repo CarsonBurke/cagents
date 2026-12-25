@@ -584,7 +584,7 @@ impl editor::Editor for Editor {
                     editor.action(
                         font_system.raw(),
                         cosmic_text::Action::Scroll {
-                            pixels: lines as f32
+                            pixels: lines
                                 * buffer_from_editor(editor)
                                     .metrics()
                                     .line_height,

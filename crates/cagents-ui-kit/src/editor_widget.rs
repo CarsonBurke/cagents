@@ -25,6 +25,7 @@
 // IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
 // CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 use crate::editor_history::{self as history, Excerpt, TextChange};
+use crate::text_selection::edge_drag::{self, EdgeDrag};
 use cosmic::iced::advanced::text::{
     Blink,
     editor::Editor as _,
@@ -1287,6 +1288,9 @@ enum ScrollTarget {
 /// two-position oscillation. Hundreds of times below a visible pixel.
 const SEEK_ROW_EPSILON: f32 = 0.05;
 
+/// More lines than any document has, to scroll to either of its ends.
+const FARTHEST_SCROLL: f32 = i32::MAX as f32;
+
 /// Canonicalize a scroll position so captures round-trip: scrolling by lines
 /// accumulates ~1e-4px residue that flips line attribution at boundaries
 /// (reporting line 24 + 19.5999px instead of line 25 + 0px for the same
@@ -1379,9 +1383,9 @@ fn seek_scroll(
         let rows = shaped_rows.unwrap_or(1).max(1) as f32;
         let delta = if matches!(target, ScrollTarget::Fraction { fraction, .. } if fraction <= 0.0)
         {
-            -i32::MAX
+            -FARTHEST_SCROLL
         } else if matches!(target, ScrollTarget::Fraction { fraction, .. } if fraction >= 1.0) {
-            i32::MAX
+            FARTHEST_SCROLL
         } else if scroll.line < target_line {
             // Every intervening logical line occupies at least one row.
             // Unlike summing guessed layout sizes, this is a progress bound,
@@ -1389,26 +1393,25 @@ fn seek_scroll(
             (rows - current_row + (target_line - scroll.line - 1) as f32)
                 .ceil()
                 .max(1.0)
-                .min(i32::MAX as f32) as i32
         } else if scroll.line > target_line {
             -(current_row + (scroll.line - target_line) as f32)
                 .ceil()
                 .max(1.0)
-                .min(i32::MAX as f32) as i32
         } else {
             let mut target_row = match target {
-                ScrollTarget::Fraction { .. } => position.fract() * rows,
-                ScrollTarget::Position(position) => {
-                    (position.vertical + SEEK_ROW_EPSILON) / line_height
+                ScrollTarget::Fraction { .. } => (position.fract() * rows).floor(),
+                // A touchpad rests the text anywhere within a row.
+                ScrollTarget::Position(position) => position.vertical / line_height,
+            };
+            if let Some(shaped) = shaped_rows {
+                let last = shaped.max(1) as f32 - 1.0;
+                if target_row.floor() > last {
+                    target_row = last;
                 }
             }
-            .floor();
-            if let Some(shaped) = shaped_rows {
-                target_row = target_row.min(shaped.max(1) as f32 - 1.0);
-            }
-            (target_row - current_row).round() as i32
+            (target_row - current_row).clamp(-FARTHEST_SCROLL, FARTHEST_SCROLL)
         };
-        if delta == 0 {
+        if delta.abs() * line_height < SEEK_ROW_EPSILON {
             return;
         }
         editor.perform(Action::Scroll { lines: delta });
@@ -1461,8 +1464,8 @@ fn center_caret(
     }
     let rows = (height / line_height).floor().max(1.0) as i32;
     if let Some(top) = caret_top(editor, height) {
-        let delta = (top / line_height).round() as i32 - rows / 2;
-        if delta != 0 {
+        let delta = (top / line_height).round() - (rows / 2) as f32;
+        if delta != 0.0 {
             editor.perform(Action::Scroll { lines: delta });
             shape(editor);
         }
@@ -1550,13 +1553,13 @@ fn seed_splice_viewport(
 fn shape_after_splice(
     editor: &mut NativeEditor,
     previous: Option<ScrollPosition>,
-    scroll_lines: i32,
+    scroll_lines: f32,
     wrapping: Wrapping,
     mut shape: impl FnMut(&mut NativeEditor),
 ) {
     if let Some(previous) = previous {
         seed_splice_viewport(editor, previous, wrapping, &mut shape);
-        if scroll_lines != 0 {
+        if scroll_lines != 0.0 {
             editor.perform(Action::Scroll {
                 lines: scroll_lines,
             });
@@ -1611,7 +1614,7 @@ where
     // A rebuilt buffer first needs the old viewport, then ordinary caret
     // reveal. Seeding this after real metrics are known avoids eager shaping.
     pending_edit_scroll: Option<ScrollPosition>,
-    pending_edit_scroll_lines: i32,
+    pending_edit_scroll_lines: f32,
     // A jump asked for its caret in the middle of the viewport, as go-to-line
     // shows it, rather than at the nearest edge ordinary reveal settles for.
     center_caret: bool,
@@ -1720,7 +1723,7 @@ where
             reset_highlighter: true,
             pending_scroll: None,
             pending_edit_scroll: None,
-            pending_edit_scroll_lines: 0,
+            pending_edit_scroll_lines: 0.0,
             center_caret: false,
             horizontal: 0.0,
             reveal_horizontal: true,
@@ -1754,8 +1757,7 @@ where
         if let Action::Scroll { lines } = action
             && internal.pending_edit_scroll.is_some()
         {
-            internal.pending_edit_scroll_lines =
-                internal.pending_edit_scroll_lines.saturating_add(lines);
+            internal.pending_edit_scroll_lines += lines;
             return;
         }
         match &mut action {
@@ -1965,7 +1967,7 @@ where
     /// Restores after layout knows the current font, wrapping, and viewport.
     /// A subsequent explicit edit/caret move takes precedence over restoration.
     pub fn restore_scroll_position(&mut self, position: ScrollPosition) {
-        self.0.get_mut().pending_edit_scroll_lines = 0;
+        self.0.get_mut().pending_edit_scroll_lines = 0.0;
         self.0.get_mut().center_caret = false;
         self.0.get_mut().pending_scroll = Some(ScrollPosition {
             line: position.line,
@@ -2385,10 +2387,11 @@ pub struct State<Highlighter: text::Highlighter, Theme = cosmic::Theme> {
     preedit: Option<input_method::Preedit>,
     last_click: Option<mouse::Click>,
     drag_click: Option<mouse::click::Kind>,
+    /// Scrolls the text while that drag is held past the pane's edge.
+    edge_drag: EdgeDrag,
     /// Whether the keyboard has selected text here since the primary
     /// selection was last published.
     keyboard_selection: bool,
-    partial_scroll: f32,
     /// The last modifier state the compositor reported, because a wheel event
     /// carries none of its own and the Shift axis swap has to know.
     modifiers: keyboard::Modifiers,
@@ -2490,8 +2493,8 @@ where
             preedit: None,
             last_click: None,
             drag_click: None,
+            edge_drag: EdgeDrag::default(),
             keyboard_selection: false,
-            partial_scroll: 0.0,
             modifiers: keyboard::Modifiers::default(),
             scrollbar_grab: None,
             horizontal_grab: None,
@@ -2528,6 +2531,7 @@ where
             // it may have been told it held it.
             if state.content_identity != identity {
                 state.reported_focus = None;
+                state.drag_click = None;
             }
             state.content_identity = identity;
             state.pending_paste.clear();
@@ -3044,6 +3048,7 @@ where
 
         match event {
             Event::Window(window::Event::Unfocused) => {
+                state.drag_click = None;
                 if let Some(focus) = &mut state.focus {
                     focus.is_window_focused = false;
                 }
@@ -3090,12 +3095,32 @@ where
         } else {
             visible_cursor
         };
+        let line_height = f32::from(
+            self.line_height
+                .to_absolute(self.text_size.unwrap_or_else(|| renderer.default_size())),
+        );
+        let text_bounds = layout.bounds().shrink(self.text_padding());
+        state.edge_drag.update(
+            event,
+            cursor,
+            state.drag_click == Some(mouse::click::Kind::Single),
+            edge_drag::Text {
+                editor: layout.bounds(),
+                origin: text_bounds.position(),
+                visible: text_bounds.intersection(_viewport).unwrap_or(text_bounds),
+                line_height,
+                overflow: self.content.0.borrow().editor.overflow(),
+            },
+            shell,
+            on_edit,
+        );
         if let Some(update) = Update::from_event(
             event,
             state,
             layout.bounds(),
             self.text_padding(),
             input_cursor,
+            line_height,
             self.key_binding.as_deref(),
         ) {
             match update {
@@ -3171,12 +3196,8 @@ where
                     // longest line already fits - used to fall back to
                     // scrolling the document, which moved it along an axis the
                     // user had explicitly modified away from.
-                    let lines = if redirected { 0.0 } else { lines } + state.partial_scroll;
-                    state.partial_scroll = lines.fract();
-
-                    shell.publish(on_edit(Action::Scroll {
-                        lines: lines as i32,
-                    }));
+                    let lines = if redirected { 0.0 } else { lines };
+                    shell.publish(on_edit(Action::Scroll { lines }));
                     shell.capture_event();
                 }
                 Update::InputMethod(update) => match update {
@@ -3983,6 +4004,7 @@ impl<Message> Update<Message> {
         bounds: Rectangle,
         padding: Padding,
         cursor: mouse::Cursor,
+        line_height: f32,
         key_binding: Option<&dyn Fn(KeyPress) -> Option<Binding<Message>>>,
     ) -> Option<Self> {
         let binding = |binding| Some(Update::Binding(binding));
@@ -4063,7 +4085,7 @@ impl<Message> Update<Message> {
                             redirected: redirect(x, y),
                         },
                         mouse::ScrollDelta::Pixels { x, y } => Update::Scroll {
-                            lines: -y / 4.0,
+                            lines: -y / line_height,
                             horizontal: pan(x, y),
                             redirected: redirect(x, y),
                         },

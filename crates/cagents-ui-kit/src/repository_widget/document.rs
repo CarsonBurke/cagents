@@ -1,6 +1,16 @@
 use super::*;
 use crate::editor_history::Excerpt;
 
+/// A file's text, apart from the byte order mark it may begin with.
+fn split_mark(mut text: String) -> (&'static str, String) {
+    use crate::editor::BYTE_ORDER_MARK;
+    if !text.starts_with(BYTE_ORDER_MARK) {
+        return ("", text);
+    }
+    text.drain(..BYTE_ORDER_MARK.len());
+    (BYTE_ORDER_MARK, text)
+}
+
 impl EditorDocument {
     /// Whether the buffer is written as prose, Markdown or plain text, which
     /// [`crate::settings::EditorWrap::prose`] wraps.
@@ -20,6 +30,7 @@ impl EditorDocument {
         disk_hash: blake3::Hash,
         markdown: bool,
     ) -> Self {
+        let (mark, text) = split_mark(text);
         let content = text_editor::Content::with_text(&text);
         let saved_snapshot = content.text_snapshot();
         // The load inferred a nameless buffer's language from this same text,
@@ -41,6 +52,7 @@ impl EditorDocument {
             path,
             source,
             content,
+            mark,
             saved_snapshot,
             saved_text: text,
             saved_history_revision: 0,
@@ -92,6 +104,21 @@ impl EditorDocument {
             closers: Default::default(),
             matched_brackets: Default::default(),
         }
+    }
+
+    /// `text`, which the buffer holds or held, as the file has it.
+    pub(super) fn as_written(&self, text: &str) -> String {
+        [self.mark, text].concat()
+    }
+
+    /// `text`, as [`Self::as_written`] gave it, as the buffer has it.
+    pub(super) fn as_edited<'t>(&self, text: &'t str) -> &'t str {
+        text.strip_prefix(self.mark).unwrap_or(text)
+    }
+
+    /// Takes `text`, just read from the file, as the saved text.
+    fn take_saved_text(&mut self, text: String) {
+        (self.mark, self.saved_text) = split_mark(text);
     }
 
     pub(super) fn note_document_watch_error(&mut self, error: String) {
@@ -793,7 +820,7 @@ impl EditorDocument {
     fn ask_about(&mut self, origin: DiskVersionOrigin) {
         self.conflict = true;
         self.disk_version = Some(DiskVersion {
-            text: self.saved_text.clone(),
+            text: self.as_written(&self.saved_text),
             disk_hash: self.disk_hash,
             device_revision: self.device_revision,
             origin,
@@ -807,7 +834,9 @@ impl EditorDocument {
         &mut self,
         recovered: crate::editor::unsaved::Recovered,
     ) -> Vec<Option<LspTextEdit>> {
-        let edits = self.carry_text_made_from(&recovered.text, recovered.base, true);
+        // Copies once kept the mark as text.
+        let text = self.as_edited(&recovered.text).to_owned();
+        let edits = self.carry_text_made_from(&text, recovered.base, true);
         self.unsaved_copy = crate::editor::unsaved::UnsavedCopy::recovered(recovered);
         self.settle_unsaved_copy();
         if self.dirty {
@@ -938,7 +967,7 @@ impl EditorDocument {
         disk_hash: blake3::Hash,
     ) -> Vec<Option<LspTextEdit>> {
         self.closers = Default::default();
-        self.saved_text = text;
+        self.take_saved_text(text);
         self.file_read(disk_hash);
         let edits = self.replace_with_saved_text();
         // The file's own lines may now show another indentation.
@@ -1001,9 +1030,9 @@ impl EditorDocument {
     ) {
         // The snapshot is what tells a later return to these exact bytes,
         // typed or undone, that the buffer is clean.
+        self.take_saved_text(text);
         self.saved_snapshot =
-            text_editor::Content::<cosmic::Renderer>::with_text(&text).text_snapshot();
-        self.saved_text = text;
+            text_editor::Content::<cosmic::Renderer>::with_text(&self.saved_text).text_snapshot();
         self.device_revision = device_revision;
         self.settle_unconfirmed(device_revision);
         // No state in the history is known to hold these bytes, so none may
@@ -1027,9 +1056,9 @@ impl EditorDocument {
     ) {
         if self.durability_warning.is_none()
             && (self.error.is_none() || self.error_from_document_watch || self.conflict)
-            && content_matches(&self.content, &text)
+            && content_matches(&self.content, crate::editor::without_byte_order_mark(&text))
         {
-            self.saved_text = text;
+            self.take_saved_text(text);
             self.file_read(disk_hash);
             self.device_revision = device_revision;
             self.settle_unconfirmed(device_revision);

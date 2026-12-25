@@ -247,7 +247,7 @@ fn stale_producers_cannot_displace_current_staged_status_or_progress() {
         let old_progress = fixture
             .publish(LspProgress {
                 token: "old".into(),
-                title: Some("Old".into()),
+                title: "Old".into(),
                 message: None,
                 percentage: None,
                 done: false,
@@ -310,7 +310,7 @@ fn stale_producers_cannot_displace_current_staged_status_or_progress() {
             delivery,
             progress: LspProgress {
                 token: "new".into(),
-                title: Some("New".into()),
+                title: "New".into(),
                 message: None,
                 percentage: None,
                 done: false,
@@ -2326,6 +2326,7 @@ fn diagnostic_publication_and_shift_share_one_original_payload_across_mirrors() 
             tx,
             pending: Arc::new(PendingEvents::default()),
         },
+        running: RunningTasks::default(),
         retired: Arc::new(AtomicBool::new(false)),
     };
     let message = "λ".repeat(DIAGNOSTIC_PREVIEW_BYTES + 1);
@@ -5256,6 +5257,76 @@ fn progress_reaches_only_the_documents_of_the_emitting_session() {
             }
         }
         manager.shutdown();
+    });
+}
+
+/// A report names neither its task nor what it leaves unchanged, and a server
+/// runs several at once.
+#[test]
+fn progress_names_the_task_that_is_running_for_every_document() {
+    block_on(async {
+        let (mut manager, fixture) = progress_fixture().await;
+        let server = &fixture.handle;
+        let send = |token: &str, value: Value| {
+            server.notify("$/progress", json!({ "token": token, "value": value }));
+        };
+        let next = |doc: LspDocumentId| {
+            next_matching(&fixture.events, move |event| match event {
+                LspEvent::Progress {
+                    doc: at, progress, ..
+                } if *at == doc => Some((
+                    progress.title.clone(),
+                    progress.message.clone(),
+                    progress.percentage,
+                    progress.done,
+                )),
+                _ => None,
+            })
+        };
+        let shown = |title: &str, message: Option<&str>, percentage, done| {
+            (
+                title.to_owned(),
+                message.map(str::to_owned),
+                percentage,
+                done,
+            )
+        };
+
+        send("a", json!({ "kind": "begin", "title": "Indexing" }));
+        assert_eq!(
+            next(fixture.doc).await,
+            shown("Indexing", None, None, false)
+        );
+        send(
+            "a",
+            json!({ "kind": "report", "message": "1/2", "percentage": 50 }),
+        );
+        let half = shown("Indexing", Some("1/2"), Some(50), false);
+        assert_eq!(next(fixture.doc).await, half);
+        send("a", json!({ "kind": "report" }));
+        assert_eq!(next(fixture.doc).await, half);
+
+        // A file opened meanwhile is told at once.
+        let peer = LspDocumentId(2);
+        let reference = manager.documents[&fixture.doc].clone();
+        manager.open_for_test(
+            peer,
+            &reference.path,
+            &reference.worktree,
+            reference.language.clone(),
+            1,
+            "abc",
+        );
+        assert_eq!(next(peer).await, half);
+
+        send("b", json!({ "kind": "begin", "title": "Checking" }));
+        let checking = shown("Checking", None, None, false);
+        assert_eq!(next(peer).await, checking);
+        send("a", json!({ "kind": "end" }));
+        assert_eq!(next(peer).await, checking);
+        send("b", json!({ "kind": "end" }));
+        assert_eq!(next(peer).await, shown("Checking", None, None, true));
+        manager.begin_shutdown().await;
     });
 }
 

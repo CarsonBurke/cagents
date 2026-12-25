@@ -16165,6 +16165,24 @@ fn reverting_a_hunk_is_one_undoable_buffer_edit() {
     }
 }
 
+/// A comparison counts the byte order mark its file begins with, which the
+/// buffer leaves out.
+#[test]
+fn reverting_a_hunk_of_a_file_with_a_byte_order_mark_hits_its_lines() {
+    let card = CardId::new();
+    for (before, after, expected) in [
+        ("\u{feff}one\ntwo\n", "\u{feff}1\ntwo\n", "one\ntwo\n"),
+        ("\u{feff}one\ntwo\n", "\u{feff}one\n2\n", "one\ntwo\n"),
+        ("\u{feff}two\n", "\u{feff}one\ntwo\n", "two\n"),
+    ] {
+        let (mut runtime, _) = working_diff_runtime(card, before, after);
+        let hunk = runtime.current_diff_model().unwrap().hunk_ref(0).unwrap();
+        drop(runtime.update(RepositoryAction::RevertHunk { card, hunk }));
+        assert_eq!(buffer_text(&runtime), expected, "{after:?}");
+        assert_eq!(runtime.written_text().as_deref(), Some(before));
+    }
+}
+
 /// Reverting puts back the old lines' own endings, and leaves those of the
 /// lines between two changes, in a file that mixes them.
 #[test]

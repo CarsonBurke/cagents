@@ -348,7 +348,7 @@ fn apply_runtime_event_unifies_progress_failures_locations_and_desync() {
         RuntimeEventOutcome::RequestFailed(LspError::NoServer)
     ));
 
-    // Progress formats title + percentage and clears on done.
+    // Progress formats title + message + percentage and clears on done.
     let delivery = crate::lsp::LspDelivery::active_for_test();
     assert_eq!(
         state.apply_runtime_event(
@@ -358,8 +358,8 @@ fn apply_runtime_event_unifies_progress_failures_locations_and_desync() {
                 doc,
                 progress: LspProgress {
                     token: "tok".into(),
-                    title: Some("Indexing".into()),
-                    message: None,
+                    title: "Indexing".into(),
+                    message: Some("1/2".into()),
                     percentage: Some(42),
                     done: false,
                 },
@@ -368,7 +368,7 @@ fn apply_runtime_event_unifies_progress_failures_locations_and_desync() {
             policy,
             Some(&mut runtime),
         ),
-        RuntimeEventOutcome::Progress(Some("Indexing (42%)".into()))
+        RuntimeEventOutcome::Progress(Some("Indexing: 1/2 (42%)".into()))
     );
     assert_eq!(
         state.apply_runtime_event(
@@ -378,7 +378,7 @@ fn apply_runtime_event_unifies_progress_failures_locations_and_desync() {
                 doc,
                 progress: LspProgress {
                     token: "tok".into(),
-                    title: Some("Indexing".into()),
+                    title: "Indexing".into(),
                     message: None,
                     percentage: Some(100),
                     done: true,

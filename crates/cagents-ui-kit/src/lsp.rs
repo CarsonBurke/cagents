@@ -1017,6 +1017,17 @@ impl EventSink {
         }
     }
 
+    /// Passes `task` on to `doc` while the session of `retired` still has it.
+    fn emit_progress(&self, doc: LspDocumentId, task: &LspProgress, retired: &Arc<AtomicBool>) {
+        if let Some(delivery) = self.session_delivery(doc, retired) {
+            self.emit_now(LspEvent::Progress {
+                doc,
+                progress: task.clone(),
+                delivery,
+            });
+        }
+    }
+
     /// Discards everything staged for a document that is no longer open.
     fn forget(&self, doc: LspDocumentId) {
         self.pending
@@ -1490,6 +1501,28 @@ fn request_error(error: async_lsp::Error) -> LspError {
     }
 }
 
+/// What a session's server is working on, the newest last. It is kept for the
+/// session, so that a document opened meanwhile is told as well. Events go out
+/// while it is locked, so that each document's last one is the current one.
+#[derive(Debug, Clone, Default)]
+struct RunningTasks(Arc<Mutex<Vec<LspProgress>>>);
+
+impl RunningTasks {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Vec<LspProgress>> {
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Tells `doc` what the server is working on, if anything.
+    fn tell(&self, doc: LspDocumentId, events: &EventSink, retired: &Arc<AtomicBool>) {
+        let running = self.lock();
+        if let Some(task) = running.last() {
+            events.emit_progress(doc, task, retired);
+        }
+    }
+}
+
 struct SessionContext {
     key: SessionKey,
     launch: LaunchSpec,
@@ -1498,6 +1531,7 @@ struct SessionContext {
     events: EventSink,
     status: Arc<Mutex<LspStatus>>,
     completion_triggers: Arc<Mutex<Option<Vec<String>>>>,
+    running: RunningTasks,
     /// Set the moment the manager stops using this session, so a process that
     /// is still winding down cannot publish into the documents its
     /// replacement now owns.
@@ -1520,6 +1554,9 @@ impl SessionContext {
             .status
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = status.clone();
+        if matches!(status, LspStatus::Failed { .. }) {
+            self.running.lock().clear();
+        }
         for doc in self.snapshots.docs_for_session(&self.key) {
             let Some(delivery) = self.events.session_delivery(doc, &self.retired) else {
                 continue;
@@ -1531,6 +1568,8 @@ impl SessionContext {
                     delivery,
                 })
                 .await;
+            // A status starts afresh; the server may have begun before it.
+            self.running.tell(doc, &self.events, &self.retired);
         }
     }
 }
@@ -1540,7 +1579,19 @@ struct RouterState {
     key: SessionKey,
     snapshots: Arc<SnapshotStore>,
     events: EventSink,
+    running: RunningTasks,
     retired: Arc<AtomicBool>,
+}
+
+impl RouterState {
+    /// Progress is per server rather than per document, so every document of
+    /// *this* session sees it and the surface can show one indexing indicator.
+    /// Documents belonging to another server or root are none of its business.
+    fn publish_task(&self, task: &LspProgress) {
+        for doc in self.snapshots.docs_for_session(&self.key) {
+            self.events.emit_progress(doc, task, &self.retired);
+        }
+    }
 }
 
 fn build_router(context: &SessionContext) -> Router<RouterState> {
@@ -1548,6 +1599,7 @@ fn build_router(context: &SessionContext) -> Router<RouterState> {
         key: context.key.clone(),
         snapshots: Arc::clone(&context.snapshots),
         events: context.events.clone(),
+        running: context.running.clone(),
         retired: Arc::clone(&context.retired),
     });
     router.notification::<notification::PublishDiagnostics>(|state, params| {
@@ -1641,47 +1693,49 @@ fn publish_progress(state: &mut RouterState, params: &lsp_types::ProgressParams)
         lsp_types::NumberOrString::Number(value) => value.to_string(),
         lsp_types::NumberOrString::String(value) => value.clone(),
     };
-    let progress = match &params.value {
-        lsp_types::ProgressParamsValue::WorkDone(lsp_types::WorkDoneProgress::Begin(begin)) => {
-            LspProgress {
+    let lsp_types::ProgressParamsValue::WorkDone(value) = &params.value;
+    let mut running = state.running.lock();
+    let at = running.iter().position(|task| task.token == token);
+    match value {
+        lsp_types::WorkDoneProgress::Begin(begin) => {
+            if let Some(at) = at {
+                running.remove(at);
+            }
+            running.push(LspProgress {
                 token,
-                title: Some(begin.title.clone()),
+                title: begin.title.clone(),
                 message: begin.message.clone(),
                 percentage: begin.percentage,
                 done: false,
+            });
+        }
+        // A report leaves out what stands as it was.
+        lsp_types::WorkDoneProgress::Report(report) => {
+            let Some(at) = at else {
+                return;
+            };
+            let task = &mut running[at];
+            if report.message.is_some() {
+                task.message.clone_from(&report.message);
+            }
+            task.percentage = report.percentage.or(task.percentage);
+        }
+        lsp_types::WorkDoneProgress::End(_) => {
+            let Some(at) = at else {
+                return;
+            };
+            let ended = running.remove(at);
+            if running.is_empty() {
+                state.publish_task(&LspProgress {
+                    done: true,
+                    ..ended
+                });
+                return;
             }
         }
-        lsp_types::ProgressParamsValue::WorkDone(lsp_types::WorkDoneProgress::Report(report)) => {
-            LspProgress {
-                token,
-                title: None,
-                message: report.message.clone(),
-                percentage: report.percentage,
-                done: false,
-            }
-        }
-        lsp_types::ProgressParamsValue::WorkDone(lsp_types::WorkDoneProgress::End(end)) => {
-            LspProgress {
-                token,
-                title: None,
-                message: end.message.clone(),
-                percentage: None,
-                done: true,
-            }
-        }
-    };
-    // Progress is per server rather than per document, so every document of
-    // *this* session sees it and the surface can show one indexing indicator.
-    // Documents belonging to another server or root are none of its business.
-    for doc in state.snapshots.docs_for_session(&state.key) {
-        let Some(delivery) = state.events.session_delivery(doc, &state.retired) else {
-            continue;
-        };
-        state.events.emit_now(LspEvent::Progress {
-            doc,
-            progress: progress.clone(),
-            delivery,
-        });
+    }
+    if let Some(task) = running.last() {
+        state.publish_task(task);
     }
 }
 
@@ -2616,6 +2670,7 @@ struct SessionHandle {
     commands: commands::Sender,
     status: Arc<Mutex<LspStatus>>,
     completion_triggers: Arc<Mutex<Option<Vec<String>>>>,
+    running: RunningTasks,
     /// Shared with the session's router: set before the handle is dropped so
     /// a retiring server cannot publish into its replacement's documents.
     retired: Arc<AtomicBool>,
@@ -3346,6 +3401,7 @@ impl LspManager {
             Err(reason) => return self.unavailable(doc, reason),
         };
         self.events.bind(doc, Some(Arc::clone(&handle.retired)));
+        handle.running.tell(doc, &self.events, &handle.retired);
         // Sent unconditionally: the session decides whether this is the URI's
         // first `didOpen` or a full resynchronisation of an already open file.
         let _ = handle.commands.send(SessionCommand::Open {
@@ -4262,6 +4318,7 @@ impl LspManager {
             commands: tx,
             status: Arc::new(Mutex::new(LspStatus::Starting)),
             completion_triggers: Arc::new(Mutex::new(None)),
+            running: RunningTasks::default(),
             retired: Arc::new(AtomicBool::new(false)),
             retirement: Arc::new(tokio::sync::Notify::new()),
             process_group: Arc::new(PublishedGroup::default()),
@@ -4279,6 +4336,7 @@ impl LspManager {
             events: self.events.clone(),
             status: Arc::clone(&handle.status),
             completion_triggers: Arc::clone(&handle.completion_triggers),
+            running: handle.running.clone(),
             retired: Arc::clone(&handle.retired),
             retirement: Arc::clone(&handle.retirement),
             process_group: Arc::clone(&handle.process_group),

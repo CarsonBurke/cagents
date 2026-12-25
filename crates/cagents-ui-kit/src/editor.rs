@@ -515,7 +515,7 @@ pub(crate) fn read_file_at(
             source,
             content: FileContent::Editable { text, .. },
         }) => unsaved::find(&worktree.join(source)).and_then(|unsaved| {
-            if unsaved.text == *text {
+            if without_byte_order_mark(&unsaved.text) == without_byte_order_mark(text) {
                 unsaved.discard();
                 return None;
             }
@@ -535,6 +535,14 @@ pub(crate) fn read_file_at(
         origin: ReadOrigin::Local(root),
         result,
     })
+}
+
+/// What some editors begin a file with to say that it is UTF-8.
+pub(crate) const BYTE_ORDER_MARK: &str = "\u{feff}";
+
+/// `text`, read from a file, as an editor shows it.
+pub(crate) fn without_byte_order_mark(text: &str) -> &str {
+    text.strip_prefix(BYTE_ORDER_MARK).unwrap_or(text)
 }
 
 pub(crate) fn load_file_at(
@@ -1294,6 +1302,64 @@ fn save_file_with_hooks(
         content_hash: blake3::hash(text.as_bytes()),
         durability,
     })
+}
+
+/// Replaces the regular file at `path`, or the one a link there leads to, with
+/// `text` as [`save_file`] does, if it is still at `version`. Answers whether
+/// it was; another file, or none, is left as it is.
+pub fn replace_version(
+    path: &Path,
+    version: fs_safety::FileRevision,
+    text: &str,
+) -> Result<bool, FileIoError> {
+    let path = match fs::canonicalize(path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        path => path.map_err(io_error)?,
+    };
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name().map(Path::new)) else {
+        return Err(FileIoError::Io("the path names no file".into()));
+    };
+    let _protection = crate::worktree_cleanup::protect(parent).map_err(io_error)?;
+    let parent = worktree_root(parent)?;
+    let current = || {
+        fs_safety::metadata_beneath(&parent, name)
+            .is_ok_and(|entry| fs_safety::FileRevision::from_metadata(&entry) == version)
+    };
+    if !current() {
+        return Ok(false);
+    }
+    let Some(destination) =
+        fs_safety::open_beneath_writable(&parent, name).map_err(resolve_error)?
+    else {
+        return Err(FileIoError::Io("the file is read-only".into()));
+    };
+    let metadata = fs_safety::metadata_of(&destination).map_err(io_error)?;
+    if !metadata.is_file() {
+        return Err(FileIoError::Io("the path names no regular file".into()));
+    }
+    let published = publish_replacement(
+        &parent,
+        name,
+        &destination,
+        text.as_bytes(),
+        metadata.permissions(),
+        || {
+            current()
+                .then_some(())
+                .ok_or_else(|| io::Error::other("the file changed"))
+        },
+        fs_safety::sync_directory,
+    );
+    match published {
+        Ok(durability) => {
+            if let SaveDurability::Unconfirmed { error } = durability {
+                tracing::warn!(path = %path.display(), %error, "the disk did not confirm a save");
+            }
+            Ok(true)
+        }
+        Err(_) if !current() => Ok(false),
+        Err(error) => Err(error),
+    }
 }
 
 /// Writes `bytes` into a temporary sibling that carries the destination's

@@ -14524,7 +14524,7 @@ fn a_message_being_written_is_saved_without_anything_else_happening() {
 
     for action in [
         text_editor::Action::Move(text_editor::Motion::DocumentStart),
-        text_editor::Action::Scroll { lines: 1 },
+        text_editor::Action::Scroll { lines: 1.0 },
     ] {
         drop(app.update(Message::ChatUi(Action::Composer(target, action))));
         assert!(app.navigation_save.is_none(), "the draft is what it was");
