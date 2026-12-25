@@ -29,6 +29,8 @@ struct Observation {
     update: Update,
     /// The turn the provider was in when it said so.
     turn: Turn,
+    /// When that turn finished, if already known when observed.
+    finished_at: Option<u64>,
     at: u64,
 }
 
@@ -130,7 +132,11 @@ pub(in crate::host) fn observed(
     else {
         return;
     };
-    let turn = Turn::new(instance, handle.turn_generation());
+    let turn_num = handle.turn_generation();
+    let turn = Turn::new(instance, turn_num);
+    let finished_at = handle
+        .finished_at()
+        .filter(|_| handle.turn_generation() == turn_num);
     let first = {
         let mut pending = host.native_execution_observations().lock();
         let queue = pending.queues.entry(source).or_default();
@@ -138,6 +144,7 @@ pub(in crate::host) fn observed(
             run,
             update,
             turn,
+            finished_at,
             at: now(),
         }));
         queue.observations.len() == 1
@@ -266,6 +273,13 @@ fn drain(host: &SharedHost, source: Source) -> Result<(), String> {
                 return Ok(());
             };
             let provider_ended = handle.provider_confirmed_stopped();
+            let ended_turn = observation
+                .turn
+                .ended_turn(observation.finished_at.or_else(|| {
+                    handle
+                        .finished_at()
+                        .filter(|_| handle.turn_generation() == observation.turn.number())
+                }));
             let result = match store.as_deref_mut() {
                 Some(store) => store.record_native_agent_run_with_provider_end(
                     &session,
@@ -273,6 +287,7 @@ fn drain(host: &SharedHost, source: Source) -> Result<(), String> {
                     &observation.update,
                     observation.at,
                     provider_ended,
+                    Some(ended_turn),
                 ),
                 None => Err(ExecutionError::Storage(
                     "The agent execution registry is unavailable".into(),

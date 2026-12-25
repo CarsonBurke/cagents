@@ -58,8 +58,8 @@ use crate::{
     host::{
         chat::{Availability, recorded_agent_for_resume, trust::names_settings},
         model::{
-            Cause, HeldRun, KeptSettings as Kept, LimitWait, Moved, Registry, Unsaid, WaitPhase,
-            WaitsFor,
+            Cause, EndedTurn, HeldRun, KeptSettings as Kept, LimitWait, Moved, Registry, Unsaid,
+            WaitPhase, WaitsFor,
         },
         parting,
         state::LinedUp,
@@ -327,6 +327,18 @@ impl Turn {
         Self { instance, number }
     }
 
+    pub(in crate::host) fn number(self) -> u64 {
+        self.number
+    }
+
+    pub(in crate::host) fn ended_turn(self, finished_at: Option<u64>) -> EndedTurn {
+        EndedTurn {
+            instance: self.instance,
+            turn: self.number,
+            finished_at,
+        }
+    }
+
     /// The turn `chat` is in, or was in last.
     fn of(host: &SharedHost, chat: TerminalId) -> Option<Self> {
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
@@ -364,6 +376,18 @@ impl Ended {
             turn,
             finished: finished.filter(|_| Turn::of(host, chat) == Some(turn)),
         }
+    }
+
+    fn from_ended_turn(host: &SharedHost, chat: TerminalId, ended: EndedTurn) -> Self {
+        let turn = Turn::new(ended.instance, ended.turn);
+        let finished = ended
+            .finished_at
+            .or_else(|| Self::of(host, chat, turn).finished);
+        Self { turn, finished }
+    }
+
+    fn into_ended_turn(self) -> EndedTurn {
+        self.turn.ended_turn(self.finished)
     }
 }
 
@@ -631,12 +655,15 @@ impl Continuations {
     /// decides what comes next, so nothing up to there is carried on, however
     /// the stop is seen from now on.
     fn leave(&self, host: &SharedHost, chat: TerminalId, turn: Turn) {
-        let left = Ended::of(host, chat, turn);
+        self.leave_ended(chat, Ended::of(host, chat, turn));
+    }
+
+    fn leave_ended(&self, chat: TerminalId, left: Ended) {
         let mut state = self.state();
         if state
             .ended
             .get(&chat)
-            .is_none_or(|ended| ended.turn == turn || !ended.turn.ends(&turn))
+            .is_none_or(|ended| ended.turn == left.turn || !ended.turn.ends(&left.turn))
         {
             state.ended.insert(chat, left);
         }
@@ -653,11 +680,28 @@ impl Continuations {
             .collect();
         for (chat, turn) in running {
             let now = Ended::of(host, chat, turn);
+            let mut noted = None;
             if let Some(ended) = self.state().ended.get_mut(&chat)
                 && ended.turn == turn
                 && ended.finished.is_none()
             {
                 ended.finished = now.finished;
+                noted = now.finished;
+            }
+            if let Some(finished) = noted
+                && let Err(error) = with_registry(host, |registry| {
+                    let Some(agent) = registry.agent_for_session(chat)? else {
+                        return Ok(());
+                    };
+                    registry.note_ended_turn_finished_at(
+                        agent.id,
+                        turn.instance,
+                        turn.number,
+                        finished,
+                    )
+                })
+            {
+                tracing::warn!(%chat, %error, "cannot record when an ended turn finished");
             }
         }
     }
@@ -868,10 +912,14 @@ impl Continuations {
             });
             self.settle(chat, stop.turn, next.unwrap_or(Next::Settled));
             if next.is_none()
-                && let Some(run) = run
+                && let Some(held_run) = held.get(&chat)
             {
-                self.leave(host, chat, stop.turn);
-                if !give_up(host, run, None) {
+                let ended = held_run
+                    .ended_turn
+                    .map(|ended| Ended::from_ended_turn(host, chat, ended))
+                    .unwrap_or_else(|| Ended::of(host, chat, stop.turn));
+                self.leave_ended(chat, ended);
+                if !give_up(host, held_run.run, None, Some(ended.into_ended_turn())) {
                     due = sooner(due, after(now, RETRY));
                 }
             }
@@ -901,6 +949,25 @@ impl Continuations {
     ) -> Option<u64> {
         let mut due: Option<u64> = None;
         held.retain(|chat, held| {
+            if held.may_go_on
+                && let Some(mut ended) = held.ended_turn
+                && ended.finished_at.is_none()
+                && let Some(finished) =
+                    Ended::of(host, *chat, Turn::new(ended.instance, ended.turn)).finished
+            {
+                ended.finished_at = Some(finished);
+                held.ended_turn = Some(ended);
+                if let Err(error) = with_registry(host, |registry| {
+                    registry.note_held_turn_finished_at(
+                        held.run,
+                        ended.instance,
+                        ended.turn,
+                        finished,
+                    )
+                }) {
+                    tracing::warn!(%chat, run = %held.run, %error, "cannot record when a held turn finished");
+                }
+            }
             if held.waits_for_newer {
                 return true;
             }
@@ -970,10 +1037,17 @@ impl Continuations {
                 _ => None,
             };
             let Some(next) = next else {
-                if let Some(turn) = self.last_turn_of_run(host, *chat, held.stopped_ms) {
-                    self.leave(host, *chat, turn);
+                let ended = held
+                    .ended_turn
+                    .map(|ended| Ended::from_ended_turn(host, *chat, ended))
+                    .or_else(|| {
+                        self.last_turn_of_run(host, *chat, held.stopped_ms)
+                            .map(|turn| Ended::of(host, *chat, turn))
+                    });
+                if let Some(ended) = ended {
+                    self.leave_ended(*chat, ended);
                 }
-                if !give_up(host, held.run, None) {
+                if !give_up(host, held.run, None, ended.map(Ended::into_ended_turn)) {
                     due = sooner(due, after(now, RETRY));
                 }
                 return false;
@@ -1134,6 +1208,7 @@ impl Continuations {
         if session.launch.session_id.is_none() {
             return Ok(Verdict::Leave);
         }
+        let refused = refused_before_it_began(handle.failure().as_deref());
         {
             let registry = registry(host)?;
             let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
@@ -1159,7 +1234,16 @@ impl Continuations {
                 // Its owner follows its runs, which a prompt outside them
                 // would leave behind. Where a person took it over, only a
                 // turn of their own goes on, not a run that has just ended.
-                if !registry.agent_is_interactive(agent.id)? || self.has_ended(chat, &stop.turn) {
+                if !registry.agent_is_interactive(agent.id)?
+                    || self.has_ended(chat, &stop.turn)
+                    || registry.agent_turn_ended(
+                        agent.id,
+                        stop.turn.instance,
+                        stop.turn.number,
+                        stop.at,
+                        refused,
+                    )?
+                {
                     return Ok(Verdict::Leave);
                 }
             }
@@ -1167,10 +1251,7 @@ impl Continuations {
         // Only now is it sure that no run is about to be held for this stop. A
         // run the provider refused is sent its own prompt, and one refused as
         // it was asked to go on still has what it was to go on with.
-        if run.is_none()
-            && refused_before_it_began(handle.failure().as_deref())
-            && !self.asked_lately(lineage_of(host, chat)?, now)
-        {
+        if run.is_none() && refused && !self.asked_lately(lineage_of(host, chat)?, now) {
             return Ok(Verdict::Leave);
         }
         if loses_schedule(&handle, now) {
@@ -1886,8 +1967,11 @@ impl<'a> Attempt<'a> {
                     || why.to_owned(),
                     |trouble| format!("{why} The last attempt failed: {trouble}"),
                 );
+                let ended = self
+                    .turn
+                    .map(|turn| Ended::of(self.host, chat, turn).into_ended_turn());
                 change(self.host, run, |registry| {
-                    registry.end_held_run(run, &why, now())
+                    registry.end_held_run(run, &why, ended, now())
                 });
                 return Outcome::after(After::Over);
             }
@@ -3973,7 +4057,10 @@ pub(super) fn give_up_undecided(host: &SharedHost) {
             for (chat, held) in &held {
                 // A later version goes on with the others.
                 if !held.waits_for_newer && !wait_is_unreadable(host, *chat) {
-                    give_up(host, held.run, None);
+                    let ended = held
+                        .ended_turn
+                        .map(|ended| Ended::from_ended_turn(host, *chat, ended).into_ended_turn());
+                    give_up(host, held.run, None, ended);
                 }
             }
         }
@@ -4000,9 +4087,9 @@ fn sooner(due: Option<u64>, at: u64) -> Option<u64> {
 
 /// Fails the held `run` with the limit that stopped it, and `why` nothing
 /// carried it on where that is known. False where that could not be recorded.
-fn give_up(host: &SharedHost, run: RunId, why: Option<&str>) -> bool {
+fn give_up(host: &SharedHost, run: RunId, why: Option<&str>, ended: Option<EndedTurn>) -> bool {
     change(host, run, |registry| {
-        registry.give_up_held_run(run, why, now())
+        registry.give_up_held_run(run, why, ended, now())
     })
 }
 
