@@ -1338,8 +1338,8 @@ mod tests {
         use cagents::agent_execution::{Run, State};
         use cagents::automations::FiringState;
         let run = result.map(|result| Run {
-            id: firing.run.unwrap_or_else(cagents::model::RunId::new),
-            agent: firing.agent.unwrap_or_else(cagents::model::AgentId::new),
+            id: firing.run.unwrap_or_default(),
+            agent: firing.agent.unwrap_or_default(),
             state: match firing.state {
                 FiringState::Running => State::Running,
                 FiringState::Waiting => State::Waiting,
@@ -1771,7 +1771,7 @@ mod tests {
             assert!(request_deadline < wait_deadline);
             Err(timeout())
         });
-        assert_eq!(earlier_poll.unwrap_err().kind, "protocol");
+        assert_eq!(earlier_poll.unwrap_err().kind, "timeout");
     }
 
     #[test]

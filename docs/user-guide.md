@@ -1102,7 +1102,8 @@ A comment on a branch goes with it into its pull request, and stays listed after
 both are finished and off the board. One on a worktree without a branch stays
 with that worktree. A card the board shows as `branch:number` is named that way
 here too, and the branch's name alone means the branch's own card. Agents can
-read your comments, and only you can write them.
+read the comments. Those with Full approvals can write them too, and the list
+then names the agent's session.
 
 ### Who holds a card
 
@@ -1314,6 +1315,11 @@ gives the row a title and description of its own and a page to read them on.
 Until it has a pull request, press the branches button to list it. A worktree
 or chat whose work was filed links to that page. A selection of filed
 work can be dismissed together.
+
+An agent with Full approvals can review and settle filed work as you can: send
+feedback to the agent that wrote it or to a new chat, change its description,
+link its pull request, or discard it. The page shows its feedback as that
+agent's comment, and the work still counts as new to you.
 
 Candidates are on by default. To remove them, turn off **Candidates**
 under **Settings → Projects → Work**. The view, its button, links, palette
@@ -1770,8 +1776,11 @@ When an automation is paused because of its folder, `show` says so, and with
 `cagents automation enable` then turns it on.
 
 Read both revisions from `show`. Use the same request UUID when you retry a run
-whose answer was lost; a new one means a new run. `run-now` exits 4 if the run
-fails, is cancelled, or its outcome is unknown.
+whose answer was lost; a new one means a new run. `run-now` returns once the run
+is accepted, without waiting for it to end, so a run that fails later still exits
+0. It exits 4 only if the run could not start, or a retry finds it already failed,
+cancelled or interrupted. `cagents automation run FIRING_ID`, with the ID it prints
+first, shows how the run ended.
 [Automations for scripts](agent-execution.md#automations) has the definition file,
 pages and JSON.
 
@@ -1928,7 +1937,9 @@ items stay listed for 30 days.
 
 Turning the automation off, or changing it, leaves what waits in the queue. Like
 others that something starts, it can't be run by hand, and only you can set one
-up or change the queue.
+up. Agents with Full approvals can also change the queue, and one that queues an
+item is named with it in `cagents work steward`. Its run works with the
+automation's permissions, whoever queued it.
 
 ```sh
 cagents work steward                                # the queue, in order

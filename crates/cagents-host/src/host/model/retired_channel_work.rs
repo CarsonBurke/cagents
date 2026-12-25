@@ -354,6 +354,8 @@ mod tests {
         rows.remove("project_close_sequences").unwrap();
         rows.remove("scope_retired_panes").unwrap();
         rows.remove("detached_view_operations").unwrap();
+        // The build that opened the store last.
+        rows.remove("last_opened").unwrap();
         for table in [
             "local_pane_chat_drafts",
             "local_pane_chat_replacements",
@@ -384,6 +386,7 @@ mod tests {
             "automation_merge_arms",
             "automation_merge_starts",
             "automation_steward_queue",
+            "holds",
         ]
         .into_iter()
         .chain(super::super::command_schema::TABLE_NAMES)

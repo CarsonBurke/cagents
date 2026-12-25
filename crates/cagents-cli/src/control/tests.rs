@@ -176,6 +176,61 @@ fn a_refused_request_is_answered_in_the_daemons_words() {
     }
 }
 
+#[test]
+fn protocol_error_classifies_reply_timeouts_and_unwraps_unsent_errors() {
+    use cagents::terminal_ipc::FrameError;
+
+    let reply_timeout = || ControlError::ReplyTimeout {
+        timeout: Duration::from_secs(5),
+        error: FrameError::Io(io::ErrorKind::TimedOut.into()),
+    };
+
+    let timed_out = protocol_error(reply_timeout());
+    assert_eq!(timed_out.kind, "timeout");
+    assert_eq!(error_exit_code(&timed_out), ExitCode::from(3));
+
+    let unsent_closed = protocol_error(ControlError::NotSent(Box::new(
+        ControlError::ConnectionClosed,
+    )));
+    assert_eq!(unsent_closed.kind, "connection");
+    assert_eq!(error_exit_code(&unsent_closed), ExitCode::FAILURE);
+
+    let unsent_timeout = protocol_error(ControlError::NotSent(Box::new(reply_timeout())));
+    assert_eq!(unsent_timeout.kind, "timeout");
+    assert_eq!(error_exit_code(&unsent_timeout), ExitCode::from(3));
+
+    let nested_unsent = protocol_error(ControlError::NotSent(Box::new(ControlError::NotSent(
+        Box::new(ControlError::ConnectionClosed),
+    ))));
+    assert_eq!(nested_unsent.kind, "connection");
+
+    let timed_out_frame = protocol_error(ControlError::Frame(FrameError::Io(
+        io::ErrorKind::TimedOut.into(),
+    )));
+    assert_eq!(timed_out_frame.kind, "timeout");
+    assert_eq!(error_exit_code(&timed_out_frame), ExitCode::from(3));
+}
+
+#[test]
+fn error_exit_code_maps_timeouts_and_shutdown_timeouts_to_three() {
+    assert_eq!(
+        error_exit_code(&AppError::new("timeout", "timed out")),
+        ExitCode::from(3)
+    );
+    assert_eq!(
+        error_exit_code(&AppError::new("shutdown_timeout", "still draining")),
+        ExitCode::from(3)
+    );
+    assert_eq!(
+        error_exit_code(&AppError::new("protocol", "bad request")),
+        ExitCode::FAILURE
+    );
+    assert_eq!(
+        error_exit_code(&AppError::new("connection", "closed")),
+        ExitCode::FAILURE
+    );
+}
+
 /// Every caller that formats a refusal (CLI, tray, stop dialog, update)
 /// shows a busy daemon as busy, not as a rejected request with an
 /// internal-error code. Any other failure reads in the daemon's own words too.
@@ -1529,10 +1584,12 @@ fn a_rebuild_stop_timeout_reports_an_unfinished_stop() {
     let message = "the daemon (process 7) did not exit within 30 seconds of SIGTERM";
     let timeout = rebuild_stop_error(io::Error::new(io::ErrorKind::TimedOut, message).into());
     assert_eq!(timeout.kind, "shutdown_timeout");
+    assert_eq!(error_exit_code(&timeout), ExitCode::from(3));
     assert_eq!(timeout.message, message, "no runtime-preparation prefix");
     assert_eq!(timeout.details.unwrap()["stopped"], json!(false));
     let other = rebuild_stop_error(io::Error::other("refused").into());
     assert_eq!(other.kind, "daemon_process");
+    assert_eq!(error_exit_code(&other), ExitCode::FAILURE);
     assert_eq!(other.message, "refused");
 }
 

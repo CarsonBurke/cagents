@@ -20,12 +20,12 @@ impl Carrier for SshCarrier {
     fn admit(
         &self,
         device: &Device,
-        no_start: bool,
+        unattended: bool,
         waiting_since: Option<SystemTime>,
     ) -> Admission {
         Destination::of(&device.host).map_or(Admission::Start(Plan::default()), |destination| {
             destination.admission(
-                no_start,
+                unattended,
                 waiting_since,
                 shared_ssh::leads_shared_masters,
                 SystemTime::now(),
