@@ -2952,7 +2952,9 @@ fn argv_summary(command: &CommandSpec) -> String {
 /// `git diff`: a refresh loop that spins Git processes for as long as the
 /// window is open.
 /// The comparison itself is unaffected, because a diff reads content rather
-/// than trusting the stat cache.
+/// than trusting the stat cache. Only `--name-only`, `--name-status` and
+/// `--raw` don't: against the working tree they also name files that were
+/// written again with the same content.
 ///
 /// [`git_read`] says what the rest is for.
 #[doc(hidden)]
