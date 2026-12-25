@@ -50,6 +50,23 @@ fn same_removal_source(captured: &CardKind, current: &CardKind) -> bool {
     }
 }
 
+/// Whether `current` is a pane that `captured` already recorded, rather than
+/// one opened since. Its project being read again, its chat going on or
+/// another file shown in it make no new pane of it; other work in it does.
+fn same_removal_pane(captured: &CardState, current: &CardState) -> bool {
+    captured.id == current.id
+        && captured.generation == current.generation
+        && match (&captured.kind, &current.kind) {
+            (CardKind::Terminal(captured), CardKind::Terminal(current)) => {
+                captured.id == current.id
+            }
+            (CardKind::Chat(captured), CardKind::Chat(current)) => captured.id == current.id,
+            (captured, current) => {
+                std::mem::discriminant(captured) == std::mem::discriminant(current)
+            }
+        }
+}
+
 fn removal_device_key() -> Option<(String, String, String)> {
     crate::device::selected().map(|device| {
         (
@@ -2588,25 +2605,20 @@ impl Cagents {
         })
     }
 
-    /// Goes on with a deletion whose language servers have stopped. If the
-    /// workspace began to reopen meanwhile, or already became another, the
-    /// deletion meets the checks of one held from the start.
+    /// Goes on with a deletion whose language servers have stopped. Anything
+    /// may have changed meanwhile, so it meets the checks of a held deletion:
+    /// now, or once a workspace that is reopening has settled.
     fn continue_worktree_deletion(&mut self, held: HeldDeletion) -> Task<Message> {
-        let reopening = self.workspace_write_held();
         let Some(id) = held.target.worktree else {
             return Task::none();
         };
-        let Some(deletion) = self.project_ui.deletions.get_mut(&id).filter(|deletion| {
+        if !self.project_ui.deletions.get(&id).is_some_and(|deletion| {
             deletion.failure.is_none() && deletion.started_at == held.started_at
-        }) else {
+        }) {
             return Task::none();
-        };
-        if !reopening && held.registry == self.workspace_model.identity {
-            deletion.started_at = Instant::now();
-            return self.run_worktree_deletion(held.target, held.capture);
         }
         self.project_ui.held_worktree_deletions.insert(id, held);
-        if reopening {
+        if self.workspace_write_held() {
             Task::none()
         } else {
             self.resume_workspace_worktree_deletions()
@@ -2657,11 +2669,16 @@ impl Cagents {
                     "Your projects changed while the deletion waited, so nothing was deleted.",
                 ))
             } else {
-                let original = self.original_removal_cards(&held.target, &held.capture);
                 self.capture_worktree_removal(&held.target)
                     .cards
                     .iter()
-                    .any(|owner| !original.contains(&owner.state.id))
+                    .any(|owner| {
+                        !held
+                            .capture
+                            .cards
+                            .iter()
+                            .any(|captured| same_removal_pane(&captured.state, &owner.state))
+                    })
                     .then(|| {
                         Failure::reconfirm(
                             "Panes opened in the worktree while the deletion waited, so \

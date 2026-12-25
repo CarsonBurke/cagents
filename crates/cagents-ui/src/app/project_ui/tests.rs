@@ -1704,7 +1704,10 @@ fn begin_removal(app: &mut Cagents, target: &Target) {
 /// stopping for a while: it never closes its connection.
 async fn removal_with_a_slow_server() -> (
     Cagents,
-    (tempfile::TempDir, crate::lsp::test_support::ProgressFixture),
+    (
+        [tempfile::TempDir; 2],
+        crate::lsp::test_support::ProgressFixture,
+    ),
     Target,
     CardId,
 ) {
@@ -1723,8 +1726,16 @@ async fn removal_with_a_slow_server() -> (
     std::fs::write(target.path.join("lib.rs"), "buffer\n").unwrap();
     let card = removal_pane(&mut app, &target, false, "lib.rs");
     assert!(app.lsp_document(card).is_some());
+    // Where the window saves, without which it deletes nothing.
+    let storage = tempfile::tempdir().unwrap();
+    let (session, _) = SessionRuntime::open(
+        storage.path().join("state.sqlite3"),
+        crate::model::BootId::new("test"),
+    )
+    .unwrap();
+    app.session = Some(session);
     begin_removal(&mut app, &target);
-    (app, (root, server), target, card)
+    (app, ([root, storage], server), target, card)
 }
 
 /// What the only step of `task` answers.
@@ -1802,6 +1813,85 @@ async fn a_workspace_that_reopens_while_a_server_stops_holds_the_deletion() {
         );
         app.lsp_ui.manager.begin_shutdown().await;
     }
+}
+
+/// A workspace that reopens and settles before the language server stops is
+/// no longer reopening by then, so the deletion is checked all the same. The
+/// project being read again meanwhile, as when another of its worktrees was
+/// deleted, is no reason to ask again.
+#[tokio::test]
+async fn a_workspace_that_settles_while_a_server_stops_has_the_deletion_checked() {
+    for opened in [false, true] {
+        let (mut app, _fixture, target, _card) = removal_with_a_slow_server().await;
+        let id = target.worktree.unwrap();
+        let capture = app.capture_worktree_removal(&target);
+        let task = app.run_worktree_deletion(target.clone(), capture);
+        app.set_workspace_reopening(Some(shared_views::WorkspaceReopening::Unverified));
+        app.repository_load.next_generation(target.project);
+        if opened {
+            removal_pane(&mut app, &target, false, "other.rs");
+        }
+        app.set_workspace_reopening(None);
+
+        let answer = removal_answer(task).await;
+        let task = app.handle_project_action(answer);
+        assert!(app.project_ui.held_worktree_deletions.is_empty());
+        if opened {
+            let failure = app.project_ui.deletions[&id].failure.clone().unwrap();
+            assert!(failure.reconfirm, "{failure:?}");
+        } else {
+            assert!(app.project_ui.is_deleting(id));
+            let answer = removal_answer(task).await;
+            assert!(matches!(answer, Action::Deleted { .. }), "{answer:?}");
+        }
+        app.lsp_ui.manager.begin_shutdown().await;
+    }
+}
+
+/// A file still being saved into the worktree keeps it from being deleted,
+/// also when the save began after the deletion was confirmed.
+#[tokio::test]
+async fn a_save_begun_while_a_server_stops_refuses_the_deletion() {
+    let (mut app, _fixture, target, card) = removal_with_a_slow_server().await;
+    let id = target.worktree.unwrap();
+    let capture = app.capture_worktree_removal(&target);
+    let task = app.run_worktree_deletion(target, capture);
+    let CardKind::Repository(view) = app.card_state(card).unwrap().kind.clone() else {
+        panic!("an editor")
+    };
+    let (mut runtime, _) = repository_widget::RepositoryRuntime::post_persist_failure_fixture(card);
+    runtime.descriptor = view;
+    assert!(runtime.is_saving());
+    app.cards
+        .insert(card, CardRuntime::Repository(Box::new(runtime)));
+
+    let answer = removal_answer(task).await;
+    drop(app.handle_project_action(answer));
+    let failure = app.project_ui.deletions[&id].failure.clone().unwrap();
+    assert!(!failure.reconfirm, "{failure:?}");
+    assert!(failure.reason.contains("pending file saves"), "{failure:?}");
+    app.lsp_ui.manager.begin_shutdown().await;
+}
+
+/// Only the first answer of the deletion under way goes on with it.
+#[tokio::test]
+async fn a_repeated_or_old_answer_about_stopped_servers_changes_nothing() {
+    let (mut app, _fixture, target, _card) = removal_with_a_slow_server().await;
+    let id = target.worktree.unwrap();
+    let capture = app.capture_worktree_removal(&target);
+    let task = app.run_worktree_deletion(target.clone(), capture);
+    let answer = removal_answer(task).await;
+
+    assert!(app.handle_project_action(answer.clone()).units() > 0);
+    assert_eq!(app.handle_project_action(answer.clone()).units(), 0);
+    // It failed, and was started again.
+    app.project_ui.deletions.get_mut(&id).unwrap().failure = Some(Failure::retry("refused"));
+    assert_eq!(app.handle_project_action(answer.clone()).units(), 0);
+    begin_removal(&mut app, &target);
+    assert_eq!(app.handle_project_action(answer).units(), 0);
+    assert!(app.project_ui.held_worktree_deletions.is_empty());
+    assert!(app.project_ui.is_deleting(id));
+    app.lsp_ui.manager.begin_shutdown().await;
 }
 
 /// A server started during the deletion would run in the worktree, and have
