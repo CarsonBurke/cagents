@@ -733,6 +733,12 @@ pub enum Message {
         worktree: PathBuf,
         result: Result<Box<crate::worktree_setup::SetupPreparation>, String>,
     },
+    /// The daemon that will run a worktree's setup commands reserved the ID
+    /// of their terminal, or couldn't.
+    SetupTerminalReserved {
+        recipe: Box<LaunchRecipe>,
+        id: Result<TerminalId, String>,
+    },
     WorktreeInputResolved {
         project_id: ProjectId,
         operation_id: crate::model::OperationId,

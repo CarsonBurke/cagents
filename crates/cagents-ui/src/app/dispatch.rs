@@ -2663,6 +2663,9 @@ impl Cagents {
             Message::WorktreeSetupPrepared { worktree, result } => {
                 self.finish_worktree_setup_prepare(worktree, result.map(|prep| *prep))
             }
+            Message::SetupTerminalReserved { recipe, id } => {
+                self.finish_setup_terminal_reservation(*recipe, id)
+            }
             Message::WorktreeInputResolved {
                 project_id,
                 operation_id,

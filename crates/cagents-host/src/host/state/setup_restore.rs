@@ -54,7 +54,7 @@ pub(super) fn retain_pane(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::{
         model::{BootId, CardId, CardKind, HostIncarnation, HostSessionId, LaunchRecipe},
@@ -62,7 +62,7 @@ mod tests {
         workspace_model::views::{Pane, Scope},
     };
 
-    fn isolated_fixture(name: &str) -> bool {
+    pub(in crate::host::state) fn isolated_fixture(name: &str) -> bool {
         use crate::{host::fixture_test, process::CommandSpec};
         let name = fixture_test::libtest_name(name);
         const MARKER: &str = "CAGENTS_SETUP_RESTORE_FIXTURE";
@@ -83,7 +83,7 @@ mod tests {
         true
     }
 
-    struct CloseFixtureTerminals(SharedHost);
+    pub(in crate::host::state) struct CloseFixtureTerminals(pub(in crate::host::state) SharedHost);
     impl Drop for CloseFixtureTerminals {
         fn drop(&mut self) {
             let handles = self
@@ -453,7 +453,7 @@ mod tests {
                 .unwrap_err(),
         ] {
             assert_eq!(error.code, ProtocolErrorCode::InvalidRequest);
-            assert!(error.message.contains("review and explicitly resume"));
+            assert!(error.message.contains("only once"));
         }
         let state = host.lock().unwrap();
         assert!(state.terminals.is_empty());
