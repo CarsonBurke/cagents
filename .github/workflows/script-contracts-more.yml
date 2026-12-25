@@ -51,7 +51,9 @@ jobs:
         id: setup
         if: steps.plan.outputs.units != '[]'
 
+      # Its limit and `exec` are explained in script-contracts.yml.
       - name: Run this job's suites
+        timeout-minutes: 10
         if: steps.plan.outputs.units != '[]'
         env:
           UNITS: ${{ steps.plan.outputs.units }}
