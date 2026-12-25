@@ -11163,6 +11163,8 @@ fn agent_taking_messages(host: &SharedHost, mut request: Submit, root: &Path) ->
     std::fs::write(root.join("takes-steers"), "").unwrap();
     request.prompt = "HOLD_TAKING_MESSAGES".into();
     let accepted = submit(host, &Authority::default(), request).unwrap();
+    // The run is accepted before its chat opens.
+    eventually(|| root.join("turn-open").exists(), "the turn never opened");
     let handle = chat_handle(host, accepted.agent.id);
     eventually(
         || handle.courier_entry() == Some(chat::runtime::CourierEntry::Steer),
