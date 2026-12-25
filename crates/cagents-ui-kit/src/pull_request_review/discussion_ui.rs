@@ -313,7 +313,7 @@ pub(super) struct DiscussionState {
     /// The write in flight, or the last one.
     write: Write,
     unknown: Option<String>,
-    loading: bool,
+    pub(super) loading: bool,
     /// A write may have changed the pending comments since they were read.
     rewritten: bool,
     drafts_saved: bool,
