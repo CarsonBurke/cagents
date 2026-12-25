@@ -492,11 +492,6 @@ impl Stager<'_> {
     }
 }
 
-/// Whether `text` is how cagents writes a version.
-pub fn is_version(text: &str) -> bool {
-    Version::parse(text).is_ok_and(|version| version.to_string() == text)
-}
-
 /// Keeps every other attempt out until it is dropped.
 fn only_one(install: &Install) -> Result<Only> {
     let incoming = install.incoming();
