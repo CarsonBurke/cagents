@@ -163,6 +163,9 @@ pub(super) struct SidebarProjectsProps {
     device: Option<String>,
     beside_start_page: bool,
     steward_queue: bool,
+    /// What became of opening a first project. `Ready` once there is one: a
+    /// project shows its own state.
+    first_project: SidebarDataState,
     nav: FastEq<NavigationListState>,
     unavailable_projects: FastEq<Vec<UnavailableProject>>,
     other_folders: FastEq<Vec<SidebarCard>>,
@@ -189,6 +192,11 @@ impl SidebarProjectsProps {
             device: model.device.clone(),
             beside_start_page: model.beside_start_page,
             steward_queue: model.steward_queue,
+            first_project: if model.has_project_rows() {
+                SidebarDataState::Ready
+            } else {
+                model.first_project_state().clone()
+            },
             nav: FastEq(state.nav.clone()),
             unavailable_projects: FastEq(model.unavailable_projects.clone()),
             other_folders: FastEq(model.other_folders.clone()),
@@ -1139,9 +1147,12 @@ pub(super) fn body<'a>(
     compact: bool,
     modal_open: bool,
 ) -> Element<'a, SidebarAction> {
-    match &model.data_state {
-        SidebarDataState::Loading => loading(),
-        SidebarDataState::Error(message) => error(message, compact, modal_open),
+    let middle = |state: Element<'static, SidebarAction>| -> Element<'a, SidebarAction> {
+        widget::container(state).center(Length::Fill).into()
+    };
+    match model.first_project_state() {
+        SidebarDataState::Loading => middle(loading()),
+        SidebarDataState::Error(message) => middle(error(message, compact, modal_open)),
         SidebarDataState::Ready => build_project_list(&SidebarProjectsProps::capture(
             model, state, compact, modal_open,
         )),
@@ -1199,7 +1210,15 @@ pub(super) fn build_project_list(props: &SidebarProjectsProps) -> Element<'stati
     // Search results are revealed while their input is available, including
     // the compact popover. Otherwise preserve explicit project collapses.
     let searching = (!compact || nav.controls_expanded) && !nav.query.trim().is_empty();
+    let first_project = match &props.first_project {
+        SidebarDataState::Ready => None,
+        SidebarDataState::Loading => Some(loading()),
+        SidebarDataState::Error(message) => Some(error(message, compact, modal_open)),
+    };
     if projects.is_empty() && unavailable.is_empty() && other_folders.is_empty() {
+        let unsettled = first_project.is_some();
+        let top = first_project
+            .unwrap_or_else(|| empty(nav, compact, modal_open, props.beside_start_page));
         return project_scroll(
             match in_progress {
                 Some(in_progress) => {
@@ -1207,20 +1226,16 @@ pub(super) fn build_project_list(props: &SidebarProjectsProps) -> Element<'stati
                         .padding(RowGrid::list_padding(compact))
                         .width(Length::Fill)
                         .into();
-                    if searching {
+                    if searching && !unsettled {
                         // The search matched, just nothing that needs the user:
                         // "No matches" above the matches would contradict them.
                         in_progress
                     } else {
                         // Nothing needs the user, though agents are still at work.
-                        widget::column::with_children(vec![
-                            empty(nav, compact, modal_open, props.beside_start_page),
-                            in_progress,
-                        ])
-                        .into()
+                        widget::column::with_children(vec![top, in_progress]).into()
                     }
                 }
-                None => empty(nav, compact, modal_open, props.beside_start_page),
+                None => top,
             },
             nav.filter,
             sticky_viewport,
@@ -1279,8 +1294,10 @@ pub(super) fn build_project_list(props: &SidebarProjectsProps) -> Element<'stati
     let mut column = if ids.is_empty() {
         // A pane outside every project leaves a first folder still to open. A
         // filter or a search leaves no such gap: it found these panes.
-        (!searching && nav.filter == SidebarFilter::All)
-            .then(|| empty(nav, compact, modal_open, props.beside_start_page))
+        first_project.or_else(|| {
+            (!searching && nav.filter == SidebarFilter::All)
+                .then(|| empty(nav, compact, modal_open, props.beside_start_page))
+        })
     } else {
         Some(RowInteraction::projects(
             column.into(),
@@ -1424,18 +1441,16 @@ pub(super) fn loading() -> Element<'static, SidebarAction> {
     .align_x(Alignment::Center)
     .spacing(space::S);
     widget::container(content)
-        .center(Length::Fill)
+        .center_x(Length::Fill)
         .padding(space::M)
-        .width(Length::Fill)
-        .height(Length::Fill)
         .into()
 }
 
-pub(super) fn error<'a>(
-    message: &'a str,
+pub(super) fn error(
+    message: &str,
     compact: bool,
     modal_open: bool,
-) -> Element<'a, SidebarAction> {
+) -> Element<'static, SidebarAction> {
     let reason = crate::ui_controls::sentence(message);
     // Shown only while there is no project, when `Refresh` asks for a folder.
     if compact {
@@ -1452,8 +1467,7 @@ pub(super) fn error<'a>(
             .spacing(space::S)
             .align_x(Alignment::Center),
         )
-        .center(Length::Fill)
-        .height(Length::Fill)
+        .center_x(Length::Fill)
         .into();
     }
     widget::container(
@@ -1471,10 +1485,8 @@ pub(super) fn error<'a>(
         .align_x(Alignment::Center)
         .spacing(space::S),
     )
-    .center(Length::Fill)
+    .center_x(Length::Fill)
     .padding(space::L)
-    .width(Length::Fill)
-    .height(Length::Fill)
     .into()
 }
 

@@ -114,8 +114,7 @@ impl Cagents {
                 Page::Choose
             } else if (self.sidebar_model.data_state == sidebar::SidebarDataState::Loading
                 && !self.start_ui.projects_read)
-                // A device's projects come with its first answer.
-                || (crate::device::is_remote() && self.shared_registry_connecting())
+                || self.awaits_device()
             {
                 Page::Loading
             } else if crate::device::is_remote() {
@@ -124,6 +123,12 @@ impl Cagents {
                 Page::First
             },
         )
+    }
+
+    /// Whether the window's device has yet to answer. Its projects come with
+    /// its first answer.
+    fn awaits_device(&self) -> bool {
+        crate::device::is_remote() && self.shared_registry_connecting()
     }
 
     /// Whether the open project has nothing that could answer a new
@@ -256,6 +261,7 @@ impl Cagents {
             tasks.push(cosmic::task::message(Message::Start(Action::AgentsShown)));
         }
         self.start_ui.lists_agents = lists_agents;
+        self.sidebar_model.awaiting_device = self.awaits_device();
         // The page has the button that opens a first folder.
         self.sidebar_model.beside_start_page = matches!(page, Some(Page::First | Page::Device));
         // Until the accounts are read, a conversation's own is not known.

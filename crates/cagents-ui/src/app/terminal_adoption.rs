@@ -1181,6 +1181,28 @@ mod tests {
         assert!(!app.workspace.order().any(|shown| shown == card));
     }
 
+    /// The Attention list leaves a quiet pane out, and one outside every
+    /// project has no other row to go to: the whole list shows it.
+    #[test]
+    fn revealing_a_quiet_pane_outside_every_project_shows_the_whole_list() {
+        let mut app = super::super::tests::context_inspector_test_app(false);
+        register_worktrees(&mut app, &["/repo"]);
+        let session = hosted("/tmp/elsewhere");
+        let _ = app.observe_hosted_terminals(vec![session.clone()]);
+        let card = cards_for(&app, session.id)[0].id;
+        let row = sidebar::SelectionRow::Card(card);
+        let _ = app.refresh_sidebar_worktree_panes();
+        app.sidebar_state.apply(&sidebar::SidebarAction::SetFilter(
+            sidebar::SidebarFilter::Attention,
+        ));
+        assert!(!app.visible_sidebar_rows().contains(&row));
+
+        assert_eq!(app.reveal_card_row(card), Some(row));
+
+        assert_eq!(app.sidebar_state.filter(), sidebar::SidebarFilter::All);
+        assert!(app.visible_sidebar_rows().contains(&row));
+    }
+
     #[test]
     fn a_terminal_whose_folder_was_deleted_still_opens() {
         let mut app = super::super::tests::context_inspector_test_app(false);

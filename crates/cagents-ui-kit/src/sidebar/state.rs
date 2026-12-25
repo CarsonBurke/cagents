@@ -396,9 +396,12 @@ impl SidebarState {
     }
 
     pub fn reveal_project(&mut self, project: ProjectId) {
-        if self.nav.collapsed_projects.contains(&project) {
-            self.nav.collapsed_projects.remove(&project);
-        }
+        self.expand_project(project);
+        self.show_every_row();
+    }
+
+    /// Drops the search and the filter, for a row they hide.
+    pub fn show_every_row(&mut self) {
         if !self.nav.query.is_empty() {
             self.nav.query.clear();
         }
@@ -1733,6 +1736,18 @@ impl SidebarState {
             if channeled.contains(&resource) || rows.contains_key(&resource) {
                 continue;
             }
+            let summary = news.get(&resource).copied().unwrap_or_default();
+            // A sign-in or an install is no work in the folder it runs in.
+            // One the person dealt with keeps its row as any other does.
+            if inputs.cards[position].pane.is_errand()
+                && !summary.waits_on_user()
+                && !self
+                    .nav
+                    .retained_attention
+                    .contains_key(&SelectionRow::Card(card))
+            {
+                continue;
+            }
             rows.insert(resource, card);
             cards.push(ProjectedCard {
                 card,
@@ -1740,7 +1755,7 @@ impl SidebarState {
                 worktree: None,
                 folder: inputs.cards[position].folder().map(Path::to_path_buf),
                 terminal,
-                summary: news.get(&resource).copied().unwrap_or_default(),
+                summary,
             });
         }
         let card_rows = card_resources

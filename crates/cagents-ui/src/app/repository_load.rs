@@ -107,7 +107,7 @@ pub(super) fn finish_repository_load_failure(
     // path, which has no durable project yet, or a project closed while its
     // read was in flight. Either way there is nothing to mark, and the status
     // notice already carries the reason.
-    model.data_state = if !model.has_rows() {
+    model.data_state = if !model.has_project_rows() {
         SidebarDataState::Error(error)
     } else {
         SidebarDataState::Ready

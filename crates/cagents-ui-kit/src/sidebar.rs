@@ -310,6 +310,8 @@ pub struct SidebarModel {
     /// Whether the workspace shows the start page, which has the button that
     /// opens a first folder, so an empty list offers none of its own.
     pub beside_start_page: bool,
+    /// Whether `device` has yet to answer, and its projects with it.
+    pub awaiting_device: bool,
     /// Whether the daemon keeps a steward queue, which a worktree's menu then
     /// offers to put its work on.
     pub steward_queue: bool,
@@ -351,6 +353,15 @@ fn same_path_as(path: &Path) -> impl Fn(&Path) -> bool {
 impl SidebarModel {
     pub fn has_project_rows(&self) -> bool {
         !self.projects.is_empty() || !self.unavailable_projects.is_empty()
+    }
+
+    /// What a list with no project shows in place of one.
+    pub(crate) fn first_project_state(&self) -> &SidebarDataState {
+        if self.awaiting_device && !self.has_project_rows() {
+            &SidebarDataState::Loading
+        } else {
+            &self.data_state
+        }
     }
 
     /// Whether the list has a row a filter could keep or drop.
@@ -523,6 +534,7 @@ impl SidebarModel {
             file_management: false,
             device: None,
             beside_start_page: false,
+            awaiting_device: false,
             steward_queue: false,
         }
     }
@@ -553,6 +565,7 @@ impl SidebarModel {
             file_management: false,
             device: None,
             beside_start_page: false,
+            awaiting_device: false,
             steward_queue: false,
         }
     }

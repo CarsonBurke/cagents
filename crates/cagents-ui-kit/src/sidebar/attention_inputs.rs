@@ -27,6 +27,8 @@ pub(super) enum Conversation {
 pub(super) enum Pane {
     Chat,
     Terminal,
+    /// A terminal that signs in to an account or installs a provider's CLI.
+    Errand,
     Other,
 }
 
@@ -36,7 +38,11 @@ impl Pane {
     }
 
     pub(super) fn is_terminal(self) -> bool {
-        self == Self::Terminal
+        matches!(self, Self::Terminal | Self::Errand)
+    }
+
+    pub(super) fn is_errand(self) -> bool {
+        self == Self::Errand
     }
 }
 
@@ -154,7 +160,13 @@ fn open_cards(durable: &WorkspaceState) -> impl Iterator<Item = CardRef<'_>> {
                 ),
                 CardKind::Terminal(session) => (
                     Conversation::Session(session.id.as_uuid()),
-                    Pane::Terminal,
+                    if crate::account::login::is_sign_in(&session.launch)
+                        || crate::account::install::installs(&session.launch).is_some()
+                    {
+                        Pane::Errand
+                    } else {
+                        Pane::Terminal
+                    },
                     Some(session.launch.working_directory.as_path()),
                 ),
                 _ => (Conversation::Card(card.id.as_uuid()), Pane::Other, None),

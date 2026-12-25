@@ -3100,30 +3100,91 @@ fn a_pane_two_projects_claim_is_listed_apart_until_one_does() {
     assert_eq!(ids(&model.other_folders), [card]);
     assert!(headed(&model, &state));
 
-    // With no project at all the row is still drawn, while a first one loads
-    // and after it failed to.
-    let mut alone = model.clone();
-    alone.projects.clear();
-    for data_state in [
-        SidebarDataState::Loading,
-        SidebarDataState::Error("No folder".into()),
-    ] {
-        alone.data_state = data_state;
-        let names = accessible_names(
-            &headless_renderer(),
-            view(&alone, &state, SidebarMode::Expanded, 320.0, false),
-        );
-        assert!(
-            names.iter().any(|name| name.starts_with("Open pane Agent")),
-            "{names:?}"
-        );
-    }
-
     model.projects.pop();
     refresh_attention(&mut state, &mut model, &durable);
     assert_eq!(ids(&model.projects[0].panes), [card]);
     assert!(model.other_folders.is_empty());
     assert!(!headed(&model, &state));
+}
+
+/// Panes outside every project say nothing of opening a first one: while it
+/// loads, a device has yet to answer, or it failed, the list says so above
+/// them.
+#[test]
+fn a_first_project_shows_its_progress_above_other_folders() {
+    let card = CardId::from_uuid(Uuid::from_u128(105));
+    let durable = pane_workspace(&[(card, Path::new("/srv/notes"))]);
+    let mut model = SidebarModel::ready(SidebarMode::Expanded, Vec::new());
+    let mut state = SidebarState::default();
+    refresh_attention(&mut state, &mut model, &durable);
+    for (data_state, awaiting_device, button) in [
+        (SidebarDataState::Ready, false, Some("Open folder")),
+        (SidebarDataState::Ready, true, None),
+        (SidebarDataState::Loading, false, None),
+        (
+            SidebarDataState::Error("No folder".into()),
+            false,
+            Some("Choose a folder"),
+        ),
+    ] {
+        model.data_state = data_state;
+        model.awaiting_device = awaiting_device;
+        let names = accessible_names(
+            &headless_renderer(),
+            view(&model, &state, SidebarMode::Expanded, 320.0, false),
+        );
+        assert!(
+            names.iter().any(|name| name.starts_with("Open pane Agent")),
+            "{names:?}"
+        );
+        for label in ["Open folder", "Choose a folder"] {
+            assert_eq!(
+                names.iter().any(|name| name == label),
+                button == Some(label),
+                "{:?}: {names:?}",
+                model.data_state
+            );
+        }
+        assert_eq!(
+            draws_work_spinner(&project_list(&model, &state, false, false)),
+            button.is_none(),
+            "{:?}",
+            model.data_state
+        );
+    }
+}
+
+/// A sign-in or an install runs in the home folder, which is no work of the
+/// person's there. It has a row only while it waits for them.
+#[test]
+fn a_sign_in_or_an_install_outside_every_project_has_a_row_only_while_it_waits() {
+    use crate::agent::{Activity, ActivityState, Provider};
+    let shell = crate::model::LaunchRecipe::shell("/srv/home".into()).unwrap();
+    let mut sign_in = shell.clone();
+    sign_in.program = "claude".into();
+    sign_in.arguments = vec!["auth".into(), "login".into()];
+    let install = crate::account::install::recipe(Provider::Codex, shell);
+    for launch in [sign_in, install] {
+        let mut card = compact_attention_terminal(CardId::new());
+        let id = card.id;
+        let crate::model::CardKind::Terminal(session) = &mut card.kind else {
+            unreachable!("the fixture is a terminal");
+        };
+        session.launch = launch;
+        let durable = Arc::new(crate::model::WorkspaceState {
+            cards: vec![card].into(),
+            ..Default::default()
+        });
+        let mut model = SidebarModel::ready(SidebarMode::Expanded, vec![project()]);
+        let mut state = SidebarState::default();
+        refresh_attention(&mut state, &mut model, &durable);
+        assert!(model.other_folders.is_empty());
+
+        state.set_card_activity(id, Activity::new(Provider::Claude, ActivityState::Waiting));
+        refresh_attention(&mut state, &mut model, &durable);
+        assert_eq!(model.other_folders.len(), 1);
+        assert_eq!(model.other_folders[0].id, id);
+    }
 }
 
 #[test]
@@ -11933,6 +11994,7 @@ fn no_two_controls_in_one_frame_share_an_identity() {
                     file_management: false,
                     device: None,
                     beside_start_page: false,
+                    awaiting_device: false,
                     steward_queue: false,
                 };
                 for selection in &selections {
