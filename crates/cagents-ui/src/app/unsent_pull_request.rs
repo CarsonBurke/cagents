@@ -75,6 +75,9 @@ impl PullRequestDialog {
         }
         if !unsent.head.trim().is_empty() {
             self.head = unsent.head;
+            if let Some(state) = &mut self.reading {
+                state.filled.head = None;
+            }
         }
         // Neither was written where cagents or GitHub went before the answer.
         self.edited = !unsent.title.is_empty() || !unsent.body.is_empty();

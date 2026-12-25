@@ -1157,10 +1157,13 @@ mod tests {
         };
         let offline =
             "Get \"https://api.github.com/\": dial tcp 127.0.0.1:9: connect: connection refused";
+        let unread = read(offline);
+        assert!(unread.is_out_of_reach(), "{unread:?}");
+        let gateway = "HTTP 502: Bad Gateway (https://api.github.com/)";
         assert_eq!(
-            read(offline),
+            read(gateway),
             GitHubAvailability::Failed {
-                detail: offline.into()
+                detail: gateway.into()
             }
         );
         assert_eq!(

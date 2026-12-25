@@ -160,12 +160,19 @@ impl PullRequestDialog {
                 }
                 read.line.clone()
             }
-            BranchRead::Failed => (self.head.trim() == self.branch).then(|| {
-                format!(
-                    "This doesn't publish {}: cagents couldn't read the checkout.",
-                    self.branch
-                )
-            }),
+            BranchRead::Failed => {
+                let head = self.head.trim();
+                let matches = head == self.branch
+                    || head
+                        .rsplit_once(':')
+                        .is_some_and(|(_, branch)| branch == self.branch);
+                matches.then(|| {
+                    format!(
+                        "This doesn't publish {}: cagents couldn't read the checkout.",
+                        self.branch
+                    )
+                })
+            }
         }
     }
 
