@@ -2748,21 +2748,15 @@ impl Cagents {
                         self.account_ui.table.neighbour = table::neighbour(&self.account_ui, &id);
                         self.account_ui.set_registry(registry);
                         // It is forgotten; only what it left behind went
-                        // wrong. A clean removal replaces what an earlier
+                        // wrong. A clean removal withdraws what an earlier
                         // attempt said.
-                        match left_behind {
-                            Some(error) => Some(TransientNotice::failure(
+                        left_behind.map(|error| {
+                            TransientNotice::failure(
                                 Raised::Asked,
                                 "The account was removed, but some of its files were left behind.",
                                 error,
-                            )),
-                            None => name.as_deref().map(|name| {
-                                TransientNotice::success(
-                                    Raised::Asked,
-                                    format!("{name} was removed."),
-                                )
-                            }),
-                        }
+                            )
+                        })
                     }
                     // Refused before anything was admitted, so the account
                     // is still listed and still works.

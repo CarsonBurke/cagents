@@ -324,7 +324,7 @@ impl Memory {
         let row = list
             .pull_requests
             .iter()
-            .find(|row| row.number == number && row.repository == *repository)?;
+            .find(|row| row.number == number && row.repository.same_repository(repository))?;
         if row.relation.holds() {
             Some(row.relation)
         } else {
@@ -1208,6 +1208,31 @@ mod tests {
         named.current_branch = true;
         assert!(memory.remember(conversation, &list(2, vec![named, pushed])));
         assert_eq!(on(&memory, 7), Some(Relation::CheckedOut));
+    }
+
+    #[test]
+    fn works_on_matches_repository_names_case_insensitively() {
+        let mut memory = Memory::default();
+        let conversation = TerminalId::new();
+        let mut pushed = row(7, "https://github.com/carsonburke/cagents/pull/7");
+        pushed.repository = GitHubRepoKey::new("github.com", None, "carsonburke", "cagents")
+            .expect("valid repository");
+        pushed.relation = Relation::Pushed;
+        let mut checked_out = row(8, "https://github.com/carsonburke/cagents/pull/8");
+        checked_out.repository = pushed.repository.clone();
+        checked_out.current_branch = true;
+        assert!(memory.remember(conversation, &list(1, vec![pushed, checked_out])));
+
+        let mixed = GitHubRepoKey::new("GitHub.com", None, "CarsonBurke", "Cagents")
+            .expect("valid repository");
+        assert_eq!(
+            memory.works_on(conversation, &mixed, 7, 2),
+            Some(Relation::Pushed)
+        );
+        assert_eq!(
+            memory.works_on(conversation, &mixed, 8, 2),
+            Some(Relation::CheckedOut)
+        );
     }
 
     #[test]

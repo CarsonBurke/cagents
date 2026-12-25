@@ -49,7 +49,7 @@ WORKFLOWS = {
     ".github/workflows/rust-compile.yml": "Rust compile",
     ".github/workflows/rust.yml": "Rust",
     ".github/workflows/script-contracts.yml": "Script contracts",
-    ".github/workflows/script-contracts-more.yml": "Script contracts, more",
+    ".github/workflows/script-contracts-daily.yml": "Daily script contracts",
     ".github/workflows/mobile.yml": "Mobile app",
     ".github/workflows/pages.yml": "Deploy website to GitHub Pages",
     ".github/workflows/macos.yml": "macOS behavior",
@@ -60,11 +60,12 @@ RUST, COMPILES = ".github/workflows/rust.yml", ".github/workflows/rust-compile.y
 # What a job of theirs is called before its lane.
 LANE_JOBS = {RUST: "Rust ", COMPILES: "Compile "}
 # What starts the runs on main that count, where that isn't a push alone. The
-# website's and the Mac's are of main as it then is: the website's also by hand
-# or for a release, and the Mac's each night or by hand. `Rust compile` starts
-# Rust's at the commit it compiled; a push did before that.
+# website's, the Mac's and every script suite's are of main as it then is: the
+# website's also by hand or for a release, and the others each day or by hand.
+# `Rust compile` starts Rust's at the commit it compiled; a push did before that.
 EVENTS = {RUST: ("push", "workflow_run"),
           ".github/workflows/pages.yml": ("push", "workflow_dispatch"),
+          ".github/workflows/script-contracts-daily.yml": ("schedule", "workflow_dispatch"),
           ".github/workflows/macos.yml": ("schedule", "workflow_dispatch")}
 # The steps of its jobs that fail for the code, when no log says why.
 CODE_STEPS = {"Build and lint", "Test", "Check and lint every target", "Check the executable as it ships"}
