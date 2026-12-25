@@ -634,15 +634,20 @@ impl Cagents {
         ))
     }
 
-    /// Ends the copies whose pane has closed.
+    /// Ends the copies whose pane has closed. A closed pane keeps its record,
+    /// so having one doesn't mean it is still there.
     pub(super) fn cancel_stale_device_opens(&mut self) {
         let stale: Vec<_> = self
             .external_opens
             .device_file_opens
             .iter()
             .filter(|(_, open)| {
-                open.asker
-                    .is_some_and(|card| self.card_state(card).is_none() || self.is_put_away(card))
+                open.asker.is_some_and(|card| {
+                    self.is_put_away(card)
+                        || !self
+                            .card_state(card)
+                            .is_some_and(|state| state.existence.is_open())
+                })
             })
             .map(|(id, _)| *id)
             .collect();
@@ -1253,7 +1258,8 @@ mod tests {
         }
     }
 
-    /// `src/lib.rs:12` in a chat opens the file with its caret on line 12.
+    /// `src/lib.rs:12` in a chat opens the file with its caret on line 12, as
+    /// a range that starts there does.
     #[tokio::test]
     async fn chat_file_position_links_open_at_their_line() {
         use super::super::chat_ui::{Action, Target};
@@ -1262,23 +1268,25 @@ mod tests {
         std::fs::create_dir_all(worktree.join("src")).unwrap();
         let text: String = (1..=40).map(|line| format!("line {line}\n")).collect();
         std::fs::write(worktree.join("src/lib.rs"), text).unwrap();
-        let mut app = app();
-        drop(app.new_native_chat(crate::agent::Provider::Codex, Some(worktree.clone())));
-        let source = app.workspace.focused().unwrap();
-        let target: Target = match app.cards.get(&source).unwrap() {
-            CardRuntime::Chat(runtime) => runtime.target,
-            _ => panic!("draft chat"),
-        };
-        let click =
-            Action::OpenDocumentFrom(target, Some(worktree.join(".chat")), "src/lib.rs:12".into());
-        let task = app.handle_chat_ui(click);
-        settle(&mut app, task).await;
-        let file = runtime(&app, app.workspace.focused().unwrap());
-        assert_eq!(
-            file.descriptor.worktree.join(file.selected_path().unwrap()),
-            worktree.join("src/lib.rs")
-        );
-        assert_eq!(file.cursor_position().map(|at| at.line), Some(11));
+        for link in ["src/lib.rs:12", "src/lib.rs:12-18", "src/lib.rs#L12-L18"] {
+            let mut app = app();
+            drop(app.new_native_chat(crate::agent::Provider::Codex, Some(worktree.clone())));
+            let source = app.workspace.focused().unwrap();
+            let target: Target = match app.cards.get(&source).unwrap() {
+                CardRuntime::Chat(runtime) => runtime.target,
+                _ => panic!("draft chat"),
+            };
+            let click = Action::OpenDocumentFrom(target, Some(worktree.join(".chat")), link.into());
+            let task = app.handle_chat_ui(click);
+            settle(&mut app, task).await;
+            let file = runtime(&app, app.workspace.focused().unwrap());
+            assert_eq!(
+                file.descriptor.worktree.join(file.selected_path().unwrap()),
+                worktree.join("src/lib.rs"),
+                "{link}"
+            );
+            assert_eq!(file.cursor_position().map(|at| at.line), Some(11), "{link}");
+        }
     }
 
     /// The gesture that sends a web link to the system browser sends a file

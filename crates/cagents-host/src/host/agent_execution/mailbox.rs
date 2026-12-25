@@ -999,7 +999,7 @@ pub(in crate::host) fn device_reply(
         original,
         body: outgoing.body.clone(),
         wait_ms: outgoing.wait_ms,
-        id: id.unwrap_or_else(MessageId::new),
+        id: id.unwrap_or_default(),
     }))
 }
 
@@ -1212,7 +1212,7 @@ fn leave_as(
             Some(kept) => kept,
             None => {
                 let message = Message {
-                    id: id.unwrap_or_else(MessageId::new),
+                    id: id.unwrap_or_default(),
                     from,
                     to: Party {
                         lineage: to,
@@ -2017,6 +2017,9 @@ impl Handle {
             let observed = {
                 let state = self.0.state.lock().unwrap_or_else(|p| p.into_inner());
                 if state.stopped {
+                    drop(state);
+                    // The next courier hands over again what is not settled.
+                    self.retry_claim_settlements(u64::MAX);
                     return;
                 }
                 // An edge from here on ends the wait after this pass.
@@ -2024,6 +2027,7 @@ impl Handle {
                 state.generation
             };
             let Some(host) = self.0.host.upgrade() else {
+                self.retry_claim_settlements(u64::MAX);
                 return;
             };
             let pass = crate::host::service::attempt("message delivery", || deliver(&host));

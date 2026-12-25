@@ -214,6 +214,8 @@ mod tests {
             format: Format::Claude,
             directory: root.path().to_owned(),
             transcript: transcript.clone(),
+            earlier: Vec::new(),
+            lacks_earlier: false,
             subagents: Some(subagents.clone()),
         };
         let wake = |watches: &mut Watches| {

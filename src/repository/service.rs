@@ -63,6 +63,11 @@ impl<E: ProcessExecutor> GitQuery<'_, E> {
         self
     }
 
+    pub fn stdin(mut self, input: impl Into<Vec<u8>>) -> Self {
+        self.command = self.command.stdin(input);
+        self
+    }
+
     /// Gives up on the command after this long rather than the usual time.
     pub fn timeout(mut self, timeout: Duration) -> Self {
         self.command = self.command.timeout(timeout);
@@ -2025,6 +2030,9 @@ impl<E: ProcessExecutor> RepositoryService<E> {
                     "--no-tags",
                     "--no-recurse-submodules",
                     "--no-write-fetch-head",
+                    // It could remove the unfinished record of a worktree that
+                    // is made meanwhile.
+                    "--no-auto-maintenance",
                     "--refmap=",
                     "--end-of-options",
                     remote,

@@ -126,6 +126,8 @@ impl Runtime {
         self.disconnected = disconnected;
         if disconnected {
             self.deferred_hold = false;
+            // Reconnecting comes before any other send.
+            self.withdraw_send_answer();
         } else {
             self.saved_view = None;
             self.connect = saved_view::Connect::default();
@@ -163,10 +165,11 @@ impl Runtime {
         images::sync(self);
         let result = self.present();
         if visible {
+            let mut pass = TranscriptPass::Skipped;
             if changed {
                 // Times read while it was hidden may have moved on.
                 self.relabel_times(&crate::ui_controls::Calendar::now());
-                self.refresh();
+                pass = self.refresh_transcript();
                 if self.presentation_evicted
                     && (self.snapshot.error.is_some() || self.error.is_some())
                 {
@@ -176,10 +179,14 @@ impl Runtime {
                 }
                 self.observe_visible_limit();
             }
-            if rewarmed {
-                // Work that waited while hidden: items still loading when the
-                // chat hid, and a syntax theme changed meanwhile. Everything
-                // else is already prepared, so this only revisits the window.
+            if rewarmed
+                && (self.folded_report_unprepared()
+                    || pass == TranscriptPass::Skipped && self.owes_return_pass())
+            {
+                // Work that waited while hidden, such as items still loading
+                // when the chat hid or a syntax theme changed meanwhile.
+                // Everything else is already prepared, and what was published
+                // meanwhile was prepared as it was installed.
                 let snapshot = self.snapshot.clone();
                 drop(self.prepare_transcript_cache(&snapshot));
             }
@@ -417,7 +424,7 @@ impl Runtime {
         self.release_transcript_caches();
         self.held_results = Default::default();
         self.logical_prose.release();
-        Arc::make_mut(&mut self.snapshot).evict_transcript();
+        Snapshot::evict_shared_transcript(&mut self.snapshot);
         self.prose_layout = Arc::default();
         self.history.release_if_idle();
         tracing::trace!(target: "cagents::memory", process_id = std::process::id(), owner = "chat_runtime", chat_id = %self.session.id,
@@ -454,10 +461,7 @@ impl Runtime {
             {
                 *status = logical_prose::MissingPrefix::Unavailable;
             }
-            if self.visible.load(Ordering::Relaxed) {
-                let snapshot = self.snapshot.clone();
-                self.prepare_transcript_cache(&snapshot);
-            }
+            self.prepare_again();
         }
     }
 
@@ -548,10 +552,12 @@ impl Runtime {
     }
 
     pub(in crate::app) fn show(&mut self, visible: bool) {
+        let shown_already = self.is_visible();
         if let Err(error) = self.set_visible(visible) {
             self.error = Some(error);
         }
-        if visible {
+        // Coming into view already refreshed it.
+        if visible && shown_already {
             self.refresh();
         }
     }
@@ -755,11 +761,7 @@ impl Runtime {
             })
         {
             Some("Send or remove the attached images first.")
-        } else if self
-            .answers
-            .values()
-            .any(|answers| answers.iter().any(|answer| !answer.is_empty()))
-        {
+        } else if self.begun().any(|(.., value)| !value.is_empty()) {
             Some("Submit or clear the answer you started first.")
         } else {
             None
@@ -801,22 +803,31 @@ impl Runtime {
     }
     /// Why this chat cannot survive the process restarting.
     ///
+    /// Beside what [`Self::unfinished_blocker`] waits for, an attachment only
+    /// this window can still send to a device needs a live UI.
+    pub(in crate::app) fn restart_blocker(&self) -> Option<&'static str> {
+        self.unfinished_blocker().or_else(|| {
+            self.attachment_inserts
+                .owes_device()
+                .then_some(UNSENT_ATTACHMENT_BLOCKER)
+        })
+    }
+    /// What is under way here that a restart would cut off.
+    ///
     /// Composer text, attached files, managed image receipts and the messages
     /// waiting for their turn are included in the workspace snapshot flushed
-    /// before the window goes. An image whose receipt is malformed, answers,
-    /// in-flight work and what a device didn't receive still need a live UI, a
-    /// message on its way out would come back as an unsent draft, and the text
-    /// of one on its way back would be lost.
-    pub(in crate::app) fn restart_blocker(&self) -> Option<&'static str> {
+    /// before the window goes. An image whose receipt is malformed, answers
+    /// and in-flight work still need a live UI, a message on its way out
+    /// would come back as an unsent draft, and the text of one on its way
+    /// back would be lost.
+    pub(in crate::app) fn unfinished_blocker(&self) -> Option<&'static str> {
         self.transition_blocker().or_else(|| {
             if self.send_under_way() {
                 Some("Wait for your message to be sent first.")
             } else if self.text_returning() {
                 Some("Wait for the message you took back first.")
             } else {
-                self.attachment_inserts
-                    .owes_device()
-                    .then_some(attachment_inserts::UNSENT_BLOCKER)
+                None
             }
         })
     }
