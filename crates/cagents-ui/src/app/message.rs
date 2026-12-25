@@ -866,6 +866,7 @@ pub enum Message {
         field: SettingsField,
         value: String,
     },
+    SettingsFontPicker(cagents_ui_settings::FontPickerAction),
     SettingsAutosave {
         field: SettingsField,
         generation: u64,
