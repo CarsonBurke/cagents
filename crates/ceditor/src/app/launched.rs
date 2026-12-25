@@ -293,11 +293,14 @@ impl Editor {
                         && tab.owned_file.is_none()
                         && tab.pending_file.is_none()
                 }) {
-                    Some(tab) if focus => {
+                    Some(tab) => {
                         let id = tab.id;
-                        tasks.push(self.select_tab(id));
+                        if focus {
+                            tasks.push(self.select_tab(id));
+                        } else {
+                            self.tell_open_behind(id);
+                        }
                     }
-                    Some(_) => {}
                     None => tasks.push(self.add(opened, focus)),
                 }
                 continue;
@@ -308,6 +311,8 @@ impl Editor {
                 Some(owner) => {
                     if focus {
                         tasks.push(self.select_tab(owner));
+                    } else {
+                        self.tell_open_behind(owner);
                     }
                     owner
                 }
