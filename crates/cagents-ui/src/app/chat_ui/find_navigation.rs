@@ -1096,6 +1096,7 @@ impl Cagents {
         };
         Task::batch([navigation, whole])
     }
+
     /// Shows `selected`'s transcript, or the conversation's own with `None`,
     /// and searches it for what Find has open. The reader stays where they are.
     pub(super) fn show_subagent(

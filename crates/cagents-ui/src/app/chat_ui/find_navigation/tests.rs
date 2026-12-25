@@ -2096,9 +2096,9 @@ fn find_counts_the_matches_of_the_subagent_opened_and_of_the_chat_come_back_to()
     preparation::drain_fixture(runtime);
     drop(find_for_test(&mut app, target, "needle".into()));
     let runtime = app.chat_runtime_mut(target).unwrap();
-    assert_eq!(runtime.find_count(), "1 of 20");
+    assert_eq!(runtime.find_count(), "message 1 of 20");
 
-    for (selected, found) in [(Some("child"), "30 matches"), (None, "20 matches")] {
+    for (selected, found) in [(Some("child"), "30 messages"), (None, "20 messages")] {
         // The search before this one gives up its slot as it is dropped.
         preparation::retirement_barrier();
         let shown = app.handle_chat_ui(Action::SelectSubagent(target, selected.map(str::to_owned)));
