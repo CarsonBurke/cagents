@@ -830,7 +830,9 @@ impl Watched {
 
     /// Records what a read found. A command run on "the current branch" is
     /// pinned to the branch checked out now, so a later switch does not move
-    /// it to another branch's pull request.
+    /// it to another branch's pull request. A number or branch named in
+    /// another repository's checkout is that repository's, and nothing to list
+    /// when the board doesn't know which that is.
     ///
     /// Work read only later is left out where `places` can't say that this is
     /// the branch it was done on.
@@ -840,31 +842,51 @@ impl Watched {
                 self.record(found);
                 continue;
             };
-            let Reference::CurrentBranch { directory } = &found.signal.reference else {
+            let Some(directory) = found.place(&facts.directory) else {
                 self.record(found);
                 continue;
             };
-            let directory = facts.directory_of(directory.as_deref());
             let place = places.0.get(&directory);
-            if matches!(place, Some(Place::Gone)) {
+            if !matches!(found.signal.reference, Reference::CurrentBranch { .. }) {
+                match place.and_then(|place| place.elsewhere.as_ref()) {
+                    None => self.record(found),
+                    Some(Some(repository)) => {
+                        found.signal.reference = in_repository(found.signal.reference, repository);
+                        self.record(found);
+                    }
+                    Some(None) => {}
+                }
                 continue;
             }
+            let directory = match place {
+                Some(Place {
+                    directory: None, ..
+                }) => continue,
+                Some(Place {
+                    directory: Some(directory),
+                    ..
+                }) => directory.clone(),
+                None => directory,
+            };
             let worktree = facts
                 .project
                 .as_ref()
                 .and_then(|project| project.worktree(&directory));
+            found.signal.reference = match worktree.and_then(|worktree| worktree.branch.clone()) {
+                Some(name) => Reference::Branch {
+                    repository: None,
+                    name,
+                },
+                None => Reference::CurrentBranch {
+                    directory: Some(directory.to_string_lossy().into_owned()),
+                },
+            };
             if found.signal.relation == Relation::Edited {
                 let depth = worktree.map(|worktree| worktree.path.components().count());
                 self.edited_in(directory, found.by_subagent, depth);
             }
             if place.is_some_and(|place| place.switched_since(&found)) {
                 continue;
-            }
-            if let Some(branch) = worktree.and_then(|worktree| worktree.branch.clone()) {
-                found.signal.reference = Reference::Branch {
-                    repository: None,
-                    name: branch,
-                };
             }
             self.record(found);
         }
@@ -990,45 +1012,85 @@ impl Facts {
     }
 }
 
-/// How the directories stand that newly read work on "the current branch" was
-/// done in. Read before any lock is taken.
+/// How the directories stand that newly read work was done in, where only that
+/// says what it was done on. Read before any lock is taken.
 #[derive(Default)]
 struct Places(HashMap<PathBuf, Place>);
 
-enum Place {
-    /// Removed since. What held it, such as the checkout around a worktree,
-    /// is not where the work was done.
-    Gone,
+struct Place {
+    /// The directory without symlinks, as the board names worktrees. `None`
+    /// once it was removed: what held it, such as the checkout around a
+    /// worktree, is not where the work was done.
+    directory: Option<PathBuf>,
     /// Since when its branch is checked out, where that can be told.
-    On { since_unix_ms: Option<u64> },
+    since_unix_ms: Option<u64>,
+    /// Set in the checkout of another project than the conversation's, to that
+    /// project's repository when it is known.
+    elsewhere: Option<Option<RepoKeyOrd>>,
 }
 
 impl Places {
-    fn of(found: &[transcript::Found], facts: &Facts) -> Self {
+    /// `repository` tells which one a project is of by its common Git
+    /// directory.
+    fn of(
+        found: &[transcript::Found],
+        facts: &Facts,
+        repository: impl Fn(&Path) -> Option<RepoKeyOrd>,
+    ) -> Self {
         let mut places = HashMap::new();
-        for found in found {
-            if let Reference::CurrentBranch { directory } = &found.signal.reference {
-                places
-                    .entry(facts.directory_of(directory.as_deref()))
-                    .or_insert_with_key(|directory| Place::at(directory));
-            }
+        for directory in found
+            .iter()
+            .filter_map(|found| found.place(&facts.directory))
+        {
+            places
+                .entry(directory)
+                .or_insert_with_key(|directory| Place::at(directory, facts, &repository));
         }
         Self(places)
     }
 }
 
+/// `reference`, a number or branch, as `repository`'s.
+fn in_repository(reference: Reference, repository: &RepoKeyOrd) -> Reference {
+    match reference {
+        Reference::Number(number) => Reference::PullRequest(PullRequestKeyOrd {
+            repository: repository.clone(),
+            number,
+        }),
+        Reference::Branch { name, .. } => Reference::Branch {
+            repository: Some(repository.clone()),
+            name,
+        },
+        other => other,
+    }
+}
+
 impl Place {
-    fn at(directory: &Path) -> Self {
-        if !directory.is_dir() {
-            return Self::Gone;
-        }
-        Self::On {
-            since_unix_ms: directory
-                .ancestors()
-                .find_map(crate::project_location::git_directories)
+    fn at(
+        directory: &Path,
+        facts: &Facts,
+        repository: impl Fn(&Path) -> Option<RepoKeyOrd>,
+    ) -> Self {
+        let held = directory
+            .ancestors()
+            .find(|held| held.is_dir())
+            .unwrap_or(directory);
+        let exists = held == directory;
+        let held = std::fs::canonicalize(held).unwrap_or_else(|_| held.to_owned());
+        let git = held
+            .ancestors()
+            .find_map(crate::project_location::git_directories);
+        Self {
+            since_unix_ms: git
+                .as_ref()
                 .and_then(|git| std::fs::metadata(git.private.join("HEAD")).ok())
                 .as_ref()
                 .and_then(crate::host::file_revision::modified_unix_ms),
+            elsewhere: git
+                .zip(facts.project.as_ref())
+                .filter(|(git, project)| git.common != project.git_directory)
+                .map(|(git, _)| repository(&git.common)),
+            directory: exists.then_some(held),
         }
     }
 
@@ -1038,10 +1100,7 @@ impl Place {
         /// A command may switch branches itself before the work it is known
         /// for, and when each was done is known only roughly.
         const COMMAND_RUNS_MS: u64 = 2 * 60 * 1000;
-        let Self::On {
-            since_unix_ms: Some(since),
-        } = self
-        else {
+        let Some(since) = self.since_unix_ms else {
             return false;
         };
         let slack = if found.signal.relation == Relation::Edited {
@@ -1052,7 +1111,7 @@ impl Place {
         found
             .origin
             .at_unix_ms
-            .is_some_and(|at| *since > at.saturating_add(slack))
+            .is_some_and(|at| since > at.saturating_add(slack))
     }
 }
 
@@ -1726,12 +1785,12 @@ impl Handle {
                 }
             };
             // Work on "the current branch" is pinned to the branch checked
-            // out as it is read.
+            // out as it is read, and a number to the repository it was in.
             if !watched
                 && scanned
                     .found
                     .iter()
-                    .any(|found| matches!(found.signal.reference, Reference::CurrentBranch { .. }))
+                    .any(|found| found.place(Path::new("")).is_some())
             {
                 facts.insert(
                     *conversation,
@@ -1739,8 +1798,13 @@ impl Handle {
                 );
             }
             let facts = facts.get(conversation).and_then(Option::as_deref);
-            let places =
-                facts.map_or_else(Places::default, |facts| Places::of(&scanned.found, facts));
+            let places = facts.map_or_else(Places::default, |facts| {
+                Places::of(&scanned.found, facts, |git_directory| {
+                    let shared = self.shared();
+                    let snapshot = shared.projects.get(git_directory)?.snapshot.as_deref()?;
+                    Some(RepoKeyOrd::from(&snapshot.repository))
+                })
+            });
             let mut state = self.conversations();
             if let Some(watched) = state.watched.get_mut(conversation)
                 && watched.source == source

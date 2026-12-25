@@ -1631,6 +1631,85 @@ fn work_on_the_current_branch_stays_with_that_branch_after_a_switch() {
     );
 }
 
+/// Claude Code's shell stays where a `cd` took it, and each line of its
+/// transcript names the directory it was in.
+#[test]
+fn work_done_after_a_cd_is_credited_to_where_it_was_done() {
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path().canonicalize().unwrap();
+    for checkout in ["app", "app/.worktrees/feat", "other", "unknown"] {
+        let git = root.join(checkout).join(".git");
+        std::fs::create_dir_all(&git).unwrap();
+        std::fs::write(git.join("HEAD"), "ref: refs/heads/any\n").unwrap();
+    }
+    std::fs::write(
+        root.join("app/.worktrees/feat/.git/commondir"),
+        "../../../.git\n",
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(root.join("app"), root.join("link")).unwrap();
+    let at = |name: &str| root.join(name).to_str().unwrap().to_owned();
+    let mut facts = facts(&at("app"));
+    let project = facts.project.as_mut().unwrap();
+    project.git_directory = root.join("app/.git");
+    Arc::make_mut(project.local.as_mut().unwrap()).worktrees = vec![
+        worktree(&at("app"), "main"),
+        worktree(&at("app/.worktrees/feat"), "feat"),
+    ];
+    let read = |reference: Reference, ran_in: &str, went: Option<&str>| {
+        let (reference, directory) = match reference {
+            Reference::CurrentBranch { .. } => (
+                Reference::CurrentBranch {
+                    directory: went.map(str::to_owned),
+                },
+                None,
+            ),
+            other => (other, went.map(str::to_owned)),
+        };
+        let found = vec![transcript::Found {
+            signal: Signal {
+                reference,
+                relation: Relation::Updated,
+                directory,
+            },
+            by_subagent: false,
+            origin: transcript::Origin {
+                directory: Some(at(ran_in)),
+                ..Default::default()
+            },
+        }];
+        let places = Places::of(&found, &facts, |git| {
+            (git == root.join("other/.git")).then(|| (&repo("other")).into())
+        });
+        let mut watched = Watched::new();
+        watched.apply(
+            Scanned {
+                found,
+                coverage: TranscriptCoverage::Complete,
+                caught_up: false,
+            },
+            Some(&facts),
+            &places,
+        );
+        watched.references.into_keys().collect::<Vec<_>>()
+    };
+    let current = || Reference::CurrentBranch { directory: None };
+    let number = || Reference::Number(12);
+    let feat = [branch(None, "feat")];
+    assert_eq!(read(current(), "app", None), [branch(None, "main")]);
+    assert_eq!(read(current(), "app/.worktrees/feat", None), feat);
+    assert_eq!(read(current(), "link/.worktrees/feat", None), feat);
+    assert_eq!(read(current(), "app", Some(".worktrees/feat")), feat);
+    assert_eq!(read(number(), "app/.worktrees/feat", None), [number()]);
+    // A removed worktree's number is the repository's that held it.
+    assert_eq!(read(number(), "app/.worktrees/gone", None), [number()]);
+    let others = [Reference::PullRequest(key("other", 12))];
+    assert_eq!(read(number(), "other", None), others);
+    assert_eq!(read(number(), "app", Some("../other")), others);
+    // The board can't say which repository's #12 this is.
+    assert!(read(number(), "unknown", None).is_empty());
+}
+
 #[test]
 fn edited_worktrees_are_listed_most_recent_first_and_outside_ones_dropped() {
     let mut watched = Watched::new();
@@ -1777,7 +1856,7 @@ fn work_read_later_is_not_credited_to_what_is_checked_out_since() {
     };
     let read = |found: Vec<transcript::Found>| {
         let mut watched = Watched::new();
-        let places = Places::of(&found, &facts);
+        let places = Places::of(&found, &facts, |_| None);
         watched.apply(
             Scanned {
                 found,
