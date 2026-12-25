@@ -34,8 +34,9 @@ pub enum CandidateCommand {
     /// Change a candidate's title or Markdown description.
     #[command(group(ArgGroup::new("changes").required(true).multiple(true).args(["title", "description", "description_file"])))]
     Update {
-        /// Candidate UUID.
-        id: Uuid,
+        /// Candidate ID, or at least four characters of it, from
+        /// `cagents candidates list`.
+        id: String,
         /// Replacement title.
         #[arg(long)]
         title: Option<String>,
@@ -52,32 +53,36 @@ pub enum CandidateCommand {
     },
     /// Show a candidate and its timeline.
     Show {
-        /// Candidate UUID.
-        id: Uuid,
+        /// Candidate ID, or at least four characters of it, from
+        /// `cagents candidates list`.
+        id: String,
         #[command(flatten)]
         page: Page,
     },
     /// Post a reply on a candidate's timeline.
     Comment {
-        /// Candidate UUID.
-        id: Uuid,
+        /// Candidate ID, or at least four characters of it, from
+        /// `cagents candidates list`.
+        id: String,
         #[command(flatten)]
         message: super::messages::MessageArgs,
     },
     /// Record the pull request that a candidate was promoted to.
     Close {
-        /// Candidate UUID.
-        id: Uuid,
+        /// Candidate ID, or at least four characters of it, from
+        /// `cagents candidates list`.
+        id: String,
         /// URL of the opened pull request.
         #[arg(long = "pr", value_name = "URL")]
         pull_request: String,
     },
     /// Mark a candidate as discarded and keep its timeline.
     Discard {
-        /// Candidate UUID.
-        id: Uuid,
+        /// Candidate ID, or at least four characters of it, from
+        /// `cagents candidates list`.
+        id: String,
     },
-    /// Send your feedback to the chat that wrote it, or a new one.
+    /// Send your feedback to the chat that wrote it, or a new one. An agent needs Full approvals.
     #[command(group(ArgGroup::new("destination").required(true).args(["author", "new_session"])))]
     Feedback(FeedbackArgs),
 }
@@ -104,8 +109,9 @@ pub struct Page {
 
 #[derive(Debug, Args)]
 pub struct FeedbackArgs {
-    /// Candidate UUID.
-    pub id: Uuid,
+    /// Candidate ID, or at least four characters of it, from
+    /// `cagents candidates list`.
+    pub id: String,
     /// Send to the chat that wrote it.
     #[arg(long)]
     pub author: bool,

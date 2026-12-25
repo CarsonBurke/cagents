@@ -39,7 +39,10 @@ pub mod courier_tests;
 mod delivery;
 mod login_probe;
 use crate::chat::DeliveryKey;
-pub use delivery::{Deliveries, Delivery, Unanswered};
+pub use delivery::{
+    Deliveries, Delivery, Unanswered, try_out as try_deliveries,
+    try_writing as try_writing_deliveries,
+};
 mod actor;
 mod execution;
 mod handle;
@@ -47,10 +50,11 @@ mod local_handle;
 mod process;
 pub(super) use execution::STDERR_KEPT;
 use process::{
-    ChildGuard, DetachedDecision, QueuedPromptWrite, QueuedWrite, REMAINING_OUTPUT_WAIT,
-    limit_to_buffered_pipe_bytes, next_newline, nonblocking, spawn_provider,
+    ChildGuard, DetachedDecision, FlushedCommand, QueuedPromptWrite, QueuedWrite,
+    REMAINING_OUTPUT_WAIT, limit_to_buffered_pipe_bytes, next_newline, nonblocking, spawn_provider,
 };
 mod projection;
+mod request_ids;
 #[cfg(test)]
 pub(crate) use projection::project_events_for_test;
 use projection::{
@@ -60,6 +64,7 @@ use projection::{
 };
 #[cfg(test)]
 use projection::{apply_event, subagent, trim_subagents};
+pub use request_ids::names_one_prompt;
 #[cfg(target_os = "linux")]
 mod provider_exec;
 pub use handle::CompactionOwner;
@@ -209,6 +214,9 @@ pub(super) const PROTOCOL_EXIT_GRACE: Duration = Duration::from_millis(100);
 /// its own, saving its conversation, before it is stopped.
 const RESTART_EXIT_GRACE: Duration = Duration::from_secs(2);
 const PRESENT_INTERVAL: Duration = Duration::from_millis(50);
+/// How long earlier pages are read on for at a time, for a search or a reader
+/// on the way back.
+const READ_ON_SLICE: Duration = Duration::from_millis(20);
 /// Frames parsed per poll iteration: bounded so a provider flood cannot starve
 /// the stdin writer or queued UI commands.
 const FRAMES_PER_POLL: usize = 256;
@@ -282,6 +290,8 @@ impl IdleClose {
 struct AnswerGuard {
     late: &'static str,
     lasting: &'static str,
+    /// Whether the person gives it, as only they may answer some requests.
+    by_person: bool,
 }
 
 enum ActorCommand {
@@ -289,6 +299,7 @@ enum ActorCommand {
         run: Option<crate::model::RunId>,
         command: Command,
         decline_only: bool,
+        by_agent: bool,
         effects: Arc<AtomicU8>,
     },
     /// Boxed: rare, and several times the size of every other command.
@@ -302,6 +313,10 @@ enum ActorCommand {
         run: Option<crate::model::RunId>,
         command: Command,
         decline_only: bool,
+        /// An agent gave this answer, or someone the daemon can't tell from
+        /// one, so it may only answer that request alone, and not one that
+        /// only a person may answer.
+        by_agent: bool,
     },
     /// Courier input must not pass over a request arriving after its scan,
     /// and arrives only as its entry says.
@@ -314,6 +329,8 @@ enum ActorCommand {
     },
     IdleCompact(Option<uuid::Uuid>),
     CheckUpdateReadiness(crossbeam_channel::Sender<UpdateReadiness>),
+    /// See [`super::protocol::Adapter::mode_wait`].
+    ModeWait(crossbeam_channel::Sender<Option<String>>),
     #[cfg(target_os = "macos")]
     VerifyUpdateRelease,
     PinnedLaunchDirectory(
@@ -404,6 +421,9 @@ pub enum Rejection {
 const RUN_BUSY: &str = "The provider is no longer idle for the accepted run";
 const COURIER_BUSY: &str = "The conversation is no longer idle for courier delivery, or the person's queued message goes first";
 const COURIER_NOT_STEERABLE: &str = "The conversation's turn no longer takes a message from another session, or what the person queued or must answer goes first";
+/// A helper has something of the input already: a daemon that stopped before
+/// it noted so gave it. [`Handle::already_taken`] says what.
+pub const ALREADY_TAKEN: &str = "The conversation already has part of this input";
 const COMPACT_UNSUPPORTED: &str = "This conversation does not support compaction";
 const COMPACTION_PENDING: &str = "A compaction request is still waiting for the provider";
 
@@ -576,7 +596,9 @@ pub enum Update {
         model: Option<super::ActiveModel>,
     },
     ConversationNameChanged,
-    /// A local conversation's record changed for its Work reader.
+    /// The conversation's record changed for its Work reader. A retained
+    /// helper's is read from its resident metadata, so this never crosses its
+    /// wire.
     #[serde(skip)]
     RecordChanged,
     /// Local edge for directory readers. Retained helpers carry the failure
@@ -624,7 +646,7 @@ pub enum Update {
 }
 
 /// The conversation's current turn generation, whether cagents started it on
-/// schedule, and whether it is still running, sampled atomically.
+/// schedule, whether it is still running and how it ended, sampled atomically.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TurnState {
     pub generation: u64,
@@ -633,6 +655,10 @@ pub struct TurnState {
     pub scheduled: Option<bool>,
     /// Whether a turn is currently running (not idle and not completed).
     pub running: bool,
+    /// How its provider said the turn ended, or `None` until it does and from
+    /// a retained helper that predates reporting it. The error of one that
+    /// failed can still follow; see [`Handle::failure`].
+    pub outcome: Option<crate::notifications::Kind>,
 }
 
 pub struct ConversationNaming {
@@ -784,7 +810,7 @@ struct Inner {
     compaction_receipts: Arc<Mutex<CompactionReceipts>>,
     visible: Arc<AtomicBool>,
     observe_next: Arc<AtomicBool>,
-    record_observer: Option<Arc<AtomicBool>>,
+    record_observer: Option<Arc<RecordObserver>>,
     stop: Arc<AtomicBool>,
     provider_parked: Arc<AtomicBool>,
     completed: Arc<AtomicBool>,
@@ -838,6 +864,34 @@ struct Inner {
     #[cfg(any(test, feature = "test-support"))]
     #[cfg_attr(not(test), allow(dead_code))]
     idle_frame_buffer_capacity: Arc<AtomicUsize>,
+}
+
+/// Tells whoever follows a conversation's record that it changed, once after
+/// each time they read it.
+#[derive(Default)]
+struct RecordObserver {
+    armed: AtomicBool,
+    changes: AtomicU64,
+}
+
+impl RecordObserver {
+    fn arm(&self) {
+        self.armed.store(true, Ordering::Release);
+    }
+
+    /// Whether the follower is to be told of a change now.
+    fn tell(&self) -> bool {
+        let tell = self.armed.swap(false, Ordering::AcqRel);
+        if tell {
+            self.changes.fetch_add(1, Ordering::AcqRel);
+        }
+        tell
+    }
+
+    /// How often it was told, for a follower in another process.
+    fn changes(&self) -> u64 {
+        self.changes.load(Ordering::Acquire)
+    }
 }
 
 /// What a running provider process was launched to allow.
@@ -1139,7 +1193,7 @@ struct Actor {
     /// What the adapter was last told of `visible`.
     adapter_visible: bool,
     observe_next: Arc<AtomicBool>,
-    record_observer: Option<Arc<AtomicBool>>,
+    record_observer: Option<Arc<RecordObserver>>,
     stop: Arc<AtomicBool>,
     release_native: Arc<AtomicBool>,
     /// What teardown leaves running; see [`CommandRequest::CloseIfIdle`].
@@ -1181,6 +1235,9 @@ struct Actor {
     login_recovery: Option<String>,
     /// What was too large for a waiting request to carry.
     change_files: change_file::ChangeFiles,
+    /// The ids the provider's requests are shown and answered under. The
+    /// adapter knows only the provider's own.
+    request_ids: request_ids::RequestIds,
     login_probe: Option<login_probe::Probe>,
     dirty: bool,
     activity: ActivityState,
@@ -1207,6 +1264,9 @@ struct Actor {
     published_commands: Vec<String>,
     published_error: Option<String>,
     last_present: Instant,
+    /// Whether [`READ_ON_SLICE`] ended before the pages did, so that the next
+    /// pass comes at once.
+    reads_on: bool,
     first_frame: bool,
     stdout_noise: Option<fn(&[u8]) -> EmbeddedFrame>,
     started: Instant,

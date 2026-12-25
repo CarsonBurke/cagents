@@ -705,8 +705,12 @@ async fn a_pane_opened_for_one_linked_file_edits_what_the_link_leads_to() {
     assert!(matches!(browsing.document, DocumentState::ReadOnly { .. }));
 }
 
-/// Edits a crash left behind come back with their file, and wait for the
-/// reader before they are saved over it.
+fn on_this_computer(path: &Path) -> crate::editor::unsaved::Place {
+    crate::editor::unsaved::Place::new(None, path.to_owned())
+}
+
+/// Edits a crash left behind come back with their file, unsaved as they were,
+/// and wait for the reader only where the file is not as they were made to.
 #[tokio::test]
 async fn edits_a_crash_left_behind_come_back_with_their_file() {
     if test_support::isolated_test(
@@ -717,9 +721,8 @@ async fn edits_a_crash_left_behind_come_back_with_their_file() {
     let copies = tempfile::tempdir().unwrap();
     crate::editor::unsaved::keep_in(copies.path().join("unsaved"));
     for (case, on_disk) in [
-        ("kept", Some("text")),
-        ("saved by hand", Some("text")),
-        ("reloaded", Some("text")),
+        ("saved", Some("text")),
+        ("discarded", Some("text")),
         ("undone", Some("text")),
         ("already there", Some("my text")),
         ("gone", None),
@@ -732,7 +735,7 @@ async fn edits_a_crash_left_behind_come_back_with_their_file() {
         let path = root.path().join("live.txt");
         crate::editor::unsaved::leave_for_test(
             &copies.path().join("unsaved"),
-            &path,
+            &on_this_computer(&path),
             "text",
             "my text",
         );
@@ -743,17 +746,21 @@ async fn edits_a_crash_left_behind_come_back_with_their_file() {
         assert!(runtime.configure_save_recovery(Default::default(), vec![root.path().to_owned()]));
         runtime.set_auto_save(true);
         assert_eq!(runtime.editor_text().as_deref(), Some("my text"), "{case}");
-        let left = || crate::editor::unsaved::find(&path).map(|found| found.text);
+        let left =
+            || crate::editor::unsaved::find(&on_this_computer(&path)).map(|found| found.text);
         if case == "already there" {
             assert!(!runtime.is_dirty() && !runtime.has_save_conflict());
             assert_eq!(left(), None);
             continue;
         }
-        assert!(runtime.is_dirty() && runtime.has_save_conflict(), "{case}");
-        assert!(runtime.auto_save_revision().is_none(), "{case}");
+        let newer = on_disk == Some("newer");
+        let asks = newer || case == "gone";
+        assert!(runtime.is_dirty(), "{case}");
+        assert_eq!(runtime.has_save_conflict(), asks, "{case}");
+        assert_eq!(runtime.save_error().is_some(), case == "gone", "{case}");
+        assert_eq!(runtime.auto_save_revision().is_none(), asks, "{case}");
         assert_eq!(left().as_deref(), Some("my text"), "{case}");
         // Closing it says that the file is newer only where it is.
-        let newer = on_disk == Some("newer");
         let closing = if newer {
             ClosingSave::Overwrite
         } else {
@@ -778,25 +785,26 @@ async fn edits_a_crash_left_behind_come_back_with_their_file() {
                     overwrite: false,
                 }
             }
-            "kept" | "kept over newer" => RepositoryAction::KeepBufferVersion { card },
-            "saved by hand" => RepositoryAction::Save {
+            "kept over newer" => RepositoryAction::KeepBufferVersion { card },
+            "saved" => RepositoryAction::Save {
                 card,
                 overwrite: false,
             },
-            "reloaded" | "newer reloaded" => RepositoryAction::Reload { card },
+            "discarded" => RepositoryAction::DiscardEdits { card },
+            "newer reloaded" => RepositoryAction::Reload { card },
             _ => RepositoryAction::Undo { card },
         };
         let task = runtime.update(action);
         settle(&mut runtime, task).await;
         assert!(!runtime.has_save_conflict(), "{case}");
-        if case.starts_with("kept") {
+        if case == "kept over newer" {
             assert!(runtime.auto_save_revision().is_some());
             let task = runtime.request_save(card, false);
             settle(&mut runtime, task).await;
         }
         let expected = if matches!(
             case,
-            "reloaded" | "undone" | "newer reloaded" | "newer undone"
+            "discarded" | "undone" | "newer reloaded" | "newer undone"
         ) {
             on_disk.unwrap()
         } else {
@@ -830,6 +838,150 @@ async fn edits_a_crash_left_behind_come_back_with_their_file() {
     }
 }
 
+/// The caret, the selection and what is in view are places in the unsaved
+/// text, which can be longer than the file.
+#[tokio::test]
+async fn unsaved_text_comes_back_with_the_readers_place_in_it() {
+    if test_support::isolated_test(
+        "repository_widget::live_tests::unsaved_text_comes_back_with_the_readers_place_in_it",
+    ) {
+        return;
+    }
+    let copies = tempfile::tempdir().unwrap();
+    crate::editor::unsaved::keep_in(copies.path().join("unsaved"));
+    let root = retained_save_tests::Checkout::new();
+    let path = root.path().join("live.txt");
+    std::fs::write(&path, "first\nlast\n").unwrap();
+    crate::editor::unsaved::leave_for_test(
+        &copies.path().join("unsaved"),
+        &on_this_computer(&path),
+        "first\nlast\n",
+        "first\nsecond\nthird, typed\nlast\n",
+    );
+    let position = |line, column| crate::model::EditorPosition { line, column };
+    let place = crate::model::EditorNavigation {
+        caret: position(2, 12),
+        selection: Some(position(1, 3)),
+        scroll_line: 1,
+        scroll_vertical: 4.0,
+        scroll_horizontal: 0.0,
+    };
+    let card = CardId::new();
+    let opened_at = async |line: Option<usize>| {
+        let mut runtime = RepositoryRuntime::new_directory(RepositoryView {
+            project: crate::model::ProjectId::new(),
+            repository: root.path().into(),
+            worktree: root.path().into(),
+            selected_file: Some("live.txt".into()),
+            reveal: None,
+        });
+        let task = runtime.open_file(card, "live.txt".into());
+        runtime.restore_opening_editor(place);
+        if let Some(line) = line {
+            runtime.go_to_line_on_open(line, None);
+        }
+        settle(&mut runtime, task).await;
+        assert!(runtime.is_dirty() && !runtime.has_save_conflict());
+        runtime.navigation().unwrap().editor.unwrap()
+    };
+    assert_eq!(opened_at(None).await, place);
+    // A line of the file asked for meanwhile, the last here, is where that
+    // line now is.
+    assert_eq!(opened_at(Some(2)).await.caret, position(3, 0));
+}
+
+/// A power cut can undo a save the disk didn't confirm. Its text is then
+/// offered again, but not over what anybody wrote since.
+#[tokio::test]
+async fn text_of_an_unconfirmed_save_is_kept() {
+    if test_support::isolated_test(
+        "repository_widget::live_tests::text_of_an_unconfirmed_save_is_kept",
+    ) {
+        return;
+    }
+    let copies = tempfile::tempdir().unwrap();
+    crate::editor::unsaved::keep_in(copies.path().join("unsaved"));
+    let root = retained_save_tests::Checkout::new();
+    let path = root.path().join("live.txt");
+    // Puts `text` there as written so many seconds from now.
+    let write = |text: &str, from_now: i64| {
+        let distance = Duration::from_secs(from_now.unsigned_abs());
+        let now = std::time::SystemTime::now();
+        std::fs::write(&path, text).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(if from_now < 0 {
+                now - distance
+            } else {
+                now + distance
+            })
+            .unwrap();
+    };
+    let left = || crate::editor::unsaved::find(&on_this_computer(&path)).map(|found| found.text);
+    for confirmed in [false, true] {
+        write("text", -60);
+        let (card, mut runtime) = opened(root.path(), "live.txt").await;
+        assert!(runtime.configure_save_recovery(Default::default(), vec![root.path().to_owned()]));
+        runtime.set_auto_save(false);
+        type_text(card, &mut runtime, "mine").await;
+        let task = runtime.request_save_with_sync_warning_for_test(card);
+        settle(&mut runtime, task).await;
+        assert!(runtime.has_durability_warning() && !runtime.is_dirty());
+        let task = runtime.auto_save_task(card);
+        // Only here: a native watch would time out at once.
+        tokio::time::pause();
+        settle(&mut runtime, task).await;
+        tokio::time::resume();
+        if confirmed {
+            let task = runtime.request_save(card, false);
+            settle(&mut runtime, task).await;
+            assert!(!runtime.has_durability_warning());
+        }
+        drop(runtime);
+        crate::editor::unsaved::end_for_test();
+        assert_eq!(left().as_deref(), (!confirmed).then_some("mine"));
+
+        // Another program wrote the file.
+        write("theirs", 60);
+        let (_, runtime) = opened(root.path(), "live.txt").await;
+        assert_eq!(runtime.editor_text().as_deref(), Some("theirs"));
+        assert!(!runtime.is_dirty() && !runtime.has_save_conflict());
+        // It is gone, which a power cut can do as well.
+        std::fs::remove_file(&path).unwrap();
+        let read = crate::editor::read_file_at(
+            root.path(),
+            Path::new("live.txt"),
+            crate::editor::PdfTone::Original,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            read.unsaved.map(|unsaved| unsaved.text).as_deref(),
+            (!confirmed).then_some("mine")
+        );
+
+        // The disk came back as it was before the save.
+        write("text", -60);
+        let (_, runtime) = opened(root.path(), "live.txt").await;
+        let expected = if confirmed { "text" } else { "mine" };
+        assert_eq!(runtime.editor_text().as_deref(), Some(expected));
+        assert_eq!(runtime.has_save_conflict(), !confirmed);
+        // The file is the older one here, so nothing calls it newer.
+        assert_eq!(
+            runtime.newer_on_disk(),
+            (!confirmed).then_some(OTHER_ON_DISK)
+        );
+
+        // The save lasted after all.
+        write("mine", -60);
+        let (_, runtime) = opened(root.path(), "live.txt").await;
+        assert!(!runtime.is_dirty() && !runtime.has_save_conflict());
+        assert_eq!(left(), None);
+    }
+}
+
 /// Edits made to an older version of the file stay a choice while the file
 /// goes away, changes and comes back, however it was before.
 #[tokio::test]
@@ -846,7 +998,7 @@ async fn recovered_edits_of_an_older_file_stay_a_choice_when_it_comes_back() {
         let path = root.path().join("live.txt");
         crate::editor::unsaved::leave_for_test(
             &copies.path().join("unsaved"),
-            &path,
+            &on_this_computer(&path),
             "first",
             "my text",
         );
@@ -1154,7 +1306,12 @@ async fn text_older_than_the_file_is_always_asked_about() {
         std::fs::write(&path, "v1").unwrap();
         if recovered {
             let directory = copies.path().join("unsaved");
-            crate::editor::unsaved::leave_for_test(&directory, &path, "v0", "mine");
+            crate::editor::unsaved::leave_for_test(
+                &directory,
+                &on_this_computer(&path),
+                "v0",
+                "mine",
+            );
         }
         let (card, mut runtime) = opened(root.path(), "live.txt").await;
         assert!(runtime.configure_save_recovery(Default::default(), vec![root.path().to_owned()]));
@@ -2749,6 +2906,37 @@ async fn staging_and_committing_the_change_being_read_keeps_the_line() {
     settle(&mut runtime, task).await;
     assert_eq!(runtime.diff_basis, head_change(root, "HEAD"));
     assert_eq!(runtime.reviewed_basis(), &DiffBasis::IndexToWorktree);
+}
+
+/// The change is committed after Git listed the file and before its texts were
+/// read, which then are the same. It is still found in the commit, and one
+/// that was discarded is not.
+#[tokio::test]
+async fn a_change_committed_before_its_texts_are_read_is_found() {
+    for commits in [true, false] {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        let (card, mut runtime) = reading_change(root, false).await;
+        if commits {
+            git(root, &["commit", "-qam", "two"]);
+        } else {
+            git(root, &["checkout", "-q", "--", "notes.md"]);
+        }
+        runtime.retain_displayed_diff();
+        runtime.drop_mutable_diffs();
+        let task = runtime.ensure_current_diff(card);
+        settle(&mut runtime, task).await;
+        assert_eq!(runtime.diff_basis, DiffBasis::IndexToWorktree);
+        if commits {
+            assert!(runtime.diff_model().unwrap().sides_match());
+        }
+
+        refresh(&mut runtime, card).await;
+        assert_eq!(runtime.lost_change(), !commits);
+        if commits {
+            assert_eq!(runtime.diff_basis, head_change(root, "HEAD"));
+        }
+    }
 }
 
 /// Going back to a change an agent staged goes to it as it was left: staged,

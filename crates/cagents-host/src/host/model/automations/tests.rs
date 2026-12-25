@@ -2026,9 +2026,9 @@ fn a_saved_workspace_transcript_survives_firing_release() {
 }
 
 #[test]
-fn a_fresh_automation_replaces_its_previous_pane_through_run_65() {
+fn a_fresh_automation_replaces_its_previous_pane_every_run() {
     use crate::{
-        agent_execution::{HostedSession, MAX_CHILDREN},
+        agent_execution::HostedSession,
         model::{CardId, CardKind},
         workspace_model::views::{Change, Pane},
     };
@@ -2042,7 +2042,7 @@ fn a_fresh_automation_replaces_its_previous_pane_through_run_65() {
     let mut previous = None;
     let mut first = None;
     let mut first_channel = None;
-    for index in 0..=MAX_CHILDREN {
+    for index in 0..=8 {
         let now = 200 + (index as u64) * 50;
         let claim = registry
             .claim_automation(
@@ -2363,6 +2363,104 @@ fn succeed_run(registry: &mut Registry, run: &crate::agent_execution::Run, now: 
         )
         .unwrap();
     registry.reconcile_automation_run(run.id, now + 1).unwrap();
+}
+
+/// Releases take turns on a store, and one that is older knows less of what
+/// the records say.
+#[test]
+fn a_run_its_agent_and_its_automation_keep_what_a_later_release_saved() {
+    use crate::agent_execution::State;
+    let (mut registry, _directory, mut definition) = fixture();
+    definition.session_mode = SessionMode::Fresh;
+    let automation = registry
+        .create_automation(definition, 100, test_identity())
+        .unwrap();
+    let (firing, agent, run) = started_run(&mut registry, &automation, 200);
+    let rows = [
+        (
+            "automations",
+            automation.id.to_string(),
+            "$.definition.agent",
+        ),
+        ("automation_firings", firing.to_string(), "$.trigger.manual"),
+        ("agents", agent.id.to_string(), "$.spec"),
+        ("agent_runs", run.id.to_string(), "$.result"),
+    ];
+    for (table, id, inside) in &rows {
+        let changed = registry
+            .db
+            .execute(
+                &format!(
+                    "UPDATE {table} SET record=json_set(record,'$.later','top','{inside}.later','inside')
+                     WHERE id=?1"
+                ),
+                [id],
+            )
+            .unwrap();
+        assert_eq!(changed, 1);
+    }
+
+    succeed_run(&mut registry, &run, 210);
+    let source = agent.session.as_ref().unwrap();
+    assert!(registry.retire_agent_process(source, 220).unwrap());
+    let agent = registry.agent(agent.id).unwrap();
+    registry
+        .finish_automation_release(firing, &agent, 230)
+        .unwrap();
+
+    assert!(agent.closed);
+    assert_eq!(registry.agent_run(run.id).unwrap().state, State::Succeeded);
+    assert_eq!(
+        registry.automation_firing(firing).unwrap().state,
+        FiringState::Succeeded
+    );
+    assert_eq!(
+        registry.automation(automation.id).unwrap().active_firing,
+        None
+    );
+    for (table, id, inside) in &rows {
+        let kept: (Option<String>, Option<String>) = registry
+            .db
+            .query_row(
+                &format!(
+                    "SELECT json_extract(record,'$.later'),json_extract(record,'{inside}.later')
+                     FROM {table} WHERE id=?1"
+                ),
+                [id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(kept, (Some("top".into()), Some("inside".into())), "{table}");
+    }
+}
+
+/// It is never due here either, and stays as it was saved.
+#[test]
+fn an_automation_that_cannot_be_read_hides_no_other() {
+    let (mut registry, _directory, definition) = fixture();
+    let [later, other] = [(); 2].map(|()| {
+        let created = registry
+            .create_automation(definition.clone(), 100, test_identity())
+            .unwrap();
+        enable_fixture(&mut registry, &created)
+    });
+    registry
+        .db
+        .execute(
+            "UPDATE automations SET next_due_ms=1,
+                 record=json_set(record,'$.definition.agent.provider','Later'),
+                 summary=json_set(summary,'$.provider','Later') WHERE id=?1",
+            [later.id.to_string()],
+        )
+        .unwrap();
+    let listed = registry.automations(None, 1).unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].id, other.id);
+    let due = registry.due_automations(60_000, 1).unwrap();
+    assert_eq!(due.len(), 1);
+    assert_eq!(due[0].id, other.id);
+    assert_eq!(registry.next_automation_deadline(0).unwrap(), Some(60_000));
+    assert!(registry.automation(later.id).is_err());
 }
 
 #[test]
@@ -4815,6 +4913,8 @@ fn the_notice_of_a_run_that_paused_its_automation_says_so() {
         .unwrap()
         .unwrap();
     assert_eq!(run_notice(&registry), told);
+    let over = registry.automation_pause_is_over(accepted.run.id);
+    assert!(!over.unwrap());
     let interrupted = LifecycleCause::RunInterrupted.why_paused(None);
     assert_eq!(why_paused(&registry, automation.id).as_deref(), interrupted);
 
@@ -4837,6 +4937,14 @@ fn the_notice_of_a_run_that_paused_its_automation_says_so() {
             .is_empty(),
         "the run's notice is the only one"
     );
+
+    // Renamed, it is still blocked.
+    let mut renamed = blocked.definition.clone();
+    renamed.name = "Renamed".into();
+    registry
+        .edit_automation(blocked.id, blocked.revision, renamed, 310, test_identity())
+        .unwrap();
+    assert_eq!(run_notice(&registry), told);
 }
 
 #[test]
@@ -4870,6 +4978,52 @@ fn a_refused_start_with_a_run_already_accepted_tells_of_the_pause_once() {
             .is_empty()
     );
     assert_eq!(why_paused(&registry, automation.id).as_deref(), Some(why));
+}
+
+/// The run still failed, but what its notice says of the automation is over once
+/// the person has dealt with that.
+#[test]
+fn the_notice_of_a_run_stops_telling_of_a_pause_that_is_over() {
+    for change in ["enabled", "given another prompt", "renamed"] {
+        let (mut registry, _directory, mut definition) = fixture();
+        let created = registry
+            .create_automation(definition.clone(), 100, test_identity())
+            .unwrap();
+        let automation = enable_fixture(&mut registry, &created);
+        let claim = run_by_hand(&mut registry, automation.id, 200);
+        let run = claim.accepted.unwrap().run.id;
+        registry
+            .fail_automation_start(
+                claim.firing.id,
+                "private folder diagnostic".into(),
+                300,
+                Some(StartProblem::Folder),
+            )
+            .unwrap();
+        assert!(run_notice(&registry).starts_with("Its automation is paused."));
+        assert!(!registry.automation_pause_is_over(run).unwrap());
+        let paused = registry.automation(automation.id).unwrap();
+        if change == "enabled" {
+            enable_fixture(&mut registry, &paused);
+        } else {
+            if change == "renamed" {
+                definition.name = "Renamed".into();
+            } else {
+                definition.prompt = "Review something else".into();
+            }
+            registry
+                .edit_automation(paused.id, paused.revision, definition, 400, test_identity())
+                .unwrap();
+        }
+        // A name changes nothing about why it is paused, nor that it is.
+        let over = change != "renamed";
+        assert_eq!(
+            registry.automation_pause_is_over(run).unwrap(),
+            over,
+            "{change}"
+        );
+        assert_eq!(run_notice(&registry).is_empty(), over, "{change}");
+    }
 }
 
 #[test]
@@ -5277,6 +5431,10 @@ fn a_run_shows_what_its_agent_said_once_its_subagents_were_done() {
 
     registry
         .automation_left_running(firing.id, &["npm test".into()], 305)
+        .unwrap();
+    // A release tried again finds only what is left by then.
+    registry
+        .automation_left_running(firing.id, &["npm run dev".into()], 305)
         .unwrap();
     registry
         .finish_automation_release(firing.id, &agent, 306)

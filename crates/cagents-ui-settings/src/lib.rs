@@ -15,8 +15,9 @@ pub use form::{
     settings_update,
 };
 pub use pane::{
-    Action, DefaultChoice, DictationSettings, ProjectAnswer, SettingsContext, UpdateSummary,
-    category_icon, record_shortcut_button, settings_pane,
+    Action, DefaultChoice, DeviceAnswers, DictationSettings, ProjectAnswer, SettingsContext, Trust,
+    UpdateFace, UpdateSummary, category_icon, record_shortcut_button, reset_trust_detail,
+    settings_pane,
 };
 
 cagents::test_binary_setup!();

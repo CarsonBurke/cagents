@@ -42,6 +42,9 @@ pub(super) struct State {
     /// Whether a slot's pane gave way to another that shows the same session,
     /// which the strip and the saved view have yet to show; see [`Cagents::replace_slot_pane`].
     replaced: bool,
+    /// How far the strip was scrolled when the window was saved, for the
+    /// first strip shown.
+    pub(super) saved_offset: Option<f32>,
 }
 
 #[cfg(test)]
@@ -82,9 +85,16 @@ pub(super) struct Slots {
     entered_from: Option<EnteredFrom>,
 }
 
+impl Slots {
+    /// Has the window open without them. They keep their panes.
+    pub(super) fn hide(&mut self) {
+        self.active = false;
+    }
+}
+
 /// A channel, or a worktree or folder outside every channel, that the window
 /// showed.
-#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Hash, serde::Serialize, serde::Deserialize)]
 pub(super) struct EnteredFrom {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     channel: Option<ChannelId>,
@@ -117,6 +127,24 @@ impl Slots {
     /// Whether there is nothing to save.
     pub(super) fn is_empty(&self) -> bool {
         self.cards.is_empty() && !self.active
+    }
+
+    /// Hashes what a saved view holds of the slots.
+    pub(super) fn hash_saved(&self, state: &mut impl std::hash::Hasher) {
+        use std::hash::Hash;
+        let Self {
+            cards,
+            active,
+            widths,
+            entered_from,
+        } = self;
+        cards.hash(state);
+        active.hash(state);
+        for (card, width) in widths {
+            card.hash(state);
+            width.to_bits().hash(state);
+        }
+        entered_from.hash(state);
     }
 
     pub(super) fn cards(&self) -> &[CardId] {
@@ -951,6 +979,35 @@ impl Cagents {
         ]))
     }
 
+    /// Shows `card` in `opener`'s slot (or the marked slot when `opener` is
+    /// absent or not in a slot) and focuses it, when the workspace is showing
+    /// and no slot holds `card` yet. Returns `None` when `card` is already in
+    /// a slot or the workspace is not showing.
+    pub(super) fn show_in_slot_for(
+        &mut self,
+        card: CardId,
+        opener: Option<CardId>,
+    ) -> Option<Task<Message>> {
+        if !self.slots_ui.installed
+            || self.slots_ui.slots.contains(card)
+            || !card_is_open(&self.durable, card)
+        {
+            return None;
+        }
+        let anchor = opener
+            .filter(|id| self.slots_ui.slots.contains(*id))
+            .or_else(|| self.slots_target());
+        if !self.slots_ui.slots.open(card, anchor) {
+            return None;
+        }
+        self.slots_ui.placement = Placement::Marked;
+        self.slots_ui.arrival = Some(Arrival::Card(card));
+        Some(Task::batch([
+            self.install_slots(),
+            self.save_window_view_soon(),
+        ]))
+    }
+
     /// Notes that the next scope installed while the workspace shows puts
     /// `arrival` in the focused slot rather than replacing the strip.
     pub(super) fn arrive_in_slots(&mut self, arrival: Arrival) {
@@ -1014,10 +1071,15 @@ impl Cagents {
             self.workspace.viewport_width(),
             self.panes_side_by_side(),
         );
-        if let Some(card) = arrived
-            .or(target)
-            .or_else(|| self.workspace.focused())
-            .filter(|card| self.slots_ui.slots.contains(*card))
+        if let Some(card) = [
+            arrived,
+            target,
+            self.workspace.focused(),
+            self.durable.focused,
+        ]
+        .into_iter()
+        .flatten()
+        .find(|card| self.slots_ui.slots.contains(*card))
         {
             let _ = strip.focus(card);
         }
@@ -1033,7 +1095,8 @@ impl Cagents {
         change: DurableChange,
     ) -> Task<Message> {
         self.slots_ui.installed = true;
-        let installed = self.install_strip(strip, None, change);
+        let offset = self.slots_ui.saved_offset.take();
+        let installed = self.install_strip(strip, offset, change);
         if changed {
             Task::batch([installed, self.save_window_view_soon()])
         } else {
@@ -1089,6 +1152,20 @@ impl Cagents {
         }
     }
 
+    /// Records where leaving the workspace returns when a restored workspace
+    /// has none yet, as one saved while the experiment was off does.
+    pub(super) fn ensure_slots_entered_from(&mut self) -> Task<Message> {
+        if self.slots_ui.slots.entered_from.is_none() {
+            self.slots_ui.slots.entered_from = Some(EnteredFrom {
+                channel: self.durable.active_channel,
+                path: self.active_workspace.clone(),
+            });
+            self.save_window_view_soon()
+        } else {
+            Task::none()
+        }
+    }
+
     /// Brings the strip in line with the mode: shows the workspace while it
     /// is on, shows the place the window returns to once it is off (the
     /// person left it, or turned the experiment off), and otherwise follows
@@ -1115,15 +1192,7 @@ impl Cagents {
                 // window leaves it for the workspace.
                 self.snapshot_workspace_scope();
                 // Back on after the experiment was off: entered from here.
-                let save = if self.slots_ui.slots.entered_from.is_none() {
-                    self.slots_ui.slots.entered_from = Some(EnteredFrom {
-                        channel: self.durable.active_channel,
-                        path: self.active_workspace.clone(),
-                    });
-                    self.save_window_view_soon()
-                } else {
-                    Task::none()
-                };
+                let save = self.ensure_slots_entered_from();
                 Task::batch([self.install_slots(), save])
             } else if self.slots_enabled() {
                 self.slots_ui.arrival = None;
@@ -1243,10 +1312,15 @@ impl Cagents {
     }
 
     /// Files `card`, opened in the workspace, with the pane it was opened
-    /// from: in its channel, or in the view that pane was filed in. A pane
-    /// in neither belongs where its directory puts it.
+    /// from: the pane whose inspector emitted the action when present, else
+    /// the marked pane, in its channel or in the view that pane was filed in.
+    /// A pane in neither belongs where its directory puts it.
     pub(super) fn register_slots_card(&mut self, card: CardId) {
-        if let Some(opener) = self.placement_anchor().filter(|opener| *opener != card) {
+        let opener = self
+            .inspector_action_card
+            .filter(|opener| *opener != card && self.workspace.card(*opener).is_some())
+            .or_else(|| self.placement_anchor().filter(|opener| *opener != card));
+        if let Some(opener) = opener {
             self.file_beside(card, opener);
         }
     }

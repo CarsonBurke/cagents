@@ -39,6 +39,7 @@ use crate::chat::{
     PromptMode, Request, RequestKind, Role, SkillReach, SlashCommand, ToolStatus,
 };
 use crate::notifications::Kind;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::PathBuf;
@@ -170,7 +171,7 @@ pub struct Profile {
 
 /// The ACP server's command line, and the settings to apply once its
 /// session is open.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Startup {
     pub program: String,
     pub arguments: Vec<String>,
@@ -178,11 +179,20 @@ pub struct Startup {
     pub bypass: bool,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Settings {
     pub model: Option<String>,
     pub reasoning: Option<String>,
     pub mode: Option<String>,
+}
+
+/// What preparing a conversation decided beyond its launch, from which
+/// [`create_prepared`] makes the same adapter again.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Prepared {
+    startup: Startup,
+    policy: Option<antigravity::StartupPermissionPolicy>,
+    prefer_loaded_model: bool,
 }
 
 /// What a conversation that approves every tool request is in, by its
@@ -249,6 +259,34 @@ fn prepare(profile: &'static Profile, launch: &Launch) -> Result<(ProcessSpec, A
     prepare_startup(profile, launch, startup, records)
 }
 
+/// Makes the adapter another process prepared for `launch`. It decides
+/// nothing again: the mode saved for the conversation and the account's
+/// settings may have changed since.
+pub(crate) fn create_prepared(
+    launch: &Launch,
+    prepared: Prepared,
+) -> Result<(ProcessSpec, Box<dyn Adapter>), String> {
+    use crate::agent::Provider;
+    let Prepared {
+        startup,
+        policy,
+        prefer_loaded_model,
+    } = prepared;
+    match launch.provider {
+        Provider::Antigravity => {
+            let policy = policy
+                .filter(|policy| startup.bypass || policy.preserves_tool_rules())
+                .ok_or(
+                    "Antigravity's chosen permission rules are missing. The conversation was not started.",
+                )?;
+            let records = antigravity_records::Records::for_launch(&launch.recipe);
+            create_antigravity(launch, startup, records, Some(&policy))
+        }
+        Provider::Muse => muse::create_prepared(launch, startup, prefer_loaded_model),
+        provider => Err(format!("{} has no ACP server to start", provider.label())),
+    }
+}
+
 pub(super) fn create_antigravity_for_start(
     launch: &Launch,
     restore_confirmed: bool,
@@ -270,6 +308,15 @@ pub(super) fn create_antigravity_with_policy(
         restore_confirmed,
         follows_choice,
     )?;
+    create_antigravity(launch, startup, records, previous)
+}
+
+fn create_antigravity(
+    launch: &Launch,
+    startup: Startup,
+    records: Option<antigravity_records::Records>,
+    previous: Option<&antigravity::StartupPermissionPolicy>,
+) -> Result<(ProcessSpec, Box<dyn Adapter>), String> {
     let mode = if startup.bypass {
         BYPASS
     } else {
@@ -285,17 +332,15 @@ pub(super) fn create_antigravity_with_policy(
             "Antigravity's prepared mode differs from the stopped conversation's policy".into(),
         );
     }
-    let (mut spec, mut adapter) = prepare_startup(&antigravity::PROFILE, launch, startup, records)?;
+    let (spec, mut adapter) = prepare_startup(&antigravity::PROFILE, launch, startup, records)?;
     if adapter.bypass {
         adapter.bypass_restrictions = antigravity::bypass_restrictions(launch, &spec.arguments);
     } else {
-        let start = spec.arguments.len();
-        adapter.permission_settings = Some(antigravity::pin_permission_settings(
+        adapter.permission_settings = Some(antigravity::permission_settings(
             launch,
-            &mut spec.arguments,
+            &spec.arguments,
             previous.and_then(|policy| policy.pinned.as_deref()),
         )?);
-        adapter.permission_arguments = spec.arguments[start..].to_vec();
         adapter.asking_settings = adapter
             .permission_settings
             .as_ref()
@@ -342,6 +387,7 @@ fn prepare_startup(
             profile.label
         ));
     }
+    let prepared = startup.clone();
     let mut spec = ProcessSpec::from(&launch.recipe);
     spec.program = startup.program;
     spec.arguments = startup.arguments;
@@ -361,6 +407,26 @@ fn prepare_startup(
         reasoning,
         mode,
     } = startup.settings;
+    let shown = if bypass {
+        Some(BYPASS)
+    } else {
+        mode.as_deref().map(|own| profile.mode_meaning(own))
+    };
+    // A reopened conversation still in the mode the reader chose for it keeps
+    // that receipt, so that opening it once more follows the choice too.
+    let chosen_mode = launch
+        .session_id
+        .as_deref()
+        .and_then(|id| antigravity_records.as_ref()?.permission_choice(id))
+        .filter(|(saved, chosen)| *chosen && Some(saved.as_str()) == shown)
+        .map(|(saved, _)| saved);
+    let mode = if bypass {
+        // Only a launch from outside cagents names Plan beside the switch.
+        mode.filter(|own| own == "plan")
+            .or_else(|| Some(crate::agent::antigravity::BYPASS_SESSION_MODE.to_owned()))
+    } else {
+        mode
+    };
     let selection = match model {
         Some(model) => Some(Setting::Model { model, reasoning }),
         None => reasoning.map(Setting::Reasoning),
@@ -379,9 +445,11 @@ fn prepare_startup(
             separate_antigravity_home: launch.provider == crate::agent::Provider::Antigravity
                 && crate::agent::antigravity::selected_home(&launch.recipe.arguments)?.is_some(),
             bypass,
+            chosen_mode,
             antigravity_launch: (launch.provider == crate::agent::Provider::Antigravity)
                 .then(|| launch.clone()),
             permission_arguments,
+            startup: Some(prepared),
             settings: [selection, mode.map(Setting::Mode)]
                 .into_iter()
                 .flatten()
@@ -512,6 +580,24 @@ struct Queued {
     items: Vec<Item>,
     /// Its blocks' serialized size, which the queue's bound counts.
     bytes: usize,
+}
+
+/// Adds a message's `blocks` to `prompt`. An agent may keep the text of a
+/// prompt as one, so a message after another begins below a blank line, or
+/// nothing would tell where it does once the conversation is read back.
+fn add_message(prompt: &mut Vec<Value>, blocks: impl IntoIterator<Item = Value>) {
+    let begins = prompt.len();
+    prompt.extend(blocks);
+    if begins == 0 {
+        return;
+    }
+    let text = prompt[begins..]
+        .iter_mut()
+        .filter(|block| block["type"] == "text")
+        .find_map(|block| block.get_mut("text"));
+    if let Some(Value::String(text)) = text {
+        text.insert_str(0, "\n\n");
+    }
 }
 
 struct StagedQueue {
@@ -693,8 +779,11 @@ struct Acp {
     /// The conversation's launch, kept to start Antigravity again with or
     /// without its bypass switch, which lasts as long as the process.
     antigravity_launch: Option<Launch>,
+    /// What this process was prepared to start with, for [`Prepared`].
+    startup: Option<Startup>,
     /// What this process's command line carries for its permission policy:
-    /// the bypass switch, or the private settings directory pinning Ask.
+    /// the bypass switch, or the private settings directory pinning Ask,
+    /// once that is placed.
     permission_arguments: Vec<String>,
     /// The mode, by its meaning, the reader chose last, so a saved receipt
     /// of it says it was their choice rather than the agent's own change.
@@ -797,6 +886,7 @@ impl Acp {
             antigravity_authorized_mode: None,
             bypass: false,
             antigravity_launch: None,
+            startup: None,
             permission_arguments: Vec::new(),
             chosen_mode: None,
             restart_to: None,
@@ -1060,9 +1150,21 @@ impl Acp {
         })
     }
 
-    /// The status that says a mode change waits on the running turn.
-    fn restart_status(&self) -> Option<Event> {
-        Some(self.activity.status(self.restart_notice()?))
+    /// The status as it stands once a mode change begins or stops waiting on
+    /// the turn. As in [`Self::annotate_restart`], only plain work says so.
+    fn standing_status(&self) -> Event {
+        let detail = match self.turn.as_ref().map(|turn| turn.phase) {
+            Some(TurnPhase::Cancelling) => chat::TURN_STOPPING.to_owned(),
+            Some(TurnPhase::WaitingOnBackground) => chat::WAITING_ON_BACKGROUND_WORK.to_owned(),
+            Some(TurnPhase::Working) | None => self.restart_notice().unwrap_or_else(|| {
+                if self.activity.is_busy() {
+                    "Working".to_owned()
+                } else {
+                    "Ready".to_owned()
+                }
+            }),
+        };
+        self.activity.status(detail)
     }
 
     /// While a mode change waits on the turn, the turn's plain working
@@ -1106,14 +1208,6 @@ impl Acp {
             .ok_or_else(|| format!("{label} has not named this conversation yet."))?;
         launch.session_id = Some(session);
         let bypass = target == BYPASS;
-        if !bypass {
-            // Should the new process never confirm it, the saved receipt
-            // already asks, so a reopened conversation does not bypass.
-            self.guard_antigravity_mode_change(self.profile.own_mode(target))
-                .map_err(|error| {
-                    format!("Could not protect Antigravity's saved permission mode: {error}. The mode change was not made.")
-                })?;
-        }
         let mut startup = (self.profile.launch)(&launch)?;
         startup.bypass = bypass;
         startup.settings = Settings {
@@ -1121,7 +1215,6 @@ impl Acp {
             reasoning: self.config.current_reasoning().map(str::to_owned),
             mode: (!bypass).then(|| self.profile.own_mode(target).to_owned()),
         };
-        let base = startup.arguments.clone();
         let (fresh_spec, mut fresh) = prepare_startup(
             self.profile,
             &launch,
@@ -1133,16 +1226,16 @@ impl Acp {
             fresh.bypass_restrictions =
                 antigravity::bypass_restrictions(&launch, &fresh_spec.arguments);
         } else {
-            let mut arguments = base;
-            let start = arguments.len();
-            let settings = antigravity::pin_permission_settings(
+            let mut settings = antigravity::permission_settings(
                 &launch,
-                &mut arguments,
+                &fresh_spec.arguments,
                 self.asking_settings.as_deref(),
             )?;
+            // Placed before the running process ends, which goes on should
+            // this fail.
+            fresh.permission_arguments = settings.place()?;
             fresh.asking_settings = Some(settings.document.clone());
             fresh.permission_settings = Some(settings);
-            fresh.permission_arguments = arguments.split_off(start);
         }
         fresh.antigravity_startup_policy = Some(antigravity::StartupPermissionPolicy {
             mode: target.to_owned(),
@@ -1206,6 +1299,16 @@ impl Acp {
         }
     }
 
+    /// Whether a saved receipt of `mode` counts as the reader's choice, which
+    /// outranks the mode the conversation's launch named. Once they chose to
+    /// be asked, so do the modes that ask about everything: one the agent
+    /// moved to, or fell back to, must not reopen in a launch's broader mode.
+    fn outranks_launch(&self, mode: &str) -> bool {
+        self.chosen_mode.as_deref().is_some_and(|chosen| {
+            chosen == mode || chosen != BYPASS && matches!(mode, "default" | "plan")
+        })
+    }
+
     fn guard_antigravity_mode_change(&mut self, requested: &str) -> std::io::Result<()> {
         let Some((records, session)) = self.antigravity_records.as_ref().zip(self.session.as_ref())
         else {
@@ -1221,10 +1324,29 @@ impl Acp {
         } else {
             "default"
         };
+        let chosen = self.outranks_launch(fallback);
         self.last_saved_antigravity_mode = records
-            .save_permission_mode(session, fallback, false)?
+            .save_permission_mode(session, fallback, chosen)?
             .then(|| fallback.into());
-        self.last_saved_chosen = false;
+        self.last_saved_chosen = chosen && self.last_saved_antigravity_mode.is_some();
+        Ok(())
+    }
+
+    /// Saves the asking mode the reader chose while the process still approves
+    /// everything: should it end before the new one starts, or the new one
+    /// never confirm the mode, a reopened conversation asks all the same.
+    fn save_awaited_mode(&mut self, mode: &str) -> Result<(), String> {
+        let Some((records, session)) = self.antigravity_records.as_ref().zip(self.session.as_ref())
+        else {
+            return Ok(());
+        };
+        let saved = records
+            .save_permission_mode(session, mode, true)
+            .map_err(|error| {
+                format!("Could not protect Antigravity's saved permission mode: {error}. The mode change was not made.")
+            })?;
+        self.last_saved_antigravity_mode = saved.then(|| mode.to_owned());
+        self.last_saved_chosen = saved;
         Ok(())
     }
 
@@ -1233,8 +1355,10 @@ impl Acp {
         else {
             return;
         };
-        let chosen = self.chosen_mode.as_deref() == Some(mode);
+        let chosen = self.outranks_launch(mode);
         if self.stage != Stage::Ready
+            // The asking mode saved for the next process stands until then.
+            || self.restart_to.as_deref().is_some_and(|next| next != BYPASS)
             || self.last_saved_antigravity_mode.as_deref() == Some(mode)
                 && self.last_saved_chosen == chosen
             || self.setting_in_flight
@@ -1261,22 +1385,25 @@ impl Acp {
         };
         let fallback = if mode == "plan" { "plan" } else { "default" };
         let previous = self.last_saved_antigravity_mode.take();
-        self.last_saved_chosen = false;
+        let previously_chosen = std::mem::take(&mut self.last_saved_chosen);
         let protected = match previous.as_deref() {
             Some("plan") => true,
             Some("default") => fallback == "default",
             _ => false,
         } && records.permission_mode(session) == previous;
+        let fallback_chosen = self.outranks_launch(fallback);
         if protected {
             self.last_saved_antigravity_mode = previous;
+            self.last_saved_chosen = previously_chosen;
         } else {
             // An unsolicited change had no guard. Try to replace or clear the
             // older receipt before reporting a failure to save the new mode.
             if records
-                .save_permission_mode(session, fallback, false)
+                .save_permission_mode(session, fallback, fallback_chosen)
                 .is_ok_and(|saved| saved)
             {
                 self.last_saved_antigravity_mode = Some(fallback.into());
+                self.last_saved_chosen = fallback_chosen;
             } else if records.invalidate_permission_mode(session).is_ok() && fallback == "default" {
                 self.last_saved_antigravity_mode = None;
             } else {
@@ -1348,6 +1475,14 @@ impl Acp {
                 *model = base;
                 reasoning.get_or_insert(level);
             }
+            // The switch already names this conversation's mode, so a version
+            // without session modes has nothing more to be told.
+            if self.bypass
+                && matches!(setting, Setting::Mode(_))
+                && self.config.mode_setter().is_none()
+            {
+                continue;
+            }
             let (what, value) = setting.choice();
             let (setter, offered) = match &setting {
                 Setting::Model { model, .. } => {
@@ -1380,6 +1515,7 @@ impl Acp {
                 continue;
             };
             if let Setting::Mode(requested) = &setting
+                && !self.bypass
                 && (self.stage == Stage::Ready || self.resume.is_some())
                 && let Err(error) = self.guard_antigravity_mode_change(requested)
             {
@@ -1461,8 +1597,19 @@ impl Acp {
         true
     }
 
-    fn setting_failed(&mut self, setting: &Setting, message: String, step: &mut Step) {
+    fn setting_failed(&mut self, setting: &Setting, mut message: String, step: &mut Step) {
         let required = match setting {
+            // The switch still approves what it can on its own.
+            Setting::Mode(_) if self.bypass => {
+                if !message.starts_with(chat::ACP_SIGN_IN_PREFIX)
+                    && !message.starts_with(chat::ACP_NO_ALLOWANCE_PREFIX)
+                {
+                    let end = message.trim_end().trim_end_matches('.').len();
+                    message.truncate(end);
+                    message.push_str(". It may still ask before it edits files.");
+                }
+                false
+            }
             Setting::Mode(_) => self.stage == Stage::Configuring,
             _ => self.choosing_first_model(),
         };
@@ -1595,6 +1742,7 @@ impl Acp {
                     self.antigravity_authorized_mode = Some(self.shown_mode(mode));
                 }
                 if confirmed
+                    && !self.bypass
                     && (self.stage == Stage::Configuring
                         || (std::ptr::eq(self.profile, &antigravity::PROFILE)
                             && !self.first_prompt_started))
@@ -1763,10 +1911,10 @@ impl Acp {
     /// goes on with; see [`Profile::steers`]. They wait in the queue until
     /// the agent reads them; see [`Steered`].
     fn steer(&mut self, messages: Vec<Queued>, courier: bool, step: &mut Step) {
-        let blocks = messages
-            .iter()
-            .flat_map(|message| message.blocks.iter().cloned())
-            .collect::<Vec<_>>();
+        let mut blocks = Vec::new();
+        for message in &messages {
+            add_message(&mut blocks, message.blocks.iter().cloned());
+        }
         let params = json!({"sessionId": self.session_id(), "prompt": blocks});
         let (id, frame) = self.request("session/prompt", params, Pending::Prompt);
         step.writes.push(frame);
@@ -2080,7 +2228,7 @@ impl Acp {
             bytes: 0,
         };
         for message in messages {
-            blocks.extend(message.blocks);
+            add_message(&mut blocks, message.blocks);
             items.extend(message.items);
             staged.inputs.push(message.input);
             staged.bytes += message.bytes;

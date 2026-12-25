@@ -78,6 +78,59 @@ fn file_in_home(relative: &str, home: Option<&Path>, remote: bool) -> Result<Doc
     document_link::resolve(&home.join(".link"), relative)
 }
 
+/// What the link `target` names. Chat paths use the conversation's working
+/// directory; document paths use the open file's directory. Explicit file URLs
+/// work in both. The line a path ends with, as in `src/lib.rs:42`, is its
+/// fragment.
+fn resolve_link(document: Option<&Path>, target: &str) -> Result<DocumentLink, String> {
+    let (target, position) = document_link::file_position(target);
+    let resolved = if let Some(relative) = target.strip_prefix("~/") {
+        home_file(relative)
+    } else if document.is_none()
+        && !Path::new(target).is_absolute()
+        && !Url::parse(target).is_ok_and(|url| matches!(url.scheme(), "http" | "https" | "file"))
+    {
+        Err(format!(
+            "Can't open {target:?}: this chat doesn't say which folder it's in. Ask the agent for the file's full path."
+        ))
+    } else {
+        document_link::resolve(document.unwrap_or(Path::new("/")), target)
+    };
+    Ok(match resolved? {
+        DocumentLink::Local { path, fragment } => DocumentLink::Local {
+            path,
+            fragment: position.or(fragment),
+        },
+        link => link,
+    })
+}
+
+/// Whether the link `target` is to a file, wherever the file is.
+pub(super) fn names_file(target: &str) -> bool {
+    let (path, _) = document_link::file_position(target);
+    !path.starts_with('#')
+        && matches!(
+            document_link::resolve(Path::new("/"), path),
+            Ok(DocumentLink::Local { .. })
+        )
+}
+
+/// The path to copy of the file the link `target` is to, without the line or
+/// heading in it: the full one, or the one the link has where its folder isn't
+/// known. `None` where it is to something else.
+pub(super) fn link_path(document: Option<&Path>, target: &str) -> Option<String> {
+    names_file(target).then(|| match resolve_link(document, target) {
+        Ok(DocumentLink::Local { path, .. }) => path.to_string_lossy().into_owned(),
+        _ => {
+            let (path, _) = document_link::file_position(target);
+            let path = path.find(['#', '?']).map_or(path, |end| &path[..end]);
+            percent_encoding::percent_decode_str(path)
+                .decode_utf8_lossy()
+                .into_owned()
+        }
+    })
+}
+
 /// A device file being copied here to open in this computer's app.
 pub(super) struct DeviceFileOpen {
     pub(super) source: DeviceFileSource,
@@ -307,24 +360,8 @@ impl Cagents {
         if source.is_some_and(|card| self.refuse_card_elsewhere(card)) {
             return Task::none();
         }
-        // Chat paths use the conversation's working directory; document
-        // paths use the open file's directory. Explicit file URLs work in both.
-        let (target, position) = document_link::file_position(target);
-        let resolved = if let Some(relative) = target.strip_prefix("~/") {
-            home_file(relative)
-        } else if document.is_none()
-            && !Path::new(target).is_absolute()
-            && !Url::parse(target)
-                .is_ok_and(|url| matches!(url.scheme(), "http" | "https" | "file"))
-        {
-            Err(format!(
-                "Can't open {target:?}: this chat doesn't say which folder it's in. Ask the agent for the file's full path."
-            ))
-        } else {
-            document_link::resolve(document.unwrap_or(Path::new("/")), target)
-        };
         let remote = crate::device::is_remote();
-        match resolved {
+        match resolve_link(document, target) {
             Ok(DocumentLink::Local { path, .. }) if opener == FileOpener::System => {
                 self.open_in_system(path, source)
             }
@@ -334,10 +371,10 @@ impl Cagents {
                 if remote && path.as_os_str().as_encoded_bytes().ends_with(b"/") {
                     self.update_device(super::device_ui::Action::OpenAt(path))
                 } else {
-                    self.open_file_in_pane(source, path, position.or(fragment))
+                    self.open_file_in_pane(source, path, fragment)
                 }
             }
-            Ok(DocumentLink::External(url)) => self.open_clicked_link_from(source, url),
+            Ok(DocumentLink::External(url)) => self.open_clicked_pull_request_or_link(source, url),
             Err(error) => {
                 self.status = Some(TransientNotice::error(Raised::Asked, error));
                 Task::none()
@@ -889,9 +926,13 @@ impl Cagents {
             self.shared_views.pending_reveals.remove(&card);
             let jump = match (self.cards.get_mut(&card), fragment) {
                 (Some(CardRuntime::Repository(runtime)), Some(fragment)) => {
-                    repository_task(runtime.preview_fragment(card, &fragment))
+                    Some(repository_task(runtime.preview_fragment(card, &fragment)))
                 }
-                _ => Task::none(),
+                _ => None,
+            };
+            let jump = match jump {
+                Some(task) => Task::batch([task, self.note_editor_place(card)]),
+                None => Task::none(),
             };
             let update = self
                 .workspace
@@ -1107,6 +1148,40 @@ mod tests {
             system_open(true, Path::new("/var/tmp/")),
             SystemOpen::DeviceFolder
         );
+    }
+
+    /// A file's path is copied whole and without the line a link gives, and
+    /// what isn't a file has none.
+    #[test]
+    fn a_link_to_a_file_gives_the_files_path() {
+        let chat = Some(Path::new("/work/app/.chat"));
+        for (link, path) in [
+            ("src/lib.rs", "/work/app/src/lib.rs"),
+            ("src/lib.rs:42:7", "/work/app/src/lib.rs"),
+            ("src/lib.rs#L42", "/work/app/src/lib.rs"),
+            ("/etc/hosts:3", "/etc/hosts"),
+            ("file:///work/my%20plan.md", "/work/my plan.md"),
+        ] {
+            assert_eq!(link_path(chat, link).as_deref(), Some(path), "{link}");
+        }
+        // A subagent's chat doesn't say which folder it is in.
+        for (link, path) in [
+            ("src/lib.rs:42", "src/lib.rs"),
+            ("src/lib.rs#L42", "src/lib.rs"),
+            ("../notes/my%20plan.md", "../notes/my plan.md"),
+            ("a%23b.md#a%20heading", "a#b.md"),
+        ] {
+            assert_eq!(link_path(None, link).as_deref(), Some(path), "{link}");
+        }
+        for link in [
+            "https://example.com/a.rs",
+            "mailto:person@example.com",
+            "javascript:alert(1)",
+            "#heading",
+        ] {
+            assert_eq!(link_path(chat, link), None, "{link}");
+        }
+        assert!(names_file("~/notes/plan.md"));
     }
 
     /// A run's result names files as an agent writes them. One under the
@@ -2175,5 +2250,204 @@ mod tests {
         assert_eq!(runtime(&app, file_b).editor_text().as_deref(), Some("two"));
         assert_eq!(runtime(&app, file_b).descriptor.project, project_b);
         assert_eq!(app.durable.card_scopes.get(&file_b), Some(&scope_b));
+    }
+
+    fn pull_request_link_app(
+        numbers: &[u64],
+    ) -> (
+        Cagents,
+        ProjectId,
+        super::super::chat_ui::Target,
+        Arc<std::sync::Mutex<Vec<Url>>>,
+    ) {
+        let (mut app, project) = super::super::tests::pull_request_test_app(numbers);
+        app.settings.link_open_destination = LinkOpenDestination::SystemDefault;
+        let opened = Arc::<std::sync::Mutex<Vec<Url>>>::default();
+        app.system_url_opener =
+            cagents_ui_kit::file_manager::SystemUrlOpener::Recording(Arc::clone(&opened));
+        drop(app.new_native_chat(crate::agent::Provider::Codex, Some(PathBuf::from("/repo"))));
+        let chat_card = app.workspace.focused().unwrap();
+        let target = match app.cards.get(&chat_card).unwrap() {
+            CardRuntime::Chat(runtime) => runtime.target,
+            _ => panic!("draft chat"),
+        };
+        (app, project, target, opened)
+    }
+
+    #[test]
+    fn chat_pull_request_links_open_and_reuse_native_review_pane_under_review_target() {
+        use super::super::chat_ui::Action;
+
+        let (mut app, _project, target, opened) = pull_request_link_app(&[7, 8]);
+        app.settings.pull_request_open_target = PullRequestOpenTarget::Review;
+
+        // Clicking a PR link in chat markdown opens the native review pane.
+        drop(app.handle_chat_ui(Action::OpenDocumentFrom(
+            target,
+            Some(PathBuf::from("/repo/.chat")),
+            "https://github.com/o/r/pull/7".into(),
+        )));
+        let review_card = app
+            .pull_requests_card(Path::new("/repo"))
+            .expect("native PR review pane opens for matching local project");
+        match app.cards.get(&review_card) {
+            Some(CardRuntime::PullRequests(pane)) => assert!(pane.review.is_on(7)),
+            _ => panic!("expected pull request review pane"),
+        }
+        assert!(opened.lock().unwrap().is_empty());
+
+        // Clicking another PR link in the same repo (via OpenSharedUrl) reuses the existing pane.
+        drop(app.handle_chat_ui(Action::OpenSharedUrl(
+            target,
+            "https://github.com/o/r/pull/8".into(),
+        )));
+        assert_eq!(
+            app.pull_requests_card(Path::new("/repo")),
+            Some(review_card)
+        );
+        assert_eq!(
+            app.durable
+                .cards
+                .iter()
+                .filter(|card| matches!(card.kind, CardKind::PullRequests(_)))
+                .count(),
+            1,
+            "reuses existing review pane rather than opening a duplicate"
+        );
+        match app.cards.get(&review_card) {
+            Some(CardRuntime::PullRequests(pane)) => assert!(pane.review.is_on(8)),
+            _ => panic!("expected pull request review pane"),
+        }
+        assert!(opened.lock().unwrap().is_empty());
+
+        // Direct Action::OpenUrl also reuses the native review pane.
+        drop(app.handle_chat_ui(Action::OpenUrl("https://github.com/o/r/pull/7".into())));
+        assert_eq!(
+            app.pull_requests_card(Path::new("/repo")),
+            Some(review_card)
+        );
+        match app.cards.get(&review_card) {
+            Some(CardRuntime::PullRequests(pane)) => assert!(pane.review.is_on(7)),
+            _ => panic!("expected pull request review pane"),
+        }
+        assert!(opened.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn chat_pull_request_links_open_external_url_under_link_target_and_gesture() {
+        use super::super::chat_ui::Action;
+        use cosmic::iced::keyboard::Modifiers;
+
+        let url = "https://github.com/o/r/pull/7";
+        let (mut app, _project, target, opened) = pull_request_link_app(&[7]);
+        app.settings.pull_request_open_target = PullRequestOpenTarget::Link;
+
+        let task = app.handle_chat_ui(Action::OpenDocumentFrom(
+            target,
+            Some(PathBuf::from("/repo/.chat")),
+            url.into(),
+        ));
+        settle(&mut app, task).await;
+        assert!(app.pull_requests_card(Path::new("/repo")).is_none());
+        assert_eq!(*opened.lock().unwrap(), [Url::parse(url).unwrap()]);
+
+        // Under Review target, holding the browser-link gesture still opens externally.
+        opened.lock().unwrap().clear();
+        app.settings.pull_request_open_target = PullRequestOpenTarget::Review;
+        app.keyboard_modifiers = Modifiers::CTRL;
+        let task = app.handle_chat_ui(Action::OpenSharedUrl(target, url.into()));
+        settle(&mut app, task).await;
+        assert!(app.pull_requests_card(Path::new("/repo")).is_none());
+        assert_eq!(*opened.lock().unwrap(), [Url::parse(url).unwrap()]);
+    }
+
+    #[tokio::test]
+    async fn chat_links_for_unknown_remote_non_pr_or_subpage_fall_back_to_external_url() {
+        use super::super::chat_ui::Action;
+
+        // Unknown / closed repository falls back to external URL.
+        let (mut app, _project, target, opened) = pull_request_link_app(&[7]);
+        app.settings.pull_request_open_target = PullRequestOpenTarget::Review;
+        for url in [
+            "https://github.com/other/repo/pull/7",
+            "https://github.com/o/r/issues/7",
+            "https://github.com/o/r",
+            "https://github.com/o/r/pull/7/files",
+            "https://github.com/o/r/pull/7/checks",
+            "https://github.com/o/r/pull/7#issuecomment-1",
+            "https://github.com/o/r/pull/7?w=1",
+        ] {
+            opened.lock().unwrap().clear();
+            let task = app.handle_chat_ui(Action::OpenDocumentFrom(
+                target,
+                Some(PathBuf::from("/repo/.chat")),
+                url.into(),
+            ));
+            settle(&mut app, task).await;
+            assert!(
+                app.pull_requests_card(Path::new("/repo")).is_none(),
+                "{url} must not open native review pane"
+            );
+            assert_eq!(*opened.lock().unwrap(), [Url::parse(url).unwrap()], "{url}");
+        }
+
+        // Closed repository (no open project in sidebar) falls back to external URL.
+        opened.lock().unwrap().clear();
+        app.sidebar_model.projects.clear();
+        let url = "https://github.com/o/r/pull/7";
+        let task = app.handle_chat_ui(Action::OpenDocumentFrom(
+            target,
+            Some(PathBuf::from("/repo/.chat")),
+            url.into(),
+        ));
+        settle(&mut app, task).await;
+        assert!(app.pull_requests_card(Path::new("/repo")).is_none());
+        assert_eq!(*opened.lock().unwrap(), [Url::parse(url).unwrap()]);
+
+        // Remote-device project falls back to external URL instead of refusing or opening locally.
+        let (mut remote_app, remote_project, remote_target, remote_opened) =
+            pull_request_link_app(&[7]);
+        remote_app.settings.pull_request_open_target = PullRequestOpenTarget::Review;
+        remote_app
+            .project_devices
+            .assign(remote_project, super::super::device_keys::away());
+        let task = remote_app.handle_chat_ui(Action::OpenSharedUrl(remote_target, url.into()));
+        settle(&mut remote_app, task).await;
+        assert!(remote_app.pull_requests_card(Path::new("/repo")).is_none());
+        assert!(remote_app.status.is_none());
+        assert_eq!(*remote_opened.lock().unwrap(), [Url::parse(url).unwrap()]);
+    }
+
+    #[tokio::test]
+    async fn pull_request_hover_card_open_action_respects_open_target_setting() {
+        let url = Url::parse("https://github.com/o/r/pull/7").unwrap();
+        let repository = GitHubRepoKey::new("github.com", None, "o", "r").unwrap();
+        let open_action = || {
+            Message::PullRequestUi(super::super::pull_request_ui::Action::Open {
+                repository: repository.clone(),
+                number: 7,
+                url: url.clone(),
+                changes: false,
+            })
+        };
+
+        let (mut app, _project, _target, opened) = pull_request_link_app(&[7]);
+        app.settings.pull_request_open_target = PullRequestOpenTarget::Review;
+        drop(app.update(open_action()));
+        let review_card = app
+            .pull_requests_card(Path::new("/repo"))
+            .expect("hover card open action opens native review pane under Review");
+        match app.cards.get(&review_card) {
+            Some(CardRuntime::PullRequests(pane)) => assert!(pane.review.is_on(7)),
+            _ => panic!("expected pull request review pane"),
+        }
+        assert!(opened.lock().unwrap().is_empty());
+
+        let (mut link_app, _project, _target, link_opened) = pull_request_link_app(&[7]);
+        link_app.settings.pull_request_open_target = PullRequestOpenTarget::Link;
+        let task = link_app.update(open_action());
+        settle(&mut link_app, task).await;
+        assert!(link_app.pull_requests_card(Path::new("/repo")).is_none());
+        assert_eq!(*link_opened.lock().unwrap(), [url]);
     }
 }

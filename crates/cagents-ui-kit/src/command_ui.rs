@@ -13,7 +13,7 @@ use crate::{
     automation_ui::{AccountChoice, PendingRequests, Section, permission_allows, permission_label},
     commands::{
         Accepts, Accounts, Change, Command, CreatedBy, Definition, ProposalSummary, Request,
-        Response, RoutingDecision, RunSummary, Session, Summary, Variant,
+        Response, RoutingDecision, RunError, RunSummary, Session, Summary, Variant,
     },
     design::space,
     launch_form::{ModelChoice, ModelSelection, Models, PROVIDERS, permission_choices},
@@ -28,7 +28,9 @@ use cosmic::{
 use std::collections::BTreeSet;
 use uuid::Uuid;
 
+mod shown;
 mod unsent;
+pub use shown::{Returning, Shown};
 
 /// From this width the list sits beside the open command.
 const SIDE_BY_SIDE_WIDTH: f32 = 700.0;
@@ -79,6 +81,8 @@ pub enum Action {
     KeepDraft,
     DiscardDraft,
     Save,
+    /// Saves an edit in place of what was saved elsewhere since it was opened.
+    SaveOver,
     Field(Field, String),
     Accepts(usize),
     AsksForInput(bool),
@@ -208,6 +212,9 @@ struct Values {
 pub struct Draft {
     /// The command and revision an edit changes; none for a new one.
     base: Option<(Uuid, u64)>,
+    /// The newer revision found saved elsewhere. Until the reader chooses to
+    /// replace it, nothing is saved.
+    changed: Option<u64>,
     /// The request ID a save of exactly `attempted` reuses, so a save retried
     /// after an uncertain reply cannot create the command twice. A changed
     /// definition is a different request, with a new ID.
@@ -234,6 +241,7 @@ impl Draft {
             .unwrap_or_default();
         let mut draft = Self {
             base: None,
+            changed: None,
             request: Uuid::new_v4(),
             attempted: None,
             name: String::new(),
@@ -444,6 +452,8 @@ impl Draft {
 pub struct State {
     /// What was written when the window last went, until its form opens.
     unsent: Vec<crate::commands::UnsentCommand>,
+    /// What it showed in the window's last process, until it shows that.
+    returning: Option<Returning>,
     rows: Vec<Summary>,
     catalog: Catalog,
     proposals: Vec<ProposalSummary>,
@@ -575,16 +585,23 @@ impl State {
         Some(Some(Effect::Focus(keep_editing_id())))
     }
 
+    /// Why even a window that comes back can't go yet: a form is being saved,
+    /// and would come back as if it weren't. What is written in one and not
+    /// saved is kept with the window ([`Self::unsent`]).
+    pub fn save_blocker(&self) -> Option<&'static str> {
+        (self.draft.is_some() && matches!(self.pending, Some((_, Pending::Save))))
+            .then_some("Wait for the command save to finish.")
+    }
+
     /// Whether the window's close waits for this pane: a save in flight, or
     /// a changed draft to save or discard.
     pub fn draft_close_blocker(&self) -> Option<&'static str> {
-        if self.draft.is_some() && matches!(self.pending, Some((_, Pending::Save))) {
-            Some("Wait for the command save to finish.")
-        } else if self.draft.as_ref().is_some_and(Draft::dirty) {
-            Some("The command has unsaved changes. Save your changes or discard them.")
-        } else {
-            None
-        }
+        self.save_blocker().or_else(|| {
+            self.draft
+                .as_ref()
+                .is_some_and(Draft::dirty)
+                .then_some("The command has unsaved changes. Save your changes or discard them.")
+        })
     }
 
     /// Whether the draft can be dropped now: it isn't being saved.
@@ -635,6 +652,7 @@ impl State {
 
     pub fn update(&mut self, action: Action) -> Option<Effect> {
         if !action.background() {
+            self.returning = None;
             self.notice = None;
             if !matches!(action, Action::Field(..) | Action::Prompt(_)) {
                 self.error = None;
@@ -724,8 +742,19 @@ impl State {
                 let next = self.discarding.take()?;
                 self.update(*next)
             }
+            Action::SaveOver => {
+                let draft = self.draft.as_mut()?;
+                let revision = draft.changed.take()?;
+                draft.base = draft.base.map(|(id, _)| (id, revision));
+                // The same definition over another revision is another request.
+                draft.request = Uuid::new_v4();
+                self.update(Action::Save)
+            }
             Action::Save => {
                 let draft = self.draft.as_mut()?;
+                if draft.changed.is_some() {
+                    return None;
+                }
                 let definition = match draft.definition(&self.models) {
                     Ok(definition) => definition,
                     Err(error) => {
@@ -886,6 +915,11 @@ impl State {
                         self.error = Some(message);
                     }
                     Pending::History => self.history = History::Failed(message),
+                    // Read again, to ask whether to replace what is there.
+                    Pending::Save if matches!(error, RunError::CommandChanged { .. }) => {
+                        let (id, _) = self.draft.as_ref()?.base?;
+                        return self.request(Pending::Show { edit: false }, Request::Show { id });
+                    }
                     _ => self.error = Some(message),
                 }
                 return None;
@@ -914,6 +948,12 @@ impl State {
                     let draft = Draft::new(Some(command), &self.turned_off);
                     self.open_draft(draft);
                     return Some(Effect::Focus(name_id()));
+                }
+                if let Some(draft) = &mut self.draft
+                    && let Some((base, revision)) = draft.base
+                    && base == id
+                {
+                    draft.changed = (revision != command.revision).then_some(command.revision);
                 }
                 if reread && matches!(self.history, History::Read(_)) {
                     return None;
@@ -1229,7 +1269,7 @@ impl State {
         // One place, kept while it is empty: a field typed into beneath it
         // stays the same field as these come and go.
         let above = widget::column::with_capacity(3)
-            .push_maybe(self.discard_bar())
+            .push_maybe(self.discard_bar().or_else(|| self.changed_bar()))
             .push_maybe(
                 self.discarding
                     .is_some()
@@ -1880,12 +1920,40 @@ impl State {
                     .on_press_maybe((!busy && !asking).then_some(Action::CancelEdit))
                     .into(),
                 crate::ui_controls::button::primary("Save command")
-                    .on_press_maybe((!busy && !asking).then_some(Action::Save))
+                    .on_press_maybe(
+                        (!busy && !asking && draft.changed.is_none()).then_some(Action::Save),
+                    )
                     .into(),
             ])
             .spacing(space::S),
         );
         column.into()
+    }
+
+    /// What an edit asks once its command was saved elsewhere, pinned as
+    /// [`Self::discard_bar`] is. Its button is not where Save command is, so a
+    /// second press there replaces nothing unasked.
+    fn changed_bar(&self) -> Option<Element<'_, Action>> {
+        self.draft.as_ref()?.changed?;
+        Some(
+            widget::container(
+                widget::row::with_children(vec![
+                    crate::design::body(
+                        "This command was changed elsewhere since you opened it. Cancel to see those changes, or replace them with yours.",
+                    )
+                    .width(Length::Fill)
+                    .into(),
+                    crate::ui_controls::button::destructive("Replace with mine")
+                        .on_press_maybe((!self.busy()).then_some(Action::SaveOver))
+                        .into(),
+                ])
+                .spacing(space::S)
+                .align_y(Alignment::Center),
+            )
+            .padding([space::S, space::M])
+            .width(Length::Fill)
+            .into(),
+        )
     }
 
     /// The question a changed draft asks before it is left, pinned above the

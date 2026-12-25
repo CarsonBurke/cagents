@@ -56,6 +56,29 @@ fn refused(host: &SharedHost, client: ClientId, request: crate::terminal::ipc::C
     assert_eq!(error.code, ProtocolErrorCode::PermissionDenied);
 }
 
+/// Reviewing a candidate and settling it, asked with `authority`.
+fn reviews(authority: &Authority) -> Vec<crate::terminal::ipc::ClientRequest> {
+    use crate::candidates::{Feedback, FeedbackDestination, Request as Candidates};
+    let id = uuid::Uuid::new_v4();
+    [
+        Candidates::Feedback {
+            id,
+            feedback_id: uuid::Uuid::new_v4(),
+            feedback: Feedback::Comment("Please revise".into()),
+            destination: FeedbackDestination::Author,
+        },
+        Candidates::EnsureChannel { id },
+        Candidates::Discard { id },
+        Candidates::MarkViewed { id, through_ms: 1 },
+    ]
+    .into_iter()
+    .map(|request| crate::terminal::ipc::ClientRequest::Candidates {
+        authority: authority.clone(),
+        request,
+    })
+    .collect()
+}
+
 fn store() -> (tempfile::TempDir, PathBuf) {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("data").join("device-trust.json");
@@ -455,6 +478,10 @@ fn an_open_connection_proves_itself_again_or_loses_its_capability_and_closes() {
     ] {
         refused(&host, client, request);
     }
+    // Nor what a local agent with Full approvals may do as the person does.
+    let error =
+        super::super::agent_execution::terminals::admit_person_or_full(&host, client).unwrap_err();
+    assert!(error.message.contains("capability has ended"), "{error:?}");
     assert!(
         super::super::agent_execution::terminals::authenticate(&host, client, &lowered).is_err()
     );
@@ -526,6 +553,9 @@ fn forgetting_or_rekeying_a_peer_ends_its_open_connections_at_once() {
         assert!(peer_origin(&host, authority).unwrap().is_err());
         assert!(delivery.is_closed(), "closed at once, not when it lapses");
         refused(&host, client, crate::terminal::ipc::ClientRequest::List);
+        for request in reviews(authority) {
+            refused(&host, client, request);
+        }
     }
     assert!(peer_origin(&host, &c).unwrap().is_ok());
     assert!(!deliveries[2].is_closed());
@@ -557,9 +587,21 @@ fn forgetting_or_rekeying_a_peer_ends_its_open_connections_at_once() {
     assert!(peer_origin(&host, &d).unwrap().is_ok());
 }
 
+fn remove_worktree() -> crate::terminal::ipc::ClientRequest {
+    crate::terminal::ipc::ClientRequest::Work(crate::work::Request::Remove(Box::new(
+        crate::work::Removal {
+            scope: crate::work::Scope::All,
+            item: "fix/login".into(),
+            token: "token".into(),
+            keep: crate::work::Keep::Snapshot,
+            delete_branch: false,
+        },
+    )))
+}
+
 /// A linked computer's session runs on that computer, not as this one's
 /// user, so Full approvals there reach no further here: it is refused what
-/// a local agent with Full approvals may do, in the words it always was.
+/// a local agent with Full approvals may do, and told who can.
 #[test]
 fn a_linked_session_with_full_approvals_still_changes_only_its_own() {
     use crate::terminal::ipc::ClientRequest;
@@ -591,6 +633,7 @@ fn a_linked_session_with_full_approvals_still_changes_only_its_own() {
             },
         },
         ClientRequest::ChatList,
+        remove_worktree(),
         ClientRequest::Shutdown,
         ClientRequest::DeviceTrust {
             request: Request::Links,
@@ -599,26 +642,59 @@ fn a_linked_session_with_full_approvals_still_changes_only_its_own() {
             authority: Authority::default(),
             operation: crate::agent_execution::Operation::List,
         },
-    ] {
+    ]
+    .into_iter()
+    .chain(reviews(&Authority::default()))
+    {
         let error =
             super::super::agent_execution::terminals::admit(&host, client, &request).unwrap_err();
         assert_eq!(error.code, ProtocolErrorCode::PermissionDenied);
         assert_eq!(
             error.message,
-            "An agent session's connection may only read terminals and change its own",
+            "An agent session's connection may only read terminals and change its own. Ask the person to do this in cagents.",
             "{request:?}"
         );
     }
-    // Nor does the connection that relays its mail, or it itself, merge.
+    // Full approvals there make it no agent with Full approvals here, so what
+    // it asks with its own capability is refused where candidates are kept.
+    let candidates = path.with_file_name("candidates.sqlite3");
+    let candidates = super::super::candidates::Handle::at(&candidates).unwrap();
+    host.services().set_candidates(Some(candidates.clone()));
+    for request in reviews(&authority) {
+        let error =
+            super::super::client::process_request(&host, client, request.clone()).unwrap_err();
+        assert_eq!(
+            error.code,
+            ProtocolErrorCode::PermissionDenied,
+            "{request:?}"
+        );
+    }
+    let given = crate::candidates::items::ItemRequest::Give {
+        comments: Vec::new(),
+        session: None,
+    };
+    let error = candidates
+        .process_items(&host, authority.clone(), given)
+        .unwrap_err();
+    assert_eq!(error.code, ProtocolErrorCode::PermissionDenied);
+    assert_eq!(
+        super::super::agent_execution::terminals::full_agent(&host, &authority),
+        Ok(false)
+    );
+    // Nor does the connection that relays its mail, or it itself, merge, remove
+    // or restore a worktree, or approve a project's setup commands.
     let relay: ClientId = 8;
     host.peers().lock().issue_relay(relay, peer);
+    for request in reviews(&authority) {
+        refused(&host, relay, request);
+    }
     for client in [client, relay] {
-        let error = super::super::agent_execution::terminals::admit_person_only(
-            &host,
-            client,
-            super::super::agent_execution::terminals::Guardrail::Merging,
-        )
-        .unwrap_err();
+        let error = super::super::agent_execution::terminals::admit_person_or_full(&host, client)
+            .unwrap_err();
+        assert_eq!(error.code, ProtocolErrorCode::PermissionDenied);
+        let error =
+            super::super::agent_execution::terminals::admit(&host, client, &remove_worktree())
+                .unwrap_err();
         assert_eq!(error.code, ProtocolErrorCode::PermissionDenied);
     }
 }
@@ -664,4 +740,719 @@ fn peer_checks_and_challenges_do_not_block_on_host_mutex() {
     done_rx
         .recv_timeout(std::time::Duration::from_secs(2))
         .expect("peer checks and challenges must not block on HostMutex");
+}
+
+/// However many connections a linked computer asks over, it has one turn at
+/// a time, and only the first of a run of failures is told of.
+#[test]
+fn a_linked_computers_lists_keep_one_pace_and_their_failures_are_told_once() {
+    let (peer, other) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+    let pace = Duration::from_secs(2);
+    let now = Instant::now();
+    let mut peers = Peers::default();
+    assert_eq!(peers.take_listing_turn(peer, now, pace), Ok(()));
+    let next = now + pace;
+    assert_eq!(peers.take_listing_turn(peer, now, pace), Err(next));
+    assert_eq!(peers.take_listing_turn(other, now, pace), Ok(()));
+    assert_eq!(peers.take_listing_turn(peer, next, pace), Ok(()));
+
+    assert!(!peers.listing_began_failing(peer, false));
+    assert!(peers.listing_began_failing(peer, true));
+    assert!(!peers.listing_began_failing(peer, true));
+    assert!(!peers.listing_began_failing(peer, false));
+    assert!(peers.listing_began_failing(peer, true));
+
+    // Forgetting the computer forgets its turns.
+    peers.revoke(peer);
+    assert!(!peers.listing_began_failing(peer, true));
+    assert_eq!(peers.take_listing_turn(peer, now, pace), Ok(()));
+}
+
+#[test]
+fn a_peer_without_a_readable_label_is_named_another_computer() {
+    let (_directory, path) = store();
+    let peer = uuid::Uuid::new_v4();
+
+    // Missing trust store and unknown peer both fall back to "another computer".
+    assert_eq!(computer_at(&path, peer), ANOTHER_COMPUTER);
+
+    for blank in ["", "   ", "; []"] {
+        process_at(
+            &path,
+            Request::RegisterPeer {
+                peer,
+                label: blank.into(),
+                key: key(1),
+            },
+        )
+        .unwrap();
+        assert_eq!(computer_at(&path, peer), ANOTHER_COMPUTER, "{blank:?}");
+    }
+
+    register(&path, peer, key(1));
+    assert_eq!(computer_at(&path, peer), "laptop");
+
+    process_at(&path, Request::ForgetPeer { peer }).unwrap();
+    assert_eq!(computer_at(&path, peer), ANOTHER_COMPUTER);
+
+    // An unreadable or corrupt trust store also falls back rather than failing.
+    register(&path, peer, key(1));
+    std::fs::write(&path, "{not json").unwrap();
+    assert_eq!(computer_at(&path, peer), ANOTHER_COMPUTER);
+}
+
+fn wait_until_lapsed(host: &SharedHost, client: ClientId) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while host
+        .peers()
+        .lock()
+        .connections
+        .get(&client)
+        .is_none_or(|capability| capability.state != CapabilityState::Lapsed)
+    {
+        assert!(
+            Instant::now() < deadline,
+            "the watcher must mark the lapsed capability"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+fn send_envelope(
+    stream: &mut std::os::unix::net::UnixStream,
+    proof: Option<&crate::model::HostSessionProof>,
+    request_id: u64,
+    request: crate::terminal_ipc::ClientRequest,
+) {
+    crate::terminal_ipc::write_frame(
+        stream,
+        &crate::terminal_ipc::ClientEnvelope {
+            version: crate::terminal_ipc::PROTOCOL_VERSION,
+            request_id,
+            proof: proof.cloned(),
+            request,
+        },
+    )
+    .unwrap();
+}
+
+fn connect_and_prove(
+    stream: &mut std::os::unix::net::UnixStream,
+    proof: &crate::model::HostSessionProof,
+    peer: uuid::Uuid,
+    secret: &LinkKey,
+    claimed: &Claim,
+) -> Authority {
+    use crate::terminal_ipc::{
+        ClientRequest, ServerEnvelope, ServerMessage, ServerResponse, read_frame,
+    };
+
+    send_envelope(
+        stream,
+        None,
+        1,
+        ClientRequest::Connect {
+            expected_host: Some(proof.clone()),
+            resume: Vec::new(),
+        },
+    );
+    let connected: ServerEnvelope = read_frame(stream).unwrap().unwrap();
+    assert_eq!(connected.request_id, Some(1));
+    assert!(matches!(
+        connected.message,
+        ServerMessage::Response {
+            response: ServerResponse::Connected { .. }
+        }
+    ));
+
+    send_envelope(stream, Some(proof), 2, ClientRequest::PeerChallenge);
+    let challenged: ServerEnvelope = read_frame(stream).unwrap().unwrap();
+    assert_eq!(challenged.request_id, Some(2));
+    let ServerMessage::Response {
+        response: ServerResponse::PeerChallenge { nonce },
+    } = challenged.message
+    else {
+        panic!("expected a peer challenge, got {:?}", challenged.message);
+    };
+
+    let signed = crate::device_trust::proof(secret, &nonce, peer, claimed);
+    send_envelope(
+        stream,
+        Some(proof),
+        3,
+        ClientRequest::PeerAuthenticate {
+            peer,
+            claim: claimed.clone(),
+            proof: signed,
+        },
+    );
+    let authenticated: ServerEnvelope = read_frame(stream).unwrap().unwrap();
+    assert_eq!(authenticated.request_id, Some(3));
+    let ServerMessage::Response {
+        response: ServerResponse::PeerAuthenticated { authority },
+    } = authenticated.message
+    else {
+        panic!(
+            "expected a peer capability, got {:?}",
+            authenticated.message
+        );
+    };
+    authority
+}
+
+#[test]
+fn a_lapsed_capability_lets_an_accepted_inflight_request_finish_and_then_closes() {
+    use crate::{
+        agent_execution::{Operation, Reply as AgentReply},
+        terminal_ipc::{ClientRequest, ServerEnvelope, ServerMessage, ServerResponse, read_frame},
+    };
+    use std::{
+        os::unix::net::UnixStream,
+        sync::{
+            atomic::{AtomicUsize, Ordering},
+            mpsc,
+        },
+    };
+
+    let (_directory, path) = store();
+    let host = super::super::service::test_host();
+    let proof = host.proof().clone();
+    let (peer, session) = (uuid::Uuid::new_v4(), Lineage(TerminalId::new()));
+    register(&path, peer, key(5));
+    let client: ClientId = 71;
+
+    let (mut client_stream, server_stream) = UnixStream::pair().unwrap();
+    client_stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let handled = Arc::new(AtomicUsize::new(0));
+
+    let server_host = Arc::clone(&host);
+    let server_path = path.clone();
+    let server_handled = Arc::clone(&handled);
+    let server = std::thread::spawn(move || {
+        super::super::client::serve_with_handler(
+            server_stream,
+            client,
+            server_host,
+            move |host, client_id, request| {
+                super::super::agent_execution::terminals::admit(host, client_id, &request)?;
+                match request {
+                    ClientRequest::PeerChallenge => {
+                        let nonce = challenge(host, client_id)?;
+                        Ok((ServerResponse::PeerChallenge { nonce }, Vec::new(), false))
+                    }
+                    ClientRequest::PeerAuthenticate { peer, claim, proof } => {
+                        let authority =
+                            authenticate_at(&server_path, host, client_id, peer, &claim, &proof)?;
+                        Ok((
+                            ServerResponse::PeerAuthenticated { authority },
+                            Vec::new(),
+                            false,
+                        ))
+                    }
+                    ClientRequest::Agent { .. } => {
+                        server_handled.fetch_add(1, Ordering::SeqCst);
+                        let _ = entered_tx.send(());
+                        release_rx
+                            .recv_timeout(Duration::from_secs(5))
+                            .expect("test must release the in-flight request");
+                        Ok((
+                            ServerResponse::Agent(AgentReply::Listed(Vec::new())),
+                            Vec::new(),
+                            false,
+                        ))
+                    }
+                    other => panic!("unexpected request: {other:?}"),
+                }
+            },
+        );
+    });
+
+    let authority = connect_and_prove(&mut client_stream, &proof, peer, &key(5), &claim(session));
+    let delivery = host.watchers().delivery(client).unwrap();
+
+    send_envelope(
+        &mut client_stream,
+        Some(&proof),
+        4,
+        ClientRequest::Agent {
+            authority: authority.clone(),
+            operation: Operation::List,
+        },
+    );
+    entered_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the accepted request must enter the handler");
+
+    // Prepare a renewal proof before the lapse so we can also confirm it
+    // cannot revive the capability once it lapses mid-flight.
+    let renewal_nonce = challenge(&host, client).unwrap();
+    let renewal_proof = crate::device_trust::proof(&key(5), &renewal_nonce, peer, &claim(session));
+
+    host.peers().lapse_now(client);
+    wait_until_lapsed(&host, client);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while host.peers().lock().reaper.is_some() {
+        assert!(
+            Instant::now() < deadline,
+            "the watcher must finish after marking the lapsed capability"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+
+    // While the already-accepted request is still running, the connection
+    // stays open to deliver its reply, yet no further request or renewal may
+    // be accepted.
+    assert!(
+        !delivery.is_closed(),
+        "passive lapse must not abort an accepted in-flight request"
+    );
+    assert!(host.peers().ended(client));
+    assert!(peer_origin(&host, &authority).unwrap().is_err());
+    assert!(peer_ceiling(&host, &authority).unwrap().is_err());
+    for request in [
+        ClientRequest::Agent {
+            authority: authority.clone(),
+            operation: Operation::List,
+        },
+        ClientRequest::List,
+        ClientRequest::PeerChallenge,
+    ] {
+        refused(&host, client, request);
+    }
+    let late_renewal =
+        authenticate_at(&path, &host, client, peer, &claim(session), &renewal_proof).unwrap_err();
+    assert!(
+        late_renewal.message.contains("capability has ended"),
+        "{late_renewal:?}"
+    );
+
+    // Once the in-flight request finishes, its reply arrives intact and the
+    // connection then closes cleanly.
+    release_tx.send(()).unwrap();
+    let reply: ServerEnvelope = read_frame(&mut client_stream)
+        .unwrap()
+        .expect("the in-flight request reply must be delivered before close");
+    assert_eq!(reply.request_id, Some(4));
+    assert!(
+        matches!(
+            reply.message,
+            ServerMessage::Response {
+                response: ServerResponse::Agent(AgentReply::Listed(ref agents))
+            } if agents.is_empty()
+        ),
+        "{:?}",
+        reply.message
+    );
+    assert_eq!(
+        read_frame::<ServerEnvelope>(&mut client_stream).unwrap(),
+        None,
+        "the lapsed connection must close cleanly after draining the reply"
+    );
+    server.join().unwrap();
+    assert!(delivery.is_closed());
+    assert_eq!(handled.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn a_pipelined_request_does_not_run_after_passive_lapse_while_earlier_request_finishes() {
+    use crate::{
+        agent_execution::{Operation, Reply as AgentReply},
+        terminal_ipc::{ClientRequest, ServerResponse},
+    };
+    use std::{
+        os::unix::net::UnixStream,
+        sync::{
+            atomic::{AtomicUsize, Ordering},
+            mpsc,
+        },
+    };
+
+    let (_directory, path) = store();
+    let host = super::super::service::test_host();
+    let proof = host.proof().clone();
+    let (peer, session) = (uuid::Uuid::new_v4(), Lineage(TerminalId::new()));
+    register(&path, peer, key(5));
+    let client: ClientId = 72;
+
+    let (mut client_stream, server_stream) = UnixStream::pair().unwrap();
+    client_stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let handled = Arc::new(AtomicUsize::new(0));
+
+    let server_host = Arc::clone(&host);
+    let server_path = path.clone();
+    let server_handled = Arc::clone(&handled);
+    let server = std::thread::spawn(move || {
+        super::super::client::serve_with_handler(
+            server_stream,
+            client,
+            server_host,
+            move |host, client_id, request| {
+                super::super::agent_execution::terminals::admit(host, client_id, &request)?;
+                match request {
+                    ClientRequest::PeerChallenge => {
+                        let nonce = challenge(host, client_id)?;
+                        Ok((ServerResponse::PeerChallenge { nonce }, Vec::new(), false))
+                    }
+                    ClientRequest::PeerAuthenticate { peer, claim, proof } => {
+                        let authority =
+                            authenticate_at(&server_path, host, client_id, peer, &claim, &proof)?;
+                        Ok((
+                            ServerResponse::PeerAuthenticated { authority },
+                            Vec::new(),
+                            false,
+                        ))
+                    }
+                    ClientRequest::Agent { .. } => {
+                        server_handled.fetch_add(1, Ordering::SeqCst);
+                        let _ = entered_tx.send(());
+                        release_rx
+                            .recv_timeout(Duration::from_secs(5))
+                            .expect("test must release the in-flight request");
+                        Ok((
+                            ServerResponse::Agent(AgentReply::Listed(Vec::new())),
+                            Vec::new(),
+                            false,
+                        ))
+                    }
+                    other => panic!("unexpected request: {other:?}"),
+                }
+            },
+        );
+    });
+
+    let authority = connect_and_prove(&mut client_stream, &proof, peer, &key(5), &claim(session));
+    let delivery = host.watchers().delivery(client).unwrap();
+
+    send_envelope(
+        &mut client_stream,
+        Some(&proof),
+        4,
+        ClientRequest::Agent {
+            authority: authority.clone(),
+            operation: Operation::List,
+        },
+    );
+    entered_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the first request must enter the handler");
+
+    // Pipeline a second request before the first finishes.
+    send_envelope(
+        &mut client_stream,
+        Some(&proof),
+        5,
+        ClientRequest::Agent {
+            authority,
+            operation: Operation::List,
+        },
+    );
+
+    host.peers().lapse_now(client);
+    wait_until_lapsed(&host, client);
+    release_tx.send(()).unwrap();
+    server.join().unwrap();
+
+    assert!(delivery.is_closed());
+    assert_eq!(
+        handled.load(Ordering::SeqCst),
+        1,
+        "a pipelined request must not execute after the capability passively lapsed"
+    );
+}
+
+#[test]
+fn an_idle_connection_closes_at_once_on_passive_lapse_after_an_earlier_request() {
+    use crate::{
+        agent_execution::{Operation, Reply as AgentReply},
+        terminal_ipc::{ClientRequest, ServerEnvelope, ServerMessage, ServerResponse, read_frame},
+    };
+    use std::os::unix::net::UnixStream;
+
+    let (_directory, path) = store();
+    let host = super::super::service::test_host();
+    let proof = host.proof().clone();
+    let (peer, session) = (uuid::Uuid::new_v4(), Lineage(TerminalId::new()));
+    register(&path, peer, key(5));
+    let client: ClientId = 73;
+
+    let (mut client_stream, server_stream) = UnixStream::pair().unwrap();
+    client_stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let server_host = Arc::clone(&host);
+    let server_path = path.clone();
+    let server = std::thread::spawn(move || {
+        super::super::client::serve_with_handler(
+            server_stream,
+            client,
+            server_host,
+            move |host, client_id, request| {
+                super::super::agent_execution::terminals::admit(host, client_id, &request)?;
+                match request {
+                    ClientRequest::PeerChallenge => {
+                        let nonce = challenge(host, client_id)?;
+                        Ok((ServerResponse::PeerChallenge { nonce }, Vec::new(), false))
+                    }
+                    ClientRequest::PeerAuthenticate { peer, claim, proof } => {
+                        let authority =
+                            authenticate_at(&server_path, host, client_id, peer, &claim, &proof)?;
+                        Ok((
+                            ServerResponse::PeerAuthenticated { authority },
+                            Vec::new(),
+                            false,
+                        ))
+                    }
+                    ClientRequest::Agent { .. } => Ok((
+                        ServerResponse::Agent(AgentReply::Listed(Vec::new())),
+                        Vec::new(),
+                        false,
+                    )),
+                    other => panic!("unexpected request: {other:?}"),
+                }
+            },
+        );
+    });
+
+    let authority = connect_and_prove(&mut client_stream, &proof, peer, &key(5), &claim(session));
+    let delivery = host.watchers().delivery(client).unwrap();
+
+    send_envelope(
+        &mut client_stream,
+        Some(&proof),
+        4,
+        ClientRequest::Agent {
+            authority,
+            operation: Operation::List,
+        },
+    );
+    let reply: ServerEnvelope = read_frame(&mut client_stream).unwrap().unwrap();
+    assert_eq!(reply.request_id, Some(4));
+    assert!(matches!(
+        reply.message,
+        ServerMessage::Response {
+            response: ServerResponse::Agent(AgentReply::Listed(_))
+        }
+    ));
+
+    // Wait for the connection loop to return to idle after queuing the reply.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while host
+        .peers()
+        .lock()
+        .connections
+        .get(&client)
+        .is_some_and(|capability| capability.in_flight > 0)
+    {
+        assert!(Instant::now() < deadline, "in-flight count must clear");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+
+    host.peers().lapse_now(client);
+    assert!(
+        closes(&delivery),
+        "an idle peer connection must still close at once on passive lapse"
+    );
+    assert_eq!(
+        read_frame::<ServerEnvelope>(&mut client_stream).unwrap(),
+        None
+    );
+    server.join().unwrap();
+}
+
+#[test]
+fn explicit_revocation_aborts_inflight_requests_at_once() {
+    use crate::{
+        agent_execution::{Operation, Reply as AgentReply},
+        terminal_ipc::{ClientRequest, ServerEnvelope, ServerResponse, read_frame},
+    };
+    use std::{os::unix::net::UnixStream, sync::mpsc};
+
+    for (client, rekey_after_lapse) in [(74, false), (75, true)] {
+        let (_directory, path) = store();
+        let host = super::super::service::test_host();
+        let proof = host.proof().clone();
+        let (peer, session) = (uuid::Uuid::new_v4(), Lineage(TerminalId::new()));
+        register(&path, peer, key(5));
+
+        let (mut client_stream, server_stream) = UnixStream::pair().unwrap();
+        client_stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+
+        let server_host = Arc::clone(&host);
+        let server_path = path.clone();
+        let server = std::thread::spawn(move || {
+            super::super::client::serve_with_handler(
+                server_stream,
+                client,
+                server_host,
+                move |host, client_id, request| {
+                    super::super::agent_execution::terminals::admit(host, client_id, &request)?;
+                    match request {
+                        ClientRequest::PeerChallenge => {
+                            let nonce = challenge(host, client_id)?;
+                            Ok((ServerResponse::PeerChallenge { nonce }, Vec::new(), false))
+                        }
+                        ClientRequest::PeerAuthenticate { peer, claim, proof } => {
+                            let authority = authenticate_at(
+                                &server_path,
+                                host,
+                                client_id,
+                                peer,
+                                &claim,
+                                &proof,
+                            )?;
+                            Ok((
+                                ServerResponse::PeerAuthenticated { authority },
+                                Vec::new(),
+                                false,
+                            ))
+                        }
+                        ClientRequest::Agent { .. } => {
+                            let _ = entered_tx.send(());
+                            release_rx
+                                .recv_timeout(Duration::from_secs(5))
+                                .expect("test must release the in-flight request");
+                            Ok((
+                                ServerResponse::Agent(AgentReply::Listed(Vec::new())),
+                                Vec::new(),
+                                false,
+                            ))
+                        }
+                        other => panic!("unexpected request: {other:?}"),
+                    }
+                },
+            );
+        });
+
+        let authority =
+            connect_and_prove(&mut client_stream, &proof, peer, &key(5), &claim(session));
+        let delivery = host.watchers().delivery(client).unwrap();
+
+        send_envelope(
+            &mut client_stream,
+            Some(&proof),
+            4,
+            ClientRequest::Agent {
+                authority,
+                operation: Operation::List,
+            },
+        );
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the accepted request must enter the handler");
+
+        if rekey_after_lapse {
+            // Even when a passive lapse already deferred closing, re-keying
+            // the peer must still abort the connection immediately.
+            host.peers().lapse_now(client);
+            wait_until_lapsed(&host, client);
+            assert!(!delivery.is_closed());
+            assert_eq!(
+                process_with(
+                    &host,
+                    &path,
+                    Request::RegisterPeer {
+                        peer,
+                        label: "laptop".into(),
+                        key: key(9),
+                    },
+                )
+                .unwrap(),
+                Reply::Registered
+            );
+        } else {
+            assert_eq!(
+                process_with(&host, &path, Request::ForgetPeer { peer }).unwrap(),
+                Reply::Forgotten { existed: true }
+            );
+        }
+
+        // Before the in-flight handler is even released, the connection is
+        // already aborted and the peer sees EOF at once.
+        assert!(
+            delivery.is_closed(),
+            "explicit revocation must abort an in-flight connection immediately"
+        );
+        assert_eq!(
+            read_frame::<ServerEnvelope>(&mut client_stream).unwrap(),
+            None,
+            "explicit revocation must close the socket without waiting for the in-flight reply"
+        );
+
+        release_tx.send(()).unwrap();
+        server.join().unwrap();
+    }
+}
+
+#[test]
+fn finishing_an_inflight_request_after_expiry_drains_its_reply_even_before_reaper_runs() {
+    use crate::terminal_ipc::{PROTOCOL_VERSION, ServerEnvelope, ServerMessage, ServerResponse};
+
+    let (_directory, path) = store();
+    let host = super::super::service::test_host();
+    let (peer, session) = (uuid::Uuid::new_v4(), Lineage(TerminalId::new()));
+    register(&path, peer, key(5));
+    let client: ClientId = 76;
+    let delivery = host.lock().unwrap().register_client(client);
+    let _authority = prove(&path, &host, client, peer, &key(5), &claim(session)).unwrap();
+
+    let guard = begin_request(&host, client, &delivery).expect("live peer request guard");
+    // Expire without waking the reaper thread, simulating a request finishing
+    // right after `expires` before the reaper runs.
+    host.peers()
+        .lock()
+        .connections
+        .get_mut(&client)
+        .unwrap()
+        .expires = Instant::now()
+        .checked_sub(Duration::from_secs(1))
+        .unwrap_or_else(Instant::now);
+    delivery
+        .push(ServerEnvelope {
+            version: PROTOCOL_VERSION,
+            request_id: Some(9),
+            proof: host.proof().clone(),
+            message: ServerMessage::Response {
+                response: ServerResponse::Accepted,
+            },
+        })
+        .unwrap();
+
+    assert!(guard.finish());
+    assert!(delivery.is_closed());
+    assert_eq!(
+        host.peers().lock().connections[&client].state,
+        CapabilityState::Lapsed
+    );
+    // Wake the reaper and confirm it does not abort the already-draining reply.
+    let reaper = host.peers().lock().reaper.clone();
+    if let Some(reaper) = reaper {
+        reaper.unpark();
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while host.peers().lock().reaper.is_some() {
+        assert!(Instant::now() < deadline, "the watcher must exit when idle");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let popped = delivery
+        .pop()
+        .expect("close_after_drain must preserve the queued reply for the writer");
+    assert_eq!(
+        popped.into_message(),
+        ServerMessage::Response {
+            response: ServerResponse::Accepted
+        }
+    );
+    assert!(delivery.pop().is_none());
 }

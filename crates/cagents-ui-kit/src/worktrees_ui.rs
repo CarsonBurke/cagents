@@ -292,6 +292,11 @@ impl Menu {
         self.control_id("open")
     }
 
+    /// The control that opens this menu.
+    pub fn actions_id(self) -> widget::Id {
+        self.control_id("actions")
+    }
+
     /// One of this row's controls, by `role`, for focus to return to.
     fn control_id(self, role: &str) -> widget::Id {
         use std::hash::{Hash, Hasher};
@@ -1084,6 +1089,7 @@ impl<'a> View<'a> {
                         space::L,
                     ]))),
                 )
+                .id(widget::Id::new("worktrees.list"))
                 .direction(iced::widget::scrollable::Direction::Vertical(
                     design::scrollbar(),
                 ))
@@ -1319,7 +1325,7 @@ impl<'a> View<'a> {
         let open = self.state.menu == Some(menu);
         let anchor = icon_button(Icon::More, label)
             .compact()
-            .id(menu.control_id("actions"))
+            .id(menu.actions_id())
             .selected(open)
             .on_press_maybe(self.gated(Action::Menu((!open).then_some(menu))));
         let content = (open && !self.modal_open).then(|| {
@@ -1875,7 +1881,11 @@ impl<'a> View<'a> {
         .class(crate::ui_controls::control_style(false, None))
         .padding([space::XXS, space::XS])
         .on_press_maybe(self.gated(Action::OpenCandidate(candidate.id)));
-        crate::interaction::tooltip(button, format!("{state} candidate: {}", candidate.title))
+        crate::interaction::tooltip_described(
+            button,
+            format!("{state} candidate: {}", candidate.title),
+            state,
+        )
     }
 
     /// The sessions working in a checkout, the first few of them unless
@@ -2011,9 +2021,49 @@ impl<'a> View<'a> {
         .width(Length::Fill)
         .on_press_maybe(self.gated(Action::FocusPane(session.lead)));
         // As wide as the others, or as the pane when it is narrower.
-        widget::container(crate::interaction::tooltip(button, description))
-            .width(Length::Fill)
-            .max_width(SESSION_WIDTH)
+        widget::container(crate::interaction::tooltip_described(
+            button,
+            description,
+            "",
+        ))
+        .width(Length::Fill)
+        .max_width(SESSION_WIDTH)
+        .into()
+    }
+
+    /// The way to start a worktree from this checkout's branch, greyed with a
+    /// reason when `HEAD` is detached or unborn.
+    fn new_worktree_from_branch_item(
+        project: &'a SidebarProject,
+        worktree: &'a SidebarWorktree,
+    ) -> Element<'a, Action> {
+        let branch = worktree.branch.as_deref().filter(|_| !worktree.detached);
+        let title = "New worktree from this branch…";
+        let press = Action::Sidebar(SidebarAction::ProjectCommand {
+            project_id: project.id,
+            worktree_id: Some(worktree.id),
+            command: ProjectCommand::NewWorktreeFromBranch,
+        });
+        let (detail, name, action) = match branch {
+            None => {
+                let reason = "Detached HEAD has no branch";
+                (reason.to_owned(), format!("{title}. {reason}"), None)
+            }
+            Some(_) if worktree.unborn => {
+                let reason =
+                    crate::sidebar::unborn_worktree_reason(project.default_remote.as_deref());
+                let name = format!("{title}. {reason}");
+                (reason, name, None)
+            }
+            Some(branch) => (
+                format!("Starting at {branch}"),
+                title.to_owned(),
+                Some(press.clone()),
+            ),
+        };
+        popover_item(Icon::WorktreeAdd.handle(), title, detail, press)
+            .name(name)
+            .on_press_maybe(action)
             .into()
     }
 
@@ -2068,7 +2118,7 @@ impl<'a> View<'a> {
         let deleting = worktree.deletion == Some(RowDeletion::Deleting);
         let anchor = icon_button(Icon::More, format!("{} actions", worktree.label()))
             .compact()
-            .id(menu.control_id("actions"))
+            .id(menu.actions_id())
             .selected(open)
             .on_press_maybe(
                 self.gated(Action::Menu((!open).then_some(menu)))
@@ -2133,18 +2183,7 @@ impl<'a> View<'a> {
                 .into(),
             );
             if git {
-                items.push(
-                    popover_item(
-                        Icon::WorktreeAdd.handle(),
-                        "New worktree from this branch…",
-                        branch.map_or("Detached HEAD has no branch".into(), |branch| {
-                            format!("Starting at {branch}")
-                        }),
-                        command(ProjectCommand::NewWorktreeFromBranch),
-                    )
-                    .on_press_maybe(branch.map(|_| command(ProjectCommand::NewWorktreeFromBranch)))
-                    .into(),
-                );
+                items.push(Self::new_worktree_from_branch_item(project, worktree));
                 items.extend(self.pull_request_item(project, worktree));
             }
             items.push(self.reveal_item(command(ProjectCommand::Reveal)));

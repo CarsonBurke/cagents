@@ -1,4 +1,5 @@
 use super::*;
+use serde_json::value::RawValue;
 
 /// Why an idle provider isn't known to have retired.
 pub struct RetirementUnconfirmed {
@@ -35,6 +36,30 @@ impl RetirementUnconfirmed {
     }
 }
 
+impl RecordReads {
+    /// Reads the snapshot a helper left when it ended, which holds whatever
+    /// changed since the read before.
+    fn after_the_end(&mut self, last: &Snapshot, again: &[String]) -> Unread {
+        let ended = std::mem::replace(&mut self.ended, true);
+        Unread {
+            items: last
+                .items
+                .iter()
+                .filter(|item| !ended || again.contains(&item.id))
+                .map(|item| item.as_ref().clone())
+                .collect(),
+            has_earlier: self.received == 0 && last.has_earlier,
+            newest: last.items.last().map(|item| item.id.clone()),
+            gone: again
+                .iter()
+                .filter(|id| !last.items.iter().any(|item| item.id == **id))
+                .cloned()
+                .collect(),
+            ..Unread::default()
+        }
+    }
+}
+
 impl From<String> for RetirementUnconfirmed {
     fn from(error: String) -> Self {
         Self {
@@ -62,6 +87,19 @@ impl RemoteActor {
     ) -> Result<T, String> {
         self.answer_until(method, args, deadline)?
     }
+    /// The helper's state, unless its revision still is `after`.
+    pub(super) fn read_state(&self, after: u64) -> Result<Option<Resident>, String> {
+        self.read_state_until(after, Instant::now() + TIMEOUT)
+    }
+    pub(super) fn read_state_until(
+        &self,
+        after: u64,
+        deadline: Instant,
+    ) -> Result<Option<Resident>, String> {
+        let state: Option<Reading<Resident>> =
+            self.call_until("state", json!([after]), deadline)?;
+        Ok(state.map(|Reading(state)| state))
+    }
     pub(super) fn answer<T: DeserializeOwned>(
         &self,
         method: &str,
@@ -81,7 +119,7 @@ impl RemoteActor {
         if self.0.close_only && !close_only_method(method) {
             return Ok(Err(close_only_refusal()));
         }
-        let response: Result<Value, String> = exchange(
+        let response: Result<Box<RawValue>, String> = exchange(
             &self.0.socket,
             &self.0.identity.record,
             &Invocation {
@@ -93,7 +131,7 @@ impl RemoteActor {
             deadline,
         )?;
         match response {
-            Ok(value) => serde_json::from_value(value)
+            Ok(value) => serde_json::from_str(value.get())
                 .map(Ok)
                 .map_err(|error| error.to_string()),
             Err(refusal) => Ok(Err(refusal)),
@@ -104,22 +142,122 @@ impl RemoteActor {
         run: Option<crate::model::RunId>,
         command: Command,
     ) -> Result<crossbeam_channel::Receiver<Result<(), Rejection>>, String> {
-        self.enqueue_payload(InputPayload::Command {
+        let payload = self.input(run, command, false, false)?;
+        self.enqueue_payload(payload)
+    }
+    /// `command` as its helper takes it. One that doesn't bind its requests
+    /// is told its provider's id, for a prompt that still waits as it was
+    /// read. An answer to the prompt alone is sent with the whole prompt,
+    /// which the helper compares.
+    pub(super) fn input(
+        &self,
+        run: Option<crate::model::RunId>,
+        mut command: Command,
+        decline_only: bool,
+        by_agent: bool,
+    ) -> Result<InputPayload, String> {
+        let shown = match &command {
+            Command::Answer { request_id, .. } | Command::RevisePlan { request_id, .. }
+                if !self.state().binds_requests =>
+            {
+                request_id.clone()
+            }
+            _ => {
+                return Ok(InputPayload::Command {
+                    run,
+                    command,
+                    decline_only,
+                    by_agent,
+                });
+            }
+        };
+        // The answer would wait for an earlier input, so what the prompt says
+        // is read once that is settled.
+        self.await_settled_input(Instant::now() + ACKNOWLEDGEMENT_WAIT)?;
+        self.refresh_state()?;
+        let state = self.state();
+        let raw = state
+            .helper_request(&shown)
+            .ok_or_else(|| chat::PROMPT_GONE.to_owned())?;
+        if let Command::Answer { request_id, .. } | Command::RevisePlan { request_id, .. } =
+            &mut command
+        {
+            request_id.clone_from(&raw);
+        }
+        let request = state.requests.iter().find(|request| request.id == shown);
+        // An answer sent with its prompt doesn't say that an agent gave it,
+        // and a helper that shows its provider's ids may not read that it did.
+        if by_agent {
+            let request = request
+                .filter(|request| !request.only_a_person_answers())
+                .ok_or(chat::PERSON_ONLY)?;
+            // Which mode an agent may approve a plan into is its caller's to
+            // check.
+            if let Command::Answer { action, .. } = &command
+                && request.kind != chat::RequestKind::Plan
+                && !request.answers_alone(action)
+            {
+                return Err(chat::REVIEW_LASTING.into());
+            }
+        }
+        if run.is_none()
+            && let Command::Answer { action, .. } = &command
+            && let Some(request) = request
+            && request.answers_alone(action)
+            && let Some(reading) = state
+                .request_readings
+                .get(&shown)
+                .and_then(|reading| reading.answers.get(action))
+            && (!decline_only || *reading == chat::PlainAnswer::Refuse)
+        {
+            // Outlasts an earlier input that is still being settled.
+            let wait = u64::try_from(2 * ACKNOWLEDGEMENT_WAIT.as_millis()).unwrap_or(u64::MAX);
+            let mut expected = chat::Request {
+                id: raw,
+                ..request.clone()
+            };
+            expected.forget_unread_subject();
+            return Ok(InputPayload::Pending(Box::new(chat::PendingAnswer {
+                expected,
+                answer: command,
+                expires_at_ms: chat::now_ms().unwrap_or_default().saturating_add(wait),
+            })));
+        }
+        Ok(InputPayload::Command {
             run,
             command,
-            decline_only: false,
+            decline_only,
+            by_agent,
         })
+    }
+    /// Names `expected`, and the prompt `answer` answers, as the helper does.
+    fn address_to_helper(
+        &self,
+        expected: &mut chat::Request,
+        answer: Option<&mut Command>,
+    ) -> Result<(), Rejection> {
+        let known = self
+            .state()
+            .helper_request(&expected.id)
+            .ok_or_else(|| Rejection::Refused(chat::REVIEW_SUPERSEDED.into()))?;
+        if let Some(Command::Answer { request_id, .. }) = answer {
+            request_id.clone_from(&known);
+        }
+        expected.id = known;
+        expected.forget_unread_subject();
+        Ok(())
     }
     /// Reserve this answer's place without waiting for an unconfirmed input.
     pub(in crate::chat::runtime) fn reserve_reviewed(
         &self,
-        review: chat::ReviewedAnswer,
+        mut review: chat::ReviewedAnswer,
     ) -> Result<impl FnOnce() -> Result<(), Rejection> + use<>, Rejection> {
         if !review.is_consistent() {
             return Err(Rejection::Refused(
                 "A reviewed answer must answer its own request".into(),
             ));
         }
+        self.address_to_helper(&mut review.expected, review.answer.as_mut())?;
         let reserved = self
             .reserve_input(InputPayload::Reviewed(Box::new(review)), Duration::ZERO)
             .map_err(Rejection::Refused)?;
@@ -132,12 +270,13 @@ impl RemoteActor {
         })
     }
     /// The actor in the helper checks that the request is still pending.
-    pub fn answer_pending(&self, answer: chat::PendingAnswer) -> Result<(), Rejection> {
+    pub fn answer_pending(&self, mut answer: chat::PendingAnswer) -> Result<(), Rejection> {
         if !answer.is_consistent() {
             return Err(Rejection::Refused(
                 "An answer must answer its own request".into(),
             ));
         }
+        self.address_to_helper(&mut answer.expected, Some(&mut answer.answer))?;
         self.enqueue_payload(InputPayload::Pending(Box::new(answer)))
             .map_err(Rejection::Refused)?
             .recv_timeout(ACKNOWLEDGEMENT_WAIT)
@@ -145,14 +284,19 @@ impl RemoteActor {
     }
     /// Preserve the actor's refusal-only check across the process boundary.
     pub fn decline_answer(&self, command: Command) -> Result<(), String> {
-        self.enqueue_payload(InputPayload::Command {
-            run: None,
-            command,
-            decline_only: true,
-        })?
-        .recv_timeout(ACKNOWLEDGEMENT_WAIT)
-        .map_err(|_| UNACKNOWLEDGED_ANSWER.to_owned())?
-        .map_err(String::from)
+        let payload = self.input(None, command, true, false)?;
+        self.enqueue_payload(payload)?
+            .recv_timeout(ACKNOWLEDGEMENT_WAIT)
+            .map_err(|_| UNACKNOWLEDGED_ANSWER.to_owned())?
+            .map_err(String::from)
+    }
+    /// See [`super::super::super::Handle::answer_by_agent`].
+    pub fn answer_by_agent(&self, command: Command) -> Result<(), Rejection> {
+        self.input(None, command, false, true)
+            .and_then(|payload| self.enqueue_payload(payload))
+            .map_err(Rejection::Refused)?
+            .recv_timeout(ACKNOWLEDGEMENT_WAIT)
+            .map_err(|_| Rejection::Unacknowledged(UNACKNOWLEDGED_INPUT.into()))?
     }
     /// Admit one command input without waiting behind an unconfirmed one.
     #[cfg(test)]
@@ -165,6 +309,7 @@ impl RemoteActor {
                 run: None,
                 command,
                 decline_only: false,
+                by_agent: false,
             },
             Duration::ZERO,
         )
@@ -740,10 +885,57 @@ impl RemoteActor {
         run: Option<crate::model::RunId>,
         command: Command,
     ) -> Result<(), Rejection> {
+        if let Some(paged) = self.page_ended(&command) {
+            return paged.map_err(Rejection::Refused);
+        }
         let receiver = self.enqueue(run, command).map_err(Rejection::Refused)?;
         receiver
             .recv_timeout(ACKNOWLEDGEMENT_WAIT)
             .map_err(|_| Rejection::Unacknowledged(UNACKNOWLEDGED_INPUT.into()))?
+    }
+    /// Moves a closed conversation's window as its reader asks, among what its
+    /// helper left here. `None` for any other command, and while there is a
+    /// helper to ask.
+    fn page_ended(&self, command: &Command) -> Option<Result<(), String>> {
+        if self.0.close_only
+            || !matches!(
+                command,
+                Command::Refresh | Command::LoadLater | Command::LoadEarlier | Command::Seek { .. }
+            )
+        {
+            return None;
+        }
+        // Older helpers leave it out of what they publish as they close.
+        let parked = self.state().provider_parked;
+        {
+            let _publication = self.0.publication.lock().unwrap_or_else(|p| p.into_inner());
+            let mut shown = self
+                .0
+                .final_snapshot
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let newest = self
+                .0
+                .final_newest
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let left = self.0.final_left.lock().unwrap_or_else(|p| p.into_inner());
+            let window = shown.as_ref()?;
+            let mut page = match final_snapshot::page(
+                command,
+                window,
+                left.as_deref(),
+                newest.as_deref(),
+                parked && window.read_only_reason.is_none(),
+            ) {
+                Ok(page) => page,
+                Err(refusal) => return Some(Err(refusal)),
+            };
+            page.generation += 1;
+            *shown = Some(Arc::new(page));
+        }
+        (self.0.notify)(Update::Presentation);
+        Some(Ok(()))
     }
     pub fn deliver<F: FnOnce(bool) + Send + 'static>(
         &self,
@@ -788,6 +980,24 @@ impl RemoteActor {
             steer: entry == super::super::super::CourierEntry::Steer,
         })
     }
+    /// See [`super::super::super::Handle::already_taken`].
+    pub(in crate::chat::runtime) fn already_taken(
+        &self,
+        names: &[String],
+    ) -> Result<Vec<String>, String> {
+        self.call("taken", json!([names]))
+    }
+    /// `input` under `names`, for a helper that takes nothing twice under
+    /// one name.
+    pub(super) fn once(&self, names: Vec<String>, input: InputPayload) -> InputPayload {
+        if names.is_empty() || !self.state().takes_once {
+            return input;
+        }
+        InputPayload::Once {
+            names,
+            input: Box::new(input),
+        }
+    }
     /// Has the helper admit the courier's prompt, waiting for that at most
     /// `wait`: the call to the helper can take up to [`TIMEOUT`], and the
     /// courier must not hold its caller that long. A prompt still being
@@ -797,6 +1007,7 @@ impl RemoteActor {
         text: String,
         entry: super::super::super::CourierEntry,
         evidence: Option<crate::agent_execution::mailbox::FrameEvidence>,
+        names: Vec<String>,
         wait: Duration,
     ) -> Result<super::super::super::CourierAnswer, Rejection> {
         let steer = entry == super::super::super::CourierEntry::Steer;
@@ -809,6 +1020,7 @@ impl RemoteActor {
             },
             None => InputPayload::IdlePrompt { text, steer },
         };
+        let payload = self.once(names, payload);
         // Its place in the helper's order is taken here, so no later input
         // overtakes it, and what refuses it at once is answered at once.
         let reserved = self
@@ -1013,24 +1225,65 @@ impl RemoteActor {
             Some(snapshot) => {
                 (after != Some(snapshot.generation)).then(|| snapshot.as_ref().clone())
             }
-            None => self.call("snapshot", json!([after])).ok().flatten(),
+            None => {
+                let snapshot: Option<Reading<Snapshot>> =
+                    self.call("snapshot", json!([after])).ok().flatten();
+                let mut snapshot = snapshot.map(|Reading(snapshot)| snapshot);
+                if let Some(snapshot) = &mut snapshot {
+                    self.state()
+                        .bind_snapshot(self.0.identity.instance, snapshot);
+                }
+                snapshot
+            }
         };
         if let Some(snapshot) = snapshot.as_mut() {
-            self.0
-                .presented_generation
-                .fetch_max(snapshot.generation, Ordering::AcqRel);
-            if snapshot.exited && !snapshot.provider_parked {
-                let state = self.state();
-                snapshot.provider_parked = state.completed && state.provider_parked;
-            }
-            if let Some(frames) = self.0.frames.get() {
-                frames.recognize_snapshot(snapshot);
-            }
-            if self.shows_internal_prompts_as_users() {
-                crate::agent_execution::mailbox::recognize_internal_prompts(snapshot);
-            }
+            self.received(snapshot);
         }
         snapshot
+    }
+    /// The items changed since the last read this attachment received, whole,
+    /// and whether the conversation is working. The helper is told how many
+    /// that were, so nothing is missed by a new attachment, nor where the
+    /// answer to a read was lost.
+    pub(in crate::chat::runtime) fn unread(
+        &self,
+        again: &[String],
+    ) -> Result<(Unread, bool), String> {
+        let mut reads = self
+            .0
+            .record_reads
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let last = self
+            .0
+            .final_snapshot
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        if let Some(last) = last {
+            return Ok((reads.after_the_end(&last, again), false));
+        }
+        let (Reading(unread), busy): (Reading<Unread>, bool) =
+            self.call("unread", json!([reads.received, again]))?;
+        reads.received += 1;
+        Ok((unread, busy))
+    }
+    /// Notes a snapshot the helper gave, and shows the prompts in it that
+    /// cagents or another agent sent as what they are.
+    pub(super) fn received(&self, snapshot: &mut Snapshot) {
+        self.0
+            .presented_generation
+            .fetch_max(snapshot.generation, Ordering::AcqRel);
+        if snapshot.exited && !snapshot.provider_parked {
+            let state = self.state();
+            snapshot.provider_parked = state.completed && state.provider_parked;
+        }
+        if let Some(frames) = self.0.frames.get() {
+            frames.recognize_snapshot(snapshot);
+        }
+        if self.shows_internal_prompts_as_users() {
+            crate::agent_execution::mailbox::recognize_internal_prompts(snapshot);
+        }
     }
     /// The newest generation this daemon has seen, in the published state or
     /// in a snapshot. Text streamed to a chat nobody watches moves the
@@ -1072,15 +1325,11 @@ impl RemoteActor {
             Ok(answer) => answer,
             Err(_)
                 if starting
-                    && self
-                        .call::<Option<Resident>>("state", json!([0]))
-                        .ok()
-                        .flatten()
-                        .is_some_and(|state| {
-                            state.installed
-                                && state.close.actor_id == self.0.identity.instance
-                                && state.native_continuity == continuity
-                        }) =>
+                    && self.read_state(0).ok().flatten().is_some_and(|state| {
+                        state.installed
+                            && state.close.actor_id == self.0.identity.instance
+                            && state.native_continuity == continuity
+                    }) =>
             {
                 Ok(())
             }
@@ -1223,13 +1472,32 @@ impl RemoteActor {
     ) -> Result<bool, String> {
         self.try_close_if_idle_with(json!([generation, detached == DetachedWork::Spare]))
     }
+    /// What the helper says restricts the agents its conversation starts. One
+    /// that predates the answer counts as restricted, except for Claude,
+    /// which no process policy ever restricted.
+    pub(in crate::chat::runtime) fn delegation_restrictions(&self) -> Vec<Restriction> {
+        // Asked for, as the mode they go with is: the published state may
+        // still be of the process that ran in the mode before.
+        let published = self.state();
+        let restrictions = match self.read_state(published.waiting_state_cursor()) {
+            Ok(Some(state)) => state.delegation_restrictions,
+            Ok(None) | Err(_) => published.delegation_restrictions.clone(),
+        };
+        restrictions.unwrap_or_else(|| match self.0.source.launch.provider {
+            crate::agent::Provider::Claude => Vec::new(),
+            _ => vec![Restriction::UnreadableSettings],
+        })
+    }
     pub(in crate::chat::runtime) fn supports_provider_retirement(&self) -> bool {
-        self.0.identity.record.build.as_ref().is_some_and(|build| {
+        let retires = self.0.identity.record.build.as_ref().is_some_and(|build| {
             build
                 .capabilities
                 .iter()
                 .any(|capability| capability == PROVIDER_RETIREMENT)
-        })
+        });
+        retires
+            && (self.0.source.launch.provider != crate::agent::Provider::Antigravity
+                || self.state().preserves_tool_rules)
     }
 
     pub(in crate::chat::runtime) fn try_retire_idle_provider(
@@ -1286,7 +1554,7 @@ impl RemoteActor {
     /// asks for the whole state: the revision the daemon holds is current.
     /// A failure leaves the refusal standing, and the next close asks again.
     fn refresh_after_refused_close(&self) {
-        match self.call::<Option<Resident>>("state", json!([0])) {
+        match self.read_state(0) {
             Ok(Some(state)) => {
                 self.publish_resident(state);
             }
@@ -1301,12 +1569,15 @@ impl RemoteActor {
         result: Result<ClosePublication, String>,
         require_exact: bool,
     ) -> Result<(), String> {
-        let (snapshot, resident) = match result {
+        let ((snapshot, newest), resident) = match result {
             #[cfg(target_os = "macos")]
             Ok(publication) if require_exact && !publication.detached_cleanup_proved => {
                 return Err("Retained actor did not prove detached provider cleanup".into());
             }
-            Ok(publication) => (publication.snapshot, Some(publication.resident)),
+            Ok(publication) => (
+                (publication.snapshot, publication.newest),
+                Some(publication.resident),
+            ),
             Err(error) => {
                 if !final_snapshot::close_proved_with_scope(
                     &self.0.identity,
@@ -1322,7 +1593,7 @@ impl RemoteActor {
         };
         // Publish the final cursors and stop fence atomically with respect to
         // observer/refresh notifications; no stale live response can intervene.
-        self.publish_closed_inner(snapshot, resident);
+        self.publish_closed_inner(snapshot, newest, resident);
         (self.0.notify)(Update::RetainedOutcomes);
         Ok(())
     }

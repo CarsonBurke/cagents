@@ -101,13 +101,31 @@ pub(in crate::app) struct Shared {
     /// The model download under way and how far it has got.
     progress: Option<(&'static str, u64, u64)>,
     /// Why the last download or removal failed, for Settings.
-    pub(super) problem: Option<String>,
+    problem: Option<String>,
+    /// The models that problem, or one before it, was with, until each is
+    /// downloaded or removed again.
+    failed: Vec<&'static str>,
     /// The models downloaded, read when the app starts and after each
     /// download or removal rather than from disk at each view.
     installed: Vec<&'static str>,
 }
 
 impl Shared {
+    /// Notes how a download or removal of `model` stands: under way or done,
+    /// or why it failed.
+    pub(super) fn attempted(&mut self, model: &'static str, problem: Option<String>) {
+        self.failed.retain(|failed| *failed != model);
+        if problem.is_some() {
+            self.failed.push(model);
+        }
+        self.problem = problem;
+    }
+
+    /// Whether anything that was said may still become text.
+    pub(in crate::app) fn listening(&self) -> bool {
+        !self.sessions.is_empty()
+    }
+
     /// The key that started the session, while it is held: its release
     /// ends push-to-talk, whatever has the keyboard then.
     pub(in crate::app) fn held_key(&self) -> Option<keyboard::key::Physical> {
@@ -128,6 +146,7 @@ impl Default for Shared {
             forgotten: HashSet::new(),
             progress: None,
             problem: None,
+            failed: Vec::new(),
             installed: installed_models(),
         }
     }
@@ -236,7 +255,8 @@ enum Phase {
     /// The microphone is opening.
     Starting,
     Listening,
-    /// Stopped listening; the last words are on their way.
+    /// Told to stop; the last words are on their way. The microphone is
+    /// still open for the first moment of it, to hear them out.
     Finishing,
 }
 
@@ -1137,7 +1157,12 @@ impl Cagents {
         &mut self,
         held: Option<keyboard::key::Physical>,
     ) -> Task<Message> {
-        if !crate::dictation::available() {
+        // Dictation under way here still stops where the helper has gone.
+        let under_way = matches!(
+            self.chat_ui.dictation.pull_request.pane,
+            Some(Pane::Session(_))
+        );
+        if !under_way && !crate::dictation::available() {
             return Task::none();
         }
         self.dictation_toggle_target(DictationTarget::PullRequestBody, held)
@@ -1331,7 +1356,8 @@ impl Cagents {
             runtime.dictation,
             Some(Pane::Session(_) | Pane::Consent(_) | Pane::Downloading(_))
         );
-        if !under_way && (self.chat_start_pending(card) || runtime.composer_read_only(false)) {
+        let starting = self.chat_start_pending(card) && !self.chat_opens_to_page(card);
+        if !under_way && (starting || self.chat_composer_read_only(card)) {
             self.say_in_chat(
                 card,
                 "This message box takes no typing now, so dictation can't start.",
@@ -1636,7 +1662,7 @@ impl Cagents {
         if shared.client.installing() == Some(model) {
             return Ok(());
         }
-        shared.problem = None;
+        shared.attempted(model, None);
         shared.client.install(model)?;
         shared.progress = Some((model, 0, 0));
         Ok(())
@@ -1663,7 +1689,9 @@ impl Cagents {
         if self.chat_ui.dictation.sessions.is_empty() {
             self.chat_ui.dictation.client.release();
         }
-        self.chat_ui.dictation.problem = self.chat_ui.dictation.client.remove(model).err();
+        let shared = &mut self.chat_ui.dictation;
+        let problem = shared.client.remove(model).err();
+        shared.attempted(model, problem);
     }
 
     /// How the speech models stand, for Settings.
@@ -1674,6 +1702,7 @@ impl Cagents {
             installed: &shared.installed,
             downloading: shared.progress,
             problem: shared.problem.as_deref(),
+            failed: &shared.failed,
         }
     }
 
@@ -1829,7 +1858,9 @@ impl Cagents {
                         self.chat_ui.dictation.client.installed(model);
                         self.chat_ui.dictation.progress = None;
                         let message = format!("The speech model did not download: {message}");
-                        self.chat_ui.dictation.problem = Some(message.clone());
+                        self.chat_ui
+                            .dictation
+                            .attempted(model, Some(message.clone()));
                         if matches!(
                             &self.chat_ui.dictation.pull_request.pane,
                             Some(Pane::Downloading(m)) if m.id == model
@@ -1848,11 +1879,12 @@ impl Cagents {
                 }
                 Task::none()
             }
-            Update::Removed { result, .. } => {
+            Update::Removed { model, result } => {
                 self.chat_ui.dictation.installed = installed_models();
-                self.chat_ui.dictation.problem = result
+                let problem = result
                     .err()
                     .map(|message| format!("The speech model was not removed: {message}"));
+                self.chat_ui.dictation.attempted(model, problem);
                 Task::none()
             }
         }
@@ -3295,6 +3327,50 @@ pub(super) mod tests {
         );
     }
 
+    /// A dialog that opens while the shortcut is held has the keys pressed
+    /// from then on. Letting go of this one still ends push-to-talk.
+    #[test]
+    fn letting_go_of_push_to_talk_under_a_dialog_stops_the_microphone() {
+        use crate::app::overlay_stack::ModalLayer;
+        let key = keyboard::key::Physical::Code(keyboard::key::Code::F9);
+        let dialogs: [(ModalLayer, fn(&mut Cagents)); 5] = [
+            (
+                ModalLayer::AutomationApproval,
+                crate::app::automation_approval::tests::ask,
+            ),
+            (ModalLayer::TransientWorkClose, |app| {
+                app.dialogs.transient_work_close = Some(cosmic::iced::window::Id::unique());
+            }),
+            (ModalLayer::DaemonHealth, |app| {
+                app.daemon_health_ui.confirmation = true;
+            }),
+            (ModalLayer::Device, |app| app.device_ui.open = true),
+            (ModalLayer::Resume, |app| app.resume_ui.open = true),
+        ];
+        for (layer, open) in dialogs {
+            let (mut app, card, _) = dictating("Fix the build", 13);
+            app.chat_ui.dictation.held = Some((key, Instant::now() - HOLD));
+            open(&mut app);
+            assert_eq!(app.top_modal(), Some(layer));
+            drop(app.update(Message::KeyEvent {
+                event: keyboard::Event::KeyReleased {
+                    key: keyboard::Key::Named(keyboard::key::Named::F9),
+                    modified_key: keyboard::Key::Named(keyboard::key::Named::F9),
+                    physical_key: key,
+                    location: keyboard::Location::Standard,
+                    modifiers: keyboard::Modifiers::empty(),
+                },
+                captured: false,
+            }));
+            assert!(app.chat_ui.dictation.held.is_none(), "{layer:?}");
+            assert!(
+                !super::super::tests::chat_runtime(&app, card).dictating(),
+                "{layer:?}"
+            );
+            assert_eq!(app.top_modal(), Some(layer), "the dialog stays");
+        }
+    }
+
     /// Leaving the window while holding the shortcut ends push-to-talk,
     /// since the release never comes, and keeps the words without sending
     /// them even when stopping sends.
@@ -3396,6 +3472,19 @@ pub(super) mod tests {
         assert_eq!(description(&app).as_deref(), Some("Summary:"));
         assert!(app.chat_ui.dictation.active.is_none());
         assert!(app.chat_ui.dictation.pull_request.pane.is_none());
+
+        // The shortcut the microphone names answers in the dialog, over a
+        // window with no chat in front.
+        listen_in_dialog(&mut app, SESSION + 2);
+        app.settings.keyboard_shortcuts.dictate = vec!["Ctrl+Shift+Space".into()];
+        let chord = crate::app::tests::KeyPress::character(" ")
+            .code(keyboard::key::Code::Space)
+            .modifiers(keyboard::Modifiers::CTRL | keyboard::Modifiers::SHIFT);
+        drop(app.update(chord.message(true)));
+        assert!(matches!(
+            &app.chat_ui.dictation.pull_request.pane,
+            Some(Pane::Session(session)) if session.phase == Phase::Finishing
+        ));
 
         // Cancelling the dialog forgets any active PR dictation session, and
         // keeps the words that showed with the rest of the description.

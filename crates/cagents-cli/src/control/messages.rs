@@ -8,7 +8,9 @@ use cagents::agent_execution::{
     },
 };
 use cagents::control::grammar::messages::*;
-use cagents::control::transcript_output::{Arrival, arrival_phrase, receipt_recipient_label};
+use cagents::control::transcript_output::{
+    Arrival, CHAT_REOPENED, MAY_HAVE_BEEN_SENT, arrival_phrase, receipt_recipient_label,
+};
 #[cfg(test)]
 use cagents::control::transcript_output::{read_messages, read_sent_line};
 use cagents::model::MessageId;
@@ -25,23 +27,20 @@ fn read(message: MessageArgs) -> Result<String, AppError> {
     )
 }
 
-pub(super) fn answer_lost(error: &ControlError) -> bool {
-    error.is_connection_closed() || is_timeout_error(error)
-}
-
 /// Why a send failed. One whose answer was lost may have arrived, which the
 /// caller must know before it sends the same thing again.
 fn unsent(error: ControlError, answer_lost: bool) -> AppError {
+    let why = error.told();
     let mut refusal = protocol_error(error);
     if answer_lost {
-        refusal.message = perhaps_sent(&refusal.message);
+        refusal.message = perhaps_sent(&why);
     }
     refusal
 }
 
 fn perhaps_sent(why: &str) -> String {
     format!(
-        "The background service didn't answer, so the message may or may not have been sent. Check with its recipient before you send it again. ({why})"
+        "The background service didn't answer, so {MAY_HAVE_BEEN_SENT}. Check with its recipient before you send it again. ({why})"
     )
 }
 
@@ -117,18 +116,28 @@ pub(super) fn inbox(arguments: InboxArgs) -> Result<CommandOutput, AppError> {
     } else {
         client.read(query)?
     };
+    Ok(new_messages(&messages, arguments.wait))
+}
+
+/// What `inbox` prints of the new `messages`. None after having `waited` is
+/// a wait that ran out.
+fn new_messages(messages: &[Message], waited: bool) -> CommandOutput {
+    let mut data = json!({ "messages": messages });
     let human = if messages.is_empty() {
+        if waited {
+            data["outcome"] = json!("timed_out");
+        }
         "No new messages".to_owned()
     } else {
         let mut lines: Vec<_> = messages.iter().map(message_lines).collect();
-        lines.push(reply_hint(&super::format::program(), &messages));
+        lines.push(reply_hint(&super::format::program(), messages));
         lines.join("\n\n")
     };
-    Ok(CommandOutput {
+    CommandOutput {
         command: "inbox",
         human,
-        data: json!({ "messages": messages }),
-    })
+        data,
+    }
 }
 
 /// The lines of a received message's body `inbox --all` shows unless given
@@ -266,6 +275,7 @@ fn converse(
     // The daemon holds no reply for an asker no one can answer yet.
     if sent.message.wait_until_ms.is_none() {
         data["replies"] = json!([]);
+        data["outcome"] = json!("pending");
         return Ok(CommandOutput {
             command,
             human: format!(
@@ -306,16 +316,17 @@ fn converse(
                 data,
             })
         }
-        None => Err(AppError::new(
-            "timeout",
-            format!(
+        None => Err(AppError {
+            kind: "timeout",
+            message: format!(
                 "{}\nNo reply within {timeout} s; a later reply arrives as a message.\n{}",
                 delivery_lines(&handed),
                 super::format::hint(&[
                     (format!("{} inbox", super::format::program()), "reads it",)
                 ])
             ),
-        )),
+            details: Some(json!({ "sent": data })),
+        }),
     }
 }
 
@@ -355,7 +366,7 @@ fn delivery_lines(handed: &Handed) -> String {
             start,
             cagents::agent_execution::Start::Sent { resumed: true }
         ) {
-            lines.push("Its chat had stopped, so cagents reopened it to take the message.".into());
+            lines.push(CHAT_REOPENED.into());
         }
         lines.push(format!(
             "It runs as run {} of agent {}.",
@@ -433,7 +444,7 @@ fn recipient_notice(delivery: &Delivery) -> Option<String> {
     let account = member.account.as_ref()?;
     (account.standing() == Some(cagents::account::UsageStatus::Limited)).then(|| {
         format!(
-            "{id}'s account is out of allowance as last read ({}); it may not be able to act on the message until it resets.",
+            "{id}'s account is at its usage limit as last read ({}); it may not be able to act on the message until it resets.",
             super::sessions::account_phrase(account, now)
         )
     })
@@ -582,7 +593,9 @@ impl Mailbox {
         let mut lost = false;
         let sent = super::patience::repeating(&mut self.client, |client| {
             let sent = client.send_once(authority.clone(), id, outgoing.clone());
-            lost |= sent.as_ref().is_err_and(answer_lost);
+            lost |= sent
+                .as_ref()
+                .is_err_and(ControlError::may_have_been_carried_out);
             sent
         });
         match sent {
@@ -605,7 +618,7 @@ impl Mailbox {
             Ok(Reply::Handed(handed)) => Ok(handed),
             Ok(_) => Err(AppError::new("message", "Unexpected send response")),
             Err(error) => {
-                let lost = answer_lost(&error);
+                let lost = error.may_have_been_carried_out();
                 Err(unsent(error, lost))
             }
         }
@@ -643,7 +656,7 @@ impl Mailbox {
                 client.agent_before(
                     self.authority.clone(),
                     Operation::Inbox(query.clone()),
-                    Some(deadline),
+                    Some(super::patience::poll_deadline(deadline)),
                 )
             });
             let reply = match asked {
@@ -682,8 +695,19 @@ mod tests {
     }
 
     #[test]
+    fn only_a_wait_that_ran_out_is_no_success() {
+        assert_eq!(new_messages(&[], true).data["outcome"], "timed_out");
+        assert!(new_messages(&[], false).data.get("outcome").is_none());
+    }
+
+    #[test]
     fn messages_name_their_recipient_and_wait_within_bounds() {
-        let TopCommand::Send(send) = parse(&["send", "parent", "-q is not a flag"]).unwrap() else {
+        assert!(parse(&["send", "parent", "-q is not a flag"]).is_err());
+        assert!(parse(&["send", "parent", "--wait"]).is_err());
+        assert!(parse(&["ask", "1a2b", "--timeout", "1", "--bogus-flag"]).is_err());
+        assert!(parse(&["reply", "7f3e", "--bogus-flag"]).is_err());
+        let TopCommand::Send(send) = parse(&["send", "parent", "--", "-q is not a flag"]).unwrap()
+        else {
             panic!("send")
         };
         assert_eq!(recipient(send.to), To::Parent);
@@ -1074,7 +1098,7 @@ mod tests {
         let notice = recipient_notice(&handed.delivery).unwrap();
         assert!(
             notice.starts_with(&format!(
-                "session {}'s account is out of allowance as last read",
+                "session {}'s account is at its usage limit as last read",
                 short(id)
             )),
             "{notice}"

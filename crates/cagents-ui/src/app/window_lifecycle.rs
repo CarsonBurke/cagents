@@ -134,10 +134,36 @@ pub(super) struct WindowGeometry {
     /// it has been mapped. The native Opened and Resized events replace it.
     pub(super) width: f32,
     pub(super) height: f32,
-    /// Whether the main window is maximized or fullscreen, so the shell offers
+    /// How the main window fills its screen, if it does, so the shell offers
     /// no resize border. Tracked here rather than read from `core`, which only
-    /// learns it from Wayland window states.
-    pub(super) filled: bool,
+    /// learns it from Wayland window states. Until the window reports it, what
+    /// it was asked to open with.
+    pub(super) fill: WindowFill,
+    /// What it was asked to open with.
+    asked: WindowFill,
+    /// Until when what it reports is how it opens, not what the person does.
+    pub(super) opening: Option<Instant>,
+    /// How it opened without having been asked to, as some compositors have
+    /// every window, until it has been neither. Asking for it next time would
+    /// be asking for more than it had.
+    unasked: WindowFill,
+    /// The size the main window reported last, in the system's units:
+    /// independent of the interface's scale.
+    pub(super) size_there: Option<iced::Size>,
+    /// The one of them it had when it last didn't fill its screen.
+    free_size: Option<iced::Size>,
+    /// The place the main window reported last, in the system's units.
+    /// Wayland doesn't say.
+    position_there: Option<iced::Point>,
+    /// Whether `position_there` was reported while the window filled its
+    /// screen, so leaving that state does not mistake the monitor's corner
+    /// for the window's own place before the restored move settles.
+    position_filled: bool,
+    /// Where the main window opens next time, in the system's units. Wayland
+    /// doesn't say.
+    position: Option<iced::Point>,
+    /// Whether `query_window_filled` has answered for the current size.
+    fill_answered: bool,
     /// Whether a Wayland window state has arrived for the main window. Those
     /// events then report maximized and fullscreen, so only a backend without
     /// them, such as X11, needs `query_window_filled` on every resize.
@@ -145,6 +171,8 @@ pub(super) struct WindowGeometry {
     /// Whether the compositor reports the main window's right edge as tiled,
     /// so the shell offers no resize border there.
     pub(super) right_edge_tiled: bool,
+    /// Whether the compositor has tiled it along any edge.
+    tiled: bool,
     /// Where macOS draws the traffic lights over the window's top-left
     /// corner, in points, once measured. Other systems draw no controls
     /// there.
@@ -158,15 +186,160 @@ impl Default for WindowGeometry {
             scale_factor_observed: false,
             width: 1_600.0,
             height: 900.0,
-            filled: false,
+            fill: WindowFill::default(),
+            asked: WindowFill::default(),
+            opening: None,
+            unasked: WindowFill::default(),
+            size_there: None,
+            free_size: None,
+            position_there: None,
+            position_filled: false,
+            position: None,
+            fill_answered: false,
             state_observed: false,
             right_edge_tiled: false,
+            tiled: false,
             controls_points: None,
         }
     }
 }
 
+/// How a window fills its screen.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WindowFill {
+    pub maximized: bool,
+    pub fullscreen: bool,
+}
+
+impl WindowFill {
+    pub(super) fn any(self) -> bool {
+        self.maximized || self.fullscreen
+    }
+}
+
+/// How long after its first report a window counts as still opening, unless
+/// the person maximizes it from its own header first.
+const OPENS_WITHIN: Duration = Duration::from_secs(1);
+
+/// How long a window stays where it is before it counts as moved there: each
+/// message redraws the window, and a drag moves it with every frame.
+const MOVE_SETTLES: Duration = Duration::from_millis(80);
+
+/// Where a window comes to rest.
+struct WindowMoves(window::Id);
+
+impl iced::advanced::subscription::Recipe for WindowMoves {
+    type Output = Message;
+
+    fn hash(&self, state: &mut iced::advanced::subscription::Hasher) {
+        use std::hash::Hash;
+
+        std::any::TypeId::of::<Self>().hash(state);
+        self.0.hash(state);
+    }
+
+    fn stream(
+        self: Box<Self>,
+        input: iced::advanced::subscription::EventStream,
+    ) -> iced::futures::stream::BoxStream<'static, Self::Output> {
+        use iced::advanced::subscription::Event;
+        use iced::futures::{StreamExt, future::ready};
+
+        let main = self.0;
+        let moves = input.filter_map(move |event| {
+            ready(match event {
+                Event::Interaction {
+                    window,
+                    event: iced::Event::Window(window::Event::Moved(position)),
+                    ..
+                } if window == main => Some(position),
+                _ => None,
+            })
+        });
+        settled(moves)
+            .map(move |position| Message::WindowMoved {
+                window: main,
+                position,
+            })
+            .boxed()
+    }
+}
+
+/// The last of each run of `moves`.
+fn settled<T>(
+    moves: impl iced::futures::Stream<Item = T> + Unpin,
+) -> impl iced::futures::Stream<Item = T> {
+    use iced::futures::StreamExt;
+
+    iced::futures::stream::unfold(moves, |mut moves| async move {
+        let mut last = moves.next().await?;
+        while let Ok(Some(next)) = tokio::time::timeout(MOVE_SETTLES, moves.next()).await {
+            last = next;
+        }
+        Some((last, moves))
+    })
+}
+
 impl WindowGeometry {
+    /// The window as it opens with `frame`.
+    pub(super) fn opening(frame: WindowFrame) -> Self {
+        let asked = WindowFill {
+            maximized: frame.maximized,
+            fullscreen: frame.fullscreen,
+        };
+        let estimate = Self::default();
+        let free_size = frame.size();
+        Self {
+            width: free_size.map_or(estimate.width, |size| size.width),
+            height: free_size.map_or(estimate.height, |size| size.height),
+            fill: asked,
+            asked,
+            free_size,
+            position: frame.position(),
+            ..estimate
+        }
+    }
+
+    /// The person fills the screen with it themselves: whatever it reports
+    /// from now on isn't how it opened.
+    pub(super) fn filled_by_hand(&mut self) {
+        self.opening = Some(Instant::now());
+        self.unasked = WindowFill::default();
+    }
+
+    /// What the window is to open with next time.
+    pub(super) fn frame(&self) -> WindowFrame {
+        // AppKit's zoom is only a size and a place, which are kept as such,
+        // and a window goes full screen there once it is shown, not before.
+        let fill = if cfg!(target_os = "macos") {
+            WindowFill::default()
+        } else {
+            self.fill
+        };
+        WindowFrame {
+            width: self.free_size.map(|size| size.width),
+            height: self.free_size.map(|size| size.height),
+            maximized: fill.maximized && !self.unasked.maximized,
+            fullscreen: fill.fullscreen && !self.unasked.fullscreen,
+            x: self.position.map(|position| position.x),
+            y: self.position.map(|position| position.y),
+        }
+    }
+
+    /// The window as it is now, for the process that takes its place.
+    pub(super) fn now(&self, focused: bool) -> WindowNow {
+        // Until it reports, it is only known what it was asked to open with.
+        let fill = self.opening.map(|_| self.fill).unwrap_or_default();
+        WindowNow {
+            width: self.size_there.map(|size| size.width),
+            height: self.size_there.map(|size| size.height),
+            maximized: fill.maximized,
+            fullscreen: fill.fullscreen,
+            tiled: self.tiled,
+            focused,
+        }
+    }
+
     pub(super) fn size(&self) -> iced::Size {
         iced::Size::new(self.width, self.height)
     }
@@ -180,18 +353,108 @@ impl WindowGeometry {
         true
     }
 
-    pub(super) fn observe_edge_state(&mut self, filled: bool, right_edge_tiled: bool) {
+    /// A Wayland window state, which arrives before the size that goes with it.
+    pub(super) fn observe_edge_state(
+        &mut self,
+        fill: WindowFill,
+        tiled: bool,
+        right_edge_tiled: bool,
+    ) {
         self.state_observed = true;
-        self.filled = filled;
+        self.tiled = tiled;
+        self.observe_fill(fill);
         self.right_edge_tiled = right_edge_tiled;
     }
 
-    pub(super) fn observe_resize(&mut self, size: iced::Size) {
-        if size.height.is_finite() && size.height > 0.0 {
+    /// The backend's answer to `query_window_filled`, asked while the window
+    /// had the size `asked_at`. One that a later size or a Wayland state has
+    /// overtaken says nothing any more.
+    pub(super) fn observe_queried_fill(&mut self, fill: WindowFill, asked_at: Option<iced::Size>) {
+        if self.state_observed || self.size_there != asked_at {
+            return;
+        }
+        self.fill_answered = true;
+        self.observe_fill(fill);
+        self.keep_free_size();
+    }
+
+    fn observe_fill(&mut self, fill: WindowFill) {
+        let now = Instant::now();
+        if now < *self.opening.get_or_insert(now + OPENS_WITHIN) {
+            self.unasked = WindowFill {
+                maximized: fill.maximized && !self.asked.maximized,
+                fullscreen: fill.fullscreen && !self.asked.fullscreen,
+            };
+        } else if !fill.any() {
+            self.unasked = WindowFill::default();
+        }
+        self.fill = fill;
+    }
+
+    /// Whether its size and place are its screen's rather than its own.
+    fn is_filled(&self) -> bool {
+        if cfg!(target_os = "macos") {
+            self.fill.fullscreen
+        } else {
+            self.fill.any() || self.tiled
+        }
+    }
+
+    fn keep_free_size(&mut self) {
+        if !self.is_filled() {
+            if let Some(size) = self.size_there {
+                self.free_size = Some(size);
+            }
+            if !self.position_filled
+                && let Some(position) = self.position_there
+            {
+                self.position = Some(position);
+            }
+        } else if let (Some(position), Some(size)) = (self.position_there, self.size_there) {
+            self.position_filled = true;
+            if self
+                .position
+                .is_none_or(|saved| !iced::Rectangle::new(position, size).contains(saved))
+            {
+                self.position = Some(position);
+            }
+        }
+    }
+
+    pub(super) fn observe_position(&mut self, position: iced::Point, ui_scale: f32) {
+        let position = iced::Point::new(
+            (position.x * ui_scale).round(),
+            (position.y * ui_scale).round(),
+        );
+        if !position.x.is_finite() || !position.y.is_finite() {
+            return;
+        }
+        self.position_there = Some(position);
+        self.position_filled = false;
+        if self.state_observed || self.fill_answered {
+            self.keep_free_size();
+        }
+    }
+
+    pub(super) fn observe_resize(&mut self, size: iced::Size, ui_scale: f32) {
+        let known = |length: f32| length.is_finite() && length > 0.0;
+        if known(size.height) {
             self.height = size.height;
         }
-        if size.width.is_finite() && size.width > 0.0 {
+        if known(size.width) {
             self.width = size.width;
+        }
+        if known(size.width) && known(size.height) {
+            // The interface's scale leaves fractions of what was a whole size.
+            self.size_there = Some(iced::Size::new(
+                (size.width * ui_scale).round(),
+                (size.height * ui_scale).round(),
+            ));
+        }
+        if self.state_observed {
+            self.keep_free_size();
+        } else {
+            self.fill_answered = false;
         }
     }
 
@@ -202,7 +465,7 @@ impl WindowGeometry {
     }
 
     pub(super) fn edge_inset(&self, ui_scale: f32) -> f32 {
-        if cfg!(target_os = "macos") || self.filled || self.right_edge_tiled {
+        if cfg!(target_os = "macos") || self.fill.any() || self.right_edge_tiled {
             0.0
         } else {
             design::WINDOW_RESIZE_BORDER / ui_scale
@@ -224,6 +487,17 @@ impl WindowGeometry {
 }
 
 impl Cagents {
+    /// Where the main window comes to rest, where the system says: a Wayland
+    /// compositor doesn't.
+    pub(super) fn window_moves_subscription(&self) -> iced::Subscription<Message> {
+        match self.core.main_window_id() {
+            Some(main) if !self.window_geometry.state_observed => {
+                iced::advanced::subscription::from_recipe(WindowMoves(main))
+            }
+            _ => iced::Subscription::none(),
+        }
+    }
+
     /// How a notice names a pane: quoted, by the title its tab shows, so a
     /// terminal reads as its numbered tab rather than a name several tabs
     /// share. The notice log is shared by every pane, so "this conversation"
@@ -685,7 +959,8 @@ impl Cagents {
     /// Whether what the window draws covers pane `card`'s content: an
     /// inspector over the pane, or a dialog, the workspace switcher, the
     /// palette, a rename or a chrome popup drawn in the window rather than
-    /// as a surface above it.
+    /// as a surface above it, or an inspector's menu, which reaches past its
+    /// own pane.
     /// A browser page's native surface would draw over any of them, so it
     /// is hidden while one is open.
     #[cfg(target_os = "linux")]
@@ -699,6 +974,7 @@ impl Cagents {
             || overlay_in_window
             || popup_in_window
             || self.quick_chat.is_shown()
+            || self.pane_inspectors.menu().is_some()
             || self.pane_inspector_layout(card) == Some(InspectorLayout::Overlay)
     }
 
@@ -810,6 +1086,7 @@ impl Cagents {
     pub(super) fn request_window_close(&mut self, window: window::Id) -> Task<Message> {
         let _ = crate::operation_recovery::note_close_blocked_shared(&self.operation_recovery);
         self.dialogs.close_save_error = None;
+        self.dialogs.awaited_close = None;
         if self.window_close_transient_blocker().is_some()
             || self.unsent_changes_at_close().is_some()
         {
@@ -817,6 +1094,11 @@ impl Cagents {
                 self.dialogs.automation_close_generation.wrapping_add(1);
             self.dialogs.update_losing_changes = None;
             self.dialogs.transient_work_close = Some(window);
+            self.dialogs.awaited_close = Some(overlay_stack::AwaitedClose {
+                asked: Instant::now(),
+                chats: HashSet::new(),
+                other: false,
+            });
             return dialog_ui::Question::CloseWithUnsavedWork.focus(
                 widget::Id::new(TRANSIENT_CLOSE_CANCEL),
                 widget::Id::new(TRANSIENT_CLOSE_DISCARD),
@@ -825,6 +1107,59 @@ impl Cagents {
         self.dialogs.transient_work_close = None;
         let dirty = self.dirty_window_editors().collect();
         self.begin_dirty_close(DirtyCloseIntent::Application(window), dirty)
+    }
+
+    /// Closes the window once the chats its open question waited for have
+    /// settled: the person asked for the close and hasn't taken it back. If
+    /// one of them failed, or anything else did meanwhile, the question goes
+    /// and the window stays, with the failure in sight.
+    pub(super) fn finish_awaited_window_close(&mut self) -> Option<Task<Message>> {
+        let window = self.dialogs.transient_work_close?;
+        let mut awaited = self.dialogs.awaited_close.take()?;
+        awaited.chats.extend(self.chat_ui.close_holds());
+        awaited.other |= self.unsaved_close_blocker().is_some()
+            || self.unsent_changes_at_close().is_some()
+            || self.pane_close_blocker(&awaited.chats).is_some();
+        if awaited.other
+            || awaited.chats.is_empty()
+            || self.window_close_transient_blocker().is_some()
+            || self.core.main_window_id() != Some(window)
+        {
+            self.dialogs.awaited_close = Some(awaited);
+            return None;
+        }
+        self.dialogs.transient_work_close = None;
+        Some(if self.awaited_close_failed(&awaited) {
+            self.focus_after_closing(ModalLayer::TransientWorkClose)
+        } else {
+            self.request_window_close(window)
+        })
+    }
+
+    /// Whether a chat the close waited for has settled badly, or anything has
+    /// failed since the close was asked for.
+    fn awaited_close_failed(&self, awaited: &overlay_stack::AwaitedClose) -> bool {
+        let holding: HashSet<CardId> = self.chat_ui.close_holds().collect();
+        awaited
+            .chats
+            .difference(&holding)
+            .any(|card| self.chat_settled_badly(*card))
+            || self
+                .status
+                .as_ref()
+                .is_some_and(|notice| notice.severity == NoticeSeverity::Error)
+            || self.notices.recent().any(|entry| {
+                entry.notice.severity == NoticeSeverity::Error && entry.raised_at >= awaited.asked
+            })
+    }
+
+    /// Whether the window goes, with nothing more to answer, once the chats
+    /// its open question waits for have settled well.
+    pub(super) fn closes_once_chats_settle(&self) -> bool {
+        self.dialogs.awaited_close.as_ref().is_some_and(|awaited| {
+            !awaited.other && !awaited.chats.is_empty() && !self.awaited_close_failed(awaited)
+        }) && self.session.is_some()
+            && self.dirty_window_editors().next().is_none()
     }
 
     /// Asks whether `update`, which closes this window, may lose changes the
@@ -838,6 +1173,7 @@ impl Cagents {
             self.dialogs.automation_close_generation.wrapping_add(1);
         self.dialogs.transient_work_close = Some(self.core.main_window_id()?);
         self.dialogs.close_save_error = None;
+        self.dialogs.awaited_close = None;
         self.dialogs.update_losing_changes = Some(update);
         Some(dialog_ui::Question::CloseWithUnsavedWork.focus(
             widget::Id::new(TRANSIENT_CLOSE_CANCEL),
@@ -866,6 +1202,9 @@ impl Cagents {
         {
             return Task::none();
         }
+        // A retry supersedes the previous failure so an identical second
+        // failure changes the status bar's live region and is announced again.
+        self.resolve_notice(NoticeKey::WindowCloseSave);
         if self.session.is_none() {
             self.snapshot_workspace_scope();
             let workspace = self.persistent_workspace();
@@ -1050,6 +1389,7 @@ impl Cagents {
         device_placement: Option<device_ui::SwitchPlacement>,
     ) -> Task<Message> {
         self.window_exit.window_close_save = None;
+        self.succession.closes();
         self.resolve_notice(NoticeKey::WindowCloseSave);
         if let Err(error) = crate::performance::chat_stage::flush() {
             tracing::warn!(target: "cagents::chat_stage", error_code = ?error.raw_os_error(),
@@ -1223,28 +1563,45 @@ impl Cagents {
         }
     }
 
-    /// What the person wrote that only this window's memory has, which would
-    /// go with it however it goes: closed, or restarted by an update. What it
-    /// saves ([`Self::unsent_text`]) holds no update up, which opens the
-    /// window again.
-    pub(super) fn draft_blocker(&self) -> Option<&'static str> {
+    /// What the person wrote outside the panes that is on its way to be saved
+    /// or sent. What isn't is saved with the window ([`Self::unsent_text`]),
+    /// so it holds no update up, which opens the window again.
+    pub(super) fn sending_blocker(&self) -> Option<&'static str> {
+        self.automation_ui
+            .save_blocker()
+            .or_else(|| self.commands.pane.save_blocker())
+            .or_else(|| self.candidates_ui.close_blocker())
+    }
+
+    /// What was written outside the panes that a window which won't open
+    /// again would take with it.
+    fn draft_blocker(&self) -> Option<&'static str> {
         self.automation_ui
             .draft_close_blocker()
             .or_else(|| self.commands.pane.draft_close_blocker())
             .or_else(|| self.candidates_ui.close_blocker())
+            .or_else(|| self.feedback_close_blocker())
     }
 
     pub(super) fn window_close_transient_blocker(&self) -> Option<&'static str> {
+        self.unsaved_close_blocker()
+            .or_else(|| {
+                self.chat_ui
+                    .holds_window_close()
+                    .then_some("Wait for the chat to finish starting or changing views.")
+            })
+            .or_else(|| self.pane_close_blocker(&HashSet::new()))
+    }
+
+    /// What outside the panes a close would lose or cut short.
+    fn unsaved_close_blocker(&self) -> Option<&'static str> {
         if self.operation_recovery_pending() {
             return Some(
                 "A file change didn't finish. Wait for it, or choose Retry file recovery.",
             );
         }
 
-        if let Some(blocker) = self
-            .draft_blocker()
-            .or_else(|| self.feedback_close_blocker())
-        {
+        if let Some(blocker) = self.draft_blocker() {
             return Some(blocker);
         }
         if self.device_ui.dirty() {
@@ -1255,12 +1612,19 @@ impl Cagents {
         if self.device_ui.busy() {
             return Some("Wait for the device operation to finish.");
         }
-        if self.chat_ui.transition_pending() {
-            return Some("Wait for the chat to finish starting or changing views.");
-        }
+        None
+    }
+
+    /// What in a pane a close would lose or cut short, but for a message on
+    /// its way from one of the `awaited` chats, which settles by itself.
+    fn pane_close_blocker(&self, awaited: &HashSet<CardId>) -> Option<&'static str> {
         self.cards
-            .values()
-            .find_map(CardRuntime::restart_blocker)
+            .iter()
+            .filter(|(card, runtime)| {
+                !(awaited.contains(*card)
+                    && matches!(runtime, CardRuntime::Chat(chat) if chat.message_on_its_way()))
+            })
+            .find_map(|(_, runtime)| runtime.restart_blocker())
             .or_else(|| self.parked_chat_restart_blocker())
     }
 
@@ -1278,21 +1642,69 @@ impl Cagents {
                 DirtyCloseIntent::SelectedChannels => self.resume_sidebar_group_delete(),
             };
         };
-        // Keep a stable workspace fallback even when another modal is
-        // currently underneath. That modal may finish its own close animation
-        // while dirty-close is topmost; Cancel re-checks the live modal tree
-        // and uses this only when none remains.
-        let restore_card = self.workspace.focused();
-        let focused = DirtyCloseControl::Cancel;
-        self.dialogs.dirty_repository_close = Some(DirtyRepositoryClose {
+        self.ask_dirty_close(DirtyRepositoryClose {
             card,
             remaining: cards,
             intent,
-            focused,
-            restore_card,
+        })
+    }
+
+    /// Asks about `close.card`, with the keyboard on Cancel unless a dialog
+    /// drawn above the question has it.
+    fn ask_dirty_close(&mut self, close: DirtyRepositoryClose) -> Task<Message> {
+        let cancel = dirty_close_control_id(close.card, DirtyCloseControl::Cancel);
+        self.dialogs.dirty_repository_close = Some(close);
+        if self.modal_covers(ModalLayer::DirtyRepositoryClose) {
+            return Task::none();
+        }
+        iced::widget::operation::focus(cancel).map(cosmic::Action::App)
+    }
+
+    /// Whether the question about an editor's unsaved changes can be drawn:
+    /// it is about a file, so it goes when the file's pane does.
+    pub(super) fn dirty_close_dialog_visible(&self) -> bool {
+        self.dialogs
+            .dirty_repository_close
+            .as_ref()
+            .is_some_and(|close| {
+                matches!(
+                    self.cards.get(&close.card),
+                    Some(CardRuntime::Repository(_))
+                )
+            })
+    }
+
+    /// Goes on from a question whose pane has gone, as when another window
+    /// closed it once its file was saved elsewhere, so no modal state
+    /// outlives the dialog it belonged to: to the next editor with unsaved
+    /// changes, or with none left to an end, as Cancel ends it. The person
+    /// never answered, so nothing is saved or discarded, and what the
+    /// question held back does not go ahead.
+    pub(super) fn settle_dirty_close(&mut self) -> Option<Task<Message>> {
+        if self.dirty_close_dialog_visible() {
+            return None;
+        }
+        let mut close = self.dialogs.dirty_repository_close.take()?;
+        let next = close.next_unresolved(|card| {
+            self.cards
+                .get(&card)
+                .is_some_and(CardRuntime::blocks_navigation)
         });
-        iced::widget::operation::focus(dirty_close_control_id(card, focused))
-            .map(cosmic::Action::App)
+        Some(match next {
+            Some(_) => self.ask_dirty_close(close),
+            None => self.end_dirty_close(close.intent),
+        })
+    }
+
+    /// Lets go of what the question held back, and of the keyboard.
+    fn end_dirty_close(&mut self, intent: DirtyCloseIntent) -> Task<Message> {
+        match intent {
+            DirtyCloseIntent::PaneGroup => self.chrome_ui.closing_group.clear(),
+            DirtyCloseIntent::Channel(channel) => self.cancel_channel_deletion(channel),
+            DirtyCloseIntent::SelectedChannels => self.sidebar_selection_ui.resolving = None,
+            DirtyCloseIntent::Card(_) | DirtyCloseIntent::Application(_) => {}
+        }
+        self.focus_after_closing(ModalLayer::DirtyRepositoryClose)
     }
 
     pub(super) fn commit_requested_close(&mut self, id: CardId) -> Task<Message> {
@@ -1407,23 +1819,15 @@ impl Cagents {
             .get(&close.card)
             .is_some_and(CardRuntime::blocks_navigation)
         {
-            let card = close.card;
-            let focused = DirtyCloseControl::Cancel;
-            close.focused = focused;
-            self.dialogs.dirty_repository_close = Some(close);
-            return iced::widget::operation::focus(dirty_close_control_id(card, focused))
-                .map(cosmic::Action::App);
+            return self.ask_dirty_close(close);
         }
-        if let Some(card) = close.next_unresolved(|card| {
+        let next = close.next_unresolved(|card| {
             self.cards
                 .get(&card)
                 .is_some_and(CardRuntime::blocks_navigation)
-        }) {
-            let focused = DirtyCloseControl::Cancel;
-            close.focused = focused;
-            self.dialogs.dirty_repository_close = Some(close);
-            return iced::widget::operation::focus(dirty_close_control_id(card, focused))
-                .map(cosmic::Action::App);
+        });
+        if next.is_some() {
+            return self.ask_dirty_close(close);
         }
         match close.intent {
             DirtyCloseIntent::PaneGroup => self.close_pane_group(),
@@ -1452,32 +1856,78 @@ impl Cagents {
         let Some(close) = self.dialogs.dirty_repository_close.take() else {
             return Task::none();
         };
-        match close.intent {
-            DirtyCloseIntent::PaneGroup => self.chrome_ui.closing_group.clear(),
-            DirtyCloseIntent::Channel(channel) => self.cancel_channel_deletion(channel),
-            DirtyCloseIntent::SelectedChannels => self.sidebar_selection_ui.resolving = None,
-            DirtyCloseIntent::Card(_) | DirtyCloseIntent::Application(_) => {}
-        }
-        let restore_focus = self.nested_modal_focus_target().unwrap_or_else(|| {
-            resolve_restore_card(close.restore_card, self.workspace.focused(), |card| {
-                self.workspace.order().any(|candidate| candidate == card)
-            })
-            .map(|card| self.card_keyboard_focus(card))
-            .unwrap_or_else(|| widget::Id::new(TOOLBAR_FOCUS_ID))
-        });
-        iced::widget::operation::focus(restore_focus).map(cosmic::Action::App)
+        self.end_dirty_close(close.intent)
     }
 
     pub(super) fn pull_request_submission_allowed(&self) -> bool {
         self.dialogs.pull_request.as_ref().is_some_and(|dialog| {
-            dialog.can_submit()
-                && self
-                    .repository_load
-                    .github_availability
-                    .get(&dialog.project_id)
-                    .and_then(GitHubAvailability::repository_key)
-                    == Some(&dialog.repository)
+            dialog.can_submit() && self.pull_request_refusal(dialog).is_none()
         })
+    }
+
+    /// Why nothing can be created from `dialog` now, however complete it is:
+    /// its project may no longer be the repository it was opened for, or gh
+    /// can't ask GitHub.
+    pub(super) fn pull_request_refusal(&self, dialog: &PullRequestDialog) -> Option<String> {
+        let project = dialog.project_id;
+        let availability = self.repository_load.github_availability.get(&project);
+        let repository = match availability {
+            // A read that failed says nothing against the repository known
+            // before it. The request names that one, and gh answers for
+            // whether it can be created there.
+            Some(GitHubAvailability::Failed { .. } | GitHubAvailability::RateLimited { .. }) => {
+                self.repository_load.read_repository(project)
+            }
+            Some(availability) => availability.repository_key(),
+            None => None,
+        };
+        if repository == Some(&dialog.repository) {
+            return None;
+        }
+        Some(match availability {
+            Some(GitHubAvailability::Ready { repository_key, .. }) => format!(
+                "This project is now {} on GitHub. Cancel, then open Create pull request again. What you wrote is kept.",
+                repository_key.gh_selector()
+            ),
+            Some(availability) => availability.label().to_owned(),
+            None if self.sidebar_model.project(project).is_none() => {
+                device_github::PROJECT_CLOSED.to_owned()
+            }
+            None => self.github_missing(project),
+        })
+    }
+
+    /// The project whose GitHub the open pull request dialog needs read again
+    /// before it can create anything.
+    pub(super) fn pull_request_unread_project(&self) -> Option<&SidebarProject> {
+        let dialog = self.dialogs.pull_request.as_ref()?;
+        self.pull_request_refusal(dialog)?;
+        if let Some(GitHubAvailability::Ready { .. } | GitHubAvailability::Loading { .. }) = self
+            .repository_load
+            .github_availability
+            .get(&dialog.project_id)
+        {
+            return None;
+        }
+        self.sidebar_model.project(dialog.project_id)
+    }
+
+    /// Reads that project again, unless it is being read already.
+    pub(super) fn read_pull_request_project(&mut self) -> Task<Message> {
+        let Some(id) = self.pull_request_unread_project().map(|project| project.id) else {
+            return Task::none();
+        };
+        let Some(project) = self
+            .sidebar_model
+            .projects
+            .iter_mut()
+            .find(|project| project.id == id && !project.reloading)
+        else {
+            return Task::none();
+        };
+        project.reloading = true;
+        let repository = project.repository.clone();
+        self.repository_load_task(repository, Some(id), false)
     }
 
     pub(super) fn restore_pull_request_dialog(
@@ -1505,26 +1955,6 @@ impl Cagents {
         close_chrome.chain(
             iced::widget::operation::focus(pull_request_dialog_focus_id()).map(cosmic::Action::App),
         )
-    }
-
-    pub(super) fn cycle_dirty_close_focus(&mut self, backwards: bool) -> Task<Message> {
-        let Some(close) = self.dialogs.dirty_repository_close.as_mut() else {
-            return Task::none();
-        };
-        let saving = self
-            .cards
-            .get(&close.card)
-            .is_some_and(CardRuntime::is_saving);
-        if saving {
-            return Task::none();
-        }
-        let discardable = self
-            .cards
-            .get(&close.card)
-            .is_some_and(CardRuntime::can_abandon_unsaved_changes);
-        close.focused = next_dirty_close_control(close.focused, backwards, saving, discardable);
-        iced::widget::operation::focus(dirty_close_control_id(close.card, close.focused))
-            .map(cosmic::Action::App)
     }
 }
 
@@ -1577,10 +2007,10 @@ mod exit_state_tests {
         assert_eq!(geom.scale_factor, 2.0);
         assert!(geom.scale_factor_observed);
 
-        geom.observe_resize(cosmic::iced::Size::new(-10.0, 1200.0));
+        geom.observe_resize(cosmic::iced::Size::new(-10.0, 1200.0), 1.0);
         assert_eq!(geom.width, 1_600.0);
         assert_eq!(geom.height, 1200.0);
-        geom.observe_resize(cosmic::iced::Size::new(2000.0, f32::INFINITY));
+        geom.observe_resize(cosmic::iced::Size::new(2000.0, f32::INFINITY), 1.0);
         assert_eq!(geom.width, 2000.0);
         assert_eq!(geom.height, 1200.0);
 
@@ -1588,9 +2018,9 @@ mod exit_state_tests {
         assert!((geom.width - 1600.0).abs() < 0.01);
         assert!((geom.height - 960.0).abs() < 0.01);
 
-        geom.observe_edge_state(false, true);
+        geom.observe_edge_state(super::WindowFill::default(), true, true);
         assert!(geom.state_observed);
-        assert!(!geom.filled);
+        assert!(!geom.fill.any());
         assert!(geom.right_edge_tiled);
         assert_eq!(geom.edge_inset(1.0), 0.0);
         assert_eq!(geom.content_width(1.0), geom.width);
@@ -1653,5 +2083,22 @@ mod strip_attempt_tests {
             assert_eq!(notice.message, expected);
             assert_eq!(notice.details, Some(error.to_string()));
         }
+    }
+}
+
+#[cfg(test)]
+mod window_move_tests {
+    use super::*;
+    use iced::futures::{StreamExt, stream};
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_drag_is_reported_once_it_comes_to_rest() {
+        // Two drags of a move each frame, a second apart.
+        let moves = stream::iter(0..20).then(|step| async move {
+            let since_the_last = if step == 10 { 1_000 } else { 16 };
+            tokio::time::sleep(Duration::from_millis(since_the_last)).await;
+            step
+        });
+        assert_eq!(settled(moves.boxed()).collect::<Vec<_>>().await, [9, 19]);
     }
 }

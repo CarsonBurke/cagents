@@ -61,7 +61,7 @@ pub(crate) struct Passing {
     pub(crate) scope: u64,
     /// The rows to go to, the best first, which may be listed only a while
     /// after the control has gone. With none of them there, or none named, the
-    /// row that had the keyboard before the control takes it.
+    /// row of `scope` that had the keyboard before the control takes it.
     pub(crate) wanted: Vec<RowMark>,
 }
 
@@ -79,6 +79,43 @@ pub(crate) fn passing_control<'a, Message: 'a>(
         on_focused_key: None,
     }
     .into()
+}
+
+/// Names `control`, such as a checkbox in a row, for [`retain_row_focus`].
+pub(crate) fn marked_control<'a, Message: 'a>(
+    control: impl Into<Element<'a, Message>>,
+    mark: RowMark,
+) -> Element<'a, Message> {
+    super::Effect {
+        content: control.into(),
+        kind: super::Kind::Marked(mark),
+        tip: None,
+        on_focused_key: None,
+    }
+    .into()
+}
+
+/// Wraps the content of a row's button, so that the button is the row's stop
+/// in a [`keyboard_list`](super::keyboard_list) and is the control `mark`
+/// names. An operation visits the controls inside a button before the button,
+/// so marking the button itself would name the first of those.
+pub(crate) fn row_content<'a, Message: 'a>(
+    content: impl Into<Element<'a, Message>>,
+    mark: RowMark,
+) -> Element<'a, Message> {
+    super::Effect {
+        content: content.into(),
+        kind: super::Kind::RowContent(mark),
+        tip: None,
+        on_focused_key: None,
+    }
+    .into()
+}
+
+/// What a [`RowMark`] or a [`Passing`] control keeps of a value to know it by.
+pub(crate) fn mark_hash(value: impl std::hash::Hash) -> u64 {
+    use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
+    BuildHasherDefault::<DefaultHasher>::default().hash_one(value)
 }
 
 /// Wraps the scrollable around rows that report a [`RowMark`], and any
@@ -575,7 +612,10 @@ fn from_passing(
         .filter(item)
         .find(|mark| now.contains(mark))
         .copied()
-        .or_else(|| last.and_then(|(held, before)| successor(before, *held, now)))
+        .or_else(|| {
+            last.filter(|(held, _)| held.scope == scope)
+                .and_then(|(held, before)| successor(before, *held, now))
+        })
         .or_else(|| own().find(item).or_else(|| own().next()).copied())
 }
 
@@ -717,6 +757,10 @@ impl<Message> RetainRowFocus<'_, Message> {
         };
         self.walk(tree, layout, renderer, Some(target));
         let state = tree.state.downcast_mut::<State>();
+        // Returned to the control it was on, it is where the reader left it.
+        if row.is_none() || state.held.map(|held| held.at) != row {
+            super::KEYBOARD_HANDED_ON.set(row.is_some());
+        }
         state.rows = rows;
         state.held = row.map(|at| Held {
             at,

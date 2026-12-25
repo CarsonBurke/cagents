@@ -2321,7 +2321,7 @@ fn timed_park_requires_the_holder_capability_and_survives_a_lost_reply() {
     let mut holder = spawn(spec, source.clone()).unwrap();
     let server = holder.identity.record.root.clone();
     let identity = super::super::tests::server_identity();
-    let provider_version = super::super::verified_codex_version(&identity.user_agent)
+    let provider_version = super::super::codex_version(&identity.user_agent)
         .unwrap()
         .to_owned();
     holder
@@ -2699,4 +2699,11 @@ fn send_and_receive_handle_would_block_and_report_clean_timeout() {
     )
     .unwrap_err();
     assert_ne!(closed_write_err, "Native holder write timed out");
+}
+
+/// An earlier version takes only holders with a number it knows, and holders
+/// outlive the version that started them.
+#[test]
+fn the_protocol_number_is_the_one_every_version_takes() {
+    assert_eq!(PROTOCOL, 3);
 }

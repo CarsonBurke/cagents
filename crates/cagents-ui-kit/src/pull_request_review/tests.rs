@@ -1029,17 +1029,17 @@ fn a_file_kept_open_says_what_it_waits_for() {
     let _ = state.apply_action(card, Action::SelectFile(path("a.rs")), &mut runtime);
     assert_eq!(state.notice.as_deref(), Some(EDITS_SAVING));
     drop(runtime.update(saved));
-    drop(state.changes_read(&runtime));
+    drop(state.changes_read(card, &runtime));
     assert_eq!(state.notice.as_deref(), Some(SAVE_UNCONFIRMED));
 
-    drop(state.changes_read(&RepositoryRuntime::dirty_fixture(card)));
+    drop(state.changes_read(card, &RepositoryRuntime::dirty_fixture(card)));
     assert_eq!(state.notice.as_deref(), Some(UNSAVED_EDITS));
     let (saved, _) = RepositoryRuntime::open_fixture(card, "notes.txt", "saved\n");
-    drop(state.changes_read(&saved));
+    drop(state.changes_read(card, &saved));
     assert_eq!(state.notice, None);
 
     state.notice = Some("Comment posted to GitHub.".into());
-    drop(state.changes_read(&saved));
+    drop(state.changes_read(card, &saved));
     assert!(state.notice.is_some(), "it is about something else");
 }
 
@@ -1745,7 +1745,7 @@ fn request_only_rows_count_toward_the_matching_caption() {
     assert!(
         texts
             .iter()
-            .any(|text| text.contains("#3 · writer-3 · Review re-requested")),
+            .any(|text| text.contains("#3 · writer-3 · Draft · Review re-requested")),
         "{texts:?}"
     );
     let rows = state.request_only_rows();
@@ -2036,6 +2036,25 @@ fn browser_append_renews_only_rows_the_page_returned() {
 }
 
 #[test]
+fn browser_checks_lapse_by_their_own_read() {
+    let mut dated = pull_request(1);
+    dated.status_check_rollup = Some(
+        serde_json::from_value(serde_json::json!([
+            {"__typename": "StatusContext", "context": "ci", "state": "SUCCESS"},
+        ]))
+        .unwrap(),
+    );
+    let open = WorktreePullRequestState::Open;
+    let lapses = |checks_read_at| {
+        let mut row = dated.clone();
+        row.checks_read_at = checks_read_at;
+        ListedPullRequest::new(row, 60_000, None).lapses_at(60_000)
+    };
+    assert_eq!(lapses(None), Some(open.holds_until(Some(60_000))));
+    assert_eq!(lapses(Some(1_000)), Some(open.holds_until(Some(1_000))));
+}
+
+#[test]
 fn browser_search_prefers_its_newer_duplicate_with_its_own_evidence() {
     let (mut state, _) = state();
     drop(state.set_source(Some(ReviewSource {
@@ -2143,9 +2162,12 @@ fn browser_rows_keep_the_destination_when_their_indicators_expire() {
         let holds = Holds::at(now, Some(read_at));
         let mut row = browser_row(
             &pr,
-            holds,
-            holds,
-            holds,
+            RowHolds {
+                state: holds,
+                evidence: holds,
+                checks: holds,
+                request: holds,
+            },
             Some("Needs your review"),
             false,
             false,
@@ -2297,6 +2319,115 @@ fn browser_credential_scoped_observation_extends_state_without_extending_checks(
         later_read.at_unix_ms
     );
     assert_eq!(state.browser_matches()[0].read_at, browser_read.at_unix_ms);
+}
+
+#[test]
+fn review_load_publishes_observed_read_when_reader_is_known() {
+    use crate::work::Read;
+
+    let (mut state, _) = state();
+    drop(state.update(Action::Open(target(7))));
+
+    // Without a known local credential digest (e.g., remote device or
+    // credential switch), Action::Loaded does not publish an observation.
+    let mut remote = loaded(Vec::new(), Vec::new());
+    remote.pull_request = pull_request(7);
+    remote.reader = None;
+    state.load_asked_ms = 1_000;
+    finish_load(&mut state, remote);
+    assert!(state.take_observed_reads().is_empty());
+
+    // A local credential-scoped load publishes the fresh PR metadata (such as
+    // a new head or MERGED state) so the shell can propagate it across panes.
+    let expected = Read::new("me", 2_500);
+    drop(state.update(Action::Refresh));
+    state.load_asked_ms = expected.at_unix_ms;
+    let mut fresh = loaded(Vec::new(), Vec::new());
+    fresh.pull_request = pull_request(7);
+    fresh.pull_request.state = RemoteValue("MERGED".into());
+    fresh.pull_request.head_ref_oid = "d".repeat(40);
+    fresh.pull_request.updated_at = "2026-01-01T00:05:00Z".into();
+    fresh.reader = Some(expected.reader);
+    finish_load(&mut state, fresh);
+
+    let observed = state.take_observed_reads();
+    assert_eq!(observed.len(), 1);
+    let (pr, read) = &observed[0];
+    assert_eq!(pr.number, 7);
+    assert_eq!(pr.state.0, "MERGED");
+    assert_eq!(pr.head_ref_oid, "d".repeat(40));
+    assert_eq!(
+        *read,
+        Some(Read {
+            at_unix_ms: expected.at_unix_ms,
+            reader: expected.reader,
+            checks_at_unix_ms: 0,
+        })
+    );
+    assert!(state.take_observed_reads().is_empty());
+}
+
+#[test]
+fn show_pull_requests_updates_open_target_lifecycle_without_moving_head_or_unmerging() {
+    use crate::pull_request_observations::Observations;
+    use crate::work::Read;
+
+    let mut state = state().0.with_merging();
+    drop(state.update(Action::Open(target(7))));
+    let mine = Read::new("me", 1_000);
+    let other = Read::new("other", 5_000);
+    state.load_asked_ms = mine.at_unix_ms;
+    let mut initial = loaded(Vec::new(), Vec::new());
+    initial.pull_request = pull_request(7);
+    initial.reader = Some(mine.reader);
+    finish_load(&mut state, initial);
+    drop(state.take_observed_reads());
+    state.cache_dirty = false;
+    assert_eq!(state.target().unwrap().pull_request.state.0, "OPEN");
+    assert!(state.merge_control(false).is_some());
+
+    // Different credentials cannot update the open review target.
+    let mut other_pr = pull_request(7);
+    other_pr.state = RemoteValue("CLOSED".into());
+    other_pr.updated_at = "2026-01-01T00:10:00Z".into();
+    let mut other_seen = Observations::default();
+    assert!(other_seen.take_listed([(&other_pr, Some(other))]));
+    state.show_pull_requests(&Arc::new(other_seen));
+    assert_eq!(state.target().unwrap().pull_request.state.0, "OPEN");
+    assert!(state.merge_control(false).is_some());
+    assert!(!state.cache_dirty);
+
+    // Same credentials with newer lifecycle metadata update title, draft, and
+    // state, while keeping head_ref_oid anchored to the loaded diff.
+    let mut newer_pr = pull_request(7);
+    newer_pr.title = "Renamed elsewhere".into();
+    newer_pr.state = RemoteValue("MERGED".into());
+    newer_pr.is_draft = true;
+    newer_pr.head_ref_oid = "e".repeat(40);
+    newer_pr.updated_at = "2026-01-01T00:05:00Z".into();
+    let mut seen = Observations::default();
+    assert!(seen.take_listed([(&newer_pr, Some(Read::new("me", 3_000)))]));
+    state.show_pull_requests(&Arc::new(seen));
+    let shown = &state.target().unwrap().pull_request;
+    assert_eq!(shown.title, "Renamed elsewhere");
+    assert_eq!(shown.state.0, "MERGED");
+    assert!(shown.is_draft);
+    assert_eq!(
+        shown.head_ref_oid,
+        "a".repeat(40),
+        "head_ref_oid stays tied to the loaded diff until refreshed"
+    );
+    assert!(state.merge_control(false).is_none());
+    assert!(state.cache_dirty);
+
+    // A stale same-second OPEN observation must never un-merge a MERGED target.
+    let mut stale_open = pull_request(7);
+    stale_open.state = RemoteValue("OPEN".into());
+    stale_open.updated_at = "2026-01-01T00:05:00Z".into();
+    let mut stale_seen = Observations::default();
+    assert!(stale_seen.take_listed([(&stale_open, Some(Read::new("me", 9_000)))]));
+    state.show_pull_requests(&Arc::new(stale_seen));
+    assert_eq!(state.target().unwrap().pull_request.state.0, "MERGED");
 }
 
 /// A pull request opened by its number has the pane from the moment it is
@@ -2800,6 +2931,93 @@ fn a_viewed_mark_says_what_it_is_of_and_how_much_of_it_was_viewed() {
             ),
         ]
     );
+}
+
+/// Up and Down go from row to row, past the marks inside them, and Enter
+/// answers for the row reached.
+#[test]
+fn arrows_move_between_the_files_of_a_pull_request() {
+    use cosmic::iced::{
+        Event, Rectangle, Size,
+        advanced::{
+            Layout, Shell, clipboard, layout, mouse,
+            widget::{Tree, operation::Outcome},
+        },
+        futures::{FutureExt, StreamExt},
+        keyboard::{self, key::Named},
+        runtime,
+    };
+
+    let (mut state, _) = state();
+    let names = ["src/a.rs", "src/b.rs", "top.rs"];
+    open_with(
+        &mut state,
+        loaded(
+            names.map(|name| entry(name, ChangeKind::Modified)).into(),
+            Vec::new(),
+        ),
+    );
+    drop(state.update(Action::SelectFile(path("src/a.rs"))));
+    let focus = state.focus_file_row::<()>().expect("its row is listed");
+
+    let mut list = state.file_scrollable(false, 600.0, None);
+    let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+    let mut tree = Tree::new(list.as_widget());
+    let bounds = Rectangle::with_size(Size::new(320.0, 600.0));
+    let node = list.as_widget_mut().layout(
+        &mut tree,
+        &renderer,
+        &layout::Limits::new(Size::ZERO, bounds.size()),
+    );
+    let asked = runtime::task::into_stream(focus)
+        .and_then(|mut actions| actions.next().now_or_never().flatten());
+    let Some(runtime::Action::Widget(mut operation)) = asked else {
+        panic!("the row takes the keyboard at once");
+    };
+    loop {
+        list.as_widget_mut()
+            .operate(&mut tree, Layout::new(&node), &renderer, &mut *operation);
+        match operation.finish() {
+            Outcome::Chain(next) => operation = next,
+            _ => break,
+        }
+    }
+
+    let mut press = |named: Named| {
+        let key = keyboard::Key::Named(named);
+        let event = Event::Keyboard(keyboard::Event::KeyPressed {
+            key: key.clone(),
+            modified_key: key,
+            physical_key: keyboard::key::Physical::Unidentified(
+                keyboard::key::NativeCode::Unidentified,
+            ),
+            location: keyboard::Location::Standard,
+            modifiers: keyboard::Modifiers::empty(),
+            text: None,
+            repeat: false,
+        });
+        let mut published = Vec::new();
+        list.as_widget_mut().update(
+            &mut tree,
+            &event,
+            Layout::new(&node),
+            mouse::Cursor::Unavailable,
+            &renderer,
+            &mut clipboard::Null,
+            &mut Shell::new(&mut published),
+            &bounds,
+        );
+        published.into_iter().find_map(|action| match action {
+            Action::SelectFile(path) => Some(format!("open {}", path.display())),
+            Action::ToggleDirectory(path) => Some(format!("fold {}", path.display())),
+            _ => None,
+        })
+    };
+    assert_eq!(press(Named::Enter).as_deref(), Some("open src/a.rs"));
+    assert_eq!(press(Named::ArrowDown), None);
+    assert_eq!(press(Named::Enter).as_deref(), Some("open src/b.rs"));
+    assert_eq!(press(Named::Home), None);
+    assert_eq!(press(Named::Enter).as_deref(), Some("fold src"));
 }
 
 #[test]
@@ -3624,17 +3842,7 @@ fn refresh_cannot_move_a_held_row_press_to_another_pull_request() {
             .collect::<Vec<_>>();
         let rows = pull_requests
             .iter()
-            .map(|pull_request| {
-                browser_row(
-                    pull_request,
-                    Holds::default(),
-                    Holds::default(),
-                    Holds::default(),
-                    None,
-                    false,
-                    false,
-                )
-            })
+            .map(|pull_request| browser_row(pull_request, RowHolds::default(), None, false, false))
             .collect::<Vec<_>>();
         let mut ui = UserInterface::build(
             widget::column::with_children(rows).width(Length::Fixed(320.0)),
@@ -3718,6 +3926,11 @@ fn apply_repository_effects_routes_runtime_and_shell_effects() {
         Effect::PreviousChange,
         Effect::CloseFile,
         Effect::RevealFileDiscussion,
+        Effect::RevealLine {
+            side: crate::github::ReviewDiffSide::Right,
+            line: 7,
+        },
+        Effect::ReturnKeyboard(Some(widget::Id::unique())),
         Effect::OpenUrl(url.clone()),
         Effect::Checkout(checkout.clone()),
         Effect::OpenCheckout(dir.path().to_path_buf()),
@@ -3726,7 +3939,7 @@ fn apply_repository_effects_routes_runtime_and_shell_effects() {
 
     let applied = state.apply_repository_effects(crate::model::CardId::new(), &mut runtime);
     assert!(state.take_effects().is_empty());
-    assert_eq!(applied.repository_tasks.len(), 4);
+    assert_eq!(applied.repository_tasks.len(), 6);
     assert_eq!(applied.open_urls, vec![url]);
     assert_eq!(applied.checkout, Some(checkout));
     assert_eq!(applied.open_checkout, Some(dir.path().to_path_buf()));
@@ -3927,11 +4140,21 @@ fn going_on_from_a_half_written_comment_leads_back_to_it() {
         assert!(!leads_back(&state, &runtime));
         // The keyboard follows once there is a box to have it.
         assert!(state.discussion.focus_waits);
-        drop(state.changes_read(&runtime));
+        drop(state.changes_read(card, &runtime));
         assert!(state.discussion.focus_waits);
+        // Until then the keyboard isn't returned to a control that would
+        // keep it from the comment.
+        let returned =
+            |state: &mut State, runtime: &mut crate::repository_widget::RepositoryRuntime| {
+                state.effects.push(Effect::ReturnKeyboard(None));
+                let applied = state.apply_repository_effects(card, runtime);
+                applied.repository_tasks.len()
+            };
+        assert_eq!(returned(&mut state, &mut runtime), 0);
         read_changes(&mut runtime);
-        drop(state.changes_read(&runtime));
+        drop(state.changes_read(card, &runtime));
         assert!(!state.discussion.focus_waits);
+        assert_eq!(returned(&mut state, &mut runtime), 1);
     }
 
     // The pane can go from the file without the review knowing, as to one of
@@ -4661,4 +4884,161 @@ fn next_refresh_at_schedules_exact_cadence_cooldown_and_abandons_stuck_reads() {
         review.next_refresh_at(now, wall_now).is_none(),
         "in-flight file-page read does not schedule a redundant wake"
     );
+}
+
+#[test]
+fn escape_clears_pull_request_browser_search_when_non_empty_and_propagates_when_empty() {
+    use cosmic::iced::advanced::{
+        clipboard,
+        widget::{Operation, operation},
+    };
+    use cosmic::iced::runtime::{UserInterface, user_interface::Cache};
+    use cosmic::iced::{Event, Rectangle, Size, keyboard, mouse};
+
+    #[derive(Debug, Clone)]
+    enum Out {
+        Review(Action),
+        Outer,
+    }
+
+    #[derive(Default)]
+    struct SearchId(Option<widget::Id>);
+    impl Operation for SearchId {
+        fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
+            visit(self);
+        }
+        fn text_input(
+            &mut self,
+            id: Option<&widget::Id>,
+            _: Rectangle,
+            _: &mut dyn operation::TextInput,
+        ) {
+            if self.0.is_none() {
+                self.0 = id.cloned();
+            }
+        }
+    }
+
+    #[derive(Default)]
+    struct Focused(Option<widget::Id>);
+    impl Operation for Focused {
+        fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
+            visit(self);
+        }
+        fn focusable(
+            &mut self,
+            id: Option<&widget::Id>,
+            _: Rectangle,
+            state: &mut dyn operation::Focusable,
+        ) {
+            if state.is_focused() {
+                self.0 = id.cloned();
+            }
+        }
+    }
+
+    let escape = Event::Keyboard(keyboard::Event::KeyPressed {
+        key: keyboard::Key::Named(keyboard::key::Named::Escape),
+        modified_key: keyboard::Key::Named(keyboard::key::Named::Escape),
+        physical_key: keyboard::key::Physical::Unidentified(
+            keyboard::key::NativeCode::Unidentified,
+        ),
+        location: keyboard::Location::Standard,
+        modifiers: keyboard::Modifiers::empty(),
+        text: None,
+        repeat: false,
+    });
+
+    let (mut state, _) = state();
+    drop(state.set_source(Some(ReviewSource {
+        repository: target(1).repository,
+        worktree: "/repo".into(),
+    })));
+    drop(state.update(Action::ListLoaded {
+        generation: state.list_request.generation,
+        reader: None,
+        result: Ok(PullRequestPage {
+            pull_requests: vec![pull_request(1)],
+            next_cursor: None,
+        }),
+    }));
+    drop(state.update(Action::BrowserQuery("fix".into())));
+
+    fn wrap(state: &State, modal_open: bool) -> Element<'_, Out> {
+        crate::interaction::focused_unclaimed_key(
+            state.browser(modal_open).map(Out::Review),
+            |event| crate::ui_controls::is_escape(event).then_some(Out::Outer),
+        )
+    }
+    let size = Size::new(420.0, 600.0);
+    let mut renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+
+    let cache = {
+        let mut ui = UserInterface::build(wrap(&state, false), size, Cache::new(), &mut renderer);
+        let mut search = SearchId::default();
+        ui.operate(&renderer, &mut search);
+        let search_id = search.0.expect("pull request search input");
+        ui.operate(
+            &renderer,
+            &mut operation::focusable::focus::<()>(search_id.clone()),
+        );
+        let mut messages = Vec::new();
+        let _ = ui.update(
+            std::slice::from_ref(&escape),
+            mouse::Cursor::Unavailable,
+            &mut renderer,
+            &mut clipboard::Null,
+            &mut messages,
+        );
+        assert!(
+            matches!(
+                messages.as_slice(),
+                [Out::Review(Action::BrowserQuery(value))] if value.is_empty()
+            ),
+            "{messages:?}"
+        );
+        let mut focused = Focused::default();
+        ui.operate(&renderer, &mut focused);
+        assert_eq!(focused.0, Some(search_id));
+        ui.into_cache()
+    };
+
+    drop(state.update(Action::BrowserQuery(String::new())));
+    {
+        let mut ui = UserInterface::build(wrap(&state, false), size, cache, &mut renderer);
+        let mut messages = Vec::new();
+        let _ = ui.update(
+            std::slice::from_ref(&escape),
+            mouse::Cursor::Unavailable,
+            &mut renderer,
+            &mut clipboard::Null,
+            &mut messages,
+        );
+        assert!(
+            matches!(messages.as_slice(), [Out::Outer]),
+            "empty Escape should propagate: {messages:?}"
+        );
+    }
+
+    // While a modal is open, Escape must not clear the search field beneath it.
+    drop(state.update(Action::BrowserQuery("fix".into())));
+    {
+        let mut ui = UserInterface::build(wrap(&state, true), size, Cache::new(), &mut renderer);
+        let mut search = SearchId::default();
+        ui.operate(&renderer, &mut search);
+        let search_id = search.0.expect("pull request search input");
+        ui.operate(&renderer, &mut operation::focusable::focus::<()>(search_id));
+        let mut messages = Vec::new();
+        let _ = ui.update(
+            std::slice::from_ref(&escape),
+            mouse::Cursor::Unavailable,
+            &mut renderer,
+            &mut clipboard::Null,
+            &mut messages,
+        );
+        assert!(
+            matches!(messages.as_slice(), [Out::Outer]),
+            "modal_open Escape should propagate: {messages:?}"
+        );
+    }
 }

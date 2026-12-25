@@ -23,15 +23,22 @@ mod pty_reader_tests;
 mod scrollback_compression;
 mod search;
 mod transcript;
+mod typed;
+#[cfg(test)]
+mod typed_crash_tests;
 mod viewport;
 mod visual;
 
 #[cfg(any(test, feature = "test-support"))]
 pub use close_processes::fail_next_census_for_test;
+pub use close_processes::recover_orphaned_freezes_in_runtime;
 use close_processes::{FrozenFamily, ObservedFamily, RootIdentity, SessionStatus};
+pub use conversation_reports::sweep_stale_in as sweep_stale_report_sockets;
 pub use last_agent::LastAgentHint;
 use pty_reader::Reader;
+pub use pty_reader::stop_reading_output;
 use transcript::{TranscriptOptions, TranscriptWriter};
+pub use typed::{Claimed, InputClaim, InputNumber};
 pub use viewport::ViewportAnchor;
 use viewport::{ViewportAnchors, ViewportPosition};
 
@@ -62,6 +69,7 @@ use ghostty_vt::{
 };
 use holder::CommandBuilder;
 use portable_pty::{ExitStatus, PtySize};
+use uuid::Uuid;
 
 use crate::{
     model::{
@@ -76,9 +84,41 @@ use super::{
     KeyAction, KeyInput, KeyModifiers, KeypadKey, ModifierKey, MouseAction, MouseButton,
     MouseInput, PasteOrigin, ProgramClipboard, RenderSnapshot, TRANSCRIPT_TRUNCATED_MARKER,
     TerminalConfig, TerminalEvent, TerminalKey, TerminalSendError, TerminalSize, TerminalTheme,
-    TerminalWake, service_init::ServiceInit,
+    TerminalWake,
+    service_init::ServiceInit,
+    typing::{TypedInput, TypingReply},
 };
 use visual::VisualResources;
+
+pub const ADOPT_TERMINAL_BEFORE_COMMIT: &str = "adopt_terminal_before_commit";
+
+#[cfg(debug_assertions)]
+static TORTURE_FAULT_HOOK: OnceLock<fn(&str)> = OnceLock::new();
+
+#[cfg(debug_assertions)]
+pub fn set_torture_fault_hook(hook: fn(&str)) {
+    let _ = TORTURE_FAULT_HOOK.set(hook);
+}
+
+#[cfg(not(debug_assertions))]
+#[inline(always)]
+pub fn set_torture_fault_hook(_hook: fn(&str)) {}
+
+#[cfg(debug_assertions)]
+fn hit_torture_fault_with(hook: Option<fn(&str)>, cond: bool, instant: &str) {
+    if cond && let Some(hook) = hook {
+        hook(instant);
+    }
+}
+
+#[cfg(debug_assertions)]
+pub(super) fn hit_torture_fault_if(cond: bool, instant: &str) {
+    hit_torture_fault_with(TORTURE_FAULT_HOOK.get().copied(), cond, instant);
+}
+
+#[cfg(not(debug_assertions))]
+#[inline(always)]
+pub(super) fn hit_torture_fault_if(_cond: bool, _instant: &str) {}
 
 #[derive(Debug, thiserror::Error)]
 pub enum TerminalStartError {
@@ -233,6 +273,8 @@ enum Command {
     Paste(String, PasteOrigin),
     Key(KeyInput),
     Mouse(MouseInput),
+    /// A release whose press an earlier daemon wrote.
+    OwedRelease(input_queue::Release),
     ReadViewport {
         position: ViewportPosition,
         /// `None` reads as many rows as the terminal has.
@@ -530,10 +572,10 @@ impl Effects {
         }
     }
 
-    fn retain_title(&mut self) {
+    fn retain_replay_metadata(&mut self) {
         let old = std::mem::take(self);
         for effect in old.ordered {
-            if matches!(effect, Effect::Title(_)) {
+            if matches!(effect, Effect::Title(_) | Effect::WorkingDirectoryChanged) {
                 self.push(effect);
             }
         }
@@ -746,6 +788,7 @@ struct InputOrder {
     interrupt_key: Option<KeyInput>,
     interrupt_claim: Option<Arc<admission::Cleanup>>,
     interrupt_ticket: Option<admission::QueuedPress>,
+    interrupt_typed: Option<Arc<typed::Typed>>,
     next_sequence: u64,
     pending: VecDeque<Weak<u64>>,
 }
@@ -824,6 +867,8 @@ struct PublishedState {
     /// An adopted original has not proved its startup commit. Its raw prefix
     /// and parked reader remain on the original worker until explicit Close.
     startup_unresolved: AtomicBool,
+    /// The program ran before this worker, under another one.
+    adopted: AtomicBool,
     /// An installed update still holds the promotion ticket. Even checked
     /// Close cannot act on the original before the ticket is released.
     startup_parked: AtomicBool,
@@ -862,7 +907,10 @@ struct PublishedState {
     /// Final result ownership survives emulator teardown and daemon crashes.
     retained_holder: Mutex<Option<RetainedHolder>>,
     completed_without_status: OnceLock<TerminalExit>,
+    completed_exit: OnceLock<TerminalExit>,
+    writer_failed: AtomicBool,
     holder_identity: OnceLock<super::holder::Record>,
+    typed: OnceLock<Arc<typed::Ledger>>,
     launch_directory: OnceLock<(holder::LaunchDirectoryPin, PinnedProcess)>,
     original_holder_process: OnceLock<Arc<PinnedProcess>>,
     original_holder_role: OnceLock<crate::daemon::holder_registry::OriginalRole>,
@@ -935,15 +983,35 @@ impl PublishedState {
             .completion_observer
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        if matches!(event, Some(TerminalEvent::CompletedWithoutStatus)) {
-            self.completed_without_status.get_or_init(|| TerminalExit {
-                code: None,
-                signal: None,
-                occurred_at_unix_ms: SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .map(|duration| i64::try_from(duration.as_millis()).unwrap_or(i64::MAX))
-                    .unwrap_or_default(),
-            });
+        let now = || {
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|duration| i64::try_from(duration.as_millis()).unwrap_or(i64::MAX))
+                .unwrap_or_default()
+        };
+        match event {
+            Some(TerminalEvent::Completed {
+                exit_code, signal, ..
+            }) => {
+                self.completed_exit.get_or_init(|| TerminalExit {
+                    code: signal
+                        .is_none()
+                        .then(|| i32::try_from(*exit_code).ok())
+                        .flatten(),
+                    signal: signal.clone(),
+                    occurred_at_unix_ms: now(),
+                });
+            }
+            Some(TerminalEvent::CompletedWithoutStatus) => {
+                let exit = TerminalExit {
+                    code: None,
+                    signal: None,
+                    occurred_at_unix_ms: now(),
+                };
+                self.completed_without_status.get_or_init(|| exit.clone());
+                self.completed_exit.get_or_init(|| exit);
+            }
+            _ => {}
         }
         self.completed.store(true, Ordering::Release);
         observer.take()
@@ -989,6 +1057,7 @@ impl PublishedState {
             #[cfg(target_os = "macos")]
             completed_screen_cached: AtomicBool::new(false),
             startup_unresolved: AtomicBool::new(false),
+            adopted: AtomicBool::new(false),
             startup_parked: AtomicBool::new(false),
             startup_diagnostic: Mutex::new(None),
             #[cfg(any(test, feature = "test-support"))]
@@ -1026,7 +1095,10 @@ impl PublishedState {
             test_input_root_pidfd: OnceLock::new(),
             retained_holder: Mutex::new(None),
             completed_without_status: OnceLock::new(),
+            completed_exit: OnceLock::new(),
+            writer_failed: AtomicBool::new(false),
             holder_identity: OnceLock::new(),
+            typed: OnceLock::new(),
             launch_directory: OnceLock::new(),
             original_holder_process: OnceLock::new(),
             original_holder_role: OnceLock::new(),
@@ -1041,7 +1113,7 @@ impl PublishedState {
         }
     }
 
-    fn request_interrupt(&self, key: Option<KeyInput>) -> bool {
+    fn request_interrupt(&self, key: Option<KeyInput>, typed: Option<Arc<typed::Typed>>) -> bool {
         let mut order = self.input_order.lock().unwrap_or_else(|p| p.into_inner());
         if order.handoff || self.shutdown_requested.load(Ordering::Acquire) {
             return false;
@@ -1066,7 +1138,12 @@ impl PublishedState {
             .checked_add(1)
             .expect("terminal input generation exhausted");
         order.interrupt_key = key;
+        // One already asked for and not sent yet becomes this one, and one
+        // number stands for both.
+        let replaced = typed.and_then(|typed| order.interrupt_typed.replace(typed));
         self.interrupt_requested.store(true, Ordering::Release);
+        drop(order);
+        drop(replaced);
         let _ = self.capture_tx.try_send(());
         true
     }
@@ -1113,9 +1190,28 @@ impl PublishedState {
 
     fn request_shutdown(&self) {
         self.shutdown_requested.store(true, Ordering::Release);
+        self.freeze_typed();
         // Wake the same select loop as capture credit. A full wake channel
         // already guarantees a pending event; shutdown cannot wait on input.
         let _ = self.capture_tx.try_send(());
+    }
+
+    /// What is typed and not written yet is the next daemon's to write.
+    fn freeze_typed(&self) {
+        if let Some(typed) = self.typed.get() {
+            typed.freeze();
+        }
+    }
+
+    /// Handing the terminal over failed, and this daemon goes on writing,
+    /// unless it is ending too.
+    fn thaw_typed(&self) {
+        if let Some(typed) = self.typed.get() {
+            typed.thaw();
+            if self.shutdown_requested.load(Ordering::Acquire) {
+                typed.freeze();
+            }
+        }
     }
 
     fn settle_startup(&self) {
@@ -1589,9 +1685,34 @@ impl RenderStreamFixture {
         self.handle.inner.published.mark_completed();
     }
 
+    pub fn complete_with(&self, event: TerminalEvent) {
+        if let Some(observer) = self.handle.inner.published.record_completed(Some(&event)) {
+            observer();
+        }
+    }
+
+    pub fn mark_adopted(&self) {
+        self.handle
+            .inner
+            .published
+            .adopted
+            .store(true, Ordering::Release);
+    }
+
     /// Reports the agent the worker would observe in the foreground.
     pub fn set_agent_activity(&self, activity: Option<crate::agent::Activity>) {
         self.handle.inner.published.set_agent_activity(activity);
+    }
+
+    /// Reports when the terminal last received output.
+    pub fn set_activity(&self, activity: Option<TerminalOutputActivity>) {
+        *self
+            .handle
+            .inner
+            .published
+            .activity
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = activity;
     }
 
     pub fn acknowledged_generation(&self) -> u64 {
@@ -1680,15 +1801,6 @@ impl std::fmt::Debug for TerminalHandle {
     }
 }
 
-fn is_interrupt_key(key: &KeyInput) -> bool {
-    key.modifiers.control
-        && !key.modifiers.alt
-        && !key.modifiers.super_key
-        && matches!(key.key, TerminalKey::Character('c' | 'C'))
-        // Compound text is ordinary input, not the fixed-size priority key.
-        && key.text.as_ref().is_none_or(|text| text.chars().nth(1).is_none())
-}
-
 fn command_storage_bound(command: &Command) -> Option<Option<usize>> {
     match command {
         Command::Admitted { command, .. } | Command::InputClaim { command, .. } => {
@@ -1701,7 +1813,9 @@ fn command_storage_bound(command: &Command) -> Option<Option<usize>> {
             Some(key_storage_bound(input).and_then(|bound| bound.checked_add(128)))
         }
         Command::Key(input) => Some(key_storage_bound(input)),
-        Command::Mouse(_) | Command::Focus(_) | Command::SetTheme(..) => Some(Some(128)),
+        Command::Mouse(_) | Command::OwedRelease(_) | Command::Focus(_) | Command::SetTheme(..) => {
+            Some(Some(128))
+        }
         _ => None,
     }
 }
@@ -1782,6 +1896,17 @@ fn command_channel(capacity: usize) -> (CommandSender, Receiver<Command>) {
     let (queue, commands) = crossbeam_channel::unbounded();
     let capacity = capacity.max(1);
     (CommandSender { queue, capacity }, commands)
+}
+
+/// Whoever stops writing to a terminal leaves what it hasn't written to the
+/// next daemon, however it stops.
+#[must_use]
+struct FreezeTyped(Arc<PublishedState>);
+
+impl Drop for FreezeTyped {
+    fn drop(&mut self) {
+        self.0.freeze_typed();
+    }
 }
 
 struct WorkerCompletion {
@@ -1879,6 +2004,15 @@ struct Worker {
     /// is rebuilt with.
     current_size: TerminalSize,
     crash_history: Option<crash_history::Recorder>,
+    /// Shared history deferred from `Worker::prepare` so preparation remains
+    /// strictly read-only until `commit_start` owns the holder.
+    pending_crash_history: Option<DeferredCrashHistory>,
+    /// Bytes buffered on the holder before `CommitAdoption` folds them into
+    /// the shared history ring.
+    adopted_detached_len: usize,
+    /// The pre-queued adopted output batch has not yet been consumed from
+    /// `pty_rx`; live PTY bytes begin only after it.
+    adopted_output_pending: bool,
     /// Sizes actually in effect. A failed ioctl must never be remembered as
     /// applied: the widget re-sends the same steady-state size, and a cached
     /// failure would short-circuit that retry and leave the child on its old
@@ -1921,6 +2055,11 @@ struct Worker {
     #[cfg(any(test, feature = "test-support"))]
     test_startup_queue: Option<Sender<PtyMessage>>,
     pty_capacity: usize,
+}
+
+enum DeferredCrashHistory {
+    Rebase(Arc<crash_history::History>),
+    Adopt(Arc<crash_history::History>),
 }
 
 struct StartupEffects {
@@ -2768,6 +2907,18 @@ fn main_key(keypad: KeypadKey) -> Option<TerminalKey> {
     })
 }
 
+fn encode_release(
+    terminal: &Terminal<'_>,
+    keys: &mut KeyEncoder,
+    mouse: &mut MouseEncoder,
+    release: &input_queue::Release,
+) -> Result<Vec<u8>, ghostty_vt::Error> {
+    match release {
+        input_queue::Release::Key(input) => encode_key_input(terminal, keys, input.clone()),
+        input_queue::Release::Mouse(input) => encode_mouse_input(terminal, mouse, input),
+    }
+}
+
 fn encode_key_input(
     terminal: &Terminal<'_>,
     encoder: &mut KeyEncoder,
@@ -3129,3 +3280,29 @@ fn is_invisible_format(c: char) -> bool {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(all(test, debug_assertions))]
+mod torture_fault_tests {
+    use std::cell::RefCell;
+
+    use super::{ADOPT_TERMINAL_BEFORE_COMMIT, hit_torture_fault_with};
+
+    #[test]
+    fn hit_torture_fault_with_dispatches_only_when_hook_and_condition_hold() {
+        thread_local! {
+            static SEEN: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+        }
+        fn record(instant: &str) {
+            SEEN.with(|seen| seen.borrow_mut().push(instant.to_owned()));
+        }
+
+        SEEN.with(|seen| seen.borrow_mut().clear());
+        hit_torture_fault_with(None, false, ADOPT_TERMINAL_BEFORE_COMMIT);
+        hit_torture_fault_with(None, true, ADOPT_TERMINAL_BEFORE_COMMIT);
+        hit_torture_fault_with(Some(record), false, ADOPT_TERMINAL_BEFORE_COMMIT);
+        SEEN.with(|seen| assert!(seen.borrow().is_empty()));
+
+        hit_torture_fault_with(Some(record), true, ADOPT_TERMINAL_BEFORE_COMMIT);
+        SEEN.with(|seen| assert_eq!(*seen.borrow(), vec![ADOPT_TERMINAL_BEFORE_COMMIT]));
+    }
+}

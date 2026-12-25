@@ -10,7 +10,9 @@
 - [Local package builds](#local-package-builds)
 
 GitHub Actions builds and signs eligible releases. The release operator
-publishes the draft after rehearsing the update on fw16. Releases that need
+publishes the draft as a prerelease after rehearsing the update on fw16, and
+offers it to everybody once a Linux computer and a Mac have updated to it and on
+from it ([Canaries](#canaries)). Releases that need
 the recovery key are built and signed on the local release path.
 
 ## Building a release
@@ -127,6 +129,9 @@ Before publishing Linux artifacts, follow [the Wayland capability qualification]
   `Cagents-arm64.dmg` alias. `SHA256SUMS-macos` covers all four.
 - with an [Android build](#android), `cagents-android-${VERSION}.apk`,
   `cagents-android.apk`, and `SHA256SUMS-android`, which covers both names
+- from 0.2.20 on, `cagents-${VERSION}-${TARGET}.files.json` and
+  `cagents-${VERSION}-${TARGET}.pieces` beside each platform's archive (see
+  [File lists and pieces](#file-lists-and-pieces))
 - `release-metadata-2.json`: the version, source commit, daemon protocol,
   release notes, and every other asset's size and SHA-256 (schema 2)
 - `release-metadata-2.json.sig`: its signature (see [Signing](#signing))
@@ -143,6 +148,41 @@ existed, and builds that predate them ignore the macOS entry and its assets.
 Windows needs its own native port, validation, packaging, and signing before
 its target can be enabled; the release tooling does not publish placeholder
 binaries.
+
+### File lists and pieces
+
+An installed cagents updates by fetching the files it lacks instead of a
+platform's whole archive. `scripts/release-files make` makes what it needs from
+each finished archive, before the metadata that covers it is written and
+signed; `SHA256SUMS` leaves both files out.
+
+- `cagents-V-TARGET.pieces` holds the archive's files compressed one by one,
+  end to end, so that each can be fetched with a byte range. A *piece* is one
+  zstd frame (`zstd -19 --long=27`) of a whole file; equal files share one.
+- `cagents-V-TARGET.files.json` names the release and lists every file, sorted
+  by path, with its mode, size and SHA-256. `piece` gives the offset, size and
+  SHA-256 of the compressed bytes. `part` says what an installation may leave
+  out: `base` is everywhere, `desktop` is the window, the editor and dictation,
+  and `browser` is Chromium with its credits. A file `release-files` doesn't know
+  is `base`. `protocol` and `oldest_protocol` say which protocols the release's
+  service answers; the second is `OLDEST_PROTOCOL` in the release's source, and
+  absent when that names none.
+
+`release-files check` then unpacks every piece and requires exactly the archive's
+files, modes and layout. `publish-release` runs it again before it uploads
+anything, before it publishes a draft and before it offers a release to
+everybody. The list must be byte for byte what `release-files` would write, so
+the publisher runs the tagged commit's own `release-files`, which wrote it; main
+may write lists differently since. The same archives and zstd version give the
+same bytes.
+
+Releases carry no patches yet. With `--older DIR`, `make` also writes *patches*:
+zstd frames that give a file from an older release's file at the same path (`zstd
+--patch-from`, with a window of at most 2^30 bytes), kept only when smaller than
+three quarters of the piece. The list names them under `patches`, where `from` is
+the older file's SHA-256. `scripts/fetch-older-releases` fills that folder with the
+archives of the last two published releases, checked against each one's signed
+metadata.
 
 ## macOS
 
@@ -197,7 +237,9 @@ cagents-VERSION/share/doc/cagents/{LICENSE,THIRD-PARTY-NOTICES}
 - `versions/VERSION/` is the tree, and `current` links to the version that
   serves. The installer switches it atomically, keeps the version it replaced
   for rollback (named in `.previous`), and removes older trees that no running
-  process uses, or none when `lsof` cannot tell.
+  process uses, or none when `lsof` cannot tell. A version that cagents prepared
+  itself lies in `versions/VERSION-HASH/`, where `.cagents-files.json` says which
+  version it is; the installer leaves those to the background service to remove.
 - `Cagents.app` is a stable launcher bundle. Its executable, a small C program
   (`packaging/macos/launcher.c`), runs the real path of `current/bin/cagents-ui`.
   Launch Services and the Dock keep one application across updates, because
@@ -287,10 +329,10 @@ while waiting for the Linux bundle.
 The Android companion ships with local releases that include `--android-assets`.
 Building it is slow, so the APKs are optional: attach them to the releases you
 choose. The [Android app page](https://cagents.carsonburke.com/mobile/#install)
-links the newest published release that carries `cagents-android-VERSION.apk`
+links the newest release offered to everybody that carries `cagents-android-VERSION.apk`
 and `SHA256SUMS-android`, and names its version when a later release has none.
-The site reads the release list when it builds, and publishing a release
-rebuilds it. Assets attached to an already published release appear at the
+The site reads the release list when it builds, and offering a release to
+everybody rebuilds it. Assets attached to an already published release appear at the
 next site deploy: run the **Deploy website to GitHub Pages** workflow on
 `main` to show them sooner. Because the latest release may lack the APK, don't
 link `releases/latest/download/cagents-android.apk`. Use the local release path
@@ -447,11 +489,11 @@ contract remain Linux-specific until a qualified target has its own contract.
 For the local signing path, fw16 prebuilds and smoke-tests main's newest
 compiled commit in the background
 ([Prebuilding release bundles](development.md#prebuilding-release-bundles)).
-Main always declares the next version: publishing a release opens and lands the
-pull request that starts the next patch version. A release goes out in three
-steps, each through `mise run release` (`scripts/release --help`). From 0.2.5
+Main always declares the next version: offering a release to everybody opens and
+lands the pull request that starts the next patch version. A release goes out in
+four steps, each through `mise run release` (`scripts/release --help`). From 0.2.5
 on, GitHub Actions builds and signs it instead, and it is published once its
-draft is rehearsed; see [Signing in GitHub Actions](#signing-in-github-actions).
+draft is rehearsed, then offered to everybody the same way; see [Signing in GitHub Actions](#signing-in-github-actions).
 
 Changes land on `main` before they are compiled or tried, so a release is where
 they are held to it. Cut one only from a commit whose lanes are all green, after
@@ -466,9 +508,9 @@ headline, up to five New and up to four Fixed items, and any Install notes
 a person can now do or what no longer goes wrong; leave out internal, test and
 release-tooling changes. The tagged commit's summary also leads the notes
 installed apps show (see [Release notes](#release-notes)). The site shows a
-summary only once its release is published, dated as GitHub published it, and
-publishing rebuilds the site from main, so the summary appears with the
-release. A release without one is
+summary only once its release is offered to everybody, dated as GitHub published
+the prerelease, and offering it rebuilds the site from main, so the summary
+appears with the release. A release without one is
 listed with its date and a link to its GitHub notes.
 
 The GitHub release body leads with the same summary, so the release page and
@@ -513,7 +555,7 @@ left out and links to the commits on GitHub.
 Run every release command from an up-to-date checkout of main, such as a
 worktree made with
 `git fetch origin main && git worktree add --detach .worktrees/release origin/main`.
-Before `cut`, `build`, `prepare-macos`, `rehearse` or `publish` does
+Before `cut`, `build`, `prepare-macos`, `rehearse`, `publish` or `offer` does
 anything, it compares this checkout's `scripts/` and
 `packaging/smoke-release-artifact`, uncommitted and untracked files included,
 with main on origin, and refuses if they differ: older tooling lacks main's
@@ -554,7 +596,7 @@ pushing a tag any other way skips these checks.
    metadata. The temporary bundle is removed afterward.
 
 2. `mise run release -- rehearse VERSION` rehearses installed cagents updating
-   from the newest published release to the signed cut, on the build host,
+   from the latest release to the signed cut, on the build host,
    the way a person updates in the app. It uses the released commit's
    `scripts/rehearse-update`
    ([Rehearsing an update](development.md#rehearsing-an-update)):
@@ -620,16 +662,45 @@ pushing a tag any other way skips these checks.
 3. `mise run release -- publish VERSION` asks you to type the version, then
    runs `scripts/publish-release --push-tag`. It checks the signature against
    the keys the tag lists, the metadata against every asset, the checksums,
-   the archive layouts and an offline smoke install. Only then does it push
-   the tag, so a refused bundle leaves nothing on origin. It uploads to a draft
+   the archive layouts, the file lists and pieces, and an offline smoke install.
+   Only then does it push the tag, so a refused bundle leaves nothing on origin. It uploads to a draft
    it owns, downloads and compares the served bytes, then publishes. It never
    moves tags or overwrites a published release. Authentication stays in the
-   local `gh` configuration, outside the build environment. Publishing makes
-   the release the update every installed cagents offers within six hours.
-   Finally, it opens the pull request that sets main to the next patch version
-   (`scripts/release bump`) and lands it with `scripts/land-pr`. If any step
-   fails, fix the cause and run the same command again: it skips a release
-   already published and lands a bump pull request already open.
+   local `gh` configuration, outside the build environment. From 0.2.20 it
+   refuses a bundle without the Apple Silicon build, which could never be
+   offered to everybody; `cut --macos-host MAC` adds it.
+
+   The release is a prerelease then, and `latest` stays where it was: only
+   those who name its version get it. Its number is used up. The command prints
+   what the canaries have to do and the file to fill in. If it fails, fix the
+   cause and run it again: it skips a release already published.
+4. `mise run release -- offer VERSION --canaries FILE` offers it to everybody,
+   once FILE says that the [canaries](#canaries) passed. It asks you to type the
+   version (`--yes` skips that), then runs `scripts/publish-release --offer`,
+   which downloads every asset again and repeats the checks of publication on
+   them, except the smoke install. It refuses if the metadata hasn't the digest
+   that was rehearsed, or for a local release the signed bundle's; if a file
+   list or pieces are missing for either platform; if FILE is not about this
+   version and digest; if any asset changes while it reads them; or if the
+   release was offered before and [taken back](#taking-a-release-back). It then
+   ends the prerelease, makes the release GitHub's latest and notes in its
+   description that it was offered, in one request, and every installed cagents
+   offers it within six hours.
+
+   The digest comes from the rehearsal's record on the build host, which another
+   rehearsal of the version removes, or from the signed bundle here. If both
+   are gone, take the one that `publish` printed for the canaries' file:
+
+   ```bash
+   scripts/publish-release --version VERSION --offer METADATA_SHA256 --canaries FILE
+   mise run release -- offer VERSION   # the version bump
+   ```
+
+   Finally, once GitHub names it the latest, it opens the pull request that sets
+   main to the next patch version (`scripts/release bump`) and lands it with
+   `scripts/land-pr`. If any step fails, fix the cause and run the same command
+   again: it skips an offer already made, for which it needs no FILE, and lands
+   a bump pull request already open.
 
 A cut that is never published can be replaced: `cut` again replaces the local
 bundle and tag of an unpublished version once the new copy checks out, and
@@ -650,6 +721,78 @@ runtime image first, or supply an existing Ubuntu 24.04 amd64 runtime image
 with `--smoke-rootfs DIR`. Missing dependencies, failed install/remove scripts,
 hanging commands, or a failed daemon handshake stop verification. No package is
 installed on the host.
+
+### Canaries
+
+A rehearsal reads its update from a file feed. The canaries, fw16 and a Mac, are
+the first to take it from GitHub, and they show that a computer can leave the
+release again: a release whose own updater is broken can't be repaired from
+afar. After `publish`, on each of them:
+
+1. Update an installed copy of an earlier release to it by naming it:
+   `cagents daemon upgrade --version VERSION`. Nothing offers a prerelease by
+   itself.
+2. Update it from there to a made-up next release.
+
+Then fill in the file that `publish` printed, and give it to `offer`:
+
+```json
+{
+  "version": "0.2.20",
+  "metadata_sha256": "THE DIGEST PUBLISH PRINTED",
+  "canaries": [
+    {"platform": "x86_64-unknown-linux-gnu", "to_this": "passed", "from_this": "passed"},
+    {"platform": "aarch64-apple-darwin", "to_this": "passed", "from_this": "passed"}
+  ]
+}
+```
+
+`to_this` is the first step and `from_this` the second. Both platforms must be
+there once, with `passed` for both steps, and nothing else may be in the file.
+Nobody checks it against the computers: like the rehearsal's record, it stops a
+release from being offered by mistake.
+
+A release whose canaries failed stays a prerelease, and its number is used up.
+Don't delete it: the computers that took it still update from it, so every later
+release must be signed with a key it trusts and take over from the protocol it
+speaks, as for any published release. Go on with the next version:
+
+1. Run `scripts/release bump NEXT` on a branch, since only `offer` does it for
+   you.
+2. Add the failed tag to `ABANDONED_TAGS` there, so that the next release's
+   notes start at the last release everybody was offered.
+3. Give its summary in `website/releases.json` the next version, or the website
+   lists a release nobody was offered.
+4. Land that, then cut the next version from a commit with the fix.
+
+If the failed release began a trust generation, the next one cannot go back to
+the generation before, and is signed locally with a key that generation trusts:
+see [Trust generations](#trust-generations).
+
+### Taking a release back
+
+1. Make the last good release that leads nobody to the withdrawn one the latest
+   again, so that nobody is offered it any more:
+   `gh release edit vPREVIOUS -R CarsonBurke/cagents --latest`
+
+   Usually that is the one before it. But if builds of an older
+   [trust generation](#trust-generations) are led to the withdrawn release, the
+   good ones since then lead there too: then go back to the last good release of
+   an older generation. Newer builds are then offered nothing.
+2. Then make the withdrawn one a prerelease, or later releases could still lead
+   builds of an older trust generation to it:
+   `gh release edit vVERSION -R CarsonBurke/cagents --prerelease`
+3. Build the website again, which links to the latest release it finds and
+   notices neither step:
+   `gh workflow run pages.yml -R CarsonBurke/cagents --ref main`
+4. From 0.2.20 on, publish an [update status](#the-update-status) that names it,
+   so that computers that try versions early let go of it too.
+
+Change nothing else about it, and never delete it: the computers that took it
+update from it, as after failed canaries. Its description says that it was
+offered (`<!-- offered to everybody -->`, which GitHub's page doesn't show), so
+`offer` refuses it from then on, whatever the canaries' file says. Release the
+next version instead.
 
 ### Rehearsing
 
@@ -673,7 +816,9 @@ tag whose release must not be published stays where it is. Release the fix
 under the next patch version and add the tag to `ABANDONED_TAGS` in
 `scripts/release-metadata`, so the next release's notes start at the last
 published release. Publication already reads earlier releases from GitHub, so
-an abandoned tag is no one's build and no bridge. `v0.2.5` is abandoned: its
+an abandoned tag is no one's build and no bridge. The list also takes the tag of
+a prerelease that [failed its canaries](#canaries), which remains published and
+an update source, but is no bridge. `v0.2.5` is abandoned: its
 Linux build crashed with SIGILL on CPUs that lacked its build host's
 instructions, so 0.2.6 is the first release after 0.2.4. `v0.2.7` is abandoned: its Apple Silicon disk image could not be built because `hdiutil` sized the image too small for its payload, so 0.2.8 is the first release after 0.2.6. `v0.2.10` is abandoned: Apple's linker on the macOS runner image of December 7 could not link the daemon, which referenced the address of an initializer entry that linker gives none, so 0.2.11 was to be the first release after 0.2.9. `v0.2.11` is abandoned: its source retired protocol 283, which 0.2.9 serves, so 0.2.9 could not have updated to it live; 0.2.12 is the first release after 0.2.9. `v0.2.13` is abandoned: its source retired protocol 304, which 0.2.12 serves, so 0.2.12 could not have updated to it live; 0.2.14 was to be the first release after 0.2.12. `v0.2.14` is abandoned: updating a 0.2.12 install with the Permission reviewer on failed its recovery check, because the update closed the legacy reviewer's chat that the pre-update census still expected; 0.2.15 is the first release after 0.2.12. `v0.2.16` is abandoned: `scripts/release-actions` declared a top-level Bash 4 associative array (`declare -A`), which failed under macOS's Bash 3.2 in `Qualify the Apple Silicon bundle`; 0.2.17 was to be the first release after 0.2.15. `v0.2.17` is abandoned: `packaging/macos/smoke` checked contender refusal for the old lock-contention message instead of the updated user-facing message (`another update or window launch is in progress`) in `Qualify the Apple Silicon bundle`; 0.2.18 is the first release after 0.2.15.
 
@@ -713,12 +858,22 @@ generation 1 (up to 0.2.3, which also accepts only one signature),
 `release-metadata-2.json` for generation 2 (from 0.2.4), and so on.
 
 A release publishes its own metadata under its generation's name. Under each
-older generation's name it carries the metadata of the release that began the
-next generation, byte for byte. A build of an older generation is offered that
-release, installs it, and from there reaches the current one. Each step is
-signed with a key the build taking it already trusts. 0.2.4 begins generation
-2: every later release carries 0.2.4's metadata as `release-metadata.json`.
-Never delete a release that began a generation.
+older generation's name it carries, byte for byte, the metadata of that
+generation's bridge: the first release of a later generation that everybody was
+offered. A build of an older generation is offered the bridge, installs it, and
+from there reaches the current release. Each step is signed with a key the build
+taking it already trusts. 0.2.4 begins generation 2: every later release carries
+0.2.4's metadata as `release-metadata.json`. Never delete a release that began a
+generation.
+
+A release that failed its [canaries](#canaries) or was [taken
+back](#taking-a-release-back) is no bridge. If no other release of a later
+generation was offered, the next one is the bridge itself: it carries its own
+metadata under the older name too, and builds of the older generation must
+trust its signature. When 0.3.1 begins generation 3 and fails its canaries,
+0.3.2 is the bridge from generation 2, whether it is of generation 3 or already
+of 4. Later releases name 0.3.2, and need only a key that their own generation
+trusts.
 
 `publish-release` refuses a release that would strand anyone. For each earlier
 published release, it checks that the local tag resolves to the same commit as
@@ -728,17 +883,22 @@ a maintenance branch, as 0.2.3 was, also read the new release.
 
 - Its signature must verify with the keys of its tagged source, and with those
   of every earlier release tag of its generation.
-- A release that begins a generation must verify with the keys of every
-  release of the generation before. When that generation is 1, it must hold
-  exactly one signature.
-- If the preceding generation shipped Apple Silicon builds, the bridge must
-  carry an Apple Silicon build. Publication checks the published release assets.
+- A release that is itself the bridge from an older generation must verify with
+  the keys of every release of that one too. When that generation is 1, it must
+  hold exactly one signature.
+- If that generation shipped Apple Silicon builds, the bridge must carry an
+  Apple Silicon build. Publication checks the published release assets.
 - A generation follows the one before it, never skipping one or going back.
-- The metadata it carries for older generations must be the one their
-  generation's successor published, signed as those builds read it. For
-  publication, it downloads them from GitHub and compares any `--bridge DIR`
-  copy. `--verify-only` reads them from `--bridge DIR`, which holds them under
-  their published names.
+  Prereleases count here, since the canaries run them: a failed release uses up
+  its generation as it does its number.
+- The metadata it carries for older generations must be the one their bridges
+  published, signed as those builds read it. For publication, it downloads them
+  from GitHub and compares any `--bridge DIR` copy. `--verify-only` reads them
+  from `--bridge DIR`, which holds them under their published names, and takes
+  the version in each for that generation's bridge.
+- Offering or taking back a release can change the bridges of one still on its
+  way. A draft is then made and rehearsed again. A prerelease can't be changed
+  any more, so `offer` refuses it and the next version is released instead.
 
 `cagents upgrade VERSION` run on an older generation, for a version past its
 bridge, reads the bridge's metadata and refuses it; it updates to the bridge
@@ -758,13 +918,17 @@ such as the security key, then sign later releases with the remaining keys.
 Builds that have not yet installed it still trust the dropped key, and its
 holder can sign updates for them until they do.
 
+Before a key leaves `release-keys.pub`, the [statement about the status
+key](#the-status-key) may need a signature by another one.
+
 ### Signing in GitHub Actions
 
 From 0.2.5 on, releases are built and signed by the Release workflow
 (`.github/workflows/release.yml`) with a plain `ssh-ed25519` key that only
 GitHub holds, so releasing needs no touch. The workflow leaves the signed
 release as a draft, which is published only once its update has been
-rehearsed. The security key stays listed in `release-keys.pub` as the
+rehearsed, and offered to everybody only once the [canaries](#canaries) have run
+it. The security key stays listed in `release-keys.pub` as the
 recovery key. Local signing is required for maintenance-branch releases
 because the workflow only admits commits in main's history.
 
@@ -784,29 +948,40 @@ because the workflow only admits commits in main's history.
    `mise run release -- cut --actions` picks the newest `main` commit with both
    a passing fw16 verdict and qualified Actions bundles (preferring commits
    where both Linux and Apple Silicon are ready), falling back to fw16's newest
-   prebuilt bundle when none is qualified on Actions yet. Pass `--commit SHA`
-   to tag a specific `main` commit `vVERSION` locally, even if main has moved:
-   the cut requires the exact passing fw16 verdict and asks the sentinel to test
-   that SHA if no verdict exists. From 0.2.5, the source must include the
-   workflow that builds both desktop packages. The cut copies and signs nothing.
+   prebuilt bundle when none is qualified on Actions yet. From 0.2.20, a
+   qualification run counts only if its **files** job passed too; the cut names
+   each newer commit it passes over for that, and what became of the job. Pass
+   `--commit SHA` to tag a specific `main` commit `vVERSION` locally, even if
+   main has moved: the cut requires the exact passing fw16 verdict and asks the
+   sentinel to test that SHA if no verdict exists. From 0.2.5, the source must
+   include the workflow that builds both desktop packages. The cut copies and
+   signs nothing.
 2. `mise run release -- publish VERSION --actions` checks the tag as the
-   workflow's admission will. If eligible, it requires the tagged commit's
-   passing test verdict on fw16 and records it as the `cagents/fw16-tests`
-   commit status before pushing the tag. The publishing account needs write
-   access to commit statuses. The push starts the workflow, and the command
-   prints its page and what to run next. It exits non-zero until the release
-   is published. If a pushed tag is missing its passing status, run this
-   command again to record it, then rerun the failed Release workflow.
+   workflow's admission will. From 0.2.20 it also refuses a commit without a
+   qualification run whose **files** job passed, however the commit was chosen:
+   the tag's own run would fail at the same fault, with the tag already pushed.
+   The message names the job's page and the command that starts such a run,
+   which refuses the commit if `release.yml` on `main` has changed since: cut a
+   newer one then;
+   bundles of a run older than three days no longer count. If eligible, it
+   requires the tagged commit's passing test verdict on fw16 and records it as
+   the `cagents/fw16-tests` commit status before pushing the tag. The
+   publishing account needs write access to commit statuses. The push starts
+   the workflow, and the command prints its page and what to run next. It exits
+   non-zero until the release is published. If a pushed tag is missing its
+   passing status, run this command again to record it, then rerun the failed
+   Release workflow.
 3. Once the workflow has left the draft, `mise run release -- rehearse
    VERSION --from-draft` rehearses the in-app update to it, as
    [Publishing](#publishing) describes. It refuses while the tag's workflow
-   run is still going, or if it did not succeed. The build host downloads the
-   draft itself, so `gh` there must be logged in with access to the
-   repository's drafts (push access). It serves the draft in a file feed under
-   its published names, so the published build reads the same metadata names,
-   signatures and bridges it will read from GitHub. A pass records the
-   SHA-256 of the draft's own metadata, which names every file's digest, the
-   release it updated from, and the harness commit.
+   run is still going, or if it did not succeed, and then names the jobs that
+   ended it and the `gh run rerun RUN_ID --failed` that runs those again. The
+   build host downloads the draft itself, so `gh` there must be logged in with
+   access to the repository's drafts (push access). It serves the draft in a
+   file feed under its published names, so the published build reads the same
+   metadata names, signatures and bridges it will read from GitHub. A pass
+   records the SHA-256 of the draft's own metadata, which names every file's
+   digest, the release it updated from, and the harness commit.
 
    For a rehearsal fix made after cutting the draft, append
    `--harness SHA`, using the full SHA of a commit on `origin/main`
@@ -817,14 +992,17 @@ because the workflow only admits commits in main's history.
    from the build host. It requires the tag's harness or a descendant on
    current `origin/main`, shows the harness commit, and after you type the
    version (or with `--yes`) runs `scripts/publish-release --promote SHA256`.
-   It refuses if the newest published release has changed since rehearsal. It
+   It refuses if another release has become the latest since rehearsal. It
    downloads the draft, repeats every check on it except the smoke install,
    which the workflow ran, and compares what it serves under the older
    generations' names with what the bridge release publishes. It refuses unless the draft's metadata
    has the rehearsed digest and its assets are unchanged since it read
-   them, then publishes the draft and lands the next version's bump as
-   `publish` does. With no passing rehearsal of that draft it refuses and
+   them, then publishes the draft as a prerelease and prints what the
+   canaries have to do. With no passing rehearsal of that draft it refuses and
    says to rehearse it.
+5. `mise run release -- offer VERSION --canaries FILE` offers it to everybody
+   and lands the next version's bump, as [Publishing](#publishing) describes. It
+   takes the digest from the same rehearsal record.
 
 The workflow's jobs:
 
@@ -834,7 +1012,8 @@ The workflow's jobs:
   live-update source. `publish --actions` runs this admission before it
   pushes, so a tag that a release published after its cut invalidates is
   never pushed. It admits the tag for signing only when all of these hold:
-  - the tag does not begin a trust generation;
+  - the tag does not begin a trust generation, and is not the bridge from an
+    older one;
   - every published release of its generation trusts the Actions key, as
     `publish-release` requires;
   - the tagged `release-keys.pub` lists exactly the repository variable
@@ -874,14 +1053,24 @@ The workflow's jobs:
   version metadata, launcher, bundled archive and installer), and reuse it
   without rebuilding when every check passes. When no valid prepared artifact
   exists, they export the admitted commit on an Apple Silicon runner, build and
-  smoke-test the archive and verify the disk image. If `macos-15` runner
-  acquisition is cancelled by GitHub capacity constraints,
-  **build-macos-fallback** automatically runs on `macos-14` (reusing any
-  completed shards or prepared bundle) so the release still completes without
-  manual reruns. The artifact contains the archive, installer, checksums, and
-  both disk image names. The app bundle uses macOS ad hoc code signing.
-- **sign** takes both artifacts by ID and verifies them as one inventory before
-  signing its metadata. The `release` environment exposes `RELEASE_SIGNING_KEY`
+  smoke-test the archive and verify the disk image. When GitHub has no
+  `macos-15` runner to give, it ends the job after about 15 minutes, and
+  **build-macos-fallback** runs on `macos-26`, reusing the shards if both are
+  complete, or the prepared bundle. It does not run after a step failed, but it
+  does after a job hit its time limit, which looks the same as no runner. The
+  whole run still ends as failed, though its release is complete; `rehearse
+  --from-draft` and `publish --actions` look at the jobs. If there is no
+  `macos-26` runner either, rerun the failed jobs later. The artifact contains
+  the archive, installer, checksums, and both disk image names. The app bundle
+  uses macOS ad hoc code signing.
+- **files** has no signing secrets. It takes both artifacts by ID, and makes and
+  checks the [file lists and pieces](#file-lists-and-pieces) of both platforms.
+  A manual Release run does the same with what it built, and `publish --actions`
+  pushes no tag of a commit that didn't pass there, so a fault in them shows
+  before a tag is pushed. That run keeps nothing, and makes them of the Linux
+  archive alone when it has no Apple Silicon one.
+- **sign** takes the three artifacts by ID and verifies them as one inventory
+  before signing its metadata. The `release` environment exposes `RELEASE_SIGNING_KEY`
   to this job's signing step on `v*` tags. The step uses memory-backed storage
   and checks the result against `RELEASE_SIGNING_PUBLIC_KEY`. The job uploads
   the combined bundle with its signature in one artifact.
@@ -889,14 +1078,15 @@ The workflow's jobs:
   to the signing job's output. It checks the files, trust history and bridges,
   then creates a draft and compares what GitHub serves against the verified
   bytes. Draft verification and promotion require that same desktop inventory
-  from 0.2.5 onward. Earlier drafts retain their original asset contract.
+  from 0.2.5 onward, with the file lists and pieces from 0.2.20. Earlier drafts
+  retain their original asset contract.
 
 Manual Release runs qualify unsigned packages. A run on `refs/heads/main`
 can supply its Linux bundle—and, when run with `verify_macos=true`, its Apple
 Silicon bundle—for a later release tag. Each platform's bundle counts once its
-own job succeeds: when runner capacity cancels the Apple Silicon job, the Linux
-bundle still qualifies, and rerunning only the Apple Silicon job can qualify it
-too without rebuilding Linux.
+own job and, from 0.2.20, the run's **files** job succeed: when GitHub has no Mac
+runner, the Linux bundle still qualifies, and rerunning the failed jobs can
+qualify Apple Silicon too without rebuilding Linux.
 
 One-time setup, by the repository owner. First make a fine-grained personal
 access token at <https://github.com/settings/personal-access-tokens/new>:
@@ -936,8 +1126,8 @@ cutting 0.2.4, which the security key signs. From 0.2.5 on, Actions signs.
 
 The rehearsal record lives on the build host, which agents running as the
 same user can write, and promotion uses your own `gh` login. It stops a
-release from being published before its update was rehearsed, or with other
-bytes than were rehearsed, by mistake; like the checks above, it does not stop
+release from being published before its update was rehearsed, or published or
+offered with other bytes than were rehearsed, by mistake; like the checks above, it does not stop
 someone who can already publish on GitHub.
 
 What this does not protect against: GitHub, and whoever can administer the
@@ -957,6 +1147,9 @@ To recover from a leaked Actions key:
 
 Releases after it are signed in Actions again.
 
+The key for update statuses is another one, and [ends without a
+release](#the-status-key).
+
 A signature proves who made a release, not that it is the newest. Whoever can
 publish on GitHub can point `latest` at an older signed release: installed
 builds are then not offered anything newer, though never anything older than
@@ -967,6 +1160,196 @@ Development builds, and rehearsal builds compiled with
 `CAGENTS_UPDATE_FEED` instead of GitHub: an `https://` URL or `file:///`
 directory with the same layout (`latest/download/…` and `download/vVERSION/…`).
 Published builds ignore that variable.
+
+### The update status
+
+From 0.2.20 on, installed builds also ask which versions were taken back, and
+which one is offered early to those who set `early_updates = true`. They read it
+from one address that never moves: the asset `cagents-update-status.json` of the
+release `update-status`, a prerelease that is never the latest and holds no
+version of cagents. It is signed for the namespace `cagents-status`, by a release
+key or by a [status key](#the-status-key).
+
+Only GitHub's latest release decides what everybody is offered, and installers
+and builds before 0.2.20 know nothing else. So a version is [taken
+back](#taking-a-release-back) there first, and only then does a status name it:
+`scripts/release-status` refuses to while GitHub's latest release still offers
+it on every platform. The status then takes it also from computers that try
+versions early, and says why. Taken back on one platform only, it stays GitHub's
+latest release, and the installer and builds before 0.2.20 still get it there;
+`make` says so.
+
+On a computer that has a release key, this works without any setting on GitHub:
+
+```bash
+scripts/release-status make --withdraw 0.2.21 --reason "Chats lose their drafts" --output status.json
+scripts/release-status sign status.json --key KEY --output cagents-update-status.json
+scripts/release-status check cagents-update-status.json
+scripts/release-status publish cagents-update-status.json
+```
+
+`make` starts from the published status, changes what you name, and prints the
+result and what is different: read it before you sign, for the reason is shown
+to people. `check` reads the signed file as an installed build does, and without
+a file the published one. It also tries the release keys that each release since
+0.2.20 trusts. `publish` checks everything again against GitHub and asks for the
+status's name. If it was cut off, run it again. If this status ends a withdrawal
+in a new [turn](#turns), `publish` wants the same `--restore V` as `make`, since
+the published status may be newer than the one you started from.
+
+| `make` option | What it says |
+|---|---|
+| `--withdraw V --reason TEXT` | V is taken back, on every platform unless `--target PLATFORM` after it names some. Can be given several times |
+| `--go-back` | after `--withdraw`: computers that run V should leave it (0.2.20 doesn't act on this yet). Only a release key can say this |
+| `--restore V` | V is no longer taken back |
+| `--candidate V` | V, published but newer than the latest release, is offered early; `none` ends that |
+| `--latest V` | a note of the latest release, which no build acts on; `none` drops it |
+| `--new-turn` | begins a new turn, see below |
+
+A status replaces the one before it as a whole, so `make` never drops anything
+unsaid. A `--withdraw` for a version that is taken back already must cover the
+same platforms and keep its `--go-back`, or come with `--restore`. A release that
+everybody was offered and that is a prerelease now was taken back, so every
+status has to name it, and it can't be a candidate again.
+
+Once everybody is offered a candidate, publish a status without it. Until then,
+computers with `early_updates` would keep to it even if it is taken off `latest`
+again. `make` without any option leaves it out by itself.
+
+#### Turns
+
+Every status has a turn, which is the time in UTC when the turn began, and a
+number within it: `202612250515.2` is the second of its turn. Installed builds
+ignore a status that isn't newer than the last one they read, and any status of a
+later turn is newer than all of an earlier one. `make` stays in the current turn.
+`--new-turn` begins the next, which only a release key can do. You need it:
+
+- when the published status is lost, damaged, or has something in it that the
+  script doesn't know. Nothing is carried on from one that no build can read, so
+  name every version that is still taken back. Publish the new one within an
+  hour of making it.
+- when a status key was stolen. Then the thief may have written the published
+  status, so `make` shows it and asks about each version in it: `--keep V` if it
+  is still taken back, `--restore V` if not. `--keep all` keeps everything it says.
+  The thief may also have left something out, which nothing can ask about: compare
+  the new status with the summaries of earlier runs of the workflow. `--keep`
+  takes over the reason and the platforms too, so check them, or state them anew
+  with `--withdraw`.
+
+A new turn ends that of the status key too, and the workflow then needs a [new
+key](#the-status-key).
+
+Never delete the release `update-status` and never make it the latest. Keep
+immutable releases off for the repository, because its one asset has to be
+replaced.
+
+#### The status key
+
+The Update status workflow (`.github/workflows/release-status.yml`) signs a
+status without a release key at hand. Run it twice: the first run shows the exact
+document and its SHA-256, and signs nothing. The second takes the same inputs and
+that SHA-256, and signs and publishes only that document. The published status
+must not have changed in between.
+
+```sh
+gh workflow run release-status.yml -R CarsonBurke/cagents --ref main -f withdraw=0.2.21 -f reason='Chats lose their drafts'
+gh workflow run release-status.yml -R CarsonBurke/cagents --ref main -f withdraw=0.2.21 -f reason='Chats lose their drafts' -f sha256=SHA256
+```
+
+If the second run fails in its last step, the status is published, but some
+releases don't accept it: see below about replacing a release key.
+
+It signs with a key of its own, kept in the environment `update-status`, which
+only `main` can use. No build knows that key. A release key says that it signs
+the statuses of one turn, in a statement signed for the namespace
+`cagents-status-key`, and the published file carries that statement beside the
+status. The statements are in `packaging/update-status-keys`, one file for each
+turn. The newest one counts, and nothing is built from them. While there is none,
+only release keys sign.
+
+The key is good for nothing but statuses. It can't sign a release, a bridge, a
+file list or a statement about another key.
+
+One-time setup, by the repository owner:
+
+```sh
+repo=CarsonBurke/cagents
+# The environment that holds the key, usable only from main.
+gh api -X PUT repos/$repo/environments/update-status --input - <<< \
+  '{"deployment_branch_policy":{"protected_branches":false,"custom_branch_policies":true}}'
+gh api -X POST repos/$repo/environments/update-status/deployment-branch-policies -f name=main -f type=branch
+# A new token for this one run, made as for the release signing key above.
+gh secret set RELEASE_KEYGEN_TOKEN --env release-keygen -R $repo   # paste the token
+# Make the key inside a workflow run, so nobody sees its private half.
+gh workflow run release-signing-key.yml -R $repo --ref main -f command=status-keygen
+```
+
+[Signing in GitHub Actions](#signing-in-github-actions) says how to make the
+token and the environment `release-keygen`. The run refuses if there is a status
+key already. It prints the public half and the command to run next where a
+release key is, such as the security key:
+
+```sh
+scripts/release-status delegate 'ssh-ed25519 AAAA…' --key KEY
+```
+
+That begins a turn and writes the statement. Commit it and merge it to `main`,
+and the workflow signs from then on. With a required reviewer on the environment,
+every signature also waits for that person.
+
+The workflow can't say `--go-back`, not even about a version that a published
+status already says it of. Make and sign such a status by hand.
+
+**To change the key when it hasn't leaked**, delete the secret
+`UPDATE_STATUS_SIGNING_KEY`, make a new key as above, and merge its statement. The
+workflow doesn't take over what the earlier key signed, so begin the new key's
+turn by hand, signed with a release key:
+
+```sh
+scripts/release-status make --status-key --keep all --output status.json
+```
+
+Sign, check and publish that as above, and the workflow goes on from there. Don't
+use `--new-turn` for this: it would end the new key's turn before its first use.
+
+**If the key leaks**, whoever has it can sign statuses, and publish them if they
+can also write to the repository's releases. They can take versions back,
+including ones that don't exist yet, with a reason that installed builds show.
+They can stop saying that a version was taken back, and offer any release that is
+signed and published to computers with `early_updates`. They can use up the
+numbers of the turn. They can't make anybody run what no release key signed, ask
+computers to go back, or begin a turn. To end it:
+
+1. Close their way to GitHub first: revoke the token or account they used, and
+   delete the key with
+   `gh secret delete UPDATE_STATUS_SIGNING_KEY --env update-status -R CarsonBurke/cagents`.
+2. On a computer with a release key, begin a new turn: `make --new-turn`, `sign`,
+   `publish`, as above. From then on nothing that the stolen key signs counts on a
+   computer that has read the new status. No release is needed.
+3. Make another key, as in the setup, when you want the workflow back. A key that
+   had a turn never gets another.
+
+This needs a release key in somebody's hand, for GitHub Actions uses its own only
+for `v*` tags: without the security key there is no way out. Computers that
+haven't read the new turn, such as new ones or those that lost their
+`state.json`, still believe the old file if somebody serves it to them. The next
+release then has to carry the lowest turn that counts, which isn't built yet.
+
+**When a release key is replaced**, builds that don't trust the one that signed
+the statement ignore every status the status key signs, and say so only in their
+log. So the new key has to sign the same statement too, before the old one goes:
+
+1. Add the new key to `release-keys.pub`, and leave the old one in.
+2. Run `scripts/release-status delegate --again --key NEW_KEY`, and merge both.
+3. Run the workflow without any input but the SHA-256 of its first run. That
+   publishes the same status with both signatures on the statement.
+4. Only then remove the old key from `release-keys.pub`. If it goes first, the
+   scripts on `main` can't read the published status any more and ask for a new
+   turn.
+
+A status signed by hand needs a signature for every build as well, up to four in
+one file: `sign --key OLD --key NEW`. `check` names the releases that wouldn't
+accept what is published.
 
 ## Local package builds
 

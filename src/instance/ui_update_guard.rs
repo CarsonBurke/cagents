@@ -74,8 +74,13 @@ impl UpdateFenceRelease {
     pub fn observe(runtime: &Path) -> io::Result<Option<Self>> {
         match Self::observe_at(&daemon_admission::fence_path_in(runtime))? {
             Some(fence) => Ok(Some(fence)),
-            None => Self::observe_at(&drain_path_in(runtime)),
+            None => Self::observe_drain(runtime),
         }
+    }
+
+    /// The drain lock alone, if held, for whoever holds the fence itself.
+    pub fn observe_drain(runtime: &Path) -> io::Result<Option<Self>> {
+        Self::observe_at(&drain_path_in(runtime))
     }
 
     fn observe_at(path: &Path) -> io::Result<Option<Self>> {
@@ -116,6 +121,24 @@ pub fn update_in_progress() -> bool {
         .is_err()
 }
 
+/// A window's own answer that it can't take part in an update now: something
+/// open in it would be lost, it couldn't save itself, or it was no longer
+/// preparing. Unlike a window that can't be reached or doesn't answer, it
+/// goes on working and says why, in `reason`.
+#[derive(Debug, thiserror::Error)]
+#[error("A window isn't ready. {reason}")]
+pub(crate) struct WindowRefusal {
+    pub(crate) reason: String,
+}
+
+impl WindowRefusal {
+    fn error(reason: &str) -> io::Error {
+        io::Error::other(Self {
+            reason: reason.to_owned(),
+        })
+    }
+}
+
 pub(super) fn update_window(
     runtime: &Path,
     slot: &str,
@@ -148,6 +171,11 @@ fn ask_window(
 
 /// How often a window that isn't ready to be saved for an update is asked again.
 const WINDOW_READY_POLL: Duration = Duration::from_millis(500);
+/// How often one that is just opening is.
+const WINDOW_OPENING_POLL: Duration = Duration::from_millis(25);
+/// The least time a window has for its first answer, however little of the
+/// wait the windows before it left.
+const WINDOW_FIRST_ANSWER: Duration = Duration::from_secs(5);
 
 /// Holds a launch fence while a detached updater cooperatively drains windows.
 /// No signal is sent to UI processes. Preparation is reversible; a dirty editor
@@ -506,7 +534,6 @@ impl UiUpdateGuard {
 
     /// An already committed close is recorded in the retained checkpoint.
     /// Leave those windows there when no launch can yet reach the successor.
-    #[cfg(target_os = "macos")]
     pub(crate) fn defer_reopening_to_recovery(&mut self) {
         self.closed.clear();
     }
@@ -631,6 +658,74 @@ impl UiUpdateGuard {
                 Err(error) => return Err(error),
             }
         }
+    }
+
+    /// Takes over the launch fence this process inherited, to finish an update
+    /// that the process holding the other copy began. That one waits for this
+    /// process and doesn't use its copy again.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn from_inherited(timeout: Duration) -> io::Result<Self> {
+        use std::os::fd::FromRawFd;
+
+        let deadline = Instant::now() + timeout;
+        // An earlier attempt may have released the fence to reopen windows
+        // before it ended. Locking a description that holds the lock is free.
+        // SAFETY: flock takes scalar values; a missing descriptor is EBADF.
+        while unsafe { libc::flock(INSTALL_GUARD_FD, libc::LOCK_EX | libc::LOCK_NB) } == -1 {
+            let error = io::Error::last_os_error();
+            if error.kind() != io::ErrorKind::WouldBlock || Instant::now() >= deadline {
+                return Err(error);
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        validate_install_fence(false)?;
+        let mut guard = Self::acquire_legacy(runtime_directory()?)?;
+        // SAFETY: the validated descriptor is this process's own copy, and
+        // nothing else here owns it.
+        guard.lock = Some(unsafe {
+            if libc::fcntl(INSTALL_GUARD_FD, libc::F_SETFD, libc::FD_CLOEXEC) == -1 {
+                return Err(io::Error::last_os_error());
+            }
+            OwnedLock::held(File::from_raw_fd(INSTALL_GUARD_FD))
+        });
+        Ok(guard)
+    }
+
+    /// Lets go of the launch fence for `work`, which changes nothing that is in
+    /// use, and takes it back. Windows open and agents start meanwhile, so what
+    /// was seen under the fence before has to be looked at again. Why `work`
+    /// failed comes before why the fence couldn't be had again.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn while_free<T, E: From<io::Error>>(
+        &self,
+        timeout: Duration,
+        work: impl FnOnce() -> Result<T, E>,
+    ) -> Result<T, E> {
+        let lock = self
+            .lock
+            .as_ref()
+            .ok_or_else(|| io::Error::other("update launch fence was released"))?;
+        lock.unlock()?;
+        let done = work();
+        let deadline = Instant::now() + timeout;
+        let taken_back = loop {
+            match lock.try_lock() {
+                Ok(()) => break Ok(()),
+                Err(fs::TryLockError::WouldBlock) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                Err(fs::TryLockError::WouldBlock) => {
+                    break Err(io::Error::new(
+                        io::ErrorKind::WouldBlock,
+                        "cagents is starting or being installed elsewhere; try again in a moment",
+                    ));
+                }
+                Err(fs::TryLockError::Error(error)) => break Err(error),
+            }
+        };
+        let done = done?;
+        taken_back?;
+        Ok(done)
     }
 
     /// Wait on a fresh description for the installer or successor to release
@@ -785,14 +880,14 @@ impl UiUpdateGuard {
     /// Flush and freeze windows while a candidate asks for destructive consent.
     /// Dropping the guard cancels preparation without closing a window.
     pub(crate) fn prepare_windows(&mut self, timeout: Duration) -> io::Result<Vec<String>> {
-        self.prepare_windows_waiting(timeout, |reason| {
-            Err(io::Error::other(format!("A window isn't ready. {reason}")))
-        })
+        self.prepare_windows_waiting(timeout, |reason| Err(WindowRefusal::error(reason)))
     }
 
     /// [`Self::prepare_windows`], which asks a window that isn't ready, as
     /// while a dialog is open in it, again until `timeout`. `waits` hears why
-    /// it isn't each time, and may end the wait.
+    /// it isn't each time, and may end the wait. Each window has at least
+    /// [`WINDOW_FIRST_ANSWER`] for its first answer, so the wait can outlast
+    /// `timeout` by that much per window.
     pub(crate) fn prepare_windows_waiting<E: From<io::Error>>(
         &mut self,
         timeout: Duration,
@@ -815,14 +910,16 @@ impl UiUpdateGuard {
         let mut ready = Vec::with_capacity(slots.len());
         for slot in slots {
             self.prepared.push(slot.clone());
-            let mut waited = false;
+            let mut refused: Option<String> = None;
+            let listens_by = std::time::Instant::now() + WINDOW_FIRST_ANSWER;
             loop {
-                let asked = ask_window(
-                    &self.runtime,
-                    &slot,
-                    "update-prepare",
-                    deadline.saturating_duration_since(std::time::Instant::now()),
-                );
+                let left = deadline.saturating_duration_since(std::time::Instant::now());
+                let patience = if refused.is_none() {
+                    left.max(WINDOW_FIRST_ANSWER)
+                } else {
+                    left
+                };
+                let asked = ask_window(&self.runtime, &slot, "update-prepare", patience);
                 let failed = match asked {
                     Ok(Ok(())) => {
                         ready.push(slot);
@@ -831,17 +928,45 @@ impl UiUpdateGuard {
                     Ok(Err(response)) => {
                         let reason = response.strip_prefix("error: ").unwrap_or(&response);
                         waits(reason)?;
-                        waited = true;
-                        io::Error::other(format!("A window isn't ready. {reason}"))
+                        refused = Some(reason.to_owned());
+                        WindowRefusal::error(reason)
                     }
                     // Waited for, it may have been closed instead.
-                    Err(_) if waited && !running_window_slots(&self.runtime)?.contains(&slot) => {
+                    Err(_)
+                        if refused.is_some()
+                            && !running_window_slots(&self.runtime)?.contains(&slot) =>
+                    {
                         self.prepared.pop();
                         break;
                     }
-                    Err(error) => error,
+                    // One that is opening has its slot before it listens.
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+                        ) && std::time::Instant::now() < listens_by =>
+                    {
+                        if !running_window_slots(&self.runtime)?.contains(&slot) {
+                            self.prepared.pop();
+                            break;
+                        }
+                        std::thread::sleep(WINDOW_OPENING_POLL);
+                        continue;
+                    }
+                    Err(error) => match &refused {
+                        // Out of time, what it last said is still why.
+                        Some(reason)
+                            if matches!(
+                                error.kind(),
+                                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                            ) =>
+                        {
+                            WindowRefusal::error(reason)
+                        }
+                        _ => error,
+                    },
                 };
-                if !waited || std::time::Instant::now() + WINDOW_READY_POLL >= deadline {
+                if refused.is_none() || std::time::Instant::now() + WINDOW_READY_POLL >= deadline {
                     return Err(failed.into());
                 }
                 std::thread::sleep(WINDOW_READY_POLL);
@@ -1822,12 +1947,21 @@ pub(super) fn validate_install_fence(require_closed: bool) -> io::Result<()> {
     Ok(())
 }
 
-impl Drop for UiUpdateGuard {
-    fn drop(&mut self) {
-        for slot in &self.prepared {
-            if update_window(&self.runtime, slot, "update-cancel", Duration::from_secs(2)).is_ok() {
+impl UiUpdateGuard {
+    /// Has the windows that prepared to close stay open. One that is closing
+    /// already is gone once this returns.
+    pub(crate) fn cancel_prepared_windows(&mut self) {
+        for slot in std::mem::take(&mut self.prepared) {
+            if update_window(
+                &self.runtime,
+                &slot,
+                "update-cancel",
+                Duration::from_secs(2),
+            )
+            .is_ok()
+            {
                 // A UI that already accepted Commit must refuse cancellation.
-                self.closed.retain(|candidate| candidate != slot);
+                self.closed.retain(|candidate| *candidate != slot);
             }
         }
         // A committed close is already on its bounded LSP teardown path.
@@ -1841,6 +1975,12 @@ impl Drop for UiUpdateGuard {
         {
             std::thread::sleep(Duration::from_millis(25));
         }
+    }
+}
+
+impl Drop for UiUpdateGuard {
+    fn drop(&mut self) {
+        self.cancel_prepared_windows();
         let devices = crate::device::list().unwrap_or_default();
         let closed_devices: Vec<(String, Option<String>)> = self
             .closed

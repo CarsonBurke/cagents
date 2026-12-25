@@ -7,6 +7,7 @@ use sidebar::{
 use workspace_widget::GlobalShortcut as Command;
 
 pub(super) mod command_run;
+mod kept;
 mod ranking;
 mod row;
 
@@ -22,6 +23,10 @@ pub(super) struct State {
     pressed_key_filter: Option<keyboard::Event>,
     query: Option<String>,
     selected: Option<EntryIdentity>,
+    /// The result that was highlighted in the window's last process, by its
+    /// [`kept::name`], until it is listed again. Nothing is highlighted
+    /// meanwhile, for Enter to run something else.
+    returning: Option<String>,
     move_pane: Option<CardId>,
     /// The move picker for `move_pane` offers only other projects'
     /// channels than the one the pane is shown in. Set whenever `move_pane`
@@ -83,6 +88,7 @@ impl State {
     /// Opens the palette's field on `query`, as a new page.
     fn open_page(&mut self, query: String) {
         self.refusal = None;
+        self.returning = None;
         self.query = Some(query);
         self.results.reset();
         self.pages = self.pages.wrapping_add(1);
@@ -139,11 +145,17 @@ impl State {
 #[derive(Debug)]
 struct Entry {
     label: String,
+    /// The kind prefix stripped from `label`, lowercased (such as
+    /// `"settings: "`), or `""` when `label` has none.
+    prefix: &'static str,
     /// What a query is matched against: the label without its kind's prefix,
     /// lowercased.
     search: String,
     /// Other words that find it, lowercased; see [`ranking::other_names`].
     also: &'static [&'static str],
+    /// The names of what can be chosen where it leads, lowercased; see
+    /// [`Cagents::palette_choices`].
+    choices: &'static [&'static str],
     kind: ranking::Kind,
     detail: Detail,
     message: Message,
@@ -271,6 +283,11 @@ enum EntryIdentity {
     Workboard,
     NextFailed,
     MarkAllRead,
+    NewWorktree(ProjectId),
+    NewBrowser,
+    CopyPath(CardId),
+    CloseOtherPanes(CardId),
+    ForkChat(CardId),
     MovePane(CardId, crate::model::ChannelId),
     SlotPane(slots::Pick, CardId),
     Diagnostic(CardId, bool),
@@ -303,6 +320,15 @@ impl EntryIdentity {
             Message::Sidebar(SidebarAction::OpenWork) => Self::Workboard,
             Message::Sidebar(SidebarAction::NextFailed) => Self::NextFailed,
             Message::Sidebar(SidebarAction::MarkAllRead) => Self::MarkAllRead,
+            Message::Sidebar(SidebarAction::NewWorktree { project_id, .. }) => {
+                Self::NewWorktree(*project_id)
+            }
+            Message::NewBrowser => Self::NewBrowser,
+            Message::ChromeUi(chrome_ui::Action::CopyPath(card)) => Self::CopyPath(*card),
+            Message::ChromeUi(chrome_ui::Action::CloseOthers(card)) => Self::CloseOtherPanes(*card),
+            Message::ChatUi(chat_ui::Action::BranchPicker(target, true)) => {
+                Self::ForkChat(target.card)
+            }
             Message::MovePaneToChannel { card, channel } => Self::MovePane(*card, *channel),
             Message::Slots(slots::Action::Choose { pick, card }) => Self::SlotPane(*pick, *card),
             Message::Repository(RepositoryAction::Language {
@@ -340,6 +366,20 @@ impl EntryIdentity {
             (Self::Workboard, Message::Sidebar(SidebarAction::OpenWork)) => true,
             (Self::NextFailed, Message::Sidebar(SidebarAction::NextFailed)) => true,
             (Self::MarkAllRead, Message::Sidebar(SidebarAction::MarkAllRead)) => true,
+            (
+                Self::NewWorktree(expected),
+                Message::Sidebar(SidebarAction::NewWorktree { project_id, .. }),
+            ) => expected == project_id,
+            (Self::NewBrowser, Message::NewBrowser) => true,
+            (Self::CopyPath(expected), Message::ChromeUi(chrome_ui::Action::CopyPath(actual)))
+            | (
+                Self::CloseOtherPanes(expected),
+                Message::ChromeUi(chrome_ui::Action::CloseOthers(actual)),
+            ) => expected == actual,
+            (
+                Self::ForkChat(expected),
+                Message::ChatUi(chat_ui::Action::BranchPicker(target, true)),
+            ) => *expected == target.card,
             (Self::ResumeConversation, Message::ResumeConversation(resume_ui::Action::Open)) => {
                 true
             }
@@ -431,22 +471,63 @@ fn palette_mode_query(query: &str, moving: bool) -> (Option<char>, &str) {
     }
 }
 
-fn search_label(label: &str, moving: bool) -> &str {
+/// The kind prefix stripped from a destination's label in the move picker,
+/// lowercased.
+const MOVE_PANE_PREFIX: &str = "move pane to channel: ";
+
+/// The kind prefixes stripped from palette labels when indexing their names,
+/// paired with their lowercased forms.
+const LABEL_PREFIXES: [(&str, &str); 5] = [
+    ("Focus pane: ", "focus pane: "),
+    ("Open project: ", "open project: "),
+    ("Open worktree: ", "open worktree: "),
+    ("Open channel: ", "open channel: "),
+    ("Settings: ", "settings: "),
+];
+
+/// Splits a label into its lowercased kind prefix (or `""`) and the rest.
+fn split_search_label(label: &str, moving: bool) -> (&'static str, &str) {
     if moving {
         return label
             .strip_prefix("Move pane to channel: ")
-            .unwrap_or(label);
+            .map_or(("", label), |rest| (MOVE_PANE_PREFIX, rest));
     }
-    [
-        "Focus pane: ",
-        "Open project: ",
-        "Open worktree: ",
-        "Open channel: ",
-        "Settings: ",
-    ]
-    .into_iter()
-    .find_map(|prefix| label.strip_prefix(prefix))
-    .unwrap_or(label)
+    LABEL_PREFIXES
+        .into_iter()
+        .find_map(|(prefix, lower)| label.strip_prefix(prefix).map(|rest| (lower, rest)))
+        .unwrap_or(("", label))
+}
+
+/// Strips `lower_prefix` (a lowercased ASCII kind prefix such as
+/// `"settings: "`) from the start of `query`, matching either its colon form
+/// (`"Settings: Keyboard"`, `"Settings:Keyboard"`, `"Settings:"`) or its words
+/// followed by whitespace and a name (`"settings keyboard"`).
+fn strip_label_prefix_ascii<'a>(query: &'a str, lower_prefix: &str) -> Option<&'a str> {
+    if lower_prefix.is_empty() {
+        return None;
+    }
+    let colon = lower_prefix.trim_end();
+    if let Some((head, tail)) = query.split_at_checked(colon.len())
+        && head.eq_ignore_ascii_case(colon)
+    {
+        return Some(tail.trim_start());
+    }
+    let stem = colon.trim_end_matches(':');
+    if let Some((head, tail)) = query.split_at_checked(stem.len())
+        && head.eq_ignore_ascii_case(stem)
+        && let Some(rest) = tail
+            .strip_prefix(char::is_whitespace)
+            .map(str::trim_start)
+            .filter(|rest| !rest.is_empty())
+    {
+        return Some(rest);
+    }
+    None
+}
+
+#[cfg(test)]
+fn search_label(label: &str, moving: bool) -> &str {
+    split_search_label(label, moving).1
 }
 
 fn entry_category(message: &Message) -> char {
@@ -485,6 +566,11 @@ enum RecentKey {
     OpenWork,
     NextFailed,
     MarkAllRead,
+    NewWorktree,
+    NewBrowser,
+    CopyPath,
+    CloseOtherPanes,
+    ForkChat,
     SavedCommand(uuid::Uuid),
     NewSavedCommand,
     ManageSavedCommands,
@@ -512,6 +598,11 @@ impl RecentKey {
             Self::OpenWork => "command:open_work".into(),
             Self::NextFailed => "command:next_failed".into(),
             Self::MarkAllRead => "command:mark_all_read".into(),
+            Self::NewWorktree => "command:new_worktree".into(),
+            Self::NewBrowser => "command:new_browser".into(),
+            Self::CopyPath => "command:copy_path".into(),
+            Self::CloseOtherPanes => "command:close_other_panes".into(),
+            Self::ForkChat => "command:fork_chat".into(),
             Self::SavedCommand(id) => format!("saved-command:{id}"),
             Self::NewSavedCommand => "command:new_saved_command".into(),
             Self::ManageSavedCommands => "command:manage_saved_commands".into(),
@@ -539,6 +630,11 @@ impl RecentKey {
             Message::Sidebar(SidebarAction::OpenWork) => Some(Self::OpenWork),
             Message::Sidebar(SidebarAction::NextFailed) => Some(Self::NextFailed),
             Message::Sidebar(SidebarAction::MarkAllRead) => Some(Self::MarkAllRead),
+            Message::Sidebar(SidebarAction::NewWorktree { .. }) => Some(Self::NewWorktree),
+            Message::NewBrowser => Some(Self::NewBrowser),
+            Message::ChromeUi(chrome_ui::Action::CopyPath(_)) => Some(Self::CopyPath),
+            Message::ChromeUi(chrome_ui::Action::CloseOthers(_)) => Some(Self::CloseOtherPanes),
+            Message::ChatUi(chat_ui::Action::BranchPicker(_, true)) => Some(Self::ForkChat),
             Message::Palette(Action::SavedCommand(command_run::Action::Choose(id))) => {
                 Some(Self::SavedCommand(*id))
             }
@@ -566,6 +662,11 @@ impl RecentKey {
                 "open_work" => Some(Self::OpenWork),
                 "next_failed" => Some(Self::NextFailed),
                 "mark_all_read" => Some(Self::MarkAllRead),
+                "new_worktree" => Some(Self::NewWorktree),
+                "new_browser" => Some(Self::NewBrowser),
+                "copy_path" => Some(Self::CopyPath),
+                "close_other_panes" => Some(Self::CloseOtherPanes),
+                "fork_chat" => Some(Self::ForkChat),
                 "new_saved_command" => Some(Self::NewSavedCommand),
                 "manage_saved_commands" => Some(Self::ManageSavedCommands),
                 "commit" => Some(Self::Commit),
@@ -698,8 +799,9 @@ fn label_marks(
     moving: bool,
     placed: bool,
 ) -> Vec<(std::ops::Range<usize>, bool)> {
-    let searchable = search_label(label, moving);
+    let (prefix, searchable) = split_search_label(label, moving);
     let offset = label.len() - searchable.len();
+    let query = strip_label_prefix_ascii(query, prefix).unwrap_or(query);
     let matches = if query.is_empty() {
         Vec::new()
     } else {
@@ -770,33 +872,10 @@ fn command_icon(command: Command) -> crate::ui_controls::Icon {
     }
 }
 
-/// The palette's and the rename field's card. A `Card`'s fill is
-/// translucent, which let the pane beneath show through the overlay's text, so
-/// the same fill is laid over the window's own here.
+/// The shared elevated card surface for floating overlays (command palette,
+/// shortcut recorder, command runner, rename dialog, and quick chat).
 pub(super) fn overlay_card() -> cosmic::theme::Container<'static> {
-    cosmic::theme::Container::custom(|theme| {
-        let window: iced::Color = theme.cosmic().bg_color().into();
-        let component = &theme.current_container().component;
-        let fill: iced::Color = component.base.into();
-        let over = |under: f32, above: f32| under + (above - under) * fill.a;
-        widget::container::Style {
-            background: Some(iced::Background::Color(iced::Color {
-                r: over(window.r, fill.r),
-                g: over(window.g, fill.g),
-                b: over(window.b, fill.b),
-                a: 1.0,
-            })),
-            text_color: Some(component.on.into()),
-            icon_color: Some(component.on.into()),
-            border: iced::Border {
-                color: design::component_rule(theme),
-                width: design::BORDER_WIDTH,
-                radius: design::RADIUS_M.into(),
-            },
-            shadow: design::ELEVATION,
-            ..Default::default()
-        }
-    })
+    design::elevated()
 }
 
 /// A result row: filled when it is the selection, more faintly under the
@@ -1373,6 +1452,12 @@ impl Cagents {
                 Command::NewTerminal | Command::NewEditor | Command::NewChannel,
             )
             | Message::MovePaneToChannel { .. } => Some(reason),
+            // Where pages can't open here, the system browser shows it.
+            Message::NewBrowser
+                if cfg!(target_os = "linux") && self.browser_unavailable_reason().is_none() =>
+            {
+                Some(reason)
+            }
             Message::RunCommand(Command::ReopenPane) => self
                 .latest_reopen_candidate()
                 .filter(|&card| !self.closed_pane_reopen_admitted(card))
@@ -1768,7 +1853,7 @@ impl Cagents {
 
     /// Moves the selection by `step`, an arrow wrapping around, and scrolls
     /// it into view.
-    fn step_palette_selection(&mut self, step: ListStep) -> Task<Message> {
+    pub(super) fn step_palette_selection(&mut self, step: ListStep) -> Task<Message> {
         let Some(next) = ROWS.step(
             step,
             self.selected_palette_index(),
@@ -1783,6 +1868,7 @@ impl Cagents {
             .results()
             .nth(next)
             .and_then(|entry| entry.identity.clone());
+        self.palette.returning = None;
         self.palette.selected = selected;
         self.reveal_palette_selection()
     }
@@ -1855,6 +1941,7 @@ impl Cagents {
     }
 
     fn capture_first_palette_entry(&mut self) {
+        self.palette.returning = None;
         let first = self
             .palette
             .results()
@@ -1897,6 +1984,7 @@ impl Cagents {
             .collect();
         self.follow_selected_workspace();
         self.filter_palette();
+        self.highlight_returning_entry();
     }
 
     /// Keeps the highlight on its workspace when a repository read has since
@@ -1928,7 +2016,8 @@ impl Cagents {
         if matches!(
             self.palette.selected,
             None | Some(EntryIdentity::LoadCommandsAgain)
-        ) && self.selected_palette_index().is_none()
+        ) && !self.awaits_returning_entry()
+            && self.selected_palette_index().is_none()
             && !self.palette.matches.is_empty()
         {
             self.capture_first_palette_entry();
@@ -1984,9 +2073,13 @@ impl Cagents {
             Message::RunCommand(Command::OpenSettings) => 2,
             _ => 3,
         };
+        let (prefix, searchable) = split_search_label(&label, moving);
+        let search = matching::lowercase(searchable);
         Entry {
-            search: matching::lowercase(search_label(&label, moving)),
+            prefix,
+            search,
             also: ranking::other_names(&message),
+            choices: self.palette_choices(&message),
             kind: ranking::Kind::of(&message),
             label,
             detail: match message {
@@ -2010,6 +2103,19 @@ impl Cagents {
         }
     }
 
+    /// The names of a choice `message` leads to, for one people know by
+    /// another name than the command's, while the chat in front offers it.
+    fn palette_choices(&self, message: &Message) -> &'static [&'static str] {
+        match message {
+            Message::RunCommand(Command::ChatPermissions)
+                if self.composing_chat_offers_allowed_only() =>
+            {
+                ranking::ALLOWED_ONLY_NAMES
+            }
+            _ => &[],
+        }
+    }
+
     /// The indices of the `entries` the query matches, best first; equal
     /// matches keep their order. See [`ranking`] for what comes first.
     fn palette_matches(&self, entries: &[Entry]) -> Vec<usize> {
@@ -2024,7 +2130,13 @@ impl Cagents {
         }
         let query = matching::lowercase(query);
         let picked = moving.then(|| crate::search_match::PreparedQuery::new(&query));
-        let ranked = ranking::Query::new(&query);
+        let picked_move = if moving {
+            strip_label_prefix_ascii(&query, MOVE_PANE_PREFIX)
+                .map(crate::search_match::PreparedQuery::new)
+        } else {
+            None
+        };
+        let ranked = (!moving).then(|| ranking::Query::new(&query));
         let mut scored: Vec<_> = entries
             .iter()
             .enumerate()
@@ -2039,17 +2151,33 @@ impl Cagents {
                 }
                 let (recent, common) = entry.rank;
                 let score = match &picked {
-                    Some(picked) => score_prepared(&entry.search, picked)?,
+                    Some(picked) => {
+                        let direct = score_prepared(&entry.search, picked);
+                        let stripped = picked_move
+                            .as_ref()
+                            .filter(|_| entry.prefix == MOVE_PANE_PREFIX)
+                            .and_then(|rest| rest.score(&entry.search));
+                        match (direct, stripped) {
+                            (Some(a), Some(b)) => Some(a.min(b)),
+                            (a, b) => a.or(b),
+                        }?
+                    }
                     None => 0,
                 };
-                let ((quality, lead), kind) = if moving || query.is_empty() {
-                    // Nothing typed says what kind of thing is wanted: what
-                    // was used last leads.
-                    ((ranking::Quality::Named, 0), ranking::Kind::Command)
-                } else {
-                    #[cfg(test)]
-                    SCORES.with(|scores| scores.set(scores.get() + 1));
-                    (ranked.rate(&entry.search, entry.also)?, entry.kind)
+                let ((quality, lead), kind) = match &ranked {
+                    Some(ranked) if !query.is_empty() => {
+                        #[cfg(test)]
+                        SCORES.with(|scores| scores.set(scores.get() + 1));
+                        (
+                            ranked.rate(entry.prefix, &entry.search, entry.also, entry.choices)?,
+                            entry.kind,
+                        )
+                    }
+                    _ => {
+                        // Nothing typed says what kind of thing is wanted: what
+                        // was used last leads.
+                        ((ranking::Quality::Named, 0), ranking::Kind::Command)
+                    }
                 };
                 // Of two that answer alike, the shorter is the closer.
                 let length = if query.is_empty() || moving {
@@ -2429,6 +2557,29 @@ impl Cagents {
                 Message::ContextSection(context_sections::Action::Commit(card)),
             ));
         }
+        if let Some(project) = self
+            .project_in_front()
+            .filter(|project| !self.project_elsewhere(*project))
+            .and_then(|project| self.sidebar_model.project(project))
+            .filter(|project| project.kind == ProjectKind::Git)
+        {
+            entries.push((
+                "New worktree…".into(),
+                format!("In {}", project.name).into(),
+                Message::Sidebar(SidebarAction::NewWorktree {
+                    project_id: project.id,
+                    repository: project.repository.clone(),
+                }),
+            ));
+        }
+        entries.push((
+            start_ui::NEW_BROWSER.into(),
+            String::new().into(),
+            Message::NewBrowser,
+        ));
+        if let Some(card) = self.workspace.focused() {
+            entries.extend(self.pane_menu_palette_entries(card));
+        }
         entries.push((
             "Open Accounts".into(),
             "Sign in, usage and defaults".into(),
@@ -2446,11 +2597,14 @@ impl Cagents {
             "Edit the settings file".into(),
             Message::Palette(Action::OpenSettingsFile),
         ));
-        entries.push((
-            "Next failed chat".into(),
-            super::decision_inbox::failed_detail(self.sidebar_state.decisions()).into(),
-            Message::Sidebar(SidebarAction::NextFailed),
-        ));
+        let decisions = self.sidebar_state.decisions();
+        if decisions.failed > 0 {
+            entries.push((
+                "Next failed chat".into(),
+                super::decision_inbox::failed_detail(decisions).into(),
+                Message::Sidebar(SidebarAction::NextFailed),
+            ));
+        }
         let unread = self.sidebar_state.unread_updates().len();
         if unread > 0 {
             entries.push((
@@ -2536,6 +2690,51 @@ impl Cagents {
         entries
     }
 
+    /// What the tab menu of `card`, the pane in front, offers that no
+    /// shortcut does, while it would do something.
+    fn pane_menu_palette_entries(&self, card: CardId) -> Vec<(String, Detail, Message)> {
+        let mut entries = Vec::new();
+        if let Some(path) = self.pane_path(card) {
+            entries.push((
+                "Copy path".into(),
+                // The folder or file by name: a row has no room for all of it.
+                path.file_name()
+                    .unwrap_or(path.as_os_str())
+                    .to_string_lossy()
+                    .into_owned()
+                    .into(),
+                Message::ChromeUi(chrome_ui::Action::CopyPath(card)),
+            ));
+        }
+        // In the workspace the other panes belong to other places, and the
+        // tab menu doesn't offer to close them either.
+        let others = self
+            .workspace
+            .shown()
+            .filter(|other| *other != card)
+            .count();
+        if others > 0 && !self.is_workspace_slot(card) {
+            entries.push((
+                "Close other panes".into(),
+                if others == 1 {
+                    "1 pane".to_owned()
+                } else {
+                    format!("{others} panes")
+                }
+                .into(),
+                Message::ChromeUi(chrome_ui::Action::CloseOthers(card)),
+            ));
+        }
+        if let Some(target) = self.chat_fork_target(card) {
+            entries.push((
+                "Fork chat…".into(),
+                "Choose where to branch off".into(),
+                Message::ChatUi(chat_ui::Action::BranchPicker(target, true)),
+            ));
+        }
+        entries
+    }
+
     /// Whether `command` would do something now. One that would not is left
     /// out of the results rather than offered and then ignored. Only what
     /// the pane in front doesn't already decide is asked here; see
@@ -2555,9 +2754,8 @@ impl Cagents {
                 focused.is_some_and(|card| self.chat_control_opens(card, command))
             }
             Command::Dictate => crate::dictation::available(),
-            Command::FilterAttention | Command::ToggleCheckouts => {
-                !self.sidebar_model.projects.is_empty()
-            }
+            Command::FilterAttention => !self.sidebar_model.projects.is_empty(),
+            Command::ToggleCheckouts => self.has_git_project(),
             Command::FocusProjectSearch => {
                 sidebar::search_is_reachable(&self.sidebar_model, self.projects_sidebar_mode())
             }
@@ -2610,6 +2808,14 @@ impl Cagents {
             Command::SearchFiles => self.file_search_pane().is_some(),
             _ => true,
         }
+    }
+
+    /// Whether any open project is a Git repository with checkouts to show or hide.
+    fn has_git_project(&self) -> bool {
+        self.sidebar_model
+            .projects
+            .iter()
+            .any(|project| project.kind == ProjectKind::Git)
     }
 
     /// The pane a Focus pane shortcut goes to, if the window shows as many.
@@ -2953,7 +3159,7 @@ impl Cagents {
                         widget::scrollable(rows)
                             .id(widget::Id::new("palette.commands"))
                             .height(Length::Shrink),
-                        design::component_base,
+                        design::floating_fill,
                     ))
                     .max_height(RESULTS_HEIGHT),
                     &self.palette.results,
@@ -3047,7 +3253,22 @@ impl Cagents {
         ])
         .spacing(design::list::GAP)
         .align_y(Alignment::Center);
-        let button: Element<'_, Message> =
+        // A reader going through the results hears only the options, not the
+        // key caps drawn in them.
+        let shortcut = match &entry.detail {
+            Detail::Shortcut { chords, .. } if hold.is_none() && !chords.is_empty() => {
+                Some(format!(
+                    "Shortcut: {}",
+                    crate::interaction::spoken_chords(
+                        chords
+                            .iter()
+                            .map(|chord| crate::interaction::KeyChord::new(chord.as_str()))
+                    )
+                ))
+            }
+            _ => None,
+        };
+        let mut button =
             widget::button::custom(
                 widget::container(row)
                     .height(Length::Fill)
@@ -3065,8 +3286,10 @@ impl Cagents {
             .height(ROW_HEIGHT)
             .on_press_maybe(hold.is_none().then(|| {
                 Message::Palette(Action::Run(MessageBox(Box::new(entry.message.clone()))))
-            }))
-            .into();
+            }));
+        if let Some(shortcut) = shortcut {
+            button = button.description(shortcut);
+        }
         // Shift+Enter on a row an assistive technology focused edits its
         // saved command, as it does from the field.
         let edit = match &entry.message {
@@ -3104,6 +3327,11 @@ impl Cagents {
             Message::Sidebar(SidebarAction::OpenWork) => Icon::Board,
             Message::Sidebar(SidebarAction::NextFailed) => Icon::Warning,
             Message::Sidebar(SidebarAction::MarkAllRead) => Icon::Check,
+            Message::Sidebar(SidebarAction::NewWorktree { .. }) => Icon::WorktreeAdd,
+            Message::NewBrowser => Icon::Browser,
+            Message::ChromeUi(chrome_ui::Action::CopyPath(_)) => Icon::CopyPath,
+            Message::ChromeUi(chrome_ui::Action::CloseOthers(_)) => Icon::Close,
+            Message::ChatUi(chat_ui::Action::BranchPicker(..)) => Icon::Branch,
             Message::Repository(_) => Icon::Warning,
             Message::RunCommand(command) => command_icon(*command),
             Message::ContextSection(context_sections::Action::Commit(_)) => Icon::Changes,
@@ -3236,8 +3464,15 @@ impl Cagents {
             self.recently_closed.remove(index);
             return self.open_utility_card(card.kind);
         }
+        // Asked for from another folder than it was closed in, as from the
+        // notice of its close, a chat goes back to its own.
+        let elsewhere = saved_scope != scope
+            && matches!(
+                saved_scope,
+                Some(WorkspaceDestination::Worktree(_) | WorkspaceDestination::Folder(_))
+            );
         if let Some(entry) = self.kept_chat_entry(id)
-            && self.kept_chat_lost_checkout(&entry)
+            && (elsewhere || self.kept_chat_lost_checkout(&entry))
         {
             return self.reopen_kept_chat(entry);
         }
@@ -3344,7 +3579,7 @@ impl Cagents {
     }
 
     /// The draft a closed terminal came from, where it is kept, or `card`.
-    fn returned_reopen_origin(&self, card: &CardState) -> CardId {
+    pub(super) fn returned_reopen_origin(&self, card: &CardState) -> CardId {
         match &card.kind {
             CardKind::Terminal(terminal) => self
                 .terminal_return_draft(terminal.id, None)
@@ -3366,17 +3601,27 @@ impl Cagents {
             .map(|entry| entry.card)
     }
 
+    /// Whether the terminal the chat `card` was switched to is still open. It
+    /// gives back what the chat kept once it is switched back.
+    pub(super) fn kept_beside_open_terminal(&self, card: CardId) -> bool {
+        self.durable
+            .kept_chat_drafts
+            .get(&card)
+            .and_then(|draft| draft.returned_terminal)
+            .is_some_and(|returned| {
+                self.durable.cards.iter().any(|card| {
+                    card.existence.is_open()
+                        && matches!(&card.kind, CardKind::Terminal(terminal) if terminal.id == returned)
+                })
+            })
+    }
+
     fn can_reopen_kept_chat_here(
         &self,
         entry: &crate::persistence::SavedConversation,
         scope: Option<WorkspaceDestination>,
     ) -> bool {
-        if let Some(returned) = self.durable.kept_chat_drafts[&entry.card].returned_terminal
-            && self.durable.cards.iter().any(|card| {
-                card.existence.is_open()
-                    && matches!(&card.kind, CardKind::Terminal(terminal) if terminal.id == returned)
-            })
-        {
+        if self.kept_beside_open_terminal(entry.card) {
             return false;
         }
         let directory = &entry.session.launch.recipe.working_directory;
@@ -3415,7 +3660,7 @@ impl Cagents {
             Command::Dictate => self.dictate_focused(None),
             Command::ToggleProjects => self.update_chrome(chrome_ui::Action::ToggleProjects),
             Command::FilterAttention => self.toggle_attention_filter(),
-            Command::ToggleCheckouts if self.sidebar_model.projects.is_empty() => Task::none(),
+            Command::ToggleCheckouts if !self.has_git_project() => Task::none(),
             Command::ToggleCheckouts => {
                 self.dispatch(Message::Sidebar(SidebarAction::ToggleCheckouts))
             }

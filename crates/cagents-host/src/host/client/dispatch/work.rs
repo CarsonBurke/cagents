@@ -1,6 +1,7 @@
 //! The Work board and candidates.
 
 use super::*;
+use crate::host::agent_execution::terminals::{Act, folder_name};
 
 pub(super) fn candidates(
     host: &SharedHost,
@@ -47,8 +48,25 @@ pub(super) fn process(
     {
         work.retry_tickets();
     }
-    let response = work
-        .process(host, request)
+    let act = match &request {
+        crate::work::Request::Remove(removal) => Some(Act::begin(
+            host,
+            client_id,
+            "remove_worktree",
+            // A card is named by its branch, or by its worktree's path.
+            match std::path::Path::new(&removal.item) {
+                path if path.is_absolute() => folder_name(path),
+                _ => removal.item.clone(),
+            },
+        )),
+        _ => None,
+    };
+    let caller = crate::host::worktree_removal::RemovalCaller::of_client(host, client_id);
+    let response = work.process_for(host, caller, request);
+    if let Some(act) = act {
+        act.end_with(&response);
+    }
+    let response = response
         .map_err(|message| ProtocolError::new(ProtocolErrorCode::InvalidRequest, message, false))?;
     Ok((ServerResponse::Work(response), Vec::new(), false))
 }

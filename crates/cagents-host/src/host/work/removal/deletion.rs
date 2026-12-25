@@ -9,13 +9,14 @@ use std::{
 };
 
 use super::{
-    CancellationToken, ContentError, DISCARDING, abandoned_in, analysis, branch, forget_in, restore,
+    CancellationToken, ContentError, DISCARDING, abandoned_in, analysis, branch,
+    discards::Discards, forget_in, restore,
 };
 use crate::{
     host::{
         client::{close_worktree_sessions, worktree_sessions},
         state::{ClientId, SharedHost},
-        worktree_removal::{Reservation, ensure_left},
+        worktree_removal::{RemovalCaller, Reservation, ensure_left},
     },
     repository::{RepositoryService, WorktreeRecord, may_be_disconnected, refuse_nested_worktrees},
     worktree_cleanup::{
@@ -42,8 +43,9 @@ const HALF_REMOVED: &str = "Git no longer tracks this folder, so cagents can't t
      be lost. Move anything you need out of it and delete the folder, then delete the worktree \
      again.";
 
-/// Why a worktree stays whose abandoned commits can't be kept, and the way out.
-fn unkept(error: ContentError) -> String {
+/// Why a worktree stays whose abandoned commits can't be kept, or whose discards
+/// can't be read, and the way out.
+fn unkept(error: impl std::fmt::Display) -> String {
     format!("{error}. In a terminal, `cagents work rm --discard` {DISCARDING}")
 }
 
@@ -65,6 +67,7 @@ fn service() -> RepositoryService<crate::process::SystemProcessExecutor> {
 }
 
 fn locate(
+    host: &SharedHost,
     repository: &Path,
     path: &Path,
     cancellation: &CancellationToken,
@@ -72,17 +75,39 @@ fn locate(
     if !repository.is_absolute() || !path.is_absolute() {
         return Err("The worktree path must be absolute".into());
     }
-    let records = service()
+    let mut records = service()
         .list_worktrees(repository, cancellation)
         .map_err(|error| error.to_string())?;
-    let index = records
+    let mut index = records
         .iter()
         .position(|record| record.path == path)
         .ok_or("Git no longer lists this worktree.")?;
-    let record = &records[index];
-    if index == 0 || record.bare {
+    if index == 0 || records[index].bare {
         return Err("The primary worktree can't be deleted.".into());
     }
+    if records[index].lock.locked
+        && records[index]
+            .lock
+            .reason
+            .as_deref()
+            .is_some_and(|reason| reason.starts_with("cagents:"))
+        && host
+            .services()
+            .worktree_creations()
+            .clear_stale_lock(repository, path, cancellation)
+    {
+        records = service()
+            .list_worktrees(repository, cancellation)
+            .map_err(|error| error.to_string())?;
+        index = records
+            .iter()
+            .position(|record| record.path == path)
+            .ok_or("Git no longer lists this worktree.")?;
+        if index == 0 || records[index].bare {
+            return Err("The primary worktree can't be deleted.".into());
+        }
+    }
+    let record = &records[index];
     let folder = match path.symlink_metadata() {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
         Err(error) => return Err(format!("Cannot open {}: {error}", path.display())),
@@ -222,17 +247,28 @@ pub(in crate::host) fn review(
     path: &Path,
 ) -> Result<Review, String> {
     let cancellation = &CancellationToken::new();
-    let Located { record, folder } = locate(repository, path, cancellation)?;
+    let Located { record, folder } = locate(host, repository, path, cancellation)?;
     let (content, merged_pull_request) = match &folder {
         Some(folder) => {
             let (request, merged) = judged_against(host, repository, folder, &record)?;
-            let inspection =
+            let mut inspection =
                 analysis::inspect(&request, cancellation).map_err(|error| error.to_string())?;
-            // Better said now than once its sessions are closed.
-            if inspection.token.is_some() {
+            let mut lost = None;
+            if let Some(token) = &mut inspection.token {
+                // Better said now than once its sessions are closed.
                 abandoned_in(folder, true, cancellation).map_err(unkept)?;
+                let discards = Discards::in_worktree(folder).map_err(unkept)?;
+                *token = discards.bind(token);
+                lost = discards.lost();
             }
-            (Content::Inspected(inspection), merged)
+            let content = match lost {
+                Some(lost) => Content::WithDiscards {
+                    inspection,
+                    discarded: format!("It {lost}."),
+                },
+                None => Content::Inspected(inspection),
+            };
+            (content, merged)
         }
         None => {
             service().refuse_losing_detached_commits(repository, &record, cancellation)?;
@@ -324,7 +360,7 @@ pub(in crate::host) fn delete(
 ) -> Result<Reply, String> {
     let cancellation = &CancellationToken::new();
     let repository = confirmed.repository.as_path();
-    let Located { record, folder } = locate(repository, &confirmed.path, cancellation)?;
+    let Located { record, folder } = locate(host, repository, &confirmed.path, cancellation)?;
     let Some(folder) = folder else {
         return delete_missing(host, client_id, confirmed, &record, cancellation);
     };
@@ -354,7 +390,11 @@ pub(in crate::host) fn delete(
             return Ok(changed(CONTENT_CHANGED));
         }
         let working = sessions.iter().any(|session| session.working);
-        let same = inspection.token.as_deref() == Some(confirmed.token.as_str());
+        let discards = Discards::in_worktree(&folder).map_err(unkept)?;
+        let same = inspection
+            .token
+            .as_deref()
+            .is_some_and(|token| discards.bind(token) == confirmed.token);
         if !working && !same {
             return Ok(changed(CONTENT_CHANGING));
         }
@@ -413,7 +453,9 @@ pub(in crate::host) fn delete(
             windows = now;
         }
     }
-    reservation.ensure_unoccupied(host).map_err(after_closing)?;
+    reservation
+        .ensure_unoccupied_for(host, RemovalCaller::of_client(host, client_id))
+        .map_err(after_closing)?;
 
     let mut snapshot = None;
     let mut keeps_work = false;
@@ -441,10 +483,15 @@ pub(in crate::host) fn delete(
                     analysis::inspect_to_store(&request, cancellation)
                 }
                 .map_err(|error| error.to_string())?;
-                if inspection.token.as_deref() != Some(confirmed.token.as_str()) {
+                let discards = Discards::in_worktree(&folder).map_err(unkept)?;
+                let Some(token) = inspection
+                    .token
+                    .as_deref()
+                    .filter(|token| discards.bind(token) == confirmed.token)
+                else {
                     content_changed = true;
                     return Err(CONTENT_CHANGED.into());
-                }
+                };
                 if loses_unconfirmed(&inspection, confirmed) {
                     return Err(UNCONFIRMED_LOSS.into());
                 }
@@ -453,7 +500,7 @@ pub(in crate::host) fn delete(
                 let saved = match content {
                     Some(content) => Some(content.store(inspection.branch.as_deref(), &abandoned)),
                     None => (snapshot.is_none() && keeps_work)
-                        .then(|| analysis::snapshot(&request, &confirmed.token, &[], cancellation)),
+                        .then(|| analysis::snapshot(&request, token, &[], cancellation)),
                 };
                 if let Some(saved) = saved {
                     snapshot = Some(saved.map_err(|error| {

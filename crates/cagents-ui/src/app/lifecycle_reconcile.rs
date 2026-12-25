@@ -1381,6 +1381,8 @@ impl Cagents {
                 }
                 if lifecycle == crate::browser::BrowserLifecycle::Hibernated {
                     self.browser_document_slept(id);
+                    // So is the page that asked, which nothing else says.
+                    self.refuse_browser_clipboard_read(id);
                 }
             }
             BrowserEvent::Error(error) => {
@@ -1401,6 +1403,14 @@ impl Cagents {
                     )
                     .with_key(NoticeKey::PaneFailure(id)),
                 );
+                tasks.push(cosmic::task::message(Message::LifecycleSweep));
+            }
+            BrowserEvent::InUse => {
+                // Its pane says so, with what to do; nothing went wrong that
+                // a notice would add to.
+                let failure = terminal_failure::Failure::BrowserInUse;
+                self.fail_runtime_with(id, failure.message().to_owned(), failure);
+                durable_changed = true;
                 tasks.push(cosmic::task::message(Message::LifecycleSweep));
             }
             BrowserEvent::ClosedByContent => {
@@ -1441,13 +1451,25 @@ impl Cagents {
                     browser.load_state = (!state.eq_ignore_ascii_case("complete")).then_some(state);
                 }
             }
-            BrowserEvent::DocumentStarted(arrival) => {
+            BrowserEvent::DocumentStarted {
+                arrival,
+                unverified,
+            } => {
+                if let Some(CardRuntime::Browser(browser)) = self.cards.get_mut(&id) {
+                    browser.unverified = unverified;
+                    browser.cut_off = false;
+                }
                 self.browser_document_replaced(id, arrival);
                 // The page that asked is gone.
                 self.refuse_browser_clipboard_read(id);
                 tasks.push(self.browser_menu_document_started(id));
                 tasks.push(self.update_browser_view(id, browser_view::Action::CloseFind));
                 self.browser_document_started(id, arrival);
+            }
+            BrowserEvent::CutOff(cut_off) => {
+                if let Some(CardRuntime::Browser(browser)) = self.cards.get_mut(&id) {
+                    browser.cut_off = cut_off;
+                }
             }
             BrowserEvent::Dialog(dialog) => {
                 tasks.push(self.browser_dialog_changed(id, dialog));
@@ -1618,6 +1640,11 @@ impl Cagents {
     /// page - is [`SidebarFocus::None`], which leaves the panel where it is
     /// rather than tearing it down.
     pub(super) fn sidebar_focus(&self) -> SidebarFocus {
+        if self.slots_shown()
+            && let Some(focused) = self.workspace.focused()
+        {
+            return self.slot_sidebar_focus(focused);
+        }
         // The panel reads and changes this computer's checkouts by path; a
         // channel or pane on another device binds none of them, even where
         // the primary has a checkout at the same path, and doesn't keep the
@@ -1651,7 +1678,43 @@ impl Cagents {
                 worktree: worktree.clone(),
             };
         }
-        let Some(card) = self.workspace.focused().and_then(|id| self.card_state(id)) else {
+        self.card_sidebar_focus(self.workspace.focused())
+    }
+
+    /// The focused slot's worktree for the source-control panel. Slots can
+    /// hold panes from different channels and checkouts while
+    /// `durable.active_channel` and `active_workspace` keep naming where
+    /// leaving the workspace returns.
+    fn slot_sidebar_focus(&self, focused: CardId) -> SidebarFocus {
+        if self.card_elsewhere(focused) {
+            return SidebarFocus::Removed;
+        }
+        if let Some(channel) = channels_holding(&self.durable.channels, focused)
+            .next()
+            .map(|channel| channel.id)
+        {
+            if self.channel_elsewhere(channel) {
+                return SidebarFocus::Removed;
+            }
+            if let Some(focus) = self.channel_checkout_focus(channel) {
+                return focus;
+            }
+            if let Some(worktree) = self.channel_directory(channel) {
+                return SidebarFocus::Repository { worktree };
+            }
+        }
+        if let Some(state) = self.card_state(focused)
+            && let Some(worktree) = self.unchanneled_card_worktree(state)
+        {
+            return SidebarFocus::Repository {
+                worktree: worktree.to_path_buf(),
+            };
+        }
+        self.card_sidebar_focus(Some(focused))
+    }
+
+    fn card_sidebar_focus(&self, focused: Option<CardId>) -> SidebarFocus {
+        let Some(card) = focused.and_then(|id| self.card_state(id)) else {
             return SidebarFocus::None;
         };
         match &card.kind {

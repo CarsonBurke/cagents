@@ -298,6 +298,10 @@ The queued line covers winit key presses, including ones handled by an overlay
 before reaching the traced widgets. Read both for keys that type or move.
 A key that changes nothing visible still reports the wait for the next frame
 on any surface.
+`ui-trace keys missed a frame N` counts key presses that had arrived when a
+frame was drawn without them, because the shell hands input to the widgets after
+the frame. Such a key waits one more display refresh. Frames on any surface
+count, so with a popup or a second window open this is an upper bound.
 `ui-trace startup STEP MS` gives how long the process had been running at each
 step of a launch: the window lease, the daemon's answer, the saved workspace,
 the application's start, its window and its first frame, and once for every
@@ -1100,11 +1104,11 @@ cost incremental.
 
 ## Idle retained actors
 
-Each retained Claude agent keeps a `cagents-native --cagents-native-actor`
-process alive between turns. An idle actor should not wake: its serve loop
-reaps adopted tool orphans when a child exits, read from a signalfd, and its
-`cagents-commands` cgroup sweeper backs off from 1 s to 8 s once a provider
-that reports its own activity has been quiet.
+Each Claude, Antigravity, Muse or Oh My Pi chat keeps a `cagents-native
+--cagents-native-actor` process alive between turns. An idle actor should not
+wake: its serve loop reaps adopted tool orphans when a child exits, read from a
+signalfd, and its `cagents-commands` cgroup sweeper backs off from 1 s to 8 s
+once a provider that reports its own activity has been quiet.
 
 `scripts/measure-idle-wakeups` counts context switches and on-CPU time per
 thread name from `/proc` alone, without signalling anything, so it is safe to

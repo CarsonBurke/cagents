@@ -2,13 +2,17 @@
 //! the prompts they are done with, the sessions answering is turned off for,
 //! and which built-in defaults were added.
 
+use std::{borrow::Cow, collections::BTreeSet};
+
 use rusqlite::{OptionalExtension, Transaction, params};
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use super::Registry;
 use crate::{
+    agent_execution::{Agent, Origin},
     automations::{Automation, PromptScope, When, builtin, prompts::Decision},
-    chat,
+    chat::{self, asked::Asked},
     model::TerminalId,
 };
 
@@ -140,12 +144,113 @@ pub(crate) fn route<'a>(
         .min_by_key(|answerer| (answerer.scope, answerer.created_ms, answerer.id))
 }
 
+/// Live waiting prompts of an answerable session, with the open project its
+/// working directory belongs to (resolved outside the registry transaction).
+pub(crate) struct WaitingSession {
+    pub(crate) session: TerminalId,
+    pub(crate) project: Option<std::path::PathBuf>,
+    pub(crate) requests: Vec<chat::Request>,
+}
+
 /// A prompt one of them is done with, as kept across restarts.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Settled {
     pub(crate) session: TerminalId,
-    pub(crate) request: chat::Request,
+    pub(crate) request_id: String,
+    pub(crate) request: SettledRequest,
     pub(crate) at_ms: u64,
+}
+
+/// What tells a settled prompt from another its provider gives the same ID.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub(crate) enum SettledRequest {
+    /// All that is kept from now on: a request says what an agent was about to
+    /// do in full, which can hold a password.
+    Digest(RequestDigest),
+    /// As releases before digests kept it, until its session shows it, in the
+    /// words it has now, or it is forgotten.
+    Whole(Box<chat::Request>),
+}
+
+impl SettledRequest {
+    pub(crate) fn of(request: &chat::Request) -> Self {
+        Self::Digest(RequestDigest::of(request))
+    }
+}
+
+/// Of a [`SettledRequest`]. Releases before it can't read it: after a
+/// downgrade they leave the prompts then waiting to the person.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct RequestDigest {
+    sha256: String,
+    /// The cagents that made it. Only that one is sure to make the same digest
+    /// of the same prompt.
+    #[serde(default)]
+    version: Option<String>,
+    /// [`asked`] of the prompt. `None` also from a version that didn't keep it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    asked: Option<String>,
+}
+
+/// Of the command `request` asks to run, or the files it asks to change, which
+/// are its provider's own words and stay when another version of cagents words
+/// the prompt otherwise. `None` where cagents words that too: a tool's input,
+/// and what it can't show in full or doesn't know. Not of the patches, which
+/// are cut by how much else waits.
+fn asked(request: &chat::Request) -> Option<String> {
+    let subject = request.subject.as_deref()?;
+    let is_command = subject
+        .details
+        .iter()
+        .any(|detail| detail.label == chat::subject::FOLDER);
+    let own_words = if subject.literal.is_empty() {
+        !subject.changes.is_empty()
+    } else {
+        is_command
+    };
+    if !own_words || !subject.unshown.is_empty() {
+        return None;
+    }
+    let files: Vec<&str> = subject
+        .changes
+        .iter()
+        .map(|change| change.path.as_str())
+        .collect();
+    let asked = serde_json::to_vec(&(&subject.literal, files)).expect("text is plain data");
+    Some(crate::digest::sha256_hex(asked))
+}
+
+impl RequestDigest {
+    pub(crate) fn of(request: &chat::Request) -> Self {
+        let mut request = Cow::Borrowed(request);
+        // Each daemon writes a change too large to carry to a file anew.
+        let in_file = |subject: &chat::Subject| subject.whole.is_some();
+        if request.subject.as_deref().is_some_and(in_file)
+            && let Some(subject) = &mut request.to_mut().subject
+        {
+            subject.whole = None;
+        }
+        let whole = serde_json::to_vec(&request).expect("a request is plain data");
+        Self {
+            sha256: crate::digest::sha256_hex(whole),
+            version: Some(crate::version().into()),
+            asked: asked(&request),
+        }
+    }
+
+    /// Whether `request` may be the prompt this was made of, whatever its ID
+    /// and words are now. True when nothing of either can tell.
+    pub(crate) fn may_be_of(&self, request: &chat::Request) -> bool {
+        match (&self.asked, asked(request)) {
+            (Some(kept), Some(now)) => *kept == now,
+            _ => true,
+        }
+    }
+
+    pub(crate) fn is_of_this_version(&self) -> bool {
+        self.version.as_deref() == Some(crate::version())
+    }
 }
 
 /// What the Permission reviewer kept before it was an automation, read from
@@ -173,52 +278,171 @@ fn encode(value: &impl serde::Serialize) -> Result<String, String> {
     serde_json::to_string(value).map_err(|error| error.to_string())
 }
 
+fn prompt_answerers_in(db: &rusqlite::Connection) -> Result<Vec<Answerer>, String> {
+    let records: Vec<String> = db
+        .prepare_cached(
+            "SELECT record FROM automations
+             WHERE deleted_ms IS NULL AND enabled = 1
+               AND json_type(record, '$.definition.permission_prompt') IS NOT NULL",
+        )
+        .and_then(|mut statement| {
+            statement
+                .query_map([], |row| row.get(0))?
+                .collect::<rusqlite::Result<_>>()
+        })
+        .map_err(|error| error.to_string())?;
+    Ok(records
+        .iter()
+        .filter_map(|record| serde_json::from_str::<Automation>(record).ok())
+        .filter_map(Answerer::of)
+        .collect())
+}
+
+fn prompt_answering_automations_in(db: &rusqlite::Connection) -> Result<Vec<Uuid>, String> {
+    let ids: Vec<String> = db
+        .prepare_cached(
+            "SELECT id FROM automations
+             WHERE json_type(record, '$.definition.permission_prompt') IS NOT NULL",
+        )
+        .and_then(|mut statement| {
+            statement
+                .query_map([], |row| row.get(0))?
+                .collect::<rusqlite::Result<_>>()
+        })
+        .map_err(|error| error.to_string())?;
+    let mut ids: Vec<Uuid> = ids.iter().filter_map(|id| id.parse().ok()).collect();
+    // Compatibility with the Permission reviewer from before it was an
+    // automation: its sessions carry its old ID even when no automation
+    // row does, as before its built-in is added or after a downgrade.
+    if !ids.contains(&builtin::PERMISSION_REVIEWER_ID) {
+        ids.push(builtin::PERMISSION_REVIEWER_ID);
+    }
+    Ok(ids)
+}
+
+fn prompt_opt_outs_in(db: &rusqlite::Connection) -> Result<Vec<TerminalId>, String> {
+    let sessions: Vec<String> = db
+        .prepare_cached("SELECT session FROM automation_prompt_opt_outs ORDER BY session")
+        .and_then(|mut statement| {
+            statement
+                .query_map([], |row| row.get(0))?
+                .collect::<rusqlite::Result<_>>()
+        })
+        .map_err(|error| error.to_string())?;
+    Ok(sessions
+        .iter()
+        .filter_map(|session| session.parse().ok())
+        .collect())
+}
+
+fn session_answers_prompts_in(
+    db: &rusqlite::Connection,
+    session: TerminalId,
+    own: &[Uuid],
+) -> Result<bool, String> {
+    Ok(
+        super::execution::agent_for_session_in(db, session)?.is_some_and(
+            |agent| matches!(agent.origin, Origin::Automation { id } if own.contains(&id)),
+        ),
+    )
+}
+
 impl Registry {
+    pub(crate) fn prompt_settled_generation(&self) -> u64 {
+        self.prompt_settled_generation
+    }
+
     /// Every automation that answers prompts now.
     pub(crate) fn prompt_answerers(&self) -> Result<Vec<Answerer>, String> {
-        let records: Vec<String> = self
-            .db
-            .prepare_cached(
-                "SELECT record FROM automations
-                 WHERE deleted_ms IS NULL AND enabled = 1
-                   AND json_type(record, '$.definition.permission_prompt') IS NOT NULL",
-            )
-            .and_then(|mut statement| {
-                statement
-                    .query_map([], |row| row.get(0))?
-                    .collect::<rusqlite::Result<_>>()
-            })
-            .map_err(|error| error.to_string())?;
-        Ok(records
-            .iter()
-            .filter_map(|record| serde_json::from_str::<Automation>(record).ok())
-            .filter_map(Answerer::of)
-            .collect())
+        prompt_answerers_in(&self.db)
     }
 
     /// Every automation, removed or not, that has ever answered prompts: their
     /// agents' sessions are instructions, not the person's work.
     pub(crate) fn prompt_answering_automations(&self) -> Result<Vec<Uuid>, String> {
-        let ids: Vec<String> = self
-            .db
-            .prepare_cached(
-                "SELECT id FROM automations
-                 WHERE json_type(record, '$.definition.permission_prompt') IS NOT NULL",
-            )
-            .and_then(|mut statement| {
-                statement
-                    .query_map([], |row| row.get(0))?
-                    .collect::<rusqlite::Result<_>>()
-            })
-            .map_err(|error| error.to_string())?;
-        let mut ids: Vec<Uuid> = ids.iter().filter_map(|id| id.parse().ok()).collect();
-        // Compatibility with the Permission reviewer from before it was an
-        // automation: its sessions carry its old ID even when no automation
-        // row does, as before its built-in is added or after a downgrade.
-        if !ids.contains(&builtin::PERMISSION_REVIEWER_ID) {
-            ids.push(builtin::PERMISSION_REVIEWER_ID);
+        prompt_answering_automations_in(&self.db)
+    }
+
+    /// Turns a permission-prompt automation on or off atomically with
+    /// settling the live waiting prompts that stay the person's across the
+    /// transition:
+    /// - Turning on settles waiting prompts covered by this automation that
+    ///   no already-enabled answerer covers yet.
+    /// - Turning off settles waiting prompts currently routed to this
+    ///   automation so a broader enabled answerer cannot take them over.
+    pub(crate) fn set_prompt_automation_enabled(
+        &mut self,
+        id: Uuid,
+        expected_revision: u64,
+        enabled: bool,
+        confirmed: bool,
+        waiting: &[WaitingSession],
+        now_ms: u64,
+    ) -> Result<Automation, String> {
+        if enabled && !confirmed {
+            return Err(crate::automations::CONFIRM_ENABLING.into());
         }
-        Ok(ids)
+        let tx = self
+            .db
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|error| error.to_string())?;
+        let before = prompt_answerers_in(&tx)?;
+        let automation = super::automations::set_enabled_in(
+            &tx,
+            &self.validated_schema_cookie,
+            id,
+            expected_revision,
+            enabled,
+            None,
+            now_ms,
+        )?;
+        let mut settled_any = false;
+        if !waiting.is_empty() && automation.definition.when.answers_prompts() {
+            let own = prompt_answering_automations_in(&tx)?;
+            let opt_outs: BTreeSet<TerminalId> = prompt_opt_outs_in(&tx)?.into_iter().collect();
+            let newly_enabled = enabled.then(|| Answerer::of(automation.clone())).flatten();
+            for entry in waiting {
+                if session_answers_prompts_in(&tx, entry.session, &own)? {
+                    continue;
+                }
+                let lineage = super::lineage::lineage_in(&tx, entry.session)?
+                    .map_or(entry.session, |lineage| lineage.0);
+                if opt_outs.contains(&entry.session) || opt_outs.contains(&lineage) {
+                    continue;
+                }
+                let project = entry.project.as_deref();
+                let should_settle = if let Some(answerer) = &newly_enabled {
+                    answerer.covers(project) && route(&before, project).is_none()
+                } else if !enabled {
+                    route(&before, project).is_some_and(|winner| winner.id == id)
+                } else {
+                    false
+                };
+                if !should_settle {
+                    continue;
+                }
+                for request in &entry.requests {
+                    if request.only_a_person_answers() {
+                        continue;
+                    }
+                    settle_in(
+                        &tx,
+                        &Settled {
+                            session: entry.session,
+                            request_id: request.id.clone(),
+                            request: SettledRequest::of(request),
+                            at_ms: now_ms,
+                        },
+                    )?;
+                    settled_any = true;
+                }
+            }
+        }
+        tx.commit().map_err(|error| error.to_string())?;
+        if settled_any {
+            self.prompt_settled_generation = self.prompt_settled_generation.wrapping_add(1);
+        }
+        Ok(automation)
     }
 
     pub(crate) fn record_prompt_decision(&self, decision: &Decision) -> Result<(), String> {
@@ -268,14 +492,48 @@ impl Registry {
         at_ms: u64,
         retention_ms: u64,
     ) -> Result<(), String> {
-        let oldest = at_ms.saturating_sub(retention_ms) as i64;
+        self.forget_settled_prompts(at_ms, retention_ms)?;
+        settle_in(
+            &self.db,
+            &Settled {
+                session,
+                request_id: request.id.clone(),
+                request: SettledRequest::of(request),
+                at_ms,
+            },
+        )
+    }
+
+    /// Forgets that `session`'s prompt `request_id` was settled, once an
+    /// automation has answered it: nothing of it is left to the person.
+    pub(crate) fn forget_answered_prompt(
+        &self,
+        session: TerminalId,
+        request_id: &str,
+    ) -> Result<(), String> {
+        self.db
+            .execute(
+                "DELETE FROM automation_prompt_settled WHERE session = ?1 AND request_id = ?2",
+                params![session.to_string(), request_id],
+            )
+            .map(drop)
+            .map_err(|error| error.to_string())
+    }
+
+    /// Forgets the prompts settled `retention_ms` before `now_ms` or earlier.
+    pub(crate) fn forget_settled_prompts(
+        &self,
+        now_ms: u64,
+        retention_ms: u64,
+    ) -> Result<(), String> {
+        let oldest = now_ms.saturating_sub(retention_ms) as i64;
         self.db
             .execute(
                 "DELETE FROM automation_prompt_settled WHERE at_ms <= ?1",
                 [oldest],
             )
-            .map_err(|error| error.to_string())?;
-        settle_in(&self.db, session, request, at_ms)
+            .map(drop)
+            .map_err(|error| error.to_string())
     }
 
     /// The prompts settled within `retention_ms` of `now_ms`, and whether
@@ -286,23 +544,27 @@ impl Registry {
         retention_ms: u64,
     ) -> Result<(Vec<Settled>, bool), String> {
         let oldest = now_ms.saturating_sub(retention_ms) as i64;
-        let rows: Vec<(String, i64, String)> = self
+        let rows: Vec<(String, String, i64, String)> = self
             .db
             .prepare_cached(
-                "SELECT session, at_ms, record FROM automation_prompt_settled WHERE at_ms > ?1",
+                "SELECT session, request_id, at_ms, record FROM automation_prompt_settled
+                 WHERE at_ms > ?1",
             )
             .and_then(|mut statement| {
                 statement
-                    .query_map([oldest], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+                    .query_map([oldest], |row| {
+                        Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+                    })?
                     .collect::<rusqlite::Result<_>>()
             })
             .map_err(|error| error.to_string())?;
         let kept = rows.len();
         let settled: Vec<Settled> = rows
             .into_iter()
-            .filter_map(|(session, at_ms, record)| {
+            .filter_map(|(session, request_id, at_ms, record)| {
                 Some(Settled {
                     session: session.parse().ok()?,
+                    request_id,
                     request: serde_json::from_str(&record).ok()?,
                     at_ms: u64::try_from(at_ms).ok()?,
                 })
@@ -313,19 +575,7 @@ impl Registry {
     }
 
     pub(crate) fn prompt_opt_outs(&self) -> Result<Vec<TerminalId>, String> {
-        let sessions: Vec<String> = self
-            .db
-            .prepare_cached("SELECT session FROM automation_prompt_opt_outs ORDER BY session")
-            .and_then(|mut statement| {
-                statement
-                    .query_map([], |row| row.get(0))?
-                    .collect::<rusqlite::Result<_>>()
-            })
-            .map_err(|error| error.to_string())?;
-        Ok(sessions
-            .iter()
-            .filter_map(|session| session.parse().ok())
-            .collect())
+        prompt_opt_outs_in(&self.db)
     }
 
     /// Turns answering prompts off, or back on, for the lineage `session`.
@@ -339,6 +589,62 @@ impl Registry {
             .execute(statement, [session.to_string()])
             .map(drop)
             .map_err(|error| error.to_string())
+    }
+
+    /// Turns prompt answering back on for `session`'s lineage atomically with
+    /// settling any live waiting prompts of sessions in that lineage so
+    /// prompts waiting while opted out stay the person's.
+    pub(crate) fn opt_in_session_prompts(
+        &mut self,
+        session: TerminalId,
+        waiting: &[(TerminalId, Vec<chat::Request>)],
+        now_ms: u64,
+    ) -> Result<(), String> {
+        let tx = self
+            .db
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|error| error.to_string())?;
+        let lineage =
+            super::lineage::lineage_in(&tx, session)?.map_or(session, |lineage| lineage.0);
+        let removed = tx
+            .execute(
+                "DELETE FROM automation_prompt_opt_outs WHERE session = ?1",
+                [lineage.to_string()],
+            )
+            .map_err(|error| error.to_string())?;
+        let mut settled_any = false;
+        if removed > 0 && !waiting.is_empty() {
+            let own = prompt_answering_automations_in(&tx)?;
+            for (waiting_session, requests) in waiting {
+                let waiting_lineage = super::lineage::lineage_in(&tx, *waiting_session)?
+                    .map_or(*waiting_session, |lineage| lineage.0);
+                if waiting_lineage != lineage
+                    || session_answers_prompts_in(&tx, *waiting_session, &own)?
+                {
+                    continue;
+                }
+                for request in requests {
+                    if request.only_a_person_answers() {
+                        continue;
+                    }
+                    settle_in(
+                        &tx,
+                        &Settled {
+                            session: *waiting_session,
+                            request_id: request.id.clone(),
+                            request: SettledRequest::of(request),
+                            at_ms: now_ms,
+                        },
+                    )?;
+                    settled_any = true;
+                }
+            }
+        }
+        tx.commit().map_err(|error| error.to_string())?;
+        if settled_any {
+            self.prompt_settled_generation = self.prompt_settled_generation.wrapping_add(1);
+        }
+        Ok(())
     }
 
     /// Whether the built-in `key` was ever added, whether or not the person
@@ -395,8 +701,9 @@ impl Registry {
             decision.automation.get_or_insert(automation.id);
             record_decision(&tx, &decision)?;
         }
+        let has_legacy_settled = !legacy.settled.is_empty();
         for settled in &legacy.settled {
-            settle_in(&tx, settled.session, &settled.request, settled.at_ms)?;
+            settle_in(&tx, settled)?;
         }
         tx.execute(
             "INSERT OR IGNORE INTO automation_builtins_added(key, added_ms) VALUES (?1, ?2)",
@@ -409,6 +716,7 @@ impl Registry {
             // left added but off.
             automation = super::automations::set_enabled_in(
                 &tx,
+                &self.validated_schema_cookie,
                 automation.id,
                 automation.revision,
                 true,
@@ -417,6 +725,9 @@ impl Registry {
             )?;
         }
         tx.commit().map_err(|error| error.to_string())?;
+        if has_legacy_settled {
+            self.prompt_settled_generation = self.prompt_settled_generation.wrapping_add(1);
+        }
         Ok(automation)
     }
 
@@ -448,6 +759,184 @@ impl Registry {
             .transpose()
     }
 
+    /// When the messages in `session` start being the person's own, in Unix
+    /// milliseconds: 0 where all of them are, and `None` where none is known
+    /// to be. `conversation` is its provider's ID for the conversation.
+    ///
+    /// An agent that a session or an automation started is told what to do by
+    /// it, in the same place the person writes, and a window that goes on
+    /// with that conversation still shows it. The person's are only those
+    /// after its last run, once it is closed or they took it over: neither
+    /// starts further runs, and what other sessions send later says so.
+    pub(crate) fn person_writes_after(
+        &self,
+        session: TerminalId,
+        conversation: Option<&str>,
+    ) -> Result<Option<u64>, String> {
+        let lineage = self
+            .session_lineage(session)?
+            .map_or(session, |lineage| lineage.0);
+        let mut statement = self
+            .db
+            .prepare_cached(
+                "SELECT a.record,
+                     EXISTS(SELECT 1 FROM agent_policies p WHERE p.agent=a.id AND p.interactive=1),
+                     (SELECT COUNT(*)=COUNT(json_extract(r.record,'$.finished_ms'))
+                      FROM agent_runs r WHERE r.agent=a.id),
+                     (SELECT MAX(json_extract(r.record,'$.finished_ms'))
+                      FROM agent_runs r WHERE r.agent=a.id)
+                 FROM agents a
+                 WHERE a.session_id IN (?1, ?2)
+                     OR a.session_id IN (SELECT session_id FROM session_lineages WHERE lineage=?2)
+                     OR (?3 <> '' AND instr(a.record, ?3) > 0)",
+            )
+            .map_err(|error| error.to_string())?;
+        let agents = statement
+            .query_map(
+                params![
+                    session.to_string(),
+                    lineage.to_string(),
+                    conversation.unwrap_or_default()
+                ],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, bool>(1)?,
+                        row.get::<_, bool>(2)?,
+                        row.get::<_, Option<u64>>(3)?,
+                    ))
+                },
+            )
+            .map_err(|error| error.to_string())?;
+        let mut since = 0;
+        for agent in agents {
+            let (record, taken_over, runs_over, last_run) =
+                agent.map_err(|error| error.to_string())?;
+            let agent: Agent = super::execution::decode(&record)?;
+            if matches!(agent.origin, Origin::User | Origin::Browser) {
+                continue;
+            }
+            if !runs_over || !(agent.closed || taken_over) {
+                return Ok(None);
+            }
+            since = since.max(last_run.unwrap_or(agent.created_ms)).max(1);
+        }
+        Ok(Some(since))
+    }
+
+    /// Leaves out of `asked`, read from a conversation nothing here ties to an
+    /// agent, what another session or an automation is known to have told an
+    /// agent, or may have. A fork repeats what the conversation it came from
+    /// was told, and isn't recorded as one; when it opens with that, none of it
+    /// is known to be the person's. Also returns whether words of the person's
+    /// may be among what is left out.
+    pub(crate) fn without_agents_prompts(&self, mut asked: Asked) -> Result<(Asked, bool), String> {
+        if asked.opening {
+            // Nobody else writes unnamed in a conversation the person opened.
+            let whose = match asked.messages.first() {
+                Some(first) => self.whose(first)?,
+                None => Whose::Persons,
+            };
+            if whose == Whose::Persons {
+                return Ok((asked, false));
+            }
+            let unclear = whose == Whose::Unclear
+                || asked
+                    .messages
+                    .iter()
+                    .any(|message| message.may_lack_words());
+            return Ok((Asked::default(), unclear));
+        }
+        let mut unclear = false;
+        let mut messages = Vec::with_capacity(asked.messages.len());
+        for message in asked.messages {
+            match self.whose(&message)? {
+                Whose::Persons => messages.push(message),
+                Whose::Agents => {}
+                Whose::Unclear => unclear = true,
+            }
+        }
+        asked.messages = messages;
+        Ok((asked, unclear))
+    }
+
+    /// Who wrote `message`, which names no sender, by what sessions and
+    /// automations gave agents.
+    pub(crate) fn whose(&self, message: &chat::asked::Message) -> Result<Whose, String> {
+        let passed_over = if message.may_lack_words() {
+            Whose::Unclear
+        } else {
+            Whose::Agents
+        };
+        // As it was sent, and what is left of it: an agent may have been sent
+        // either.
+        let mut starts = Vec::new();
+        for start in [&message.sent, &message.remains] {
+            let start = start.as_ref().unwrap_or(&message.start);
+            let start = start.replace("\r\n", "\n").trim().to_owned();
+            if !start.is_empty() && !starts.contains(&start) {
+                starts.push(start);
+            }
+        }
+        // One with nothing before what others wrote can't be told from theirs.
+        if starts.is_empty() {
+            return Ok(passed_over);
+        }
+        let mut statement = self
+            .db
+            .prepare_cached(
+                "SELECT json_extract(r.request,'$.prompt')
+                 FROM agent_runs r JOIN agents a ON a.id=r.agent
+                 WHERE json_type(a.origin)='object'
+                     AND instr(json_extract(r.request,'$.prompt'), ?1) > 0",
+            )
+            .map_err(|error| error.to_string())?;
+        // Of a message that isn't given as it was sent, only the opening is
+        // known, which the prompt may go on from.
+        let only_opens = message.left_out > 0 || message.without_context || message.sent.is_some();
+        let mut whose = Whose::Persons;
+        for start in &starts {
+            // Pictures sent with it are named after its words.
+            let line = chat::captions::without_labels(start.lines().next().unwrap_or_default());
+            // Claude shows the record of a command as what one types to run it,
+            // so only this much of the line is sure to stand in the prompt.
+            let (sought, rewritten) = match line.as_bytes().first() {
+                Some(b'!') => (line[1..].trim_start(), true),
+                Some(b'/') => (line.split_whitespace().next().unwrap_or(line), true),
+                _ => (line, false),
+            };
+            let mut prompts = statement
+                .query([sought])
+                .map_err(|error| error.to_string())?;
+            while let Some(row) = prompts.next().map_err(|error| error.to_string())? {
+                let prompt: String = row.get(0).map_err(|error| error.to_string())?;
+                let prompt = prompt.replace("\r\n", "\n");
+                let shown = rewritten
+                    .then(|| chat::protocol::claude::shown_prompt(&prompt))
+                    .flatten();
+                for prompt in [Some(prompt), shown].into_iter().flatten() {
+                    let prompt = prompt.trim();
+                    let holds = || {
+                        start
+                            .strip_prefix(prompt)
+                            .is_some_and(chat::captions::names_files)
+                    };
+                    if prompt.contains(line)
+                        && ((only_opens && prompt.starts_with(start.as_str())) || holds())
+                    {
+                        if ends_alike(message, prompt) {
+                            return Ok(passed_over);
+                        }
+                        // The person may have added to it, or its provider
+                        // changed it.
+                        whose = Whose::Unclear;
+                    }
+                }
+            }
+        }
+        Ok(whose)
+    }
+
     /// What `agent` was first asked to do: the task a session it runs was
     /// started with.
     pub(crate) fn first_agent_prompt(
@@ -465,6 +954,36 @@ impl Registry {
             .map(Option::flatten)
             .map_err(|error| error.to_string())
     }
+}
+
+/// Who wrote a message that names no sender.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Whose {
+    Persons,
+    /// Another session or an automation, which gave it to an agent.
+    Agents,
+    /// It may be either's, or hold words of both.
+    Unclear,
+}
+
+/// Whether `message` ends as `prompt` does, but for the names of files after
+/// it, as far as its end is known.
+fn ends_alike(message: &chat::asked::Message, prompt: &str) -> bool {
+    let end = message.end.trim_end();
+    if end.is_empty() {
+        return true;
+    }
+    // With quotations taken out as they are of the message.
+    let whole = chat::asked::Message::within(usize::MAX, prompt).start;
+    let begins = message.start.trim_start().len() + message.left_out;
+    let names = whole
+        .trim()
+        .get(begins..)
+        .and_then(|rest| end.strip_prefix(rest));
+    // Some of the lines that name files count as quotations.
+    names.is_some_and(|names| {
+        chat::captions::names_files(&names.replace(chat::asked::QUOTATION, ""))
+    })
 }
 
 fn record_decision(db: &rusqlite::Connection, decision: &Decision) -> Result<(), String> {
@@ -489,20 +1008,15 @@ fn record_decision(db: &rusqlite::Connection, decision: &Decision) -> Result<(),
     .map_err(|error| error.to_string())
 }
 
-fn settle_in(
-    db: &rusqlite::Connection,
-    session: TerminalId,
-    request: &chat::Request,
-    at_ms: u64,
-) -> Result<(), String> {
+fn settle_in(db: &rusqlite::Connection, settled: &Settled) -> Result<(), String> {
     db.execute(
         "INSERT OR REPLACE INTO automation_prompt_settled(session, request_id, at_ms, record)
          VALUES (?1, ?2, ?3, ?4)",
         params![
-            session.to_string(),
-            request.id,
-            at_ms as i64,
-            encode(request)?
+            settled.session.to_string(),
+            settled.request_id,
+            settled.at_ms as i64,
+            encode(&settled.request)?
         ],
     )
     .map(drop)

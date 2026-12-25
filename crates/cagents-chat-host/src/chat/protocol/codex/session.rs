@@ -747,10 +747,12 @@ impl Codex {
     }
 
     pub(super) fn resume_child(&mut self, id: &str, step: &mut Step) -> Result<(), String> {
+        let mut params = json!({"threadId":id,"excludeTurns":true,"initialTurnsPage":{"limit":4,"sortDirection":"desc","itemsView":"full"}});
+        self.settle_project(&mut params, !self.chose_permissions);
         self.call(
             step,
             "thread/resume",
-            json!({"threadId":id,"excludeTurns":true,"initialTurnsPage":{"limit":4,"sortDirection":"desc","itemsView":"full"}}),
+            params,
             Pending::ChildResume(id.into()),
         )
     }
@@ -1152,7 +1154,7 @@ impl Codex {
             && !self
                 .pending
                 .values()
-                .any(|pending| matches!(pending, Pending::Skills))
+                .any(|pending| matches!(pending, Pending::Skills | Pending::Limits))
         {
             self.initializing = false;
             self.ready = true;
@@ -1176,7 +1178,7 @@ impl Codex {
         if self
             .pending
             .values()
-            .any(|pending| matches!(pending, Pending::QueueList))
+            .any(|pending| matches!(pending, Pending::QueueList(_)))
         {
             self.queue_stale = true;
             return Ok(());
@@ -1190,7 +1192,7 @@ impl Codex {
             step,
             "thread/queue/list",
             json!({"threadId":self.thread, "limit":64}),
-            Pending::QueueList,
+            Pending::QueueList(std::time::Instant::now()),
         )
     }
 
@@ -1203,7 +1205,7 @@ impl Codex {
             && !self.pending.values().any(|pending| {
                 matches!(
                     pending,
-                    Pending::QueueAdd | Pending::QueueStart | Pending::QueueList
+                    Pending::QueueAdd(_) | Pending::QueueStart(_) | Pending::QueueList(_)
                 )
             })
     }
@@ -1265,8 +1267,8 @@ impl Codex {
             || self.pending.values().any(|pending| {
                 matches!(
                     pending,
-                    Pending::QueueStart
-                        | Pending::QueueDelete(_)
+                    Pending::QueueStart(_)
+                        | Pending::QueueDelete { .. }
                         | Pending::GoalStop { until: Some(_), .. }
                 )
             })
@@ -1278,7 +1280,7 @@ impl Codex {
             step,
             "thread/queue/start",
             json!({"threadId":self.thread,"queuedSubmissionId":id}),
-            Pending::QueueStart,
+            Pending::QueueStart(std::time::Instant::now()),
         )
     }
 
@@ -1411,7 +1413,7 @@ impl Codex {
                 step,
                 "thread/queue/list",
                 json!({"threadId":self.thread, "limit":64, "cursor":cursor}),
-                Pending::QueueList,
+                Pending::QueueList(std::time::Instant::now()),
             )?;
         } else if self.queue_stale {
             self.read_queue(step)?;
@@ -1582,6 +1584,21 @@ impl Codex {
         let cwd = self.cwd.clone();
         self.call(step, "skills/list", json!({"cwds":[cwd]}), Pending::Skills)
     }
+    /// The effort chosen with `model`, or the one its catalog entry names.
+    pub(super) fn chosen_reasoning(&self, model: &str) -> Option<String> {
+        self.reasoning
+            .clone()
+            .or_else(|| self.default_reasoning.get(model).cloned())
+    }
+    /// Says that the chosen model waits for a turn the reader starts.
+    pub(super) fn choice_waits(&self) -> Event {
+        Event::Status {
+            busy: self.activity.is_busy(),
+            detail:
+                "Model/reasoning selection will apply to your next new turn, not the running turn"
+                    .into(),
+        }
+    }
     /// Asks for the chosen model and effort in the running turn as well.
     ///
     /// The choice is staged for the next turn whatever comes of this: Codex
@@ -1595,10 +1612,7 @@ impl Codex {
         ) else {
             return;
         };
-        let reasoning = self
-            .reasoning
-            .clone()
-            .or_else(|| self.default_reasoning.get(&model).cloned());
+        let reasoning = self.chosen_reasoning(&model);
         // Codex reads no effort as the one the turn has, so a default it
         // hasn't named can't be asked for.
         if reasoning.is_none()
@@ -1898,6 +1912,10 @@ impl Codex {
         for turn in turns.iter().rev() {
             let turn_id = string(turn, "id")?;
             let active = turn["status"] == "inProgress";
+            // The transcript holds this turn's messages under their live IDs,
+            // by which these copies can't be matched. A turn known only from
+            // pages is numbered alike each time, so its rows still merge.
+            let shown = self.renumbers_items && self.live_turns.contains(turn_id);
             // Codex keeps a message steered into a turn among that turn's
             // items, after what the agent had done by then.
             let mut placing = crate::chat::turn_work::TurnWork::default();
@@ -1974,7 +1992,8 @@ impl Codex {
                     self.note_file_change(turn_id, value, step);
                 }
                 let mut windows = BTreeMap::new();
-                let parsed = if self.repeats_spawn(turn_id, value) {
+                let parsed = if (shown && is_numbered(value)) || self.repeats_spawn(turn_id, value)
+                {
                     Vec::new()
                 } else {
                     parse_item_with_windows(value, !active, turn_id, |id, window| {
@@ -2016,6 +2035,15 @@ impl Codex {
                 items.push(failed_marker(turn_id, errors::error_report(&turn["error"])));
             }
         }
+        // Only now is the page known to be valid. One refused above shows
+        // nothing, and is read again.
+        self.live_turns.extend(
+            turns
+                .iter()
+                .filter(|turn| turn["status"] == "inProgress")
+                .filter_map(|turn| turn["id"].as_str())
+                .map(str::to_owned),
+        );
         if !earlier {
             self.child_history_outcome(turns.first(), step);
         }
@@ -2457,7 +2485,9 @@ impl Codex {
                 // the command would run.
                 let details = command_approval_details(params);
                 let network = details.contains_key("networkApprovalContext");
-                let runs = !details.contains_key("kind") || details["kind"] == "humanCommand";
+                let kind = details.get("kind");
+                let runs = kind.is_none_or(|kind| kind == "humanCommand");
+                let continues = kind.is_some_and(|kind| kind == "writeStdin");
                 if runs && !network {
                     asked = terms::Asked::Command;
                 }
@@ -2465,17 +2495,19 @@ impl Codex {
                     format!("{agent} wants to use the network")
                 } else if runs {
                     format!("{agent} wants to run a command")
-                } else if details["kind"] == "writeStdin" {
+                } else if continues {
                     format!("{agent} wants to continue a command")
                 } else {
-                    // A kind of request a later Codex adds is not known to
-                    // be about what its command says.
-                    subject.unshown =
-                        "This version of cagents doesn\u{2019}t know this kind of request.".into();
                     format!("{agent} asks to continue")
                 };
+                // A kind of request a later Codex adds is not known to be
+                // about what its command says.
+                let known = runs || continues;
+                if !known {
+                    subject.unshown = chat::subject::UNKNOWN_KIND.into();
+                }
                 subject.literal = params["command"].as_str().unwrap_or_default().to_owned();
-                if subject.literal.trim().is_empty() && !network {
+                if subject.literal.trim().is_empty() && !network && known {
                     subject.unshown =
                         "Codex didn\u{2019}t say which command it wants to run.".into();
                 }
@@ -2519,11 +2551,7 @@ impl Codex {
                 }
                 let mut beyond_parts = String::new();
                 if !kinds.is_empty() {
-                    unshown.push(
-                        "This version of cagents doesn\u{2019}t know what Codex would do to a \
-                         file here."
-                            .into(),
-                    );
+                    unshown.push(chat::subject::UNKNOWN_CHANGE.into());
                     let (named, patches) = take_unknown(&mut changes, &kinds);
                     beyond_parts = format!("\nUnknown kind of change:\n{named}\n{patches}");
                     subject.detail("Unknown kind", named);
@@ -2712,6 +2740,7 @@ impl Codex {
             // answer; see its terms.
             subject.allows = None;
         }
+        let for_a_person = subject.is_for_a_person();
         step.events.push(Event::Request(Request {
             kind: match &kind {
                 RequestKind::Decision | RequestKind::Permissions => chat::RequestKind::Approval,
@@ -2742,6 +2771,7 @@ impl Codex {
                 frame,
                 actions,
                 kind,
+                for_a_person,
             },
         );
         Ok(())

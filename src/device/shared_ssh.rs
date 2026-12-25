@@ -19,10 +19,14 @@
 //! directory, or a socket path SSH cannot bind, shares no master and
 //! connects on its own as before.
 //!
-//! The user's own multiplexing comes first. Where their SSH configuration
-//! sets a `ControlMaster` or `ControlPath` for the destination, sessions add
-//! no control options and ride whatever the user configured, as they did
-//! before masters were shared.
+//! The user's own multiplexing comes first. While a master listens at the
+//! `ControlPath` their SSH configuration has for the destination, sessions
+//! add only `ControlMaster=no`: they ride it, and never become one, which
+//! would end with them. While none does, they share a master here as for any
+//! other destination, which leaves the user's socket alone. Theirs may open
+//! or close between that look and SSH's start. A session that found it open
+//! then connects on its own, and the next one shares; one that found it
+//! closed keeps to the master here.
 //!
 //! Generations. A master whose connection died without its knowing, as over
 //! a sleep or a network change, still accepts sessions on its socket until
@@ -81,7 +85,7 @@ pub(super) const DIAL_POLL: Duration = Duration::from_millis(200);
 /// device. Through a live master that takes a round trip or two; one that
 /// lost its connection without knowing would hold the session until its
 /// keepalives give up, 45 s later.
-pub(super) const JOIN_REACH: Duration = Duration::from_secs(8);
+pub(super) const JOIN_REACH: Duration = Duration::from_secs(2);
 /// After a down record expired this long ago, the next failure counts as the
 /// first again.
 const DOWN_FORGOTTEN: Duration = Duration::from_secs(300);
@@ -98,19 +102,27 @@ const RECORD_LIMIT: u64 = 4096;
 /// How long reading the user's SSH configuration for a destination may take.
 const CONFIGURATION_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Whether this process may start a shared master: only a window, and not one
-/// started in a cagents terminal or by an agent, whose process owner may stop
-/// everything its processes leave behind, a detached master included.
+/// Whether this process may start a shared master: only a window or the
+/// background service (`cagentsd`), and not one started in a cagents terminal
+/// or by an agent, whose process owner may stop everything its processes leave
+/// behind, a detached master included.
 static LEADS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Lets this process start the shared masters others join, unless it was
-/// started in a cagents terminal or by an agent. Called once by a window.
-/// Every other process only joins a master that is already there.
+/// started in a cagents terminal or by an agent. Called once by a window or
+/// the background service (`cagentsd`). Every other process only joins a
+/// master that is already there.
 pub fn lead_shared_ssh_masters() {
     let launched = crate::account::LAUNCH_MARKERS
         .iter()
         .any(|marker| std::env::var_os(marker).is_some());
     LEADS.store(!launched, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether this process may still lead shared masters, without running a
+/// scope trial.
+pub(super) fn may_lead_shared_masters() -> bool {
+    LEADS.load(std::sync::atomic::Ordering::Relaxed) && scope::USER.may_lead()
 }
 
 /// Whether this process may start a shared master now: it was let lead, and
@@ -126,9 +138,10 @@ pub(super) enum Admission {
     /// Another session is dialling the device; its master or its record
     /// answers soon.
     Wait,
-    /// The device was found down and is not due another try. Its waiting
-    /// connections fail as the dial that found it did.
-    Down(UnreachableReason),
+    /// The device was found down and is not due another try until the
+    /// recorded time. Its waiting connections fail as the dial that found it
+    /// did.
+    Down(UnreachableReason, SystemTime),
 }
 
 /// How a session connects.
@@ -140,11 +153,15 @@ pub(super) struct Plan {
     /// Held from a dial until its session is greeted or has ended, its
     /// record written, so others wait for it rather than dial beside it.
     pub(super) dial: Option<DialLock>,
+    /// Connect timeout override used when falling back after an unreached
+    /// shared master, so the combined dial stays within [`CONNECT_TIMEOUT`].
+    pub(super) connect_timeout: Option<Duration>,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(super) enum Route {
-    /// A connection of its own, or the user's own multiplexing.
+    /// Through the user's own master where one listens, or a connection of
+    /// its own.
     #[default]
     Alone,
     /// Through a shared master that listens.
@@ -164,11 +181,18 @@ impl Route {
 
 /// How a connection beside the window's sessions reaches `host`: through the
 /// shared master where one listens, or on its own. It never starts one.
-#[cfg(feature = "ui")]
+#[cfg(any(feature = "ui", feature = "host"))]
 pub(super) fn joining(host: &str) -> Route {
     Destination::of(host)
         .and_then(|destination| destination.listening())
         .map_or(Route::Alone, Route::Join)
+}
+
+/// When a session last reached `host`, or `None` if none did since this
+/// computer started.
+#[cfg(feature = "host")]
+pub(super) fn reached(host: &str) -> Option<SystemTime> {
+    Destination::of(host)?.read_reached()
 }
 
 /// One generation of a destination's shared master.
@@ -184,11 +208,11 @@ pub(super) struct Destination {
     directory: PathBuf,
     host: String,
     name: String,
-    /// Whether the user multiplexes the destination themselves, in which case
-    /// its sessions share no master here. Asked only once a session is about
-    /// to connect and its route depends on the answer, since reading the
-    /// user's configuration runs `ssh -G`.
-    configured: fn(&str) -> bool,
+    /// Whether the user's own multiplexing carries sessions to the
+    /// destination now, in which case they share no master here. Asked only
+    /// once a session is about to connect and its route depends on the
+    /// answer, since reading the user's configuration runs `ssh -G`.
+    users_own: fn(&str) -> bool,
     lock: PathBuf,
     down: PathBuf,
     reached: PathBuf,
@@ -205,7 +229,7 @@ impl Destination {
         // As the daemon bridges prepare it.
         crate::secure_file::prepare_private_directory(&runtime).ok()?;
         Some(Self {
-            configured: configured_multiplexing,
+            users_own: users_own_carries,
             ..Self::in_directory(&runtime, host)?
         })
     }
@@ -223,31 +247,25 @@ impl Destination {
             reached: directory.join(format!("{name}.reached")),
             generation: directory.join(format!("{name}.generation")),
             host: host.to_owned(),
-            configured: |_| false,
+            users_own: |_| false,
             name,
             directory,
         })
     }
 
-    /// The same destination where `configured` says whether the user
-    /// multiplexes it themselves.
+    /// The same destination where `users_own` says whether the user's own
+    /// multiplexing carries sessions to it.
     #[cfg(test)]
-    pub(super) fn configured(mut self, configured: fn(&str) -> bool) -> Self {
-        self.configured = configured;
+    fn users_own(mut self, users_own: fn(&str) -> bool) -> Self {
+        self.users_own = users_own;
         self
-    }
-
-    /// The same destination where the user multiplexes it themselves.
-    #[cfg(test)]
-    pub(super) fn configured_by_user(self) -> Self {
-        self.configured(|_| true)
     }
 
     /// The current generation's master, when sessions may share one and SSH
     /// can bind its socket here.
     pub(super) fn master(&self) -> Option<Master> {
         self.generation_master()
-            .filter(|_| !(self.configured)(&self.host))
+            .filter(|_| !(self.users_own)(&self.host))
     }
 
     /// The current generation's master, where it listens and sessions may
@@ -255,11 +273,11 @@ impl Destination {
     fn listening(&self) -> Option<Master> {
         self.generation_master()
             .filter(|master| master_listening(&master.control))
-            .filter(|_| !(self.configured)(&self.host))
+            .filter(|_| !(self.users_own)(&self.host))
     }
 
     /// The current generation's master, if SSH can bind its socket here,
-    /// whether or not the user's configuration lets sessions share it.
+    /// whether or not the user's own carries sessions instead.
     fn generation_master(&self) -> Option<Master> {
         let generation = self.read_generation();
         let control =
@@ -272,26 +290,30 @@ impl Destination {
 
     /// How a session may connect now, and whether it holds the dial lock.
     ///
-    /// While the device is known down, no `no_start` session dials, and
+    /// While the device is known down, no unattended session dials, and
     /// neither does one that has been waiting since before the dial that
     /// found it down began. Beside a listening master, any session joins it
     /// at once. A session that `leads` takes the dial lock to start the
     /// master; so does one that would connect on its own while the device
     /// may be down, so that one dial finds out for all. Only one holds the
-    /// lock at a time, until the device is reached. The rest wait for that
-    /// dial, but not past `DIAL_WAIT`, after which they connect on their
-    /// own. Otherwise sessions that connect on their own do so at once,
-    /// side by side.
+    /// lock at a time, until the device is reached. Unattended sessions and
+    /// processes that may lead wait for that dial, but not past `DIAL_WAIT`,
+    /// after which they connect on their own; an explicit non-leading command
+    /// connects on its own right away rather than wait behind a hung dial.
+    /// Otherwise sessions that connect on their own do so at once, side by
+    /// side.
     ///
     /// `leads`, which may try a scope, and the user's configuration, read
     /// by `ssh -G`, are asked only once this session is to connect and its
     /// route depends on them: a session held back by a down record or by
-    /// another's dial runs neither. They are asked before the dial lock is
-    /// taken, so that the lock, which others wait on, covers only the dial.
+    /// another's dial, or one whose `may_lead` is false, runs neither. They
+    /// are asked before the dial lock is taken, so that the lock, which
+    /// others wait on, covers only the dial.
     pub(super) fn admission(
         &self,
-        no_start: bool,
+        unattended: bool,
         waiting_since: Option<SystemTime>,
+        may_lead: bool,
         leads: impl FnOnce() -> bool,
         now: SystemTime,
     ) -> Admission {
@@ -299,10 +321,12 @@ impl Destination {
             self.read_down()
                 .filter(|down| down.holds(now))
                 .filter(|down| {
-                    no_start
+                    unattended
                         || waiting_since.is_some_and(|since| millis(down.dialled) >= millis(since))
                 })
-                .map(|down| Admission::Down(UnreachableReason::Reported(down.reason)))
+                .map(|down| {
+                    Admission::Down(UnreachableReason::Reported(down.reason), down.retry_after)
+                })
         };
         if let Some(down) = held_back() {
             return down;
@@ -312,6 +336,7 @@ impl Destination {
                 destination: Some(self.clone()),
                 route,
                 dial,
+                connect_timeout: None,
             })
         };
         if let Some(master) = self.listening() {
@@ -325,32 +350,39 @@ impl Destination {
         }
         let in_doubt = self.in_doubt(now);
         // A dial under way may bring up a master to join or find the device
-        // down; a connection of its own to a device lately reached, which
-        // keeps no one else waiting, waits for it too.
+        // down. Unattended sessions and leading processes wait for it; an
+        // explicit non-leading command connects on its own so a hung dial
+        // never makes it wait out two connect timeouts.
         if self.dialling() {
-            return Admission::Wait;
+            return if unattended || may_lead {
+                Admission::Wait
+            } else {
+                plan(Route::Alone, None)
+            };
         }
-        let take_lock = || match self.begin_dial() {
-            Ok(dial) => Ok(dial),
-            Err(fs::TryLockError::WouldBlock) => Err(Admission::Wait),
-            Err(fs::TryLockError::Error(error)) => {
-                tracing::debug!(%error, "could not take the SSH dial lock");
-                Err(plan(Route::Alone, None))
-            }
-        };
         // Its first scope trial and `ssh -G`, each bounded at 5 s and
         // usually milliseconds, then kept for the process, run before the
         // lock, so they never count against the others' `DIAL_WAIT`.
-        let master = if leads() { self.master() } else { None };
+        let may_lead = may_lead && leads() && self.master().is_some();
         // While the device may be down, this session dials for all, so it
         // takes the lock even to connect on its own. Outside doubt, a
         // connection of its own takes no lock.
-        if !in_doubt && master.is_none() {
+        if !in_doubt && !may_lead {
             return plan(Route::Alone, None);
         }
-        let dial = match take_lock() {
+        let dial = match self.begin_dial() {
             Ok(dial) => dial,
-            Err(admission) => return admission,
+            Err(fs::TryLockError::WouldBlock) => {
+                return if unattended || may_lead {
+                    Admission::Wait
+                } else {
+                    plan(Route::Alone, None)
+                };
+            }
+            Err(fs::TryLockError::Error(error)) => {
+                tracing::debug!(%error, "could not take the SSH dial lock");
+                return plan(Route::Alone, None);
+            }
         };
         // A dial that let go of the lock while this session read may have
         // found the device down, or started a master.
@@ -360,9 +392,12 @@ impl Destination {
         if let Some(master) = self.listening() {
             return plan(Route::Join(master), None);
         }
-        match master {
-            Some(master) => plan(Route::Lead(master), Some(dial)),
-            None => plan(Route::Alone, Some(dial)),
+        // Re-read the generation under the dial lock: another session may
+        // have retired the previous master while `leads` or `ssh -G` ran.
+        if may_lead && let Some(master) = self.generation_master() {
+            plan(Route::Lead(master), Some(dial))
+        } else {
+            plan(Route::Alone, Some(dial))
         }
     }
 
@@ -677,27 +712,61 @@ fn private_directory(directory: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Whether the user's own SSH configuration multiplexes `host`, as
-/// `ssh -G` resolves it. Read once per destination for the life of the
-/// process. When it cannot be read, the user's configuration is left to
-/// decide, as though it did.
-fn configured_multiplexing(host: &str) -> bool {
-    static CONFIGURED: LazyLock<Mutex<HashMap<String, bool>>> = LazyLock::new(Default::default);
-    if let Some(&configured) = CONFIGURED
+/// Whether the user's own multiplexing carries sessions to `host` now. Their
+/// configuration is read once per destination for the life of the process;
+/// whether a master of theirs listens is asked every time.
+fn users_own_carries(host: &str) -> bool {
+    static READ: LazyLock<Mutex<HashMap<String, Multiplexing>>> = LazyLock::new(Default::default);
+    let read = READ
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .get(host)
-    {
-        return configured;
+        .cloned();
+    let multiplexing = read.unwrap_or_else(|| {
+        let configuration = resolved_configuration(configuration_command(host, None));
+        let multiplexing = Multiplexing::of(configuration.as_deref());
+        READ.lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(host.to_owned(), multiplexing.clone());
+        multiplexing
+    });
+    multiplexing.carries()
+}
+
+/// What the user's own SSH configuration says of multiplexing a destination.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Multiplexing {
+    /// It could not be read, so it is left to decide.
+    Unread,
+    /// It has no socket for a master, without which `ControlMaster` does
+    /// nothing.
+    Off,
+    /// Its `ControlPath`, where a master of the user's may listen, whatever
+    /// its `ControlMaster`.
+    At(String),
+}
+
+impl Multiplexing {
+    /// By what `ssh -G` printed, which has the path with its tokens replaced.
+    fn of(configuration: Option<&str>) -> Self {
+        let Some(configuration) = configuration else {
+            return Self::Unread;
+        };
+        configuration
+            .lines()
+            .find_map(|line| line.strip_prefix("controlpath "))
+            .filter(|path| *path != "none")
+            .map_or(Self::Off, |path| Self::At(path.to_owned()))
     }
-    let configured = resolved_configuration(configuration_command(host, None))
-        .as_deref()
-        .is_none_or(multiplexes);
-    CONFIGURED
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .insert(host.to_owned(), configured);
-    configured
+
+    /// Whether sessions go by it now rather than share a master here.
+    fn carries(&self) -> bool {
+        match self {
+            Self::Unread => true,
+            Self::Off => false,
+            Self::At(path) => master_listening(path),
+        }
+    }
 }
 
 /// `ssh -G` for `host`, by the user's configuration or by `file`.
@@ -737,20 +806,6 @@ fn resolved_configuration(mut command: Command) -> Option<String> {
             None
         }
     }
-}
-
-/// Whether resolved SSH configuration multiplexes: a `ControlMaster` other
-/// than `no`, or any `ControlPath`, which the user may have a master of
-/// their own listening on.
-fn multiplexes(configuration: &str) -> bool {
-    configuration.lines().any(|line| {
-        let mut words = line.split_whitespace();
-        match (words.next(), words.next()) {
-            (Some("controlmaster"), Some(value)) => !matches!(value, "false" | "no"),
-            (Some("controlpath"), Some(value)) => value != "none",
-            _ => false,
-        }
-    })
 }
 
 /// The transient scope a shared master starts in.
@@ -855,6 +910,19 @@ pub(super) mod scope {
             }
         }
 
+        /// Whether this process may still have a scope of its own, without
+        /// running a trial: true before the first trial and while the last
+        /// passed, false once a trial has failed.
+        pub(in crate::device) fn may_lead(&self) -> bool {
+            if !cfg!(target_os = "linux") {
+                return true;
+            }
+            if self.failed.load(Ordering::Relaxed) {
+                return false;
+            }
+            self.tried.get().copied().unwrap_or(true)
+        }
+
         /// Whether a master can have a scope of its own: always where none
         /// is needed, and on Linux while the trial passes, tried once per
         /// process and again only when a dial looks as though its scope
@@ -874,7 +942,7 @@ pub(super) mod scope {
                 Err(why) => {
                     tracing::info!(
                         %why,
-                        "no systemd user scope for a shared SSH connection; this window only joins one"
+                        "no systemd user scope for a shared SSH connection; this process only joins one"
                     );
                     false
                 }
@@ -915,7 +983,7 @@ pub(super) mod scope {
                         }
                         Err(why) => {
                             if !self.failed.swap(true, Ordering::Relaxed) {
-                                tracing::info!(%said, %why, "no systemd user scope for a shared SSH connection; this window only joins one");
+                                tracing::info!(%said, %why, "no systemd user scope for a shared SSH connection; this process only joins one");
                             }
                         }
                     }
@@ -954,7 +1022,7 @@ pub(super) mod scope {
         }
 
         /// Whether no trial is under way.
-        #[cfg(all(test, not(any(feature = "host", feature = "ui"))))]
+        #[cfg(test)]
         pub(in crate::device) fn settled(&self) -> bool {
             !self.trying.load(Ordering::Acquire)
         }
@@ -1100,7 +1168,7 @@ mod tests {
             .record_down("no route", now - SLOW, now)
             .unwrap();
         assert_eq!(destination.down_reason(now).as_deref(), Some("no route"));
-        let Admission::Start(plan) = destination.admission(false, None, || true, now) else {
+        let Admission::Start(plan) = destination.admission(false, None, true, || true, now) else {
             panic!("an explicit session tries")
         };
         assert_eq!(plan.route, Route::Alone);
@@ -1209,7 +1277,7 @@ mod tests {
         destination.record_down(reason, now - SLOW, now).unwrap();
         assert_eq!(destination.down_reason(now), None);
         assert_eq!(
-            route(destination.admission(false, None, || false, now)),
+            route(destination.admission(false, None, false, || false, now)),
             (Route::Alone, false),
             "not in doubt"
         );
@@ -1253,7 +1321,7 @@ mod tests {
 
     fn reported(admission: Admission) -> Option<String> {
         match admission {
-            Admission::Down(UnreachableReason::Reported(reason)) => Some(reason),
+            Admission::Down(UnreachableReason::Reported(reason), _) => Some(reason),
             _ => None,
         }
     }
@@ -1265,9 +1333,12 @@ mod tests {
         }
     }
 
-    /// One session at a time dials, and only a window's may become the
-    /// master; any other session waits for it, but not past `DIAL_WAIT`, and
-    /// then connects on its own rather than race it for the socket.
+    /// One session at a time dials, and only a window or the background
+    /// service may become the master; unattended sessions and other leading
+    /// processes wait for it, up to `DIAL_WAIT`, and then connect on their
+    /// own rather than race it for the socket. An explicit non-leading command
+    /// connects on its own right away so a hung dial never stacks two connect
+    /// timeouts.
     #[test]
     fn admission_shares_one_dial() {
         let root = tempfile::tempdir().unwrap();
@@ -1278,22 +1349,27 @@ mod tests {
             route: Route::Lead(leading),
             dial: Some(dial),
             ..
-        }) = destination.admission(true, None, || true, now)
+        }) = destination.admission(true, None, true, || true, now)
         else {
-            panic!("a window leading a dial holds the lock")
+            panic!("a leading process holds the dial lock")
         };
         assert_eq!(leading, master);
-        for (no_start, leads) in [(true, true), (false, true), (true, false), (false, false)] {
+        for (unattended, may_lead) in [(true, true), (false, true), (true, false)] {
             assert!(
                 matches!(
-                    destination.admission(no_start, Some(now), || leads, now),
+                    destination.admission(unattended, Some(now), may_lead, || may_lead, now),
                     Admission::Wait
                 ),
-                "waits on the dial: {no_start} {leads}"
+                "waits on the dial: {unattended} {may_lead}"
             );
         }
         assert_eq!(
-            route(destination.admission(true, Some(now), || true, now + DIAL_WAIT)),
+            route(destination.admission(false, Some(now), false, || false, now)),
+            (Route::Alone, false),
+            "explicit non-leading command does not wait on an in-flight dial"
+        );
+        assert_eq!(
+            route(destination.admission(true, Some(now), true, || true, now + DIAL_WAIT)),
             (Route::Alone, false)
         );
         drop(dial);
@@ -1303,9 +1379,14 @@ mod tests {
         fs::remove_file(&destination.lock).unwrap();
         std::os::unix::fs::symlink("/nonexistent", &destination.lock).unwrap();
         assert_eq!(
-            route(destination.admission(false, None, || true, now)),
+            route(destination.admission(false, None, true, || true, now)),
             (Route::Alone, false)
         );
+    }
+
+    #[test]
+    fn join_reach_is_two_seconds() {
+        assert_eq!(JOIN_REACH, Duration::from_secs(2));
     }
 
     /// A down record holds back unattended sessions, and any session that
@@ -1321,65 +1402,114 @@ mod tests {
             .record_down("Connection timed out", dialled, failed)
             .unwrap();
         assert_eq!(
-            reported(destination.admission(true, None, || true, failed)).as_deref(),
+            reported(destination.admission(true, None, true, || true, failed)).as_deref(),
             Some("Connection timed out")
         );
         // An explicit session that waited on that dial takes its verdict...
         assert_eq!(
-            reported(destination.admission(false, Some(dialled), || true, failed)).as_deref(),
+            reported(destination.admission(false, Some(dialled), true, || true, failed)).as_deref(),
             Some("Connection timed out")
         );
         // ...but one that began waiting after the dial did tries, as does
         // one that did not wait.
         for since in [Some(dialled + Duration::from_secs(10)), None] {
             assert!(matches!(
-                route(destination.admission(false, since, || true, failed)),
+                route(destination.admission(false, since, true, || true, failed)),
                 (Route::Lead(_), true)
             ));
         }
     }
 
-    /// Where the user multiplexes the destination themselves, sessions use
-    /// their settings: no shared master.
+    /// A master of the user's own carries sessions while it listens, even
+    /// beside one here. Before it opens and after it closes, they start and
+    /// join the one here, as for anyone who multiplexes nothing.
     #[test]
-    fn a_destination_the_user_multiplexes_shares_no_master() {
+    fn sessions_ride_the_users_own_master_only_while_it_listens() {
+        use std::{
+            net::Shutdown,
+            os::{
+                fd::OwnedFd,
+                unix::net::{UnixListener, UnixStream},
+            },
+            sync::OnceLock,
+        };
+        static THEIRS: OnceLock<String> = OnceLock::new();
+        fn theirs(_: &str) -> bool {
+            Multiplexing::At(THEIRS.get().unwrap().clone()).carries()
+        }
         let root = tempfile::tempdir().unwrap();
-        let destination = destination(root.path()).configured_by_user();
+        let path = THEIRS.get_or_init(|| root.path().join("cm").to_str().unwrap().to_owned());
+        let destination = destination(root.path()).users_own(theirs);
+        let now = SystemTime::now();
+        let next = || route(destination.admission(false, None, true, || true, now));
+
+        // Configured, theirs closed.
+        let (Route::Lead(master), true) = next() else {
+            panic!("starts a master here")
+        };
+        // Theirs opens.
+        let open = UnixListener::bind(path).unwrap();
+        assert_eq!(destination.master(), None);
+        assert_eq!(next(), (Route::Alone, false));
+        let _here = UnixListener::bind(&master.control).unwrap();
+        assert_eq!(destination.listening(), None);
+        assert_eq!(next(), (Route::Alone, false));
+        // Theirs closes, and leaves its socket behind as one that is killed
+        // does. Shut down first: a process that another test is starting may
+        // still hold a copy of the listener, which would go on listening.
+        let _ = UnixStream::from(OwnedFd::from(open)).shutdown(Shutdown::Both);
+        assert!(Path::new(path).exists());
+        assert_eq!(destination.listening(), Some(master.clone()));
+        assert_eq!(next(), (Route::Join(master), false));
+    }
+
+    /// Where the user's configuration cannot be read, it decides: no shared
+    /// master.
+    #[test]
+    fn an_unread_configuration_shares_no_master() {
+        let root = tempfile::tempdir().unwrap();
+        let destination = destination(root.path()).users_own(|_| Multiplexing::of(None).carries());
         assert_eq!(destination.master(), None);
         assert_eq!(
-            route(destination.admission(false, None, || true, SystemTime::now())),
+            route(destination.admission(false, None, true, || true, SystemTime::now())),
             (Route::Alone, false)
         );
     }
 
     /// Sessions that connect on their own, as from commands, go side by side
-    /// to a device lately reached, waiting only for a dial under way. While
-    /// the device may be down, one dial at a time finds out for all.
+    /// to a device lately reached, and do not wait behind another process's
+    /// in-flight dial. While the device may be down, an explicit non-leading
+    /// dial still takes the lock when free so unattended sessions wait for
+    /// what it finds, while another explicit command connects on its own.
     #[test]
     fn connections_of_their_own_go_side_by_side_unless_the_device_may_be_down() {
-        for configured_by_user in [false, true] {
+        for users_own in [false, true] {
             let root = tempfile::tempdir().unwrap();
             let destination = destination(root.path());
-            let destination = if configured_by_user {
-                destination.configured_by_user()
+            let destination = if users_own {
+                destination.users_own(|_| true)
             } else {
                 destination
             };
             let now = whole(SystemTime::now());
             for _ in 0..3 {
                 assert_eq!(
-                    route(destination.admission(false, None, || false, now)),
+                    route(destination.admission(false, None, false, || false, now)),
                     (Route::Alone, false),
                     "takes no lock"
                 );
             }
-            // Another dial under way, which may start a master or find the
-            // device down: wait for what it finds.
+            // Another dial under way: unattended sessions wait for it, while
+            // an explicit non-leading command connects on its own right away.
             let dial = destination.begin_dial().unwrap();
             assert!(matches!(
-                destination.admission(false, Some(now), || false, now),
+                destination.admission(true, Some(now), false, || false, now),
                 Admission::Wait
             ));
+            assert_eq!(
+                route(destination.admission(false, Some(now), false, || false, now)),
+                (Route::Alone, false)
+            );
             drop(dial);
 
             // A dial found the device down; its record has expired, but the
@@ -1388,7 +1518,8 @@ mod tests {
                 .record_down("Connection timed out", now - SLOW, now)
                 .unwrap();
             let later = now + Duration::from_secs(20);
-            let Admission::Start(first) = destination.admission(false, None, || false, later)
+            let Admission::Start(first) =
+                destination.admission(false, None, false, || false, later)
             else {
                 panic!("dials")
             };
@@ -1397,21 +1528,25 @@ mod tests {
                 (Route::Alone, true)
             );
             assert!(matches!(
-                destination.admission(false, Some(later), || false, later),
+                destination.admission(true, Some(later), false, || false, later),
                 Admission::Wait
             ));
+            assert_eq!(
+                route(destination.admission(false, Some(later), false, || false, later)),
+                (Route::Alone, false)
+            );
             drop(first);
             // Long after, the device is no longer in doubt.
             let forgotten = later + DOWN_FORGOTTEN + DOWN_LONGEST;
             assert_eq!(
-                route(destination.admission(false, None, || false, forgotten)),
+                route(destination.admission(false, None, false, || false, forgotten)),
                 (Route::Alone, false)
             );
         }
     }
 
-    /// A window's sessions read the user's SSH configuration, by `ssh -G`,
-    /// and try a scope only once one is let dial and its route depends on
+    /// A leading process reads the user's SSH configuration, by `ssh -G`,
+    /// and tries a scope only once one is let dial and its route depends on
     /// them: not while the device is found down or another dial is under
     /// way, and not for a connection of its own.
     #[test]
@@ -1423,8 +1558,8 @@ mod tests {
             false
         }
         let root = tempfile::tempdir().unwrap();
-        let window = destination(root.path()).configured(read);
-        let other = destination(root.path()).configured(read);
+        let window = destination(root.path()).users_own(read);
+        let other = destination(root.path()).users_own(read);
         let trials = std::cell::Cell::new(0);
         let leads = || {
             trials.set(trials.get() + 1);
@@ -1437,61 +1572,122 @@ mod tests {
         window
             .record_down("Connection timed out", now - SLOW, now)
             .unwrap();
-        assert!(reported(window.admission(true, None, leads, now)).is_some());
+        assert!(reported(window.admission(true, None, true, leads, now)).is_some());
         // Another process's dial, while the device may be down or not.
         let forgotten = now + DOWN_FORGOTTEN + DOWN_LONGEST;
         let dial = other.begin_dial().unwrap();
         for when in [now, forgotten] {
             assert!(matches!(
-                window.admission(false, None, leads, when),
+                window.admission(false, None, true, leads, when),
                 Admission::Wait
             ));
+            // An explicit non-leading command bypasses the dial lock without
+            // running a scope trial or reading SSH config.
+            assert_eq!(
+                route(window.admission(false, None, false, leads, when)),
+                (Route::Alone, false)
+            );
         }
         drop(dial);
         // A connection of its own, as from a command, needs neither.
         assert_eq!(
-            route(window.admission(false, None, || false, forgotten)),
+            route(window.admission(false, None, false, leads, forgotten)),
             (Route::Alone, false)
         );
         assert_eq!(asked(), (0, 0), "nothing read before a dial");
 
-        let Admission::Start(plan) = window.admission(false, None, leads, forgotten) else {
+        let Admission::Start(plan) = window.admission(false, None, true, leads, forgotten) else {
             panic!("dials")
         };
         assert!(matches!(plan.route, Route::Lead(_)));
         assert_eq!(asked(), (1, 1), "read once the window dials");
         drop(plan);
         // While the device may be down, only once no other session dials.
-        let (route, dialling) = route(window.admission(false, None, leads, now));
+        let (route, dialling) = route(window.admission(false, None, true, leads, now));
         assert!(matches!(route, Route::Lead(_)) && dialling);
         assert_eq!(asked(), (2, 2));
     }
 
+    /// A master retired while this session read the user's SSH configuration,
+    /// before it took the dial lock, must not be led again: once the lock is
+    /// held, the session leads the current generation.
     #[test]
-    fn resolved_configuration_says_whether_the_user_multiplexes() {
-        let defaults =
-            "user marvin\nhostname studio\nport 22\ncontrolmaster false\ncontrolpersist no\n";
-        assert!(!multiplexes(defaults));
-        assert!(multiplexes(
-            "controlmaster auto\ncontrolpath /home/marvin/.ssh/cm-%C\ncontrolpersist 600\n"
-        ));
-        assert!(multiplexes("controlmaster true\n"));
-        assert!(multiplexes(
-            "controlmaster false\ncontrolpath /tmp/master\n"
-        ));
-        assert!(!multiplexes("controlmaster false\ncontrolpath none\n"));
+    fn admission_leads_the_current_generation_after_taking_the_dial_lock() {
+        static RETIRED: Mutex<Option<Destination>> = Mutex::new(None);
+        fn retire_while_reading(_: &str) -> bool {
+            let target = RETIRED.lock().unwrap().take();
+            if let Some(destination) = target {
+                destination.retire(0).unwrap();
+            }
+            false
+        }
+        let root = tempfile::tempdir().unwrap();
+        let plain = destination(root.path());
+        assert_eq!(plain.master().unwrap().generation, 0);
+        *RETIRED.lock().unwrap() = Some(plain.clone());
+        let window = plain.clone().users_own(retire_while_reading);
+        let now = whole(SystemTime::now());
+        let (Route::Lead(master), true) = route(window.admission(false, None, true, || true, now))
+        else {
+            panic!("should lead the current generation")
+        };
+        assert_eq!(master.generation, 1);
+        assert_eq!(Some(master), plain.master());
+
+        let (Route::Lead(next), true) = route(plain.admission(
+            false,
+            None,
+            true,
+            || {
+                plain.retire(1).unwrap();
+                true
+            },
+            now,
+        )) else {
+            panic!("should lead the generation retired during leads")
+        };
+        assert_eq!(next.generation, 2);
+        assert_eq!(Some(next), plain.master());
     }
 
-    /// OpenSSH's own resolution of a fixture configuration, never the user's:
-    /// one that multiplexes the destination keeps it for the user.
     #[test]
-    fn ssh_resolves_the_users_own_multiplexing() {
+    fn resolved_configuration_says_where_the_users_master_listens() {
+        let at = |path: &str| Multiplexing::At(path.to_owned());
+        for (configuration, multiplexing) in [
+            (
+                "user me\nhostname studio\ncontrolmaster false\ncontrolpersist no\n",
+                Multiplexing::Off,
+            ),
+            // Without a socket, SSH shares nothing.
+            ("controlmaster auto\n", Multiplexing::Off),
+            ("controlmaster false\ncontrolpath none\n", Multiplexing::Off),
+            (
+                "controlmaster auto\ncontrolpath /home/me/.ssh/cm-0a1b\ncontrolpersist 600\n",
+                at("/home/me/.ssh/cm-0a1b"),
+            ),
+            // The user may start a master there by hand.
+            (
+                "controlmaster false\ncontrolpath /home/me/a folder/cm\n",
+                at("/home/me/a folder/cm"),
+            ),
+        ] {
+            assert_eq!(
+                Multiplexing::of(Some(configuration)),
+                multiplexing,
+                "{configuration}"
+            );
+        }
+    }
+
+    /// OpenSSH's own resolution of a fixture configuration, never the user's.
+    #[test]
+    fn ssh_resolves_where_the_users_master_listens() {
         let root = tempfile::tempdir().unwrap();
         let configured = root.path().join("configured");
         fs::write(
             &configured,
             format!(
-                "Host studio\n  ControlMaster auto\n  ControlPath {}/cm-%C\n  ControlPersist 600\n",
+                "Host studio\n  User me\n  ControlMaster auto\n  ControlPath {}/cm-%r@%n\n  ControlPersist 600\n",
                 root.path().display()
             ),
         )
@@ -1499,17 +1695,20 @@ mod tests {
         let plain = root.path().join("plain");
         fs::write(&plain, "Host studio\n  User someone\n").unwrap();
         let resolve = |file: &Path, host: &str| {
-            resolved_configuration(configuration_command(host, Some(file)))
-                .as_deref()
-                .map(multiplexes)
+            Multiplexing::of(
+                resolved_configuration(configuration_command(host, Some(file))).as_deref(),
+            )
         };
-        assert_eq!(resolve(&configured, "studio"), Some(true));
-        assert_eq!(resolve(&configured, "elsewhere"), Some(false));
-        assert_eq!(resolve(&plain, "studio"), Some(false));
+        let path = root.path().join("cm-me@studio");
+        assert_eq!(
+            resolve(&configured, "studio"),
+            Multiplexing::At(path.to_str().unwrap().to_owned())
+        );
+        assert_eq!(resolve(&configured, "elsewhere"), Multiplexing::Off);
+        assert_eq!(resolve(&plain, "studio"), Multiplexing::Off);
         assert_eq!(
             resolve(&root.path().join("missing"), "studio"),
-            None,
-            "a configuration that cannot be read decides nothing"
+            Multiplexing::Unread
         );
     }
 }

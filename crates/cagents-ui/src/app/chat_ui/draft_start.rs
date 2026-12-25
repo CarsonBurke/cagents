@@ -1990,6 +1990,14 @@ impl Cagents {
         if latest.ready
             && !latest.busy
             && !latest.exited
+            && !runtime.followups.is_empty()
+            && let Some(wait) = runtime.commands.wait_for_command_turn(target, &latest)
+        {
+            return wait;
+        }
+        if latest.ready
+            && !latest.busy
+            && !latest.exited
             && runtime.commands.outgoing().next().is_none()
         {
             match runtime.settle_restored_prompts(target, &latest) {
@@ -2098,7 +2106,9 @@ impl Cagents {
                     return Task::none();
                 }
             }
-            let (text, attachments) = combine_followups(runtime.going_followups());
+            let next = runtime.next_followups(&latest);
+            let ids = next.iter().map(|followup| followup.id).collect();
+            let (text, attachments) = combine_followups(next.into_iter());
             if !attachments.is_empty()
                 && let Some(device) = elsewhere
             {
@@ -2106,8 +2116,8 @@ impl Cagents {
                 hold_followups_with_note(runtime, &error);
                 return Task::none();
             }
-            // A queued message remains a prompt. Resolving it as an idle
-            // slash command could discard everything combined after /compact.
+            // A queued message remains a prompt, which the provider's own
+            // commands run from too.
             let command = match submission(&text, &latest, &attachments, PromptMode::Queue) {
                 Ok(Command::Prompt {
                     text, attachments, ..
@@ -2124,10 +2134,6 @@ impl Cagents {
                     return Task::none();
                 }
             };
-            let ids = runtime
-                .going_followups()
-                .map(|followup| followup.id)
-                .collect();
             let message =
                 commands::Outgoing::new(text, attachments, PromptMode::Send, &runtime.snapshot);
             return self.chat_send_step(
@@ -2400,9 +2406,15 @@ impl Cagents {
         if let Some(error) = error
             && chat::failure::DeliveryOutcome::parse(&error).is_none()
         {
-            runtime.note(format!(
-                "The first message arrived, but its sending reported: {error}"
-            ));
+            runtime.note(
+                if chat::failure::internal_failure(provider, &error).is_some() {
+                    format!(
+                        "The first message arrived, but something went wrong while sending it.\n\n{error}"
+                    )
+                } else {
+                    format!("The first message arrived, but its sending reported: {error}")
+                },
+            );
         }
         if let Some((text, attachments)) = text {
             runtime.remember_with_attachments(text, attachments);
@@ -2709,6 +2721,18 @@ impl Cagents {
         }) {
             runtime.sought = None;
         }
+        runtime
+            .scroll_memory
+            .window_came(history.before, runtime.window_on_its_way());
+        if runtime.awaits_own_place() {
+            let task = self.go_on_to_own_message(target);
+            if !(self.chat_runtime(target)).is_some_and(Runtime::awaits_own_place) {
+                return task;
+            }
+        }
+        let Some(runtime) = self.chat_runtime_mut(target) else {
+            return Task::none();
+        };
         if !runtime.commands.is_idle()
             || runtime.queued.is_some()
             || !runtime.can_page()
@@ -2716,7 +2740,8 @@ impl Cagents {
         {
             return Task::none();
         }
-        if runtime.goes_to_own_message() {
+        // One whose place isn't known waits for what goes on below.
+        if runtime.goes_to_own_message() && !runtime.awaits_own_place() {
             return self.go_on_to_own_message(target);
         }
         let Some(runtime) = self.chat_runtime_mut(target) else {
@@ -2787,8 +2812,11 @@ impl Cagents {
             // as space to scroll into. A reader whose view is mostly the
             // space for earlier history, beside a window of a few short rows,
             // is going there instead.
+            // One on the way back to their place is at that end only until
+            // the rows below it are prepared.
             None if runtime.window_held
                 && runtime.sought.is_none()
+                && runtime.scroll_memory.bound_for().is_none()
                 && scroll.is_some_and(|scroll| {
                     scroll.at_bottom()
                         && matches!(
@@ -2880,7 +2908,7 @@ impl Cagents {
             // page that arrives is followed by the next until it reaches the
             // reader, who waits in the space standing for it.
             view::Sought::Unfetched => {
-                if !runtime.snapshot.has_earlier || runtime.earlier_page_failed {
+                if !runtime.snapshot.has_earlier || runtime.earlier_page_failed.is_some() {
                     return Task::none();
                 }
                 runtime.scroll_memory.release(scroll::Edge::Latest);
@@ -2996,8 +3024,19 @@ impl Cagents {
         target: Target,
         pending: IdleResumeAction,
     ) -> Task<Message> {
-        if self.chat_start_pending(target.card) {
+        if self.chat_opens_to_page(target.card) {
+            // The start it needs is already on its way.
+            self.run_once_started(target, pending, true);
             return Task::none();
+        }
+        let rejoins = self.chat_rejoins_quietly(target.card);
+        if !rejoins
+            && (self.chat_start_pending(target.card) || self.waits_for_chat_return(target.card))
+        {
+            return Task::none();
+        }
+        if rejoins || self.chat_reconnects_quietly(target.card) {
+            return self.run_once_returned(target, pending, Instant::now());
         }
         let reconnects = self
             .chat_runtime(target)
@@ -3022,6 +3061,56 @@ impl Cagents {
         reconnect
     }
 
+    /// Sends what is written in `target`'s chat, which isn't connected, by
+    /// connecting it. A chat that opens to its page meanwhile lists the
+    /// message in its queue, and leaves the box free for the next one.
+    pub(super) fn send_once_connected(
+        &mut self,
+        target: Target,
+        mode: PromptMode,
+    ) -> Task<Message> {
+        let Some(runtime) = self.chat_runtime(target) else {
+            return Task::none();
+        };
+        // Only the agent knows its commands, and it reads one only where a
+        // message begins. It goes from the box, to be read as one then.
+        let command = may_be_command(&runtime.composer.text());
+        if command && !runtime.followups.is_empty() {
+            return self.decline_send(
+                target,
+                SendRefusal::SubmissionRejected,
+                "Send or remove the messages waiting here first, then use this command.",
+            );
+        }
+        // So does any message to a chat that is back in a moment, as its pane
+        // says nothing of having lost it.
+        if command || runtime.reconnects_quietly() {
+            let revision = runtime.revision;
+            return self.wake_parked_chat(target, IdleResumeAction::Submit { revision, mode });
+        }
+        let connecting = if self.chat_start_pending(target.card) {
+            Task::none()
+        } else {
+            self.handle_chat_ui(Action::Reconnect(target))
+        };
+        let opens_to_page = self.chat_opens_to_page(target.card);
+        let Some(runtime) = self.chat_runtime_mut(target) else {
+            return connecting;
+        };
+        if !opens_to_page {
+            let revision = runtime.revision;
+            self.run_once_started(target, IdleResumeAction::Submit { revision, mode }, true);
+            return connecting;
+        }
+        runtime.queue_written(true);
+        self.persist();
+        Task::batch([
+            connecting,
+            self.update_resume_continued(target.card),
+            self.follow_sent_message(target),
+        ])
+    }
+
     /// Runs `pending` once the start now under way for `target` has its
     /// provider up, or says that it won't. `starts` counts any start as this
     /// one, rather than only a parked provider's.
@@ -3036,7 +3125,7 @@ impl Cagents {
         {
             let attempted = attempt.target;
             if let Some(runtime) = self.chat_runtime_mut(target) {
-                runtime.idle_resume = Some((attempted, pending));
+                runtime.idle_resume = Some((Some(attempted), pending));
                 let _ = runtime.present();
             }
         } else {
@@ -3162,7 +3251,9 @@ impl Cagents {
         step: Option<QueuedStep>,
         latest_reader: LatestReader,
     ) -> Option<Task<Message>> {
-        if self.chat_start_pending(target.card) || self.chat_closed_elsewhere(target.card) {
+        let starting = self.chat_start_pending(target.card)
+            && !(saved_view::reads_history(&command) && self.chat_opens_to_page(target.card));
+        if starting || self.chat_closed_elsewhere(target.card) {
             return None;
         }
         if command.carries_attachments() && self.card_elsewhere(target.card) {
@@ -3254,6 +3345,13 @@ impl Cagents {
         let id = runtime.next_command;
         let mut pending = commands::PendingCommand::new(id, &command);
         pending.queued = step;
+        if let Some(answered) = &pending.request {
+            let mut requests = runtime.snapshot.requests.iter();
+            if let Some(request) = requests.find(|request| &request.id == answered) {
+                pending.asked = unsent_answers::AskedField::all_of(request);
+                pending.answered = Some(Box::new(request.clone()));
+            }
+        }
         if command == Command::Interrupt {
             pending.saw = runtime.name_seen_turn();
         }
@@ -3302,7 +3400,7 @@ impl Cagents {
             runtime.page_request = Some((page, runtime.snapshot.generation));
             match page {
                 view::Page::Earlier => {
-                    runtime.earlier_page_failed = false;
+                    runtime.earlier_page_failed = None;
                     runtime.earlier_asked = Some(runtime.parent_scroll().content())
                 }
                 view::Page::Newer | view::Page::Latest => {
@@ -3381,6 +3479,29 @@ impl Cagents {
         let Some(runtime) = self.chat_runtime_mut(target) else {
             return Task::none();
         };
+        // What the daemon last said is open, which may not be shown yet.
+        let open = runtime
+            .handle()
+            .map_or_else(|| runtime.snapshot.clone(), |handle| handle.snapshot());
+        let misdirected = runtime.commands.withdraw_misdirected(&open.requests);
+        if !misdirected.is_empty() {
+            for mut pending in misdirected {
+                runtime.answer_failed(&pending.asked, false);
+                // Changes to a plan are not about the one that waits now.
+                if let Some(changes) = pending.take_unsent() {
+                    runtime.restore_outgoing(vec![changes]);
+                    runtime.draft_plan = None;
+                    runtime.prepare_local_prompt();
+                }
+            }
+            runtime.note_attempt(unsent_answers::ANSWER_NOT_SENT);
+            self.persist();
+            return self.dispatch_next_chat_command(
+                target,
+                provided_handle,
+                forget_evicted_position,
+            );
+        }
         let snapshot = runtime.snapshot.clone();
         if let Some(device) = elsewhere
             && runtime.commands.next_carries_attachments(&snapshot)
@@ -3435,8 +3556,8 @@ impl Cagents {
         if forget_evicted_position && (runtime.presentation_evicted || handle.is_none()) {
             runtime.commands.forget_draft_position(dispatch.id);
         }
-        if let Some(service) = handle.as_ref().and_then(|handle| handle.proof()) {
-            runtime.commands.goes_to(dispatch.id, service);
+        if let Some(handle) = &handle {
+            runtime.commands.goes_to(dispatch.id, handle.run());
         }
         let carries_held = runtime
             .commands
@@ -3459,7 +3580,7 @@ impl Cagents {
         {
             self.save_snapshot();
         }
-        run_chat_command(target, dispatch, handle, saved)
+        run_chat_command(target, dispatch, handle, saved, self.carried.barrier())
     }
 
     /// Saves follow-ups on their way from `target` as such, where storage has
@@ -3520,6 +3641,12 @@ impl Cagents {
         let Some(runtime) = self.chat_runtime_mut(target) else {
             return Task::none();
         };
+        // Only ask once this chat has a live connection whose daemon run is
+        // known; asking over a dead handle could query a freshly restarted
+        // daemon while evaluating the answer against the old handle's run.
+        if !runtime.is_connected_live() {
+            return Task::none();
+        }
         let questions = runtime.commands.ask_unconfirmed();
         if questions.is_empty() {
             return Task::none();
@@ -3528,13 +3655,24 @@ impl Cagents {
     }
 }
 
+/// Whether `text` begins as a command does, for an agent that has yet to say
+/// which ones it has. A path has another slash in its first word.
+fn may_be_command(text: &str) -> bool {
+    text.trim_start()
+        .strip_prefix('/')
+        .and_then(|rest| rest.split(char::is_whitespace).next())
+        .is_some_and(|name| !name.is_empty() && !name.contains('/'))
+}
+
 /// Said where a message was to go once its chat connected, and it didn't.
 pub(super) const NOT_CONNECTED_NOT_SENT: &str =
     "This chat didn't connect, so your message wasn't sent. It's kept here.";
 
 /// Keeps held follow-ups in the queue with a standing composer note explaining
 /// why they cannot be sent until taken back and changed.
-fn hold_followups_with_note(runtime: &mut Runtime, error: &str) {
+pub(super) fn hold_followups_with_note(runtime: &mut Runtime, error: &str) {
+    // A provider's own words may end without one.
+    let error = format!("{}.", error.trim_end_matches('.'));
     let ids: Vec<u64> = runtime.followups.iter().map(|f| f.id).collect();
     let note = if ids.len() == 1 {
         format!("Your waiting message can't be sent. {error} Take it back to change it.")
@@ -3787,7 +3925,7 @@ impl Cagents {
     pub(super) fn open_chat_url(&mut self, source: Option<CardId>, raw: &str) -> Task<Message> {
         match Url::parse(raw) {
             Ok(url) if matches!(url.scheme(), "https" | "http" | "file") => {
-                self.open_clicked_link_from(source, url)
+                self.open_clicked_pull_request_or_link(source, url)
             }
             _ => {
                 self.status = Some(TransientNotice::error(

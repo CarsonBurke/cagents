@@ -5,9 +5,10 @@
 //! or diagnostic is an attention producer. There is one pending slot per
 //! automation identity; only a newer causal lifecycle receipt supersedes its
 //! older actionable edge.
-use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use uuid::Uuid;
 
+use super::records::readable;
 use crate::automations::{Automation, LifecycleActor, LifecycleCause, LifecycleEvent};
 
 pub(super) const PAGE_SIZE: usize = 100;
@@ -113,8 +114,8 @@ pub(super) fn retire_before(
         "DELETE FROM automation_notifications WHERE automation=?1 AND sequence<?2",
         params![automation.to_string(), sequence],
     )
-    .map(|_| ())
-    .map_err(|error| error.to_string())
+    .map_err(|error| error.to_string())?;
+    super::automation_sign_ins::withdrawn(tx, automation)
 }
 
 fn validate(event: &LifecycleEvent) -> Result<(), String> {
@@ -282,12 +283,12 @@ pub(super) fn pending(db: &Connection, limit: usize) -> Result<Vec<Entry>, Strin
     let mut query = db
         .prepare(
             "SELECT sequence,automation,
-             CASE WHEN length(CAST(record AS BLOB)) <= ?2 THEN record END
-             FROM automation_notifications ORDER BY sequence LIMIT ?1",
+             CASE WHEN length(CAST(record AS BLOB)) <= ?1 THEN record END
+             FROM automation_notifications ORDER BY sequence",
         )
         .map_err(|e| e.to_string())?;
     let rows = query
-        .query_map(params![limit, MAX_RECORD_BYTES], |row| {
+        .query_map([MAX_RECORD_BYTES], |row| {
             Ok((
                 row.get::<_, u64>(0)?,
                 row.get::<_, String>(1)?,
@@ -295,14 +296,17 @@ pub(super) fn pending(db: &Connection, limit: usize) -> Result<Vec<Entry>, Strin
             ))
         })
         .map_err(|e| e.to_string())?;
-    rows.map(|row| {
-        let (sequence, automation, record) = row.map_err(|e| e.to_string())?;
-        decode(
-            sequence,
-            &automation,
-            record.ok_or("Automation attention metadata is too large")?,
-        )
+    // One that can't be read keeps its row and takes no place in the page.
+    rows.filter_map(|row| match row {
+        Ok((sequence, automation, record)) => {
+            let entry = record
+                .ok_or_else(|| "Automation attention metadata is too large".to_owned())
+                .and_then(|record| decode(sequence, &automation, record));
+            readable("automation_notifications", &automation, entry).map(Ok)
+        }
+        Err(error) => Some(Err(error.to_string())),
     })
+    .take(limit)
     .collect()
 }
 
@@ -407,7 +411,10 @@ impl super::Registry {
         &mut self,
         committed: &Entry,
     ) -> Result<bool, String> {
-        let tx = self.db.transaction().map_err(|e| e.to_string())?;
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| e.to_string())?;
         let removed = acknowledge(&tx, std::slice::from_ref(committed))?;
         tx.commit().map_err(|e| e.to_string())?;
         Ok(removed == 1)
@@ -833,7 +840,7 @@ mod tests {
             .db
             .execute("UPDATE automation_notifications SET record=?1", [&corrupt])
             .unwrap();
-        assert!(pending(&registry.db, 100).is_err());
+        assert!(pending(&registry.db, 100).unwrap().is_empty());
         let tx = registry.db.transaction().unwrap();
         acknowledge(&tx, &[entry]).unwrap();
         tx.commit().unwrap();

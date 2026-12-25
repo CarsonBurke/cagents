@@ -13,6 +13,9 @@ use super::*;
 /// descriptors are listed too, whether or not it owns a run, so a conversation
 /// whose helper is missing from them is one this daemon did not adopt.
 ///
+/// A chat whose helper didn't answer the start keeps what it was doing until
+/// the helper does, or has ended.
+///
 /// An agent held because its console could not reconnect keeps its runs too:
 /// its helper was authenticated and still owns them. It is not listed as an
 /// adopted one, since a prompt it never reported starting may be with it.
@@ -69,7 +72,18 @@ pub(in crate::host) fn retained_runs(host: &SharedHost) -> crate::host::model::R
         retained.actors.extend(aliases);
     }
     retained.runs.extend(held_runs(host, registry.as_ref()));
+    retained.returning = returning_chats(host);
     retained
+}
+
+/// The chats that the start left with a helper that lives, to be asked again.
+fn returning_chats(host: &SharedHost) -> std::collections::BTreeSet<TerminalId> {
+    use crate::daemon::holder_registry::Kind;
+    let returning = host.lifecycle().taking_up().still_returning(host);
+    let chats = returning
+        .into_iter()
+        .filter(|(kind, _)| *kind == Kind::Native);
+    chats.map(|(_, id)| id).collect()
 }
 
 /// The runs each agent held by itself owns, paired with every descriptor its
@@ -263,12 +277,19 @@ pub(in crate::host) fn reconcile_previous_boot_history(host: &SharedHost) -> Res
             if !ownership.is_pending() || ownership.owner().boot != proof.boot_id {
                 continue;
             }
-            if !registry
+            match registry
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
-                .has_previous_boot_execution(ownership.source().id, &proof.boot_id)?
+                .has_previous_boot_execution(ownership.source().id, &proof.boot_id)
             {
-                continue;
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(error) => {
+                    // A later release may have written it. The service starts
+                    // all the same, and nothing of it is archived.
+                    tracing::warn!(actor=%ownership.actor(), %error, "A historical execution can't be read; original records preserved");
+                    continue;
+                }
             }
             let inspection = match Handle::inspect_remote_until(
                 ownership.owner(),
@@ -282,9 +303,13 @@ pub(in crate::host) fn reconcile_previous_boot_history(host: &SharedHost) -> Res
                 }
             };
             if inspection.identity.instance != ownership.actor()
-                || &inspection.identity.record != ownership.owner()
-                || (ownership.source() != &inspection.source
-                    && !inspection.previous_sources.contains(ownership.source()))
+                || !inspection.identity.record.same_holder(ownership.owner())
+                || !ownership.source().names_one_of(
+                    inspection
+                        .previous_sources
+                        .iter()
+                        .chain([&inspection.source]),
+                )
                 || ownership.scope()
                     != inspection
                         .launch_account_scope
@@ -338,7 +363,11 @@ pub(in crate::host) fn reconcile_previous_boot_history(host: &SharedHost) -> Res
                     &proof.boot_id,
                     &issued,
                     &inspection.source,
-                )?;
+                )
+                .unwrap_or_else(|error| {
+                    tracing::warn!(actor=%ownership.actor(), %error, "Historical execution cleanup remains retryable");
+                    false
+                });
             if archived {
                 // Retire performs the existing final semantic ACK/real exit
                 // checks. Archival supplied no alias or execution authority.
@@ -520,6 +549,7 @@ pub(in crate::host) fn reconcile_retired_actors(host: &SharedHost) -> Result<(),
     let Ok(registry) = crate::host::agent_execution::registry(host) else {
         return Ok(());
     };
+    let returning = returning_chats(host);
     let mut after = None;
     loop {
         let page = registry
@@ -536,11 +566,17 @@ pub(in crate::host) fn reconcile_retired_actors(host: &SharedHost) -> Result<(),
             if ownership.owner().boot != proof.boot_id {
                 continue;
             }
-            let retired = registry
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .native_actor_retirement(ownership.actor())?;
-            if let Some(retired) = retired {
+            let retired = {
+                let store = registry.lock().unwrap_or_else(|p| p.into_inner());
+                match store.native_actor_retirement(ownership.actor())? {
+                    Some(retired) => {
+                        let needs_stop = store.needs_stop_chat_process(retired.source())?;
+                        Some((retired, needs_stop))
+                    }
+                    None => None,
+                }
+            };
+            if let Some((retired, needs_stop)) = retired {
                 // A crash can follow receipt commit but precede capability
                 // retirement. The existing process-identity CAS preserves any
                 // newer authority; this grants no execution from an archive.
@@ -549,7 +585,14 @@ pub(in crate::host) fn reconcile_retired_actors(host: &SharedHost) -> Result<(),
                 // would undo the resumable stop. An explicit Close interrupted
                 // between its receipt and registry commit stays open but
                 // closable, since the receipt proves its process ended.
-                crate::host::agent_execution::stopped(host, retired.source())?;
+                if needs_stop
+                    || host
+                        .chat_presentation()
+                        .completed_execution_instance_for_process(retired.source())
+                        .is_some()
+                {
+                    crate::host::agent_execution::stopped(host, retired.source())?;
+                }
                 continue;
             }
             let retirement = Handle::inspect_retained_retirement(ownership.owner(), &proof)?;
@@ -566,11 +609,17 @@ pub(in crate::host) fn reconcile_retired_actors(host: &SharedHost) -> Result<(),
                 // when its Agent was closed or its captured home was replaced.
                 // Re-read phase after any normal recovery/promotion and never
                 // turn this census into permission to send provider input.
-                let pending = registry
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .native_actor_ownership(ownership.actor())?
-                    .is_some_and(|current| current.is_pending());
+                // One that didn't answer has yet to have that opportunity.
+                let pending = ownership.is_pending()
+                    && !returning.contains(&ownership.source().id)
+                    && registry
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .native_actor_ownership(ownership.actor())?
+                        .is_some_and(|current| current.is_pending());
+                if !pending {
+                    continue;
+                }
                 let attached = host
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
@@ -582,8 +631,7 @@ pub(in crate::host) fn reconcile_retired_actors(host: &SharedHost) -> Result<(),
                             .actor_identity()
                             .is_some_and(|identity| identity.instance == ownership.actor())
                     });
-                if pending
-                    && !attached
+                if !attached
                     && let Err(error) =
                         close_unattached(host, ownership.source(), Some(ownership.owner().clone()))
                 {
@@ -630,9 +678,10 @@ pub(in crate::host) fn reconcile_retired_actors(host: &SharedHost) -> Result<(),
             };
             let receipt = verified.receipt();
             if receipt.identity.instance != ownership.actor()
-                || &receipt.identity.record != ownership.owner()
-                || (&receipt.source != ownership.source()
-                    && !receipt.previous_sources.contains(ownership.source()))
+                || !receipt.identity.record.same_holder(ownership.owner())
+                || !ownership
+                    .source()
+                    .names_one_of(receipt.previous_sources.iter().chain([&receipt.source]))
                 || match (ownership.scope(), receipt.launch_account_scope.as_ref()) {
                     (Ok(old), Ok(new)) => old != new,
                     (Err(old), Err(new)) => old != new.as_str(),
@@ -644,21 +693,35 @@ pub(in crate::host) fn reconcile_retired_actors(host: &SharedHost) -> Result<(),
                         .into(),
                 );
             }
-            {
+            let attached = {
                 let state = host.lock().unwrap_or_else(|p| p.into_inner());
-                if state.shutting_down()
-                    || state.proof() != &proof
-                    || state.chats.values().any(|record| {
-                        record
-                            .handle()
-                            .actor_identity()
-                            .is_some_and(|identity| identity.instance == ownership.actor())
-                    })
-                {
+                if state.shutting_down() || state.proof() != &proof {
                     return Err(
                         "Daemon ownership changed while reconciling a retired helper".into(),
                     );
                 }
+                state.chats.values().any(|record| {
+                    record
+                        .handle()
+                        .actor_identity()
+                        .is_some_and(|identity| identity.instance == ownership.actor())
+                })
+            };
+            if attached {
+                // Startup attached this helper to finish its exit and gave up
+                // before the helper did. Finish it through its attachment.
+                // One that still fails holds back only its own conversation,
+                // whose resume tries again.
+                match finish_retired_cleanup(host, ownership.owner().terminal) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        tracing::warn!(actor=%ownership.actor(), "A retired helper is still attached; its retirement was left uncommitted");
+                    }
+                    Err(error) => {
+                        tracing::warn!(actor=%ownership.actor(), %error, "A retired helper's exit could not be finished; its pane retries it");
+                    }
+                }
+                continue;
             }
             registry
                 .lock()

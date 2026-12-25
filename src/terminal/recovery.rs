@@ -29,10 +29,15 @@ pub enum RecoveryPlan {
         recipe: LaunchRecipe,
         host: HostSessionProof,
     },
+    /// A verified same-boot holder cleanup receipt proves the saved terminal
+    /// was already released, so automatic recovery must not relaunch it.
+    AlreadyClosed { host: HostSessionProof },
 }
 
 /// The daemon cannot prove absence until its retained terminals are known.
 pub const TERMINALS_RESTORING: &str = "the daemon is still restoring terminals after its restart";
+pub const TERMINAL_ALREADY_CLOSED: &str =
+    "the terminal already closed; use Retry to launch it again";
 pub const RETRY_UNAVAILABLE: &str = "cagents can't restart this agent. Its saved command may reopen a conversation the agent has since left, and cagents can't open the agent's conversation picker instead. Open a new terminal to keep working.";
 
 /// Match the work represented by two terminal records within one proven
@@ -437,10 +442,37 @@ pub fn inspect(
                 unfinished_check_refusal()
             })? {
                 return Err(format!(
-                    "This terminal was still held by process {pid}, which the daemon isn't showing, when Cagents checked, {NOTHING_STARTED}: a second copy could run beside it. If you no longer need what it was running, stop that process if it hasn't exited, then use Retry or Close again. Otherwise leave the pane in place."
+                    "This terminal's earlier process (PID {pid}) may still be running, {NOTHING_STARTED}: a second copy could run beside it. If you no longer need what it was running, stop that process, then use Retry or Close again. Otherwise leave this pane open."
                 ));
             }
         }
+    }
+    if !explicit_retry
+        && expected.boot_id == proof.boot_id
+        && match crate::terminal::holder::cleanup::has_verified_closed_receipt_for_socket(
+            socket,
+            session,
+            &proof.boot_id,
+            false,
+        ) {
+            Ok(verified) => verified,
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    terminal = %session.id,
+                    "could not verify terminal cleanup receipt for recovery"
+                );
+                false
+            }
+        }
+    {
+        if crate::daemon::replacement_owner(socket, &proof)
+            .map_err(|error| format!("daemon ownership changed during recovery: {error}"))?
+            != owner
+        {
+            return Err("daemon ownership changed during recovery".into());
+        }
+        return Ok(RecoveryPlan::AlreadyClosed { host: proof });
     }
     if let Some(survivor) = crate::upgrade::surviving_process(session, owner, proc_root, &[])
         .map_err(|error| {

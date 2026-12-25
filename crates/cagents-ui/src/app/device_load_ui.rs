@@ -123,8 +123,8 @@ impl PartialEq<DeviceLoad> for SharedDeviceLoad {
 }
 
 /// Owns the window's live device-load watch task. Dropping it immediately
-/// hangs up the daemon connection and aborts the task stream so a hidden
-/// status bar neither polls nor wakes the UI thread.
+/// hangs up the daemon connection and aborts the task stream so a status bar
+/// nobody can see neither polls nor wakes the UI thread.
 pub(super) struct LoadWatch {
     _task: iced::task::Handle,
     link: Arc<Mutex<Link>>,
@@ -320,21 +320,132 @@ pub(super) fn detail(load: &DeviceLoad, device: &str) -> RichTip<'static> {
     ])
 }
 
+/// What the bar shows once `next` arrives over `held`. A new watch may be
+/// answered before the device was read, and then without processor use, which
+/// takes two readings. The last figures stand until it has its own.
+fn carried(held: &DeviceLoad, next: DeviceLoad) -> DeviceLoad {
+    match (held, next) {
+        (DeviceLoad::Live(_), DeviceLoad::Waiting) => held.clone(),
+        (DeviceLoad::Live(held), DeviceLoad::Live(next)) if next.cpu.is_none() => {
+            DeviceLoad::Live(DeviceStats {
+                cpu: held.cpu,
+                ..next
+            })
+        }
+        (_, next) => next,
+    }
+}
+
+fn endpoint_label(endpoint: DeviceEndpoint) -> &'static str {
+    endpoint
+        .profile()
+        .map_or("This computer", |device| device.name.as_str())
+}
+
+fn unavailable_reason(device: &str, health: &crate::daemon_health::State) -> String {
+    if matches!(health, crate::daemon_health::State::Incompatible { .. }) {
+        format!("{device} isn't reporting its load.")
+    } else {
+        format!("{device} isn't reporting its load. Retrying…")
+    }
+}
+
 impl Cagents {
     /// Starts or stops this window's device-load watch to match whether the
-    /// status bar is shown. Hiding the bar drops the [`LoadWatch`], which hangs
-    /// up at once so the daemon stops sampling and no redraws fire.
+    /// status bar can be seen and the daemon is available: it is shown, the
+    /// window isn't hidden, and the daemon is reachable. Otherwise the
+    /// [`LoadWatch`] is dropped, which hangs up at once so the daemon stops
+    /// sampling for it and no redraws fire.
     pub(super) fn sync_device_load_watch(&mut self) -> Task<Message> {
-        if !self.settings.show_status_bar {
+        if !self.settings.show_status_bar || self.refresh_ui.is_occluded() {
             self.device_ui.load_watch = None;
+            self.device_ui.load_watch_suspended = false;
             return Task::none();
         }
+        if self.daemon_health_ui.health.unavailable() {
+            self.device_ui.load_watch = None;
+            self.device_ui.load_watch_suspended = true;
+            return Task::none();
+        }
+        self.device_ui.load_watch_suspended = false;
         if self.device_ui.load_watch.is_some() {
             return Task::none();
         }
         let (task, watch) = watch_load_task(registry().primary(), self.device_ui.load.clone());
         self.device_ui.load_watch = Some(watch);
         task
+    }
+
+    /// Keeps the status bar's device load and its watch aligned with the
+    /// primary daemon's health. An outage immediately drops any watch (hanging
+    /// up a blocked stats read and preventing buffered live samples from
+    /// racing) and clears stale live readings to unavailable; recovery resets
+    /// to waiting and resumes watching when the bar can be seen. While one
+    /// daemon replaces another, the figures stand until the next one reports.
+    pub(super) fn device_load_daemon_health_changed(
+        &mut self,
+        answered_again: bool,
+    ) -> Task<Message> {
+        if self.daemon_health_ui.health.unavailable() {
+            if self.device_ui.load_watch.take().is_some() {
+                self.device_ui.load_watch_suspended =
+                    self.settings.show_status_bar && !self.refresh_ui.is_occluded();
+            }
+            if matches!(
+                self.daemon_health_ui.health,
+                crate::daemon_health::State::Away { .. }
+            ) {
+                return Task::none();
+            }
+            let reason = unavailable_reason(
+                endpoint_label(registry().primary()),
+                &self.daemon_health_ui.health,
+            );
+            self.device_ui.load.set(DeviceLoad::Unavailable(reason));
+            return Task::none();
+        }
+        if answered_again {
+            let resume =
+                self.device_ui.load_watch.take().is_some() || self.device_ui.load_watch_suspended;
+            self.device_ui.load_watch_suspended = false;
+            // Any other outage has taken the figures down by now.
+            let stand = resume && matches!(self.device_ui.load.get(), DeviceLoad::Live(_));
+            if !stand {
+                self.device_ui.load.set(DeviceLoad::Waiting);
+            }
+            if resume {
+                return self.sync_device_load_watch();
+            }
+        }
+        Task::none()
+    }
+
+    /// Clears pre-sleep device load readings and replaces any active watch so
+    /// a silently severed post-sleep socket cannot keep stale figures on
+    /// screen until keepalive times out, and a fresh watch's initial `Waiting`
+    /// cannot carry pre-sleep readings back onto the bar.
+    pub(super) fn device_load_computer_woke(&mut self) -> Task<Message> {
+        let had_watch = self.device_ui.load_watch.take().is_some();
+        if self.daemon_health_ui.health.unavailable() {
+            if had_watch {
+                self.device_ui.load_watch_suspended =
+                    self.settings.show_status_bar && !self.refresh_ui.is_occluded();
+            }
+            let reason = unavailable_reason(
+                endpoint_label(registry().primary()),
+                &self.daemon_health_ui.health,
+            );
+            self.device_ui.load.set(DeviceLoad::Unavailable(reason));
+            return Task::none();
+        }
+        let resume = had_watch || self.device_ui.load_watch_suspended;
+        self.device_ui.load_watch_suspended = false;
+        self.device_ui.load.set(DeviceLoad::Waiting);
+        if resume {
+            self.sync_device_load_watch()
+        } else {
+            Task::none()
+        }
     }
 
     /// Says once, in Notices, that the device's home disk is almost full, and
@@ -352,8 +463,8 @@ impl Cagents {
             DiskFill::Room if before.said => {
                 let saved = std::mem::take(before).seen;
                 self.resolve_notice(NoticeKey::DiskNearlyFull);
-                if saved && self.session.is_some() && !self.settings_write_blocked {
-                    self.save_settings_task(false)
+                if saved {
+                    self.save_window_view_task()
                 } else {
                     Task::none()
                 }
@@ -853,6 +964,31 @@ fn watch_load_stream(
     shared: SharedDeviceLoad,
     link: Arc<Mutex<Link>>,
 ) -> impl cosmic::iced::futures::Stream<Item = WatchUpdate> + use<> {
+    watch_load_stream_with(
+        endpoint_label(endpoint),
+        shared,
+        link,
+        move |sender, held, sent| watch(endpoint, sender, held, sent),
+        crate::daemon_health::current,
+        |held| crate::daemon_health::wait_to_retry(|| lock(held).closed),
+    )
+}
+
+fn watch_load_stream_with<W, H, R>(
+    device: &'static str,
+    shared: SharedDeviceLoad,
+    link: Arc<Mutex<Link>>,
+    mut watch_once: W,
+    mut daemon_health: H,
+    mut wait_to_retry: R,
+) -> impl cosmic::iced::futures::Stream<Item = WatchUpdate> + use<W, H, R>
+where
+    W: FnMut(&async_channel::Sender<DeviceLoad>, &Mutex<Link>, &mut Sent) -> Result<(), String>
+        + Send
+        + 'static,
+    H: FnMut() -> crate::daemon_health::State + Send + 'static,
+    R: FnMut(&Mutex<Link>) + Send + 'static,
+{
     cosmic::iced::stream::channel(2, async move |mut output| {
         let (sender, receiver) = async_channel::bounded(1);
         let held = link.clone();
@@ -862,7 +998,7 @@ fn watch_load_stream(
                 let mut unavailable = false;
                 while !lock(&held).closed {
                     let mut sent = Sent::Nothing;
-                    let watched = watch(endpoint, &sender, &held, &mut sent);
+                    let watched = watch_once(&sender, &held, &mut sent);
                     unavailable &= sent == Sent::Nothing;
                     // A connection given up on must not stay open through the
                     // retry delay, where the daemon would keep sampling for it.
@@ -879,24 +1015,29 @@ fn watch_load_stream(
                         tracing::debug!(%error, "the device's load is not reporting");
                     }
                     // A watch that was reporting keeps its last reading through
-                    // one retry, so a daemon restart or update doesn't blank
-                    // the bar, and a failure already shown isn't sent again,
-                    // which would redraw the window for nothing.
-                    if watched.is_err() && sent != Sent::Reading && !unavailable {
-                        unavailable = true;
-                        let device = endpoint
-                            .profile()
-                            .map_or("This computer", |device| device.name.as_str());
-                        if sender
-                            .send_blocking(DeviceLoad::Unavailable(format!(
-                                "{device} isn't reporting its load. Retrying…"
-                            )))
-                            .is_err()
-                        {
-                            break;
+                    // one quick retry while the daemon is healthy, so a daemon
+                    // restart or update doesn't blank the bar. Once daemon
+                    // health is already unavailable (where retries back off for
+                    // 30s), report unavailable immediately instead of holding
+                    // stale figures, unless one daemon is replacing another; a
+                    // failure already shown isn't sent again, which would
+                    // redraw the window for nothing.
+                    if watched.is_err() && !unavailable {
+                        let health = daemon_health();
+                        let returning = matches!(health, crate::daemon_health::State::Away { .. });
+                        if sent != Sent::Reading || health.unavailable() && !returning {
+                            unavailable = true;
+                            if sender
+                                .send_blocking(DeviceLoad::Unavailable(unavailable_reason(
+                                    device, &health,
+                                )))
+                                .is_err()
+                            {
+                                break;
+                            }
                         }
                     }
-                    std::thread::sleep(crate::daemon_health::retry_delay());
+                    wait_to_retry(&held);
                 }
             });
         if let Err(error) = spawned {
@@ -921,7 +1062,7 @@ fn watch_load_stream(
                 if guard.closed {
                     break;
                 }
-                match shared.apply(load) {
+                match shared.apply(carried(&shared.get(), load)) {
                     LoadChange::Unchanged => continue,
                     LoadChange::LiveUpdated => WatchUpdate::Redraw,
                     LoadChange::Transition => WatchUpdate::Rebuild,
@@ -976,14 +1117,29 @@ fn watch(
     let socket = endpoint
         .existing_socket_path()
         .map_err(|error| error.to_string())?;
-    let mut client =
-        crate::control::ControlClient::connect(&socket).map_err(|error| error.to_string())?;
-    {
+    watch_socket(&socket, sender, link, sent)
+}
+
+fn watch_socket(
+    socket: &Path,
+    sender: &async_channel::Sender<DeviceLoad>,
+    link: &Mutex<Link>,
+    sent: &mut Sent,
+) -> Result<(), String> {
+    if lock(link).closed {
+        return Ok(());
+    }
+    let mut client = crate::control::ControlClient::connect_with_hangup(socket, |hangup| {
         let mut link = lock(link);
         if link.closed {
-            return Ok(());
+            return Err(std::io::Error::from(std::io::ErrorKind::Interrupted));
         }
-        link.hangup = Some(client.hangup().map_err(|error| error.to_string())?);
+        link.hangup = Some(hangup);
+        Ok(())
+    })
+    .map_err(|error| error.to_string())?;
+    if lock(link).closed {
+        return Ok(());
     }
     let (mut revision, stats) = client
         .watch_device_stats()
@@ -1653,6 +1809,58 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn a_hidden_window_stops_its_watch_until_it_can_be_seen() {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        app.settings.show_status_bar = true;
+        app.refresh_ui.focused = false;
+        let link = |app: &Cagents| {
+            app.device_ui
+                .load_watch
+                .as_ref()
+                .map(|watch| watch.link.clone())
+        };
+        // Nothing says whether the window is hidden, so it watches.
+        drop(app.sync_device_load_watch());
+        let first = link(&app).expect("a watch");
+
+        // In view without focus, the same watch goes on.
+        drop(app.main_window_occlusion_changed(false));
+        assert!(Arc::ptr_eq(&first, &link(&app).expect("a watch")));
+
+        drop(app.main_window_occlusion_changed(true));
+        assert!(link(&app).is_none());
+        assert!(lock(&first).closed);
+        // Turning the bar on doesn't start one that nobody sees.
+        drop(app.sync_device_load_watch());
+        assert!(link(&app).is_none());
+
+        drop(app.main_window_occlusion_changed(false));
+        let second = link(&app).expect("a new watch");
+        assert!(!lock(&second).closed);
+    }
+
+    #[test]
+    fn a_new_watch_keeps_the_last_figures_until_it_has_its_own() {
+        let without_cpu = |memory, disk| match reading(0, memory, disk) {
+            DeviceLoad::Live(stats) => DeviceLoad::Live(DeviceStats { cpu: None, ..stats }),
+            other => other,
+        };
+        let shared = SharedDeviceLoad::new(reading(35, 40, 60));
+        let arrive = |next| shared.apply(carried(&shared.get(), next));
+        assert_eq!(arrive(DeviceLoad::Waiting), LoadChange::Unchanged);
+        assert_eq!(arrive(without_cpu(41, 60)), LoadChange::LiveUpdated);
+        assert_eq!(shared, reading(35, 41, 60));
+        assert_eq!(arrive(reading(70, 41, 60)), LoadChange::LiveUpdated);
+        // A disk that filled up meanwhile is still news.
+        assert_eq!(arrive(without_cpu(41, 92)), LoadChange::Transition);
+        // A device that stops answering still says so, and has nothing to keep.
+        let gone = DeviceLoad::Unavailable("gone".into());
+        assert_eq!(arrive(gone), LoadChange::Transition);
+        assert_eq!(arrive(DeviceLoad::Waiting), LoadChange::Transition);
+        assert_eq!(shared, DeviceLoad::Waiting);
+    }
+
+    #[test]
     fn watch_task_emits_rebuild_for_transitions_and_redraw_all_for_live_ticks() {
         use cosmic::iced::futures::{StreamExt, stream};
 
@@ -1681,5 +1889,381 @@ pub(super) mod tests {
             actions[2],
             iced::runtime::Action::Output(cosmic::Action::App(Message::DeviceLoadTransition))
         ));
+    }
+
+    /// A daemon that is replaced is back within a moment, and the figures it
+    /// gave last stand until the next one reports.
+    #[test]
+    fn the_load_stands_while_the_daemon_is_replaced() {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        app.settings.show_status_bar = true;
+        drop(app.sync_device_load_watch());
+        drop(app.update(Message::DeviceLoad(reading(42, 61, 38))));
+        let since = std::time::SystemTime::UNIX_EPOCH;
+
+        drop(
+            app.update(Message::DaemonHealth(crate::daemon_health::State::Away {
+                since,
+            })),
+        );
+        assert!(app.device_ui.load_watch.is_none(), "nobody answers it");
+        assert_eq!(app.device_ui.load.get(), reading(42, 61, 38));
+
+        drop(app.update(Message::DaemonHealth(
+            crate::daemon_health::State::Responsive,
+        )));
+        assert!(app.device_ui.load_watch.is_some(), "the next one is asked");
+        assert_eq!(app.device_ui.load.get(), reading(42, 61, 38));
+
+        // One that stays away is said to report nothing.
+        drop(
+            app.update(Message::DaemonHealth(crate::daemon_health::State::Away {
+                since,
+            })),
+        );
+        drop(app.update(Message::DaemonHealth(
+            crate::daemon_health::State::Unreachable { since },
+        )));
+        assert!(matches!(
+            app.device_ui.load.get(),
+            DeviceLoad::Unavailable(_)
+        ));
+    }
+
+    #[test]
+    fn daemon_health_outage_clears_live_load_and_recovery_resumes_watching() {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        app.settings.show_status_bar = true;
+        drop(app.sync_device_load_watch());
+        let first_link = app
+            .device_ui
+            .load_watch
+            .as_ref()
+            .expect("watch started")
+            .link
+            .clone();
+        assert!(!lock(&first_link).closed);
+
+        drop(app.update(Message::DeviceLoad(reading(42, 61, 38))));
+        assert_eq!(app.device_ui.load, reading(42, 61, 38));
+
+        // Unreachable immediately clears stale live figures and hangs up the watch.
+        drop(app.update(Message::DaemonHealth(
+            crate::daemon_health::State::Unreachable {
+                since: std::time::SystemTime::UNIX_EPOCH,
+            },
+        )));
+        assert!(app.device_ui.load_watch.is_none());
+        assert!(lock(&first_link).closed);
+        assert!(matches!(
+            app.device_ui.load.get(),
+            DeviceLoad::Unavailable(_)
+        ));
+        assert!(
+            gauges(&app.device_ui.load.get())
+                .iter()
+                .all(|gauge| gauge.level() == Level::Unknown)
+        );
+        // Syncing while still unavailable does not restart a watch prematurely.
+        drop(app.sync_device_load_watch());
+        assert!(app.device_ui.load_watch.is_none());
+
+        // Returning to Responsive resets to Waiting and resumes watching.
+        drop(app.update(Message::DaemonHealth(
+            crate::daemon_health::State::Responsive,
+        )));
+        assert_eq!(app.device_ui.load.get(), DeviceLoad::Waiting);
+        let second_link = app
+            .device_ui
+            .load_watch
+            .as_ref()
+            .expect("watch resumed after recovery")
+            .link
+            .clone();
+        assert!(!Arc::ptr_eq(&first_link, &second_link));
+        assert!(!lock(&second_link).closed);
+
+        // Unresponsive, Incompatible, and Stopping also clear live readings.
+        drop(app.update(Message::DeviceLoad(reading(55, 70, 40))));
+        drop(app.update(Message::DaemonHealth(
+            crate::daemon_health::State::Unresponsive {
+                since: std::time::SystemTime::UNIX_EPOCH,
+                timeout: Duration::from_secs(5),
+                disk: false,
+            },
+        )));
+        assert!(app.device_ui.load_watch.is_none());
+        assert!(lock(&second_link).closed);
+        assert!(matches!(
+            app.device_ui.load.get(),
+            DeviceLoad::Unavailable(_)
+        ));
+
+        drop(app.update(Message::DaemonHealth(
+            crate::daemon_health::State::Incompatible {
+                since: std::time::SystemTime::UNIX_EPOCH,
+                actual: crate::terminal_ipc::PROTOCOL_VERSION + 1,
+            },
+        )));
+        assert!(app.device_ui.load_watch.is_none());
+        assert_eq!(
+            app.device_ui.load.get(),
+            DeviceLoad::Unavailable("This computer isn't reporting its load.".into())
+        );
+
+        drop(app.update(Message::DaemonHealth(
+            crate::daemon_health::State::Responsive,
+        )));
+        let third_link = app
+            .device_ui
+            .load_watch
+            .as_ref()
+            .expect("watch resumed after incompatible")
+            .link
+            .clone();
+        drop(app.update(Message::DeviceLoad(reading(19, 30, 20))));
+        // Redundant Responsive while already healthy keeps the live figures and watch.
+        drop(app.update(Message::DaemonHealth(
+            crate::daemon_health::State::Responsive,
+        )));
+        assert_eq!(app.device_ui.load, reading(19, 30, 20));
+        assert!(Arc::ptr_eq(
+            &third_link,
+            &app.device_ui.load_watch.as_ref().unwrap().link
+        ));
+        assert!(!lock(&third_link).closed);
+
+        drop(app.update(Message::DaemonHealth(
+            crate::daemon_health::State::Stopping {
+                since: std::time::SystemTime::UNIX_EPOCH,
+                blocked: false,
+            },
+        )));
+        assert!(app.device_ui.load_watch.is_none());
+        assert!(lock(&third_link).closed);
+        assert!(matches!(
+            app.device_ui.load.get(),
+            DeviceLoad::Unavailable(_)
+        ));
+    }
+
+    #[test]
+    fn watch_stream_emits_unavailable_immediately_when_daemon_health_is_unavailable() {
+        use cosmic::iced::futures::{StreamExt, executor::block_on};
+        use std::sync::mpsc;
+
+        let shared = SharedDeviceLoad::default();
+        let link = Arc::new(Mutex::new(Link::default()));
+        let (drop_tx, drop_rx) = mpsc::channel();
+        let (entered_retry_tx, entered_retry_rx) = mpsc::channel();
+        let (release_retry_tx, release_retry_rx) = mpsc::channel();
+        let stream = watch_load_stream_with(
+            "build-host",
+            shared.clone(),
+            link.clone(),
+            move |sender, _held, sent| {
+                sender
+                    .send_blocking(reading(42, 61, 38))
+                    .map_err(|_| "closed".to_owned())?;
+                *sent = Sent::Reading;
+                let _ = drop_rx.recv_timeout(Duration::from_secs(5));
+                Err("connection reset".to_owned())
+            },
+            || crate::daemon_health::State::Unreachable {
+                since: std::time::SystemTime::UNIX_EPOCH,
+            },
+            move |_held| {
+                let _ = entered_retry_tx.send(());
+                let _ = release_retry_rx.recv_timeout(Duration::from_secs(5));
+            },
+        );
+        let mut stream = std::pin::pin!(stream);
+
+        assert_eq!(block_on(stream.next()), Some(WatchUpdate::Rebuild));
+        assert_eq!(shared.get(), reading(42, 61, 38));
+
+        // Even after previously sending a reading, dropping while daemon health
+        // is unavailable emits Unavailable before entering the 30s backoff wait.
+        drop_tx.send(()).unwrap();
+        assert_eq!(block_on(stream.next()), Some(WatchUpdate::Rebuild));
+        assert_eq!(
+            shared.get(),
+            DeviceLoad::Unavailable("build-host isn't reporting its load. Retrying…".into())
+        );
+        entered_retry_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("watcher entered retry wait after reporting unavailable");
+
+        close_link(&link);
+        let _ = release_retry_tx.send(());
+        assert_eq!(block_on(stream.next()), None);
+    }
+
+    #[test]
+    fn watch_stream_keeps_reading_through_one_healthy_retry_then_reports_unavailable() {
+        use cosmic::iced::futures::{StreamExt, executor::block_on};
+        use std::sync::mpsc;
+
+        let shared = SharedDeviceLoad::default();
+        let link = Arc::new(Mutex::new(Link::default()));
+        let (first_retry_tx, first_retry_rx) = mpsc::channel();
+        let (allow_second_tx, allow_second_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        let mut attempts = 0usize;
+        let mut retries = 0usize;
+        let stream = watch_load_stream_with(
+            "build-host",
+            shared.clone(),
+            link.clone(),
+            move |sender, _held, sent| {
+                let attempt = attempts;
+                attempts += 1;
+                if attempt == 0 {
+                    sender
+                        .send_blocking(reading(42, 61, 38))
+                        .map_err(|_| "closed".to_owned())?;
+                    *sent = Sent::Reading;
+                }
+                Err("daemon restarting".to_owned())
+            },
+            || crate::daemon_health::State::Responsive,
+            move |_held| {
+                let retry = retries;
+                retries += 1;
+                if retry == 0 {
+                    let _ = first_retry_tx.send(());
+                    let _ = allow_second_rx.recv_timeout(Duration::from_secs(5));
+                } else {
+                    let _ = done_rx.recv_timeout(Duration::from_secs(5));
+                }
+            },
+        );
+        let mut stream = std::pin::pin!(stream);
+
+        assert_eq!(block_on(stream.next()), Some(WatchUpdate::Rebuild));
+        assert_eq!(shared.get(), reading(42, 61, 38));
+
+        // While daemon health is Responsive, the first failure after a reading
+        // enters retry without blanking the status bar.
+        first_retry_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("watcher entered first retry");
+        assert_eq!(shared.get(), reading(42, 61, 38));
+
+        // If the retry fails without a new reading, it reports Unavailable.
+        allow_second_tx.send(()).unwrap();
+        assert_eq!(block_on(stream.next()), Some(WatchUpdate::Rebuild));
+        assert_eq!(
+            shared.get(),
+            DeviceLoad::Unavailable("build-host isn't reporting its load. Retrying…".into())
+        );
+
+        close_link(&link);
+        let _ = done_tx.send(());
+        assert_eq!(block_on(stream.next()), None);
+    }
+
+    #[test]
+    fn computer_woke_clears_stale_live_load_and_resets_watch() {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        app.settings.show_status_bar = true;
+        drop(app.sync_device_load_watch());
+        let first_link = app
+            .device_ui
+            .load_watch
+            .as_ref()
+            .expect("watch started")
+            .link
+            .clone();
+        drop(app.update(Message::DeviceLoad(reading(42, 61, 38))));
+
+        // Waking from sleep clears pre-sleep figures and replaces the watch so
+        // a dead post-sleep socket hangs up and initial Waiting won't carry
+        // stale numbers back onto the bar.
+        drop(app.update(Message::ComputerWoke(Duration::from_secs(600))));
+        assert_eq!(app.device_ui.load.get(), DeviceLoad::Waiting);
+        assert_eq!(
+            carried(&app.device_ui.load.get(), DeviceLoad::Waiting),
+            DeviceLoad::Waiting
+        );
+        assert!(lock(&first_link).closed);
+        let second_link = app
+            .device_ui
+            .load_watch
+            .as_ref()
+            .expect("fresh watch started on wake")
+            .link
+            .clone();
+        assert!(!Arc::ptr_eq(&first_link, &second_link));
+        assert!(!lock(&second_link).closed);
+
+        // When occluded, waking still clears pre-sleep live readings without
+        // starting a hidden watch.
+        drop(app.update(Message::DeviceLoad(reading(77, 81, 30))));
+        drop(app.main_window_occlusion_changed(true));
+        assert!(app.device_ui.load_watch.is_none());
+        drop(app.update(Message::ComputerWoke(Duration::from_secs(600))));
+        assert_eq!(app.device_ui.load.get(), DeviceLoad::Waiting);
+        assert!(app.device_ui.load_watch.is_none());
+
+        // Waking during an outage keeps load unavailable and suspended until
+        // the daemon returns.
+        drop(app.main_window_occlusion_changed(false));
+        drop(app.update(Message::DeviceLoad(reading(42, 61, 38))));
+        drop(app.update(Message::DaemonHealth(
+            crate::daemon_health::State::Unreachable {
+                since: std::time::SystemTime::UNIX_EPOCH,
+            },
+        )));
+        drop(app.update(Message::ComputerWoke(Duration::from_secs(600))));
+        assert!(app.device_ui.load_watch.is_none());
+        assert!(matches!(
+            app.device_ui.load.get(),
+            DeviceLoad::Unavailable(_)
+        ));
+        drop(app.update(Message::DaemonHealth(
+            crate::daemon_health::State::Responsive,
+        )));
+        assert!(app.device_ui.load_watch.is_some());
+    }
+
+    #[test]
+    fn closing_link_unblocks_watch_during_stalled_handshake() {
+        use std::os::unix::net::UnixListener;
+        use std::sync::mpsc;
+        use std::thread;
+
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("stalled.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let link = Arc::new(Mutex::new(Link::default()));
+        let worker_link = link.clone();
+        let (samples, _readings) = async_channel::bounded(1);
+        let (done_tx, done_rx) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            let mut sent = Sent::Nothing;
+            let result = watch_socket(&socket, &samples, &worker_link, &mut sent);
+            let _ = done_tx.send(result);
+        });
+
+        // Hold the accepted connection open and silent so the handshake blocks.
+        let _silent_peer = listener.accept().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while lock(&link).hangup.is_none() {
+            assert!(
+                Instant::now() < deadline,
+                "expected hangup handle to be registered before handshake completes"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        let started = Instant::now();
+        close_link(&link);
+        let result = done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("closing link must unblock stalled handshake promptly");
+        assert!(result.is_err());
+        assert!(started.elapsed() < Duration::from_secs(2));
+        worker.join().unwrap();
     }
 }

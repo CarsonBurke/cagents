@@ -37,6 +37,7 @@ person.
 | A busy workspace: thirty chats in five projects beside a long lived installation's, five streaming, five long, and a 6,000-line file with a large change | [`tests/fixtures/busy-workspace-scene.sh`](performance.md#launching-and-opening-in-a-busy-workspace); its header lists its commands |
 | Answered Claude exchanges folding under their Worked for line, with a background helper that is still working, Find inside a fold, or a long conversation going on below a reader who has scrolled back: the helper finishing, and messages arriving after a turn they steered, with what moved on screen printed | [`tests/fixtures/worked-fold-scene.sh`](../tests/fixtures/worked-fold-scene.sh)` [reading]`; in a remote `pair`, a steps file containing `CAGENTS_EVIDENCE_TASK=$task "$tool/tests/fixtures/worked-fold-scene.sh" reading`. Its header lists its shots |
 | A Codex chat that answers offline, with tool rows, subagent errors or terminal escapes | A [Codex peer](#an-offline-codex), installed by `native-evidence start SIDE --codex PEER` |
+| An agent at work with prompts another agent queued for it, beside a message of the person's own, and the Stop that leaves them queued | [`tests/fixtures/queued-for-agent-scene.sh`](../tests/fixtures/queued-for-agent-scene.sh), run as the steps file of a `native-evidence pair`; its header lists its shots |
 | A chat whose account runs out in the middle of a turn, then every account, so that it waits | [`tests/fixtures/account-continue-scene.sh`](../tests/fixtures/account-continue-scene.sh), run from a `native-evidence pair` steps file after `--codex tool-rows`; its header says what it sets up and shoots |
 | New Codex chats choosing between two accounts, or leaving a default whose allowance is spent (`SPENT_DEFAULT=1`) | [`tests/fixtures/account-route-scene.sh`](../tests/fixtures/account-route-scene.sh), run from a `native-evidence pair` steps file after `--codex tool-rows`; its header says what it sets up and shoots |
 | Automations whose account is out of usage: one that names it and waits, one that starts on another account | [`tests/fixtures/automation-account-scene.sh`](../tests/fixtures/automation-account-scene.sh), run from a `native-evidence pair` steps file after `--codex tool-rows`; its header says what it sets up and shoots |
@@ -768,6 +769,7 @@ no pull requests and no review requests except those seeded below:
 | `gh api graphql` with `mergePullRequest`, and what its commit would say | merges a seeded pull request that is open, at the expected head and ready as its `mergeStateStatus` says, which rewrites the seed, or refuses in GitHub's words; the seed's `fixtureViewerPermission`, `fixtureMergeMethods` and `fixtureMergeMessage` set who may, how, and the message |
 | `gh api graphql` with a review write, and `gh api --method POST repos/OWNER/NAME/pulls/N/comments` | starts, submits or discards the viewer's pending review, adds, answers, edits or deletes its comments and published ones, resolves a thread, or posts a comment alone, in the seed's `fixtureReviews` and `fixtureReviewThreads`; GitHub's `NOT_FOUND` for what is gone, `FORBIDDEN` for someone else's comment and `UNPROCESSABLE` for a second pending review or one already submitted |
 | `gh api repos/OWNER/NAME/issues?creator=LOGIN&...` | the creator's most recently updated seeded pull request, with an `Etag` that changes when that row does, and gh's `HTTP 304` failure when `If-None-Match` still matches it |
+| `gh api repos/OWNER/NAME/pulls/N` and `.../issues/N` | the seeded pull request or issue, through the caller's `--jq`, as a saved command reads what it runs on; `issues/N` answers for pull requests too, and an unknown number is `404 Not Found` |
 | `gh api repos/OWNER/NAME/releases` | `[]`; any other REST endpoint is `404 Not Found` |
 
 Anything else, including every other write, fails and names the command. A project
@@ -868,8 +870,8 @@ Issues a chat names by number come from `home/.config/fixture-forge-issues.json`
 an array of issues each with `number`, `url` (under
 `https://github.com/OWNER/NAME/issues/`), `title`, `state` (`OPEN` or
 `CLOSED`) and `updatedAt`, and optionally `stateReason` (`COMPLETED`,
-`NOT_PLANNED` or `DUPLICATE`) and `author.login`. A number seeded as a pull
-request is answered as that pull request.
+`NOT_PLANNED` or `DUPLICATE`), `author.login` and `body`. A number seeded as a
+pull request is answered as that pull request.
 
 For `cagents gh issue-status`, a closed issue's `fixtureClosedBy` says what
 closed it: the number of a seeded pull request, or a commit's SHA. Without it, a
@@ -959,8 +961,8 @@ scripts/native-evidence cli project open '{fixture}/home/project'
 Open **Pull requests in project** from the Worktrees pane and select
 **Key the response cache by locale**. The review opens on its description, whose
 sections hold a list, a table and code, and should load its two changed files
-from a fresh fetch and show the review controls. **Check out pull request**
-offers the existing `.worktrees/cache-key` checkout. Use the regular cached
+from a fresh fetch and show the review controls. **Check out pull request**,
+in the header's **…** menu, offers the existing `.worktrees/cache-key` checkout. Use the regular cached
 fixture below for a read-only review with a draft. The forge enables fresh
 review reads per pull request through its `fixtureReviewFiles` array. To supply
 canonical casing for another repository, put its `OWNER/NAME` in
@@ -1215,6 +1217,11 @@ To replay a late roster reply, run `evidence env touch
 '{fixture}/home/.config/fixture-omp-stale-roster'` before opening a new OMP
 chat. Records worker should appear under **Finished** after the roster arrives.
 Open it there to read its saved reply.
+
+To open a conversation Oh My Pi compacted, run `evidence env touch
+'{fixture}/home/.config/fixture-omp-compacted'` before opening a new OMP chat.
+It starts from the summary, with 248 messages in its session file: scroll up to
+"Survey the lighthouse before anything else.", or find "lighthouse".
 
 ## An offline Codex
 
@@ -1565,7 +1572,8 @@ as "nothing to refill yet" while the account reset stays available.
 Use `mode claude availability` to add paused, future, limit-required,
 unexplained and unknown-scope resets to the same inventory.
 `mode claude unread` answers both reset reads with HTTP 429 while usage still
-reads, so an account keeps its earlier resets as "couldn't be checked";
+reads, so an account keeps its earlier usable resets as "last checked" with the
+time, and any other as "couldn't be checked";
 `partly-unread` refuses only the reset list and still answers the read at a
 limit. Any other mode ends that. `mode claude many-limits` uses up the week on
 an account whose one reset clears every weekly limit.
@@ -2283,9 +2291,11 @@ with no context size. Either shape lists
 `/compact` and `/review` as its commands and `/commits`, `/solve-task` and
 `/writing-copy` as skills, in the one list ACP gives both. It ignores its
 arguments, so a launch recipe written for the real agent runs it unchanged,
-except Antigravity's `--app-data-dir DIR`: like `agy`, a process started
-with it keeps its conversations apart from the ones it lists otherwise, so
-the account check's own sessions are not listed as the reader's.
+except two of Antigravity's. Like `agy`, a process started with
+`--app-data-dir DIR` keeps its conversations apart from the ones it lists
+otherwise, so the account check's own sessions are not listed as the reader's.
+One started with `--cli_dir_name DIR` reads its settings there and exits with
+an error when there are none, so a chat that lost its private settings fails.
 Standalone runs set `HOME` and `FAKE_ACP_STATE` to paths under a marked
 fixture root. It contacts no model, account or network.
 
@@ -2367,6 +2377,7 @@ These variables add failures:
 | --- | --- |
 | `FAKE_ACP_AUTH=initialize`, `new`, `load`, `list` or `prompt` | that request answers that sign-in is required |
 | `FAKE_ACP_LIST_PAGE=N` | `session/list` answers `N` conversations a page, each with the `nextCursor` of the next |
+| `FAKE_ACP_LIST_ORDER=oldest` | `session/list` answers the oldest conversation first instead of the newest |
 | `FAKE_ACP_NO_LOAD=1` | the agent does not offer to load a session |
 | `FAKE_ACP_NOISE=1` | a banner line that is not JSON comes before the first reply |
 | `FAKE_ACP_REPLAY=N` | loading a session first replays `N` invented exchanges |
@@ -2582,7 +2593,8 @@ EOF'
 
 Every field is optional. `tailscale` set to `null` reports Tailscale as
 installed but not connected, and leaving it out reports it as not installed.
-`listening` set to `false` reports no SSH server, `blocked` lists network
+`listening` set to `false` reports no SSH server, `maybe_blocked` lists those of
+`lan` where the firewall blocks SSH from some addresses, `blocked` lists network
 addresses the firewall blocks SSH on while it allows SSH over Tailscale, and
 `connections` lists the addresses of connected phones. Leave `connections`
 out to show the phones really connected, as when a real phone pairs with the
@@ -2633,7 +2645,8 @@ Codex listener that never opened its socket. While the file exists, a debug
 daemon whose `HOME` is inside a native-evidence task answers `StartupState`
 that way and gates requests as it does for a real startup recovery. The file
 is read on each request, so it can also be written or removed while the
-session runs. Remove it to end the hold; the daemon then reports ready, as one
+session runs. A daemon that is still starting takes no notice of it until it
+has started. Remove it to end the hold; the daemon then reports ready, as one
 that finished restoring does. No owner is actually retained, so this shows
 what clients are told and admitted, not how a real restore adopts its owners.
 Release builds and any other home ignore it. Save a seed with open chats

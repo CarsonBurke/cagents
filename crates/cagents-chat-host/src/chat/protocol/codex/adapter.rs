@@ -2,13 +2,27 @@ use super::*;
 
 impl Adapter for Codex {
     fn trust_project(&mut self, trust: crate::project_trust::CodexTrust) {
-        self.projects = Some(trust.projects);
-        // What the launch chose stands. A resumed thread keeps its own.
-        for (setting, value) in trust.modes {
-            if self.start.get(setting).is_none() {
-                self.start[setting] = value.into();
+        // What the launch chose stands, except where it would let the chat do
+        // what the project forbids. A resumed thread keeps its own.
+        for (setting, value) in &trust.modes {
+            if self.start.get(*setting).is_none() {
+                self.start[*setting] = (*value).into();
             }
         }
+        for (setting, value) in &trust.limits {
+            self.start[*setting] = (*value).into();
+        }
+        self.trust = Some(trust);
+    }
+
+    fn always_ask(&mut self) {
+        if self.start.get("approvalPolicy").is_none() {
+            self.start["approvalPolicy"] = APPROVALS[0].into();
+        }
+    }
+
+    fn fall_back_without_project(&mut self, fallback: crate::project_trust::CodexFallback) {
+        self.without_project = Some(fallback);
     }
 
     fn provider_metadata(&self) -> super::super::ProviderMetadata {
@@ -28,7 +42,7 @@ impl Adapter for Codex {
             .pending
             .iter()
             .filter_map(|(id, pending)| match pending {
-                Pending::PermissionMode { mode } => Some((id, mode)),
+                Pending::PermissionMode { mode, .. } => Some((id, mode)),
                 _ => None,
             })
             // The IDs count up.
@@ -40,16 +54,18 @@ impl Adapter for Codex {
             .cloned()
     }
 
+    fn queue_pending(&self) -> bool {
+        self.queue_pending_at(std::time::Instant::now())
+    }
+
     fn may_begin_by_itself(&self) -> bool {
-        let queue_unsettled = self.pending.values().any(|pending| {
-            matches!(
-                pending,
-                Pending::QueueAdd
-                    | Pending::QueueStart
-                    | Pending::QueueDelete(_)
-                    | Pending::QueueList
-            )
-        });
+        // Keep reopening conservative even after `QUEUE_PENDING_WAIT` expires
+        // for readiness: an unanswered queue request still leaves unknown
+        // whether Codex holds a queued turn.
+        let queue_unsettled = self
+            .pending
+            .values()
+            .any(|pending| pending.queue_since().is_some());
         !self.goals.at_rest()
             || self.queue_available && (queue_unsettled || self.queue_stale || !self.queue_empty)
     }
@@ -178,23 +194,31 @@ impl Adapter for Codex {
         }
     }
 
-    fn answer_lasts(&self, request_id: &str, action: &str) -> bool {
-        let Some(request) = self.requests.get(request_id) else {
-            return false;
-        };
-        let Some(choice) = request.actions.get(action) else {
-            return false;
-        };
-        match request.kind {
+    fn answer_lasts(&self, request_id: &str, action: &str) -> Option<bool> {
+        let request = self.requests.get(request_id)?;
+        let choice = request.actions.get(action)?;
+        Some(match request.kind {
             // Only a plain decision for this one request; any other, such as
             // one for the session or one amending a policy, lasts.
-            RequestKind::Decision => {
-                !matches!(choice.as_str(), Some("accept" | "decline" | "cancel"))
-            }
+            RequestKind::Decision => match choice.as_str() {
+                // Codex's protocol leaves open which answers grant a folder.
+                Some("accept") => !request.frame["params"]["grantRoot"].is_null(),
+                Some("decline" | "cancel") => false,
+                _ => true,
+            },
+            // One for the turn is the narrowest Codex offers here.
             RequestKind::Permissions => choice["scope"] != "turn",
             RequestKind::Elicitation => terms::persistence(action).is_some(),
             RequestKind::Questions => false,
+        })
+    }
+
+    fn only_a_person_answers(&self, request: &crate::chat::Request) -> Option<bool> {
+        let retained = self.requests.get(&request.id)?;
+        for choice in &request.actions {
+            self.answer_lasts(&request.id, &choice.id)?;
         }
+        Some(retained.for_a_person)
     }
 
     /// A command approval reads as `Run: <command>`, whole when it asks
@@ -279,6 +303,16 @@ impl Adapter for Codex {
         })
     }
 
+    fn unread_prompts(&self) -> chat::UnreadPrompts {
+        // A server that outlives its client goes on with a turn, and asks its
+        // questions again, though what was steered into it is known no more.
+        let unnamed = self.activity.is_busy() && self.turn().is_none() && !self.starting_turn();
+        if self.adopted_parent_turn() || unnamed {
+            return chat::UnreadPrompts::Lost;
+        }
+        chat::UnreadPrompts::Known(self.submissions.unread())
+    }
+
     fn courier_steers(&self) -> bool {
         // A turn Codex has named, with nothing about to start or compact
         // ahead of the message. Once it answers `turn/steer`, it records what
@@ -346,9 +380,9 @@ impl Adapter for Codex {
                 matches!(
                     pending,
                     Pending::Turn { .. }
-                        | Pending::QueueAdd
-                        | Pending::QueueStart
-                        | Pending::QueueList
+                        | Pending::QueueAdd(_)
+                        | Pending::QueueStart(_)
+                        | Pending::QueueList(_)
                         | Pending::LoginRecovery { .. }
                 )
             })
@@ -452,7 +486,7 @@ impl Adapter for Codex {
                     // The turn has stopped, and what was written since is
                     // about to start the next.
                     None if self.stopped.as_ref().is_some_and(|stopped| !stopped.written.is_empty())
-                        && !self.pending.values().any(|pending| matches!(pending, Pending::QueueStart)) => {}
+                        && !self.pending.values().any(|pending| matches!(pending, Pending::QueueStart(_))) => {}
                     None => return Err("There is no known active Codex turn to interrupt".into()),
                 }
                 self.stop_queue();
@@ -483,9 +517,18 @@ impl Adapter for Codex {
                 if !self.queue_available || !self.direct_input { return Err("Codex queue controls are unavailable".into()); }
                 // It would join the turn that the stop can still interrupt.
                 if matches!(operation, Command::StartQueued { .. }) && self.stop_unconfirmed() { return Err(STILL_STOPPING.into()); }
+                let now = std::time::Instant::now();
                 let (method, id, pending) = match operation {
-                    Command::RemoveQueued { id } => ("thread/queue/delete", id.clone(), Pending::QueueDelete(id)),
-                    Command::StartQueued { id } => ("thread/queue/start", id, Pending::QueueStart),
+                    Command::RemoveQueued { id } => (
+                        "thread/queue/delete",
+                        id.clone(),
+                        Pending::QueueDelete { id, since: now },
+                    ),
+                    Command::StartQueued { id } => (
+                        "thread/queue/start",
+                        id,
+                        Pending::QueueStart(now),
+                    ),
                     _ => unreachable!(),
                 };
                 self.call(&mut step, method, json!({"threadId":self.thread,"queuedSubmissionId":id}), pending)?;
@@ -502,7 +545,11 @@ impl Adapter for Codex {
             Command::Branch { id } => {
                 if self.activity.is_busy() || !self.direct_input { return Err("Fork requires an idle writable Codex conversation".into()); }
                 if id.as_ref().is_some_and(|id| !self.branch_points.iter().any(|point| &point.id == id)) { return Err("Choose a completed turn from this conversation".into()); }
-                self.call(&mut step, "thread/fork", json!({"threadId":self.thread,"lastTurnId":id,"excludeTurns":true}), Pending::Fork)?;
+                let mut params = json!({"threadId":self.thread,"lastTurnId":id,"excludeTurns":true});
+                if let Some(trust) = &self.trust {
+                    params["config"] = trust.configuration().into();
+                }
+                self.call(&mut step, "thread/fork", params, Pending::Fork)?;
             }
             Command::Answer { request_id, action, answers } => self.answer(request_id, action, answers, &mut step)?,
             Command::SetModel { model, reasoning } => {
@@ -517,7 +564,7 @@ impl Adapter for Codex {
                 if reasoning.as_ref().is_some_and(|r| !selected.reasoning.contains(r)) { return Err("The model does not advertise this reasoning effort".into()); }
                 self.selected = Some(model); self.reasoning = reasoning; self.selection_dirty = true;
                 self.model_events(&mut step);
-                step.events.push(Event::Status { busy: self.activity.is_busy(), detail: "Model/reasoning selection will apply to your next new turn, not the running turn".into() });
+                if self.goal_goes_on() { self.change_goal_model(&mut step); } else { step.events.push(self.choice_waits()); }
                 self.change_running_model(&mut step);
             }
             Command::SetFastMode { enabled } => {
@@ -556,11 +603,14 @@ impl Adapter for Codex {
                 {
                     return Ok(step);
                 }
+                let beyond_limits = self.trust.as_ref().is_some_and(|trust| {
+                    !beyond_limits(trust, &json!(approval), &json!(sandbox)).is_empty()
+                });
                 self.call(&mut step, "thread/settings/update", json!({
                     "threadId": self.thread,
                     "approvalPolicy": approval,
                     "sandboxPolicy": {"type": sandbox},
-                }), Pending::PermissionMode { mode })?;
+                }), Pending::PermissionMode { mode, beyond_limits })?;
                 self.idle_retirement.changed_settings = true;
             }
             Command::Compact => {
@@ -656,6 +706,13 @@ impl Adapter for Codex {
 const STILL_STOPPING: &str = "Codex is still stopping. Try again in a moment.";
 
 impl Codex {
+    pub(super) fn queue_pending_at(&self, now: std::time::Instant) -> bool {
+        self.pending
+            .values()
+            .filter_map(Pending::queue_since)
+            .any(|since| now.saturating_duration_since(since) < QUEUE_PENDING_WAIT)
+    }
+
     /// Whether an answer from Codex is still waited for. One to a stop that was
     /// given up may never come.
     fn awaits_answer(&self) -> bool {
@@ -760,7 +817,7 @@ impl Codex {
                     step,
                     "thread/queue/add",
                     json!({"threadId":self.thread,"clientUserMessageId":client,"input":input}),
-                    Pending::QueueAdd,
+                    Pending::QueueAdd(std::time::Instant::now()),
                 )?;
                 step.prompt_acknowledgement = Some(PromptAcknowledgement::Pending(sent_request(
                     step,

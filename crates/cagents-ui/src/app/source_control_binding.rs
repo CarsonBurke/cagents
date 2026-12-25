@@ -1,6 +1,7 @@
 //! Source-control panel binding, snapshot loading, and repository-panel routing for [`Cagents`].
 
 use super::*;
+use crate::model::ChannelId;
 use crate::repository::SavedDiscard;
 use cosmic::app::Task;
 
@@ -40,30 +41,37 @@ impl Cagents {
             .sidebar_state
             .sync_active_worktree(&self.sidebar_model, &focus);
         if !changed {
-            let history = self.load_pending_history();
             let secondary = self.sync_inspector_sources();
+            let history = self.load_pending_history();
             return Task::batch([history, self.load_deferred_files(), secondary]);
         }
+        let primary_was_reading = self.refresh_ui.source_cancel.is_some();
         self.cancel_source_read();
         crate::ui_trace::forget("changes shown");
         self.reset_device_source_poll();
-        self.cancel_branch_changes();
-        self.history_ui.cancel();
-        self.history_ui.next_page_request();
         let previous_primary = self.sidebar_model.source_control.take();
         let Some(key) = self.sidebar_state.active_worktree().cloned() else {
             if let Some(previous) = previous_primary {
-                self.inspector_sources
-                    .store_demoted(previous.key.clone(), previous);
+                self.inspector_sources.store_demoted(
+                    previous.key.clone(),
+                    previous,
+                    primary_was_reading,
+                );
             }
-            return self.sync_inspector_sources();
+            let secondary = self.sync_inspector_sources();
+            let history = self.load_pending_history();
+            return Task::batch([secondary, history]);
         };
         if let Some(previous) = previous_primary
             && previous.key != key
         {
-            self.inspector_sources
-                .store_demoted(previous.key.clone(), previous);
+            self.inspector_sources.store_demoted(
+                previous.key.clone(),
+                previous,
+                primary_was_reading,
+            );
         }
+        let mut promoted_ready = false;
         let primary_task =
             if let Some((mut promoted, needs_reload)) = self.inspector_sources.take_model(&key) {
                 show_mutation_in(
@@ -72,9 +80,10 @@ impl Cagents {
                 );
                 self.sidebar_model.source_control = Some(promoted);
                 if needs_reload {
-                    self.source_control_snapshot_task(key)
+                    self.source_control_snapshot_task(key.clone())
                 } else {
-                    Task::batch([self.load_pending_history(), self.load_deferred_files()])
+                    promoted_ready = true;
+                    Task::none()
                 }
             } else {
                 let mut source = if self.folder_scope(&key) {
@@ -90,10 +99,46 @@ impl Cagents {
                 if !self.folder_scope(&key) {
                     crate::ui_trace::asked("changes shown");
                 }
-                self.source_control_snapshot_task(key)
+                self.source_control_snapshot_task(key.clone())
             };
         let secondary = self.sync_inspector_sources();
-        Task::batch([primary_task, secondary])
+        if !promoted_ready {
+            let history = self.load_pending_history();
+            return Task::batch([primary_task, secondary, history]);
+        }
+        if let Some(source) = self.sidebar_model.source_control.as_ref() {
+            self.sidebar_state.settle_changes_tab(source);
+            self.sidebar_state.settle_pull_choice(source);
+            self.sidebar_state.retain_picked_changes(source);
+            self.sidebar_state.adopt_operation_message(source);
+        }
+        let branch = if !self.folder_scope(&key) {
+            let needs_branch = self
+                .sidebar_model
+                .source_control
+                .as_ref()
+                .and_then(|source| {
+                    let missing = match &source.branch_changes {
+                        sidebar::BranchChanges::Ready(_)
+                        | sidebar::BranchChanges::OnBase
+                        | sidebar::BranchChanges::Error { .. } => false,
+                        sidebar::BranchChanges::Loading(_) => !self.branch_ui.is_pending(&key),
+                        sidebar::BranchChanges::Unavailable(_) => true,
+                    };
+                    missing.then(|| source.source_snapshot().cloned()).flatten()
+                });
+            match needs_branch {
+                Some(snapshot) => self.refresh_branch_changes_for(&key, &snapshot),
+                None => Task::none(),
+            }
+        } else {
+            Task::none()
+        };
+        self.leave_empty_branch();
+        let amended = self.load_amended_message(&key);
+        let history = self.load_pending_history();
+        let deferred = self.load_deferred_files();
+        Task::batch([secondary, branch, amended, history, deferred])
     }
 
     /// Asks for the first page of history once, and only once the `History`
@@ -121,7 +166,7 @@ impl Cagents {
                 .head_oid
                 .as_deref()
                 .and_then(|oid| crate::repository::Oid::parse_object(oid).ok());
-            let generation = self.history_ui.next_page_request();
+            let generation = self.history_ui.next_page_request_for(&key);
             tasks.push(Self::source_control_history_task(generation, key, head, 0));
         }
         let secondary_keys: Vec<ActiveWorktreeKey> = self
@@ -153,43 +198,75 @@ impl Cagents {
         Task::batch(tasks)
     }
 
-    /// The open repository browsers for this worktree in the active channel,
-    /// in pane order. A browser shows the whole worktree rather than one
-    /// fixed file.
-    pub(super) fn repository_browsers<'a>(
-        &'a self,
-        worktree: &'a Path,
-    ) -> impl Iterator<Item = CardId> + 'a {
-        self.active_repository_panes()
-            .filter_map(move |(card, view)| {
-                (view.selected_file.is_none() && view.worktree == worktree).then_some(card)
-            })
+    /// Which channel's repository panes a panel open from `opener` belongs to.
+    ///
+    /// Outside Workspace/Slots mode the strip is the active channel (or
+    /// unchanneled worktree view), so `durable.active_channel` owns every open.
+    /// In Workspace/Slots mode the strip shows panes from several channels at
+    /// once, so the open belongs to `opener`'s channel (or the marked slot's
+    /// channel when no pane emitted the action), falling back to
+    /// `durable.active_channel` only when no slot is present.
+    pub(super) fn repository_target_channel(&self, opener: Option<CardId>) -> Option<ChannelId> {
+        if !self.slots_shown() {
+            return self.durable.active_channel;
+        }
+        let anchor = opener
+            .filter(|card| self.card_state(*card).is_some())
+            .or_else(|| self.placement_anchor());
+        match anchor {
+            Some(card) => channels_holding(&self.durable.channels, card)
+                .next()
+                .map(|channel| channel.id),
+            None => self.durable.active_channel,
+        }
     }
 
-    /// The open repository panes of the active channel, in pane order.
-    pub(super) fn active_repository_panes(
+    /// The open repository panes of `channel` (or unchanneled panes when
+    /// `None`), in pane order.
+    pub(super) fn repository_panes_in(
         &self,
+        channel: Option<ChannelId>,
     ) -> impl Iterator<Item = (CardId, &RepositoryView)> {
-        let channel = self.durable.active_channel;
         self.durable.cards.iter().filter_map(move |card| {
             let CardKind::Repository(view) = &card.kind else {
                 return None;
             };
             (card.existence.is_open()
-                && self
-                    .durable
-                    .channels
-                    .iter()
-                    .find(|channel| channel.cards.contains(&card.id))
-                    .map(|channel| channel.id)
+                && channels_holding(&self.durable.channels, card.id)
+                    .next()
+                    .map(|held| held.id)
                     == channel)
                 .then_some((card.id, view))
         })
     }
 
-    /// The repository browser in the strip that a row opened from `opener`
-    /// shows `path` of this worktree in, or `None` for a new browser directly
-    /// after `opener`.
+    /// The open repository browsers for `worktree` in `channel`, in pane
+    /// order. A browser shows the whole worktree rather than one fixed file.
+    pub(super) fn repository_browsers_in<'a>(
+        &'a self,
+        channel: Option<ChannelId>,
+        worktree: &'a Path,
+    ) -> impl Iterator<Item = CardId> + 'a {
+        self.repository_panes_in(channel)
+            .filter_map(move |(card, view)| {
+                (view.selected_file.is_none() && view.worktree == worktree).then_some(card)
+            })
+    }
+
+    /// The open repository browsers for this worktree in the active channel,
+    /// in pane order. A browser shows the whole worktree rather than one
+    /// fixed file.
+    #[cfg(test)]
+    pub(super) fn repository_browsers<'a>(
+        &'a self,
+        worktree: &'a Path,
+    ) -> impl Iterator<Item = CardId> + 'a {
+        self.repository_browsers_in(self.durable.active_channel, worktree)
+    }
+
+    /// The repository browser in `opener`'s channel that a row opened from
+    /// `opener` shows `path` of this worktree in, or `None` for a new browser
+    /// directly after `opener`.
     ///
     /// `opener` itself takes the row when it is a browser of this worktree,
     /// as a browser's own inspector or review shortcut moves it to another
@@ -208,34 +285,111 @@ impl Cagents {
         path: &Path,
         opener: Option<CardId>,
     ) -> Option<CardId> {
+        self.repository_panel_destination_with(worktree, path, opener, true)
+    }
+
+    /// Like [`Self::repository_panel_destination`], but restricted to browsers
+    /// currently in the strip (never returning an offscreen pane). Used for
+    /// non-focusing previews in Workspace/Slots mode so previewing a match
+    /// updates a visible slot without dismissing the search pane or mutating
+    /// an offscreen pane.
+    pub(super) fn repository_strip_destination(
+        &self,
+        worktree: &Path,
+        path: &Path,
+        opener: Option<CardId>,
+    ) -> Option<CardId> {
+        self.repository_panel_destination_with(worktree, path, opener, false)
+    }
+
+    fn repository_panel_destination_with(
+        &self,
+        worktree: &Path,
+        path: &Path,
+        opener: Option<CardId>,
+        allow_offscreen: bool,
+    ) -> Option<CardId> {
+        let target_channel = self.repository_target_channel(opener);
+        let in_strip = |card: CardId| self.workspace.card(card).is_some();
         let navigable = |card: CardId| {
-            self.workspace.card(card).is_some()
-                && !self
-                    .cards
+            !self
+                .cards
+                .get(&card)
+                .is_some_and(CardRuntime::blocks_navigation)
+        };
+        let shows_path = |card: CardId| match self.cards.get(&card) {
+            Some(CardRuntime::Repository(runtime)) => runtime.selected_path() == Some(path),
+            None => {
+                self.durable
+                    .repository_navigation
                     .get(&card)
-                    .is_some_and(CardRuntime::blocks_navigation)
+                    .or_else(|| self.released_repository_navigation.get(&card))
+                    .and_then(|navigation| navigation.selected_file.as_deref())
+                    == Some(path)
+            }
+            _ => false,
         };
-        let shows_path = |card: CardId| {
-            matches!(self.cards.get(&card), Some(CardRuntime::Repository(runtime))
-                if runtime.selected_path() == Some(path))
-        };
-        let browsers = self
-            .repository_browsers(worktree)
+        let all_browsers = self
+            .repository_browsers_in(target_channel, worktree)
             .filter(|card| navigable(*card))
             .collect::<Vec<_>>();
-        let opener = opener.filter(|card| self.workspace.card(*card).is_some());
-        if let Some(opener) = opener.filter(|card| browsers.contains(card)) {
+        let strip_browsers = all_browsers
+            .iter()
+            .copied()
+            .filter(|card| in_strip(*card))
+            .collect::<Vec<_>>();
+        let opener = opener.filter(|card| in_strip(*card));
+        if let Some(opener) = opener.filter(|card| strip_browsers.contains(card)) {
             return Some(opener);
         }
-        if let Some(card) = browsers.iter().copied().find(|card| shows_path(*card)) {
+        if let Some(card) = strip_browsers
+            .iter()
+            .copied()
+            .find(|card| shows_path(*card))
+        {
+            return Some(card);
+        }
+        if allow_offscreen
+            && self.slots_shown()
+            && let Some(card) = all_browsers
+                .iter()
+                .copied()
+                .find(|card| !in_strip(*card) && shows_path(*card))
+        {
             return Some(card);
         }
         let opener = opener?;
-        self.workspace
+        if let Some(card) = self
+            .workspace
             .order()
             .skip_while(|card| *card != opener)
             .nth(1)
-            .filter(|card| browsers.contains(card))
+            .filter(|card| strip_browsers.contains(card))
+        {
+            return Some(card);
+        }
+        if !allow_offscreen || !self.slots_shown() {
+            return None;
+        }
+        let same_scope = |card: &CardState| match target_channel {
+            Some(id) => channels_holding(&self.durable.channels, card.id)
+                .next()
+                .is_some_and(|channel| channel.id == id),
+            None => {
+                channels_holding(&self.durable.channels, card.id)
+                    .next()
+                    .is_none()
+                    && self.unchanneled_card_worktree(card) == Some(worktree)
+            }
+        };
+        self.durable
+            .cards
+            .iter()
+            .filter(|card| card.existence.is_open() && same_scope(card))
+            .map(|card| card.id)
+            .skip_while(|card| *card != opener)
+            .nth(1)
+            .filter(|card| !in_strip(*card) && all_browsers.contains(card))
     }
 
     /// The pane a source control or files row was opened from: the pane whose
@@ -260,9 +414,17 @@ impl Cagents {
     }
 
     /// The repository pane whose unsaved work on `worktree`'s `path` keeps
-    /// it from navigating, preferring the focused one. A file pane counts as
-    /// well as a browser: either holds edits a second copy would lack.
-    pub(super) fn repository_editing(&self, worktree: &Path, path: &Path) -> Option<CardId> {
+    /// it from navigating, preferring `opener`, then the focused pane, then
+    /// any pane already in the strip, within the target channel. A file pane
+    /// counts as well as a browser: either holds edits a second copy would
+    /// lack.
+    pub(super) fn repository_editing(
+        &self,
+        worktree: &Path,
+        path: &Path,
+        opener: Option<CardId>,
+    ) -> Option<CardId> {
+        let target_channel = self.repository_target_channel(opener);
         let target = worktree.join(path);
         let editing = |card: CardId| {
             matches!(self.cards.get(&card), Some(CardRuntime::Repository(runtime))
@@ -270,16 +432,22 @@ impl Cagents {
                     && runtime.selected_path().is_some_and(|selected|
                         same_file(&runtime.descriptor.worktree.join(selected), &target)))
         };
-        let mut panes = self.active_repository_panes().map(|(card, _)| card);
-        self.workspace
-            .focused()
-            .filter(|focused| {
-                editing(*focused)
-                    && self
-                        .active_repository_panes()
-                        .any(|(card, _)| card == *focused)
-            })
-            .or_else(|| panes.find(|card| editing(*card)))
+        let panes: Vec<CardId> = self
+            .repository_panes_in(target_channel)
+            .map(|(card, _)| card)
+            .filter(|card| editing(*card))
+            .collect();
+        if let Some(card) = opener.filter(|card| panes.contains(card)) {
+            return Some(card);
+        }
+        if let Some(card) = self.workspace.focused().filter(|card| panes.contains(card)) {
+            return Some(card);
+        }
+        panes
+            .iter()
+            .copied()
+            .find(|card| self.workspace.card(*card).is_some())
+            .or_else(|| panes.first().copied())
     }
 
     pub(super) fn focus_pane(&mut self, card: CardId) -> Task<Message> {
@@ -289,12 +457,37 @@ impl Cagents {
             .unwrap_or_else(|_| Task::none())
     }
 
+    /// Brings `card` into view and focuses it: in Workspace/Slots mode, a pane
+    /// not yet in a slot takes `opener`'s slot (or the marked slot) so another
+    /// channel's slot is left alone, and a released repository pane is attached
+    /// immediately so the caller's navigation or diff action finds its runtime.
+    pub(super) fn focus_pane_for(&mut self, card: CardId, opener: Option<CardId>) -> Task<Message> {
+        let focus = if let Some(placed) = self.show_in_slot_for(card, opener) {
+            placed
+        } else {
+            self.focus_pane(card)
+        };
+        let attach = if !matches!(self.cards.get(&card), Some(CardRuntime::Repository(_)))
+            && let Some(CardKind::Repository(view)) =
+                self.card_state(card).map(|state| state.kind.clone())
+        {
+            self.attach_repository_pane(card, view)
+        } else {
+            Task::none()
+        };
+        Task::batch([focus, attach])
+    }
+
     /// Focuses the repository pane a panel row opens its file or change in.
     /// An inspector laid over that pane's content, which the row was likely
     /// picked from, steps aside so what opens is in sight rather than behind
     /// the list, and the keyboard follows it there.
-    pub(super) fn reveal_repository_pane(&mut self, card: CardId) -> Task<Message> {
-        let focus = self.focus_pane(card);
+    pub(super) fn reveal_repository_pane(
+        &mut self,
+        card: CardId,
+        opener: Option<CardId>,
+    ) -> Task<Message> {
+        let focus = self.focus_pane_for(card, opener);
         let uncover = self.uncover_pane(card);
         Task::batch([focus, uncover])
     }
@@ -336,9 +529,9 @@ impl Cagents {
         // A browser that refuses navigation because of this very file's
         // unsaved edits already shows what was asked for. Focus it rather than
         // opening a second copy that would lack those edits.
-        if let Some(card) = self.repository_editing(&key.canonical_path, path.as_path()) {
+        if let Some(card) = self.repository_editing(&key.canonical_path, path.as_path(), opener) {
             self.pending_panel_open = None;
-            return self.reveal_repository_pane(card);
+            return self.reveal_repository_pane(card, opener);
         }
         let path = path.as_path().to_path_buf();
         crate::ui_trace::asked("file shown");
@@ -350,13 +543,19 @@ impl Cagents {
                     ignored,
                     found: None,
                 });
-                let focus = self.reveal_repository_pane(card);
-                Task::batch([
-                    focus,
-                    cosmic::task::message(Message::Repository(RepositoryAction::RefreshFiles {
-                        card,
-                    })),
-                ])
+                let was_attached =
+                    matches!(self.cards.get(&card), Some(CardRuntime::Repository(_)));
+                let focus = self.reveal_repository_pane(card, opener);
+                if was_attached {
+                    Task::batch([
+                        focus,
+                        cosmic::task::message(Message::Repository(
+                            RepositoryAction::RefreshFiles { card },
+                        )),
+                    ])
+                } else {
+                    focus
+                }
             }
             None => {
                 // `add_repository_card` runs the card's own initial load, so
@@ -416,6 +615,27 @@ impl Cagents {
             .source_control
             .as_ref()
             .is_some_and(|source| source.key == *key)
+    }
+
+    /// Returns the source-control model for `worktree` from either the primary
+    /// bound panel or any open secondary inspector.
+    pub(super) fn source_control_for_worktree(
+        &self,
+        worktree: &Path,
+    ) -> Option<&SourceControlModel> {
+        if let Some(primary) = self
+            .sidebar_model
+            .source_control
+            .as_ref()
+            .filter(|source| source.key.canonical_path == worktree)
+        {
+            return Some(primary);
+        }
+        self.inspector_sources
+            .entries
+            .values()
+            .map(|entry| &entry.model)
+            .find(|source| source.key.canonical_path == worktree)
     }
 
     /// A new page or filter of `key`'s files opens at its start: the
@@ -841,27 +1061,20 @@ impl Cagents {
     pub(super) fn staging_worktree(
         &mut self,
         card: CardId,
-        stage: bool,
+        refused: &str,
     ) -> Option<ActiveWorktreeKey> {
         let Some(CardRuntime::Repository(runtime)) = self.cards.get(&card) else {
             return None;
         };
         let worktree = &runtime.descriptor.worktree;
         let key = self
-            .sidebar_model
-            .source_control
-            .as_ref()
-            .filter(|source| source.key.canonical_path == *worktree)
+            .source_control_for_worktree(worktree)
             .map(|source| source.key.clone())
             .or_else(|| self.sidebar_model.worktree_at(worktree));
         if key.is_none() {
             self.status = Some(TransientNotice::warning(
                 Raised::Asked,
-                if stage {
-                    "The change wasn’t staged: its worktree isn’t in an open project."
-                } else {
-                    "The change wasn’t unstaged: its worktree isn’t in an open project."
-                },
+                format!("{refused}: its worktree isn’t in an open project."),
             ));
         }
         key
@@ -896,7 +1109,9 @@ impl Cagents {
         commit_revision: Option<u64>,
     ) -> Option<uuid::Uuid> {
         let reachable = match kind {
-            MutationKind::Stage | MutationKind::Unstage => self.stages_from_open(key),
+            MutationKind::Stage | MutationKind::Unstage | MutationKind::ResolveConflict => {
+                self.stages_from_open(key)
+            }
             _ => self.source_control_is_active(key),
         };
         if !reachable
@@ -914,11 +1129,16 @@ impl Cagents {
             return None;
         }
         let id = uuid::Uuid::new_v4();
+        let during = self
+            .source_control_model(key)
+            .and_then(|source| source.operation.as_ref())
+            .map(|operation| operation.kind);
         self.source_control_mutations.insert(
             key.canonical_path.clone(),
             SourceControlMutation {
                 id,
                 kind,
+                during,
                 commit_revision,
                 cancellation: CancellationToken::default(),
                 wait: sidebar::MutationWait::Brief,
@@ -927,6 +1147,9 @@ impl Cagents {
         );
         if let Some(source) = self.source_control_model_mut(key) {
             source.set_error(None);
+        }
+        if matches!(kind, MutationKind::Stage | MutationKind::Unstage) {
+            self.resolve_notice(NoticeKey::GitIndex(key.clone()));
         }
         self.show_mutation(&key.canonical_path);
         // Their comparisons are stale until the completion refreshes them.
@@ -1092,6 +1315,33 @@ impl Cagents {
                 key,
                 operation,
                 report: mutation_report(MutationOperation::Discard, outcome),
+                undo: undo.map_err(Box::new),
+            }
+        })
+    }
+
+    /// Keeps one side of a conflict, and reports what it saved for undo.
+    pub(super) fn resolve_conflict_task(
+        &mut self,
+        key: ActiveWorktreeKey,
+        request: crate::repository::ResolveConflictRequest,
+    ) -> Task<Message> {
+        let Some(operation) = self.begin_mutation(&key, MutationKind::ResolveConflict, None) else {
+            return Task::none();
+        };
+        let cancellation = self.mutation_cancellation(&key, operation);
+        cosmic::task::future(async move {
+            let selected = HashSet::from([request.path.clone()]);
+            let (outcome, undo) = take_undoably(
+                RepositoryRequest::ResolveConflict(request),
+                selected,
+                |request| ask_repository(request, cancellation.clone()),
+            )
+            .await;
+            Message::SourceControlDiscarded {
+                key,
+                operation,
+                report: mutation_report(MutationOperation::ResolveConflict, outcome),
                 undo: undo.map_err(Box::new),
             }
         })
@@ -1290,8 +1540,7 @@ fn saved_discards(worktree: &Path) -> RepositoryRequest {
 }
 
 /// Discards what `request` names by asking `ask`, and says what can be put
-/// back. The answer may be lost after the files are gone, so what is saved is
-/// read first: only what was not there before is this discard's.
+/// back.
 async fn discard_undoably<Answer>(
     request: crate::repository::DiscardRequest,
     ask: impl Fn(RepositoryRequest) -> Answer,
@@ -1302,7 +1551,31 @@ async fn discard_undoably<Answer>(
 where
     Answer: Future<Output = Result<RepositoryReply, String>>,
 {
-    let before = match ask(saved_discards(&request.worktree))
+    let selected = request
+        .tracked
+        .iter()
+        .flat_map(|entry| entry.old_path.iter().chain([&entry.path]))
+        .chain(&request.untracked)
+        .cloned()
+        .collect();
+    take_undoably(RepositoryRequest::DiscardUndoably(request), selected, ask).await
+}
+
+/// Runs `request`, which replaces or takes away the `selected` files and saves
+/// them. The answer may be lost after the files are gone, so what is saved is
+/// read first: only what was not there before is this request's.
+async fn take_undoably<Answer>(
+    request: RepositoryRequest,
+    selected: HashSet<RepoPath>,
+    ask: impl Fn(RepositoryRequest) -> Answer,
+) -> (
+    Result<crate::repository::MutationOutcome, String>,
+    Result<Option<SavedDiscard>, LostDiscard>,
+)
+where
+    Answer: Future<Output = Result<RepositoryReply, String>>,
+{
+    let before = match ask(saved_discards(request.worktree()))
         .await
         .and_then(RepositoryReply::into_saved_discards)
     {
@@ -1314,17 +1587,7 @@ where
         // Then nothing saved later can be told from what already was.
         Err(_) => None,
     };
-    let selected = request
-        .tracked
-        .iter()
-        .flat_map(|entry| entry.old_path.iter().chain([&entry.path]))
-        .chain(&request.untracked)
-        .cloned()
-        .collect();
-    match ask(RepositoryRequest::DiscardUndoably(request))
-        .await
-        .and_then(RepositoryReply::into_discarded)
-    {
+    match ask(request).await.and_then(RepositoryReply::into_discarded) {
         Ok(discarded) => {
             let undo = discarded.saved();
             (Ok(discarded.outcome), Ok(undo))
@@ -1366,6 +1629,15 @@ impl LostDiscard {
                 !known(saved) && saved.paths.iter().all(|path| self.selected.contains(path))
             })
             .cloned()
+    }
+}
+
+/// What didn't happen, for [`Cagents::staging_worktree`].
+pub(super) fn stage_refused(stage: bool) -> &'static str {
+    if stage {
+        "The change wasn’t staged"
+    } else {
+        "The change wasn’t unstaged"
     }
 }
 

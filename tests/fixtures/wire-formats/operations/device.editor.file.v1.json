@@ -1,0 +1,132 @@
+{
+  "client": {
+    "Container": "cagents::device_service::editor::Request"
+  },
+  "server": {
+    "Container": "cagents::device_service::editor::Reply"
+  },
+  "containers": {
+    "cagents::device_service::editor::Loaded": {
+      "Struct": [
+        [
+          "text",
+          "Str"
+        ],
+        [
+          "revision",
+          {
+            "Option": {
+              "Container": "cagents_os::fs_safety::FileRevision"
+            }
+          }
+        ]
+      ]
+    },
+    "cagents::device_service::editor::Reply": {
+      "Enum": [
+        [
+          "Read",
+          {
+            "Newtype": {
+              "Container": "cagents::device_service::editor::Loaded"
+            }
+          }
+        ],
+        [
+          "Saved",
+          {
+            "Newtype": {
+              "Container": "cagents::device_service::editor::Saved"
+            }
+          }
+        ]
+      ]
+    },
+    "cagents::device_service::editor::Request": {
+      "Enum": [
+        [
+          "Read",
+          {
+            "Struct": [
+              [
+                "root",
+                "Str"
+              ],
+              [
+                "path",
+                "Str"
+              ]
+            ]
+          }
+        ],
+        [
+          "Write",
+          {
+            "Struct": [
+              [
+                "root",
+                "Str"
+              ],
+              [
+                "path",
+                "Str"
+              ],
+              [
+                "expected",
+                "Str"
+              ],
+              [
+                "revision",
+                {
+                  "Container": "cagents_os::fs_safety::FileRevision"
+                }
+              ],
+              [
+                "content",
+                "Str"
+              ]
+            ]
+          }
+        ]
+      ]
+    },
+    "cagents::device_service::editor::Saved": {
+      "Struct": [
+        [
+          "revision",
+          {
+            "Option": {
+              "Container": "cagents_os::fs_safety::FileRevision"
+            }
+          }
+        ],
+        [
+          "durability_error",
+          {
+            "Option": "Str"
+          }
+        ]
+      ]
+    },
+    "cagents_os::fs_safety::FileRevision": {
+      "Struct": [
+        [
+          "device",
+          "U64"
+        ],
+        [
+          "inode",
+          "U64"
+        ],
+        [
+          "changed_seconds",
+          "I64"
+        ],
+        [
+          "changed_nanoseconds",
+          "I64"
+        ]
+      ]
+    }
+  }
+}

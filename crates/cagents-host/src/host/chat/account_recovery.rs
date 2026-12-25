@@ -209,10 +209,20 @@ impl MovingChat {
                 }
             })? {
             IdleCloseOutcome::Granted => {}
-            // Unready is still reporting, which changes what it shows.
-            IdleCloseOutcome::Changed | IdleCloseOutcome::Unready => {
-                return Err(outdated().not_admitted());
+            // A mode the person chose can wait long for its moment, so they
+            // hear what for rather than to look again.
+            IdleCloseOutcome::Changed => {
+                let refusal = self
+                    .original
+                    .handle
+                    .mode_wait()
+                    .map_or_else(outdated, |wait| {
+                        retryable_unavailable(format!("{wait} to switch accounts."))
+                    });
+                return Err(refusal.not_admitted());
             }
+            // Unready is still reporting, which changes what it shows.
+            IdleCloseOutcome::Unready => return Err(outdated().not_admitted()),
         }
         // Input waiting for the original learns that it is gone, rather than
         // waiting for its successor.
@@ -419,6 +429,11 @@ fn require_movable(
     chosen: bool,
 ) -> Result<(), ProtocolError> {
     require_recoverable(host, source, replacement, true)?;
+    crate::host::agent_execution::holds::admit(
+        host,
+        [source.id],
+        source.launch.session_id.as_deref(),
+    )?;
     crate::host::account_lifecycle::ensure_idle(host)?;
     crate::host::worktree_removal::ensure_outside(host, &source.launch.recipe.working_directory)?;
     // An account the registry no longer lists is the replacement's, not the
@@ -492,7 +507,7 @@ pub(in crate::host) fn recover_account(
         })?;
     let carried = switch
         .keeps_settings
-        .then(|| Carried::take(host, &source, &moving.original.handle))
+        .then(|| Carried::take(host, &source, &moving.original.handle, &replacement.launch))
         .transpose()?;
     if let Err(failure) = moving.close(host, &source, switch.generation, history) {
         // After any other failure the original may have closed, and what
@@ -655,7 +670,7 @@ fn start_successor(
     if let Err(failure) = response {
         // Another client may have closed it while it was starting. This isn't
         // the person's close of the conversation, which stays theirs to resume.
-        if let Err(close) = commands::close_attached(host, client, id)
+        if let Err(close) = commands::close_attached(host, client, id, false)
             && !handle.is_completed()
         {
             return Err(unavailable(format!(
@@ -784,6 +799,7 @@ pub(in crate::host) fn resume_direct(
         None,
         None,
         Some((&ended, &resume, retry_origin)),
+        None,
     )?
     .into_response(host)?;
     drop(published);
@@ -937,6 +953,11 @@ pub(in crate::host) fn reopened_unnamed_login(
     id: TerminalId,
 ) -> Option<Session> {
     stopped_login::reopened_unnamed(&host.lock().unwrap_or_else(|p| p.into_inner()), id)
+}
+
+/// Whether [`reopened_unnamed_login`] can still find this chat.
+pub(in crate::host) fn may_be_named(host: &SharedHost, id: TerminalId) -> bool {
+    stopped_login::may_be_named(&host.lock().unwrap_or_else(|p| p.into_inner()), id)
 }
 
 /// Park only when a normal Codex resume can rebuild the same physical home

@@ -202,7 +202,8 @@ class BuildIdentity(unittest.TestCase):
         self.assertEqual(self.identity("b"), self.identity("build"))
         self.assertEqual(self.identity("check"),
                          self.identity("check", environment={"CARGO_TERM_COLOR": "always",
-                                                             "RUST_BACKTRACE": "1"}))
+                                                             "RUST_BACKTRACE": "1",
+                                                             "RUST_MIN_STACK": "8388608"}))
 
     def test_a_build_from_another_directory_of_the_checkout_is_another_build(self):
         self.assertNotEqual(self.identity("check", directory="crates/a"),
@@ -1912,7 +1913,8 @@ fn bounded_allocation() {
         """))
         ssh.chmod(0o755)
         log = self.host_home / ".cache/cagents-offload/crate/leases.log"
-        for command, tries in ((["clippy"], 2), (["test"], 1),
+        # Clippy isn't installed for this toolchain everywhere, so a plain build stands for what repeats.
+        for command, tries in ((["build"], 2), (["test"], 1),
                                (["check", "--message-format=json"], 1)):
             with self.subTest(command=command):
                 drop.unlink(missing_ok=True)
@@ -2532,6 +2534,9 @@ fn bounded_allocation() {
         (lane / "target").mkdir()
         (lane / "target/.check-format-cache").write_text("{}")
         schedule = common / "cagents-offloaded/started"
+        # Its own source, so the slot runs the build script again rather than keep the first checkout's answer.
+        with open(lane / "src/main.rs", "a") as source:
+            source.write("// The worktree's own.\n")
         first = schedule.stat().st_mtime_ns
         build(lane)
         executable = lane / "target/debug/probe"
