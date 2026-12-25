@@ -621,8 +621,9 @@ pub(super) fn start_terminal_view_owned_reserved(
     } else {
         None
     };
-    let is_setup = crate::upgrade::is_worktree_setup_recipe(&session.launch) && adoption.is_none();
-    let first_setup = is_setup && setup_start::may_start(shared, client_id, &session, pending_pane);
+    let setup = (crate::upgrade::is_worktree_setup_recipe(&session.launch) && adoption.is_none())
+        .then(|| setup_start::admit(shared, client_id, &session, pending_pane));
+    let first_setup = matches!(setup, Some(Ok(())));
     let mut original_reservation = None;
     let (holder_recovery, publication_source, pending_reservation) = {
         let mut registry = pending_writer
@@ -708,7 +709,7 @@ pub(super) fn start_terminal_view_owned_reserved(
         // only its first start goes on, to be confirmed right before it runs.
         // Existing actor attachment above and authenticated holder adoption
         // below keep their original ownership paths; neither spawns a recipe.
-        if is_setup && !first_setup {
+        if let Some(Err(refused)) = setup {
             // Another window's first start may be under way: this one waits
             // to attach to it, as for any terminal.
             return Err(if state.spawning.contains(&terminal_id) {
@@ -718,7 +719,7 @@ pub(super) fn start_terminal_view_owned_reserved(
                     false,
                 )
             } else {
-                setup_start::interrupted()
+                refused
             });
         }
         if let Some((_, predecessor)) = retry
@@ -906,7 +907,7 @@ pub(super) fn start_terminal_view_owned_reserved(
                         store
                             .only_start_authority(source)
                             .map_err(model_unavailable)?
-                            .ok_or_else(setup_start::interrupted)
+                            .ok_or_else(setup_start::already_started)
                     } else if let Some(owner) = owner {
                         store
                             .fresh_scoped_terminal_authority(source, owner)
@@ -923,7 +924,12 @@ pub(super) fn start_terminal_view_owned_reserved(
                     }
                 };
                 match prepare() {
-                    Ok(authority) => authority,
+                    Ok(authority) => {
+                        if first_setup {
+                            setup_start::record(shared, client_id, terminal_id);
+                        }
+                        authority
+                    }
                     Err(error) => {
                         shared
                             .lock()

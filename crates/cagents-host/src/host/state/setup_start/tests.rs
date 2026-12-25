@@ -6,10 +6,11 @@ use crate::{
     workspace_model::views::{Pane, Scope},
     worktree_setup,
 };
-use std::path::Path;
+use std::{os::unix::fs::PermissionsExt as _, path::Path};
 
 const COMMANDS: &str = "setup = 'printf once >> setup-count'\n";
-const AGAIN: &str = "review and explicitly resume";
+const AGAIN: &str = "they start only once";
+const RUN: &str = "`cagents work setup run .`";
 
 /// A project whose setup commands are trusted, and the pane that the window
 /// saved for a new worktree's setup.
@@ -176,12 +177,13 @@ impl Setup {
     fn refused(&self, reason: &str) {
         let error = self.start().unwrap_err();
         assert!(error.message.contains(reason), "{}", error.message);
+        assert!(error.message.contains(RUN), "{}", error.message);
         self.nothing_ran(&self.host);
     }
 
     fn nothing_ran(&self, host: &SharedHost) {
         let state = host.lock().unwrap();
-        assert!(state.terminals.is_empty());
+        assert!(!state.terminals.contains_key(&self.terminal));
         let views = state.read_model().unwrap().views;
         let pane = views
             .iter()
@@ -192,6 +194,41 @@ impl Setup {
         for directory in [&self.worktree, &self.primary] {
             assert!(!directory.join("setup-count").exists());
         }
+    }
+
+    /// Connects `client` as the agent that `program` runs in a terminal the
+    /// person opened.
+    fn agent(&self, client: ClientId, program: &Path, arguments: &[&str]) {
+        let recipe = LaunchRecipe {
+            program: program.to_string_lossy().into_owned(),
+            arguments: arguments.iter().map(|&text| text.to_owned()).collect(),
+            working_directory: self.primary.clone(),
+            environment: Default::default(),
+            unset_environment: Default::default(),
+        };
+        let session = TerminalSession {
+            id: TerminalId::new(),
+            launch: recipe.clone(),
+            transcript_path: None,
+            resume_hint: None,
+            owned_codex_listener: None,
+            recovery_origin: None,
+            predecessor: None,
+            continuity: TerminalContinuity::RelaunchAvailable {
+                recipe,
+                last_exit: None,
+            },
+        };
+        let id = session.id;
+        spawn_terminal(&self.host, 1, session, Default::default()).unwrap();
+        let authority = agent_execution::registry(&self.host)
+            .unwrap()
+            .lock()
+            .unwrap()
+            .retained_agent_authority(id)
+            .unwrap();
+        terminals::authenticate(&self.host, client, &authority).unwrap();
+        assert!(terminals::acting_for(&self.host, client).is_some());
     }
 
     fn count(&self) -> String {
@@ -284,17 +321,33 @@ fn setup_commands_start_only_from_their_saved_pane() {
 }
 
 #[test]
-fn an_agent_never_starts_setup_commands() {
-    isolated!("an_agent_never_starts_setup_commands");
+fn an_agent_with_full_approvals_starts_setup_commands_once() {
+    isolated!("an_agent_with_full_approvals_starts_setup_commands_once");
     let setup = Setup::new();
-    setup
-        .host
-        .client_standing()
-        .lock()
-        .agent_clients
-        .insert(2, crate::agent_execution::Lineage(TerminalId::new()));
+    let claude = setup.directory.path().join("claude");
+    fs::write(&claude, "#!/bin/sh\nexec cat\n").unwrap();
+    fs::set_permissions(&claude, fs::Permissions::from_mode(0o700)).unwrap();
+    setup.agent(2, &claude, &["--dangerously-skip-permissions"]);
+    assert_eq!(
+        terminals::reach(&setup.host, 2).unwrap(),
+        terminals::Reach::Full
+    );
+    setup.start_on(&setup.host, 2).unwrap();
+    setup.ran_once();
+
+    // That was the only start: the person's window can't run them again.
+    drop(setup.start());
+    assert_eq!(setup.count(), "once");
+}
+
+#[test]
+fn an_agent_with_limited_approvals_is_told_how_to_run_setup_commands() {
+    isolated!("an_agent_with_limited_approvals_is_told_how_to_run_setup_commands");
+    let setup = Setup::new();
+    setup.agent(2, Path::new("/bin/sh"), &["-c", "cat"]);
     let error = setup.start_on(&setup.host, 2).unwrap_err();
-    assert!(error.message.contains(AGAIN), "{}", error.message);
+    assert_eq!(error.code, ProtocolErrorCode::PermissionDenied);
+    assert!(error.message.contains(RUN), "{}", error.message);
     setup.nothing_ran(&setup.host);
 
     // The refusal leaves the start to the person.
@@ -309,7 +362,7 @@ fn setup_commands_that_changed_do_not_start_even_once_trusted() {
     fs::write(setup.config(), "setup = 'printf other >> setup-count'\n").unwrap();
     setup.refused("aren't trusted any more");
     trust(&setup.primary);
-    setup.refused("changed after you created");
+    setup.refused("changed after this worktree was created");
 }
 
 #[test]
@@ -322,7 +375,7 @@ fn a_setup_file_in_the_new_worktree_is_not_read() {
         setup.worktree.join(".cagents/worktree.toml"),
     )
     .unwrap();
-    setup.refused("changed after you created");
+    setup.refused("changed after this worktree was created");
 }
 
 #[test]
@@ -350,7 +403,7 @@ fn setup_commands_whose_trust_was_revoked_do_not_start() {
 fn a_setup_command_with_anything_added_does_not_start() {
     isolated!("a_setup_command_with_anything_added_does_not_start");
     Setup::with(|launch, _| launch.arguments[1].push_str("; true"), None)
-        .refused("changed after you created");
+        .refused("changed after this worktree was created");
 }
 
 #[test]
@@ -362,9 +415,9 @@ fn a_setup_command_with_another_environment_does_not_start() {
         },
         None,
     )
-    .refused("changed after you created");
+    .refused("changed after this worktree was created");
     Setup::with(|launch, _| launch.unset_environment.clear(), None)
-        .refused("changed after you created");
+        .refused("changed after this worktree was created");
 }
 
 #[test]

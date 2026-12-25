@@ -453,7 +453,7 @@ pub(super) mod tests {
                 .unwrap_err(),
         ] {
             assert_eq!(error.code, ProtocolErrorCode::InvalidRequest);
-            assert!(error.message.contains("review and explicitly resume"));
+            assert!(error.message.contains("start only once"));
         }
         let state = host.lock().unwrap();
         assert!(state.terminals.is_empty());
