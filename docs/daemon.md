@@ -300,6 +300,11 @@ cagents daemon stop --confirm
 
 ## Compatible upgrades
 
+On Linux, `install.sh` updates an older cagents that is running: it puts the new
+version beside it and runs that version's `cagents update`, which closes the
+windows, replaces the daemon and opens the windows again. What follows is for a
+downgrade, `--restart-daemon` and installing over the same version.
+
 By default, `install.sh` verifies the staged CLI against the running daemon
 before switching the `current` symlink. Compatible upgrades keep the daemon PID,
 session proof, and PTYs. An incompatible default upgrade stages the new matched
