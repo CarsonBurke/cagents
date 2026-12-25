@@ -420,6 +420,13 @@ class CodexToolRowsFixture(unittest.TestCase):
             Path(second, "fixture-account-email").write_text("second@invalid\n")
             [own] = PEER["Scenario"]().request(read, str(second))
             self.assertEqual(own["result"]["account"]["email"], "second@invalid")
+            Path(second, "fixture-account-key").touch()
+            Path(second, "fixture-rate-limits.json").write_text("{}")
+            [key] = PEER["Scenario"]().request(read, str(second))
+            self.assertEqual(key["result"], {"account": {"type": "apiKey"}, "requiresOpenaiAuth": True})
+            [limits] = PEER["Scenario"]().request({"id": 1, "method": "account/rateLimits/read"}, str(second))
+            self.assertEqual(limits["error"]["code"], -32600)
+            Path(second, "fixture-account-key").unlink()
 
             original = PEER["Scenario"]()
             original.request({"id": 2, "method": "thread/start", "params": {}}, str(first))

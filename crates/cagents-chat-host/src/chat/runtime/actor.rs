@@ -1422,6 +1422,12 @@ impl Actor {
             } else {
                 None
             };
+            let command = if interactive_prompt {
+                let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                meets_turn(&state, command)
+            } else {
+                command
+            };
             // A prompt made during a turn steers or queues into it; only one
             // made between turns starts a turn, and only that one may say the
             // conversation is waiting for it over what the provider last said.

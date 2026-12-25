@@ -690,6 +690,10 @@ pub struct UnconfirmedMessage {
     pub mode: crate::chat::PromptMode,
     #[serde(flatten)]
     pub sending: MessageSending,
+    /// Whether none of the person's messages at hand when it was sent read the
+    /// same, so that one the conversation shows later is this one.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub distinct: bool,
     /// The earlier times it was sent, oldest first. Each may have arrived.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub earlier: Vec<MessageSending>,
@@ -702,6 +706,10 @@ pub struct MessageSending {
     pub key: crate::chat::DeliveryKey,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub service: Option<HostSessionProof>,
+    /// Whether what it was sent to went down before the conversation showed
+    /// it, so that nothing has it unless the conversation does.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub lost: bool,
 }
 
 pub type ExitedQueueKey = (TerminalId, [u8; 32]);
@@ -744,8 +752,9 @@ pub enum SentAfter {
 }
 
 impl KeptChatDraft {
-    /// Closed chats a window keeps drafts for; the oldest give way.
-    pub const LIMIT: usize = 32;
+    /// Entries kept that only remember a returned queue; the oldest give way.
+    /// What the reader wrote is let go only by age.
+    pub const RECEIPT_LIMIT: usize = 32;
     /// How long a draft waits for its chat to reopen. Pasted images it
     /// names are kept as long.
     pub const RETENTION_MS: i64 = 30 * 24 * 60 * 60 * 1000;
@@ -767,23 +776,21 @@ impl KeptChatDraft {
         self.confirmed_waiting.is_some() || (self.is_empty() && self.restored_queue.is_some())
     }
 
-    /// Keeps the newest [`Self::LIMIT`] entries closed within
-    /// [`Self::RETENTION_MS`] of `now_unix_ms`. Drafts take priority over
-    /// entries that only remember a returned queue.
+    /// Keeps every draft closed within [`Self::RETENTION_MS`] of
+    /// `now_unix_ms`, and the newest [`Self::RECEIPT_LIMIT`] entries that only
+    /// remember a returned queue.
     pub fn retain_recent(drafts: &mut HashMap<CardId, Self>, now_unix_ms: i64) {
         drafts.retain(|_, draft| {
             draft.has_saved_data()
                 && now_unix_ms.saturating_sub(draft.closed_at_unix_ms) <= Self::RETENTION_MS
         });
-        if drafts.len() <= Self::LIMIT {
-            return;
-        }
-        let mut order = drafts
+        let mut receipts = drafts
             .iter()
-            .map(|(card, draft)| (!draft.is_empty(), draft.closed_at_unix_ms, *card))
+            .filter(|(_, draft)| draft.is_empty())
+            .map(|(card, draft)| (draft.closed_at_unix_ms, *card))
             .collect::<Vec<_>>();
-        order.sort_unstable_by(|a, b| b.cmp(a));
-        for (_, _, card) in order.into_iter().skip(Self::LIMIT) {
+        receipts.sort_unstable_by(|a, b| b.cmp(a));
+        for (_, card) in receipts.into_iter().skip(Self::RECEIPT_LIMIT) {
             drafts.remove(&card);
         }
     }
@@ -2183,6 +2190,11 @@ pub struct UnsentText {
     /// Answers begun to the questions agents ask in chats.
     #[serde(default)]
     pub answers: Vec<UnsentAnswer>,
+    /// Automations and saved commands written in their forms.
+    #[serde(default)]
+    pub automations: Vec<crate::automations::UnsentAutomation>,
+    #[serde(default)]
+    pub commands: Vec<crate::commands::UnsentCommand>,
     /// The chat being written over the window, in no channel yet.
     #[serde(default)]
     pub chat: Option<UnsentChat>,
@@ -2201,6 +2213,8 @@ impl UnsentText {
             && self.device_commits.is_empty()
             && self.pull_requests.is_empty()
             && self.answers.is_empty()
+            && self.automations.is_empty()
+            && self.commands.is_empty()
             && self.chat.is_none()
     }
 }
