@@ -9452,6 +9452,7 @@ fn device_window_menus_offer_github_actions_when_the_device_is_ready() {
                 primary: false,
                 known_pull_request: false,
                 unborn: false,
+                default_remote: None,
                 steward: false,
             },
             Some(1),
@@ -9655,12 +9656,16 @@ fn a_refused_pull_request_entry_says_why_and_sends_nothing() {
 }
 
 /// An unborn branch has no commits to start a worktree from, so that entry is
-/// greyed with what makes it usable while Copy branch stays enabled. A normal
-/// branch whose status has not arrived yet is never treated as unborn.
+/// greyed with what makes it usable while Copy branch stays enabled. When a
+/// remote is configured the reason also suggests fetching from it, matching the
+/// repository service's error. A normal branch whose status has not arrived yet
+/// is never treated as unborn.
 #[test]
 fn an_unborn_branch_disables_new_worktree_from_this_branch_with_a_reason() {
     const NEW_WORKTREE: &str = "New worktree from this branch…";
-    const REASON: &str = "Commit something first";
+    const NO_REMOTE_REASON: &str = "Commit something first";
+    const ORIGIN_REASON: &str = "Fetch from origin or commit something first";
+    const UPSTREAM_REASON: &str = "Fetch from upstream or commit something first";
     let record = WorktreeRecord {
         id: WorktreeId::from_uuid(Uuid::from_u128(19)),
         path: PathBuf::from("/repo"),
@@ -9702,8 +9707,18 @@ fn an_unborn_branch_disables_new_worktree_from_this_branch_with_a_reason() {
     row.apply_status(&committed_status);
     assert!(!row.unborn);
 
+    let mut without_remote = project();
+    let mut with_remote = without_remote.clone();
+    with_remote.default_remote = Some("origin".into());
+    assert!(
+        !without_remote.draws_as(&with_remote, true),
+        "changing configured remotes must invalidate cached sidebar menus"
+    );
+    without_remote.default_remote = Some("origin".into());
+    assert!(without_remote.draws_as(&with_remote, true));
+
     let project = project_id(17);
-    let checkout = |has_branch, unborn| {
+    let checkout = |has_branch, unborn, default_remote| {
         context_controls(
             widget::Space::new().width(900).height(900),
             project,
@@ -9714,37 +9729,70 @@ fn an_unborn_branch_disables_new_worktree_from_this_branch_with_a_reason() {
             GitHubOffer::Absent,
             ProjectMenus {
                 unborn,
+                default_remote,
                 ..ProjectMenus::default()
             },
             Some(1),
             RowOffers::default(),
         )
     };
-    for text in [NEW_WORKTREE, REASON] {
+    for text in [NEW_WORKTREE, NO_REMOTE_REASON] {
         assert_eq!(
-            chosen_in_menu(checkout(true, true), text),
+            chosen_in_menu(checkout(true, true, None), text),
             Some(Vec::new()),
             "{text}"
         );
     }
     assert_eq!(
-        chosen_in_menu(checkout(true, true), "Copy branch"),
+        chosen_in_menu(checkout(true, true, None), ORIGIN_REASON),
+        None
+    );
+    for (remote, reason) in [("origin", ORIGIN_REASON), ("upstream", UPSTREAM_REASON)] {
+        for text in [NEW_WORKTREE, reason] {
+            assert_eq!(
+                chosen_in_menu(checkout(true, true, Some(remote)), text),
+                Some(Vec::new()),
+                "{remote}: {text}"
+            );
+        }
+        assert_eq!(
+            chosen_in_menu(checkout(true, true, Some(remote)), NO_REMOTE_REASON),
+            None,
+            "{remote}: must not show the no-remote reason"
+        );
+    }
+    assert_eq!(
+        chosen_in_menu(checkout(true, true, Some("origin")), "Copy branch"),
         Some(vec![SidebarAction::ProjectCommand {
             project_id: project,
             worktree_id: Some(record.id),
             command: ProjectCommand::CopyBranch,
         }])
     );
-    assert_eq!(chosen_in_menu(checkout(true, false), REASON), None);
     assert_eq!(
-        chosen_in_menu(checkout(true, false), NEW_WORKTREE),
+        chosen_in_menu(checkout(true, false, None), NO_REMOTE_REASON),
+        None
+    );
+    assert_eq!(
+        chosen_in_menu(checkout(true, false, Some("origin")), ORIGIN_REASON),
+        None
+    );
+    assert_eq!(
+        chosen_in_menu(checkout(true, false, Some("origin")), NEW_WORKTREE),
         Some(vec![SidebarAction::ProjectCommand {
             project_id: project,
             worktree_id: Some(record.id),
             command: ProjectCommand::NewWorktreeFromBranch,
         }])
     );
-    assert_eq!(chosen_in_menu(checkout(false, true), REASON), None);
+    assert_eq!(
+        chosen_in_menu(checkout(false, true, None), NO_REMOTE_REASON),
+        None
+    );
+    assert_eq!(
+        chosen_in_menu(checkout(false, true, Some("origin")), ORIGIN_REASON),
+        None
+    );
 }
 
 #[test]
@@ -22262,11 +22310,8 @@ fn files_filter_toggle_uses_filter_icon_and_keeps_labels() {
     let renderer = headless_renderer();
     let model = panel_model();
     let mut state = panel_state(&model);
-    let closed = files_inspector_panel(&model, &state, false);
-    let closed_names = accessible_names(
-        &renderer,
-        widget::row::with_children(closed.controls).into(),
-    );
+    let closed = files_inspector_panel(&model, &state, false).controls;
+    let closed_names = accessible_names(&renderer, widget::row::with_children(closed).into());
     assert!(
         closed_names.iter().any(|name| name == "Filter files"),
         "{closed_names:?}"

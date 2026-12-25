@@ -1028,7 +1028,7 @@ mod service {
                 prompt: "check the mail".into(),
                 at: 0,
             };
-            work.loop_turn(&job, 0);
+            work.loop_turn(&job, 0, None);
             assert_eq!(work.loops[&Lineage(chat.id)].failures, 3);
         }
         chat.provided.refuses_runs.store(true, Ordering::SeqCst);
@@ -2285,5 +2285,211 @@ mod service {
         until("the service never woke", || {
             chat.handle.schedule_outline().jobs.len() == 1
         });
+    }
+
+    #[test]
+    fn a_crash_after_firing_a_scheduled_run_never_fires_it_twice() {
+        let fixture = Fixture::new();
+        let path = fixture.directory.path().join(FILE_NAME);
+        let chat = fixture.chat(true, false);
+        let lineage = Lineage(chat.id);
+        let now = chat::now_ms().unwrap();
+
+        // 1. One-shot job: already removed on disk before the provider runs it.
+        let mut schedule = Schedule::default();
+        let Outcome::Created(mut once) = apply(
+            &mut schedule,
+            Request::Create {
+                cron: "* * * * *".into(),
+                prompt: "run once".into(),
+                recurring: false,
+            },
+            now,
+        )
+        .unwrap() else {
+            panic!("expected created job");
+        };
+        once.next_at = Some(now - 1);
+        schedule.jobs = vec![once];
+        fixture.service.work().save(lineage, schedule);
+
+        let disk_at_run = Arc::new(Mutex::new(None));
+        let capture = Arc::clone(&disk_at_run);
+        let store_path = path.clone();
+        *chat.provided.on_run.lock().unwrap() = Some(Box::new(move || {
+            let saved = Store::open(&store_path).unwrap().load().unwrap();
+            *capture.lock().unwrap() = Some(saved.get(&lineage).cloned().unwrap_or_default());
+        }));
+        fixture.tick();
+        assert_eq!(chat.provided.runs(), ["run once"]);
+        let saved_mid_fire = disk_at_run
+            .lock()
+            .unwrap()
+            .take()
+            .expect("on_run must capture on-disk state");
+        assert!(
+            saved_mid_fire.jobs.is_empty(),
+            "one-shot job must already be removed on disk when the provider receives it, or a SIGKILL here fires it twice: {saved_mid_fire:?}"
+        );
+
+        // Simulate restart right after provider went idle: a fresh Handle reading
+        // what was on disk at `on_run` must not fire it a second time.
+        chat.handle.try_command(Command::Refresh).unwrap();
+        until("the conversation never settled", || {
+            chat.handle.takes_courier()
+        });
+        let restarted = Handle::open(&fixture.host, &path).unwrap();
+        restarted.tick(&fixture.host).unwrap();
+        assert_eq!(chat.provided.runs(), ["run once"]);
+
+        // 2. Wakeup: already cleared on disk before the provider runs it.
+        fixture.due_wakeup(&chat, "wake once");
+        let capture = Arc::clone(&disk_at_run);
+        let store_path = path.clone();
+        *chat.provided.on_run.lock().unwrap() = Some(Box::new(move || {
+            let saved = Store::open(&store_path).unwrap().load().unwrap();
+            *capture.lock().unwrap() = Some(saved.get(&lineage).cloned().unwrap_or_default());
+        }));
+        fixture.tick();
+        assert_eq!(chat.provided.runs(), ["run once", "wake once"]);
+        let saved_mid_fire = disk_at_run.lock().unwrap().take().unwrap();
+        assert!(
+            saved_mid_fire.wakeup.is_none(),
+            "wakeup must already be cleared on disk when the provider receives it: {saved_mid_fire:?}"
+        );
+
+        chat.handle.try_command(Command::Refresh).unwrap();
+        until("the conversation never settled", || {
+            chat.handle.takes_courier()
+        });
+
+        // 3. Recurring job: already advanced past `now` on disk before firing.
+        let now = chat::now_ms().unwrap();
+        let mut schedule = Schedule::default();
+        let Outcome::Created(mut recurring) = apply(
+            &mut schedule,
+            Request::Create {
+                cron: "*/10 * * * *".into(),
+                prompt: "repeat".into(),
+                recurring: true,
+            },
+            now,
+        )
+        .unwrap() else {
+            panic!("expected created job");
+        };
+        recurring.next_at = Some(now - 1);
+        schedule.jobs = vec![recurring];
+        fixture.service.work().save(lineage, schedule);
+
+        let capture = Arc::clone(&disk_at_run);
+        let store_path = path.clone();
+        *chat.provided.on_run.lock().unwrap() = Some(Box::new(move || {
+            let saved = Store::open(&store_path).unwrap().load().unwrap();
+            *capture.lock().unwrap() = Some(saved.get(&lineage).cloned().unwrap_or_default());
+        }));
+        fixture.tick();
+        let saved_mid_fire = disk_at_run.lock().unwrap().take().unwrap();
+        assert_eq!(saved_mid_fire.jobs.len(), 1);
+        assert!(
+            saved_mid_fire.jobs[0].next_at.unwrap() > now,
+            "recurring job must already be advanced on disk when the provider receives it: {saved_mid_fire:?}"
+        );
+    }
+
+    #[test]
+    fn a_refused_scheduled_run_restores_its_claimed_item_unless_stopped() {
+        let fixture = Fixture::new();
+        let path = fixture.directory.path().join(FILE_NAME);
+        let chat = fixture.chat(true, false);
+        let lineage = Lineage(chat.id);
+        let now = chat::now_ms().unwrap();
+
+        // One-shot job refused by provider is restored in memory and on disk.
+        let mut schedule = Schedule::default();
+        let Outcome::Created(mut once) = apply(
+            &mut schedule,
+            Request::Create {
+                cron: "* * * * *".into(),
+                prompt: "retry once".into(),
+                recurring: false,
+            },
+            now,
+        )
+        .unwrap() else {
+            panic!("expected created job");
+        };
+        once.next_at = Some(now - 1);
+        schedule.jobs = vec![once.clone()];
+        fixture.service.work().save(lineage, schedule);
+
+        chat.provided.refuses_runs.store(true, Ordering::SeqCst);
+        fixture.tick();
+        assert_eq!(fixture.schedule(&chat).jobs, vec![once.clone()]);
+        let saved = Store::open(&path).unwrap().load().unwrap();
+        assert_eq!(saved[&lineage].jobs, vec![once.clone()]);
+
+        // Recurring job refused by provider restores its due `next_at`.
+        fixture.service.work().run_refused.clear();
+        let mut schedule = Schedule::default();
+        let Outcome::Created(mut recurring) = apply(
+            &mut schedule,
+            Request::Create {
+                cron: "*/10 * * * *".into(),
+                prompt: "retry repeat".into(),
+                recurring: true,
+            },
+            now,
+        )
+        .unwrap() else {
+            panic!("expected created job");
+        };
+        recurring.next_at = Some(now - 1);
+        schedule.jobs = vec![recurring.clone()];
+        fixture.service.work().save(lineage, schedule);
+        fixture.tick();
+        assert_eq!(fixture.schedule(&chat).jobs[0].next_at, Some(now - 1));
+        let saved = Store::open(&path).unwrap().load().unwrap();
+        assert_eq!(saved[&lineage].jobs[0].next_at, Some(now - 1));
+
+        // If the user stops the one-shot job while it is being handed over and
+        // the provider then refuses it, it stays stopped and is not restored.
+        fixture.service.work().run_refused.clear();
+        let schedule = Schedule {
+            jobs: vec![once.clone()],
+            ..Schedule::default()
+        };
+        fixture.service.work().save(lineage, schedule);
+        let host = fixture.host.clone();
+        let id = chat.id;
+        let job_id = once.id.clone();
+        *chat.provided.on_run.lock().unwrap() = Some(Box::new(move || {
+            stop(&host, id, &Stop::Job(job_id)).unwrap();
+        }));
+        fixture.tick();
+        assert!(fixture.schedule(&chat).jobs.is_empty());
+        assert!(Store::open(&path).unwrap().load().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_scheduled_run_does_not_fire_when_its_claim_cannot_be_saved() {
+        let fixture = Fixture::new();
+        let chat = fixture.chat(true, false);
+        fixture.due_wakeup(&chat, "must commit first");
+
+        fixture.service.work().store.break_for_test();
+        fixture.tick();
+        assert!(
+            chat.provided.runs().is_empty(),
+            "must not fire a scheduled run if advancing the schedule could not commit to disk"
+        );
+        assert!(fixture.schedule(&chat).wakeup.is_some());
+        assert!(fixture.service.work().firing.is_empty());
+
+        fixture.service.work().store.mend_for_test();
+        fixture.service.work().run_refused.clear();
+        fixture.tick();
+        assert_eq!(chat.provided.runs(), ["must commit first"]);
+        assert!(fixture.schedule(&chat).wakeup.is_none());
     }
 }

@@ -33,6 +33,18 @@ Pane membership has two writers:
   `chat_reader_held`) stay out too, so only the window they were written in
   sends them.
 
+Beside each window's `sessions.sqlite3` is a `carried.sqlite3`, with what the
+window's next process must show again whatever ends this one: an update, a crash
+or a kill. The window's store takes a whole snapshot, a second or so after a
+change; this file takes single values and has them within a tenth of a second.
+Each is JSON under a key (the window or a pane) and a facet (such as what is
+typed outside the chats). Each save of the window's store says, in the same
+commit, how many of these changes it has. So a value counts as missed once a
+version that doesn't keep the file, or the facet, has saved the window: then what
+the store has wins. Text that was never saved and gives way to other text
+this way stays in the file for 30 days. The rules for adding a facet are at the
+top of `crates/cagents-window-store/src/persistence/carried.rs`.
+
 The window's `cards` table carries the same descriptor the daemon's pane
 carries (`shared_kind` strips only browser scroll and the repository project),
 plus local presentation. Each window reconciles its copy against the daemon
