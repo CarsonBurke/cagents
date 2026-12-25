@@ -25,8 +25,6 @@ fn transport_for(directory: &Path, carrier: Arc<dyn Carrier>) -> Arc<Transport> 
         paused: Mutex::new(None),
         accept_error: Mutex::new(None),
         stream: Mutex::new(None),
-        #[cfg(feature = "ui")]
-        kept: Arc::default(),
         cancelled: Cancellation::new().unwrap(),
     })
 }
@@ -1351,14 +1349,9 @@ fn a_silent_session_ends_its_connections_once_another_reaches_the_device() {
     });
     let mut open = bridge.connect();
     round_trip(&mut open, b"before the link died");
-    #[cfg(feature = "ui")]
-    assert_eq!(bridge.transport.kept.renewals(), 0);
     held.store(true, Ordering::SeqCst);
     assert_eq!(open.read(&mut [0; 1]).unwrap(), 0);
     assert_eq!(bridge.sessions.load(Ordering::SeqCst), 2);
-    // Nothing kept over the silent one is left for a read to wait on.
-    #[cfg(feature = "ui")]
-    assert_eq!(bridge.transport.kept.renewals(), 1);
     let mut again = bridge.connect();
     round_trip(&mut again, b"after connecting again");
     assert_eq!(bridge.sessions.load(Ordering::SeqCst), 2);

@@ -141,22 +141,36 @@ fn reads_repository(request: &RepositoryRequest) -> bool {
     }
 }
 
-struct Idle {
-    client: ControlClient,
-    /// Since when, on the clock that counts through sleep and on the one that
-    /// stops for it.
+/// When the device last answered on a connection, on the clock that counts
+/// through sleep and on the one that stops for it.
+#[derive(Clone, Copy)]
+struct Answered {
     since_boot: Duration,
     since: Instant,
 }
 
-impl Idle {
-    /// How much longer this may be kept; `None` once it may not be used.
-    fn left(&self, idle: Duration) -> Option<Duration> {
+impl Answered {
+    /// `None` where the first clock can't be read.
+    fn now() -> Option<Self> {
+        Some(Self {
+            since_boot: since_boot().ok()?,
+            since: Instant::now(),
+        })
+    }
+
+    /// How much longer the connection may be kept; `None` once it may not be
+    /// used.
+    fn left(self, idle: Duration) -> Option<Duration> {
         let age = since_boot().ok()?.checked_sub(self.since_boot)?;
         let slept = age.saturating_sub(self.since.elapsed());
         idle.checked_sub(age)
             .filter(|left| !left.is_zero() && slept < SLEPT)
     }
+}
+
+struct Idle {
+    client: ControlClient,
+    answered: Answered,
 }
 
 #[derive(Default)]
@@ -209,10 +223,22 @@ impl Kept {
         self.empty();
     }
 
-    /// How many times [`Self::renew`] was called.
+    /// How many connections wait for a read.
     #[cfg(test)]
-    pub(crate) fn renewals(&self) -> u64 {
-        self.state().link
+    pub(crate) fn held(&self) -> usize {
+        self.state().idle.len()
+    }
+
+    /// Keeps `client`, as if a read on it had just been answered.
+    #[cfg(test)]
+    pub(crate) fn hold(self: &Arc<Self>, client: ControlClient) {
+        let link = self.state().link;
+        Place {
+            kept: self.clone(),
+            link,
+            answered: Answered::now(),
+        }
+        .keep(client);
     }
 
     fn empty(&self) {
@@ -225,21 +251,27 @@ impl Kept {
     /// or the one made in its stead, to.
     pub(super) fn lend(self: Arc<Self>) -> (Place, Option<ControlClient>) {
         let mut unfit = Vec::new();
-        let (link, client) = {
+        let (link, lent) = {
             let mut state = self.state();
-            let mut client = None;
+            let mut lent = None;
             while let Some(kept) = state.idle.pop() {
                 // A daemon that stopped or was replaced has closed it.
-                if kept.left(self.idle).is_some() && kept.client.is_quiet() {
-                    client = Some(kept.client);
+                if kept.answered.left(self.idle).is_some() && kept.client.is_quiet() {
+                    lent = Some(kept);
                     break;
                 }
                 unfit.push(kept);
             }
-            (state.link, client)
+            (state.link, lent)
         };
         drop(unfit);
-        (Place { kept: self, link }, client)
+        let (client, answered) = lent.map(|lent| (lent.client, lent.answered)).unzip();
+        let place = Place {
+            kept: self,
+            link,
+            answered,
+        };
+        (place, client)
     }
 
     /// Closes each connection as its time runs out, and ends with the last.
@@ -248,7 +280,7 @@ impl Kept {
         loop {
             let (kept, spent): (Vec<_>, Vec<_>) = std::mem::take(&mut state.idle)
                 .into_iter()
-                .partition(|kept| kept.left(self.idle).is_some());
+                .partition(|kept| kept.answered.left(self.idle).is_some());
             state.idle = kept;
             if !spent.is_empty() {
                 drop(state);
@@ -259,7 +291,7 @@ impl Kept {
             let Some(wait) = state
                 .idle
                 .iter()
-                .filter_map(|kept| kept.left(self.idle))
+                .filter_map(|kept| kept.answered.left(self.idle))
                 .min()
             else {
                 if state.idle.is_empty() {
@@ -281,11 +313,25 @@ impl Kept {
 pub(super) struct Place {
     kept: Arc<Kept>,
     link: u64,
+    /// When the connection that goes here last answered: the time it may be
+    /// kept, and any sleep, count from then and not from its return.
+    answered: Option<Answered>,
 }
 
 impl Place {
+    /// This place, for a connection that answered just now.
+    fn answered_now(self) -> Self {
+        Self {
+            answered: Answered::now(),
+            ..self
+        }
+    }
+
     fn keep(self, client: ControlClient) {
-        let Ok(boot) = since_boot() else {
+        let Some(answered) = self
+            .answered
+            .filter(|answered| answered.left(self.kept.idle).is_some())
+        else {
             return;
         };
         let mut state = self.kept.state();
@@ -304,11 +350,7 @@ impl Place {
             }
             state.closing = true;
         }
-        state.idle.push(Idle {
-            client,
-            since_boot: boot,
-            since: Instant::now(),
-        });
+        state.idle.push(Idle { client, answered });
     }
 }
 
@@ -343,12 +385,13 @@ impl Reader {
             return connect().map(|client| Self::new(client, None));
         };
         match kept.lend() {
-            (place, Some(client)) => {
+            (place, Some(mut client)) => {
+                client.expect_loss(true);
                 let mut reader = Self::new(client, Some(place));
                 reader.unproven = true;
                 Ok(reader)
             }
-            (place, None) => connect().map(|client| Self::new(client, Some(place))),
+            (place, None) => connect().map(|client| Self::new(client, Some(place.answered_now()))),
         }
     }
 
@@ -400,7 +443,8 @@ impl Reader {
             result = send(self.client_mut(), operation);
         }
         if answered(&result) {
-            self.place = place;
+            self.client_mut().expect_loss(false);
+            self.place = place.map(Place::answered_now);
         }
         result.map_err(describe)
     }

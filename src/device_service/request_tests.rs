@@ -16,7 +16,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub(super) fn proof() -> HostSessionProof {
+pub(crate) fn proof() -> HostSessionProof {
     HostSessionProof {
         host_session_id: HostSessionId::new("device-request-fixture"),
         boot_id: BootId::new("fixture-boot"),
@@ -24,7 +24,7 @@ pub(super) fn proof() -> HostSessionProof {
     }
 }
 
-pub(super) fn reply(peer: &mut UnixStream, request: &ClientEnvelope, message: ServerMessage) {
+pub(crate) fn reply(peer: &mut UnixStream, request: &ClientEnvelope, message: ServerMessage) {
     write_frame(
         peer,
         &ServerEnvelope {

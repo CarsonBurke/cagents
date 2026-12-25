@@ -608,6 +608,9 @@ pub struct ControlClient {
     /// nothing about the daemon's health.
     #[cfg(feature = "ui")]
     given_up: Option<crate::process::CancellationToken>,
+    /// See [`Self::expect_loss`].
+    #[cfg(feature = "ui")]
+    loss_expected: bool,
 }
 
 /// Sends a `SignDeviceChallenge` to this computer's daemon.
@@ -1034,6 +1037,14 @@ impl ControlClient {
         let connection = self.stream.try_clone().map_err(ControlError::Configure)?;
         self.given_up = Some(cancel.clone());
         Ok(cancel.hang_up(connection))
+    }
+
+    /// Whether this connection may have died while nothing was asked on it.
+    /// Finding it dead then says nothing about the daemon's health: the
+    /// caller asks again on a new one, and that says it.
+    #[cfg(feature = "ui")]
+    pub(crate) fn expect_loss(&mut self, expected: bool) {
+        self.loss_expected = expected;
     }
 
     /// Subscribes this connection to the device's load and returns the latest
@@ -4123,6 +4134,10 @@ impl ControlClient {
                 .given_up
                 .as_ref()
                 .is_some_and(crate::process::CancellationToken::is_cancelled)
+            && !(self.loss_expected
+                && result
+                    .as_ref()
+                    .is_err_and(ControlError::is_connection_closed))
         {
             crate::daemon_health::request(&self.stream, &result, health_request);
         }

@@ -37,14 +37,19 @@ struct Device {
     seen: Arc<Mutex<Seen>>,
     stopping: Arc<AtomicBool>,
     accepting: Option<thread::JoinHandle<()>>,
-    _directory: tempfile::TempDir,
+    _directory: Option<tempfile::TempDir>,
 }
 
 impl Device {
     /// `does` is given the connection and which of its operations this is.
     fn new(does: fn(usize, usize) -> Does) -> Self {
         let directory = tempfile::Builder::new().prefix("kr-").tempdir().unwrap();
-        let socket = directory.path().join("daemon.sock");
+        let mut device = Self::at(directory.path().join("daemon.sock"), does);
+        device._directory = Some(directory);
+        device
+    }
+
+    fn at(socket: PathBuf, does: fn(usize, usize) -> Does) -> Self {
         let listener: UnixListener = crate::descriptor::bind(&socket).unwrap();
         let seen = Arc::new(Mutex::new(Seen::default()));
         let stopping = Arc::new(AtomicBool::new(false));
@@ -72,7 +77,7 @@ impl Device {
             seen,
             stopping,
             accepting: Some(accepting),
-            _directory: directory,
+            _directory: None,
         }
     }
 
@@ -200,10 +205,6 @@ fn answer(path: &Path) -> Reply {
     Reply::Text(path.display().to_string())
 }
 
-fn idle(kept: &Kept) -> usize {
-    kept.state().idle.len()
-}
-
 fn eventually(condition: impl Fn() -> bool) -> bool {
     let deadline = Instant::now() + WAIT;
     while !condition() {
@@ -241,12 +242,12 @@ fn reads_made_at_once_each_have_a_connection() {
     assert_eq!(answered.unwrap(), answer("/first".as_ref()));
     drop((first, second));
     assert_eq!(device.connections(), 2);
-    assert_eq!(idle(&kept), 2);
+    assert_eq!(kept.held(), 2);
 
     // No more are kept than a pane's refresh uses.
     let readers: Vec<_> = (0..MOST + 2).map(|_| device.open(&kept)).collect();
     drop(readers);
-    assert_eq!(idle(&kept), MOST);
+    assert_eq!(kept.held(), MOST);
     kept.close();
     assert!(device.all_closed());
 }
@@ -266,7 +267,7 @@ fn a_change_is_sent_once_on_a_connection_made_for_it() {
     assert!(error.is_connection_closed(), "{error}");
     drop(reader);
     assert_eq!(device.went_on(), [0, 1]);
-    assert_eq!(idle(&kept), 0);
+    assert_eq!(kept.held(), 0);
 }
 
 #[test]
@@ -348,7 +349,7 @@ fn a_refused_read_leaves_its_connection_usable() {
     device.read(&kept, "/there").unwrap();
     assert_eq!(device.connections(), 1);
     assert!(device.read(&kept, "/denied").is_err());
-    assert_eq!(idle(&kept), 0, "a refused connection isn't kept");
+    assert_eq!(kept.held(), 0, "a refused connection isn't kept");
 }
 
 #[test]
@@ -372,33 +373,97 @@ fn what_was_kept_ends_with_its_bridge_or_link() {
         device.read(&kept, "/before").unwrap();
         let mut lent = device.open(&kept);
         drop(device.open(&kept));
-        assert_eq!(idle(&kept), 1);
+        assert_eq!(kept.held(), 1);
         end(&kept);
-        assert_eq!(idle(&kept), 0);
+        assert_eq!(kept.held(), 0);
         // The one in use answers, and isn't kept either.
         device.ask(&mut lent, list("/during"), WAIT).unwrap();
         drop(lent);
-        assert_eq!(idle(&kept), 0);
+        assert_eq!(kept.held(), 0);
         assert!(device.all_closed());
         assert!(eventually(|| !kept.state().closing));
     }
     device.read(&kept, "/closed").unwrap();
-    assert_eq!(idle(&kept), 0);
+    assert_eq!(kept.held(), 0);
 }
 
 #[test]
 fn a_connection_kept_through_a_sleep_is_not_used() {
-    let device = Device::new(|_, _| Does::Answer);
-    let since_boot = since_boot().unwrap();
-    let kept_for = |ago: Duration, awake: Duration| Idle {
-        client: device.connect().unwrap(),
-        since_boot: since_boot - ago,
-        since: Instant::now() - awake,
+    let now = Answered::now().unwrap();
+    let answered = |ago: Duration, awake: Duration| Answered {
+        since_boot: now.since_boot - ago,
+        since: now.since - awake,
     };
     let seconds = Duration::from_secs;
-    assert!(kept_for(seconds(10), seconds(10)).left(IDLE).is_some());
-    assert!(kept_for(seconds(10), seconds(2)).left(IDLE).is_none());
-    assert!(kept_for(IDLE, IDLE).left(IDLE).is_none());
+    assert!(answered(seconds(10), seconds(10)).left(IDLE).is_some());
+    assert!(answered(seconds(10), seconds(2)).left(IDLE).is_none());
+    assert!(answered(IDLE, IDLE).left(IDLE).is_none());
+
+    // The sleep can come before the connection is returned, too.
+    let device = Device::new(|_, _| Does::Answer);
+    let kept = Arc::<Kept>::default();
+    for (slept, held) in [(Duration::ZERO, 1), (seconds(8), 0)] {
+        let mut reader = device.open(&kept);
+        device.ask(&mut reader, list("/before"), WAIT).unwrap();
+        let place = reader.place.as_mut().unwrap();
+        place.answered.as_mut().unwrap().since_boot -= slept;
+        drop(reader);
+        assert_eq!(kept.held(), held);
+    }
+}
+
+/// A person isn't told that the device can't be reached when only a kept
+/// connection to it had ended.
+#[test]
+fn a_dead_kept_connection_says_nothing_about_the_device() {
+    use crate::daemon_health::{self, State};
+    const CHILD: &str = "CAGENTS_TEST_DEAD_KEPT_CONNECTION";
+
+    // The health belongs to the process, so this has one of its own.
+    if std::env::var_os(CHILD).is_none() {
+        let root = tempfile::Builder::new().prefix("kr-").tempdir().unwrap();
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "device_service::kept::tests::a_dead_kept_connection_says_nothing_about_the_device",
+                "--nocapture",
+            ])
+            .env_clear()
+            .env(CHILD, "1")
+            .env("CAGENTS_NO_START", "1")
+            .env("HOME", root.path())
+            .env("XDG_RUNTIME_DIR", root.path())
+            .output()
+            .unwrap();
+        let output = String::from_utf8_lossy(&child.stdout);
+        assert!(
+            child.status.success() && output.contains("1 passed"),
+            "{output}{}",
+            String::from_utf8_lossy(&child.stderr)
+        );
+        return;
+    }
+
+    let socket = crate::terminal::ipc::daemon_socket_path().unwrap();
+    std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
+    let device = Device::at(socket, |connection, nth| match (connection, nth) {
+        (0, 1) | (1, 1) | (2, _) => Does::Close,
+        _ => Does::Answer,
+    });
+    let mut health = daemon_health::subscribe();
+    let kept = Arc::<Kept>::default();
+    device.read(&kept, "/before").unwrap();
+    device.read(&kept, "/again").unwrap();
+    assert_eq!(device.went_on(), [0, 0, 1]);
+    assert!(!health.has_changed().unwrap());
+
+    // The new connection ends too: that is news.
+    device.read(&kept, "/lost").unwrap_err();
+    assert_eq!(device.went_on(), [0, 0, 1, 1, 2]);
+    assert!(matches!(
+        *health.borrow_and_update(),
+        State::Unreachable { .. }
+    ));
 }
 
 #[test]

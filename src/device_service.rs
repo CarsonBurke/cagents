@@ -3190,7 +3190,7 @@ fn refusable(error: crate::control::ControlError) -> Failure {
 #[cfg(test)]
 mod no_start_entry_tests;
 #[cfg(test)]
-mod request_tests;
+pub(crate) mod request_tests;
 
 #[cfg(any(feature = "ui", feature = "host"))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
