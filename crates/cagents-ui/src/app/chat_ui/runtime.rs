@@ -3977,6 +3977,7 @@ impl Runtime {
     /// in place of the one shown: what choosing a subagent's row changes in
     /// the chat itself, apart from resuming history navigation.
     pub(in crate::app) fn select_subagent(&mut self, selected: Option<String>) {
+        self.find_navigation.reader_moved();
         self.find_navigation.cancel_all();
         if selected != self.selected_subagent {
             self.page_previews.clear_sight();

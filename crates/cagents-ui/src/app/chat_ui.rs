@@ -187,6 +187,7 @@ mod edits;
 mod failed_reply;
 mod failure;
 mod file_suggestions;
+mod filed_turn;
 mod find_navigation;
 mod flow_layout;
 #[cfg(test)]
@@ -1318,6 +1319,8 @@ pub(super) struct State {
     copied_images: Option<draft_images::Copied>,
     /// Dictation: the helper, the pane listening, and the model download.
     pub(super) dictation: dictation::Shared,
+    /// The turn that filed a candidate, while the reader is on the way to it.
+    filed_turn: filed_turn::State,
 }
 impl Default for State {
     fn default() -> Self {
@@ -1398,6 +1401,7 @@ impl Default for State {
             rejected_draft_models: HashMap::new(),
             copied_images: None,
             dictation: dictation::Shared::default(),
+            filed_turn: filed_turn::State::default(),
         }
     }
 }

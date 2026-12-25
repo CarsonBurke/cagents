@@ -106,7 +106,7 @@ const DEFAULT_ROWS_PER_WHEEL_NOTCH: isize = 2;
 /// that size is what makes a whole run of cells land on the grid: see
 /// [`shape_segment`].
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct CellMetrics {
+struct CellMetrics {
     pub width: f32,
     pub height: f32,
     faces: [f32; FACE_COUNT],
@@ -268,12 +268,6 @@ impl CellMetrics {
     /// The font size at which `key` advances by exactly one cell.
     fn face_size(&self, key: Face) -> f32 {
         self.faces[key.index()]
-    }
-}
-
-impl Default for CellMetrics {
-    fn default() -> Self {
-        Self::resolve(DEFAULT_FONT_SIZE, 1.0, "")
     }
 }
 
@@ -596,6 +590,21 @@ impl TerminalGeometry {
     fn cursor_position(self, cursor: mouse::Cursor) -> Option<Point> {
         let visible_grid = self.grid_bounds.intersection(&self.content_bounds)?;
         cursor.position_in(visible_grid)
+    }
+
+    /// The point of the grid nearest to `position`, which is in this layout's
+    /// coordinates and may lie outside: where a drag past an edge has got to.
+    /// It stays a pixel short of the far edges, which are no cell's.
+    fn nearest_position(self, position: Point) -> Point {
+        let last = |pixels: u32| pixels.saturating_sub(1) as f32 / self.scale_factor;
+        Point::new(
+            (position.x - self.grid_bounds.x)
+                .min(last(self.screen_width_px()))
+                .max(0.0),
+            (position.y - self.grid_bounds.y)
+                .min(last(self.screen_height_px()))
+                .max(0.0),
+        )
     }
 
     /// The grid cell a pointer position - as returned by
@@ -1052,9 +1061,10 @@ enum SelectionRouting {
 }
 
 /// Keep motion in the same layout coordinates as the initial press. Containers
-/// may translate the cursor while preserving the raw window-space event.
+/// may translate the cursor while preserving the raw window-space event. A
+/// scrollable that the pointer has left levitates the cursor it translates.
 fn drag_position(cursor: mouse::Cursor, raw: Point) -> Point {
-    cursor.position().unwrap_or(raw)
+    cursor.land().position().unwrap_or(raw)
 }
 
 /// How often the view moves while a selection is dragged past its edge.
@@ -1239,7 +1249,9 @@ struct WidgetState {
     selection_reset: u64,
     pty_size: PtySize,
     input_focused: bool,
-    focused: bool,
+    /// The focus last reported, `None` before the first report: the terminal
+    /// may still hold what an earlier view of it said.
+    focused: Option<bool>,
     focus_requested: bool,
     pending_paste: Option<PendingPaste>,
     /// The buttons whose presses went to the program, oldest first.
@@ -2255,8 +2267,8 @@ impl<Message> TerminalWidget<Message> {
         }
         match self.handle.focus(self.model_focused) {
             Ok(()) => {
-                state.focused = self.model_focused;
-                if !state.focused {
+                state.focused = Some(self.model_focused);
+                if !self.model_focused {
                     state.held_buttons.clear();
                     state.scrollbar_drag = None;
                     // A composition belongs to whoever holds the keyboard, and
@@ -2490,7 +2502,9 @@ impl<Message> TerminalWidget<Message> {
     }
 
     /// The composition target published to the shell while this terminal holds
-    /// the keyboard: the cursor's own cell.
+    /// the keyboard: the cursor's own cell, or the nearest one along the
+    /// bottom edge while that cell is scrolled out of view or not known.
+    /// Composing stays possible either way, since the terminal takes the text.
     ///
     /// The preedit rides along rather than being drawn here. The shell paints
     /// it against this rectangle, which is exactly where the committed text
@@ -2506,10 +2520,13 @@ impl<Message> TerminalWidget<Message> {
         if self.read_only || !self.model_focused || state.a11y.borrow().review {
             return InputMethod::Disabled;
         }
-        let Some(caret) = snapshot
+        let (column, row) = snapshot
             .cursor
-            .and_then(|caret| geometry.cell_bounds(caret.column, caret.row))
-        else {
+            .map_or((0, u16::MAX), |caret| (caret.column, caret.row));
+        let Some(caret) = geometry.cell_bounds(
+            column.min(geometry.columns.saturating_sub(1)),
+            row.min(geometry.rows.saturating_sub(1)),
+        ) else {
             return InputMethod::Disabled;
         };
         InputMethod::Enabled {
@@ -2691,7 +2708,13 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
     }
 
     fn state(&self) -> tree::State {
-        let mut state = WidgetState::default();
+        // Requests made before this mount were met then, or named a selection
+        // that went with the last mount.
+        let mut state = WidgetState {
+            select_all_request: self.select_all_request,
+            selection_reset: self.selection_reset,
+            ..WidgetState::default()
+        };
         if self.on_review.is_some() {
             self.reconcile_review(&mut state);
         }
@@ -2908,7 +2931,7 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
         // A release may not come here once the pointer is another window's or
         // pane's, and the program would take each move after it for a drag.
         if matches!(event, Event::Window(window::Event::Unfocused))
-            || (state.focused && !self.model_focused)
+            || (state.focused == Some(true) && !self.model_focused)
         {
             self.release_held_buttons(state, geometry, shell);
         }
@@ -3114,13 +3137,19 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
                         state.image_keys.push(*physical_key);
                     }
                     match self.handle.reserve_input() {
-                        Ok(reservation) => shell.publish(callback(ClipboardPaste::Requested {
-                            input: reservation,
-                            key: Some(KeyInput {
-                                action: KeyAction::Tap,
-                                ..input
-                            }),
-                        })),
+                        Ok(reservation) => {
+                            shell.publish(callback(ClipboardPaste::Requested {
+                                input: reservation,
+                                key: Some(KeyInput {
+                                    action: KeyAction::Tap,
+                                    ..input
+                                }),
+                            }));
+                            // Image or keystroke, it goes to the prompt.
+                            if self.scroll_on_input {
+                                self.return_to_prompt(state, snapshot.scroll, shell);
+                            }
+                        }
                         Err(error) => {
                             self.publish_error(TerminalWidgetCommand::Paste, error, shell);
                         }
@@ -3387,7 +3416,12 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
             {
                 let button = map_iced_button(*button);
                 state.release_button(button);
-                if let Some(position) = geometry.cursor_position(cursor).or(state.last_cursor) {
+                if let Some(position) = cursor
+                    .land()
+                    .position()
+                    .map(|position| geometry.nearest_position(position))
+                    .or(state.last_cursor)
+                {
                     state.last_cursor = Some(position);
                     self.send_mouse(
                         state,
@@ -3430,8 +3464,16 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
                 }
                 shell.capture_event();
             }
-            Event::Mouse(mouse::Event::CursorMoved { .. }) => {
-                if let Some(position) = geometry.cursor_position(cursor) {
+            Event::Mouse(mouse::Event::CursorMoved { position }) => {
+                let over_grid = geometry.cursor_position(cursor);
+                // A program follows its drag past the edges, as a selection
+                // here does. It hears of a hover only over the grid.
+                let reported = if state.held_buttons.is_empty() {
+                    over_grid
+                } else {
+                    Some(geometry.nearest_position(drag_position(cursor, *position)))
+                };
+                if let Some(position) = reported {
                     state.last_cursor = Some(position);
                     // A child that never enabled mouse reporting discards every
                     // motion report, yet each one still costs a request frame,
@@ -3440,7 +3482,7 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
                     // can be observed - tracking enabled, or a drag in progress
                     // - and then only on a cell crossing.
                     let cell = Self::cell_at(&snapshot, geometry, position);
-                    if state.link_hover_cell != Some(cell) {
+                    if over_grid.is_some() && state.link_hover_cell != Some(cell) {
                         let spans = state
                             .links
                             .borrow_mut()
@@ -3476,6 +3518,8 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
                     // Leaving and re-entering the grid is a fresh motion even
                     // when the pointer lands back on the same cell.
                     state.last_motion_cell = None;
+                }
+                if over_grid.is_none() {
                     state.link_hover_cell = None;
                     if !state.link_hover_spans.is_empty() {
                         state.link_hover_spans.clear();
@@ -4037,9 +4081,9 @@ fn draw_row(
 ) {
     // Backgrounds. Cells matching the terminal default are already covered by
     // the widget-wide fill, so only runs that differ are drawn.
-    for run in runs(cells, |cell| (resolved(cell).1, cell.selected)) {
-        let (background, selected) = run.key;
-        if background == default_background && !selected {
+    for run in runs(cells, |cell| cell.background) {
+        let background = run.key;
+        if background == default_background {
             continue;
         }
         let Some(bounds) = geometry.run_bounds(run.start, run.len, row) else {
@@ -4059,9 +4103,8 @@ fn draw_row(
     // Decorations. Keyed on colour plus only the line-drawing bits, so a
     // bold/italic change inside an underlined span does not split the rule.
     for run in runs(cells, |cell| {
-        let (foreground, _) = resolved(cell);
         (
-            foreground,
+            cell.foreground,
             cell.style.underline,
             cell.style.strikethrough,
             cell.style.overline,
@@ -4195,7 +4238,7 @@ fn shape_segment(
             bold: cell.style.bold,
             italic: cell.style.italic,
         };
-        let foreground = resolved(cell).0;
+        let foreground = cell.foreground;
         let attrs = graphics_text::to_attributes(font(metrics.family, key))
             .metrics(cosmic_text::Metrics::new(
                 metrics.face_size(key),
@@ -4237,16 +4280,6 @@ fn shape_segment(
     );
     buffer.shape_until_scroll(font_system, false);
     buffer
-}
-
-/// The foreground/background pair a cell is actually drawn with, after applying
-/// the selection swap.
-fn resolved(cell: &CellSnapshot) -> (Rgb, Rgb) {
-    if cell.selected {
-        (cell.background, cell.foreground)
-    } else {
-        (cell.foreground, cell.background)
-    }
 }
 
 struct Run<Key> {

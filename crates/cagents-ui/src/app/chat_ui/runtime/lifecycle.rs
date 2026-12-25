@@ -143,6 +143,9 @@ impl Runtime {
             self.forget_local_presentations();
         }
         let changed = self.visible.swap(visible, Ordering::Relaxed) != visible;
+        if changed && !visible {
+            self.find_navigation.reader_moved();
+        }
         if changed
             && !visible
             && let Some(last) = self.snapshot.items.last()

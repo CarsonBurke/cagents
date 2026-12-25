@@ -781,7 +781,7 @@ impl Application for Editor {
                     }
                     task
                 }
-                Message::SaveClose => {
+                action @ (Message::SaveClose | Message::OverwriteClose) => {
                     let Some(card) = self.closing.filter(|id| {
                         self.tab(*id)
                             .is_some_and(|tab| tab.runtime.can_save() || self.saves_as(tab))
@@ -812,7 +812,7 @@ impl Application for Editor {
                     self.close_confirmed = true;
                     self.update(Message::Repository(RepositoryAction::Save {
                         card,
-                        overwrite: false,
+                        overwrite: matches!(action, Message::OverwriteClose),
                     }))
                 }
                 Message::DiscardClose => {
@@ -1307,6 +1307,20 @@ impl Application for Editor {
                             })
                         {
                             tasks.push(self.request_close(id));
+                        } else if self.close_confirmed
+                            && self.closing == Some(id)
+                            && self.tab(id).is_some_and(|tab| {
+                                !tab.runtime.is_saving() && tab.runtime.blocks_navigation()
+                            })
+                        {
+                            // The save was refused or failed: ask afresh.
+                            self.close_confirmed = false;
+                            if let Some(focus) = self.close_prompt_focus(id) {
+                                tasks.push(
+                                    iced::widget::operation::focus(widget::Id::new(focus))
+                                        .map(cosmic::Action::App),
+                                );
+                            }
                         } else if self.closing.is_none() {
                             if let Some(tab) = self.tab_mut(id) {
                                 tasks.push(repository_task(tab.runtime.refresh_visible(id)));
@@ -2939,6 +2953,13 @@ impl Application for Editor {
             let tab = self.tab(id)?;
             let untitled_note = self.tab_is_untitled(tab) && self.untitled_has_content(id);
             let deleted = tab.deleted && tab.runtime.blocks_navigation();
+            let overwrites = self.closing_overwrites(tab);
+            let newer = tab.runtime.newer_on_disk().filter(|_| overwrites);
+            let notice: Option<std::borrow::Cow<'_, str>> = match (newer, tab.runtime.save_error())
+            {
+                (Some(newer), Some(error)) => Some(format!("{newer} {error}").into()),
+                (newer, error) => newer.or(error).map(Into::into),
+            };
             let ready =
                 !tab.runtime.blocks_navigation() && tab.mutation.is_none() && !untitled_note;
             let mut controls = vec![
@@ -2972,10 +2993,20 @@ impl Application for Editor {
                         } else if deleted {
                             "Save as…"
                         } else {
-                            "Save and close"
+                            tab.runtime.closing_save().label()
                         })
-                        .id(widget::Id::new("ceditor.close.save"))
-                        .on_press(Message::SaveClose)
+                        // Its own control, so that a second Enter meant for
+                        // Save doesn't press what takes its place.
+                        .id(widget::Id::new(if overwrites {
+                            "ceditor.close.overwrite"
+                        } else {
+                            "ceditor.close.save"
+                        }))
+                        .on_press(if overwrites {
+                            Message::OverwriteClose
+                        } else {
+                            Message::SaveClose
+                        })
                         .into(),
                     );
                 }
@@ -2989,11 +3020,13 @@ impl Application for Editor {
                             "Keep your unsaved edits?"
                         } else if ready {
                             "Close tab?"
+                        } else if overwrites {
+                            "Overwrite the file on disk?"
                         } else {
                             "Finish saving before closing"
                         })
                         .into(),
-                        widget::text::body(tab.runtime.save_error().unwrap_or(
+                        widget::text::body(notice.unwrap_or_else(|| {
                             if tab.mutation.is_some() {
                                 "A Git operation is still running."
                             } else if untitled_note {
@@ -3004,8 +3037,9 @@ impl Application for Editor {
                                 "The tab is ready to close."
                             } else {
                                 "This file has unsaved changes or an unfinished save."
-                            },
-                        ))
+                            }
+                            .into()
+                        }))
                         .into(),
                         widget::row::with_children(controls).spacing(8).into(),
                     ])

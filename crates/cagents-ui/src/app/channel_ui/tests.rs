@@ -794,12 +794,16 @@ fn chat_chrome_takes_its_channel_title_like_the_single_card_lookup() {
 }
 
 fn chat_session() -> crate::chat::Session {
+    chat_session_of(crate::agent::Provider::Omp)
+}
+
+fn chat_session_of(provider: crate::agent::Provider) -> crate::chat::Session {
     crate::chat::Session {
         native_continuity: Default::default(),
         owned_codex_listener: None,
         id: crate::model::TerminalId::new(),
         launch: crate::chat::Launch {
-            provider: crate::agent::Provider::Omp,
+            provider,
             recipe: crate::model::LaunchRecipe {
                 unset_environment: Default::default(),
                 program: "/bin/sh".into(),
@@ -977,9 +981,13 @@ fn a_channel_row_shows_its_live_agents_then_its_shells() {
     let durable = Arc::make_mut(&mut app.durable);
     let shell = durable.cards[0].id;
     let [idle, working, unstarted] = [CardId::new(), CardId::new(), CardId::new()];
-    for id in [idle, working, unstarted] {
+    for (id, provider) in [
+        (idle, Provider::Codex),
+        (working, Provider::Claude),
+        (unstarted, Provider::Claude),
+    ] {
         let mut chat = durable.cards[0].clone();
-        chat.kind = crate::model::CardKind::Chat(chat_session());
+        chat.kind = crate::model::CardKind::Chat(chat_session_of(provider));
         chat.id = id;
         durable.cards.push(chat);
     }
@@ -1094,7 +1102,7 @@ fn a_channel_row_is_led_by_its_leftmost_agent_pane() {
     agent_terminal.id = terminal_agent;
     durable.cards.push(agent_terminal);
     let mut claude = durable.cards[0].clone();
-    claude.kind = crate::model::CardKind::Chat(chat_session());
+    claude.kind = crate::model::CardKind::Chat(chat_session_of(Provider::Claude));
     claude.id = chat;
     durable.cards.push(claude);
     durable.channels.push(ProjectChannel {
@@ -1199,9 +1207,13 @@ fn a_channel_rows_tooltip_names_whom_its_badge_counts() {
     let durable = Arc::make_mut(&mut app.durable);
     let shell = durable.cards[0].id;
     let [claude, codex, ended] = [CardId::new(), CardId::new(), CardId::new()];
-    for id in [claude, codex, ended] {
+    for (id, provider) in [
+        (claude, Provider::Claude),
+        (codex, Provider::Codex),
+        (ended, Provider::Claude),
+    ] {
         let mut chat = durable.cards[0].clone();
-        chat.kind = crate::model::CardKind::Chat(chat_session());
+        chat.kind = crate::model::CardKind::Chat(chat_session_of(provider));
         chat.id = id;
         durable.cards.push(chat);
     }
