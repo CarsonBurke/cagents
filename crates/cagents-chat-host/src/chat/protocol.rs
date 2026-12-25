@@ -1160,6 +1160,10 @@ pub trait Adapter: Send {
     /// that take it with the conversation rather than as a launch option.
     /// Called before [`Self::initialize`].
     fn trust_project(&mut self, _trust: crate::project_trust::CodexTrust) {}
+    /// Says that the person's settings were read and turn off neither the
+    /// conversation's project nor one around it. Called before
+    /// [`Self::initialize`].
+    fn project_is_on(&mut self) {}
     /// Keeps the conversation to `limits`, those of its launch's settings that
     /// come from a project that is off, for a provider whose settings are
     /// replaced once it runs. Called before [`Self::initialize`].
