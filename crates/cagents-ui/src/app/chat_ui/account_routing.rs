@@ -137,6 +137,8 @@ impl Runtime {
         {
             // Queued, it is a message. From the composer it would be a command.
             Some("The first queued message is a command. Take it back to send it by itself.")
+        } else if self.holds_command_among_others() {
+            Some("One of the queued messages is a command. Take it back to send it by itself.")
         } else {
             None
         }
@@ -251,6 +253,17 @@ impl Cagents {
             GlobalShortcut::ChatPermissions => !capabilities.permission_modes.is_empty(),
             _ => false,
         }
+    }
+
+    /// Whether the chat a command would act on offers the mode Claude Code
+    /// calls Don't ask.
+    pub(in crate::app) fn composing_chat_offers_allowed_only(&self) -> bool {
+        self.composing_card()
+            .and_then(|card| self.cards.get(&card))
+            .is_some_and(|card| {
+                matches!(card, CardRuntime::Chat(runtime)
+                    if super::completion::offers_allowed_only(&runtime.snapshot))
+            })
     }
 
     /// Keyboard and palette commands use the same pickers as the composer.
@@ -1296,9 +1309,10 @@ impl Cagents {
         self.status = Some(
             TransientNotice::success(Raised::Asked, notice).with_key(NoticeKey::ChatAttach(card)),
         );
-        if self.workspace_holds_chat_start(card) {
+        if self.window_exit.update_prepared || self.workspace_holds_chat_start(card) {
             // Restoring account files is independent. A new provider needs a
-            // separate explicit Send or Retry once the writer returns.
+            // separate explicit Send or Retry once the writer returns, or the
+            // update doesn't go ahead.
             if let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&card)
                 && runtime.is_draft()
             {

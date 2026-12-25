@@ -1089,7 +1089,7 @@ fn popover_surface_style(theme: &cosmic::Theme) -> widget::container::Style {
         text_color: Some(component.on.into()),
         icon_color: Some(component.on.into()),
         border: iced::Border {
-            color: design::component_rule(theme),
+            color: design::elevated_border(theme),
             width: design::BORDER_WIDTH,
             radius: design::RADIUS_M.into(),
         },
@@ -2159,7 +2159,7 @@ pub fn popover_scroll<'a, Message: 'a>(
             design::scrollbar(),
         ))
         .height(Length::Shrink),
-        design::component_base,
+        design::floating_fill,
     ))
     .max_height(max_height)
     .into()
@@ -2245,6 +2245,25 @@ pub fn popover_item<'a, Message: Clone + 'a>(
         .padding([space::XS + space::XXS, space::S])
         .width(Length::Fill)
         .on_press(on_press)
+}
+
+/// A [`popover_item`] that can't be pressed now, with the `reason` in place of
+/// its description. The keyboard still stops on it, so a reader who steps
+/// through the menu hears what it holds and why this one waits. It takes the
+/// focus ring there: a menu's fill marks the row Enter takes.
+pub fn popover_item_unavailable<'a, Message: Clone + 'a>(
+    icon: impl Into<widget::icon::Handle>,
+    title: impl Into<Cow<'a, str>>,
+    reason: impl Into<Cow<'a, str>>,
+) -> widget::button::Button<'a, Message> {
+    let (title, reason) = (title.into(), reason.into());
+    widget::button::custom(item_body(icon.into(), title.clone(), reason.clone()))
+        .name(title)
+        .description(reason)
+        .class(crate::sidebar::sidebar_button_style(false))
+        .padding([space::XS + space::XXS, space::S])
+        .width(Length::Fill)
+        .focus_stop(true)
 }
 
 /// A [`popover_item`]'s icon, title and description.

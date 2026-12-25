@@ -266,7 +266,7 @@ impl CheckoutGit for LocalGit<'_> {
     }
     fn worktrees(&self) -> Result<Vec<WorktreeRecord>, String> {
         RepositoryService::system("git")
-            .list_worktrees(self.repository, self.cancellation)
+            .list_checkouts(self.repository, self.cancellation)
             .map_err(|error| error.to_string())
     }
     fn add_remote(&self, name: &str, url: &str) -> Result<(), String> {

@@ -168,6 +168,29 @@ fn cancelled_update_unfreezes_the_existing_window() {
     assert!(app.workspace.focused().is_some());
 }
 
+/// A window let go by an update that another window refused has nothing left
+/// to say about it.
+#[test]
+fn a_window_an_update_lets_go_keeps_no_notice_of_it() {
+    let mut app = context_inspector_test_app(false);
+    for (action, stands) in [
+        (instance::UiUpdateAction::Prepare, true),
+        (instance::UiUpdateAction::Cancel, false),
+    ] {
+        let (response, _answer) = std::sync::mpsc::sync_channel(1);
+        drop(app.update(Message::UiUpdate(instance::UiUpdateRequest {
+            action,
+            response,
+        })));
+        assert_eq!(app.notice_stands(NoticeKey::UpdatePreparation), stands);
+    }
+    assert!(
+        !app.notices
+            .recent()
+            .any(|entry| entry.notice.message.contains("pdate"))
+    );
+}
+
 #[test]
 fn update_freeze_drains_diff_basis_resolution_without_accepting_new_choices() {
     let mut app = context_inspector_test_app(true);
@@ -1298,13 +1321,9 @@ fn application_close_sequence_visits_every_unresolved_repository_card() {
         card: first,
         remaining: VecDeque::from([second, third]),
         intent: DirtyCloseIntent::Application(window),
-        focused: DirtyCloseControl::Save,
-        restore_card: Some(origin),
     };
     assert_eq!(close.next_unresolved(|card| card == second), Some(second));
-    assert_eq!(close.restore_card, Some(origin));
     assert_eq!(close.next_unresolved(|card| card == third), Some(third));
-    assert_eq!(close.restore_card, Some(origin));
     assert_eq!(close.next_unresolved(|_| true), None);
     assert_eq!(close.intent, DirtyCloseIntent::Application(window));
     let replacement = CardId::new();
@@ -1662,6 +1681,40 @@ fn pending_pull_request_checkout_fences_actual_window_close_and_update_dispatch(
     assert!(app.window_update_blocker().is_none());
 }
 
+/// Its question promises no such close, and the refusal is for the person to
+/// read.
+#[test]
+fn a_window_held_by_a_pull_request_stays_when_that_is_refused() {
+    let mut app = context_inspector_test_app(false);
+    let storage = tempfile::tempdir().unwrap();
+    window_close::attach_writer(&mut app, storage.path());
+    let (card, task) = app.add_pull_requests_card("/fixture".into());
+    drop(task);
+    let Some(CardRuntime::PullRequests(pane)) = app.cards.get_mut(&card) else {
+        panic!("review card")
+    };
+    let ticket = pane.review.fixture_existing_checkout_pending();
+    let generation = pane.review.selection_generation();
+    let window = window::Id::unique();
+    app.core.set_main_window_id(Some(window));
+    drop(app.update(Message::WindowCloseRequested(window)));
+    assert_eq!(app.dialogs.transient_work_close, Some(window));
+
+    drop(app.update(Message::PullRequestReview {
+        card,
+        action: pull_request_review::Action::ExistingCheckout(
+            pull_request_review::checkout_ui::Action::Finished {
+                generation,
+                ticket,
+                result: Err("Reconciliation refused; checkout preserved.".into()),
+            },
+        ),
+    }));
+    assert!(app.window_close_transient_blocker().is_none());
+    assert!(app.window_exit.window_close_save.is_none());
+    assert!(app.window_exit.exit.is_none());
+}
+
 #[test]
 fn automation_draft_reopen_keeps_editor_responsive_without_foreground_refresh() {
     let mut app = context_inspector_test_app(false);
@@ -1839,6 +1892,7 @@ fn committed_exit_stops_accepting_activations() {
                 session: None,
                 notice: None,
                 update: None,
+                held: None,
             })
             .is_err()
     );
@@ -2195,6 +2249,62 @@ pub(super) fn accessible_nodes<M>(
         .collect()
 }
 
+/// A screen reader, which hears what the frames of a view say by themselves.
+pub(super) struct Listener {
+    cache: cosmic::iced::runtime::user_interface::Cache,
+    renderer: cosmic::Renderer,
+    now: Instant,
+}
+
+impl Listener {
+    pub(super) fn new() -> Self {
+        Self {
+            cache: Default::default(),
+            renderer: headless_renderer(),
+            now: Instant::now(),
+        }
+    }
+
+    /// What it has been given to say once `element`, drawn over what came
+    /// before it, has stood for `time`.
+    pub(super) fn hears<M>(
+        &mut self,
+        element: cosmic::Element<'_, M>,
+        time: Duration,
+    ) -> Vec<String> {
+        use cosmic::iced::{advanced::clipboard, mouse};
+        let mut ui = cosmic::iced::runtime::UserInterface::build(
+            element,
+            CLICK_WINDOW,
+            std::mem::take(&mut self.cache),
+            &mut self.renderer,
+        );
+        let drawn = self.now;
+        self.now += time;
+        for frame in [drawn, self.now] {
+            let _ = ui.update(
+                &[iced::Event::Window(iced::window::Event::RedrawRequested(
+                    frame,
+                ))],
+                mouse::Cursor::Unavailable,
+                &mut self.renderer,
+                &mut clipboard::Null,
+                &mut Vec::new(),
+            );
+        }
+        let nodes = ui.a11y_nodes(mouse::Cursor::Unavailable);
+        self.cache = ui.into_cache();
+        nodes
+            .root()
+            .iter()
+            .chain(nodes.children())
+            .map(|node| node.node())
+            .filter(|node| node.live().is_some())
+            .filter_map(|node| node.label().map(str::to_owned))
+            .collect()
+    }
+}
+
 /// Each focusable widget's bounds, by id.
 struct FocusableBounds(HashMap<String, iced::Rectangle>);
 
@@ -2214,6 +2324,24 @@ impl cosmic::iced::advanced::widget::Operation for FocusableBounds {
     ) {
         if let Some(id) = id {
             self.0.insert(id.to_string(), bounds);
+        }
+    }
+}
+
+/// Finds where the container with this ID is.
+struct RegionBounds(widget::Id, Option<iced::Rectangle>);
+
+impl cosmic::iced::advanced::widget::Operation for RegionBounds {
+    fn traverse(
+        &mut self,
+        visit: &mut dyn FnMut(&mut dyn cosmic::iced::advanced::widget::Operation),
+    ) {
+        visit(self);
+    }
+
+    fn container(&mut self, id: Option<&widget::Id>, bounds: iced::Rectangle) {
+        if id == Some(&self.0) {
+            self.1 = Some(bounds);
         }
     }
 }
@@ -2943,7 +3071,7 @@ fn a_window_view_saves_each_open_inspector_and_reads_one_from_before_them() {
     writable_settings(&mut app, directory.path());
     let card = app.workspace.focused().unwrap();
     app.open_pane_inspector_now(card);
-    let view = app.capture_settings_save().unwrap().view;
+    let view = app.capture_window_view();
     assert_eq!(view.open_inspectors, Some(vec![card]));
     assert!(
         view.context_inspector_open,
@@ -3634,6 +3762,7 @@ fn a_failed_save_leaves_the_window_following_its_file_and_drops_its_reset() {
     let task = app.reset_settings_keeping(None);
     settle_settings_task(&mut app, task);
     assert_eq!(app.settings.terminal_font_size, 20.0, "nothing was reset");
+    assert!(app.settings_ui.feedback.is_none(), "nothing is being saved");
     app.settings.terminal_font_size = AppSettings::default().terminal_font_size;
     std::fs::remove_dir(&path).unwrap();
     std::fs::write(&path, "schema_version = 3\nterminal_font_size = 18.0\n").unwrap();
@@ -4380,12 +4509,17 @@ fn a_failure_keeps_the_raw_cause_out_of_its_headline() {
     );
 }
 
-/// The newest notice the app raised, whether or not it has been reported yet.
-fn latest_notice(app: &Cagents) -> &TransientNotice {
+/// The newest notice the app raised, whether or not it has been reported yet:
+/// an update files what its handler said among the notices as it ends. A test
+/// that expects none clears both places first.
+pub(super) fn last_notice(app: &Cagents) -> Option<&TransientNotice> {
     app.status
         .as_ref()
         .or_else(|| app.notices.recent().map(|entry| &entry.notice).next())
-        .expect("a notice was raised")
+}
+
+fn latest_notice(app: &Cagents) -> &TransientNotice {
+    last_notice(app).expect("a notice was raised")
 }
 
 /// Failures reported from the app's own handlers lead with what happened,
@@ -5568,8 +5702,6 @@ fn close_stays_fenced_after_post_persist_failure_until_retry_succeeds() {
             } else {
                 DirtyCloseIntent::Card(card)
             },
-            focused: DirtyCloseControl::Save,
-            restore_card: Some(card),
         });
 
         let _ = app.update(failure);
@@ -5836,6 +5968,7 @@ fn pull_request_failures() -> [Result<PullRequestCreationOutcome, PullRequestNot
 fn not_created() -> Result<PullRequestCreationOutcome, PullRequestNotSent> {
     Ok(PullRequestCreationOutcome::NotCreated {
         failure: pull_request_test_failure(4),
+        existing: None,
     })
 }
 
@@ -5857,6 +5990,7 @@ pub(super) fn pull_request_completion(
 ) -> Message {
     Message::PullRequestCreated {
         dialog: Box::new(dialog.clone()),
+        submission: uuid::Uuid::new_v4(),
         generation: app.dialogs.pull_request_generation,
         result,
     }
@@ -6012,6 +6146,162 @@ fn pull_request_local_rejection_preserves_authored_draft() {
     assert_eq!(app.dialogs.pull_request.as_ref(), Some(&dialog));
 }
 
+/// GitHub couldn't be read while the form was open. That says nothing against
+/// the repository it was opened for, so its pull request can still be created
+/// there, and only there.
+#[test]
+fn a_failed_github_read_leaves_the_pull_request_form_creating() {
+    for unread in [
+        GitHubAvailability::Failed {
+            detail: "error connecting to api.github.com".into(),
+        },
+        GitHubAvailability::RateLimited {
+            limit: crate::github::polling::RateLimit::secondary(1),
+        },
+    ] {
+        let mut app = context_inspector_test_app(false);
+        let dialog = pull_request_test_dialog();
+        authorize_pull_request_test(&mut app, &dialog);
+        app.repository_load
+            .review_repositories
+            .insert(dialog.project_id, dialog.repository.clone());
+        app.dialogs.pull_request = Some(dialog.clone());
+        app.repository_load
+            .github_availability
+            .insert(dialog.project_id, unread);
+        assert!(app.pull_request_submission_allowed());
+
+        // The project's remotes name another repository since.
+        app.repository_load.review_repositories.insert(
+            dialog.project_id,
+            GitHubRepoKey::new("github.com", None, "owner", "fork").unwrap(),
+        );
+        assert!(!app.pull_request_submission_allowed());
+        drop(app.update(Message::SubmitPullRequest));
+        assert_eq!(app.dialogs.pull_request.as_ref(), Some(&dialog));
+
+        app.repository_load
+            .review_repositories
+            .insert(dialog.project_id, dialog.repository.clone());
+        drop(app.update(Message::SubmitPullRequest));
+        assert!(app.dialogs.pull_request.is_none(), "it is being created");
+    }
+}
+
+/// What still refuses a pull request is said beside Create, and reading
+/// GitHub again, by the button or by coming back to the window, lets it be
+/// created with everything as it was typed.
+#[test]
+fn a_pull_request_form_that_cannot_create_says_why_and_reads_github_again() {
+    fn words(app: &Cagents) -> Vec<String> {
+        chat_ui::tests::texts(app.dialog().unwrap(), iced::Size::new(900.0, 900.0))
+    }
+    let window = window::Id::RESERVED;
+    let ways_back = [
+        Message::PullRequestReadAgain,
+        Message::RefreshUi(refresh_ui::Action::Focused(window, true)),
+    ];
+    for read_again in ways_back {
+        let mut app = context_inspector_test_app(false);
+        app.core.set_main_window_id(Some(window));
+        let dialog = pull_request_test_dialog();
+        let project = dialog.project_id;
+        app.sidebar_model.projects.push(SidebarProject::new(
+            project,
+            RepositoryId::new(),
+            "repo".into(),
+            PathBuf::from("/unaccessed"),
+            Vec::new(),
+            Vec::new(),
+        ));
+        authorize_pull_request_test(&mut app, &dialog);
+        app.dialogs.pull_request = Some(dialog.clone());
+        let retry = |words: &[String]| words.iter().any(|text| text == "Try again");
+        assert!(!retry(&words(&app)));
+
+        let signed_out = GitHubAvailability::Unauthenticated;
+        let why = signed_out.label();
+        app.repository_load
+            .github_availability
+            .insert(project, signed_out);
+        assert!(!app.pull_request_submission_allowed());
+        let shown = words(&app);
+        assert!(shown.iter().any(|text| text == why), "{shown:?}");
+        assert!(retry(&shown), "{shown:?}");
+
+        drop(app.update(read_again));
+        assert!(app.sidebar_model.project(project).unwrap().reloading);
+        assert!(app.repository_load.generations.contains_key(&project));
+        assert!(!retry(&words(&app)), "it is being read");
+
+        authorize_pull_request_test(&mut app, &dialog);
+        assert!(app.pull_request_submission_allowed());
+        assert!(!words(&app).iter().any(|text| text == why));
+        assert_eq!(app.dialogs.pull_request.as_ref(), Some(&dialog));
+
+        // Reading again can't help once the project is another repository.
+        app.repository_load.github_availability.insert(
+            project,
+            GitHubAvailability::Ready {
+                repository_key: GitHubRepoKey::new("github.com", None, "owner", "fork").unwrap(),
+                pull_requests: Vec::new(),
+                read: None,
+            },
+        );
+        assert!(!app.pull_request_submission_allowed());
+        let shown = words(&app);
+        assert!(
+            shown.iter().any(|text| text.contains("owner/fork")),
+            "{shown:?}"
+        );
+        assert!(!retry(&shown), "{shown:?}");
+    }
+}
+
+/// Someone can sign in to GitHub from a terminal beside the window, which then
+/// stays in view. Coming back reads GitHub once, and only for a form that
+/// can't create without it.
+#[test]
+fn coming_back_from_a_terminal_beside_the_window_reads_github_for_the_form() {
+    let window = window::Id::RESERVED;
+    let mut app = context_inspector_test_app(false);
+    app.core.set_main_window_id(Some(window));
+    drop(app.update(Message::RefreshUi(refresh_ui::Action::Occluded(
+        window, false,
+    ))));
+    let dialog = pull_request_test_dialog();
+    let project = dialog.project_id;
+    app.sidebar_model.projects.push(SidebarProject::new(
+        project,
+        RepositoryId::new(),
+        "repo".into(),
+        PathBuf::from("/unaccessed"),
+        Vec::new(),
+        Vec::new(),
+    ));
+    authorize_pull_request_test(&mut app, &dialog);
+    app.dialogs.pull_request = Some(dialog);
+    let leave_and_return = |app: &mut Cagents| {
+        for focused in [false, true] {
+            drop(app.update(Message::RefreshUi(refresh_ui::Action::Focused(
+                window, focused,
+            ))));
+        }
+    };
+    let before = app.repository_load.sequence;
+    leave_and_return(&mut app);
+    assert_eq!(app.repository_load.sequence, before, "it can create");
+
+    app.repository_load
+        .github_availability
+        .insert(project, GitHubAvailability::Unauthenticated);
+    leave_and_return(&mut app);
+    assert!(app.sidebar_model.project(project).unwrap().reloading);
+    assert_eq!(app.repository_load.sequence, before + 1);
+    leave_and_return(&mut app);
+    assert_eq!(app.repository_load.sequence, before + 1, "it is being read");
+}
+
 /// What a person wrote for a pull request is saved as they write it, comes
 /// back when they create one from the same branch, and goes once it exists.
 #[test]
@@ -6110,6 +6400,97 @@ fn a_pull_request_that_is_not_created_is_saved_with_the_window() {
     drop(app.update(Message::PullRequestTitleChanged("Again".into())));
     drop(app.update(Message::PullRequestTitleChanged(String::new())));
     assert!(app.unsent_text().is_empty());
+}
+
+/// A pull request that was there already ends what was written for it only
+/// when it says the same, and is the candidate's only when it is from the
+/// checkout's branch, where that is pushed.
+#[test]
+fn a_pull_request_that_was_there_already_drops_only_text_it_says() {
+    let mut app = context_inspector_test_app(false);
+    let dialog = PullRequestDialog {
+        worktree: Some("/repo/topic".into()),
+        ..pull_request_test_dialog()
+    };
+    authorize_pull_request_test(&mut app, &dialog);
+    let mut existing = crate::github::fixture_pull_request(7);
+    existing.title = dialog.title.clone();
+    existing.body = Some(dialog.body.0.text().replace('\n', "\r\n"));
+    let answer = |existing: Option<&crate::github::PullRequest>| {
+        let mut failure = pull_request_test_failure(1);
+        failure.stderr = b"a pull request for branch \"topic\" into branch \"main\" already exists:\nhttps://github.com/o/r/pull/7\n".to_vec();
+        Ok(PullRequestCreationOutcome::NotCreated {
+            failure,
+            existing: existing.cloned().map(Box::new),
+        })
+    };
+
+    // It says something else, or nobody knows what it says: all is kept.
+    let mut other = existing.clone();
+    other.body = Some("Somebody else's.".into());
+    let mut retitled = existing.clone();
+    retitled.title = "Another title".into();
+    let mut unread = existing.clone();
+    unread.body = None;
+    for there in [Some(&other), Some(&retitled), Some(&unread), None] {
+        app.dialogs.pull_request = Some(dialog.clone());
+        drop(app.update(Message::SubmitPullRequest));
+        drop(app.update(pull_request_completion(&app, &dialog, answer(there))));
+        assert_eq!(app.dialogs.pull_request.as_ref(), Some(&dialog));
+        let kept = app.unsent_text().pull_requests;
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].body, dialog.body.0.text());
+        assert!(!kept[0].sent);
+        let said = &latest_notice(&app).message;
+        assert!(said.starts_with("Your text is kept."), "{said}");
+    }
+
+    // It says the same: it is what was sent before, and nothing is kept.
+    drop(app.update(Message::SubmitPullRequest));
+    drop(app.update(pull_request_completion(
+        &app,
+        &dialog,
+        answer(Some(&existing)),
+    )));
+    assert!(app.dialogs.pull_request.is_none());
+    assert!(app.unsent_text().is_empty());
+
+    // Whose it is doesn't depend on what it says.
+    let pushed = GitHubRepoKey::new("github.com", None, "me", "r").unwrap();
+    let mut row = SidebarWorktree::from_durable(
+        WorktreeId::new(),
+        "/repo/topic".into(),
+        Some("topic".into()),
+    );
+    row.head_repository = Some(pushed);
+    app.sidebar_model.projects.push(SidebarProject::new(
+        dialog.project_id,
+        RepositoryId::new(),
+        "repo".into(),
+        "/repo".into(),
+        vec![row],
+        Vec::new(),
+    ));
+    let from = |owner: &str, branch: &str| {
+        let mut found = other.clone();
+        found.head_ref_name = branch.into();
+        found.head_repository = Some(crate::github::GitHubHeadRepository { name: "r".into() });
+        found.head_repository_owner = Some(crate::github::GitHubActor {
+            login: owner.into(),
+            name: None,
+            is_bot: false,
+        });
+        found
+    };
+    assert!(app.is_from_checkout(&dialog, &from("me", "topic")));
+    assert!(!app.is_from_checkout(&dialog, &from("me", "another")));
+    assert!(!app.is_from_checkout(&dialog, &from("someone", "topic")));
+    assert!(!app.is_from_checkout(&dialog, &other), "it doesn't say");
+    let elsewhere = PullRequestDialog {
+        worktree: None,
+        ..dialog.clone()
+    };
+    assert!(!app.is_from_checkout(&elsewhere, &from("me", "topic")));
 }
 
 /// Escape, Cancel and a click outside all leave what was written for the
@@ -6245,6 +6626,22 @@ fn new_tab_menu_keys_step_from_the_row_the_keyboard_is_on() {
     frames.press(&mut app, Named::ArrowDown);
     assert_eq!(frames.focused.as_ref(), Some(&rows[3]));
     assert_eq!(app.chrome_ui.open_popup(), Some(chrome_ui::Popup::NewTab));
+
+    // Editor is unavailable with no project: Enter does nothing and keys step past it.
+    frames.press(&mut app, Named::Enter);
+    assert_eq!(app.chrome_ui.open_popup(), Some(chrome_ui::Popup::NewTab));
+    assert_eq!(frames.focused.as_ref(), Some(&rows[3]));
+    assert!(
+        app.notices.is_empty(),
+        "pressing Enter on unavailable Editor must not flash a warning notice"
+    );
+    assert!(app.workspace.cards().is_empty());
+    frames.press(&mut app, Named::ArrowDown);
+    assert_eq!(frames.focused.as_ref(), Some(&rows[4]));
+    frames.press(&mut app, Named::ArrowUp);
+    assert_eq!(frames.focused.as_ref(), Some(&rows[3]));
+    frames.press(&mut app, Named::ArrowUp);
+    assert_eq!(frames.focused.as_ref(), Some(&rows[2]));
 }
 
 /// A project with its main checkout at `/repo` and a `feature` worktree.
@@ -6886,6 +7283,70 @@ fn pull_request_success_does_not_reopen_submitted_draft() {
     assert!(app.dialogs.pull_request.is_none());
 }
 
+/// The dialog is gone while GitHub answers, so a notice says what goes on
+/// until each creation has its own answer, whatever that is.
+#[test]
+fn creating_a_pull_request_shows_until_its_own_answer() {
+    let running = |app: &Cagents| {
+        app.notices
+            .recent()
+            .filter_map(|entry| match &entry.notice.key {
+                Some(NoticeKey::PullRequestCreation(submission)) => {
+                    assert_eq!(entry.notice.severity, NoticeSeverity::Progress);
+                    assert_eq!(entry.notice.message, "Creating the pull request…");
+                    Some(*submission)
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let outcomes: [fn() -> Result<PullRequestCreationOutcome, PullRequestNotSent>; 4] = [
+        || {
+            Ok(PullRequestCreationOutcome::Created {
+                key: crate::github::PullRequestKey::new(
+                    GitHubRepoKey::new("github.com", None, "owner", "repo").unwrap(),
+                    7,
+                )
+                .unwrap(),
+                url: Url::parse("https://github.com/owner/repo/pull/7").unwrap(),
+                pull_request: None,
+                normalization_warning: None,
+            })
+        },
+        not_created,
+        || {
+            Ok(PullRequestCreationOutcome::OutcomeUnknown {
+                failure: pull_request_test_failure(1),
+            })
+        },
+        || Err(PullRequestNotSent::Refused("refused".into())),
+    ];
+    for outcome in outcomes {
+        let mut app = context_inspector_test_app(false);
+        let first_dialog = submitted_pull_request(&mut app);
+        let [first] = running(&app)[..] else {
+            panic!("one is being created");
+        };
+        let second_dialog = submitted_pull_request(&mut app);
+        let submissions = running(&app);
+        assert_eq!(submissions.len(), 2);
+        let second = *submissions.iter().find(|id| **id != first).unwrap();
+        let generation = app.dialogs.pull_request_generation;
+        for (dialog, submission, left) in [
+            (second_dialog, second, vec![first]),
+            (first_dialog, first, Vec::new()),
+        ] {
+            let _ = app.update(Message::PullRequestCreated {
+                dialog: Box::new(dialog),
+                submission,
+                generation,
+                result: outcome(),
+            });
+            assert_eq!(running(&app), left);
+        }
+    }
+}
+
 #[test]
 fn pull_request_stale_failure_does_not_replace_a_newer_draft() {
     let mut app = context_inspector_test_app(false);
@@ -6916,6 +7377,7 @@ fn pull_request_stale_failure_does_not_replace_a_newer_draft() {
     let newer = app.dialogs.pull_request.clone().unwrap();
     let failure = Message::PullRequestCreated {
         dialog: Box::new(dialog),
+        submission: uuid::Uuid::new_v4(),
         generation,
         result: not_created(),
     };
@@ -7218,10 +7680,7 @@ fn reset_settings_dialog_starts_on_reset_cycles_within_and_escape_restores_origi
         assert_eq!(focused.as_ref(), Some(to));
         assert!(captured);
     }
-    let task = app.update(Message::KeyEvent {
-        event: press(keyboard::key::Named::Escape, false),
-        captured: true,
-    });
+    let task = dialog_ui::tests::press(&mut app, reset, press(keyboard::key::Named::Escape, false));
     assert!(!app.settings_ui.reset_confirm);
     assert!(app.core.keyboard_nav());
     assert_eq!(focused(&app, task), Some(widget::Id::new("settings.reset")));
@@ -7252,35 +7711,27 @@ fn dirty_editor_confirmation_starts_on_cancel_and_enter_preserves_edits() {
     );
 }
 
+/// Tab and the arrows step through the question's answers and around its
+/// ends, as they do every other question's.
 #[test]
-fn dirty_dialog_focus_is_stable_trapped_and_save_aware() {
-    let mut focus = DirtyCloseControl::Cancel;
-    focus = next_dirty_close_control(focus, false, false, true);
-    assert_eq!(focus, DirtyCloseControl::Discard);
-    focus = next_dirty_close_control(focus, false, false, true);
-    assert_eq!(focus, DirtyCloseControl::Save);
-    focus = next_dirty_close_control(focus, false, false, true);
-    assert_eq!(focus, DirtyCloseControl::Cancel);
-    assert_eq!(
-        next_dirty_close_control(DirtyCloseControl::Save, true, false, true),
-        DirtyCloseControl::Discard
-    );
-    assert_eq!(
-        next_dirty_close_control(DirtyCloseControl::Save, false, true, true),
-        DirtyCloseControl::Cancel
-    );
-    assert_eq!(
-        next_dirty_close_control(DirtyCloseControl::Cancel, false, false, false),
-        DirtyCloseControl::Save
-    );
-    assert_eq!(
-        next_dirty_close_control(DirtyCloseControl::Cancel, true, false, false),
-        DirtyCloseControl::Save
-    );
-    assert_eq!(
-        next_dirty_close_control(DirtyCloseControl::Save, false, false, false),
-        DirtyCloseControl::Cancel
-    );
+fn dirty_editor_confirmation_steps_through_its_answers() {
+    use dialog_ui::tests::{focus_after_key, key_press, shift_tab};
+    use keyboard::key::Named;
+    let (mut app, card) = editing_repository_app();
+    drop(app.update(Message::CloseCard(card)));
+    let cancel = dirty_close_control_id(card, DirtyCloseControl::Cancel);
+    let save = dirty_close_control_id(card, DirtyCloseControl::Save);
+    for (from, event, to) in [
+        (&cancel, key_press(Named::ArrowLeft), &save),
+        (&save, key_press(Named::ArrowRight), &cancel),
+        (&cancel, shift_tab(), &save),
+        (&save, key_press(Named::Tab), &cancel),
+    ] {
+        let (focused, captured) =
+            focus_after_key(app.dialog().unwrap(), from.clone(), event.clone());
+        assert_eq!(focused.as_ref(), Some(to), "{event:?}");
+        assert!(captured, "{event:?}");
+    }
 }
 
 #[test]
@@ -7441,6 +7892,73 @@ fn modal_rejects_editor_input_but_accepts_async_repository_completions() {
             result: Err(crate::editor::FileIoError::Io("fixture".into())),
         })
     ));
+}
+
+/// A wrapped comparison asks for its lines to be measured on every frame until
+/// they are, so a question dropped under what is open over it would redraw the
+/// window without end.
+#[test]
+fn a_wrapped_diff_is_measured_whatever_is_open_over_it() {
+    let measured = |task: Task<Message>| {
+        let mut stream = iced::runtime::task::into_stream(task)?;
+        current_thread_runtime().block_on(async {
+            while let Some(action) = stream.next().await {
+                if let iced::runtime::Action::Output(cosmic::Action::App(
+                    message @ Message::Repository(RepositoryAction::DiffWrapMeasured { .. }),
+                )) = action
+                {
+                    return Some(message);
+                }
+            }
+            None
+        })
+    };
+    let open: [fn(&mut Cagents); 3] = [
+        |app| app.settings_ui.reset_confirm = true,
+        |app| {
+            let card = app.workspace.focused().unwrap();
+            drop(app.update_chrome(chrome_ui::Action::Rename(card)));
+        },
+        |app| app.window_exit.update_prepared = true,
+    ];
+    for open in open {
+        let mut app = context_inspector_test_app(true);
+        let card = CardId::new();
+        app.cards.insert(
+            card,
+            CardRuntime::Repository(Box::new(RepositoryRuntime::shown_diff_fixture(card))),
+        );
+        if !repository_runtime(&app, card).wraps_diff() {
+            let wrap = RepositoryAction::ToggleDiffWrap { card };
+            drop(app.update(Message::Repository(wrap)));
+        }
+        open(&mut app);
+        let ask = || {
+            Message::Repository(RepositoryAction::MeasureDiffWrap {
+                card,
+                available: 240.0,
+            })
+        };
+        let answer = measured(app.update(ask())).expect("the lines are measured");
+        drop(app.update(answer));
+        assert!(
+            measured(app.update(ask())).is_none(),
+            "what was measured is kept"
+        );
+    }
+}
+
+/// The strip reports its width on every frame until the app has it, so an
+/// update being prepared holds the person's own scrolling and not that.
+#[test]
+fn the_window_keeps_its_width_while_an_update_is_prepared() {
+    let mut app = context_inspector_test_app(true);
+    app.window_exit.update_prepared = true;
+    drop(app.update(Message::Viewport {
+        generation: app.workspace_view_generation,
+        event: WorkspaceViewportEvent::Resized(777.0),
+    }));
+    assert_eq!(app.workspace.viewport_width(), 777.0);
 }
 
 /// Where `task` asks the tab strip to scroll to, if it asks at all.
@@ -10898,6 +11416,26 @@ mod repository_clone_navigation {
         .expect("actual clone file worker and application callbacks finish");
     }
 
+    /// Runs `task` on `card`'s runtime alone, without what the application
+    /// does after each of its updates.
+    async fn settle_runtime(app: &mut Cagents, card: CardId, task: iced::Task<RepositoryAction>) {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let mut pending = VecDeque::from([task]);
+            while let Some(task) = pending.pop_front() {
+                let Some(mut stream) = iced::runtime::task::into_stream(task) else {
+                    continue;
+                };
+                while let Some(action) = stream.next().await {
+                    if let iced::runtime::Action::Output(action) = action {
+                        pending.push_back(repository_runtime_mut(app, card).update(action));
+                    }
+                }
+            }
+        })
+        .await
+        .expect("the pane's reads finish");
+    }
+
     /// Binds the sidebar to the fixture worktree, as selecting it does.
     fn bind_sidebar(app: &mut Cagents, fixture: &Fixture, card: CardId) -> ActiveWorktreeKey {
         let project = runtime(app, card).descriptor.project;
@@ -11269,6 +11807,10 @@ mod repository_clone_navigation {
         let action = app.diff_review(card, &chords).action.unwrap();
         assert_eq!(action.label, "Stage file");
         assert!(action.message.is_none());
+        assert_eq!(
+            action.disabled_reason.as_deref(),
+            Some("These changes are staged now. To unstage them, open the file from Staged")
+        );
         let task = app.update(Message::ReviewFinishFile { card });
         settle(&mut app, task).await;
         assert_eq!(
@@ -11670,6 +12212,33 @@ mod repository_clone_navigation {
         assert_eq!(focused_file(&app, task), row("current.txt", unstaged));
         assert!(app.input_focus.reviewed.is_none(), "it returns once");
 
+        // Its change is discarded: with the keyboard in it that is back on
+        // the row, once Git has said so, and from anywhere else it stays
+        // where it is.
+        for held in [false, true] {
+            let task = app.update(open("current.txt"));
+            settle(&mut app, task).await;
+            if held {
+                repository_widget::test_support::hold_diff_keyboard(runtime(&app, card));
+            }
+            git(&fixture, &["checkout", "--", "current.txt"]);
+            let refresh = repository_runtime_mut(&mut app, card).refresh_after_mutation(card);
+            settle_runtime(&mut app, card, refresh).await;
+            assert!(runtime(&app, card).diff_focus_target(card).is_none());
+            let offer = app.settle_diff_keyboard();
+            assert_eq!(iced::runtime::task::into_stream(offer).is_some(), held);
+            assert!(app.input_focus.reviewed.is_some());
+            if held {
+                let finished = |card| Message::BranchUi(branch_ui::Action::DiffFinished(card));
+                drop(app.update(finished(None)));
+                assert!(app.input_focus.reviewed.is_some(), "it is elsewhere");
+                let task = app.update(finished(Some(card)));
+                assert_eq!(focused_file(&app, task), row("current.txt", unstaged));
+                assert!(app.input_focus.reviewed.is_none());
+            }
+            std::fs::write(fixture.root.join("current.txt"), "changed\n").unwrap();
+        }
+
         let task = app.update(open("current.txt"));
         settle(&mut app, task).await;
         stage("current.txt");
@@ -11691,6 +12260,23 @@ mod repository_clone_navigation {
             focused_file(&app, task),
             row("other.txt", ChangeArea::Staged)
         );
+
+        // Staged while the keyboard is in its text, the change is still on
+        // screen to read, so the keyboard stays.
+        std::fs::write(fixture.root.join("current.txt"), "again\n").unwrap();
+        read(&mut app);
+        let task = app.update(open("current.txt"));
+        settle(&mut app, task).await;
+        assert_shows(&app, card, "current.txt", &DiffBasis::IndexToWorktree);
+        assert!(app.input_focus.reviewed.is_some());
+        repository_widget::test_support::hold_diff_keyboard(repository_runtime_mut(&mut app, card));
+        stage("current.txt");
+        read(&mut app);
+        let refresh = repository_runtime_mut(&mut app, card).refresh_after_mutation(card);
+        settle(&mut app, repository_task(refresh)).await;
+        assert_shows(&app, card, "current.txt", &DiffBasis::HeadToIndex);
+        assert!(runtime(&app, card).diff_focus_target(card).is_some());
+        assert!(app.input_focus.reviewed.is_some(), "it stays in the text");
     }
 
     /// A search of the worktree's files from a pane's inspector, a match gone
@@ -12946,16 +13532,16 @@ fn saved_title_overrides_keep_durable_and_recent_panes_without_orphans() {
     for id in [durable, recent_id, orphan] {
         app.chrome_ui.user_titles.insert(id, "Custom title".into());
     }
-    let saved = app.capture_settings_save().unwrap();
-    assert_eq!(saved.view.user_titles.len(), 2);
-    assert!(saved.view.user_titles.contains_key(&durable));
-    assert!(saved.view.user_titles.contains_key(&recent_id));
+    drop(app.save_settings_task(false));
+    let saved = app.capture_window_view();
+    assert_eq!(saved.user_titles.len(), 2);
+    assert!(saved.user_titles.contains_key(&durable));
+    assert!(saved.user_titles.contains_key(&recent_id));
     assert!(!app.chrome_ui.user_titles.contains_key(&orphan));
     app.recently_closed.clear();
+    drop(app.save_settings_task(false));
     assert!(
-        !app.capture_settings_save()
-            .unwrap()
-            .view
+        !app.capture_window_view()
             .user_titles
             .contains_key(&recent_id)
     );
@@ -15177,11 +15763,12 @@ fn a_confirmed_git_retry_resolves_its_failed_commit_notice() {
     source_control_mutated(&mut app, &key, retry, report, committed);
     assert!(!app.notices.has(notice_key));
     assert!(source_control(&app).error.is_none());
-    assert_eq!(app.notices.len(), 1);
-    assert_eq!(
-        app.notices.recent().next().unwrap().notice.message,
-        "Unrelated report"
-    );
+    let said: Vec<_> = app
+        .notices
+        .recent()
+        .map(|entry| entry.notice.message.clone())
+        .collect();
+    assert_eq!(said, ["Committed your changes", "Unrelated report"]);
 }
 
 #[test]
@@ -15219,10 +15806,155 @@ fn a_push_fetch_or_pull_that_works_clears_only_its_own_earlier_refusal() {
         let id = app.begin_mutation(&key, *kind, None).unwrap();
         source_control_mutated(&mut app, &key, id, None, false);
         assert!(!app.notices.has(notice.clone()));
+        // The panel may have nothing left to show for a push.
+        if *kind == MutationKind::Push {
+            let said = &app.notices.recent().next().unwrap().notice;
+            assert_eq!(said.message, "Pushed your branch");
+        }
         for (_, _, later) in &kinds[position + 1..] {
             assert!(app.notices.has(later.clone()), "another action's stays");
         }
     }
+}
+
+/// The row or banner that asked is gone by then, which says nothing to
+/// someone who can't see it go.
+#[test]
+fn a_stash_or_an_operation_s_step_says_what_became_of_it() {
+    let mut app = context_inspector_test_app(false);
+    let key = install_panel(&mut app);
+    app.active_workspace = Some(key.canonical_path.clone());
+    for (kind, operation, said) in [
+        (
+            MutationKind::Stash,
+            MutationOperation::Stash,
+            "Stashed your changes",
+        ),
+        (
+            MutationKind::RestoreStash,
+            MutationOperation::RestoreStash,
+            "Restored the stash",
+        ),
+        (
+            MutationKind::DropStash,
+            MutationOperation::DropStash,
+            "Deleted the stash",
+        ),
+        (
+            MutationKind::Continue,
+            MutationOperation::Continue(None),
+            "Continued past that step",
+        ),
+        (
+            MutationKind::Skip,
+            MutationOperation::Skip,
+            "Skipped that step",
+        ),
+    ] {
+        let id = app.begin_mutation(&key, kind, None).unwrap();
+        let refusal = MutationReport::worker_failed(operation, "fixture refusal");
+        source_control_mutated(&mut app, &key, id, Some(refusal), false);
+        assert_ne!(latest_notice(&app).message.as_str(), said, "it did not");
+        let id = app.begin_mutation(&key, kind, None).unwrap();
+        source_control_mutated(&mut app, &key, id, None, false);
+        assert_eq!(latest_notice(&app).message.as_str(), said);
+    }
+}
+
+/// Git keeps the commits of the steps already done, and is out of the
+/// operation by the time it is said, so the notice names that and no more.
+#[test]
+fn aborting_says_which_operation_ended() {
+    use crate::repository::{InProgressOperation, OperationKind};
+    for (kind, said) in [
+        (OperationKind::Merge, "Aborted the merge"),
+        (OperationKind::Rebase, "Aborted the rebase"),
+        (OperationKind::CherryPick, "Aborted the cherry-pick"),
+        (OperationKind::Revert, "Aborted the revert"),
+    ] {
+        let mut app = context_inspector_test_app(false);
+        let key = install_panel(&mut app);
+        app.active_workspace = Some(key.canonical_path.clone());
+        let source = app.sidebar_model.source_control.as_mut().unwrap();
+        source.operation = Some(InProgressOperation {
+            kind,
+            pending_commit: false,
+            sequence: true,
+            subject: None,
+            progress: None,
+            message: None,
+        });
+        let id = app.begin_mutation(&key, MutationKind::Abort, None).unwrap();
+        app.sidebar_model.source_control.as_mut().unwrap().operation = None;
+        source_control_mutated(&mut app, &key, id, None, false);
+        assert_eq!(latest_notice(&app).message.as_str(), said);
+    }
+}
+
+/// The keyboard goes on from the Delete of a stash that went to the next
+/// one's, where the same key pressed again only asks, however often. Someone
+/// who has moved since is asked as ever.
+#[test]
+fn a_stash_is_deleted_by_a_repeated_key_only_where_the_reader_went() {
+    let mut app = context_inspector_test_app(false);
+    let key = install_panel(&mut app);
+    app.active_workspace = Some(key.canonical_path.clone());
+    let request = Message::Sidebar(SidebarAction::RequestDropStash {
+        key,
+        stash: crate::repository::Stash {
+            oid: crate::repository::Oid::parse("1".repeat(40)).unwrap(),
+            branch: None,
+            message: "notes.md".into(),
+            unix_seconds: 0,
+        },
+    });
+    let mut opens_on = |control: widget::Id| {
+        let opened = app.update(request.clone());
+        assert_eq!(task_focuses(opened, &control), (true, false));
+        drop(app.update(Message::Sidebar(SidebarAction::CancelGitConfirmation)));
+    };
+    crate::interaction::note_keyboard_handed_on();
+    // Each Enter that cancels leaves the next one on the same Delete.
+    for _ in 0..3 {
+        opens_on(sidebar::git_confirmation_cancel_id());
+    }
+    crate::interaction::note_reader_moved_on();
+    opens_on(sidebar::git_confirmation_confirm_id());
+}
+
+/// "Amend last commit" goes as the commit box comes, so the keyboard goes to
+/// the message. The box's own checkbox stays and keeps it.
+#[test]
+fn amending_the_last_commit_by_keyboard_goes_on_to_its_message() {
+    let mut app = context_inspector_test_app(false);
+    let key = install_panel(&mut app);
+    app.active_workspace = Some(key.canonical_path.clone());
+    let message = sidebar::commit_message_focus_id_for(app.inspector_panel_scope(), &key);
+    let amend = |app: &mut Cagents, amend| {
+        app.update(Message::Sidebar(SidebarAction::AmendChanged {
+            key: key.clone(),
+            amend,
+        }))
+    };
+    assert!(task_focuses_unheld(amend(&mut app, true), &message));
+    assert!(!task_focuses_unheld(amend(&mut app, false), &message));
+    assert_eq!(task_focuses(amend(&mut app, true), &message), (false, true));
+
+    // Asked in a pane's own panel, it goes to the message there.
+    let card = CardId::new();
+    let own = sidebar::commit_message_focus_id_for(sidebar::PanelScope::Pane(card), &key);
+    assert_ne!(own, message);
+    let asked = || {
+        Message::InspectorSidebar(
+            card,
+            SidebarAction::AmendChanged {
+                key: key.clone(),
+                amend: true,
+            },
+        )
+    };
+    assert!(task_focuses_unheld(app.update(asked()), &own));
+    assert!(!task_focuses_unheld(app.update(asked()), &message));
 }
 
 /// Both write the worktree's files, and an undo changes the rows a click
@@ -15237,6 +15969,7 @@ fn undoing_a_discard_waits_for_a_fetch_or_pull_and_nothing_waits_behind_it() {
         crate::repository::SavedDiscard {
             recovery: "discard-1".into(),
             paths: vec![RepoPath::parse("a.rs").unwrap()],
+            conflict: false,
         },
     );
     let press = |app: &mut Cagents, action| drop(app.update(Message::Sidebar(action)));
@@ -15460,10 +16193,11 @@ fn successful_stage_of_another_selection_keeps_unkeyed_failure_partial_and_unkno
                 .contains_key(&key.canonical_path)
         );
         assert!(source_control(&app).error.is_none());
-        assert_eq!(app.notices.len(), 1);
+        let said: Vec<_> = app.notices.recent().collect();
+        assert_eq!(said.len(), 2);
+        assert_eq!(said[0].notice.message, "Staged the changes");
         assert_eq!(
-            app.notices.recent().next().unwrap(),
-            &original,
+            said[1], &original,
             "Stage(B) success does not resolve Stage(A)'s failure or uncertainty"
         );
     }
@@ -16132,7 +16866,31 @@ pub(super) struct Keyboard<'a> {
     pub(super) app: &'a mut Cagents,
     cache: cosmic::iced::runtime::user_interface::Cache,
     renderer: cosmic::Renderer,
-    executor: tokio::runtime::Runtime,
+    executor: Executor,
+}
+
+/// Runs what a [`Keyboard`]'s tasks do in the background. A command sent to a
+/// chat waits 40 seconds for a daemon that never answers a fixture, and a
+/// runtime waits for its threads when it is dropped, so this one leaves those
+/// behind. Work that ends by itself still ends before the test does.
+struct Executor(Option<tokio::runtime::Runtime>);
+
+impl Executor {
+    fn new() -> Self {
+        Self(Some(current_thread_runtime()))
+    }
+
+    fn handle(&self) -> &tokio::runtime::Handle {
+        self.0.as_ref().expect("the window is open").handle()
+    }
+}
+
+impl Drop for Executor {
+    fn drop(&mut self) {
+        if let Some(runtime) = self.0.take() {
+            runtime.shutdown_timeout(Duration::from_secs(1));
+        }
+    }
 }
 
 impl<'a> Keyboard<'a> {
@@ -16141,7 +16899,7 @@ impl<'a> Keyboard<'a> {
             app,
             cache: Default::default(),
             renderer: headless_renderer(),
-            executor: current_thread_runtime(),
+            executor: Executor::new(),
         }
     }
 
@@ -16163,7 +16921,12 @@ impl<'a> Keyboard<'a> {
 
     /// As [`Self::press`], for any key press.
     pub(super) fn press_key(&mut self, key: KeyPress) {
-        let (messages, heard) = self.deliver_event(key.event());
+        self.press_event(key.event());
+    }
+
+    /// As [`Self::press`], for a press as the window has it.
+    pub(super) fn press_event(&mut self, event: keyboard::Event) {
+        let (messages, heard) = self.deliver_event(event);
         for message in messages.into_iter().chain([heard]) {
             self.update(message);
         }
@@ -16240,6 +17003,28 @@ impl<'a> Keyboard<'a> {
     pub(super) fn click(&mut self, control: &widget::Id) {
         let at = self.center_of(control);
         self.click_at(at);
+    }
+
+    /// Opens the menu of the region `id` with a right click at its start, and
+    /// draws the menu's first frame.
+    pub(super) fn right_click_in(&mut self, id: &widget::Id) {
+        use cosmic::iced::mouse;
+        let mut region = RegionBounds(id.clone(), None);
+        self.window(|ui, renderer| ui.operate(renderer, &mut region));
+        let bounds = region.1.unwrap_or_else(|| panic!("{id} is in the window"));
+        let at = iced::Point::new(bounds.x + 2.0, bounds.center_y());
+        for event in [
+            mouse::Event::CursorMoved { position: at },
+            mouse::Event::ButtonPressed(mouse::Button::Right),
+            mouse::Event::ButtonReleased(mouse::Button::Right),
+        ] {
+            self.point(event, at);
+        }
+        let drawn = iced::Event::Window(iced::window::Event::RedrawRequested(Instant::now()));
+        let (messages, _) = self.events(&[drawn], mouse::Cursor::Available(at));
+        for message in messages {
+            self.update(message);
+        }
     }
 
     /// Clicks whatever is at `at`.
@@ -19631,8 +20416,6 @@ fn save_and_close_prepares_original_read_custody_without_prior_save() {
             card,
             remaining: VecDeque::new(),
             intent: DirtyCloseIntent::Card(card),
-            focused: DirtyCloseControl::Save,
-            restore_card: None,
         });
         let task = app.update(if overwrite {
             Message::OverwriteAndCloseRepository(card)
@@ -20578,6 +21361,54 @@ fn a_diffs_stage_acts_on_its_own_worktree_whatever_the_panel_shows() {
     assert_eq!(staged(&file, sibling), (Some(MutationKind::Stage), false));
     // No open project lists this one, and the press is answered.
     assert_eq!(staged(&hunk, Path::new("/gone")), (None, true));
+}
+
+#[test]
+fn a_conflict_is_resolved_in_its_own_worktree_and_offers_undo() {
+    let mut app = context_inspector_test_app(true);
+    let shown = install_panel(&mut app);
+    let sibling = app
+        .sidebar_model
+        .worktree_at(Path::new("/repo/fix-sidebar"))
+        .unwrap();
+    let card = app.workspace.focused().unwrap();
+    let (mut runtime, conflict) = RepositoryRuntime::shown_conflict_fixture(card);
+    runtime.descriptor.worktree = sibling.canonical_path.clone();
+    app.cards
+        .insert(card, CardRuntime::Repository(Box::new(runtime)));
+    drop(
+        app.update(Message::Repository(RepositoryAction::ResolveConflict {
+            card,
+            shown: Box::new(conflict),
+            keep: crate::repository::ConflictSide::Theirs,
+        })),
+    );
+    assert!(
+        !app.source_control_mutations
+            .contains_key(&shown.canonical_path)
+    );
+    let mutation = &app.source_control_mutations[&sibling.canonical_path];
+    assert_eq!(mutation.kind, MutationKind::ResolveConflict);
+    let operation = mutation.id;
+    drop(app.update(Message::SourceControlDiscarded {
+        key: sibling.clone(),
+        operation,
+        report: None,
+        undo: Ok(Some(crate::repository::SavedDiscard {
+            recovery: "1".into(),
+            paths: vec![RepoPath::parse("notes.txt").unwrap()],
+            conflict: true,
+        })),
+    }));
+    assert!(app.sidebar_state.discard_undo(&sibling).is_some());
+    assert_eq!(
+        latest_notice(&app).message,
+        "Resolved notes.txt. You can undo it in Changes."
+    );
+    assert!(
+        !app.source_control_mutations
+            .contains_key(&sibling.canonical_path)
+    );
 }
 
 #[test]
@@ -21806,6 +22637,7 @@ fn source_control_mutation_notices_lead_with_plain_headlines_and_keep_raw_report
         undo: Ok(Some(crate::repository::SavedDiscard {
             recovery: "discard-1".into(),
             paths: vec![RepoPath::parse("a.rs").unwrap()],
+            conflict: false,
         })),
     }));
     assert!(app.sidebar_state.discard_undo(&key).is_some());
@@ -21833,7 +22665,7 @@ fn source_control_mutation_notices_lead_with_plain_headlines_and_keep_raw_report
         if failed {
             assert_eq!(
                 latest_notice(&app).message,
-                format!("Couldn't restore the discarded files in {shown}.")
+                format!("Couldn't put the files back in {shown}.")
             );
         }
     }
@@ -23445,6 +24277,20 @@ pub(in crate::app) fn task_focuses_from(
     control: &widget::Id,
     elsewhere: &widget::Id,
 ) -> (bool, bool) {
+    task_focuses_with(task, control, Some(elsewhere))
+}
+
+/// Whether `task` focuses `control` once nothing has the keyboard, as when
+/// the control that had it has gone.
+pub(in crate::app) fn task_focuses_unheld(task: Task<Message>, control: &widget::Id) -> bool {
+    task_focuses_with(task, control, None).0
+}
+
+fn task_focuses_with(
+    task: Task<Message>,
+    control: &widget::Id,
+    holder_id: Option<&widget::Id>,
+) -> (bool, bool) {
     use cosmic::iced::advanced::widget::operation::Focusable;
     use cosmic::iced::futures::StreamExt;
 
@@ -23462,7 +24308,7 @@ pub(in crate::app) fn task_focuses_from(
     }
 
     let mut asked = Control(false);
-    let mut holder = Control(true);
+    let mut holder = Control(holder_id.is_some());
     let runtime = current_thread_runtime();
     runtime.block_on(async {
         let Some(mut stream) = cosmic::iced::runtime::task::into_stream(task) else {
@@ -23478,7 +24324,9 @@ pub(in crate::app) fn task_focuses_from(
                 loop {
                     let bounds = cosmic::iced::Rectangle::default();
                     operation.focusable(Some(control), bounds, &mut asked);
-                    operation.focusable(Some(elsewhere), bounds, &mut holder);
+                    if holder_id.is_some() {
+                        operation.focusable(holder_id, bounds, &mut holder);
+                    }
                     match operation.finish() {
                         cosmic::iced::advanced::widget::operation::Outcome::Chain(next) => {
                             operation = next;

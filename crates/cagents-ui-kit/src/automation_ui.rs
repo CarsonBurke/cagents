@@ -1686,7 +1686,7 @@ fn held_reason(
             // It has no session to close, and only a restart proves that a
             // command nobody heard from again has ended.
             Some(crate::automations::LifecycleCause::PrecheckInterrupted) => {
-                "cagents can't tell whether its first command has ended. Restarting the computer clears this"
+                "cagents can't tell whether its first command has ended. Restarting the computer it runs on clears this"
             }
             _ => "See to the run it is stopped at first",
         })
@@ -1988,15 +1988,6 @@ impl State {
         self.draft.is_none()
             && self.confirmation.is_none()
             && !self.pending.is_some_and(|(_, pending)| pending.command())
-    }
-
-    /// Notification reads may supersede background polling, never a draft,
-    /// confirmation or foreground request owned by the user.
-    pub fn can_open_lifecycle(&self) -> bool {
-        self.can_open_run()
-            && self
-                .pending
-                .is_none_or(|(_, pending)| pending.background_read())
     }
 
     /// Makes way for a notice or link that opens an automation: what was

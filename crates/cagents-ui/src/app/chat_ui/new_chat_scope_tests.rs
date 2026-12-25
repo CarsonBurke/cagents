@@ -697,7 +697,7 @@ fn attachments_not_received_go_with_a_chat_to_another_project() {
     assert!(
         !app.notices
             .recent()
-            .any(|entry| entry.notice.message.contains("Unsent chat work kept"))
+            .any(|entry| entry.notice.message.contains("Resume chat"))
     );
 }
 

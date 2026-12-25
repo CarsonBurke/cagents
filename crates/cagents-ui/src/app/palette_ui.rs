@@ -144,6 +144,9 @@ struct Entry {
     search: String,
     /// Other words that find it, lowercased; see [`ranking::other_names`].
     also: &'static [&'static str],
+    /// The names of what can be chosen where it leads, lowercased; see
+    /// [`Cagents::palette_choices`].
+    choices: &'static [&'static str],
     kind: ranking::Kind,
     detail: Detail,
     message: Message,
@@ -770,33 +773,10 @@ fn command_icon(command: Command) -> crate::ui_controls::Icon {
     }
 }
 
-/// The palette's and the rename field's card. A `Card`'s fill is
-/// translucent, which let the pane beneath show through the overlay's text, so
-/// the same fill is laid over the window's own here.
+/// The shared elevated card surface for floating overlays (command palette,
+/// shortcut recorder, command runner, rename dialog, and quick chat).
 pub(super) fn overlay_card() -> cosmic::theme::Container<'static> {
-    cosmic::theme::Container::custom(|theme| {
-        let window: iced::Color = theme.cosmic().bg_color().into();
-        let component = &theme.current_container().component;
-        let fill: iced::Color = component.base.into();
-        let over = |under: f32, above: f32| under + (above - under) * fill.a;
-        widget::container::Style {
-            background: Some(iced::Background::Color(iced::Color {
-                r: over(window.r, fill.r),
-                g: over(window.g, fill.g),
-                b: over(window.b, fill.b),
-                a: 1.0,
-            })),
-            text_color: Some(component.on.into()),
-            icon_color: Some(component.on.into()),
-            border: iced::Border {
-                color: design::component_rule(theme),
-                width: design::BORDER_WIDTH,
-                radius: design::RADIUS_M.into(),
-            },
-            shadow: design::ELEVATION,
-            ..Default::default()
-        }
-    })
+    design::elevated()
 }
 
 /// A result row: filled when it is the selection, more faintly under the
@@ -1987,6 +1967,7 @@ impl Cagents {
         Entry {
             search: matching::lowercase(search_label(&label, moving)),
             also: ranking::other_names(&message),
+            choices: self.palette_choices(&message),
             kind: ranking::Kind::of(&message),
             label,
             detail: match message {
@@ -2007,6 +1988,19 @@ impl Cagents {
                 _ => (recent, common),
             },
             message,
+        }
+    }
+
+    /// The names of a choice `message` leads to, for one people know by
+    /// another name than the command's, while the chat in front offers it.
+    fn palette_choices(&self, message: &Message) -> &'static [&'static str] {
+        match message {
+            Message::RunCommand(Command::ChatPermissions)
+                if self.composing_chat_offers_allowed_only() =>
+            {
+                ranking::ALLOWED_ONLY_NAMES
+            }
+            _ => &[],
         }
     }
 
@@ -2049,7 +2043,10 @@ impl Cagents {
                 } else {
                     #[cfg(test)]
                     SCORES.with(|scores| scores.set(scores.get() + 1));
-                    (ranked.rate(&entry.search, entry.also)?, entry.kind)
+                    (
+                        ranked.rate(&entry.search, entry.also, entry.choices)?,
+                        entry.kind,
+                    )
                 };
                 // Of two that answer alike, the shorter is the closer.
                 let length = if query.is_empty() || moving {
@@ -2953,7 +2950,7 @@ impl Cagents {
                         widget::scrollable(rows)
                             .id(widget::Id::new("palette.commands"))
                             .height(Length::Shrink),
-                        design::component_base,
+                        design::floating_fill,
                     ))
                     .max_height(RESULTS_HEIGHT),
                     &self.palette.results,
@@ -2962,6 +2959,7 @@ impl Cagents {
                 ),
             );
         }
+        column.push(design::horizontal_rule());
         // The reason a result was refused stands over the keys, both on the
         // field glyph's column.
         fn foot(line: Element<'_, Message>) -> Element<'_, Message> {
@@ -3047,7 +3045,22 @@ impl Cagents {
         ])
         .spacing(design::list::GAP)
         .align_y(Alignment::Center);
-        let button: Element<'_, Message> =
+        // A reader going through the results hears only the options, not the
+        // key caps drawn in them.
+        let shortcut = match &entry.detail {
+            Detail::Shortcut { chords, .. } if hold.is_none() && !chords.is_empty() => {
+                Some(format!(
+                    "Shortcut: {}",
+                    crate::interaction::spoken_chords(
+                        chords
+                            .iter()
+                            .map(|chord| crate::interaction::KeyChord::new(chord.as_str()))
+                    )
+                ))
+            }
+            _ => None,
+        };
+        let mut button =
             widget::button::custom(
                 widget::container(row)
                     .height(Length::Fill)
@@ -3065,8 +3078,10 @@ impl Cagents {
             .height(ROW_HEIGHT)
             .on_press_maybe(hold.is_none().then(|| {
                 Message::Palette(Action::Run(MessageBox(Box::new(entry.message.clone()))))
-            }))
-            .into();
+            }));
+        if let Some(shortcut) = shortcut {
+            button = button.description(shortcut);
+        }
         // Shift+Enter on a row an assistive technology focused edits its
         // saved command, as it does from the field.
         let edit = match &entry.message {
@@ -3236,8 +3251,15 @@ impl Cagents {
             self.recently_closed.remove(index);
             return self.open_utility_card(card.kind);
         }
+        // Asked for from another folder than it was closed in, as from the
+        // notice of its close, a chat goes back to its own.
+        let elsewhere = saved_scope != scope
+            && matches!(
+                saved_scope,
+                Some(WorkspaceDestination::Worktree(_) | WorkspaceDestination::Folder(_))
+            );
         if let Some(entry) = self.kept_chat_entry(id)
-            && self.kept_chat_lost_checkout(&entry)
+            && (elsewhere || self.kept_chat_lost_checkout(&entry))
         {
             return self.reopen_kept_chat(entry);
         }
@@ -3344,7 +3366,7 @@ impl Cagents {
     }
 
     /// The draft a closed terminal came from, where it is kept, or `card`.
-    fn returned_reopen_origin(&self, card: &CardState) -> CardId {
+    pub(super) fn returned_reopen_origin(&self, card: &CardState) -> CardId {
         match &card.kind {
             CardKind::Terminal(terminal) => self
                 .terminal_return_draft(terminal.id, None)
@@ -3366,17 +3388,27 @@ impl Cagents {
             .map(|entry| entry.card)
     }
 
+    /// Whether the terminal the chat `card` was switched to is still open. It
+    /// gives back what the chat kept once it is switched back.
+    pub(super) fn kept_beside_open_terminal(&self, card: CardId) -> bool {
+        self.durable
+            .kept_chat_drafts
+            .get(&card)
+            .and_then(|draft| draft.returned_terminal)
+            .is_some_and(|returned| {
+                self.durable.cards.iter().any(|card| {
+                    card.existence.is_open()
+                        && matches!(&card.kind, CardKind::Terminal(terminal) if terminal.id == returned)
+                })
+            })
+    }
+
     fn can_reopen_kept_chat_here(
         &self,
         entry: &crate::persistence::SavedConversation,
         scope: Option<WorkspaceDestination>,
     ) -> bool {
-        if let Some(returned) = self.durable.kept_chat_drafts[&entry.card].returned_terminal
-            && self.durable.cards.iter().any(|card| {
-                card.existence.is_open()
-                    && matches!(&card.kind, CardKind::Terminal(terminal) if terminal.id == returned)
-            })
-        {
+        if self.kept_beside_open_terminal(entry.card) {
             return false;
         }
         let directory = &entry.session.launch.recipe.working_directory;

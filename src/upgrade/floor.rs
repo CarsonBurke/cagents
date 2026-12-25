@@ -1670,6 +1670,7 @@ pub(crate) fn retain_reader_fields(snapshot: &mut crate::chat::Snapshot) {
     take(&mut snapshot.commands);
     take(&mut snapshot.skills);
     take(&mut snapshot.composer);
+    take(&mut snapshot.returned_draft);
     take(&mut snapshot.prompt_suggestion);
     take(&mut snapshot.plan);
     take(&mut snapshot.plan_turn);

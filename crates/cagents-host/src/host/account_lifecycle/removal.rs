@@ -188,15 +188,12 @@ fn work_refusal(registry: &Registry, agent: &Agent, count: usize) -> Result<Stri
             "{count} agents still have work to do on this account, the first of them {shown}."
         ),
     };
-    // Only its owner closes an agent. Nothing in the app does so for one that
-    // has no pane, except deleting its channel before it starts.
+    // The person closes any agent by its ID. Nothing in the app does so for
+    // one that has no pane, except deleting its channel before it starts.
     let how = match agent.origin {
-        Origin::User => {
+        Origin::User | Origin::Child { .. } => {
             format!("Close it with `cagents agent close {id}` in a terminal outside cagents")
         }
-        Origin::Child { .. } => format!(
-            "Close it with `cagents agent close {id}` from the chat or terminal that started it"
-        ),
         Origin::Automation { .. } => "Cancel its automation's run".to_owned(),
         Origin::Browser => "Wait for it to finish".to_owned(),
     };

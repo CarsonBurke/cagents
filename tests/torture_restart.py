@@ -1,0 +1,277 @@
+#!/usr/bin/python3
+"""Contract and invariant unit tests for scripts/torture-restart."""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+sys.dont_write_bytecode = True
+
+ROOT = Path(__file__).resolve().parents[1]
+SCRIPTS = ROOT / "scripts"
+if str(SCRIPTS) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS))
+
+import fixture_home
+import script_loader
+
+TORTURE_SCRIPT = SCRIPTS / "torture-restart"
+torture = script_loader.load_script("_cagents_test_torture_restart", TORTURE_SCRIPT)
+
+
+class TortureAuthorityAndPathGuardsTests(unittest.TestCase):
+    def test_help_succeeds_even_with_agent_authority(self):
+        env = {
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "HOME": os.environ.get("HOME", "/tmp"),
+            "CAGENTS_AGENT_AUTHORITY": "opaque-token",
+        }
+        res = subprocess.run(
+            [sys.executable, "-I", "-B", str(TORTURE_SCRIPT), "--help"],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("torture-restart", res.stdout)
+
+    def test_refuses_every_authority_variable_by_presence_before_mutating_root(self):
+        with tempfile.TemporaryDirectory(prefix="tt", dir="/var/tmp") as tmp:
+            candidate_root = Path(tmp) / "sub"
+            for var in ("CAGENTS_AGENT_AUTHORITY", "CAGENTS_AGENT_TOKEN", "CAGENTS_SESSION_TOKEN"):
+                for value in ("present-token", ""):
+                    with self.subTest(var=var, value=value):
+                        env = {
+                            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                            "HOME": os.environ.get("HOME", "/tmp"),
+                            var: value,
+                        }
+                        res = subprocess.run(
+                            [
+                                sys.executable,
+                                "-I",
+                                "-B",
+                                str(TORTURE_SCRIPT),
+                                "run",
+                                "--root",
+                                str(candidate_root),
+                                "--kills",
+                                "1",
+                            ],
+                            env=env,
+                            capture_output=True,
+                            text=True,
+                            timeout=15,
+                        )
+                        self.assertEqual(res.returncode, 77, res.stderr)
+                        self.assertIn("genuine user shell", res.stderr)
+                        self.assertFalse(candidate_root.exists())
+
+    def test_validate_instance_name(self):
+        self.assertEqual(torture.validate_instance_name("torture"), "torture")
+        self.assertEqual(torture.validate_instance_name("scale-01"), "scale-01")
+        for bad in ("", "-bad", "has space", "a" * 13, "../escape"):
+            with self.assertRaises(ValueError):
+                torture.validate_instance_name(bad)
+
+    def test_validate_root_path_rejects_unsafe_and_overlong_paths(self):
+        with tempfile.TemporaryDirectory(prefix="tv", dir="/var/tmp") as tmp:
+            base = Path(tmp)
+            target = base / "a"
+            link = base / "lnk"
+            target.mkdir()
+            link.symlink_to(target)
+            with self.assertRaises(ValueError):
+                torture.validate_root_path(link, "torture")
+            # Symlinked intermediate parent must also be rejected.
+            with self.assertRaises(ValueError):
+                torture.validate_root_path(link / "nested", "torture")
+            with self.assertRaises(ValueError):
+                torture.validate_root_path("/etc/torture-bad", "torture")
+            with self.assertRaises(ValueError):
+                torture.validate_root_path(ROOT / "nested-root", "torture")
+            with self.assertRaises(ValueError):
+                torture.validate_root_path(base, "torture", real_home=str(base))
+            with self.assertRaises(ValueError):
+                torture.validate_root_path(base / "sub", "torture", real_home=str(base))
+            # Path exceeding 107-byte AF_UNIX socket limit.
+            too_long = Path("/var/tmp") / ("x" * 50)
+            with self.assertRaises(ValueError):
+                torture.validate_root_path(too_long, "torture")
+            # Valid short path passes.
+            short_ok = base / "ok"
+            self.assertEqual(torture.validate_root_path(short_ok, "torture"), short_ok.resolve())
+
+    def test_strip_mise_shims(self):
+        raw = "/opt/bin:/home/user/.local/share/mise/shims:/usr/bin:/x/mise/shims/sub:/bin"
+        self.assertEqual(torture.strip_mise_shims(raw), "/opt/bin:/usr/bin:/bin")
+
+
+class TortureInvariantEvaluatorTests(unittest.TestCase):
+    def test_snapshot_sequence_contiguous_overlap_passes(self):
+        s1 = [f"T1-LINE-{i:06d}" for i in range(1, 25)]
+        r1, issues1 = torture.check_snapshot_sequence(None, s1, "T1")
+        self.assertEqual(r1, (1, 24))
+        self.assertEqual(issues1, [])
+
+        s2 = [f"T1-LINE-{i:06d}" for i in range(10, 34)]
+        r2, issues2 = torture.check_snapshot_sequence(r1, s2, "T1")
+        self.assertEqual(r2, (1, 33))
+        self.assertEqual(issues2, [])
+
+        # Adjacent with zero gap (prev_max=33, next_min=34) is also contiguous.
+        s3 = [f"T1-LINE-{i:06d}" for i in range(34, 40)]
+        r3, issues3 = torture.check_snapshot_sequence(r2, s3, "T1")
+        self.assertEqual(r3, (1, 39))
+        self.assertEqual(issues3, [])
+
+    def test_snapshot_sequence_detects_gaps_repeats_regression_and_lost_marker(self):
+        _, issues_gap = torture.check_snapshot_sequence(None, ["T1-LINE-000001", "T1-LINE-000003"], "T1")
+        self.assertIn("gap_in_snapshot:1->3", issues_gap)
+
+        _, issues_rep = torture.check_snapshot_sequence(None, ["T1-LINE-000002", "T1-LINE-000002"], "T1")
+        self.assertIn("repeat_in_snapshot:2", issues_rep)
+
+        _, issues_x = torture.check_snapshot_sequence((1, 10), ["T1-LINE-000013", "T1-LINE-000014"], "T1")
+        self.assertIn("gap_across_snapshots:10->13", issues_x)
+
+        _, issues_reg = torture.check_snapshot_sequence((1, 20), ["T1-LINE-000005", "T1-LINE-000010"], "T1")
+        self.assertIn("regressed_snapshot:20->10", issues_reg)
+
+        _, issues_lost = torture.check_snapshot_sequence(
+            (1, 5), [torture.LOST_OUTPUT_MARKER, "T1-LINE-000006"], "T1"
+        )
+        self.assertIn("lost_output_marker_present", issues_lost)
+
+        _, issues_blank = torture.check_snapshot_sequence((1, 5), ["", "   "], "T1")
+        self.assertIn("blank_snapshot_after_output", issues_blank)
+
+    def test_transcript_repeats_and_osc_stripping(self):
+        raw = (
+            "\x1b]7717;cagents-size=80x24\x07"
+            "T2-LINE-000001\nT2-LINE-000002\nT2-LINE-000003\nT2-LINE-000002\n"
+            "\x1b]7717;cagents-size=80x24\x07"
+            "T2-LINE-000005\nT2-LINE-000005\n"
+        )
+        metrics = torture.check_transcript_repeats(raw, "T2")
+        self.assertEqual(metrics["count"], 6)
+        self.assertEqual(metrics["repeats"], [2, 5])
+        self.assertEqual(metrics["gaps"], [(2, 5)])
+
+    def test_earlier_messages_and_batched_mail_frame_parsing(self):
+        self.assertTrue(
+            torture.is_earlier_messages_error(
+                {"error": {"details": {"code": "EARLIER_MESSAGES"}}}, ""
+            )
+        )
+        self.assertFalse(torture.is_earlier_messages_error({"ok": True}, ""))
+        batched = (
+            "From user (run `cagents reply 11111111-1111-1111-1111-111111111111`):\n"
+            "First [torture-mail: m-1] reply-back=r-1\n\n"
+            "From user (run `cagents reply 22222222-2222-2222-2222-222222222222`):\n"
+            "Second [torture-mail: m-2]\n"
+        )
+        frames = torture.parse_mail_frames(batched)
+        self.assertEqual(
+            frames,
+            [
+                ("m-1", "11111111-1111-1111-1111-111111111111", "r-1"),
+                ("m-2", "22222222-2222-2222-2222-222222222222", None),
+            ],
+        )
+
+    def test_evaluate_ledger_counts(self):
+        events = [
+            {"event": "prompt_start", "token": "a"},
+            {"event": "prompt_start", "token": "b"},
+            {"event": "prompt_start", "token": "b"},
+            {"event": "prompt_start", "token": "extra"},
+            {"event": "other", "token": "c"},
+        ]
+        result = torture.evaluate_ledger_counts(["a", "b", "c"], events, "prompt_start")
+        self.assertEqual(result["missing"], ["c"])
+        self.assertEqual(result["doubled"], [("b", 2)])
+        self.assertEqual(result["unexpected"], ["extra"])
+
+    def test_summarize_timings(self):
+        self.assertEqual(torture.summarize_timings([])["count"], 0)
+        stats = torture.summarize_timings([100.0, 200.0, 300.0, 400.0, 1000.0])
+        self.assertEqual(stats["count"], 5)
+        self.assertEqual(stats["median_ms"], 300.0)
+        self.assertEqual(stats["worst_ms"], 1000.0)
+
+
+class TortureProviderHookTests(unittest.TestCase):
+    def test_work_hook_refuses_unmarked_claude_config_dir(self):
+        with tempfile.TemporaryDirectory(prefix="tw", dir="/var/tmp") as tmp:
+            cfg = Path(tmp) / "unmarked"
+            cfg.mkdir()
+            env = {
+                "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                "CLAUDE_CONFIG_DIR": str(cfg),
+            }
+            res = subprocess.run(
+                [sys.executable, "-I", "-B", str(TORTURE_SCRIPT), "_work", str(cfg / "s.jsonl"), "1", "1"],
+                input="Hello [torture-prompt: tok-1 steps=1 sleep=0]",
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(res.returncode, 1)
+            self.assertIn("fixture-home: refusing", res.stderr)
+
+    def test_work_hook_records_ledger_and_completes_under_marked_root(self):
+        with tempfile.TemporaryDirectory(prefix="tw", dir="/var/tmp") as tmp:
+            root = Path(tmp)
+            (root / fixture_home.FIXTURE_ROOT_MARKER).touch()
+            cfg = root / "home/.claude"
+            rt = root / "rt"
+            cfg.mkdir(parents=True)
+            rt.mkdir(parents=True)
+            (root / "ledger.jsonl").touch()
+            env = {
+                "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                "HOME": str(root / "home"),
+                "XDG_RUNTIME_DIR": str(rt),
+                "CLAUDE_CONFIG_DIR": str(cfg),
+            }
+            prompt = "Test [torture-prompt: tok-42 steps=1 sleep=0]"
+            step1 = subprocess.run(
+                [sys.executable, "-I", "-B", str(TORTURE_SCRIPT), "_work", str(cfg / "sess.jsonl"), "1", "1"],
+                input=prompt,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(step1.returncode, 0, step1.stderr)
+            frames1 = [json.loads(line) for line in step1.stdout.splitlines() if line.strip()]
+            self.assertEqual(frames1[-1], {"_sleep": 0.0})
+
+            step2 = subprocess.run(
+                [sys.executable, "-I", "-B", str(TORTURE_SCRIPT), "_work", str(cfg / "sess.jsonl"), "1", "2"],
+                input=prompt,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(step2.returncode, 0, step2.stderr)
+            frames2 = [json.loads(line) for line in step2.stdout.splitlines() if line.strip()]
+            self.assertEqual(frames2[-1], {"_end": True})
+
+            ledger = [json.loads(line) for line in (root / "ledger.jsonl").read_text().splitlines() if line.strip()]
+            self.assertEqual([row["event"] for row in ledger], ["prompt_start", "prompt_done"])
+            self.assertEqual([row["token"] for row in ledger], ["tok-42", "tok-42"])
+
+
+if __name__ == "__main__":
+    unittest.main()

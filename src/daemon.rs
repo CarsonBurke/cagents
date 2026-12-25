@@ -26,10 +26,10 @@ pub mod lost_processes;
 pub mod owned_children;
 #[cfg(feature = "host")]
 mod peer_scope;
-#[cfg(feature = "host")]
-pub use peer_scope::peer_requires_session_authority;
 #[cfg(all(feature = "host", target_os = "linux"))]
 pub use peer_scope::{HostedAncestry, hosted_ancestry};
+#[cfg(feature = "host")]
+pub use peer_scope::{peer_process, peer_requires_session_authority};
 #[cfg(feature = "host")]
 pub mod process_scope;
 pub mod restart;
@@ -39,19 +39,13 @@ pub mod standby;
 use std::{
     env,
     ffi::c_int,
-    fs::{self, File, OpenOptions},
+    fs::{self, DirBuilder, File, OpenOptions},
     io::{self, Seek, SeekFrom},
     os::{
         fd::{AsRawFd, FromRawFd},
-        unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt},
+        unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     },
     path::{Path, PathBuf},
-};
-
-#[cfg(any(feature = "host", feature = "test-support"))]
-use std::{
-    fs::DirBuilder,
-    os::unix::fs::{DirBuilderExt, PermissionsExt},
 };
 
 #[cfg(feature = "host")]
@@ -74,16 +68,7 @@ use crate::model::{BootId, HostSessionProof};
 pub use crate::user_runtime::current_uid;
 use crate::{instance, terminal_ipc::SOCKET_FILE_NAME};
 
-#[cfg(any(feature = "host", feature = "test-support"))]
 const PRIVATE_DIRECTORY_MODE: u32 = 0o700;
-// Development seeding opens the daemon lock too, outside the host build.
-#[cfg(any(
-    feature = "host",
-    test,
-    debug_assertions,
-    feature = "development",
-    feature = "test-support"
-))]
 const PRIVATE_FILE_MODE: u32 = 0o600;
 const O_NOFOLLOW: c_int = libc::O_NOFOLLOW;
 // Validate the opened descriptor without blocking on an invalid special file.
@@ -248,7 +233,6 @@ pub enum PlatformError {
     #[error("runtime path {path:?} is not owned by the current user")]
     WrongRuntimeOwner { path: PathBuf },
     #[error("runtime path {path:?} is not a real directory")]
-    #[cfg(any(feature = "host", feature = "test-support"))]
     UnsafeRuntimeDirectory { path: PathBuf },
     #[error("daemon lock path {path:?} is not a regular file")]
     UnsafeLockPath { path: PathBuf },
@@ -585,10 +569,18 @@ impl HostLease {
 
     /// Holds the daemon's exclusive inventory lease without claiming a serving
     /// incarnation. Used only by explicit checkpoint maintenance while stopped.
+    ///
+    /// A reboot clears the runtime directory, and no daemon need have started
+    /// since. This creates the directory and lock file a daemon would, without
+    /// metadata, so a status check still sees no daemon.
     pub(crate) fn acquire_for_maintenance(paths: &RuntimePaths) -> Result<Self, PlatformError> {
+        prepare_runtime_directory(&paths.directory)?;
         let lock = OpenOptions::new()
+            .create(true)
             .read(true)
             .write(true)
+            .truncate(false)
+            .mode(PRIVATE_FILE_MODE)
             .custom_flags(LOCK_OPEN_FLAGS)
             .open(&paths.lock)?;
         validate_lock_file(&paths.lock, &lock.metadata()?, current_uid())?;
@@ -610,9 +602,7 @@ impl HostLease {
 #[cfg(feature = "host")]
 impl HostLease {
     /// [`Self::acquire_for_maintenance`] for shared-model store maintenance,
-    /// which may run when no daemon has started since the runtime directory
-    /// was cleared: creates the lock file a daemon would, without metadata, so
-    /// a status check still sees no daemon.
+    /// which also excludes a daemon that inherits the lease.
     pub fn acquire_for_store_maintenance(
         paths: &RuntimePaths,
         inherited: Option<File>,
@@ -636,17 +626,6 @@ impl HostLease {
                 _store_maintenance: Some(maintenance),
             });
         }
-        // flock belongs to an open file description, so closing this one
-        // cannot release a lock another holds.
-        drop(
-            OpenOptions::new()
-                .create(true)
-                .write(true)
-                .truncate(false)
-                .mode(PRIVATE_FILE_MODE)
-                .custom_flags(LOCK_OPEN_FLAGS)
-                .open(&paths.lock)?,
-        );
         let mut lease = Self::acquire_for_maintenance(paths)?;
         lease._store_maintenance = Some(maintenance);
         Ok(lease)
@@ -1268,31 +1247,67 @@ impl RestartTarget {
             std::time::Duration::from_secs(5),
         )
     }
+
     fn terminate_at(
         &self,
         paths: &RuntimePaths,
         grace: std::time::Duration,
     ) -> Result<(), PlatformError> {
-        let process = self
-            .process
-            .as_ref()
-            .ok_or_else(|| io::Error::other("the inert restart fixture names no process"))?;
-        lease_owner(&paths.lock, &self.proof)?;
-        process.signal(libc::SIGTERM)?;
-        if !process.wait_for_exit(grace)? {
-            // If ownership changed during the wait, do not kill anything on
-            // behalf of an obsolete confirmation.
-            lease_owner(&paths.lock, &self.proof)?;
-            process.signal(libc::SIGKILL)?;
-            if !process.wait_for_exit(std::time::Duration::from_secs(5))? {
-                return Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "the confirmed daemon did not exit",
-                )
-                .into());
+        self.terminate_while(paths, grace, || Ok(()))
+    }
+
+    /// [`Self::terminate`] for a confirmation that rests on more than who the
+    /// daemon is: `holds` is asked before each of the two signals, and an error
+    /// sends none.
+    pub(crate) fn terminate_while<E: From<PlatformError>>(
+        &self,
+        paths: &RuntimePaths,
+        grace: std::time::Duration,
+        mut holds: impl FnMut() -> Result<(), E>,
+    ) -> Result<(), E> {
+        let process = self.process().map_err(PlatformError::from)?;
+        let mut confirm = || -> Result<(), E> {
+            holds()?;
+            // Last, as it is what says that this process is still the daemon.
+            if lease_owner(&paths.lock, &self.proof)? != process.pid() {
+                return Err(
+                    PlatformError::from(io::Error::other("daemon ownership changed")).into(),
+                );
             }
+            Ok(())
+        };
+        let signal = |signal| process.signal(signal).map_err(PlatformError::from);
+        let exits = |wait| process.wait_for_exit(wait).map_err(PlatformError::from);
+        confirm()?;
+        signal(libc::SIGTERM)?;
+        if exits(grace)? {
+            return Ok(());
+        }
+        // If ownership changed during the wait, do not kill anything on
+        // behalf of an obsolete confirmation.
+        if let Err(error) = confirm() {
+            return if exits(std::time::Duration::ZERO)? {
+                Ok(())
+            } else {
+                Err(error)
+            };
+        }
+        signal(libc::SIGKILL)?;
+        if !exits(std::time::Duration::from_secs(5))? {
+            return Err(PlatformError::from(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "the confirmed daemon did not exit",
+            ))
+            .into());
         }
         Ok(())
+    }
+
+    /// The pinned daemon.
+    pub(crate) fn process(&self) -> io::Result<&PinnedProcess> {
+        self.process
+            .as_ref()
+            .ok_or_else(|| io::Error::other("the inert restart fixture names no process"))
     }
 }
 
@@ -1369,7 +1384,6 @@ fn open_validated_pidfd(lock: &File, pid: u32) -> io::Result<PinnedProcess> {
     Ok(process)
 }
 
-#[cfg(any(feature = "host", feature = "test-support"))]
 fn prepare_runtime_directory(path: &Path) -> Result<(), PlatformError> {
     match fs::symlink_metadata(path) {
         Ok(_) => {}
@@ -1387,7 +1401,6 @@ fn prepare_runtime_directory(path: &Path) -> Result<(), PlatformError> {
     validate_runtime_directory(path, &fs::symlink_metadata(path)?, effective_uid)
 }
 
-#[cfg(any(feature = "host", feature = "test-support"))]
 fn validate_runtime_directory(
     path: &Path,
     metadata: &fs::Metadata,

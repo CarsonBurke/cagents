@@ -217,7 +217,15 @@ impl Cagents {
                         || state.probe.due(Trigger::Focus, now, focused))
             });
         if !due {
-            return registry;
+            // A device's list comes with its accounts, which looking for them
+            // below would have read. This read replaces one still under way,
+            // so it asks for as much as any: where the device's agents are
+            // now, too, or one just installed there would read as missing.
+            return if crate::device::is_remote() {
+                self.reload_registry()
+            } else {
+                registry
+            };
         }
         Task::batch([registry, self.locate_accounts(), self.refresh_forecasts()])
     }
@@ -448,6 +456,10 @@ impl Cagents {
         operation: crate::device_service::Operation,
     ) -> Task<Message> {
         let generation = self.account_ui.begin_discovery();
+        #[cfg(test)]
+        {
+            self.account_ui.device_read = Some(operation.clone());
+        }
         cosmic::task::future(async move {
             let result =
                 tokio::task::spawn_blocking(move || {
@@ -485,7 +497,8 @@ impl Cagents {
     /// Reads the registry again while its accounts are on show: `cagents
     /// account` can change it from a terminal of this very window, which then
     /// has no return to notice. A device's list is read with its accounts,
-    /// as the pane opens and as the window is returned to.
+    /// as the pane opens or comes into view and as the window is returned to,
+    /// rather than over the link at each tick.
     fn follow_registry(&mut self) -> Task<Message> {
         if crate::device::is_remote() {
             return Task::none();
@@ -759,9 +772,6 @@ impl Cagents {
         self.update_account_ui(Action::Dismiss(opener))
     }
 
-    /// The account popups' share of a key event, like the chrome's popups:
-    /// a dialog opening closes them, and Escape closes them before anything
-    /// behind.
     /// The control the open account popover or menu returns the keyboard
     /// to, when one is open.
     pub(super) fn account_escape_opener(&self) -> Option<widget::Id> {
@@ -778,21 +788,25 @@ impl Cagents {
         state.table.menu.as_ref().map(table::menu_id)
     }
 
+    /// Closes the account popups and withdraws their question, for a dialog
+    /// opened over them.
+    pub(in crate::app) fn close_account_popups(&mut self) {
+        for state in &mut self.account_ui.accounts {
+            state.reset.confirmation = None;
+        }
+        if self.accounts_popup_is_open() || self.account_ui.table.has_popup() {
+            self.close_account_popover();
+            self.account_ui.table.close_popups();
+        }
+    }
+
+    /// The account popups' share of a key event, like the chrome's popups:
+    /// Escape closes them before anything behind.
     pub(in crate::app) fn account_key_event(
         &mut self,
         event: &keyboard::Event,
     ) -> Option<Task<Message>> {
-        if self.modal_is_open() {
-            for state in &mut self.account_ui.accounts {
-                state.reset.confirmation = None;
-            }
-        }
         if !self.accounts_popup_is_open() && !self.account_ui.table.has_popup() {
-            return None;
-        }
-        if self.modal_is_open() {
-            self.close_account_popover();
-            self.account_ui.table.close_popups();
             return None;
         }
         // The popover and menus answer Escape on their own surfaces; this
@@ -801,9 +815,33 @@ impl Cagents {
             if let Some(opener) = self.account_escape_opener() {
                 return self.update_account_ui(Action::Dismiss(opener));
             }
-            self.account_ui.table.escape();
-            Task::none()
+            // The pane can be open behind the one being typed in, which keeps
+            // the keyboard.
+            self.cancel_account_rename()
+                .or_else(|| self.cancel_account_link())
+                .map_or_else(Task::none, |opener| {
+                    workspace_widget::focus_if_unheld(opener).map(cosmic::Action::App)
+                })
         })
+    }
+
+    /// Gives up on the rename in progress, and returns the control it was
+    /// opened from.
+    fn cancel_account_rename(&mut self) -> Option<widget::Id> {
+        let (id, _) = self.account_ui.table.rename.take()?;
+        Some(table::menu_id(&id))
+    }
+
+    /// Gives up on linking an existing home, unless it is being read, and
+    /// returns the control the form was opened from.
+    fn cancel_account_link(&mut self) -> Option<widget::Id> {
+        if self.account_ui.table.linking {
+            return None;
+        }
+        self.account_ui.table.link.take()?;
+        // Giving up on the link is an answer to why it failed.
+        self.resolve_notice(NoticeKey::AccountLink);
+        Some(table::add_id())
     }
 
     pub(super) fn probe_accounts(&mut self, trigger: Trigger) -> Task<Message> {
@@ -2170,15 +2208,10 @@ impl Cagents {
                 Task::none()
             }
             Action::LinkCommit => self.link_account_home(),
-            Action::LinkCancel => {
-                if self.account_ui.table.linking {
-                    return Task::none();
-                }
-                self.account_ui.table.link = None;
-                // Giving up on the link is an answer to why it failed.
-                self.resolve_notice(NoticeKey::AccountLink);
-                crate::ui_controls::return_focus(table::add_id()).map(cosmic::Action::App)
-            }
+            Action::LinkCancel => match self.cancel_account_link() {
+                Some(opener) => crate::ui_controls::return_focus(opener).map(cosmic::Action::App),
+                None => Task::none(),
+            },
             Action::LinkReady { key, result } => {
                 let result = result.map(|registry| *registry);
                 self.account_ui.table.linking = false;
@@ -2539,10 +2572,8 @@ impl Cagents {
                 });
                 Task::batch([save, focus.map(cosmic::Action::App)])
             }
-            Action::RenameCancel => match self.account_ui.table.rename.take() {
-                Some((id, _)) => {
-                    crate::ui_controls::return_focus(table::menu_id(&id)).map(cosmic::Action::App)
-                }
+            Action::RenameCancel => match self.cancel_account_rename() {
+                Some(opener) => crate::ui_controls::return_focus(opener).map(cosmic::Action::App),
                 None => Task::none(),
             },
             Action::Remove(id) => {
@@ -2714,17 +2745,24 @@ impl Cagents {
                 let key = NoticeKey::AccountRemove(id.clone());
                 let notice = match result {
                     Ok((registry, left_behind)) => {
+                        self.account_ui.table.neighbour = table::neighbour(&self.account_ui, &id);
                         self.account_ui.set_registry(registry);
                         // It is forgotten; only what it left behind went
-                        // wrong. A clean removal withdraws what an earlier
+                        // wrong. A clean removal replaces what an earlier
                         // attempt said.
-                        left_behind.map(|error| {
-                            TransientNotice::failure(
+                        match left_behind {
+                            Some(error) => Some(TransientNotice::failure(
                                 Raised::Asked,
                                 "The account was removed, but some of its files were left behind.",
                                 error,
-                            )
-                        })
+                            )),
+                            None => name.as_deref().map(|name| {
+                                TransientNotice::success(
+                                    Raised::Asked,
+                                    format!("{name} was removed."),
+                                )
+                            }),
+                        }
                     }
                     // Refused before anything was admitted, so the account
                     // is still listed and still works.
@@ -2765,6 +2803,7 @@ impl Cagents {
                 self.account_ui.table.provider_menu = None;
                 self.account_ui.table.confirm_remove = None;
                 self.account_ui.table.add_menu = false;
+                self.account_ui.table.neighbour = None;
                 self.account_menu_focus()
             }
             Action::OwnCodexConfig(own) => {
@@ -2776,6 +2815,7 @@ impl Cagents {
                 if open {
                     self.account_ui.table.menu = None;
                     self.account_ui.table.provider_menu = None;
+                    self.account_ui.table.neighbour = None;
                 }
                 self.account_menu_focus()
             }
@@ -4682,6 +4722,7 @@ impl Cagents {
         {
             return Task::none();
         }
+        self.account_ui.table.neighbour = table::neighbour(&self.account_ui, &id);
         cosmic::task::future(async move {
             let remove_id = id.clone();
             let result = tokio::task::spawn_blocking(move || {
@@ -4746,6 +4787,7 @@ impl Cagents {
         if state.account(&id).is_none() || !state.removing.insert(id.clone()) {
             return Task::none();
         }
+        state.table.neighbour = table::neighbour(state, &id);
         let copied_to = move_to
             .as_ref()
             .and_then(|target| state.account(target))

@@ -466,11 +466,9 @@ impl Cagents {
                         ),
                     })?
                     .ok_or_else(|| {
-                        refused(
-                            "cagents was updated but still runs its older version in the background. \
-                             Restart cagents, then try again."
-                                .into(),
-                        )
+                        refused(crate::device_service::selected_outdated(
+                            "can't move this chat to another account",
+                        ))
                     })
             })
             .await

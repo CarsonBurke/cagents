@@ -52,10 +52,15 @@ pub enum Request {
         commit: Oid,
         with: Oid,
     },
-    /// Records that a person approved this exact setup plan.
+    /// Records that the person, or an agent with Full approvals, approved this
+    /// exact setup plan.
     Trust {
         primary: PathBuf,
         plan: SetupPlan,
+    },
+    /// Withdraws what [`Request::Trust`] recorded.
+    Untrust {
+        primary: PathBuf,
     },
     /// Turns what a person typed into an exact request, without starting it.
     /// The daemon's own setting replaces the input's managed directory.
@@ -109,8 +114,15 @@ pub enum Request {
 pub enum Reply {
     Project(Box<Project>),
     Branches(Box<WorktreeRefs>),
-    Compared { ahead: u64, behind: u64 },
+    Compared {
+        ahead: u64,
+        behind: u64,
+    },
     Trusted,
+    Untrusted {
+        /// Whether any approval was recorded.
+        revoked: bool,
+    },
     Resolved(Result<Box<CreateWorktreeRequest>, Refusal>),
     Progress(Progress),
     Operations(Vec<Operation>),
@@ -240,6 +252,7 @@ impl Request {
             | Self::Follow { .. }
             | Self::Operations { .. } => false,
             Self::Trust { .. }
+            | Self::Untrust { .. }
             | Self::Start { .. }
             | Self::Cancel { .. }
             | Self::PrepareSetup { .. }
@@ -339,6 +352,10 @@ pub fn trust(primary: &Path, plan: &SetupPlan, cancel: &CancellationToken) -> Re
     worktree_setup::trust(primary, plan, cancel).map_err(|error| error.to_string())
 }
 
+pub fn untrust(primary: &Path, cancel: &CancellationToken) -> Result<bool, String> {
+    worktree_setup::untrust(primary, cancel).map_err(|error| error.to_string())
+}
+
 pub fn resolve(
     input: &WorktreeInput,
     consent: Option<&PrWorktreeCreationConsent>,
@@ -364,4 +381,50 @@ pub fn reconcile_pull_request(
     RepositoryService::system("git")
         .reconcile_existing_pr_checkout(plan, cancel)
         .map_err(|error| error.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::worktree_setup::{TrustReply, TrustRequest};
+
+    /// The command line builds without this module and sends its own types.
+    #[test]
+    fn the_command_line_asks_for_trust_in_the_same_words() {
+        let primary = PathBuf::from("/project");
+        let plan = SetupPlan {
+            copy: vec![".env".into()],
+            commands: vec!["make setup".into()],
+            fingerprint: "abc".into(),
+        };
+        for (sent, request) in [
+            (
+                TrustRequest::Trust {
+                    primary: primary.clone(),
+                    plan: plan.clone(),
+                },
+                Request::Trust {
+                    primary: primary.clone(),
+                    plan,
+                },
+            ),
+            (
+                TrustRequest::Untrust {
+                    primary: primary.clone(),
+                },
+                Request::Untrust { primary },
+            ),
+        ] {
+            assert_eq!(sent.encode().unwrap(), request.encode().unwrap());
+        }
+        for (reply, read) in [
+            (Reply::Trusted, TrustReply::Trusted),
+            (
+                Reply::Untrusted { revoked: true },
+                TrustReply::Untrusted { revoked: true },
+            ),
+        ] {
+            assert_eq!(TrustReply::decode(&reply.encode().unwrap()).unwrap(), read);
+        }
+    }
 }
