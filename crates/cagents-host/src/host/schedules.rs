@@ -8,9 +8,9 @@
 //! and stops whatever the reader asks at once, whatever the agent is doing.
 //! A recurring job that comes due while its conversation is busy runs once
 //! when it settles; one due while no session of its lineage runs moves on to
-//! its next time. While this computer has lost its network, or has none yet
-//! after starting, what is due waits for it, as a wakeup spent on a turn that can't reach its provider would be
-//! the last of its loop.
+//! its next time. While this computer has lost its network, or has none yet in
+//! the first ten minutes, what is due waits for it, as a wakeup spent on a turn
+//! that can't reach its provider would be the last of its loop.
 //!
 //! A one-time job or wakeup never lapses (see [`Schedule::kept`]). One that
 //! comes due while its conversation is busy, or while cagents restarts its
