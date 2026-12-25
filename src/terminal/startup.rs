@@ -156,6 +156,38 @@ pub enum HostedTerminalStartError {
     Connect(crate::control::ControlError),
 }
 
+impl HostedTerminalStartError {
+    /// Whether connecting to or waiting for the daemon failed because the
+    /// transport dropped, timed out, or the daemon is stopping or updating.
+    pub fn is_transport_loss(&self) -> bool {
+        match self {
+            Self::Connect(error) | Self::HostProtocol(error) => error.is_transport_loss(),
+            Self::SocketPath(_)
+            | Self::HostSocket { .. }
+            | Self::StillStopping
+            | Self::UpdateInProgress(_)
+            | Self::HostReadyTimeout { .. }
+            | Self::HostExited { .. } => true,
+            Self::InvalidProof
+            | Self::StopBlocked
+            | Self::Worker(_)
+            | Self::CurrentExecutable(_)
+            | Self::HostBinaryMissing(_)
+            | Self::EditorInstallation(_)
+            | Self::ReaperThread(_)
+            | Self::LaunchHost { .. }
+            | Self::HostStartup(_)
+            | Self::HostIncompatible { .. }
+            | Self::PackageUpgrade(_)
+            | Self::DiskFull
+            | Self::NewerStore
+            | Self::UpdateInterrupted
+            | Self::UpdateFromAnotherBoot
+            | Self::StateServedElsewhere(_) => false,
+        }
+    }
+}
+
 /// A daemon proven ready by the handshake of the connection it hands over.
 #[derive(Debug)]
 pub struct ReadyDaemon {

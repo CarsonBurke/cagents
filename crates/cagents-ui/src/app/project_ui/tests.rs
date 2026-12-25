@@ -204,7 +204,12 @@ fn a_device_projects_owner_picture_follows_the_devices_github_read() {
                 remotes: None,
             })
         };
-        read(&mut app, Err("The device stopped answering".into()));
+        read(
+            &mut app,
+            Err(crate::device_service::ReaderError::TransportDrop(
+                "The device stopped answering".into(),
+            )),
+        );
         assert!(app.project_ui.avatar_projects.is_empty());
 
         read(&mut app, ready());
@@ -224,7 +229,12 @@ fn a_device_projects_owner_picture_follows_the_devices_github_read() {
         assert!(shown(&app));
         read(&mut app, ready());
         assert!(shown(&app));
-        read(&mut app, Err("The device stopped answering".into()));
+        read(
+            &mut app,
+            Err(crate::device_service::ReaderError::TransportDrop(
+                "The device stopped answering".into(),
+            )),
+        );
         assert!(shown(&app));
     });
 }
