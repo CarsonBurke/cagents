@@ -122,14 +122,40 @@ fn drafts(page: &Page) -> Vec<(&str, u32, &str)> {
         .collect()
 }
 
-fn committed(page: &mut Page, sequence: i64) {
-    page.merge(vec![Event {
-        sequence,
-        at_ms: 200,
-        kind: EventKind::Commit {
-            oid: "b".repeat(40),
+/// Answers a read of the page the daemon had something new for, and says what
+/// the page then reads.
+fn reread(page: &mut Page, events: Vec<Event>) -> Vec<Effect> {
+    let effects = page.refresh();
+    let [Effect::Show { ticket, .. }] = effects[..] else {
+        panic!("{effects:?}");
+    };
+    let shown = Shown {
+        candidate: candidate(1, "Fix", 100),
+        timeline: TimelinePage {
+            events,
+            earlier: None,
+            through_ms: None,
         },
-    }]);
+        sessions: Vec::new(),
+        revision: None,
+    };
+    page.update(Action::Shown(ticket, Ok(Some(Box::new(shown)))), true)
+}
+
+/// The tips of a branch at the commit `head` repeats, as [`compared`] has it.
+fn tips(head: &str) -> git::Tips {
+    git::Tips {
+        head: head.repeat(40),
+        merge_base: Some("0".repeat(40)),
+    }
+}
+
+/// The daemon has something new, and the branch is at the commit `head`
+/// repeats.
+fn moved_to(page: &mut Page, head: &str) -> Vec<Effect> {
+    let effects = reread(page, Vec::new());
+    assert!(matches!(effects[..], [Effect::Tips(_)]), "{effects:?}");
+    page.update(Action::Tips(Ok(tips(head))), true)
 }
 
 #[test]
@@ -139,8 +165,7 @@ fn a_comment_being_written_stays_on_its_line_while_the_agent_commits() {
     write(&mut page, "Rename this");
     // The agent commits a file listed before this one. A read of the changes
     // waits for the comment, and so does one already under way.
-    committed(&mut page, 5);
-    assert!(!reads_changes(&page.load_tab(true, false)));
+    assert!(!reads_changes(&moved_to(&mut page, "b")));
     show(&mut page, compared("b", &["README.md", "src/lib.rs"]));
     assert_eq!(editor_beneath(&page), Some(("src/lib.rs".into(), 2)));
     assert!(page.changes_wait());
@@ -164,16 +189,102 @@ fn a_comment_being_written_stays_on_its_line_while_the_agent_commits() {
 #[test]
 fn the_changes_are_read_again_only_once_the_last_read_answers() {
     let mut page = page_showing(&["src/lib.rs"]);
-    committed(&mut page, 5);
-    assert!(reads_changes(&page.load_tab(true, false)));
+    assert!(reads_changes(&moved_to(&mut page, "b")));
     // The agent commits again during that read.
-    committed(&mut page, 6);
-    assert!(!reads_changes(&page.load_tab(true, false)));
+    let effects = reread(&mut page, Vec::new());
+    assert!(effects.is_empty(), "{effects:?}");
     let effects = page.update(Action::Compared(Ok(compared("b", &["src/lib.rs"]))), true);
-    assert!(reads_changes(&effects), "{effects:?}");
+    assert!(
+        effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::Tips(_))),
+        "{effects:?}"
+    );
+    assert!(reads_changes(
+        &page.update(Action::Tips(Ok(tips("c"))), true)
+    ));
     let effects = page.update(Action::Compared(Ok(compared("c", &["src/lib.rs"]))), true);
     assert!(!reads_changes(&effects), "{effects:?}");
     assert_eq!(page.comparison.ready().unwrap().head, "c".repeat(40));
+}
+
+/// Setting a branch back to an older commit, or forward again, adds nothing to
+/// the timeline.
+#[test]
+fn a_branch_set_back_to_an_older_commit_is_read_again() {
+    let mut page = page_showing(&["src/lib.rs", "src/main.rs"]);
+    page.update(Action::Tab(PageTab::Commits), true);
+    page.update(
+        Action::Commits(Ok(git::Log {
+            tips: tips("a"),
+            commits: Vec::new(),
+        })),
+        true,
+    );
+    page.update(Action::Tab(PageTab::Files), true);
+
+    assert!(reads_changes(&moved_to(&mut page, "b")));
+    show(&mut page, compared("b", &["src/lib.rs"]));
+    assert_eq!(page.comparison.ready().unwrap().files.len(), 1);
+    // The commits are out of date too, and are read once they are shown.
+    let effects = page.update(Action::Tab(PageTab::Commits), true);
+    assert!(matches!(effects[..], [Effect::Commits(_)]), "{effects:?}");
+}
+
+/// The daemon's candidates change whenever any of them does, and most of that
+/// is no concern of this page's.
+#[test]
+fn another_candidates_change_leaves_the_changes_shown_and_the_comment_alone() {
+    let mut page = page_showing(&["src/lib.rs"]);
+    let shown = page.comparison.ready().unwrap().clone();
+    let effects = moved_to(&mut page, "a");
+    assert!(effects.is_empty(), "{effects:?}");
+
+    page.update(Action::Comment(0, 2), true);
+    write(&mut page, "Rename this");
+    moved_to(&mut page, "a");
+    assert!(!page.changes_wait());
+    // Nor does a commit this page had read before the daemon recorded it.
+    let commit = Event {
+        sequence: 5,
+        at_ms: 200,
+        kind: EventKind::Commit {
+            oid: "a".repeat(40),
+        },
+    };
+    let effects = reread(&mut page, vec![commit]);
+    assert!(!page.changes_wait(), "{effects:?}");
+    page.update(Action::Tips(Ok(tips("a"))), true);
+    assert!(!page.changes_wait());
+    // A branch that moved and came back while the comment was written has
+    // nothing newer either.
+    moved_to(&mut page, "b");
+    assert!(page.changes_wait());
+    moved_to(&mut page, "a");
+    assert!(!page.changes_wait());
+
+    let effects = page.update(Action::SaveDraft, true);
+    assert!(effects.is_empty(), "{effects:?}");
+    // The same changes read again are kept, with their diffs.
+    let effects = page.update(Action::Compared(Ok(compared("a", &["src/lib.rs"]))), true);
+    assert!(effects.is_empty(), "{effects:?}");
+    assert!(Arc::ptr_eq(page.comparison.ready().unwrap(), &shown));
+    assert_eq!(page.diffs.len(), 1);
+}
+
+/// Git failing to say where the branch is costs neither what is shown nor the
+/// news that it may have moved.
+#[test]
+fn tips_that_could_not_be_read_are_read_again() {
+    let mut page = page_showing(&["src/lib.rs"]);
+    let effects = reread(&mut page, Vec::new());
+    assert!(matches!(effects[..], [Effect::Tips(_)]), "{effects:?}");
+    let effects = page.update(Action::Tips(Err("Git was stopped".into())), true);
+    assert!(effects.is_empty(), "{effects:?}");
+    assert!(page.comparison.ready().is_some());
+    assert!(page.load_tab(true, false).is_empty(), "not at once");
+    page.age(crate::live_read::retry_wait(1));
+    assert!(matches!(page.load_tab(true, false)[..], [Effect::Tips(_)]));
 }
 
 #[test]
@@ -181,7 +292,7 @@ fn closing_a_comment_without_saving_shows_the_changes_that_waited() {
     for close in [Action::CancelDraft, Action::Dismiss(widget::Id::unique())] {
         let mut page = page_showing(&["src/lib.rs"]);
         page.update(Action::Comment(0, 2), true);
-        committed(&mut page, 5);
+        moved_to(&mut page, "b");
         assert!(reads_changes(&page.update(close, true)));
         assert!(page.drafts.is_empty());
     }

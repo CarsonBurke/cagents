@@ -691,6 +691,11 @@ impl Cagents {
                 },
                 move |result| page(PageAction::EarlierRead(result)),
             ),
+            PageEffect::Tips(candidate) => blocking(
+                move || git::tips(&candidate),
+                move |result| page(PageAction::Tips(result)),
+                page(PageAction::Tips(Err(GIT_FAILED.to_owned()))),
+            ),
             PageEffect::Commits(candidate) => blocking(
                 move || git::commits(&candidate),
                 move |result| page(PageAction::Commits(result)),

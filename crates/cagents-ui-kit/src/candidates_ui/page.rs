@@ -327,7 +327,9 @@ pub enum Action {
     Shown(Ticket, Result<Option<Box<Shown>>, String>),
     Earlier,
     EarlierRead(Result<TimelinePage, String>),
-    Commits(Result<Vec<git::Commit>, String>),
+    /// Where the branch and its base are now.
+    Tips(Result<git::Tips, String>),
+    Commits(Result<git::Log, String>),
     Described(HashMap<String, git::Commit>),
     Compared(Result<Arc<git::Comparison>, String>),
     /// Rendered diffs, for the render with this ticket.
@@ -411,6 +413,7 @@ impl Action {
             self,
             Self::Shown(..)
                 | Self::EarlierRead(_)
+                | Self::Tips(_)
                 | Self::Commits(_)
                 | Self::Described(_)
                 | Self::Compared(_)
@@ -452,6 +455,9 @@ pub enum Effect {
         id: CandidateId,
         before: i64,
     },
+    /// Read where the candidate's branch and base are, answering
+    /// [`Action::Tips`].
+    Tips(Box<Candidate>),
     /// Read the candidate's commits, answering [`Action::Commits`].
     Commits(Box<Candidate>),
     /// Read these commits' subjects, answering [`Action::Described`].
@@ -553,15 +559,19 @@ pub struct Page {
     /// Where the next earlier page starts, while there is one.
     earlier: Option<i64>,
     reading_earlier: bool,
-    /// The newest commit the timeline has recorded, which tells when the
-    /// commits and diff are out of date.
-    newest_commit: Option<i64>,
     markdown: HashMap<i64, Arc<[markdown::Item]>>,
     description: Arc<[markdown::Item]>,
     fences: crate::code_fence::Fences,
     subjects: HashMap<String, git::Commit>,
     tab: PageTab,
-    commits: Load<Vec<git::Commit>>,
+    /// Whether the daemon's candidates changed since the branch's tips were
+    /// last read. It need not have been this one, and its timeline doesn't
+    /// tell: a branch set back to an older commit records no event. So the
+    /// tips say whether the commits and changes shown are out of date.
+    tips_due: bool,
+    tips_reading: bool,
+    tips_retry: TabRetry,
+    commits: Load<git::Log>,
     /// Whether a read of the commits is in flight. One starts only once the
     /// last has answered, so an older answer never replaces a newer one.
     commits_reading: bool,
@@ -613,12 +623,14 @@ impl Page {
             events: BTreeMap::new(),
             earlier: None,
             reading_earlier: false,
-            newest_commit: None,
             markdown: HashMap::new(),
             description,
             fences: crate::code_fence::Fences::default(),
             subjects: HashMap::new(),
             tab: PageTab::default(),
+            tips_due: false,
+            tips_reading: false,
+            tips_retry: TabRetry::default(),
             commits: Load::Idle,
             commits_reading: false,
             commits_stale: false,
@@ -764,6 +776,7 @@ impl Page {
     #[cfg(any(test, feature = "test-support"))]
     pub fn age(&mut self, by: std::time::Duration) {
         self.read.age(by);
+        self.tips_retry.age(by);
         self.commits_retry.age(by);
         self.comparison_retry.age(by);
     }
@@ -817,15 +830,40 @@ impl Page {
                     }
                 }
             }
+            Action::Tips(result) => {
+                self.tips_reading = false;
+                match result {
+                    Ok(tips) => {
+                        self.tips_retry.reset();
+                        // A read still under way may be of either side of the
+                        // move: its answer is held against the tips then.
+                        self.tips_due |= self.commits_reading || self.comparison_reading;
+                        self.commits_stale = !self.commits_reading
+                            && self.commits.ready().is_some_and(|log| log.tips != tips);
+                        self.comparison_stale = !self.comparison_reading
+                            && self
+                                .comparison
+                                .ready()
+                                .is_some_and(|comparison| !comparison.is_at(&tips));
+                        self.load_tab(local, false)
+                    }
+                    Err(_) => {
+                        // What is shown stays, and the tips are read again.
+                        self.tips_due = true;
+                        self.tips_retry.record_failure(std::time::Instant::now());
+                        Vec::new()
+                    }
+                }
+            }
             Action::Commits(result) => {
                 self.commits_reading = false;
                 self.commits = match result {
-                    Ok(commits) => {
+                    Ok(log) => {
                         self.commits_retry.reset();
-                        for commit in &commits {
+                        for commit in &log.commits {
                             self.subjects.insert(commit.oid.clone(), commit.clone());
                         }
-                        Load::Ready(commits)
+                        Load::Ready(log)
                     }
                     Err(error) => {
                         self.commits_retry.record_failure(std::time::Instant::now());
@@ -838,10 +876,17 @@ impl Page {
                 self.subjects.extend(subjects);
                 Vec::new()
             }
+            Action::Compared(Ok(next)) if self.shows_same(&next) => {
+                // The changes stay as they are, folds, diffs and scroll.
+                self.comparison_reading = false;
+                self.comparison_stale = false;
+                self.comparison_retry.reset();
+                self.load_tab(local, false)
+            }
             Action::Compared(_) if self.holds_comparison() => {
                 self.comparison_reading = false;
                 self.comparison_stale = true;
-                Vec::new()
+                self.load_tab(local, false)
             }
             Action::Compared(result) => {
                 self.comparison_reading = false;
@@ -1280,6 +1325,13 @@ impl Page {
         self.comparison_stale && self.holds_comparison()
     }
 
+    /// Whether `next` is what the changes shown already are.
+    fn shows_same(&self, next: &git::Comparison) -> bool {
+        self.comparison
+            .ready()
+            .is_some_and(|shown| shown.head == next.head && shown.merge_base == next.merge_base)
+    }
+
     /// Keeps the files the person collapsed, and the runs they unfolded, as
     /// `next` takes the place of the changes shown: a file added or gone
     /// moves those listed after it.
@@ -1350,6 +1402,9 @@ impl Page {
     /// Takes a page read: the candidate, its newest events and the sessions.
     fn take(&mut self, shown: Shown, local: bool) -> Vec<Effect> {
         let viewed = shown.candidate.last_viewed_ms;
+        // A tab not read yet reads the tips along with what it shows.
+        self.tips_due |=
+            !(matches!(self.commits, Load::Idle) && matches!(self.comparison, Load::Idle));
         let first = self.candidate.is_none() || self.events.is_empty();
         self.set_candidate(shown.candidate);
         if self.sessions != shown.sessions {
@@ -1385,20 +1440,6 @@ impl Page {
                 EventKind::Commit { oid } => {
                     if !self.subjects.contains_key(oid) {
                         oids.push(oid.clone());
-                    }
-                    if self
-                        .newest_commit
-                        .is_none_or(|newest| event.sequence > newest)
-                    {
-                        if self.newest_commit.is_some() || !matches!(self.commits, Load::Idle) {
-                            self.commits_stale = true;
-                            self.commits_retry.reset();
-                        }
-                        if self.newest_commit.is_some() || !matches!(self.comparison, Load::Idle) {
-                            self.comparison_stale = true;
-                            self.comparison_retry.reset();
-                        }
-                        self.newest_commit = Some(event.sequence);
                     }
                 }
                 EventKind::Comment { text, .. } => {
@@ -1436,7 +1477,8 @@ impl Page {
     }
 
     /// Reads what the shown tab needs and has not read since it changed. What
-    /// changes during a read is read once that one answers.
+    /// changes during a read is read once that one answers. With nothing to
+    /// read, finds out whether the branch moved since.
     /// When `eager` is false (a scheduled page poll), failed Git tab reads
     /// wait for their exponential backoff before retrying.
     fn load_tab(&mut self, local: bool, eager: bool) -> Vec<Effect> {
@@ -1448,7 +1490,7 @@ impl Page {
         }
         let now = std::time::Instant::now();
         match self.tab {
-            PageTab::Conversation => Vec::new(),
+            PageTab::Conversation => return Vec::new(),
             PageTab::Commits => {
                 let due = match &self.commits {
                     Load::Idle => true,
@@ -1464,12 +1506,10 @@ impl Page {
                     if !matches!(self.commits, Load::Ready(_)) {
                         self.commits = Load::Loading;
                     }
-                    vec![Effect::Commits(Box::new(candidate.clone()))]
-                } else {
-                    Vec::new()
+                    return vec![Effect::Commits(Box::new(candidate.clone()))];
                 }
             }
-            PageTab::Files if self.holds_comparison() => Vec::new(),
+            PageTab::Files if self.holds_comparison() => {}
             PageTab::Files => {
                 let due = match &self.comparison {
                     Load::Idle => true,
@@ -1485,12 +1525,22 @@ impl Page {
                     if !matches!(self.comparison, Load::Ready(_)) {
                         self.comparison = Load::Loading;
                     }
-                    vec![Effect::Compare(Box::new(candidate.clone()))]
-                } else {
-                    Vec::new()
+                    return vec![Effect::Compare(Box::new(candidate.clone()))];
                 }
             }
         }
+        // A tab still being read is held against the tips once it answers.
+        let shown = self.commits.ready().is_some() || self.comparison.ready().is_some();
+        if self.tips_due
+            && shown
+            && !(self.tips_reading || self.commits_reading || self.comparison_reading)
+            && (eager || self.tips_retry.ready(now))
+        {
+            self.tips_due = false;
+            self.tips_reading = true;
+            return vec![Effect::Tips(Box::new(candidate.clone()))];
+        }
+        Vec::new()
     }
 
     /// Asks for the next files' diffs, in order, while some are unread.

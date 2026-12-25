@@ -440,7 +440,7 @@ impl Page {
 
     fn tabs<'a>(&'a self, context: Context<'a>) -> Element<'a, Action> {
         let events = self.events.len();
-        let commits = self.commits.ready().map(Vec::len);
+        let commits = self.commits.ready().map(|log| log.commits.len());
         let files = self
             .comparison
             .ready()
@@ -1170,7 +1170,7 @@ impl Page {
                     )
                     .into();
             }
-            Load::Ready(commits) => commits,
+            Load::Ready(log) => &log.commits,
         };
         if commits.is_empty() {
             return placeholder("No commits yet")

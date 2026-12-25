@@ -1737,7 +1737,16 @@ fn an_answer_for_a_page_since_left_never_lands_on_another() {
     state.update(Action::Back);
     state.open_page(second.id);
     assert_ne!(state.page_visit(), Some(left));
-    state.update(Action::Answer(left, page::Action::Commits(Ok(Vec::new()))));
+    state.update(Action::Answer(
+        left,
+        page::Action::Commits(Ok(git::Log {
+            tips: git::Tips {
+                head: "a".repeat(40),
+                merge_base: None,
+            },
+            commits: Vec::new(),
+        })),
+    ));
     state.update(Action::Answer(
         left,
         page::Action::Shown(
