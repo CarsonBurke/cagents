@@ -1270,6 +1270,18 @@ fn a_cut_off_session_goes_on_until_its_run_ends_or_a_person_takes_over() {
         registry.interrupt_unproven_agent_runs(6).unwrap();
         assert_eq!(going_on(&registry), BTreeSet::from([cut]), "{case}");
         assert_eq!(waits(&registry), [true], "{case}");
+        // One that a later version marked doesn't go on here, and can still be
+        // stopped.
+        registry
+            .db
+            .execute(
+                "INSERT INTO holds(subject, feature) VALUES (?1, 'a later one')",
+                [run.to_string()],
+            )
+            .unwrap();
+        assert!(going_on(&registry).is_empty(), "{case}");
+        assert_eq!(waits(&registry), [true], "{case}");
+        registry.db.execute("DELETE FROM holds", []).unwrap();
         if case == "taken over" {
             registry.claim_agent_interaction(agent, None).unwrap();
             assert!(going_on(&registry).is_empty());
@@ -1460,6 +1472,33 @@ fn a_run_from_before_stops_were_kept_can_be_asked_to_stop() {
         registry.ask_agent_to_stop(chat, asked).unwrap();
         assert_eq!(stop_kept(&registry, run), u8::from(asked));
     }
+}
+
+/// Before it killed a daemon that keeps neither, an update noted that the run
+/// was at work, which nobody had asked it to stop, and in which mode.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_run_a_killed_daemon_had_at_work_goes_on_in_its_permission_mode() {
+    let (mut registry, directory, spawn) = fixture();
+    let (run, _queued) = at_work(&mut registry, &spawn);
+    let chat = chat(&registry, run);
+    drop(registry);
+    let path = directory.path().join("model.sqlite3");
+    crate::host::model::schema::downgrade(&path, 65).unwrap();
+    let mut registry = Registry::at(&path).unwrap();
+    for ended in [TerminalId::new(), chat] {
+        registry
+            .continue_ended_agent(ended, Some("plan"), 5)
+            .unwrap();
+    }
+    registry.interrupt_unproven_agent_runs(6).unwrap();
+    let went_on = registry.agent_run(run).unwrap();
+    assert_eq!(went_on.state, State::Accepted);
+    assert!(registry.agent_run_resumes_after_update(run).unwrap());
+    assert_eq!(
+        registry.agent_chosen_mode(went_on.agent).unwrap(),
+        Some("plan".into())
+    );
 }
 
 /// An older daemon would send a cut off run on as one a limit stopped.

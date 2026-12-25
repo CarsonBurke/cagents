@@ -540,6 +540,7 @@ mod tests {
             "finish-update-handoff",
             "record-deferred-install",
             "restart-windows",
+            "take-over-update",
             "select-install",
             "settle-editor-install",
             "update-worker",
