@@ -4,6 +4,12 @@ use crate::worktree_content::SNAPSHOT_REFS;
 /// What a creation's journal says until Git's work is looked at.
 const GIT_FINISHED: &str = "Git finished";
 
+/// How the warning ends that the base couldn't be fetched, which stops no
+/// creation. A journal has nothing else to tell it by.
+const FROM_CACHE: &str = ", so this starts from the copy fetched earlier";
+/// The same in the journals of earlier versions.
+const FROM_CACHE_BEFORE: &str = "; created from its last fetched commit";
+
 /// These states map to the generic journal: Prepared/Running => Pending,
 /// Created => Applied, NotCreated => RolledBack, all unresolved recovery
 /// states => NeedsReconciliation. Unknown never releases the identity lease.
@@ -874,8 +880,7 @@ impl<E: ProcessExecutor> RepositoryService<E> {
                     } else {
                         format!("Couldn't fetch {name}")
                     };
-                    failure.message =
-                        format!("{reason}, so this starts from the copy fetched earlier");
+                    failure.message = format!("{reason}{FROM_CACHE}");
                     // The app shows the first in its notice and the rest on
                     // demand, and this one says what the worktree holds.
                     journal.warnings.insert(0, failure);
@@ -1697,20 +1702,29 @@ pub(super) fn lease_file_identity(file: &fs::File) -> io::Result<(u64, u64)> {
 }
 
 /// Why a creation stopped, to go after what it left. It comes from the
-/// warnings, which every settlement of the journal finds unchanged.
-fn failure_reason(journal: &WorktreeJournal) -> String {
-    let mut warnings = journal
-        .warnings
-        .iter()
-        .skip(journal.request.resolution_warnings.len())
-        .rev();
+/// warnings, which every settlement of the journal finds unchanged. Those from
+/// before Git began on the worktree are no reason.
+pub(super) fn failure_reason(journal: &WorktreeJournal) -> String {
+    let mut warnings = journal.warnings.iter().rev().filter(|warning| {
+        !journal.request.resolution_warnings.contains(warning)
+            && ![FROM_CACHE, FROM_CACHE_BEFORE]
+                .iter()
+                .any(|ending| warning.message.ends_with(ending))
+    });
     let Some(failure) = warnings.next() else {
         return String::new();
     };
-    // The one before it says the same if it also names a snapshot that stays.
+    // The one before it may say the same and also name a snapshot that stays.
+    // Another that names one tells of commits that were saved, not of this.
+    let texts = [failure.to_string(), failure.message.clone()];
     let told = warnings
         .next()
-        .filter(|warning| warning.message.contains(SNAPSHOT_REFS))
+        .filter(|warning| {
+            warning.message.contains(SNAPSHOT_REFS)
+                && texts
+                    .iter()
+                    .any(|text| warning.message.contains(text.trim_end_matches('.')))
+        })
         .map_or_else(
             || failure.reported_detail(),
             |warning| warning.message.clone(),

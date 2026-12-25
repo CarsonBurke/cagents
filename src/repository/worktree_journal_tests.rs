@@ -2487,6 +2487,121 @@ fn a_failed_checkout_says_what_it_left_and_can_be_repeated() {
     assert_eq!(fixture.git(&["rev-parse", "feature"]), kept);
 }
 
+/// It starts from the copy fetched earlier then, which stops nothing.
+#[test]
+fn a_failed_fetch_is_not_told_as_why_a_creation_stopped() {
+    // Asking the remote for the branch's name may have failed as well.
+    for unreachable_before in [false, true] {
+        let mut fixture = Fixture::new();
+        let remote = Fixture::new();
+        fixture.add_remote("origin", &remote);
+        fixture.git(&["fetch", "origin"]);
+        fixture.git(&[
+            "symbolic-ref",
+            "refs/remotes/origin/HEAD",
+            "refs/remotes/origin/main",
+        ]);
+        let info = fixture.request.repository.join(".git/info");
+        fs::create_dir_all(&info).unwrap();
+        fs::write(info.join("attributes"), "tracked.txt filter=need\n").unwrap();
+        fixture.git(&["config", "filter.need.required", "true"]);
+        fixture.git(&[
+            "config",
+            "filter.need.smudge",
+            "cagents-fixture-missing-tool",
+        ]);
+        let go_offline = |fixture: &Fixture| {
+            fixture.git(&[
+                "remote",
+                "set-url",
+                "origin",
+                "/nonexistent/cagents-offline-remote.git",
+            ]);
+        };
+        if unreachable_before {
+            go_offline(&fixture);
+        }
+        fixture.resolve(fixture.input("offline/new"));
+        go_offline(&fixture);
+        assert_eq!(
+            fixture.request.resolution_warnings.len(),
+            usize::from(unreachable_before)
+        );
+
+        let report = fixture.run(&CancellationToken::new());
+        assert_eq!(
+            report.state,
+            WorktreeOperationState::NotCreated,
+            "{report:?}"
+        );
+        assert!(
+            report.detail.contains("cagents-fixture-missing-tool"),
+            "{report:?}"
+        );
+        assert!(!report.detail.contains("fetch"), "{report:?}");
+
+        // As a crash leaves it, before Git gave a reason.
+        let mut journal = fixture.journal(fixture.request.operation_id);
+        journal.warnings.pop();
+        assert_eq!(
+            journal.warnings.len(),
+            1 + usize::from(unreachable_before),
+            "{journal:?}"
+        );
+        let unexplained = "The branch offline/new was left without a worktree. \
+             Create the worktree again to use that branch.";
+        fixture
+            .service
+            .reconcile_quiescent_worktree_journal(&mut journal);
+        assert_eq!(journal.detail, unexplained);
+
+        // As an earlier version wrote it, after what resolving had found.
+        let mut fetch = journal.warnings.remove(0);
+        fetch.message =
+            "Could not refresh refs/remotes/origin/main; created from its last fetched commit"
+                .into();
+        journal.warnings.push(fetch);
+        fixture
+            .service
+            .reconcile_quiescent_worktree_journal(&mut journal);
+        assert_eq!(journal.detail, unexplained);
+    }
+}
+
+#[test]
+fn a_named_snapshot_is_told_as_the_reason_only_with_the_failure_itself() {
+    use super::worktree_journal::failure_reason;
+    let fixture = Fixture::new();
+    let (mut journal, _) = fixture.prepare();
+    let warning = |message: &str| {
+        process_failure(
+            &CommandSpec::new("git"),
+            ProcessFailureKind::Io,
+            message,
+            true,
+        )
+    };
+    let mut exited = warning("git exited with status 128");
+    exited.kind = ProcessFailureKind::Exit;
+    exited.stderr = b"fatal: it broke.\n".to_vec();
+    let saved = warning("Commits it had moved away from are saved in refs/cagents/snapshots/1-a");
+    for (failure, text) in [
+        (exited, "git: fatal: it broke"),
+        (warning("its folder changed."), "its folder changed"),
+    ] {
+        let both = format!(
+            "{text}. Commits it had moved away from are also saved in refs/cagents/snapshots/1-a"
+        );
+        journal.warnings = vec![warning(&both), failure.clone()];
+        assert_eq!(failure_reason(&journal), format!(" ({both})"));
+        journal.warnings = vec![saved.clone(), failure.clone()];
+        assert_eq!(
+            failure_reason(&journal),
+            format!(" ({})", failure.reported_detail())
+        );
+    }
+}
+
 /// What a creation left is only its own while nobody has used it.
 #[test]
 fn a_kept_branch_with_new_work_or_a_worktree_elsewhere_stays_unknown() {
