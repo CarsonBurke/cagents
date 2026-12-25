@@ -1,7 +1,7 @@
 //! What Git's record of a worktree still holds once its folder is gone.
 
 use super::*;
-use crate::pull_request_signals::shell_quote;
+use crate::process::shell_quote;
 use crate::worktree_content::{OPERATIONS, Operation};
 
 /// Work that Git keeps in a worktree's administrative directory rather than
