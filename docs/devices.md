@@ -61,6 +61,15 @@ refused until they agree. It stays in the list, your other devices work as
 before, and cagents changes neither ID. Give the device the same ID in both
 files, or remove its name from both and connect to it again as a new device.
 
+A mistake in one device's entry costs only that device: a missing or unusable
+`host`, `executable` or `device_id`, or an ID in `device-bindings.json` that
+isn't one or is there twice. The device stays in the list and is refused with
+what is wrong and which file to correct, and `cagents device list` shows the
+same. Saving other devices keeps what you typed. When the mistake can't be put
+down to one device, none can be used until it is corrected: a file that can't be
+read, a name in either file that can't be used, a device without a name, or two
+devices with the same name in `devices.json`. The message says where it is.
+
 A profile can also have a `carrier`, whose `kind` says what the connection runs
 over. Without one, or with `{"kind": "ssh"}`, it is SSH to `host`. SSH is the only
 kind this version connects with: a profile a newer version saved for another kind

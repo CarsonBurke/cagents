@@ -122,13 +122,13 @@ impl Binding {
             .document
             .devices
             .into_iter()
-            .find(|saved| saved.connects_with(profile))
+            .find(|saved| saved.answers_for(profile))
             .ok_or_else(|| {
                 io::Error::other(
                     "the profile changed while connecting. Reopen the device from its current profile.",
                 )
             })?;
-        saved.refuse_conflict()?;
+        saved.refuse_problem()?;
         if let Some(expected) = saved.device_id {
             let mirrored = config.bindings.bindings.get(&profile.name).copied() == Some(expected);
             let actual = *self.id.get_or_init(|| expected);
@@ -163,11 +163,11 @@ impl Binding {
                 .document
                 .devices
                 .iter_mut()
-                .find(|saved| saved.connects_with(profile))
+                .find(|saved| saved.answers_for(profile))
             else {
                 return Ok(());
             };
-            saved.refuse_conflict()?;
+            saved.refuse_problem()?;
             // Preserve the trusted binding even if a pre-identity build
             // stripped `device_id` from `devices.json` before this handshake.
             if saved.device_id.is_none() {
@@ -208,11 +208,11 @@ impl Binding {
             .document
             .devices
             .iter_mut()
-            .find(|saved| saved.connects_with(profile))
+            .find(|saved| saved.answers_for(profile))
             .ok_or_else(|| configuration_error(io::Error::other(
                 "the profile changed while connecting. Reopen the device from its current profile.",
             )))?;
-        saved.refuse_conflict().map_err(configuration_error)?;
+        saved.refuse_problem().map_err(configuration_error)?;
         if let Some(expected) = saved.device_id {
             let mirrored = config.bindings.bindings.get(&profile.name).copied() == Some(expected);
             if mirrored {
