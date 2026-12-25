@@ -756,7 +756,7 @@ fn a_failed_launch_missing_from_a_long_list_is_not_said_to_have_started_none() {
         Arc::make_mut(&mut runtime.snapshot).subagents = (0..listed)
             .map(|index| {
                 super::super::tests::subagent(
-                    &format!("other-{index}"),
+                    format!("other-{index}"),
                     ToolStatus::Succeeded,
                     Vec::new(),
                 )
