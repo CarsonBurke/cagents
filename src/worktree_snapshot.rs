@@ -3,7 +3,7 @@
 use crate::{
     process::{
         CancellationToken, CommandSpec, DEFAULT_STDERR_LIMIT, ProcessExecutor, ProcessFailure,
-        ProcessFailureKind, SystemProcessExecutor,
+        ProcessFailureKind, ProcessOutput, SystemProcessExecutor,
     },
     repository::{MAX_FILE_INVENTORY_OUTPUT_BYTES, WorktreeRecord, git_read},
     worktree_content::{Blocker, SNAPSHOT_REFS, Snapshot},
@@ -117,9 +117,16 @@ pub fn checked(
     command: &CommandSpec,
     cancellation: &CancellationToken,
 ) -> Result<Vec<u8>, ContentError> {
+    succeeded(command, cancellation).map(|output| output.stdout)
+}
+
+fn succeeded(
+    command: &CommandSpec,
+    cancellation: &CancellationToken,
+) -> Result<ProcessOutput, ContentError> {
     let output = SystemProcessExecutor.execute(command, cancellation)?;
     if output.success {
-        return Ok(output.stdout);
+        return Ok(output);
     }
     let stderr = String::from_utf8_lossy(&output.stderr);
     let detail = stderr.lines().find(|line| !line.is_empty()).unwrap_or("");

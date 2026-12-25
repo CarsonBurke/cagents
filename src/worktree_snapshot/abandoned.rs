@@ -1,7 +1,7 @@
 //! The commits a worktree moved away from, by a reset, a rebase or leaving a
 //! detached HEAD. Its own log of HEAD, which goes with it, may be all that
 //! still knows them.
-use super::{ContentError, SNAPSHOT_REFS, Snapshot, checked, git_command};
+use super::{ContentError, SNAPSHOT_REFS, Snapshot, checked, git_command, succeeded};
 use crate::process::CancellationToken;
 use std::{
     collections::HashSet,
@@ -64,11 +64,8 @@ fn find(
     stays: bool,
     cancellation: &CancellationToken,
 ) -> Result<Vec<String>, String> {
-    let mut revisions = Vec::new();
-    for commit in logged(&admin.join("logs/HEAD"))? {
-        revisions.extend_from_slice(&commit);
-        revisions.push(b'\n');
-    }
+    let mut commits = logged(&admin.join("logs/HEAD"))?;
+    let mut kept = HashSet::new();
     let head = std::fs::read(admin.join("HEAD")).map_err(|error| format!("HEAD: {error}"))?;
     if let Some(branch) = head.trim_ascii_end().strip_prefix(b"ref: ") {
         // What a reftable repository has there, whose logs are in its tables.
@@ -76,15 +73,26 @@ fn find(
             return Err("the logs of a reftable repository can't be read".into());
         }
         let log = logged(&common.join("logs").join(OsStr::from_bytes(branch)));
-        // Without its log, a branch that stays keeps none of them.
-        let commits = if stays { log.unwrap_or_default() } else { log? };
-        for commit in commits {
-            if stays {
-                revisions.push(b'^');
-            }
-            revisions.extend_from_slice(&commit);
-            revisions.push(b'\n');
+        if stays {
+            // Without its log, it keeps none of them.
+            kept = log.unwrap_or_default();
+        } else {
+            commits.extend(log?);
         }
+    }
+    let mut revisions = Vec::new();
+    for commit in &commits {
+        revisions.extend_from_slice(commit);
+        revisions.push(b'\n');
+    }
+    let mut named = revisions.clone();
+    if admin.join("ORIG_HEAD").exists() {
+        named.extend_from_slice(b"ORIG_HEAD\n");
+    }
+    for commit in &kept {
+        revisions.push(b'^');
+        revisions.extend_from_slice(commit);
+        revisions.push(b'\n');
     }
     let default = crate::repository::RepositoryService::system("git")
         .default_branch_ref(repository, cancellation)
@@ -113,16 +121,32 @@ fn find(
             ])
             .arg(format!("--glob={SNAPSHOT_REFS}"))
             .args(default.clone())
-            .stdin(revisions.clone());
-        checked(&command, cancellation)
-            .map(|listed| last_of(&String::from_utf8_lossy(&listed)))
-            .map_err(|error| error.to_string())
+            .stdin(revisions.clone())
+            .env("LC_ALL", "C");
+        let output = succeeded(&command, cancellation).map_err(|error| error.to_string())?;
+        // Git goes on without objects it can't reach, and only complains.
+        let complaints = String::from_utf8_lossy(&output.stderr);
+        if let Some(complaint) = complaints.lines().find(|line| line.starts_with("error: ")) {
+            return Err(complaint.to_owned());
+        }
+        Ok(last_of(&String::from_utf8_lossy(&output.stdout)))
     };
     let commits = match last(true) {
         Ok(none) if none.is_empty() => none,
         // The commit graph also lists commits that Git no longer has.
         _ => last(false)?,
     };
+    let looked_up = git_command(admin)
+        .args([directory.as_os_str(), OsStr::new("cat-file")])
+        .arg("--batch-check")
+        .stdin(named);
+    let found = checked(&looked_up, cancellation).map_err(|error| error.to_string())?;
+    if found
+        .split(|byte| *byte == b'\n')
+        .any(|line| line.ends_with(b" missing"))
+    {
+        ensure_packs_open(repository, common, cancellation)?;
+    }
     if commits.len() > LIMIT {
         return Err(format!(
             "there are {}, more than the {LIMIT} a snapshot keeps",
@@ -130,6 +154,46 @@ fn find(
         ));
     }
     Ok(commits)
+}
+
+/// Git says nothing about a pack it can't open, and takes what is in there for
+/// gone.
+fn ensure_packs_open(
+    repository: &Path,
+    common: &Path,
+    cancellation: &CancellationToken,
+) -> Result<(), String> {
+    let counted = checked(
+        &git_command(repository).args(["count-objects", "-v"]),
+        cancellation,
+    )
+    .map_err(|error| error.to_string())?;
+    let borrowed = counted
+        .split(|byte| *byte == b'\n')
+        .filter_map(|line| line.strip_prefix(b"alternate: "))
+        .map(|path| Path::new(OsStr::from_bytes(path)).to_owned());
+    for objects in std::iter::once(common.join("objects")).chain(borrowed) {
+        let failed = |path: &Path, error| format!("{}: {error}", path.display());
+        // Git quotes an unusual path, which then isn't found here.
+        std::fs::metadata(&objects).map_err(|error: std::io::Error| failed(&objects, error))?;
+        let packs = objects.join("pack");
+        let entries = match std::fs::read_dir(&packs) {
+            Err(error) if error.kind() == ErrorKind::NotFound => continue,
+            entries => entries.map_err(|error| failed(&packs, error))?,
+        };
+        for entry in entries {
+            let path = entry.map_err(|error| failed(&packs, error))?.path();
+            if path
+                .extension()
+                .is_some_and(|kind| kind == "idx" || kind == "pack")
+            {
+                for half in ["idx", "pack"].map(|kind| path.with_extension(kind)) {
+                    std::fs::File::open(&half).map_err(|error| failed(&half, error))?;
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Those of the commits `listed` with their parents that are nobody's parent.

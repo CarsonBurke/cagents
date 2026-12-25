@@ -1096,6 +1096,52 @@ fn what_git_no_longer_has_is_not_kept() {
     assert!(error.contains("can't be kept"), "{error}");
 }
 
+/// Git takes a commit it can't read for one it no longer has.
+#[test]
+fn a_commit_that_cannot_be_read_is_not_taken_for_gone() {
+    let fixture = Fixture::new();
+    let left = fixture.empty_commit("left behind");
+    git(&fixture.worktree, &["reset", "-q", "--hard", "main"]);
+    let objects = fixture.repository.join(".git/objects");
+    git(&fixture.repository, &["repack", "-adkq"]);
+    git(&fixture.repository, &["prune-packed"]);
+    assert_eq!(fixture.abandoned(false), Ok(vec![left.clone()]));
+
+    // Copies of what everything else needs stay readable.
+    let packs = || std::fs::read_dir(objects.join("pack")).unwrap().flatten();
+    let pack = packs()
+        .map(|entry| entry.path())
+        .find(|path| path.extension().is_some_and(|kind| kind == "pack"))
+        .unwrap();
+    let aside = fixture.repository.join("aside.pack");
+    std::fs::rename(&pack, &aside).unwrap();
+    let unpack = command(&fixture.repository)
+        .args(["unpack-objects", "-q"])
+        .stdin(std::fs::File::open(&aside).unwrap())
+        .status()
+        .unwrap();
+    assert!(unpack.success());
+    std::fs::remove_file(objects.join(&left[..2]).join(&left[2..])).unwrap();
+    let error = fixture.abandoned(false).unwrap_err();
+    assert!(error.contains(".pack: "), "{error}");
+
+    // Without its index either, there is nothing left of it to read.
+    for entry in packs() {
+        std::fs::remove_file(entry.path()).unwrap();
+    }
+    assert_eq!(fixture.abandoned(false), Ok(Vec::new()));
+
+    let gone = fixture.repository.join("gone");
+    std::fs::create_dir_all(objects.join("info")).unwrap();
+    std::fs::write(
+        objects.join("info/alternates"),
+        format!("{}\n", gone.display()),
+    )
+    .unwrap();
+    let error = fixture.abandoned(false).unwrap_err();
+    assert!(error.contains("can't be kept"), "{error}");
+}
+
 #[test]
 fn a_cancelled_search_is_no_unreadable_log() {
     let fixture = Fixture::new();
