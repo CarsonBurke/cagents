@@ -589,28 +589,29 @@ impl Outgoing {
     }
 
     /// Whether `snapshot` shows a message that arrived since this one went,
-    /// in the transcript or among those held for later.
+    /// in the transcript or among those held for later. Codex and Oh My Pi
+    /// don't list one steered into their turn, so another queued behind it
+    /// says nothing of it: only a steered one does, or this very message, put
+    /// off to a turn of its own.
     fn reached(&self, snapshot: &Snapshot, items: bool) -> bool {
         (items && self.newer_user_message_in(snapshot))
-            || snapshot
-                .queued_messages
-                .iter()
-                .any(|message| !self.held.contains(&message.id) && self.can_be_held_as(message))
+            || snapshot.queued_messages.iter().any(|message| {
+                !self.held.contains(&message.id)
+                    && (self.mode != PromptMode::Steer
+                        || message.delivery != chat::QueueDelivery::NextTurn
+                        || self.is_held_as(message, snapshot))
+            })
     }
 
-    /// Whether `message`, held since this one went, can be this one. Codex and
-    /// Oh My Pi don't list a message steered into their turn, so another one
-    /// queued behind it says nothing of it: only a steered one does, or one
-    /// that was put off to a turn of its own and reads the same.
-    fn can_be_held_as(&self, message: &chat::QueuedMessage) -> bool {
+    /// Whether `message`, held for later, reads as this one does: as it was
+    /// written, or with its skills spelled as they were sent.
+    fn is_held_as(&self, message: &chat::QueuedMessage, snapshot: &Snapshot) -> bool {
         let text = self.prompt.text().trim();
-        self.mode != PromptMode::Steer
-            || message.delivery != chat::QueueDelivery::NextTurn
-            || text.is_empty()
-            || match message.cut_text() {
-                Some(beginning) => text.starts_with(beginning.trim()),
-                None => message.text.trim() == text,
-            }
+        let reads = |text: &str| match message.cut_text() {
+            Some(beginning) => text.starts_with(beginning.trim()),
+            None => message.text.trim() == text,
+        };
+        reads(text) || reads(&completion::invocations(text, &snapshot.skills))
     }
 
     /// Whether `snapshot` shows the provider gone, or its turn failed, before
@@ -695,7 +696,7 @@ impl Outgoing {
         let held = snapshot
             .queued_messages
             .iter()
-            .any(|message| !self.held.contains(&message.id) && message.text.trim() == text);
+            .any(|message| !self.held.contains(&message.id) && self.is_held_as(message, snapshot));
         let told = !self.in_transcript()
             || snapshot.turn_generation > self.turns
             || (self.from_end
@@ -729,10 +730,9 @@ impl Outgoing {
                 && self.newer_user_message_in(snapshot)
                 && newest_user_message(snapshot).is_some_and(|(_, shown)| shown.trim() == text)
         } else {
-            snapshot
-                .queued_messages
-                .iter()
-                .any(|message| !self.held.contains(&message.id) && message.text.trim() == text)
+            snapshot.queued_messages.iter().any(|message| {
+                !self.held.contains(&message.id) && self.is_held_as(message, snapshot)
+            })
         }
     }
 }
@@ -3491,7 +3491,12 @@ mod tests {
     /// agent read it: some providers list only what is queued.
     #[test]
     fn a_message_queued_behind_a_steered_one_does_not_stand_for_it() {
-        let before = third_turn(&["Fix the tests"]);
+        let mut before = third_turn(&["Fix the tests"]);
+        before.skills = vec![chat::Skill {
+            name: "commits".into(),
+            description: String::new(),
+            invocation: "$commits".into(),
+        }];
         let long = "Leave the docs alone. ".repeat(1_000);
         let listed = |text: &str, delivery| chat::QueuedMessage {
             delivery,
@@ -3500,9 +3505,16 @@ mod tests {
         let next_turn = chat::QueueDelivery::NextTurn;
         for (text, message, its_own) in [
             ("Look here", listed("Then commit", next_turn), false),
+            // One that holds only files.
+            ("", listed("Then commit", next_turn), false),
             // Put off to a turn of its own, whole or by its beginning.
             ("Look here", listed("Look here", next_turn), true),
             (long.as_str(), listed(&long, next_turn), true),
+            (
+                "/commits, then push",
+                listed("$commits, then push", next_turn),
+                true,
+            ),
             // Listed as steered, however the provider words it.
             (
                 "Look here",
