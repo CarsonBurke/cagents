@@ -45,6 +45,9 @@ struct Turn {
     held: Vec<Refusal>,
     /// Its ID, once it was stopped.
     stopped: Option<String>,
+    /// The items that recorded one of its messages without naming it. Codex
+    /// repeats an item as it starts and completes, and as the turn ends.
+    unnamed: Vec<String>,
 }
 
 /// What is known of a turn's first message.
@@ -226,6 +229,11 @@ impl Submissions {
         for turn in self.turns() {
             turn.taken.retain(|sent| sent.client != client);
         }
+        // One from the queue is the first its turn records, so another
+        // recorded in its place shows it left the queue some other way.
+        if self.turn.taken.first().is_some_and(Submission::from_queue) {
+            self.turn.taken.remove(0);
+        }
         self.departed.retain(|sent| sent.client != client);
         self.unanswered
             .retain(|left| left.submission.client != client);
@@ -239,10 +247,12 @@ impl Submissions {
 
     /// A message Codex recorded without its name, as an older one does. The
     /// words tell which it was.
-    fn recorded_unnamed(&mut self, content: &Value) {
-        let recorded = words(content.as_array().map_or(&[], Vec::as_slice));
-        let taken = &mut self.turn.taken;
+    fn recorded_unnamed(&mut self, item: &Value) {
+        let id = item["id"].as_str().unwrap_or_default();
+        let recorded = words(item["content"].as_array().map_or(&[], Vec::as_slice));
+        let Turn { taken, unnamed, .. } = &mut self.turn;
         if !recorded.is_empty()
+            && !unnamed.iter().any(|known| known == id)
             && let Some(index) = taken.iter().position(|sent| {
                 sent.input
                     .as_deref()
@@ -250,6 +260,7 @@ impl Submissions {
             })
         {
             taken.remove(index);
+            unnamed.push(id.to_owned());
         }
     }
 
@@ -382,6 +393,11 @@ impl Submission {
     fn from_courier(&self) -> bool {
         self.input.is_none()
     }
+
+    /// Nothing here sent it for a turn.
+    fn from_queue(&self) -> bool {
+        self.request.is_none() && self.turn.is_none()
+    }
 }
 
 /// What a message says, its images aside.
@@ -482,7 +498,7 @@ impl Codex {
             return;
         }
         let Some(client) = item["clientId"].as_str() else {
-            self.submissions.recorded_unnamed(&item["content"]);
+            self.submissions.recorded_unnamed(item);
             return;
         };
         let courier = self.submissions.courier_unread();
@@ -910,19 +926,43 @@ mod tests {
 
     #[test]
     fn a_message_codex_recorded_without_its_name_does_not_come_back() {
-        let mut codex = working(false);
-        let steer = send(&mut codex, "and the docs", PromptMode::Steer);
-        answer(&mut codex, &steer);
-        for text in ["first", "and the docs"] {
-            codex
-                .receive(json!({"method":"item/completed","params":{
-                    "threadId":"thread-exact","turnId":"turn-1",
-                    "item":{"type":"userMessage","id":text,"clientId":null,
-                        "content":[{"type":"text","text":text}]},
-                }}))
-                .unwrap();
+        let mut codex = adapter();
+        for mode in [PromptMode::Send, PromptMode::Steer, PromptMode::Steer] {
+            let frame = send(&mut codex, "go on", mode);
+            if mode == PromptMode::Send {
+                turn(&mut codex, "turn/started");
+            }
+            answer(&mut codex, &frame);
         }
-        assert!(ended(&mut codex, "interrupted", json!([])).is_empty());
+        // Codex reports each item twice, and stops before the third message.
+        for id in ["u1", "u2"] {
+            for method in ["item/started", "item/completed"] {
+                codex
+                    .receive(json!({"method":method,"params":{
+                        "threadId":"thread-exact","turnId":"turn-1",
+                        "item":{"type":"userMessage","id":id,"clientId":null,
+                            "content":[{"type":"text","text":"go on"}]},
+                    }}))
+                    .unwrap();
+            }
+        }
+        assert_eq!(
+            ended(&mut codex, "interrupted", json!([])),
+            ["go on", MESSAGE_UNCONFIRMED]
+        );
+    }
+
+    /// Another client took the first message off the queue, and the turn is
+    /// of the second.
+    #[test]
+    fn a_message_removed_from_the_queue_elsewhere_does_not_come_back() {
+        let mut codex = adapter();
+        list(&mut codex, json!([queued("one"), queued("two")]));
+        list(&mut codex, json!([queued("two")]));
+        turn(&mut codex, "turn/started");
+        let item = json!({"type":"userMessage","id":"u1","clientId":"client-two",
+            "content":[{"type":"text","text":"two"}]});
+        assert_eq!(ended(&mut codex, "interrupted", json!([item])), ["two"]);
     }
 
     /// Codex's answer says what became of it, and gives the text back if it

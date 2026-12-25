@@ -942,6 +942,18 @@ impl Codex {
                             // It announces no newer work to protect from replay.
                             || (!self.activity.is_busy()
                                 && !early_completion.as_ref().is_some_and(|entry| entry.superseded)));
+                    // Not replayed below, it still says what became of what
+                    // the person sent.
+                    if !owns_lifecycle
+                        && let Some(early) = &early_completion
+                        && early.terminal_observed
+                    {
+                        let stopped = early
+                            .completed
+                            .as_ref()
+                            .is_some_and(|completed| completed.turn["status"] == "interrupted");
+                        self.messages_turn_ended(id, stopped, false, &mut step)?;
+                    }
                     let early_completion = early_completion.filter(|_| owns_lifecycle);
                     // A completion can beat its ACK too. Confirming that
                     // exact last turn fills its model without reviving work.
