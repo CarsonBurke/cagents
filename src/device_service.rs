@@ -1787,24 +1787,6 @@ fn git_read_command(root: &std::path::Path) -> crate::process::CommandSpec {
 }
 
 #[cfg(feature = "host")]
-fn remove_worktree_command(
-    root: &std::path::Path,
-    destination: &std::path::Path,
-) -> crate::process::CommandSpec {
-    // Git checks again before removing the checkout. Count files created
-    // after our own check even when the repository hides untracked files.
-    git_command(root)
-        .args([
-            "-c",
-            "status.showUntrackedFiles=all",
-            "worktree",
-            "remove",
-            "--",
-        ])
-        .arg(destination)
-}
-
-#[cfg(feature = "host")]
 fn managed_worktree_path(root: &std::path::Path, name: &str) -> Result<PathBuf, String> {
     worktree_name(name)?;
     Ok(root
@@ -1853,22 +1835,7 @@ fn check_removable_worktree(
     // Git refuses a dirty worktree itself, but not one whose detached HEAD is
     // the only thing holding its commits.
     service.refuse_losing_detached_commits(root, record, &cancellation)?;
-    // Git refuses a worktree with a checked-out submodule, one whose
-    // directory holds a `.git`; a submodule never checked out there is
-    // removed like any directory. Only a gitlink can hold one: every other
-    // index entry is a file.
-    let index = service
-        .index_paths(destination, &cancellation)
-        .map_err(|error| error.to_string())?;
-    if index.gitlinks
-        && index.paths.iter().any(|path| {
-            // A tracked symlink is a file entry, even when it points at
-            // a directory holding a `.git`.
-            let entry = destination.join(path.as_os_str());
-            std::fs::symlink_metadata(&entry).is_ok_and(|metadata| metadata.is_dir())
-                && entry.join(".git").exists()
-        })
-    {
+    if crate::worktree_cleanup::has_checked_out_submodule(&service, destination)? {
         return Err(
             "it has checked-out submodules, which Git removes only with --force. Use \
              git worktree remove --force in a terminal on the device."
@@ -1959,6 +1926,8 @@ impl PreparedWorktreeRemoval {
         path: &std::path::Path,
         expected: Option<&worktree_removal::CheckoutIdentity>,
     ) -> Result<Self, String> {
+        // An earlier try may have been cut short.
+        crate::worktree_cleanup::recover_now(&root);
         // Its own refusal, carrying no OS error, names a symbolic link.
         crate::secure_file::reject_symlink_components(path).map_err(|error| {
             if error.raw_os_error().is_none() {
@@ -2121,15 +2090,6 @@ impl PreparedWorktreeRemoval {
         let (mut head, removable) = prepared?;
         let time_left = || deadline.saturating_duration_since(std::time::Instant::now());
         let too_late = "The worktree removal took too long to start. Retry to remove it.";
-        let run = |command: crate::process::CommandSpec| {
-            // Deleting a large worktree's files can take most of the request.
-            let command = command.timeout(time_left());
-            service
-                .executor()
-                .execute(&command, &cancellation)
-                .and_then(|output| output.require_success(&command.program))
-                .map_err(|error| error.reported_detail())
-        };
         self.ensure_current()?;
         head.check()?;
         if removable.record.detached
@@ -2153,7 +2113,7 @@ impl PreparedWorktreeRemoval {
             &removable.record,
             &removable.abandoned,
         )?;
-        let output = (|| -> Result<_, String> {
+        (|| -> Result<_, String> {
             check_occupancy()?;
             self.ensure_current()?;
             head.check()?;
@@ -2161,23 +2121,28 @@ impl PreparedWorktreeRemoval {
                 .list_worktrees(&self.root, &cancellation)
                 .map_err(|error| error.to_string())?;
             crate::repository::refuse_nested_worktrees(path, &records)?;
-            let command = remove_worktree_command(&self.root, path);
-            // Git will remove by path. Recheck after reading its registrations,
-            // which can still point to the same admin dir after a checkout swap.
+            // Its files go after this has answered, so what can't be deleted
+            // is said now. Nothing that ran in there writes any more.
+            crate::worktree_cleanup::survey(path)?;
+            // Recheck after reading Git's registrations, which can still point
+            // to the same admin dir after a checkout swap.
             self.ensure_directories_current()?;
             if time_left() < DEVICE_GIT_TIMEOUT {
                 return Err(too_late.into());
             }
-            run(command)
+            crate::worktree_cleanup::remove_clean_checkout(
+                service,
+                &self.root,
+                self.common.path(),
+                &self.checkout,
+                &self.admin,
+                head.file(),
+                deadline,
+            )
         })()
         .map_err(|error| kept.after_failure(error))?;
         head.retired_with_directory();
-        if let Some(saved) = kept.after_removal(path) {
-            return Ok(Reply::Text(saved));
-        }
-        String::from_utf8(output.stdout)
-            .map(Reply::Text)
-            .map_err(|_| "Git output is not UTF-8".into())
+        Ok(Reply::Text(kept.after_removal(path).unwrap_or_default()))
     }
 }
 

@@ -25,7 +25,7 @@ use std::{
         },
     },
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{Arc, Mutex},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -35,7 +35,7 @@ use sha2::{Digest, Sha256};
 use crate::{
     fs_safety::{self, Root},
     git_lock::GitFileLock,
-    process::CancellationToken,
+    process::{CancellationToken, CommandSpec},
 };
 
 /// Below a repository's common directory.
@@ -143,12 +143,31 @@ impl Lock {
         if path.extension() != Some(OsStr::new("lock")) {
             return Ok(());
         }
-        let removed = fs::symlink_metadata(path).and_then(|metadata| {
-            let ours = metadata.is_file()
+        let ours = |metadata: &fs::Metadata| {
+            metadata.is_file()
                 && metadata.ino() == self.inode
-                && (metadata.ctime(), metadata.ctime_nsec()) == self.changed;
-            if ours { fs::remove_file(path) } else { Ok(()) }
-        });
+                && (metadata.ctime(), metadata.ctime_nsec()) == self.changed
+        };
+        let removed = (|| -> io::Result<()> {
+            if !ours(&fs::symlink_metadata(path)?) {
+                return Ok(());
+            }
+            // Over a network, only a file that can be written can be locked.
+            let file = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                .open(path)?;
+            // Held until the name is gone. Whoever else clears abandoned locks
+            // takes it too, so this never removes one that Git makes next.
+            if !try_lock(&file)? {
+                return Err(io::Error::other("something holds it"));
+            }
+            if ours(&file.metadata()?) && ours(&fs::symlink_metadata(path)?) {
+                fs::remove_file(path)?;
+            }
+            Ok(())
+        })();
         match removed {
             Err(error) if !is_absent(&error) => {
                 tracing::warn!(path = %path.display(), %error, "the lock of an interrupted worktree removal was kept");
@@ -164,8 +183,9 @@ impl Lock {
 pub(super) struct Removal {
     id: uuid::Uuid,
     record: Record,
-    /// Open and locked for as long as the removal runs.
-    file: File,
+    /// Open and locked for as long as the removal runs, and any Git command
+    /// that has its [`Hold`].
+    file: Arc<File>,
     /// Where the record without its decision ends.
     undecided: u64,
     /// Whether the record ends in [`UNCHECKED`].
@@ -177,6 +197,25 @@ pub(super) struct Removal {
     parent: Root,
     name: OsString,
     keep: bool,
+}
+
+/// Keeps a removal, or the making of a worktree, from being taken for one that
+/// was cut short.
+#[derive(Clone)]
+pub struct Hold(Arc<File>);
+
+impl Hold {
+    /// Has `command` hold it for as long as it runs. If this process is killed,
+    /// Git still finishes, and whoever cleans up has to wait for that.
+    ///
+    /// # Errors
+    ///
+    /// Returns why the command can't be given it.
+    pub fn shared_with(&self, command: CommandSpec) -> Result<CommandSpec, String> {
+        command
+            .inherit_file(Arc::clone(&self.0))
+            .map_err(|error| error.to_string())
+    }
 }
 
 fn records(common: &Path) -> PathBuf {
@@ -357,7 +396,7 @@ impl Removal {
         let removal = Self {
             id,
             record,
-            file,
+            file: Arc::new(file),
             undecided,
             unchecked: decision == UNCHECKED,
             decided: false,
@@ -393,6 +432,11 @@ impl Removal {
         file.write_all(line)?;
         synced(file.sync_all())?;
         Ok(file)
+    }
+
+    /// What a Git command needs to work on the worktree.
+    pub(super) fn to_share(&self) -> Hold {
+        Hold(Arc::clone(&self.file))
     }
 
     /// Where the folder is while it is set aside.
@@ -1011,6 +1055,7 @@ fn is_empty_worktree(path: &Path) -> io::Result<bool> {
 /// files or not at all, whatever happens meanwhile. `make` has Git make it
 /// without files and locked for the reason it is given, and `fill` writes them
 /// in the folder it is given. That one takes its place once they are all there.
+/// Both give what they are handed to every Git command that writes.
 ///
 /// # Errors
 ///
@@ -1018,8 +1063,8 @@ fn is_empty_worktree(path: &Path) -> io::Result<bool> {
 pub fn make_whole(
     project: &Path,
     path: &Path,
-    make: impl FnOnce(&str) -> Result<(), String>,
-    fill: impl FnOnce(&Path) -> Result<(), String>,
+    make: impl FnOnce(&str, &Hold) -> Result<(), String>,
+    fill: impl FnOnce(&Path, &Hold) -> Result<(), String>,
 ) -> Result<(), String> {
     let text = |error: io::Error| error.to_string();
     let common = crate::project_location::common_directory(project)
@@ -1042,7 +1087,8 @@ pub fn make_whole(
     // would leave some behind.
     removal.adopt().map_err(text)?;
     removal.keep = true;
-    let taken = make(removal.reason().trim_end())
+    let hold = removal.to_share();
+    let taken = make(removal.reason().trim_end(), &hold)
         .and_then(|()| removal.adopt().map_err(text))
         .and_then(|()| removal.take_unused(path).map_err(text))
         .and_then(|()| {
@@ -1057,7 +1103,7 @@ pub fn make_whole(
     if let Err(error) = taken {
         return Err(removal.give_up(path, error));
     }
-    let whole = fill(&removal.aside())
+    let whole = fill(&removal.aside(), &hold)
         // Its index is with the repository, which can be on another disk.
         .and_then(|()| sync_file_system(&removal.common).map_err(text))
         .and_then(|()| sync_file_system(removal.parent.path()).map_err(text))
@@ -1209,7 +1255,7 @@ fn resume(common: &Path, id: uuid::Uuid) -> io::Result<()> {
     let removal = Removal {
         id,
         record,
-        file,
+        file: Arc::new(file),
         undecided: end as u64 + 1,
         unchecked: decision == UNCHECKED,
         decided: !decision.is_empty() && decision != UNCHECKED,
@@ -1401,7 +1447,8 @@ impl Removal {
             }
             if is_free(path) {
                 let service = crate::repository::RepositoryService::system("git");
-                super::retire(&service, &self.common, path).map_err(io::Error::other)?;
+                super::retire(&service, &self.common, path, &self.to_share(), None)
+                    .map_err(io::Error::other)?;
             } else if !self.is_back(path)?
                 // A later worktree's record can have the same inode.
                 && crate::workspace_model::names_checkout(self.admin(), path)
