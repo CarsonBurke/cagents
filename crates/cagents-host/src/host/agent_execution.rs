@@ -5035,17 +5035,27 @@ pub(in crate::host) fn losses(
         let Some(why) = unfinished.lost(session) else {
             continue;
         };
-        let (_, state) = registry
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .standing_agent_run_state(agent.id)?;
-        if state.is_terminal() {
-            losses.push(crate::terminal_ipc::named::AgentLost {
-                agent: agent.id,
-                why,
-                name: agent.name,
-            });
+        let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+        let (run, state) = registry.standing_agent_run_state(agent.id)?;
+        if !state.is_terminal() {
+            continue;
         }
+        let exit = if state == State::Failed {
+            registry
+                .agent_run(run)?
+                .result
+                .diagnostic
+                .as_deref()
+                .and_then(crate::agent_execution::ProviderExit::said_in)
+        } else {
+            None
+        };
+        losses.push(crate::terminal_ipc::named::AgentLost {
+            agent: agent.id,
+            why,
+            name: agent.name,
+            exit: exit.map(|exit| exit.to_string()),
+        });
     }
     Ok(losses)
 }

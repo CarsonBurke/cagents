@@ -648,13 +648,13 @@ pub(super) enum IdleResult {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum StopProgress {
     Pending,
-    Accepted { reader: bool },
+    Accepted,
 }
 
 /// Who asked for a Stop.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum StopBy {
-    /// The person, in the conversation: the turn's outcome says so.
+    /// The person, in the conversation.
     Reader,
     /// Someone from outside it, as `cagents agent interrupt` does, who may
     /// have asked for the background `subagents` to end with the turn.
@@ -674,7 +674,6 @@ impl StopBy {
 pub(super) struct StopRequest {
     pub(super) request_id: String,
     pub(super) generation: u64,
-    pub(super) reader: bool,
     pub(super) in_courier_gap: bool,
     pub(super) held_message: Option<String>,
 }

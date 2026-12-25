@@ -2048,6 +2048,37 @@ fn readable_agent_list_labels_waiting_and_uncertain_results_with_an_empty_state(
     assert!(list_human(&[entry], &[], &[], "cagents").contains("Outcome uncertain"));
 }
 
+/// A listing says how a provider ended that failed its agent's run, as
+/// `agent status` does, and only of that run.
+#[test]
+fn an_agent_whose_provider_crashed_says_how_it_ended() {
+    let mut entry = summary(
+        "abcdef00-0000-4000-8000-000000000001",
+        "12345678-0000-4000-8000-000000000001",
+    );
+    let stopped = [AgentLost {
+        agent: entry.agent.id,
+        why: "crashed while it was working".into(),
+        name: None,
+        exit: Some("signal 9".into()),
+    }];
+    entry.state = State::Failed;
+    let human = list_human(std::slice::from_ref(&entry), &[], &stopped, "cagents");
+    assert!(human.contains("Failed (signal 9)"), "{human}");
+    let row = summary_row(&entry, &[], &stopped, false, Detail::Sparse);
+    assert_eq!(
+        (&row["state"], &row["exit"]),
+        (&json!("failed"), &json!("signal 9"))
+    );
+    for state in [State::Running, State::Succeeded, State::Cancelled] {
+        entry.state = state;
+        let human = list_human(std::slice::from_ref(&entry), &[], &stopped, "cagents");
+        assert!(!human.contains("signal 9"), "{human}");
+        let row = summary_row(&entry, &[], &stopped, false, Detail::Sparse);
+        assert!(row.get("exit").is_none());
+    }
+}
+
 /// What an agent lost when the computer stopped shows beside a run that
 /// succeeded, and not while a run of its own goes on.
 #[test]
@@ -2061,6 +2092,7 @@ fn an_agent_cut_off_after_its_run_says_so() {
         agent,
         why: why.to_owned(),
         name: name.map(str::to_owned),
+        exit: None,
     };
     let stopped = [lost(entry.agent.id, None)];
     entry.state = cagents::agent_execution::State::Succeeded;
