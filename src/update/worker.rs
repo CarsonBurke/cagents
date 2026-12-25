@@ -863,7 +863,7 @@ pub(super) fn write_job_log(job: &UpdateJob, line: &str) {
 /// Shrinking or settling churn proceeds without interruption; widening impact
 /// records the exact uncovered delta in the job log, releases prepared windows,
 /// and returns to `AwaitingConfirmation` with the delta shown instead of
-/// failing the job.
+/// failing the job. That review treats turns as the last answer chose to.
 pub(super) fn confirm_and_inspect_panes<O, I, T>(
     state: &Path,
     job: &mut UpdateJob,
@@ -879,13 +879,20 @@ pub(super) fn confirm_and_inspect_panes<O, I, T>(
     ) -> Result<(impact::Preview, I, T), UpdateError>,
 ) -> Result<(impact::Preview, I, T), UpdateError> {
     let mut review_notice: Option<String> = None;
+    let mut chosen = confirmation::DEFAULT_POLICY;
     loop {
         let (confirmed, drain) = confirmation::wait_draining_with_notice(
             state,
             job,
             terminal,
+            chosen,
             review_notice.take(),
-            |policy| observe_review(observer, policy, &inspection),
+            |policy| {
+                // The service may be gone from the review that is confirmed,
+                // so its preview need not say.
+                chosen = policy;
+                observe_review(observer, policy, &inspection)
+            },
         )?;
         let (latest, next_inspection, prepared) =
             prepare_and_inspect(observer, job, &confirmed, drain)?;

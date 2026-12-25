@@ -456,10 +456,14 @@ fn execute_current(
             body,
             add_to_review,
         } => {
-            if !conversation
-                .threads
-                .iter()
-                .any(|candidate| candidate.id == *thread)
+            // One GitHub left out of a long list may still take an answer, which
+            // GitHub then decides. The draft was begun on it in this pull
+            // request, as this account: both were just checked again.
+            if !conversation.threads_truncated
+                && !conversation
+                    .threads
+                    .iter()
+                    .any(|candidate| candidate.id == *thread)
             {
                 return Err(Outcome::Refused(
                     "That review thread is no longer available.".into(),
@@ -536,7 +540,15 @@ fn own_pending_comment<'a>(
             comment.id.as_deref() == Some(id) && comment.viewer_did_author && comment.is_pending()
         })
         .ok_or_else(|| {
-            Outcome::Refused("Only your own pending comments can be changed here.".into())
+            let known = (conversation.threads.iter().flat_map(|thread| &thread.comments))
+                .any(|comment| comment.id.as_deref() == Some(id));
+            let cut = conversation.threads_truncated
+                || conversation.threads.iter().any(|thread| thread.truncated);
+            Outcome::Refused(if cut && !known {
+                "GitHub didn’t return this comment, so it can’t be checked that it is still yours to change.".into()
+            } else {
+                "Only your own pending comments can be changed here.".into()
+            })
         })
 }
 
@@ -749,6 +761,64 @@ mod tests {
         assert_eq!(replies.len(), 1);
         assert!(replies[0].review_id.is_none());
     }
+    /// GitHub returns only so many discussions. An answer to another one goes
+    /// out, while an edit needs to know whose comment it changes.
+    #[test]
+    fn a_discussion_github_left_out_can_be_answered_but_not_edited() {
+        let repo = repository();
+        let key = PullRequestKey::new(repo.clone(), 1).unwrap();
+        let current = context();
+        let mut other = current.clone();
+        other.viewer = "another".into();
+        let reply = |add_to_review| Mutation::Reply {
+            thread: "thread".into(),
+            body: "Agreed".into(),
+            add_to_review,
+        };
+        let edit = Mutation::Edit {
+            comment: "comment".into(),
+            body: "Agreed".into(),
+        };
+        let send = |api: &ScriptedApi, expected: &ReviewContext, mutation: &Mutation| {
+            execute_current(
+                api,
+                &repo,
+                &key,
+                &current,
+                expected,
+                mutation,
+                &CancellationToken::new(),
+            )
+        };
+
+        // Every one was returned, so this one is gone.
+        let api = ScriptedApi::new();
+        assert!(matches!(
+            send(&api, &current, &reply(false)),
+            Err(Outcome::Refused(_))
+        ));
+        assert!(api.replies.lock().unwrap().is_empty());
+
+        api.conversation.lock().unwrap().threads_truncated = true;
+        for (add_to_review, review) in [(false, None), (true, Some("REVIEW_1"))] {
+            assert_eq!(send(&api, &current, &reply(add_to_review)), Ok(()));
+            let sent = api.replies.lock().unwrap().pop().unwrap();
+            assert_eq!(sent.thread_id, "thread");
+            assert_eq!(sent.review_id.as_deref(), review);
+        }
+        assert!(matches!(
+            send(&api, &other, &reply(false)),
+            Err(Outcome::Refused(_))
+        ));
+        assert!(api.replies.lock().unwrap().is_empty());
+
+        // The scripted GitHub takes no edit, so none may reach it.
+        let Err(Outcome::Refused(why)) = send(&api, &current, &edit) else {
+            panic!("whose comment it is isn't known");
+        };
+        assert!(why.contains("GitHub didn’t return"), "{why}");
+    }
+
     #[test]
     fn stale_review_can_be_discarded_without_current_head_match() {
         let api = ScriptedApi::new();

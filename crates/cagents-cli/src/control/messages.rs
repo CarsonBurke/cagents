@@ -11,6 +11,7 @@ use cagents::control::grammar::messages::*;
 use cagents::control::transcript_output::{Arrival, arrival_phrase, receipt_recipient_label};
 #[cfg(test)]
 use cagents::control::transcript_output::{read_messages, read_sent_line};
+use cagents::model::MessageId;
 
 /// How often a waiting caller asks the daemon for a reply.
 const REPLY_POLL: Duration = Duration::from_millis(500);
@@ -21,6 +22,26 @@ fn read(message: MessageArgs) -> Result<String, AppError> {
         "message",
         "Give a message, --file FILE, or - to read standard input",
         MAX_MESSAGE_BYTES,
+    )
+}
+
+pub(super) fn answer_lost(error: &ControlError) -> bool {
+    error.is_connection_closed() || is_timeout_error(error)
+}
+
+/// Why a send failed. One whose answer was lost may have arrived, which the
+/// caller must know before it sends the same thing again.
+fn unsent(error: ControlError, answer_lost: bool) -> AppError {
+    let mut refusal = protocol_error(error);
+    if answer_lost {
+        refusal.message = perhaps_sent(&refusal.message);
+    }
+    refusal
+}
+
+fn perhaps_sent(why: &str) -> String {
+    format!(
+        "The background service didn't answer, so the message may or may not have been sent. Check with its recipient before you send it again. ({why})"
     )
 }
 
@@ -258,7 +279,17 @@ fn converse(
         all: false,
         replies_to: Some(sent.message.id),
     };
-    match client.wait(query, timeout)? {
+    let replies = client.wait(query, timeout).map_err(|mut error| {
+        // Asking again would send it twice.
+        error.message = format!(
+            "{}\nCould not wait for the reply, which arrives as a message: {}",
+            delivery_lines(&handed),
+            error.message
+        );
+        error.details = Some(json!({ "sent": data, "refusal": error.details }));
+        error
+    })?;
+    match replies {
         Some(replies) => {
             data["replies"] = json!(replies);
             let replies = replies
@@ -525,23 +556,58 @@ impl Mailbox {
         outgoing
             .validate()
             .map_err(|e| AppError::new("message", e))?;
+        let mut handed = match self.send_once(&outgoing)? {
+            Some(handed) => handed,
+            None => self.send_to_older(outgoing)?,
+        };
+        if let Some(
+            Handoff::Held { reason, .. }
+            | Handoff::Ended { reason, .. }
+            | Handoff::Unknown { reason, .. },
+        ) = &mut handed.agent
+        {
+            format::qualify_diagnostic(reason);
+        }
+        Ok(handed)
+    }
+
+    /// Sends under an ID of its own, so that when the daemon goes away before
+    /// it answers, the one that takes over can be asked again and leaves
+    /// nothing twice. `None` where the daemon predates such sends and was
+    /// asked nothing.
+    fn send_once(&mut self, outgoing: &Outgoing) -> Result<Option<Handed>, AppError> {
+        let id = MessageId::new();
+        let authority = &self.authority;
+        // Whether a daemon was asked and may have left the message unheard.
+        let mut lost = false;
+        let sent = super::patience::repeating(&mut self.client, |client| {
+            let sent = client.send_once(authority.clone(), id, outgoing.clone());
+            lost |= sent.as_ref().is_err_and(answer_lost);
+            sent
+        });
+        match sent {
+            // An older daemon took over: it can't tell whether the message is
+            // there, and would leave a second one.
+            Ok(None) if lost => Err(AppError::new(
+                "message",
+                perhaps_sent("an older background service took over"),
+            )),
+            Ok(sent) => Ok(sent),
+            Err(error) => Err(unsent(error, lost)),
+        }
+    }
+
+    fn send_to_older(&mut self, outgoing: Outgoing) -> Result<Handed, AppError> {
         match self
             .client
             .agent(self.authority.clone(), Operation::Deliver(outgoing))
-            .map_err(protocol_error)?
         {
-            Reply::Handed(mut handed) => {
-                if let Some(
-                    Handoff::Held { reason, .. }
-                    | Handoff::Ended { reason, .. }
-                    | Handoff::Unknown { reason, .. },
-                ) = &mut handed.agent
-                {
-                    format::qualify_diagnostic(reason);
-                }
-                Ok(handed)
+            Ok(Reply::Handed(handed)) => Ok(handed),
+            Ok(_) => Err(AppError::new("message", "Unexpected send response")),
+            Err(error) => {
+                let lost = answer_lost(&error);
+                Err(unsent(error, lost))
             }
-            _ => Err(AppError::new("message", "Unexpected send response")),
         }
     }
 
@@ -568,15 +634,19 @@ impl Mailbox {
 
     /// Reads until something matches `query`, or returns `None` once
     /// `timeout` seconds pass first. Every poll shares the wait's deadline,
-    /// including time spent waiting for the daemon to answer.
+    /// including time spent waiting for the daemon to answer, or for the next
+    /// one to take over.
     fn wait(&mut self, query: Inbox, timeout: f64) -> Result<Option<Vec<Message>>, AppError> {
         let deadline = Instant::now() + Duration::from_secs_f64(timeout);
         while Instant::now() < deadline {
-            let reply = match self.client.agent_before(
-                self.authority.clone(),
-                Operation::Inbox(query.clone()),
-                Some(deadline),
-            ) {
+            let asked = super::patience::patiently(&mut self.client, Some(deadline), |client| {
+                client.agent_before(
+                    self.authority.clone(),
+                    Operation::Inbox(query.clone()),
+                    Some(deadline),
+                )
+            });
+            let reply = match asked {
                 Ok(reply) => reply,
                 Err(error) if is_timeout_error(&error) => return Ok(None),
                 Err(error) => return Err(protocol_error(error)),

@@ -3863,6 +3863,7 @@ impl Cagents {
             }
             if !draft.is_empty() {
                 drafts.insert(card, draft);
+                self.move_kept_attachments(source, card);
             }
         }
     }

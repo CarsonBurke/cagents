@@ -1335,9 +1335,7 @@ impl Cagents {
             .collect::<Vec<_>>();
         let mut kept = Vec::new();
         for card in cards {
-            if self.keep_unsent_on_close(card) {
-                kept.push(card);
-            }
+            kept.push((card, self.keep_unsent_on_close(card)));
             self.chat_discard(card);
             self.teardown_removed_card(card);
             if let Some(state) = self.card_state_mut(card) {
@@ -2262,9 +2260,7 @@ impl Cagents {
                         // a second close request: dropping a runtime only detaches.
                         let mut kept = Vec::new();
                         for &id in &ids {
-                            if self.keep_unsent_on_close(id) {
-                                kept.push(id);
-                            }
+                            kept.push((id, self.keep_unsent_on_close(id)));
                             self.chat_discard(id);
                             self.teardown_removed_card(id);
                             if let Some(card) = self.card_state_mut(id) {

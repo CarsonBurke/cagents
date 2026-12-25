@@ -278,7 +278,7 @@ impl Request {
             .clone()
             .filter(|source| source.scope == self.source.scope)?;
         let prefix = match &self.part {
-            Some(part) => step_copy_prefix(part, &items[index].content)?,
+            Some(part) => step_copy_prefix(part, &items.get(index)?.content)?,
             None => String::new(),
         };
         Some(Self {
@@ -288,6 +288,27 @@ impl Request {
             retried: true,
             ..self.clone()
         })
+    }
+
+    /// Whether `snapshot` names this copy's sources without the items they are
+    /// for, as a chat that was hidden does until its transcript is read again.
+    fn awaits_items(&self, snapshot: &Snapshot) -> bool {
+        let sources = &snapshot.text_copy_sources;
+        match &self.source.scope {
+            chat::TextCopyScope::Conversation => {
+                snapshot.items.is_empty() && !sources.conversation.is_empty()
+            }
+            chat::TextCopyScope::Subagent { id } => {
+                snapshot
+                    .subagents
+                    .iter()
+                    .any(|agent| agent.id == *id && agent.items.is_empty())
+                    && sources
+                        .children
+                        .get(id)
+                        .is_some_and(|sources| !sources.is_empty())
+            }
+        }
     }
 
     fn snapshot_is_current(&self, snapshot: &Snapshot) -> bool {
@@ -585,6 +606,10 @@ impl Cagents {
                     reread.read(target, row)
                 }
                 Some(_) => runtime.tell_copy(key, Some(chat::TEXT_COPY_CHANGED.into())),
+                // The step is still there to copy once the transcript is back.
+                None if request.awaits_items(&current_snapshot) => {
+                    runtime.tell_copy(key, Some(chat::TEXT_COPY_CHANGED.into()))
+                }
                 None => runtime.tell_copy(key, Some(UNAVAILABLE.into())),
             };
         }
@@ -1063,6 +1088,38 @@ mod tests {
             let runtime = app.chat_runtime_mut(target).unwrap();
             assert_eq!(copy_refusal(runtime), Some(UNAVAILABLE));
             assert!(!shows_copied(runtime));
+        }
+    }
+
+    /// A hidden chat drops its items and keeps their sources. A copy that
+    /// ends before the transcript is read again asks to be made again.
+    #[test]
+    fn a_copy_whose_step_changed_while_its_chat_was_evicted_says_to_copy_again() {
+        let _context = isolated_context();
+        for scope in scopes() {
+            let (mut app, target, handle, request) = copy_fixture(scope.clone());
+            publish(
+                &handle,
+                &scope,
+                Some((step("cargo build"), source(&scope, 2))),
+            );
+            let mut evicted = (*handle.snapshot()).clone();
+            evicted.evict_transcript();
+            evicted.generation += 1;
+            handle.publish_snapshot_for_test(evicted);
+            let task = app.finish_message_copy(
+                target,
+                "step".into(),
+                request,
+                Err(chat::TEXT_COPY_CHANGED.to_owned()),
+            );
+            assert_chat_copy_task_has_no_effects(task, &format!("{scope:?}"));
+            let runtime = app.chat_runtime_mut(target).unwrap();
+            assert_eq!(
+                copy_refusal(runtime),
+                Some(chat::TEXT_COPY_CHANGED),
+                "{scope:?}"
+            );
         }
     }
 
