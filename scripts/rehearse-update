@@ -5,9 +5,62 @@
 # Transient scopes deliberately use the real systemd user manager; stop checks them.
 # See "Rehearsing an update" in docs/development.md.
 set -euo pipefail
+if [ "${BASH_VERSINFO[0]:-0}" -lt 4 ]; then
+    for _cagents_bash in /opt/homebrew/bin/bash /usr/local/bin/bash; do
+        if [ -x "$_cagents_bash" ]; then
+            exec "$_cagents_bash" "$0" "$@"
+        fi
+    done
+    printf 'rehearse-update: requires bash 4 or newer (found %s); install Homebrew bash\n' \
+        "${BASH_VERSION:-unknown}" >&2
+    exit 1
+fi
 {
 
-self=$(readlink -f "$0")
+is_darwin=0
+if [ "$(uname -s)" = Darwin ]; then
+    is_darwin=1
+fi
+if [ -n "${CAGENTS_PYTHON:-}" ]; then
+    python_bin=$CAGENTS_PYTHON
+elif [ "$is_darwin" -eq 1 ] && [ -x /opt/homebrew/bin/python3 ]; then
+    python_bin=/opt/homebrew/bin/python3
+else
+    python_bin=/usr/bin/python3
+fi
+
+resolve_path() {
+    local mode=default target=$1
+    case $1 in
+        -m) mode=missing; target=$2 ;;
+        -e) mode=existing; target=$2 ;;
+    esac
+    if [ "$is_darwin" -eq 0 ]; then
+        case $mode in
+            missing) realpath -m -- "$target" ;;
+            existing) realpath -e -- "$target" ;;
+            *) realpath -- "$target" ;;
+        esac
+        return
+    fi
+    "$python_bin" -I -c '
+import os, sys
+mode, target = sys.argv[1], sys.argv[2]
+if mode == "existing" and not os.path.exists(target):
+    sys.exit(1)
+print(os.path.realpath(target))
+' "$mode" "$target"
+}
+
+file_sha256() {
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum <"$1" | awk '{print $1}'
+    else
+        shasum -a 256 <"$1" | awk '{print $1}'
+    fi
+}
+
+self=$(resolve_path "$0")
 tool_root=${self%/scripts/*}
 source "$tool_root/scripts/git-ancestry.sh"
 . "$tool_root/tests/fixtures/lib/fixture-home.sh"
@@ -111,7 +164,7 @@ if [ "${1:-}" = --root ]; then
             for argument in "${@:4}"; do
                 case $argument in
                     -h | --help)
-                        /usr/bin/python3 "$tool_root/scripts/rehearse_update_run.py" "$2" "$self" run --help
+                        "$python_bin" "$tool_root/scripts/rehearse_update_run.py" "$2" "$self" run --help
                         exit 0 ;;
                 esac
             done ;;
@@ -127,12 +180,18 @@ done
 
 [ "${1:-}" = --root ] || { usage >&2; exit 2; }
 [ "$#" -ge 3 ] && [ -n "${2:-}" ] || die '--root needs a directory and command' 2
-root=$(realpath -m -- "$2")
+root=$(resolve_path -m "$2")
 shift 2
 [[ $root =~ ^/[A-Za-z0-9._/-]+$ ]] || die "root has unsupported characters: $root" 2
 [ "${#root}" -le 40 ] || die "root is over 40 bytes, too long for its sockets: $root" 2
 
-case $root in /var/tmp/* | /tmp/* | /dev/shm/*) ;; *) die 'root must be under /var/tmp, /tmp or /dev/shm' 2 ;; esac
+if [ "$is_darwin" -eq 1 ]; then
+    case $root in /var/tmp/* | /tmp/* | /dev/shm/* | /private/tmp/* | /private/var/tmp/*) ;; *)
+        die 'root must be under /private/tmp, /private/var/tmp, /var/tmp or /tmp' 2 ;;
+    esac
+else
+    case $root in /var/tmp/* | /tmp/* | /dev/shm/*) ;; *) die 'root must be under /var/tmp, /tmp or /dev/shm' 2 ;; esac
+fi
 case $root in /var/tmp/cr) die 'root must be a dedicated child directory' 2 ;; esac
 [ "$root" != "$real_home" ] || die 'root must not be the real HOME' 2
 [ ! -L "$root" ] || die 'root must not be a symlink' 2
@@ -144,6 +203,21 @@ logs=$root/logs
 desktop=$root/desktop
 harness_root=$desktop/niri
 session_name=rehearsal-${root##*/}
+if [ "$is_darwin" -eq 1 ]; then
+    platform_target=aarch64-apple-darwin
+    platform_installer=install-macos.sh
+    platform_checksums=SHA256SUMS-macos
+    install_prefix="$user_home/Library/Application Support/cagents-install"
+else
+    platform_target=x86_64-unknown-linux-gnu
+    platform_installer=install.sh
+    platform_checksums=SHA256SUMS
+    install_prefix="$user_home/.local/share/cagents-install"
+fi
+
+require_linux_desktop() {
+    [ "$is_darwin" -eq 0 ] || die "$1 requires Linux (KWin/niri headless desktop) and is unsupported on macOS" 2
+}
 
 # The private user's environment: nothing from this shell beyond locale and
 # terminal, and the toolchain locations a later build may want.
@@ -179,6 +253,22 @@ user_env() {
     if [ -f "$root/feed" ]; then
         passed+=("CAGENTS_UPDATE_FEED=file://$(cat -- "$root/feed")")
     fi
+    if [ "$is_darwin" -eq 1 ]; then
+        (
+            cd -- "$user_home" &&
+            exec env -i "${passed[@]}" \
+                HOME="$user_home" USER="$(id -un)" LOGNAME="$(id -un)" SHELL=/bin/bash \
+                XDG_RUNTIME_DIR="$runtime" \
+                XDG_DATA_HOME="$user_home/.local/share" XDG_CONFIG_HOME="$user_home/.config" \
+                XDG_CACHE_HOME="$user_home/.cache" XDG_STATE_HOME="$user_home/.local/state" \
+                CLAUDE_CONFIG_DIR="$user_home/.claude" CODEX_HOME="$user_home/.codex" \
+                GIT_CONFIG_NOSYSTEM=1 GIT_ALLOW_PROTOCOL=file \
+                CAGENTS_REHEARSAL_ROOT="$root" \
+                PATH="$bin:$user_home/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin" \
+                "$@"
+        )
+        return
+    fi
     env -i -C "$user_home" "${passed[@]}" \
         HOME="$user_home" USER="$(id -un)" LOGNAME="$(id -un)" SHELL=/bin/bash \
         XDG_RUNTIME_DIR="$runtime" \
@@ -191,8 +281,50 @@ user_env() {
         "$@"
 }
 
+user_env_timeout() {
+    local kill_after=$1 seconds=$2
+    shift 2
+    if command -v timeout >/dev/null 2>&1; then
+        user_env timeout -k "$kill_after" "$seconds" "$@"
+    elif command -v gtimeout >/dev/null 2>&1; then
+        user_env gtimeout -k "$kill_after" "$seconds" "$@"
+    else
+        user_env "$python_bin" -I -c '
+import subprocess, sys
+kill_after, seconds, cmd = float(sys.argv[1]), float(sys.argv[2]), sys.argv[3:]
+proc = subprocess.Popen(cmd)
+try:
+    sys.exit(proc.wait(timeout=seconds))
+except subprocess.TimeoutExpired:
+    proc.terminate()
+    try:
+        proc.wait(timeout=kill_after)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait()
+    sys.exit(124)
+' "$kill_after" "$seconds" "$@"
+    fi
+}
+
 # Every process the private user runs carries its runtime directory or HOME.
 user_processes() {
+    if [ "$is_darwin" -eq 1 ]; then
+        ps eww -axo pid=,command= 2>/dev/null |
+            awk -v rt="XDG_RUNTIME_DIR=$runtime" -v home="HOME=$user_home" \
+                -v drt="XDG_RUNTIME_DIR=$desktop/rt" -v dhome="HOME=$desktop/home" \
+                -v self="$$" -v bpid="$BASHPID" '
+                function has_env(line, token,    pos, after) {
+                    pos = index(line, " " token)
+                    if (!pos) return 0
+                    after = substr(line, pos + length(token) + 1, 1)
+                    return after == "" || after == " " || after == "\t"
+                }
+                $1 != self && $1 != bpid && (has_env($0, rt) || has_env($0, home) || has_env($0, drt) || has_env($0, dhome)) {
+                    print $1
+                }' || true
+        return
+    fi
     grep -lFxz -e "XDG_RUNTIME_DIR=$runtime" -e "HOME=$user_home" \
         -e "XDG_RUNTIME_DIR=$desktop/rt" -e "HOME=$desktop/home" /proc/[0-9]*/environ 2>/dev/null |
         sed -E 's#^/proc/([0-9]+)/environ$#\1#' | grep -vxF -e "$$" -e "$BASHPID" || true
@@ -267,10 +399,10 @@ cmd_init() {
 cmd_feed() {
     require_init
     local feed
-    feed=$(realpath -e -- "${1:?feed needs a directory}") || die 'feed directory not found' 2
+    feed=$(resolve_path -e "${1:?feed needs a directory}") || die 'feed directory not found' 2
     [ -d "$feed/latest/download" ] || die "not a release feed (no latest/download): $feed" 2
     [[ $feed =~ ^/[A-Za-z0-9._/-]+$ ]] || die "feed path has unsupported characters: $feed" 2
-    # The updater refuses a release whose SHA256SUMS omits the installer, as
+    # The updater refuses a release whose checksums omit the installer, as
     # an --archive-only package's does; say so before the rehearsal installs.
     # The latest release's own metadata is under its trust generation's name,
     # the newest one there; older names carry bridges for older builds.
@@ -282,14 +414,14 @@ cmd_feed() {
             metadata=$candidate
         fi
     done
-    latest=$(/usr/bin/python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["version"])' \
+    latest=$("$python_bin" -c 'import json, sys; print(json.load(open(sys.argv[1]))["version"])' \
         "$metadata" 2>/dev/null) ||
         die "the feed's latest/download/${metadata##*/} names no version" 2
     [[ $latest =~ ^[A-Za-z0-9][A-Za-z0-9._+-]*$ ]] || die "the feed's latest version is not a version name: $latest" 2
-    sums=$feed/download/v$latest/SHA256SUMS
-    [ -f "$sums" ] || die "the feed's latest release $latest has no SHA256SUMS" 2
-    grep -q '  install\.sh$' "$sums" ||
-        die "$sums does not cover install.sh; package the release without --archive-only" 2
+    sums=$feed/download/v$latest/$platform_checksums
+    [ -f "$sums" ] || die "the feed's latest release $latest has no $platform_checksums" 2
+    grep -qE "  ${platform_installer//./\\.}$" "$sums" ||
+        die "$sums does not cover $platform_installer; package the release without --archive-only" 2
     require_fixture_home 'rehearsal feed' "$root/feed"
     require_fixture_home 'rehearsal curl' "$bin/curl"
     printf '%s\n' "$feed" >"$root/feed"
@@ -328,14 +460,17 @@ CURL
 
 cmd_install() {
     require_init
-    local archive_dir=${1:?install needs the archive directory} version=${2:?install needs a version} installer=${3:?install needs an install.sh}
+    local archive_dir=${1:?install needs the archive directory} version=${2:?install needs a version} installer=${3:?install needs an installer}
     shift 3
-    archive_dir=$(realpath -- "$archive_dir")
-    installer=$(realpath -- "$installer")
-    local archive=$archive_dir/cagents-$version-x86_64-unknown-linux-gnu.tar.gz
+    archive_dir=$(resolve_path "$archive_dir")
+    installer=$(resolve_path "$installer")
+    local archive=$archive_dir/cagents-$version-$platform_target.tar.gz
     [ -f "$archive" ] || die "no archive $archive"
-    local started=$SECONDS status=0
-    user_env CAGENTS_ARCHIVE="$archive" CAGENTS_CHECKSUMS="$archive_dir/SHA256SUMS" \
+    local started=$SECONDS status=0 extra_env=()
+    if [ "$is_darwin" -eq 1 ]; then
+        extra_env+=(CAGENTS_REPOSITORY=CarsonBurke/cagents)
+    fi
+    user_env CAGENTS_ARCHIVE="$archive" CAGENTS_CHECKSUMS="$archive_dir/$platform_checksums" "${extra_env[@]}" \
         sh "$installer" --version "$version" "$@" 2>&1 | tee -a "$logs/install.log" || status=${PIPESTATUS[0]}
     printf 'install %s exited %s after %ss\n' "$version" "$status" "$((SECONDS - started))" | tee -a "$logs/install.log"
     return "$status"
@@ -346,25 +481,40 @@ cmd_install() {
 # desktop for panes to be placed; agents spawned here appear as channel cards.
 cmd_seed() {
     require_init
-    /usr/bin/python3 "$tool_root/scripts/rehearse_update_run.py" "$root" "$self" seed "$@"
+    "$python_bin" "$tool_root/scripts/rehearse_update_run.py" "$root" "$self" seed "$@"
 }
 
 cmd_stage() {
     require_init
-    local archive_dir=${1:?stage needs the archive directory} version=${2:?stage needs a version} installer=${3:?stage needs an install.sh}
+    local archive_dir=${1:?stage needs the archive directory} version=${2:?stage needs a version} installer=${3:?stage needs an installer}
     [ "$#" -eq 3 ] || die 'stage takes exactly DIR VERSION INSTALLER' 2
     [[ $version =~ ^[A-Za-z0-9][A-Za-z0-9._+-]*$ ]] || die 'stage needs a single version name' 2
-    archive_dir=$(realpath -- "$archive_dir")
-    installer=$(realpath -- "$installer")
-    local prefix=$user_home/.local/share/cagents-install transcript=$logs/stage-candidate.log status=0 original
+    if [ "${is_darwin:-0}" -eq 1 ]; then
+        archive_dir=$(resolve_path "$archive_dir")
+        installer=$(resolve_path "$installer")
+    else
+        archive_dir=$(realpath -- "$archive_dir")
+        installer=$(realpath -- "$installer")
+    fi
+    local prefix=${install_prefix:-$user_home/.local/share/cagents-install} py=${python_bin:-/usr/bin/python3}
+    local transcript=$logs/stage-candidate.log status=0 original current_resolved
     [ ! -e "$prefix/versions/$version" ] && [ ! -L "$prefix/versions/$version" ] || die 'stage requires an absent candidate' 2
     [ ! -e "$root/staged-candidate.json" ] && [ ! -L "$root/staged-candidate.json" ] || die 'stage receipt already exists' 2
-    original=$(readlink -f -- "$prefix/current")
+    if [ "${is_darwin:-0}" -eq 1 ]; then
+        original=$(resolve_path "$prefix/current")
+    else
+        original=$(readlink -f -- "$prefix/current")
+    fi
     cmd_install "$archive_dir" "$version" "$installer" --stage-only 2>&1 | tee "$transcript" || status=${PIPESTATUS[0]}
     [ "$status" -eq 0 ] || return "$status"
     # The reviewed 5fcce7e0e installer publishes the staged tree as current while the old daemon keeps serving.
-    case "$(readlink -f -- "$prefix/current")" in "$original"|"$prefix/versions/$version") ;; *) die 'staging changed current unexpectedly' 2 ;; esac
-    user_env /usr/bin/python3 "$tool_root/scripts/rehearse_update_run.py" "$root" "$self" staged-candidate \
+    if [ "${is_darwin:-0}" -eq 1 ]; then
+        current_resolved=$(resolve_path "$prefix/current")
+    else
+        current_resolved=$(readlink -f -- "$prefix/current")
+    fi
+    case "$current_resolved" in "$original"|"$prefix/versions/$version") ;; *) die 'staging changed current unexpectedly' 2 ;; esac
+    user_env "$py" "$tool_root/scripts/rehearse_update_run.py" "$root" "$self" staged-candidate \
         "$archive_dir" "$version" "$installer" --record "$transcript"
 }
 
@@ -374,7 +524,7 @@ cmd_stage() {
 # at the destructive stop list; empty WORKING waits and empty STOP cancels.
 cmd_update() {
     require_init
-    local archive_dir=${1:?update needs the archive directory} version=${2:?update needs a version} installer=${3:?update needs an install.sh}
+    local archive_dir=${1:?update needs the archive directory} version=${2:?update needs a version} installer=${3:?update needs an installer}
     shift 3
     local answer= working= stop= fail_new_daemon=0 use_staged=0 in_app=0 upgrade_args=() pty_args=()
     while [ "$#" -gt 0 ]; do
@@ -401,37 +551,47 @@ cmd_update() {
         die '--in-app cannot combine with --use-staged or --fail-new-daemon' 2
     local started=$SECONDS status=0 transcript
     transcript=$logs/update-$(date +%H%M%S).log
-    local prefix=$user_home/.local/share/cagents-install
-    local staged_cli=$prefix/versions/$version/bin/cagents
+    local prefix=${install_prefix:-$user_home/.local/share/cagents-install} py=${python_bin:-/usr/bin/python3}
+    local target=${platform_target:-x86_64-unknown-linux-gnu}
+    local staged_cli="$prefix/versions/$version/bin/cagents"
     if [ "$use_staged" -eq 1 ]; then
         [ "$fail_new_daemon" -eq 0 ] || die '--use-staged cannot combine with --fail-new-daemon' 2
         local arg
         for arg in "${upgrade_args[@]}"; do
             case $arg in --version | --version=*) die '--use-staged forbids a different release target' 2 ;; esac
         done
-        archive_dir=$(realpath -- "$archive_dir")
-        installer=$(realpath -- "$installer")
-        staged_cli=$(user_env /usr/bin/python3 "$tool_root/scripts/rehearse_update_run.py" "$root" "$self" staged-candidate \
+        if [ "${is_darwin:-0}" -eq 1 ]; then
+            archive_dir=$(resolve_path "$archive_dir")
+            installer=$(resolve_path "$installer")
+        else
+            archive_dir=$(realpath -- "$archive_dir")
+            installer=$(realpath -- "$installer")
+        fi
+        staged_cli=$(user_env "$py" "$tool_root/scripts/rehearse_update_run.py" "$root" "$self" staged-candidate \
             "$archive_dir" "$version" "$installer") || return
     fi
     if [ "$fail_new_daemon" -eq 1 ]; then
         [ ! -e "$prefix/versions/$version" ] || die 'startup failure requires an unstaged private candidate' 2
-        archive_dir=$(user_env /usr/bin/python3 "$tool_root/scripts/rehearse_update_fault.py" \
+        archive_dir=$(user_env "$py" "$tool_root/scripts/rehearse_update_fault.py" \
             "$root" "$version" --archive-dir "$archive_dir")
     fi
     if [ "$in_app" -eq 1 ]; then
         [[ $version =~ ^[A-Za-z0-9][A-Za-z0-9._+-]*$ ]] || die '--in-app needs a single version name' 2
-        archive_dir=$(realpath -e -- "$archive_dir") || die "--in-app archive directory not found" 2
+        if [ "${is_darwin:-0}" -eq 1 ]; then
+            archive_dir=$(resolve_path -e "$archive_dir") || die "--in-app archive directory not found" 2
+        else
+            archive_dir=$(realpath -e -- "$archive_dir") || die "--in-app archive directory not found" 2
+        fi
         local arg
         for arg in "${upgrade_args[@]}"; do
             case $arg in --version | --version=*) die '--in-app already selects VERSION' 2 ;; esac
         done
         [ -f "$root/feed" ] || die '--in-app reads the release from a feed; run feed DIR first' 2
-        local served name=cagents-$version-x86_64-unknown-linux-gnu.tar.gz
+        local served name=cagents-$version-$target.tar.gz
         served=$(cat -- "$root/feed")/download/v$version/$name
         [ -f "$served" ] && [ -f "$archive_dir/$name" ] || die "--in-app needs $name in both DIR and the feed" 2
         # What the feed serves is what this rehearsal reports on.
-        [ "$(sha256sum <"$served")" = "$(sha256sum <"$archive_dir/$name")" ] ||
+        [ "$(file_sha256 "$served")" = "$(file_sha256 "$archive_dir/$name")" ] ||
             die "the feed serves a different $name than DIR" 2
         [ ! -e "$prefix/versions/$version" ] && [ ! -L "$prefix/versions/$version" ] ||
             die "$prefix/versions/$version exists; the in-app update installs it" 2
@@ -440,7 +600,7 @@ cmd_update() {
         printf 'updating in the app from the feed to %s\n' "$version" | tee -a "$transcript"
     elif [ "$use_staged" -eq 1 ]; then
         printf '%s verified against the early stage receipt.\n' "$version" | tee -a "$transcript"
-    elif [[ $prefix/current -ef $prefix/versions/$version ]]; then
+    elif [[ "$prefix/current" -ef "$prefix/versions/$version" ]]; then
         printf '%s is already current; skipping staging.\n' "$version"
     elif [ -e "$prefix/versions/$version" ]; then
         die "$prefix/versions/$version exists but is not current; remove it to reinstall"
@@ -450,7 +610,7 @@ cmd_update() {
         [ "$stage_status" -eq 0 ] || return "$stage_status"
     fi
     printf 'staged after %ss\n' "$((SECONDS - started))" | tee -a "$transcript"
-    cmd_app_or_env /usr/bin/python3 "$tool_root/scripts/rehearse_update_pty.py" --answer "$answer" --working "$working" --stop "$stop" "${pty_args[@]}" -- \
+    cmd_app_or_env "$py" "$tool_root/scripts/rehearse_update_pty.py" --answer "$answer" --working "$working" --stop "$stop" "${pty_args[@]}" -- \
         "$staged_cli" daemon upgrade "${upgrade_args[@]}" \
         2>&1 | tee -a "$transcript" || status=${PIPESTATUS[0]}
     printf 'daemon upgrade exited %s after %ss total\n' "$status" "$((SECONDS - started))" | tee -a "$transcript"
@@ -463,6 +623,7 @@ cmd_app_or_env() {
 }
 
 desktop_live() {
+    [ "$is_darwin" -eq 0 ] || return 1
     local pid
     pid=$(cat "$desktop/pid" 2>/dev/null) || return 1
     kill -0 "$pid" 2>/dev/null || return 1
@@ -470,6 +631,7 @@ desktop_live() {
 }
 
 cmd_desktop() {
+    require_linux_desktop desktop
     require_init
     case ${1:-} in
         start) shift; desktop_start "$@" ;;
@@ -649,6 +811,7 @@ desktop_variables() {
 }
 
 cmd_app() {
+    require_linux_desktop app
     require_init
     local variables=() line display= socket= nested_env
     nested_env=$(desktop_variables) || return
@@ -671,6 +834,7 @@ cmd_app() {
 }
 
 cmd_drive() {
+    require_linux_desktop drive
     desktop_live || die 'no desktop is running'
     local harness
     harness=$(resolve_niri_harness)
@@ -678,6 +842,7 @@ cmd_drive() {
 }
 
 cmd_native_observe() {
+    require_linux_desktop __native-observe
     require_init
     desktop_live && [ -e "$desktop/ready" ] || die 'no desktop is running'
     local harness
@@ -687,6 +852,7 @@ cmd_native_observe() {
 }
 
 cmd_shot() {
+    require_linux_desktop shot
     require_init
     local name=${1:?shot needs a name}
     [[ $name =~ ^[A-Za-z0-9][A-Za-z0-9-]*$ ]] || die 'shot names use letters, digits and hyphens' 2
@@ -714,8 +880,8 @@ cmd_record() {
     mkdir -p -- "$out"
     cli=$user_home/.local/bin/cagents
     {
-        readlink -- "$user_home/.local/share/cagents-install/current" || :
-        user_env timeout -k 2 10 "$cli" --no-start daemon status 2>&1 || :
+        readlink -- "$install_prefix/current" || :
+        user_env_timeout 2 10 "$cli" --no-start daemon status 2>&1 || :
     } >"$out/daemon.txt"
     local args
     for noun in terminals sessions channels projects agents; do
@@ -726,7 +892,7 @@ cmd_record() {
             projects) args=(project list) ;;
             agents) args=(agent list) ;;
         esac
-        user_env timeout -k 2 15 "$cli" --no-start --json "${args[@]}" >"$out/$noun.json" 2>"$out/$noun.stderr" || :
+        user_env_timeout 2 15 "$cli" --no-start --json "${args[@]}" >"$out/$noun.json" 2>"$out/$noun.stderr" || :
     done
     # A CLI that lists agents as compact rows prints each record through
     # `agent status`; one that lists whole records needs none. A scaled
@@ -739,20 +905,20 @@ cmd_record() {
             wait "${reads[0]}" || :
             reads=("${reads[@]:1}")
         fi
-        user_env timeout -k 2 15 "$cli" --no-start --json agent status "$agent" \
+        user_env_timeout 2 15 "$cli" --no-start --json agent status "$agent" \
             >"$out/agents/$agent.json" 2>"$out/agents/$agent.stderr" &
         reads+=("$!")
-    done < <(/usr/bin/python3 "$tool_root/scripts/rehearse_update_records.py" compact-agents "$out" 2>/dev/null || :)
+    done < <("$python_bin" "$tool_root/scripts/rehearse_update_records.py" compact-agents "$out" 2>/dev/null || :)
     for agent in "${reads[@]}"; do wait "$agent" || :; done
     # The issued receipt alone is historical evidence. Re-run its read-only
     # verifier so paused panes are accepted only from the same Ready owner now.
     local evidence_status=0
-    /usr/bin/python3 "$tool_root/scripts/rehearse_update_records.py" prepare-recovery "$root" "$out" \
+    "$python_bin" "$tool_root/scripts/rehearse_update_records.py" prepare-recovery "$root" "$out" \
         >"$out/recovery-prepare.stdout" 2>"$out/recovery-prepare.stderr" || evidence_status=$?
     if [ "$evidence_status" -eq 0 ]; then
         local verifier
         IFS= read -r verifier <"$out/recovery-prepare.stdout"
-        user_env timeout -k 2 30 "$verifier" --no-start daemon verify-update-census \
+        user_env_timeout 2 30 "$verifier" --no-start daemon verify-update-census \
             --census "$out/recovery-census.json" --outcome "$out/recovery-current.json" \
             >"$out/recovery-verify.stdout" 2>"$out/recovery-verify.stderr" || {
                 printf '%s\n' 'Current daemon readiness and inventory verification failed; inspect recovery-verify.stderr' >"$out/recovery-error.txt"
@@ -763,10 +929,10 @@ cmd_record() {
         status=1
     fi
     if desktop_live; then
-        /usr/bin/python3 "$tool_root/scripts/rehearse_update_run.py" "$root" "$self" observe "$out/windows.json" || status=$?
-        /usr/bin/python3 "$tool_root/scripts/rehearse_update_records.py" record "$root" "$out" --windows "$out/windows.json" || status=$?
+        "$python_bin" "$tool_root/scripts/rehearse_update_run.py" "$root" "$self" observe "$out/windows.json" || status=$?
+        "$python_bin" "$tool_root/scripts/rehearse_update_records.py" record "$root" "$out" --windows "$out/windows.json" || status=$?
     else
-        /usr/bin/python3 "$tool_root/scripts/rehearse_update_records.py" record "$root" "$out" --no-desktop || status=$?
+        "$python_bin" "$tool_root/scripts/rehearse_update_records.py" record "$root" "$out" --no-desktop || status=$?
     fi
     return "$status"
 }
@@ -775,10 +941,11 @@ cmd_compare() {
     local a=${1:?compare needs two records} b=${2:?compare needs two records}
     [ -e "$a" ] || a=$root/records/$a
     [ -e "$b" ] || b=$root/records/$b
-    /usr/bin/python3 "$tool_root/scripts/rehearse_update_records.py" compare "$a" "$b"
+    "$python_bin" "$tool_root/scripts/rehearse_update_records.py" compare "$a" "$b"
 }
 
 cmd_launch() {
+    require_linux_desktop launch
     require_init
     local existing_only=0
     if [ "${1:-}" = --restore-existing-only ]; then existing_only=1; shift; fi
@@ -786,7 +953,7 @@ cmd_launch() {
     [[ $slot =~ ^[A-Za-z0-9][A-Za-z0-9-]*$ ]] || die 'invalid window name' 2
     [ "$slot" = main ] || args=(--window "$slot")
     if [ "$existing_only" -eq 1 ]; then
-        program=$user_home/.local/share/cagents-install/current/bin/cagents-ui
+        program="$install_prefix/current/bin/cagents-ui"
         args=(--restore-existing-only "${args[@]}")
     else
         args=(ui "${args[@]}")
@@ -797,11 +964,12 @@ cmd_launch() {
 }
 
 cmd_ceditor() {
+    require_linux_desktop ceditor
     require_init
     local program editor_bin exe
     case ${1:-} in
         start)
-            editor_bin=$(realpath -- "${2:?ceditor start needs a binary directory}")
+            editor_bin=$(resolve_path "${2:?ceditor start needs a binary directory}")
             for exe in ceditor cagents cagentsd; do
                 [ -x "$editor_bin/$exe" ] || die "missing executable $editor_bin/$exe" 2
             done
@@ -813,15 +981,30 @@ cmd_ceditor() {
     esac
     (exec </dev/null; cmd_app "$program" "$user_home/src/alpha") >"$logs/ceditor.log" 2>&1 &
     printf '%s\n' "$!" >"$root/ceditor.pid"
-    /usr/bin/python3 "$tool_root/scripts/rehearse_update_run.py" "$root" "$self" wait ceditor
+    "$python_bin" "$tool_root/scripts/rehearse_update_run.py" "$root" "$self" wait ceditor
 }
 
 private_process() {
+    if [ "$is_darwin" -eq 1 ]; then
+        ps eww -p "$1" -o command= 2>/dev/null |
+            awk -v rt="XDG_RUNTIME_DIR=$runtime" -v home="HOME=$user_home" \
+                -v drt="XDG_RUNTIME_DIR=$desktop/rt" -v dhome="HOME=$desktop/home" '
+                function has_env(line, token,    pos, after) {
+                    pos = index(" " line, " " token)
+                    if (!pos) return 0
+                    after = substr(" " line, pos + length(token) + 1, 1)
+                    return after == "" || after == " " || after == "\t"
+                }
+                { if (has_env($0, rt) || has_env($0, home) || has_env($0, drt) || has_env($0, dhome)) found = 1 }
+                END { exit !found }'
+        return
+    fi
     grep -qFxz -e "XDG_RUNTIME_DIR=$runtime" -e "HOME=$user_home" \
         -e "XDG_RUNTIME_DIR=$desktop/rt" -e "HOME=$desktop/home" "/proc/$1/environ" 2>/dev/null
 }
 
 record_private_scopes() {
+    [ "$is_darwin" -eq 0 ] || return 0
     local pid hierarchy controllers group component
     local -a components
     for pid in $(user_processes); do
@@ -842,10 +1025,17 @@ cmd_stop() {
     local -A scopes=()
     record_private_scopes
     for pid in $(user_processes); do
-        executable=$(readlink "/proc/$pid/exe" 2>/dev/null) || continue
-        case $executable in
-            */ceditor | */cagents-ui) kill -TERM "$pid" 2>/dev/null || : ;;
-        esac
+        if [ "$is_darwin" -eq 1 ]; then
+            executable=$(ps -o comm= -p "$pid" 2>/dev/null) || continue
+            case $executable in
+                */ceditor | */cagents-ui | ceditor | cagents-ui) kill -TERM "$pid" 2>/dev/null || : ;;
+            esac
+        else
+            executable=$(readlink "/proc/$pid/exe" 2>/dev/null) || continue
+            case $executable in
+                */ceditor | */cagents-ui) kill -TERM "$pid" 2>/dev/null || : ;;
+            esac
+        fi
     done
     sleep 0.3
     desktop_stop || :
@@ -864,8 +1054,8 @@ cmd_stop() {
         fi
     fi
     local cli=$user_home/.local/bin/cagents capability
-    if [ -x "$cli" ] && capability=$(user_env timeout -k 5 20 "$cli" --no-start daemon preflight 2>/dev/null); then
-        user_env timeout -k 5 20 "$cli" --no-start daemon stop --confirm "$capability" >/dev/null 2>&1 || :
+    if [ -x "$cli" ] && capability=$(user_env_timeout 5 20 "$cli" --no-start daemon preflight 2>/dev/null); then
+        user_env_timeout 5 20 "$cli" --no-start daemon stop --confirm "$capability" >/dev/null 2>&1 || :
     fi
     local remaining attempt
     for attempt in $(seq 1 20); do
@@ -884,27 +1074,29 @@ cmd_stop() {
         private_process "$pid" || continue
         kill -KILL "$pid" 2>/dev/null || :
     done
-    local running unit surviving
-    for attempt in $(seq 1 20); do
-        if ! running=$(env -i HOME="$real_home" XDG_RUNTIME_DIR="/run/user/$(id -u)" \
-            PATH=/usr/local/bin:/usr/bin:/bin systemctl --user --plain --no-legend --no-pager \
-            list-units --type=scope --state=running); then
-            printf 'rehearse-update: cannot verify private scopes with the systemd user manager\n' >&2
-            cleanup_status=1
-            break
-        fi
-        surviving=
-        while read -r unit _; do
-            if [ -n "$unit" ] && [ "${scopes[$unit]+attributed}" ]; then
-                surviving+="$unit"$'\n'
+    if [ "$is_darwin" -eq 0 ]; then
+        local running unit surviving
+        for attempt in $(seq 1 20); do
+            if ! running=$(env -i HOME="$real_home" XDG_RUNTIME_DIR="/run/user/$(id -u)" \
+                PATH=/usr/local/bin:/usr/bin:/bin systemctl --user --plain --no-legend --no-pager \
+                list-units --type=scope --state=running); then
+                printf 'rehearse-update: cannot verify private scopes with the systemd user manager\n' >&2
+                cleanup_status=1
+                break
             fi
-        done <<<"$running"
-        [ -n "$surviving" ] || break
-        sleep 0.25
-    done
-    if [ -n "${surviving:-}" ]; then
-        printf 'rehearse-update: attributed scopes still running:\n%s' "$surviving" >&2
-        cleanup_status=1
+            surviving=
+            while read -r unit _; do
+                if [ -n "$unit" ] && [ "${scopes[$unit]+attributed}" ]; then
+                    surviving+="$unit"$'\n'
+                fi
+            done <<<"$running"
+            [ -n "$surviving" ] || break
+            sleep 0.25
+        done
+        if [ -n "${surviving:-}" ]; then
+            printf 'rehearse-update: attributed scopes still running:\n%s' "$surviving" >&2
+            cleanup_status=1
+        fi
     fi
     if [ -n "$(user_processes)" ]; then
         printf 'rehearse-update: private processes survived stop\n' >&2
@@ -916,17 +1108,17 @@ cmd_stop() {
 
 cmd_stop_daemon() {
     require_init
-    local prefix=$user_home/.local/share/cagents-install cli capability
-    cli=$(readlink -f -- "$user_home/.local/bin/cagents")
+    local prefix=$install_prefix cli capability
+    cli=$(resolve_path "$user_home/.local/bin/cagents")
     [[ $cli == "$prefix"/versions/*/bin/cagents ]] || die 'private daemon stop requires its installed CLI' 2
-    [ "$cli" = "$(readlink -f -- "$prefix/current/bin/cagents")" ] || die 'private daemon stop requires the current build' 2
-    capability=$(user_env timeout -k 5 20 "$cli" --no-start daemon preflight) || return
-    user_env timeout -k 5 30 "$cli" --no-start --json daemon stop --confirm "$capability"
+    [ "$cli" = "$(resolve_path "$prefix/current/bin/cagents")" ] || die 'private daemon stop requires the current build' 2
+    capability=$(user_env_timeout 5 20 "$cli" --no-start daemon preflight) || return
+    user_env_timeout 5 30 "$cli" --no-start --json daemon stop --confirm "$capability"
 }
 
 cmd_status() {
     if desktop_live; then printf 'desktop: running (pid %s)\n' "$(cat "$desktop/pid")"; else printf 'desktop: stopped\n'; fi
-    printf 'installed: %s\n' "$(readlink -- "$user_home/.local/share/cagents-install/current" 2>/dev/null || echo none)"
+    printf 'installed: %s\n' "$(readlink -- "$install_prefix/current" 2>/dev/null || echo none)"
     printf 'processes: %s\n' "$(user_processes | wc -l)"
 }
 
@@ -939,11 +1131,11 @@ case $command in
     stage) cmd_stage "$@" ;;
     update) cmd_update "$@" ;;
     seed) cmd_seed "$@" ;;
-    run | scenario) /usr/bin/python3 "$tool_root/scripts/rehearse_update_run.py" "$root" "$self" run "$@" ;;
+    run | scenario) "$python_bin" "$tool_root/scripts/rehearse_update_run.py" "$root" "$self" run "$@" ;;
     compare) cmd_compare "$@" ;;
     launch) cmd_launch "$@" ;;
     ceditor) cmd_ceditor "$@" ;;
-    wm) cmd_app "$(command -v niri)" msg "$@" ;;
+    wm) require_linux_desktop wm; cmd_app "$(command -v niri)" msg "$@" ;;
     cleanup) require_init; cmd_stop; rm -rf -- "$root" ;;
     desktop) cmd_desktop "$@" ;;
     env) require_init; user_env "$@" ;;
@@ -955,8 +1147,8 @@ case $command in
     stop) cmd_stop ;;
     stop-daemon) cmd_stop_daemon ;;
     status) cmd_status ;;
-    __desktop) run_desktop "$@" ;;
-    __inner) run_inner ;;
+    __desktop) require_linux_desktop __desktop; run_desktop "$@" ;;
+    __inner) require_linux_desktop __inner; run_inner ;;
     -h | --help | '') usage ;;
     *) usage >&2; exit 2 ;;
 esac
