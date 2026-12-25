@@ -46,7 +46,19 @@ def checksum_file(directory, name, members):
 GH = r"""#!/bin/bash
 echo "$*" >> "$FIXTURE/gh.log"
 case "$1 $2" in
-    "release list") cat "$FIXTURE/published" 2>/dev/null ;;
+    "release list")
+        # A release in "held" is a prerelease.
+        if [[ " $* " == *" --exclude-pre-releases "* && -e $FIXTURE/held ]]; then
+            grep -vxFf "$FIXTURE/held" "$FIXTURE/published" || :
+        else
+            cat "$FIXTURE/published" 2>/dev/null
+        fi ;;
+    "release download")
+        # "leads" says which release each one names, as TAG NAME VERSION, and otherwise it is v0.2.4.
+        tag=$3
+        while [[ $1 != --dir ]]; do shift; done
+        version=$(sed -n "s/^$tag $4 //p" "$FIXTURE/leads" 2>/dev/null)
+        printf '{"version":"%s"}\n' "${version:-0.2.4}" > "$2/$4" ;;
     "api --hostname")
         case $4 in
             repos/*/git/ref/tags/*)
@@ -662,6 +674,7 @@ class ReleaseActions(unittest.TestCase):
         self.tag("0.2.4", "security")
         self.tag("0.2.5", "security", "actions")
         self.published("v0.2.3", "v0.2.5")
+        (self.root / "leads").write_text("v0.2.5 release-metadata.json 0.2.5\n")
         self.install_release_workflow()
         self.tag("0.2.6", "security", "actions")
         result = self.run_actions("admit", "v0.2.6")
@@ -736,6 +749,45 @@ class ReleaseActions(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.outputs()["sign"], "false")
         self.assertIn("v0.2.5 begins trust generation 3", result.stdout)
+
+    def test_a_release_that_leads_older_builds_on_in_place_of_a_failed_one_is_signed_locally(self):
+        self.install_release_workflow()
+        self.tag("0.2.4", "security", "actions")
+        # 0.2.5 begins generation 3 and fails its canaries: a prerelease that nobody else was offered.
+        self.tag("0.2.5", "security", "actions", generation=3)
+        self.published("v0.2.3", "v0.2.4", "v0.2.5")
+        (self.root / "held").write_text("v0.2.5\n")
+        self.tag("0.2.6", "security", "actions", generation=3)
+        result = self.run_actions("admit", "v0.2.6")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.outputs()["sign"], "false")
+        self.assertIn("No release that everybody was offered leads builds of trust generation 2 on, so v0.2.6 does",
+                      result.stdout)
+        # Once 0.2.6 is offered, Actions can sign again.
+        self.published("v0.2.6", "v0.2.5", "v0.2.4", "v0.2.3")
+        (self.root / "leads").write_text("v0.2.6 release-metadata-2.json 0.2.6\n")
+        self.tag("0.2.7", "security", "actions", generation=3)
+        result = self.run_actions("admit", "v0.2.7")
+        self.assertEqual(self.outputs()["sign"], "true", result.stdout + result.stderr)
+        # Nor does it sign after 0.2.6 is taken back, though 0.2.7, which names it, is still offered.
+        self.published("v0.2.7", "v0.2.6", "v0.2.5", "v0.2.4", "v0.2.3")
+        (self.root / "held").write_text("v0.2.5\nv0.2.6\n")
+        (self.root / "leads").write_text("v0.2.7 release-metadata-2.json 0.2.6\n")
+        self.tag("0.2.8", "security", "actions", generation=3)
+        result = self.run_actions("admit", "v0.2.8")
+        self.assertEqual(self.outputs()["sign"], "false", result.stdout + result.stderr)
+        self.assertIn("leads builds of trust generation 2 on, so v0.2.8 does", result.stdout)
+
+    def test_a_release_two_generations_after_the_last_offered_one_is_signed_locally(self):
+        self.install_release_workflow()
+        self.tag("0.2.4", "security", "actions")
+        self.tag("0.2.5", "security", "actions", generation=3)
+        self.published("v0.2.3", "v0.2.4", "v0.2.5")
+        (self.root / "held").write_text("v0.2.5\n")
+        self.tag("0.2.6", "security", "actions", generation=4)
+        result = self.run_actions("admit", "v0.2.6")
+        self.assertEqual(self.outputs()["sign"], "false", result.stdout + result.stderr)
+        self.assertIn("v0.2.6 begins trust generation 4", result.stdout)
 
     def test_a_version_is_signed_once_and_only_after_every_published_one(self):
         self.tag("0.2.4", "security", "actions")

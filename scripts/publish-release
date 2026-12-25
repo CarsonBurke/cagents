@@ -215,12 +215,10 @@ FILE_LISTS=false
 # bundle holds it as release-metadata.json. Published, each trust generation
 # has its own name (src/update/feed.rs): a release carries its own metadata
 # under its generation's name, and under each older generation's name the
-# metadata of the first release of the generation after it, which builds of
-# that older generation can verify and update to. Generation 1, up to 0.2.3,
-# reads release-metadata.json and accepts exactly one signature.
-metadata_name() {
-    if (($1 == 1)); then printf 'release-metadata.json\n'; else printf 'release-metadata-%s.json\n' "$1"; fi
-}
+# metadata of the first release of a later generation that everybody was
+# offered, which builds of that older generation can verify and update to.
+# Generation 1, up to 0.2.3, reads release-metadata.json and accepts exactly
+# one signature.
 
 # The trust generation of a tagged source; generation 1 predates them.
 generation_at() {
@@ -326,7 +324,7 @@ published_candidates() {
     jq -rs '
         .[][] | select(.draft == false) | .tag_name as $tag |
         ($tag | ltrimstr("v")) as $version |
-        [$tag, any(.assets[]?; .name == "cagents-\($version)-aarch64-apple-darwin.tar.gz")] | @tsv
+        [$tag, any(.assets[]?; .name == "cagents-\($version)-aarch64-apple-darwin.tar.gz"), .prerelease != true] | @tsv
     ' | sort -uV
 }
 
@@ -334,9 +332,11 @@ published_candidates() {
 # as `TAG GENERATION` lines. Publication takes them from GitHub: a tag pushed
 # but never published is no one's build, and no bridge. Read each release's
 # keys and generation at its verified commit. Releases from maintenance
-# branches count too, as their builds read this one. Offline --verify-only
-# takes every earlier release tag here.
-EARLIER=()
+# branches count too, as their builds read this one, and so do prereleases,
+# which the canaries run; but those are no bridge, as nobody else was offered
+# them, or they were taken back. Offline --verify-only takes every earlier
+# release tag here.
+EARLIER=() OFFERED=()
 declare -A EARLIER_COMMITS=() MACOS_READERS=()
 if "$VERIFY_ONLY"; then
     candidates=$(checkout_git tag --list 'v[0-9]*') || fail 'cannot list the release tags here'
@@ -346,7 +346,7 @@ else
         "repos/$REPOSITORY/releases?per_page=100" | published_candidates) \
         || fail 'cannot list the published releases'
 fi
-while IFS=$'\t' read -r earlier apple_silicon; do
+while IFS=$'\t' read -r earlier apple_silicon offered; do
     [[ $earlier =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || continue
     version_after "$VERSION" "${earlier#v}" || continue
     earlier_commit=$(checkout_git rev-parse --quiet --verify "refs/tags/$earlier^{commit}") \
@@ -356,6 +356,7 @@ while IFS=$'\t' read -r earlier apple_silicon; do
     earlier_generation=$(generation_at "$earlier_commit")
     EARLIER+=("$earlier $earlier_generation")
     EARLIER_COMMITS[$earlier]=$earlier_commit
+    if [[ $offered != false ]]; then OFFERED+=("$earlier $earlier_generation"); fi
     if [[ $apple_silicon == true ]]; then MACOS_READERS[$earlier_generation]=$earlier; fi
 done < <(sort -uV <<< "$candidates")
 if ! "$VERIFY_ONLY"; then
@@ -376,6 +377,15 @@ tags_of_generation() {
     local entry
     for entry in "${EARLIER[@]}"; do
         [[ ${entry##* } != "$1" ]] || printf '%s\n' "${entry% *}"
+    done
+}
+
+# The earlier releases of a generation after GENERATION that everybody was
+# offered, oldest first.
+offered_after_generation() {
+    local entry
+    for entry in "${OFFERED[@]}"; do
+        ((${entry##* } <= $1)) || printf '%s\n' "${entry% *}"
     done
 }
 
@@ -460,16 +470,12 @@ check_metadata() {
     verify_signature "$1/release-metadata.json" "$1/release-metadata.json.sig" "$WORK_DIR/allowed-signers" \
         || fail 'release-metadata.json.sig is not a signature by a key the tagged source trusts'
     # Every build of this generation reads this release, and so does every
-    # build of the generation before when this release begins its own: each
-    # must find a signature by a key it trusts, or it is stranded.
-    local readers=() reader
-    mapfile -t readers < <(tags_of_generation "$GENERATION")
-    if ((${#readers[@]} == 0 && GENERATION > 1)); then
-        mapfile -t readers < <(tags_of_generation "$((GENERATION - 1))")
-        # A release cannot begin generation 2 or later with no builds
-        # before it; finding none means the releases were not found.
-        ((${#readers[@]})) || fail "no release of generation $GENERATION or $((GENERATION - 1)) comes before $TAG here; fetch the release tags"
-    fi
+    # build of an older one that it leads on: each must find a signature by a
+    # key it trusts, or it is stranded.
+    local readers=() reader generation
+    for generation in "$GENERATION" "${LEADS_ON[@]}"; do
+        mapfile -t -O "${#readers[@]}" readers < <(tags_of_generation "$generation")
+    done
     for reader in "${readers[@]}"; do
         tagged_signers "${EARLIER_COMMITS[$reader]}" "$WORK_DIR/reader-signers" || fail "$reader trusts no release signing key"
         verify_signature "$1/release-metadata.json" "$1/release-metadata.json.sig" "$WORK_DIR/reader-signers" \
@@ -606,10 +612,6 @@ check_archive() {
 check_bridge() {
     local generation=$1 bridge=$2 directory=$3 name reader
     name=$(metadata_name "$generation")
-    [[ -f $directory/$name && ! -L $directory/$name && -f $directory/$name.sig && ! -L $directory/$name.sig ]] \
-        || fail "the bridge for generation $generation must hold $name and $name.sig"
-    jq -e --arg version "${bridge#v}" '.version == $version' "$directory/$name" >/dev/null 2>&1 \
-        || fail "the bridge metadata $name is not $bridge's"
     if ((generation == 1)); then
         [[ $(split_signatures "$directory/$name.sig" "$WORK_DIR/bridge-signatures") == 1 ]] \
             || fail "the bridge signature $name.sig must be exactly one signature, the only form generation 1 reads"
@@ -621,6 +623,58 @@ check_bridge() {
         tagged_signers "${EARLIER_COMMITS[$reader]}" "$WORK_DIR/bridge-signers" || fail "$reader trusts no release signing key"
         verify_signature "$directory/$name" "$directory/$name.sig" "$WORK_DIR/bridge-signers" \
             || fail "the bridge metadata $name is not signed by a key $reader trusts"
+    done
+}
+
+# What builds of each older generation read under its name, in
+# $WORK_DIR/bridges: the oldest release of a later generation that everybody was
+# offered and that leads them on itself. One that nobody was offered, or that was
+# taken back, leads nobody on. Without any, this release does.
+LEADS_ON=()
+find_bridges() {
+    local generation name bridge leaders
+    mkdir "$WORK_DIR/bridges"
+    for ((generation = 1; generation < GENERATION; generation++)); do
+        name=$(metadata_name "$generation")
+        bridge=
+        mapfile -t leaders < <(offered_after_generation "$generation")
+        if "$VERIFY_ONLY" && ((${#leaders[@]})); then
+            # Offline, the files given say which of them it is, or that nobody
+            # was offered any.
+            [[ -n $BRIDGE_DIR ]] || fail "$TAG carries ${leaders[0]}'s metadata as $name; pass the published files with --bridge DIR"
+            cp -- "$BRIDGE_DIR/$name" "$BRIDGE_DIR/$name.sig" "$WORK_DIR/bridges/" 2>/dev/null \
+                || fail "--bridge $BRIDGE_DIR must hold $name and $name.sig, as ${leaders[0]} published them"
+            bridge=v$(metadata_version "$WORK_DIR/bridges/$name")
+            [[ " ${leaders[*]} $TAG " == *" $bridge "* ]] || fail "the bridge metadata $name is not ${leaders[0]}'s"
+            [[ $bridge != "$TAG" ]] || bridge=
+        else
+            # Publication carries the bytes the bridge release serves, and a
+            # supplied copy must match them.
+            bridge=$(first_release_leading_on "$name" "$WORK_DIR/bridges" "${leaders[@]}") || exit 1
+            if [[ -n $bridge && -n $BRIDGE_DIR ]]; then
+                cmp -s -- "$BRIDGE_DIR/$name" "$WORK_DIR/bridges/$name" \
+                    && cmp -s -- "$BRIDGE_DIR/$name.sig" "$WORK_DIR/bridges/$name.sig" \
+                    || fail "--bridge $BRIDGE_DIR differs from what $bridge publishes as $name"
+            fi
+        fi
+        if [[ -n $bridge ]]; then
+            check_bridge "$generation" "$bridge" "$WORK_DIR/bridges"
+            continue
+        fi
+        # Builds of that generation will keep seeing this release even after
+        # later ones ship, so it must serve every platform they run on.
+        "$MACOS" || [[ -z ${MACOS_READERS[$generation]:-} ]] \
+            || fail "$TAG needs the Apple Silicon build to bridge trust generation $generation, which shipped it in ${MACOS_READERS[$generation]}"
+        # None before it means that the releases were not found.
+        [[ -n $(tags_of_generation "$generation") ]] \
+            || fail "no release of generation $generation comes before $TAG here; fetch the release tags"
+        if ((generation == 1)); then
+            [[ $(split_signatures "$DIST_DIR/release-metadata.json.sig" "$WORK_DIR/own-signatures") == 1 ]] \
+                || fail "$TAG begins generation $GENERATION, so its signature must be exactly one signature, the only form generation 1 reads"
+        fi
+        LEADS_ON+=("$generation")
+        cp -- "$DIST_DIR/release-metadata.json" "$WORK_DIR/bridges/$name"
+        cp -- "$DIST_DIR/release-metadata.json.sig" "$WORK_DIR/bridges/$name.sig"
     done
 }
 
@@ -700,6 +754,8 @@ served_assets() {
     jq -c '[.assets[] | {name, id, size, updated_at}] | sort_by(.name)' <<< "$1"
 }
 
+# What a release's body says from the moment everybody is offered it.
+OFFERED_MARKER='<!-- offered to everybody -->'
 # What the release on GitHub must be for the step at hand, and what to say of it.
 if [[ $ON_GITHUB == offer ]]; then
     EXPECTED_STATE='.draft == false and .prerelease == true' WORK_NAME=prerelease
@@ -725,6 +781,9 @@ if [[ -n $ON_GITHUB ]]; then
         # Nor is a withdrawn release made the latest again.
         *) fail "$TAG is published already, and not as a prerelease" ;;
     esac
+    # Taken back, it is a prerelease again, and its canaries once passed.
+    jq -e --arg marker "$OFFERED_MARKER" '.body // "" | contains($marker) | not' <<< "$served_release" >/dev/null \
+        || fail "$TAG was offered to everybody before and taken back, so it is not offered again; release the next version"
     RELEASE_ASSETS=$(served_assets "$served_release")
     served_names=$(jq -r '.assets[].name' <<< "$served_release")
     if [[ $ON_GITHUB == offer ]]; then
@@ -755,13 +814,6 @@ if [[ -n $ON_GITHUB ]]; then
     DIST_DIR=$WORK_DIR/from-release
 fi
 
-# The bridge must serve every platform already using the preceding generation.
-# That generation will keep seeing this release even after later ones ship.
-if ((GENERATION > PREVIOUS_GENERATION)) && ! "$MACOS"; then
-    macos_reader=${MACOS_READERS[$PREVIOUS_GENERATION]:-}
-    [[ -z $macos_reader ]] || fail "$TAG needs the Apple Silicon build to bridge trust generation $PREVIOUS_GENERATION, which shipped it in $macos_reader"
-fi
-
 # A private snapshot keeps uploads and comparisons bound to the bytes validated here.
 mkdir "$WORK_DIR/bundle"
 for asset in "${BUNDLE_ASSETS[@]}"; do
@@ -770,6 +822,7 @@ done
 DIST_DIR=$WORK_DIR/bundle
 check_asset_set "$DIST_DIR"
 check_checksums "$DIST_DIR"
+find_bridges
 check_metadata "$DIST_DIR"
 check_archive "$DIST_DIR" "$FULL_ARCHIVE" cagents dev.cagents.Cagents
 check_archive "$DIST_DIR" "$EDITOR_ARCHIVE" ceditor io.github.cagents.ceditor
@@ -786,46 +839,6 @@ if [[ -z $ON_GITHUB ]]; then
     "$ROOT_DIR/scripts/smoke-release-artifacts" "${smoke_args[@]}"
 fi
 
-# What builds of older generations read under their names: the first release
-# of the generation after theirs, which may be this one.
-mkdir "$WORK_DIR/bridges"
-for ((generation = 1; generation < GENERATION; generation++)); do
-    name=$(metadata_name "$generation")
-    # Not `| head -n1`, which may exit before the rest is written: that ends
-    # this script on SIGPIPE, saying nothing.
-    bridge=$(tags_of_generation "$((generation + 1))")
-    bridge=${bridge%%$'\n'*}
-    if [[ -z $bridge ]]; then
-        # This release begins its generation, so builds of the one before
-        # read its own metadata, which must then be signed the way they read.
-        ((generation == GENERATION - 1)) || fail "no release begins trust generation $((generation + 1))"
-        if ((generation == 1)); then
-            [[ $(split_signatures "$DIST_DIR/release-metadata.json.sig" "$WORK_DIR/own-signatures") == 1 ]] \
-                || fail "$TAG begins generation $GENERATION, so its signature must be exactly one signature, the only form generation 1 reads"
-        fi
-        cp -- "$DIST_DIR/release-metadata.json" "$WORK_DIR/bridges/$name"
-        cp -- "$DIST_DIR/release-metadata.json.sig" "$WORK_DIR/bridges/$name.sig"
-        continue
-    fi
-    if "$VERIFY_ONLY"; then
-        [[ -n $BRIDGE_DIR ]] || fail "$TAG carries $bridge's metadata as $name; pass the published files with --bridge DIR"
-        cp -- "$BRIDGE_DIR/$name" "$BRIDGE_DIR/$name.sig" "$WORK_DIR/bridges/" 2>/dev/null \
-            || fail "--bridge $BRIDGE_DIR must hold $name and $name.sig, as $bridge published them"
-    else
-        # Publication carries the bytes the bridge release serves, and a
-        # supplied copy must match them.
-        command -v gh >/dev/null 2>&1 || fail 'required command not found: gh'
-        GH_HOST=github.com GH_PROMPT_DISABLED=1 gh release download "$bridge" --repo "$REPOSITORY" \
-            --dir "$WORK_DIR/bridges" --pattern "$name" --pattern "$name.sig" \
-            || fail "cannot download $name from the published $bridge"
-        if [[ -n $BRIDGE_DIR ]]; then
-            cmp -s -- "$BRIDGE_DIR/$name" "$WORK_DIR/bridges/$name" \
-                && cmp -s -- "$BRIDGE_DIR/$name.sig" "$WORK_DIR/bridges/$name.sig" \
-                || fail "--bridge $BRIDGE_DIR differs from what $bridge publishes as $name"
-        fi
-    fi
-    check_bridge "$generation" "$bridge" "$WORK_DIR/bridges"
-done
 if ((GENERATION == 1)); then
     [[ $(split_signatures "$DIST_DIR/release-metadata.json.sig" "$WORK_DIR/own-signatures") == 1 ]] \
         || fail "generation 1 reads exactly one signature in release-metadata.json.sig"
@@ -1083,6 +1096,17 @@ else
     [[ $(served_assets "$release") == "$RELEASE_ASSETS" ]] \
         || fail "the $WORK_NAME of $TAG changed while it was verified; run this again"
     mv -- "$WORK_DIR/release" "$WORK_DIR/downloaded"
+    # A release offered or taken back since can lead an older generation
+    # elsewhere now. A draft can name it yet; a prerelease stays as it is.
+    remedy='make and rehearse the draft again'
+    [[ $ON_GITHUB != offer ]] || remedy='release the next version'
+    for ((generation = 1; generation < GENERATION; generation++)); do
+        name=$(metadata_name "$generation")
+        leads_to=$(metadata_version "$WORK_DIR/downloaded/$name")
+        must_lead_to=$(metadata_version "$WORK_DIR/upload/$name")
+        [[ $leads_to == "$must_lead_to" ]] \
+            || fail "$TAG leads builds of trust generation $generation to ${leads_to:-nothing}, not to $must_lead_to as the releases on GitHub now ask; $remedy"
+    done
 fi
 check_asset_set "$WORK_DIR/downloaded" --published
 for asset in "${ASSETS[@]}"; do
@@ -1121,10 +1145,11 @@ if "$DRAFT"; then
     exit 0
 fi
 if [[ $ON_GITHUB == offer ]]; then
+    jq -r --arg marker "$OFFERED_MARKER" '"\(.body // "")\n\($marker)"' <<< "$release" > "$NOTES"
     # One request, so a cut-off leaves a prerelease or the latest release and
     # nothing between them.
     gh api --hostname github.com --method PATCH "repos/$REPOSITORY/releases/$RELEASE_ID" \
-        -F prerelease=false -f make_latest=true --jq .html_url
+        -F prerelease=false -f make_latest=true -F "body=@$NOTES" --jq .html_url
     printf '%s is the latest release: every installed cagents offers it.\n' "$TAG"
     exit 0
 fi

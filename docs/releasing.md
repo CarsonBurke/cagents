@@ -677,11 +677,20 @@ pushing a tag any other way skips these checks.
    them, except the smoke install. It refuses if the metadata hasn't the digest
    that was rehearsed, or for a local release the signed bundle's; if a file
    list or pieces are missing for either platform; if FILE is not about this
-   version and digest; or if any asset changes while it reads them. A
-   release that is no prerelease any more is never offered again, so one that
-   was withdrawn stays withdrawn. It then ends the prerelease and makes the
-   release GitHub's latest in one request, and every installed cagents offers
-   it within six hours.
+   version and digest; if any asset changes while it reads them; or if the
+   release was offered before and [taken back](#taking-a-release-back). It then
+   ends the prerelease, makes the release GitHub's latest and notes in its
+   description that it was offered, in one request, and every installed cagents
+   offers it within six hours.
+
+   The digest comes from the rehearsal's record on the build host, which another
+   rehearsal of the version removes, or from the signed bundle here. If both
+   are gone, take the one that `publish` printed for the canaries' file:
+
+   ```bash
+   scripts/publish-release --version VERSION --offer METADATA_SHA256 --canaries FILE
+   mise run release -- offer VERSION   # the version bump
+   ```
 
    Finally, once GitHub names it the latest, it opens the pull request that sets
    main to the next patch version (`scripts/release bump`) and lands it with
@@ -752,6 +761,25 @@ speaks, as for any published release. Go on with the next version:
    lists a release nobody was offered.
 4. Land that, then cut the next version from a commit with the fix.
 
+If the failed release began a trust generation, the next one cannot go back to
+the generation before, and is signed locally with a key that generation trusts:
+see [Trust generations](#trust-generations).
+
+### Taking a release back
+
+1. Make the last good release the latest again, so that nobody is offered the
+   withdrawn one any more:
+   `gh release edit vPREVIOUS -R CarsonBurke/cagents --latest`
+2. Then make the withdrawn one a prerelease, or later releases could still lead
+   builds of an older [trust generation](#trust-generations) to it:
+   `gh release edit vVERSION -R CarsonBurke/cagents --prerelease`
+
+Change nothing else about it, and never delete it: the computers that took it
+update from it, as after failed canaries. Its description says that it was
+offered (`<!-- offered to everybody -->`, which GitHub's page doesn't show), so
+`offer` refuses it from then on, whatever the canaries' file says. Release the
+next version instead.
+
 ### Rehearsing
 
 When the target release bundles Ceditor, `release rehearse` opens the installed
@@ -776,7 +804,7 @@ under the next patch version and add the tag to `ABANDONED_TAGS` in
 published release. Publication already reads earlier releases from GitHub, so
 an abandoned tag is no one's build and no bridge. The list also takes the tag of
 a prerelease that [failed its canaries](#canaries), which remains published and
-an update source. `v0.2.5` is abandoned: its
+an update source, but is no bridge. `v0.2.5` is abandoned: its
 Linux build crashed with SIGILL on CPUs that lacked its build host's
 instructions, so 0.2.6 is the first release after 0.2.4. `v0.2.7` is abandoned: its Apple Silicon disk image could not be built because `hdiutil` sized the image too small for its payload, so 0.2.8 is the first release after 0.2.6. `v0.2.10` is abandoned: Apple's linker on the macOS runner image of December 7 could not link the daemon, which referenced the address of an initializer entry that linker gives none, so 0.2.11 was to be the first release after 0.2.9. `v0.2.11` is abandoned: its source retired protocol 283, which 0.2.9 serves, so 0.2.9 could not have updated to it live; 0.2.12 is the first release after 0.2.9. `v0.2.13` is abandoned: its source retired protocol 304, which 0.2.12 serves, so 0.2.12 could not have updated to it live; 0.2.14 was to be the first release after 0.2.12. `v0.2.14` is abandoned: updating a 0.2.12 install with the Permission reviewer on failed its recovery check, because the update closed the legacy reviewer's chat that the pre-update census still expected; 0.2.15 is the first release after 0.2.12. `v0.2.16` is abandoned: `scripts/release-actions` declared a top-level Bash 4 associative array (`declare -A`), which failed under macOS's Bash 3.2 in `Qualify the Apple Silicon bundle`; 0.2.17 was to be the first release after 0.2.15. `v0.2.17` is abandoned: `packaging/macos/smoke` checked contender refusal for the old lock-contention message instead of the updated user-facing message (`another update or window launch is in progress`) in `Qualify the Apple Silicon bundle`; 0.2.18 is the first release after 0.2.15.
 
@@ -816,12 +844,22 @@ generation 1 (up to 0.2.3, which also accepts only one signature),
 `release-metadata-2.json` for generation 2 (from 0.2.4), and so on.
 
 A release publishes its own metadata under its generation's name. Under each
-older generation's name it carries the metadata of the release that began the
-next generation, byte for byte. A build of an older generation is offered that
-release, installs it, and from there reaches the current one. Each step is
-signed with a key the build taking it already trusts. 0.2.4 begins generation
-2: every later release carries 0.2.4's metadata as `release-metadata.json`.
-Never delete a release that began a generation.
+older generation's name it carries, byte for byte, the metadata of that
+generation's bridge: the first release of a later generation that everybody was
+offered. A build of an older generation is offered the bridge, installs it, and
+from there reaches the current release. Each step is signed with a key the build
+taking it already trusts. 0.2.4 begins generation 2: every later release carries
+0.2.4's metadata as `release-metadata.json`. Never delete a release that began a
+generation.
+
+A release that failed its [canaries](#canaries) or was [taken
+back](#taking-a-release-back) is no bridge. If no other release of a later
+generation was offered, the next one is the bridge itself: it carries its own
+metadata under the older name too, and builds of the older generation must
+trust its signature. When 0.3.1 begins generation 3 and fails its canaries,
+0.3.2 is the bridge from generation 2, whether it is of generation 3 or already
+of 4. Later releases name 0.3.2, and need only a key that their own generation
+trusts.
 
 `publish-release` refuses a release that would strand anyone. For each earlier
 published release, it checks that the local tag resolves to the same commit as
@@ -831,17 +869,22 @@ a maintenance branch, as 0.2.3 was, also read the new release.
 
 - Its signature must verify with the keys of its tagged source, and with those
   of every earlier release tag of its generation.
-- A release that begins a generation must verify with the keys of every
-  release of the generation before. When that generation is 1, it must hold
-  exactly one signature.
-- If the preceding generation shipped Apple Silicon builds, the bridge must
-  carry an Apple Silicon build. Publication checks the published release assets.
+- A release that is itself the bridge from an older generation must verify with
+  the keys of every release of that one too. When that generation is 1, it must
+  hold exactly one signature.
+- If that generation shipped Apple Silicon builds, the bridge must carry an
+  Apple Silicon build. Publication checks the published release assets.
 - A generation follows the one before it, never skipping one or going back.
-- The metadata it carries for older generations must be the one their
-  generation's successor published, signed as those builds read it. For
-  publication, it downloads them from GitHub and compares any `--bridge DIR`
-  copy. `--verify-only` reads them from `--bridge DIR`, which holds them under
-  their published names.
+  Prereleases count here, since the canaries run them: a failed release uses up
+  its generation as it does its number.
+- The metadata it carries for older generations must be the one their bridges
+  published, signed as those builds read it. For publication, it downloads them
+  from GitHub and compares any `--bridge DIR` copy. `--verify-only` reads them
+  from `--bridge DIR`, which holds them under their published names, and takes
+  the version in each for that generation's bridge.
+- Offering or taking back a release can change the bridges of one still on its
+  way. A draft is then made and rehearsed again. A prerelease can't be changed
+  any more, so `offer` refuses it and the next version is released instead.
 
 `cagents upgrade VERSION` run on an older generation, for a version past its
 bridge, reads the bridge's metadata and refuses it; it updates to the bridge
@@ -952,7 +995,8 @@ The workflow's jobs:
   live-update source. `publish --actions` runs this admission before it
   pushes, so a tag that a release published after its cut invalidates is
   never pushed. It admits the tag for signing only when all of these hold:
-  - the tag does not begin a trust generation;
+  - the tag does not begin a trust generation, and is not the bridge from an
+    older one;
   - every published release of its generation trusts the Actions key, as
     `publish-release` requires;
   - the tagged `release-keys.pub` lists exactly the repository variable

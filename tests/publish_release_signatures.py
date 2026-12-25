@@ -501,10 +501,10 @@ class PublisherSignatures(unittest.TestCase):
         names = ("release-metadata.json", "release-metadata.json.sig")
         self.published("0.2.4", self.bundle("0.2.4", ["old"]), {name: name for name in names})
 
-    def desktop_bundle(self, version="0.2.5", *, appimage=True, macos=True, dmg=True, variant=""):
-        dist = self.bundle(version, ["new"], variant=variant, macos=macos, appimage=appimage)
+    def desktop_bundle(self, version="0.2.5", *, appimage=True, macos=True, dmg=True, variant="", signers=("new",)):
+        dist = self.bundle(version, list(signers), variant=variant, macos=macos, appimage=appimage)
         if dmg:
-            self.add_disk_images(dist, version, ["new"])
+            self.add_disk_images(dist, version, list(signers))
         return dist
 
     def test_modern_drafts_require_desktop_assets_even_from_a_pre_integration_source(self):
@@ -613,7 +613,10 @@ class PublisherSignatures(unittest.TestCase):
                            "not signed by a key v0.2.3 trusts")
         self.assertRefused(self.verify("0.2.5", release, "--bridge", str(self.bundle("0.2.4", ["old", "old"]))),
                            "exactly one signature")
-        self.assertRefused(self.verify("0.2.5", release, "--bridge", str(release)), "is not v0.2.4's")
+        self.release("0.2.6", ["old", "new"])
+        self.assertRefused(self.verify("0.2.5", release, "--bridge", str(self.bundle("0.2.6", ["old"]))), "is not v0.2.4's")
+        # A release that leads an older generation on itself answers to its keys.
+        self.assertRefused(self.verify("0.2.5", release, "--bridge", str(release)), "not signed by a key v0.2.3 trusts")
 
     def test_every_build_of_a_generation_must_verify_its_later_releases(self):
         # 0.2.6 trusts only the next key; builds of 0.2.4 and 0.2.5 do not.
@@ -776,7 +779,8 @@ class PublisherSignatures(unittest.TestCase):
         self.assertFalse(any(line.startswith("release upload") for line in log))
         self.assertEqual(sum("--method" in line for line in log), 1)
         after = json.loads((self.directory / "github/releases/v0.2.20/release.json").read_text())
-        self.assertEqual(after, before | {"prerelease": False})
+        self.assertEqual(after, before | {"prerelease": False,
+                                          "body": before["body"] + "\n<!-- offered to everybody -->\n"})
         # A withdrawn release is a full one that isn't the latest, and isn't made it again.
         (self.directory / "github/latest").write_text("v0.2.4")
         self.assertRefused(self.offer("0.2.20", digest), "published already, and not as a prerelease")
@@ -845,6 +849,95 @@ class PublisherSignatures(unittest.TestCase):
         result = self.offer("0.2.21", following_digest)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual((self.state("0.2.20"), self.latest()), ("prerelease", "v0.2.21"))
+
+    def trial(self, version: str, generation: int, signer: str) -> str:
+        """Publishes VERSION of GENERATION, signed by SIGNER, as a prerelease; the digest of its metadata."""
+        if not self.git("tag", "--list", f"v{version}"):
+            self.release(version, ["old", "next"], generation=generation)
+        release = self.leave_draft(version, self.desktop_bundle(version, signers=[signer]))
+        digest = hashlib.sha256((release / "release-metadata.json").read_bytes()).hexdigest()
+        result = self.promote(version, digest)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return digest
+
+    def assertOffered(self, version: str, digest: str):
+        result = self.offer(version, digest)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.state(version), "latest")
+
+    def leads_to(self, version: str) -> dict[int, str]:
+        """The release that VERSION's release names to the builds of each trust generation."""
+        names = (self.directory / f"github/releases/v{version}/assets").glob("release-metadata*.json")
+        return {int(path.stem.removeprefix("release-metadata").removeprefix("-") or 1):
+                json.loads(path.read_text())["version"] for path in names}
+
+    def take_back(self, version: str, latest: str):
+        """What an owner does to a release that was offered: another one is the latest, then VERSION a prerelease."""
+        (self.directory / "github/latest").write_text(f"v{latest}")
+        path = self.directory / f"github/releases/v{version}/release.json"
+        path.write_text(json.dumps(json.loads(path.read_text()) | {"prerelease": True}))
+
+    def test_older_generations_are_never_led_to_a_release_that_failed_its_canaries(self):
+        self.publish_draft_predecessors()
+        # 0.2.20 begins generation 3 and fails its canaries, so 0.2.21 begins it for everybody else.
+        failed = self.trial("0.2.20", 3, "old")
+        self.assertEqual(self.leads_to("0.2.20"), {1: "0.2.4", 2: "0.2.20", 3: "0.2.20"})
+        self.release("0.2.21", ["old", "next"], generation=3)
+        # Generation 2 doesn't know the key that generation 3 brought.
+        self.assertRefused(self.publish("0.2.21", self.desktop_bundle("0.2.21", signers=["next"]), "--draft"),
+                           "is not signed by a key v0.2.4 trusts")
+        fixed = self.trial("0.2.21", 3, "old")
+        self.assertEqual(self.leads_to("0.2.21"), {1: "0.2.4", 2: "0.2.21", 3: "0.2.21"})
+        self.assertOffered("0.2.21", fixed)
+        # From there on the new key is enough, and the failed one is nobody's way.
+        self.assertOffered("0.2.22", self.trial("0.2.22", 3, "next"))
+        self.assertEqual(self.leads_to("0.2.22"), {1: "0.2.4", 2: "0.2.21", 3: "0.2.22"})
+        self.assertRefused(self.offer("0.2.20", failed), "refusing to publish v0.2.20: ")
+
+    def test_a_release_may_begin_several_generations_that_nobody_was_offered(self):
+        self.publish_draft_predecessors()
+        self.trial("0.2.20", 3, "old")
+        # Going back would leave generation 3, which the canaries run, without a name of its own.
+        self.release("0.2.21", ["old", "next"], generation=2)
+        self.assertRefused(self.publish("0.2.21", self.desktop_bundle("0.2.21", signers=["old"]), "--draft"),
+                           "is trust generation 2 after generation 3")
+        # The canaries trust the next key, but generation 2 doesn't, and it has no other way on either.
+        self.release("0.2.22", ["old", "next"], generation=4)
+        self.assertRefused(self.publish("0.2.22", self.desktop_bundle("0.2.22", signers=["next"]), "--draft"),
+                           "is not signed by a key v0.2.4 trusts")
+        self.assertOffered("0.2.22", self.trial("0.2.22", 4, "old"))
+        self.assertEqual(self.leads_to("0.2.22"), {1: "0.2.4", 2: "0.2.22", 3: "0.2.22", 4: "0.2.22"})
+        self.assertOffered("0.2.23", self.trial("0.2.23", 4, "next"))
+        self.assertEqual(self.leads_to("0.2.23"), {1: "0.2.4", 2: "0.2.22", 3: "0.2.22", 4: "0.2.23"})
+
+    def test_older_generations_are_not_led_to_a_release_that_was_taken_back(self):
+        self.publish_draft_predecessors()
+        first = self.trial("0.2.20", 3, "old")
+        self.assertOffered("0.2.20", first)
+        self.assertOffered("0.2.21", self.trial("0.2.21", 3, "next"))
+        waiting = self.trial("0.2.22", 3, "old")
+        self.assertEqual(self.leads_to("0.2.22"), {1: "0.2.4", 2: "0.2.20", 3: "0.2.22"})
+        self.take_back("0.2.20", latest="0.2.21")
+        # One made before that still names it.
+        self.assertRefused(self.offer("0.2.22", waiting),
+                           "v0.2.22 leads builds of trust generation 2 to 0.2.20, not to 0.2.22 as the releases on "
+                           "GitHub now ask; release the next version")
+        self.assertRefused(self.offer("0.2.20", first), "v0.2.20 was offered to everybody before and taken back")
+        # 0.2.21 names it too, so it is nobody's way either, and only a release that generation 2 can verify is.
+        self.release("0.2.23", ["old", "next"], generation=3)
+        self.assertRefused(self.publish("0.2.23", self.desktop_bundle("0.2.23", signers=["next"]), "--draft"),
+                           "is not signed by a key v0.2.4 trusts")
+        self.assertOffered("0.2.23", self.trial("0.2.23", 3, "old"))
+        self.assertEqual(self.leads_to("0.2.23"), {1: "0.2.4", 2: "0.2.23", 3: "0.2.23"})
+        self.assertOffered("0.2.24", self.trial("0.2.24", 3, "next"))
+        self.assertEqual(self.leads_to("0.2.24"), {1: "0.2.4", 2: "0.2.23", 3: "0.2.24"})
+
+    def test_a_release_that_was_taken_back_is_not_offered_again(self):
+        _, digest = self.in_trial()
+        self.assertOffered("0.2.20", digest)
+        self.take_back("0.2.20", latest="0.2.4")
+        self.assertRefused(self.offer("0.2.20", digest), "v0.2.20 was offered to everybody before and taken back")
+        self.assertEqual((self.state("0.2.20"), self.latest()), ("prerelease", "v0.2.4"))
 
     def test_the_tagged_source_checks_the_file_lists_it_made(self):
         self.publish_draft_predecessors()
@@ -994,6 +1087,11 @@ class PublisherSignatures(unittest.TestCase):
         archive.write_bytes(original)
         # What generation 1 builds read must still be what 0.2.4 serves.
         shutil.copyfile(release / "release-metadata.json", assets / "release-metadata.json")
+        self.assertRefused(self.promote("0.2.5", digest),
+                           "leads builds of trust generation 1 to 0.2.5, not to 0.2.4 as the releases on GitHub now ask; "
+                           "make and rehearse the draft again")
+        bridge = json.loads((self.directory / "github/releases/v0.2.4/assets/release-metadata.json").read_text())
+        (assets / "release-metadata.json").write_text(json.dumps(bridge))
         self.assertRefused(self.promote("0.2.5", digest), "GitHub served different bytes for release-metadata.json")
         self.assertIn('"draft": true', (self.directory / "github/releases/v0.2.5/release.json").read_text())
 
