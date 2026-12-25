@@ -206,7 +206,7 @@ impl Hosted {
                 Some(snapshot) => {
                     let title = session.map(|session| session.title.clone());
                     if self.note(title, chat, &snapshot) {
-                        keep.push(chat.clone());
+                        keep.push(named(chat, &snapshot));
                     }
                 }
                 None => {
@@ -235,13 +235,28 @@ impl Hosted {
                 eprintln!("Not every chat at rest said its permission mode in time");
                 break;
             }
-            if let Some(snapshot) = asked.about(&chat)
-                && self.note(None, &chat, &snapshot)
-            {
-                keep.push(chat);
+            if let Some(snapshot) = asked.about(&chat) {
+                self.note_at_rest(&chat, &snapshot, &mut keep);
             }
         }
         impact.map(drop)
+    }
+
+    /// Notes what `snapshot` shows of `chat`, whose mode counts unless one of
+    /// `keep` speaks for its conversation. The service may not have listed the
+    /// name that tells so.
+    fn note_at_rest(
+        &mut self,
+        chat: &crate::chat::Session,
+        snapshot: &crate::chat::Snapshot,
+        keep: &mut Vec<crate::chat::Session>,
+    ) {
+        let named = named(chat, snapshot);
+        if keep.iter().any(|it| is_same_conversation(it, &named)) {
+            self.names.extend(EndedName::observe(chat, Some(snapshot)));
+        } else if self.note(None, chat, snapshot) {
+            keep.push(named);
+        }
     }
 
     /// Notes what `snapshot` shows of `chat`, which ends with the service. The
@@ -359,6 +374,13 @@ impl EndedName {
             conversation: name_of(chat, snapshot)?.clone(),
         })
     }
+}
+
+/// `chat` with the name that its `snapshot` may have for its conversation.
+fn named(chat: &crate::chat::Session, snapshot: &crate::chat::Snapshot) -> crate::chat::Session {
+    let mut named = chat.clone();
+    named.launch.session_id = name_of(chat, Some(snapshot)).cloned();
+    named
 }
 
 /// The provider's name for the conversation of `chat`, if the service or its
@@ -1562,6 +1584,46 @@ mod tests {
         chat.launch.session_id = None;
         let unnamed = noted(&chat, at_rest(Some("readOnly")));
         assert_eq!(unnamed, [mode_of(&chat, "readOnly", false)]);
+    }
+
+    /// Also where only what it shows tells that both are one conversation.
+    #[test]
+    fn an_earlier_chat_of_a_conversation_does_not_tell_its_mode() {
+        let chat = |conversation: Option<&str>| -> crate::chat::Session {
+            serde_json::from_value(serde_json::json!({
+                "id": TerminalId::new(),
+                "launch": {
+                    "provider": "Codex",
+                    "recipe": {
+                        "program": "codex",
+                        "arguments": [],
+                        "working_directory": "/repo",
+                        "environment": {},
+                    },
+                    "session_id": conversation,
+                },
+            }))
+            .unwrap()
+        };
+        let shown = |conversation: &str, mode: &str| crate::chat::Snapshot {
+            ready: true,
+            session_id: Some(conversation.into()),
+            permission_mode: Some(mode.into()),
+            ..Default::default()
+        };
+        let (last, earlier, other) = (chat(Some("one")), chat(None), chat(None));
+        let mut hosted = Hosted::default();
+        let mut keep = vec![last];
+        hosted.note_at_rest(&earlier, &shown("one", "yolo"), &mut keep);
+        assert!(hosted.modes.is_empty());
+        assert_eq!(keep.len(), 1);
+        hosted.note_at_rest(&other, &shown("two", "readOnly"), &mut keep);
+        let earlier_of_other = chat(Some("two"));
+        hosted.note_at_rest(&earlier_of_other, &shown("two", "yolo"), &mut keep);
+        let modes: Vec<_> = hosted.modes.iter().map(|it| (it.chat, &*it.mode)).collect();
+        assert_eq!(modes, [(other.id, "readOnly")]);
+        let names: Vec<_> = hosted.names.iter().map(|it| it.chat).collect();
+        assert_eq!(names, [earlier.id, other.id, earlier_of_other.id]);
     }
 
     /// Oh My Pi has no permission mode to note, and the service may tell the
