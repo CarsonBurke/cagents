@@ -482,6 +482,32 @@ fn a_refusing_hook_is_reported_in_its_own_words_and_a_fixed_commit_goes_through(
     );
 }
 
+/// Device files commits from whichever folder it shows.
+#[cfg(unix)]
+#[test]
+fn a_commit_from_a_folder_of_the_checkout_takes_all_that_is_staged() {
+    let directory = staged_behind_hook("exit 0");
+    let folder = directory.path().join("folder");
+    fs::create_dir(&folder).unwrap();
+    let outcome = HistoryMutations::new(&service())
+        .commit(
+            &CommitRequest {
+                worktree: folder.clone(),
+                message: "subject".into(),
+            },
+            &CancellationToken::new(),
+        )
+        .unwrap();
+    assert!(
+        matches!(outcome, CommitOutcome::Created { .. }),
+        "{outcome:?}"
+    );
+    assert_eq!(
+        git_output(&folder, &["show", "HEAD:file.txt"]),
+        b"changed\n"
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn a_cancelled_commit_stops_its_hook_and_leaves_the_index_unlocked() {

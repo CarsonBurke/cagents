@@ -354,7 +354,9 @@ impl Cagents {
                 }
                 let writes_commit = matches!(
                     action,
-                    device_ui::Action::CommitMessage(_) | device_ui::Action::Loaded { .. }
+                    device_ui::Action::CommitMessage(_)
+                        | device_ui::Action::Committed { .. }
+                        | device_ui::Action::Loaded { .. }
                 );
                 let task = self.update_device(action);
                 if writes_commit {

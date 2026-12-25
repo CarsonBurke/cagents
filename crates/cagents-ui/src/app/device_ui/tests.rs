@@ -1,5 +1,6 @@
 use super::*;
 use crate::agent::Provider;
+use crate::repository::{CommitOutcome, MutationFailure};
 use crate::workspace_model::{
     ModelProject,
     delta::{EditEffects, EditReceipt},
@@ -4245,12 +4246,8 @@ fn committing_clears_only_an_unedited_message_on_success() {
     drop(app.update_device(Action::CommitMessage("Fix startup".into())));
     for (edit, result, expected) in [
         (None, Err("Commit rejected".into()), "Fix startup"),
-        (
-            Some("Next change"),
-            Ok(Reply::Text("Committed".into())),
-            "Next change",
-        ),
-        (None, Ok(Reply::Text("Committed again".into())), ""),
+        (Some("Next change"), Ok(committed()), "Next change"),
+        (None, Ok(committed()), ""),
     ] {
         drop(app.update_device(Action::Git(GitOperation::Commit {
             message: app.device_ui.commit_message.clone(),
@@ -4258,12 +4255,241 @@ fn committing_clears_only_an_unedited_message_on_success() {
         if let Some(edit) = edit {
             drop(app.update_device(Action::CommitMessage(edit.into())));
         }
-        drop(app.update_device(Action::Loaded {
+        drop(app.update_device(Action::Committed {
             generation: app.device_ui.generation,
             result,
         }));
         assert_eq!(app.device_ui.commit_message, expected);
         assert!(!app.device_ui.busy);
+        assert!(app.device_ui.pending.is_none());
+    }
+    assert_eq!(app.device_ui.output, "Committed aaaaaaaa.");
+    assert!(app.device_ui.notice.is_none());
+}
+
+fn committed() -> CommitOutcome {
+    CommitOutcome::Created {
+        oid: crate::repository::Oid::parse("a".repeat(40)).unwrap(),
+        warnings: Vec::new(),
+    }
+}
+
+/// How Git ended, with what its hook printed.
+fn git_ended(kind: crate::process::ProcessFailureKind, printed: &str) -> MutationFailure {
+    MutationFailure::Process(crate::process::ProcessFailure {
+        kind,
+        program: "git".into(),
+        exit_code: Some(1),
+        signal: None,
+        stdout: Vec::new(),
+        stderr: printed.as_bytes().to_vec(),
+        message: "Git ended".into(),
+        started: true,
+    })
+}
+
+/// A window with a commit on its way.
+fn committing() -> Cagents {
+    let mut app = super::super::tests::context_inspector_test_app(false);
+    app.device_ui.open = true;
+    app.device_ui.directory = "/remote/project".into();
+    drop(app.update_device(Action::CommitMessage("Fix startup".into())));
+    drop(app.update_device(Action::Git(GitOperation::Commit {
+        message: "Fix startup".into(),
+    })));
+    assert!(app.device_ui.busy);
+    app
+}
+
+fn commit_ends(app: &mut Cagents, result: Result<CommitOutcome, String>) {
+    drop(app.update_device(Action::Committed {
+        generation: app.device_ui.generation,
+        result,
+    }));
+    assert!(!app.device_ui.busy);
+    assert!(app.device_ui.committing.is_none());
+}
+
+#[test]
+fn a_slow_commit_offers_a_cancel_that_waits_for_what_became_of_it() {
+    use iced_accessibility::accesskit::Role;
+    let mut app = committing();
+    let buttons = |app: &Cagents| {
+        super::super::tests::accessible_nodes(
+            &mut app.device_ui.committing.as_ref().unwrap().progress(),
+            &super::super::tests::headless_renderer(),
+            iced::Size::new(600.0, 200.0),
+        )
+        .iter()
+        .filter(|node| node.node().role() == Role::Button)
+        .map(|node| {
+            (
+                node.node().label().map(str::to_owned),
+                node.node().is_disabled(),
+            )
+        })
+        .collect::<Vec<_>>()
+    };
+    let cancel = |disabled| vec![(Some("Cancel the commit".to_owned()), disabled)];
+    let token = app.device_ui.commit_cancellation().unwrap();
+    let generation = app.device_ui.generation;
+
+    // An older device can't stop it, or hasn't said yet that it can.
+    drop(app.device_commit_slow(generation, false));
+    assert!(buttons(&app).is_empty());
+    drop(app.update_device(Action::CancelCommit));
+    assert!(!token.is_cancelled());
+
+    // A look meant for an earlier operation changes nothing.
+    drop(app.device_commit_slow(generation.wrapping_sub(1), true));
+    assert!(buttons(&app).is_empty());
+
+    drop(app.device_commit_slow(generation, true));
+    assert_eq!(buttons(&app), cancel(false));
+    drop(app.update_device(Action::CancelCommit));
+    assert!(token.is_cancelled());
+    assert_eq!(buttons(&app), cancel(true));
+    assert!(app.device_ui.busy, "the device hasn't answered yet");
+
+    // Nor does an earlier commit's answer.
+    drop(app.update_device(Action::Committed {
+        generation: generation.wrapping_sub(1),
+        result: Ok(committed()),
+    }));
+    assert!(app.device_ui.busy);
+
+    commit_ends(
+        &mut app,
+        Ok(CommitOutcome::NotCreated {
+            failure: git_ended(crate::process::ProcessFailureKind::Cancelled, "testing\n"),
+        }),
+    );
+    assert_eq!(app.device_ui.notice.as_deref(), Some("Commit cancelled."));
+    assert_eq!(app.device_ui.commit_message, "Fix startup");
+}
+
+#[test]
+fn a_commit_that_finished_before_its_cancel_says_so() {
+    let mut app = committing();
+    drop(app.device_commit_slow(app.device_ui.generation, true));
+    drop(app.update_device(Action::CancelCommit));
+    commit_ends(&mut app, Ok(committed()));
+    assert_eq!(
+        app.device_ui.notice.as_deref(),
+        Some("The commit finished before it could be cancelled.")
+    );
+    assert_eq!(app.device_ui.output, "Committed aaaaaaaa.");
+    assert!(app.device_ui.commit_message.is_empty());
+}
+
+#[test]
+fn a_cancel_that_only_stopped_what_ran_after_the_commit_says_that() {
+    use crate::process::ProcessFailureKind::{Cancelled, Exit};
+    for (kind, expected) in [
+        (
+            Cancelled,
+            "The commit was made before it could be cancelled, \
+             but a hook that runs after it was stopped.\nno mail server",
+        ),
+        (
+            Exit,
+            "The commit finished before it could be cancelled, with a warning.\nno mail server",
+        ),
+    ] {
+        let mut app = committing();
+        drop(app.device_commit_slow(app.device_ui.generation, true));
+        drop(app.update_device(Action::CancelCommit));
+        let CommitOutcome::Created { oid, .. } = committed() else {
+            unreachable!();
+        };
+        commit_ends(
+            &mut app,
+            Ok(CommitOutcome::Created {
+                oid,
+                warnings: vec![git_ended(kind, "no mail server\n")],
+            }),
+        );
+        assert_eq!(app.device_ui.notice.as_deref(), Some(expected));
+        assert!(app.device_ui.output.starts_with("Committed aaaaaaaa."));
+        assert!(app.device_ui.commit_message.is_empty());
+    }
+}
+
+/// After a crash, a message that was committed must not come back as unsent.
+#[test]
+fn how_a_commit_ended_is_saved_with_the_window() {
+    let unsent = |app: &Cagents| app.unsent_text().device_commits.len();
+    let mut app = committing();
+    app.persist();
+    app.navigation_save = None;
+    assert_eq!(unsent(&app), 1);
+
+    drop(app.update(Message::Device(Action::Committed {
+        generation: app.device_ui.generation,
+        result: Err("Commit rejected".into()),
+    })));
+    assert_eq!(unsent(&app), 1);
+
+    drop(
+        app.update(Message::Device(Action::Git(GitOperation::Commit {
+            message: "Fix startup".into(),
+        }))),
+    );
+    app.navigation_save = None;
+    drop(app.update(Message::Device(Action::Committed {
+        generation: app.device_ui.generation,
+        result: Ok(committed()),
+    })));
+    assert!(app.navigation_save.is_some());
+    assert_eq!(unsent(&app), 0);
+}
+
+#[test]
+fn a_commit_that_a_hook_stops_shows_all_that_the_hook_printed() {
+    let printed: Vec<_> = (1..=30).map(|line| format!("check {line}")).collect();
+    let mut app = committing();
+    commit_ends(
+        &mut app,
+        Ok(CommitOutcome::NotCreated {
+            failure: git_ended(
+                crate::process::ProcessFailureKind::Exit,
+                &printed.join("\n"),
+            ),
+        }),
+    );
+    assert_eq!(app.device_ui.output, printed.join("\n"));
+    assert!(
+        app.device_ui
+            .notice
+            .as_deref()
+            .is_some_and(|notice| notice.ends_with("check 30")),
+        "{:?}",
+        app.device_ui.notice
+    );
+    assert_eq!(app.device_ui.commit_message, "Fix startup");
+}
+
+/// Committing again could make the same commit twice.
+#[test]
+fn a_commit_whose_answer_is_lost_may_have_been_made() {
+    let lost = || {
+        Ok(CommitOutcome::OutcomeUnknown {
+            failure: MutationFailure::Rejected {
+                reason: "workshop stopped answering.".into(),
+            },
+        })
+    };
+    let expected = "The commit may or may not have been created. \
+                    Check Git status before you commit again. workshop stopped answering.";
+    for cancelled in [false, true] {
+        let mut app = committing();
+        if cancelled {
+            drop(app.device_commit_slow(app.device_ui.generation, true));
+            drop(app.update_device(Action::CancelCommit));
+        }
+        commit_ends(&mut app, lost());
+        assert_eq!(app.device_ui.notice.as_deref(), Some(expected));
+        assert_eq!(app.device_ui.commit_message, "Fix startup");
     }
 }
 
@@ -5105,11 +5331,11 @@ fn a_late_window_reply_cannot_let_browse_swallow_a_commit_result() {
     let committing = app.device_ui.generation;
     drop(app.update_device(Action::Path("/remote/later".into())));
     drop(app.update_device(Action::Browse));
-    drop(app.update_device(Action::Loaded {
+    drop(app.update_device(Action::Committed {
         generation: committing,
-        result: Ok(Reply::Text("Committed".into())),
+        result: Ok(committed()),
     }));
-    assert_eq!(app.device_ui.output, "Committed");
+    assert_eq!(app.device_ui.output, "Committed aaaaaaaa.");
     assert!(app.device_ui.commit_message.is_empty());
     assert!(!app.device_ui.busy);
     assert!(app.device_ui.pending.is_none());
