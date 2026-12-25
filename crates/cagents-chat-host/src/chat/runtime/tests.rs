@@ -12941,6 +12941,12 @@ fn a_close_ends_with_the_turn_it_interrupted_though_another_began() {
         fn interrupted_turn_ended(&self) -> bool {
             self.ended
         }
+
+        // As Codex says of the turn that began since. It ends with the
+        // process, so the close interrupts nothing more.
+        fn unstopped_turn_runs(&self) -> bool {
+            self.ended
+        }
     }
 
     let directory = crate::test_fixture::tempdir().unwrap();
