@@ -1,3 +1,4 @@
+use super::super::test_support::{announced, bring_in_sight};
 use super::super::tests::{
     chat_runtime, chat_runtime_mut, history_app_for, item, presentation_text, publish, text,
     visible_text,
@@ -148,7 +149,8 @@ fn a_chat_cut_off_by_a_restart_of_the_computer_says_so() {
     assert!(!asked.contains("look at which still run"), "{asked}");
 }
 
-/// What the reader has written is theirs to send, and is the other way on.
+/// What the reader has written is theirs to send. A check goes in front of it
+/// once, for them to send together.
 #[test]
 fn a_cut_off_chat_never_sets_a_draft_aside() {
     let (mut app, card, target, _handle) = answered();
@@ -160,11 +162,32 @@ fn a_cut_off_chat_never_sets_a_draft_aside() {
         "{shown}"
     );
     assert!(!offers(&app, card));
+    assert!(shown.contains("Add a check first"), "{shown}");
+    for _ in 0..2 {
+        drop(app.handle_chat_ui(Action::CheckAndContinue(target)));
+        let draft = chat_runtime(&app, card).composer.text();
+        assert!(draft.starts_with("You were cut off."), "{draft}");
+        assert_eq!(draft.matches("You were cut off.").count(), 1, "{draft}");
+        assert!(draft.trim_end().ends_with("My own words"), "{draft}");
+    }
+    let shown = visible_text(&app, card).join("\n");
+    assert!(!shown.contains("Add a check first"), "{shown}");
+}
+
+/// Nor does it take along a file that still waits for its device.
+#[test]
+fn a_cut_off_chat_leaves_a_file_waiting_for_its_device() {
+    let (mut app, card, target, _handle) = answered();
+    told(&mut app, card, Some(CUT_OFF), Some(COMMANDS));
+    app.leave_attachment_unsent(card);
+    assert!(!offers(&app, card));
     drop(app.handle_chat_ui(Action::CheckAndContinue(target)));
-    assert_eq!(
-        chat_runtime(&app, card).composer.text().trim(),
-        "My own words"
-    );
+    let runtime = chat_runtime(&app, card);
+    assert!(runtime.commands.is_idle());
+    assert!(runtime.attachment_inserts.unsent.is_some());
+    // The check waits beside the file, for the reader to send both.
+    let draft = runtime.composer.text();
+    assert!(draft.starts_with("You were cut off."), "{draft}");
 }
 
 /// It goes once the daemon no longer says so, as when the person marked the
@@ -226,4 +249,31 @@ fn a_crashed_chat_with_a_schedule_keeps_it_in_view() {
     assert!(has("Claude Code stopped unexpectedly"), "{shown:?}");
     assert!(has("This chat runs again at "), "{shown:?}");
     assert!(shown.iter().any(|text| text == "Scheduled"), "{shown:?}");
+}
+
+/// A chat opened on one that was cut off says nothing of it aloud; one cut
+/// off while its reader is there does.
+#[test]
+fn a_cut_off_is_said_to_a_reader_who_was_there() {
+    for watched in [false, true] {
+        let (mut app, card, target, handle) = answered();
+        bring_in_sight(&mut app, target);
+        let said = |app: &Cagents| {
+            announced(app, card)
+                .iter()
+                .any(|said| said == "Claude Code was cut off")
+        };
+        if watched {
+            publish(&mut app, target, &handle, |snapshot| snapshot.busy = true);
+            assert!(!said(&app));
+            publish(&mut app, target, &handle, |snapshot| {
+                snapshot.busy = false;
+                snapshot.finished_at = chat::now_ms();
+            });
+        }
+        assert!(!said(&app));
+        told(&mut app, card, Some(CUT_OFF), Some(COMMANDS));
+        assert!(offers(&app, card));
+        assert_eq!(said(&app), watched);
+    }
 }

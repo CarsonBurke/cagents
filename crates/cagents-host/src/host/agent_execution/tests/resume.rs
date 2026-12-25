@@ -179,7 +179,7 @@ fn resume(host: &SharedHost, handle: String) -> Result<Resumed, String> {
 }
 
 /// The chat each pane in the workspace shows.
-fn panes(host: &SharedHost) -> Vec<chat::Session> {
+pub(super) fn panes(host: &SharedHost) -> Vec<chat::Session> {
     registry(host)
         .unwrap()
         .lock()
@@ -435,6 +435,28 @@ fn resume_refuses_what_it_cannot_name_exactly() {
     assert!(error.contains("No session or agent matches"), "{error}");
     let error = resume(&host, "ab".into()).unwrap_err();
     assert!(error.contains("at least 4 characters"), "{error}");
+}
+
+/// An ID that was given out for a session since replaced, and that nothing
+/// lists any more, still names its conversation.
+#[test]
+fn resume_finds_a_conversation_by_an_earlier_sessions_id() {
+    if in_child("resume_finds_a_conversation_by_an_earlier_sessions_id") {
+        return;
+    }
+    let (host, accepted, _) = stopped_agent(crate::daemon::read_boot_id().unwrap());
+    let current = session_of(&host, accepted.agent.id).id;
+    let earlier = crate::model::TerminalId::new();
+    drop(
+        registry(&host)
+            .unwrap()
+            .lock()
+            .unwrap()
+            .succeed(earlier, current, None, |_| false)
+            .unwrap(),
+    );
+    let resumed = resume(&host, earlier.to_string()).unwrap();
+    assert_eq!(resumed.stopped, current, "{resumed:?}");
 }
 
 /// A successor of the agent's conversation that a pane prepared but never
@@ -1743,7 +1765,7 @@ exit 3
     let attach =
         crate::host::chat::process(&host, 7, ClientRequest::ChatAttach { session }).unwrap_err();
     assert!(
-        attach.message.contains("ownership is changing"),
+        attach.message.starts_with(crate::chat::OWNERSHIP_CHANGING),
         "{attach:?}"
     );
     // Hold the fake provider past the old synchronous settling budget. The
@@ -1924,7 +1946,7 @@ while IFS= read -r frame; do :; done
         let attach = crate::host::chat::process(&host, 7, ClientRequest::ChatAttach { session })
             .unwrap_err();
         assert!(
-            attach.message.contains("ownership is changing"),
+            attach.message.starts_with(crate::chat::OWNERSHIP_CHANGING),
             "{attach:?}"
         );
         None
@@ -2156,12 +2178,12 @@ fn a_pane_restarted_after_its_daemon_was_lost_keeps_working_with_its_agent() {
     crate::host::chat::process(&host, 17, send(pane.id, "Carry on")).unwrap();
 }
 
-/// A window the conversation stopped serving, because the daemon reopened it
-/// for the agent's next prompt, is told plainly that it is not connected and
-/// to reconnect, and nothing is sent on its behalf.
+/// A window that showed a conversation goes on with it when the daemon reopens
+/// it for the agent's next prompt. One that isn't connected to it is told so
+/// plainly and to reconnect, and nothing is sent on its behalf.
 #[test]
-fn a_window_left_behind_by_a_reopen_is_told_to_reconnect() {
-    if in_child("a_window_left_behind_by_a_reopen_is_told_to_reconnect") {
+fn a_window_stays_connected_through_a_reopen_and_others_are_told_to_connect() {
+    if in_child("a_window_stays_connected_through_a_reopen_and_others_are_told_to_connect") {
         return;
     }
     let (host, request, path) = fixture();
@@ -2218,13 +2240,14 @@ fn a_window_left_behind_by_a_reopen_is_told_to_reconnect() {
     idle(&host, session.id);
 
     let refused =
-        crate::host::chat::process(&host, 17, send(session.id, "From the window")).unwrap_err();
+        crate::host::chat::process(&host, 18, send(session.id, "From elsewhere")).unwrap_err();
     assert_eq!(
         refused.message,
         crate::chat::failure::delivery::DETACHED_REQUEST
     );
     let outcome = crate::chat::failure::DeliveryOutcome::parse(&refused.message).unwrap();
     assert!(!outcome.unknown && outcome.notice);
+    crate::host::chat::process(&host, 17, send(session.id, "From the window")).unwrap();
 }
 
 /// Opens a browser pane for `lineage` in the view showing its session, as

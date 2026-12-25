@@ -9,18 +9,19 @@ older-head applicability case to tolerate.
                     syntax, and suites whose source shows them loading a
                     script that they don't declare; every problem is reported
                     at once
-  plan [--base REV] [--job N]
+  plan [--base REV | --since-passed] [--outputs]
                     print what each CI job runs: the selected suites, a long
                     one split into shards, packed into at most MAX_JOBS jobs
                     that each run WORKERS units at once, by the durations
                     recorded in script-contracts-durations.json. The first job
-                    also makes the source checks, which every run makes. With
-                    --job, print only that job's units, as run --units takes
-                    them; every job of a run plans alike. --base
+                    also makes the source checks, which every run makes. --base
                     plans only the suites that declare a file changed by
                     HEAD's commits since it left REV, or every suite when they
                     change what runs them or a file that none declares. An
-                    edit here to suites' entries alone gets those suites
+                    edit here to suites' entries alone gets those suites.
+                    --since-passed takes the commit of main that last passed on
+                    GitHub for REV, and plans every suite when it learns none.
+                    --outputs prints the plan as the workflow's step outputs
   protocol-base     print the commit the protocol contract compares with
   run [--verbose] [--workers N] [--units JSON | GROUP]
                     run one group's suites, or the [SUITE, "I/N"] units a
@@ -82,7 +83,7 @@ class Suite:
     isolated: bool = True
     env: tuple[tuple[str, str], ...] = ()
     # Globs over more checked-out files the suite reads than it can list in
-    # `sources`, by which `plan --base` picks the suites a change affects.
+    # `sources`, by which `plan` picks the suites a change affects.
     reads: tuple[str, ...] = ()
     # Globs over the files that a check of the whole tree reads only as text.
     # They select the suite too, but do not show that no other suite needs one:
@@ -113,9 +114,10 @@ CARGO_GATE = ("scripts/cargo-gate", "scripts/cargo-gate-command.py", "scripts/ca
               "scripts/native_slots.py", "scripts/offload_client.py", "scripts/prune-build-dirs",
               "scripts/seed-build-dir")
 # What scripts/main-build-sentinel loads, and scripts/land-pr with it:
-SENTINEL = ("mise.toml", "scripts/main-build-sentinel", "scripts/cargo_warnings.py", "scripts/github_runs.py",
-            "scripts/lane_manifest.py", "scripts/script_loader.py")
-LANDING = ("scripts/land-pr", "scripts/landing_checks.py", "scripts/script_reads.py", "scripts/check-older-clients",
+SENTINEL = ("mise.toml", "scripts/main-build-sentinel", "scripts/cargo_warnings.py", "scripts/git_fetch.py",
+            "scripts/github_runs.py", "scripts/lane_manifest.py", "scripts/script_loader.py")
+LANDING = ("scripts/land-pr", "scripts/landing_checks.py", "scripts/rust_items.py", "scripts/script_reads.py",
+           "scripts/check-older-clients",
            "scripts/check-docs-links", "scripts/check-protocol-contract", "scripts/gh-pr-status", "scripts/cargo_artifacts.py",
            "crates/cagents-repository/src/github/merging/ai_credit.txt", *SENTINEL)
 # The tool rows' Codex peer, which other fixtures build on:
@@ -129,7 +131,7 @@ REHEARSAL_SCRIPTS = (*FIXTURE_HOME_HELPERS, "scripts/rehearse-update", "scripts/
                      "scripts/script_loader.py",
                      *(f"scripts/rehearse_update_{module}.py" for module in (
                          "records", "run", "restart", "fault", "standby_fault", "pty", "driver", "queued", "carried", "reviewer",
-                         "unfinished", "automations")))
+                         "unfinished", "automations", "during")))
 REHEARSAL_FIXTURES = tuple(f"tests/fixtures/{fixture}" for fixture in (
     "chat-composer-claude.sh", "fixture-gh.sh", "rehearsal-codex.sh", "rehearsal-codex.py",
     "codex-tool-rows.py", "codex-permission-review.py", "terminal-escape-codex.py"))
@@ -149,6 +151,7 @@ JOBS = (
                        "tests/fixtures/codex-usage-resets.py", "tests/fixtures/fixture-codex.sh",
                        "tests/fixtures/fixture-gh.sh", "tests/fixtures/fixture-ssh.sh",
                        "tests/fixtures/fixture-xdg-open.sh", "tests/fixtures/neutral-host-name.c",
+                       "tests/fixtures/slept-clock.c",
                        "tests/fixtures/notification-server.py", "tests/fixtures/usage-reset-fixture.py"),
               syntax=(("bash", "scripts/native-evidence"), ("bash", "scripts/native-evidence-remote"),
                       ("bash", "scripts/git-ancestry.sh"))),
@@ -165,6 +168,10 @@ JOBS = (
         Suite("waiting-agent scene", "tests/waiting_agent_scene.py",
               sources=(*FIXTURE_HOME_HELPERS, "tests/fixtures/waiting-agent-scene.sh"),
               syntax=(("bash", "tests/fixtures/waiting-agent-scene.sh"),)),
+        Suite("capture gallery", "tests/capture_gallery.py",
+              sources=("scripts/capture-gallery", "scripts/git-ancestry.sh",
+                       "tests/fixtures/lib/fixture-home.sh"),
+              syntax=(("bash", "scripts/capture-gallery"),)),
     )),
     Job("build offload", suites=(
         Suite("build offload", "tests/cargo_offload.py",
@@ -188,7 +195,9 @@ JOBS = (
     Job("build directories", suites=(
         Suite("Cargo build layout", "tests/cargo_build_layout.py", sources=("scripts/cargo_build_layout.py",)),
         Suite("build directory pruning", "tests/prune_build_dirs.py",
-              sources=("scripts/prune-build-dirs", "scripts/cargo_build_layout.py", "scripts/script_loader.py")),
+              sources=("scripts/prune-build-dirs", "scripts/cargo_build_layout.py", "scripts/script_loader.py",
+                       "scripts/cargo-offload", "scripts/offload_client.py", "scripts/native_slots.py",
+                       "scripts/cargo_lease_timing.py", "scripts/git_ancestry.py")),
         Suite("worktree pruning", "tests/prune_worktrees.py",
               sources=("scripts/prune-worktrees", "scripts/script_loader.py",
                        "src/repository/ignored_worktree_files.rs")),
@@ -299,8 +308,12 @@ JOBS = (
               sources=("scripts/fixture-workspace", "crates/cagents-fixture-workspace/src/lib.rs",
                        *(f"scripts/fixture_workspace/{module}.py" for module in (
                            "__init__", "apply", "claude", "cli", "codex", "codex_check", "content",
-                           "determinism", "generate", "profiles", "repositories", "workspace")),
-                       "scripts/fixture_home.py")),
+                           "determinism", "generate", "profiles", "repositories", "scenes", "workspace")),
+                       "scripts/fixture_home.py", "src/settings.rs", "src/workspace_model/conversation_titles.rs",
+                       "tests/fixtures/lib/fixture-home.sh", "tests/fixtures/website-scene.py",
+                       "tests/fixtures/website-scene.sh"),
+              reads=("tests/fixtures/website-scene/**",),
+              syntax=(("bash", "tests/fixtures/website-scene.sh"),)),
         Suite("synthetic Claude provider", "tests/chat_composer_provider.py",
               sources=("tests/fixtures/chat-composer-claude.sh", "tests/fixtures/mobile-scene.sh",
                        "tests/fixtures/lib/fixture-home.sh", "fixtures/accounts/claude-initialize-models.json"),
@@ -316,7 +329,7 @@ JOBS = (
         Suite("checkout cache git environment", "tests/checkout_cache_git_environment.py",
               sources=("scripts/qualify-checkout-cache.py", "scripts/cargo_artifacts.py")),
         Suite("publish release git environment", "tests/publish_release_git_environment.py",
-              sources=("scripts/publish-release", "scripts/release-github-tags.sh")),
+              sources=("scripts/publish-release", "scripts/release-github-tags.sh", "scripts/release-signatures.sh")),
         Suite("Linux installer desktop entries", "tests/installer_desktop_entries.py",
               sources=("install.sh", "packaging/dev.cagents.Cagents.desktop",
                        "packaging/io.github.cagents.ceditor.desktop")),
@@ -382,10 +395,16 @@ JOBS = (
               sources=("scripts/release-metadata", "scripts/script_loader.py", "website/releases.json"),
               syntax=(("bash", "scripts/release"), ("bash", "scripts/publish-release"),
                       ("bash", "scripts/build-release-linux"))),
+        Suite("release files", "tests/release_files.py",
+              sources=("scripts/release-files", "scripts/release-metadata", "scripts/script_loader.py")),
+        Suite("older releases for patches", "tests/fetch_older_releases.py",
+              sources=("scripts/fetch-older-releases", "scripts/release-signatures.sh"),
+              syntax=(("bash", "scripts/fetch-older-releases"),)),
         Suite("release signatures", "tests/publish_release_signatures.py",
-              sources=("scripts/publish-release", "scripts/release-github-tags.sh", "scripts/release-metadata",
+              sources=("scripts/publish-release", "scripts/release-github-tags.sh", "scripts/release-signatures.sh",
+                       "scripts/release-metadata", "scripts/release-files", "scripts/script_loader.py",
                        "scripts/package-android", "scripts/check-update-sources", "scripts/protocol_contract_source.py"),
-              syntax=(("bash", "scripts/release-github-tags.sh"),)),
+              syntax=(("bash", "scripts/release-github-tags.sh"), ("bash", "scripts/release-signatures.sh"))),
         Suite("browser AppArmor profile", "tests/browser_apparmor.py",
               sources=("packaging/apparmor/maintainer-script", "packaging/apparmor/cagents-browser"),
               syntax=(("sh", "packaging/apparmor/maintainer-script"),)),
@@ -419,14 +438,20 @@ JOBS = (
         Suite("GitHub request coordination", "tests/gh-coordinate.py", sources=("scripts/gh-coordinate.py",)),
         Suite("pull request landing", "tests/land_pr.py",
               sources=(*LANDING, "scripts/rust-ci", ".github/workflows/rust.yml", "scripts/script-contracts",
-                       "scripts/script-contracts-durations.json", "scripts/protocol_contract_source.py"),
+                       "scripts/script-contracts-durations.json", "scripts/protocol_contract_source.py",
+                       "scripts/native-evidence-remote", "scripts/git-ancestry.sh", "scripts/cargo-gate-command.py",
+                       "scripts/offload_client.py", "scripts/native_slots.py"),
               reads=(".github/workflows/*.yml", "src/agent.rs", "src/agent_execution.rs", "src/terminal/ipc.rs",
                      "src/terminal/ipc/named.rs", "crates/cagents-host/src/host/client/older_clients.rs",
-                     "tests/fixtures/protocol-contract/*", "tests/fixtures/wire-formats/**")),
+                     "tests/fixtures/protocol-contract/*", "tests/fixtures/wire-formats/**"),
+              # One test gives its main every script.
+              scans=("scripts/**",)),
+        Suite("Rust items a file defines", "tests/rust_items.py", sources=("scripts/rust_items.py",)),
         Suite("Rust lanes in CI", "tests/rust_ci.py",
               sources=(*LANDING, "scripts/rust-ci", "scripts/warm_target.py", ".github/workflows/rust.yml",
                        ".github/workflows/rust-compile.yml", "scripts/cargo-lane", "scripts/cargo-incremental-retry.py",
                        "scripts/package-linux.sh")),
+        Suite("fetches beside others", "tests/git_fetch.py", sources=(*LANDING, "scripts/merge-train")),
         Suite("merge train", "tests/merge_train.py",
               sources=(*LANDING, "scripts/merge-train", "scripts/rust-ci", ".github/workflows/rust.yml",
                        "scripts/cargo-offload", "scripts/cargo_build_layout.py", "scripts/cargo_lease_timing.py",
@@ -439,6 +464,10 @@ JOBS = (
         Suite("Android builds on the build host", "tests/gradle_remote.py",
               sources=("scripts/gradle-remote", "mobile/gradlew"),
               syntax=(("bash", "scripts/gradle-remote"), ("sh", "mobile/gradlew"))),
+        Suite("phone emulator slot", "tests/mobile_emulator.py", sources=("scripts/mobile-emulator",),
+              syntax=(("bash", "scripts/mobile-emulator"),)),
+        Suite("phone pairing fixture", "tests/mobile_pair_fixture.py", sources=("scripts/mobile-pair-fixture",),
+              syntax=(("bash", "scripts/mobile-pair-fixture"),)),
         Suite("Android release packaging", "tests/package_android.py",
               sources=("scripts/package-android", "mobile/androidApp/build.gradle.kts")),
         # What every crate reads outside itself, by the repository's Rust.
@@ -463,6 +492,10 @@ JOBS = (
                        "scripts/test-lib", "scripts/cargo_build_layout.py", "scripts/lane_manifest.py", "mise.toml"),
               reads=("src/**.rs", "tests/**.rs", "build/*.rs", "crates/cagents-window-store/src/**.rs",
                      "crates/*/src/lib.rs", "crates/*/src/modules.rs", *MANIFESTS)),
+        Suite("torture restart", "tests/torture_restart.py",
+              sources=("scripts/torture-restart", "scripts/fixture_home.py", "scripts/git_ancestry.py",
+                       "scripts/script_loader.py", "tests/fixtures/chat-composer-claude.sh",
+                       "tests/fixtures/lib/fixture-home.sh")),
     )),
     # The rehearsal's pure contracts: records, comparison, staging and retry.
     # The desktop, installed archives and a real update run only on fw16 (see
@@ -470,10 +503,12 @@ JOBS = (
     Job("update rehearsal", suites=(
         Suite("update rehearsal", "tests/rehearse_update.py", sources=(*REHEARSAL_SCRIPTS, *REHEARSAL_FIXTURES),
               syntax=(("bash", "scripts/rehearse-update"),)),
-        Suite("update rehearsal staging", "tests/rehearse_update_staging.py", sources=REHEARSAL_SCRIPTS),
+        Suite("update rehearsal staging", "tests/rehearse_update_staging.py", sources=(*REHEARSAL_SCRIPTS, "install.sh")),
         Suite("update rehearsal retry", "tests/rehearse_update_retry.py",
               sources=("scripts/rehearse_update_retry.py", *REHEARSAL_SCRIPTS, *REHEARSAL_FIXTURES,
-                       "tests/fixtures/rehearsal-startup-bind.c")),
+                       "tests/fixtures/rehearsal-startup-bind.c", "scripts/script-contracts", "scripts/script_imports.py"),
+              reads=("src/update/review.rs", "src/update/terminal_review.rs", "src/update/floor_display.rs",
+                     "src/update/installed.rs")),
         Suite("update rehearsal startup bind fixture", "tests/rehearse_update_retry_bind.py",
               sources=("tests/fixtures/rehearsal-startup-bind.c",)),
         Suite("update rehearsal Codex peer", "tests/rehearse_codex.py",
@@ -663,7 +698,7 @@ WORKERS = 5
 # workers busy, up to MAX_JOBS. A suite longer than SHARD_SECONDS is split into
 # shards so that it packs too. A suite with no recorded duration counts as
 # UNRECORDED_SECONDS until a run records one.
-MAX_JOBS = 6
+MAX_JOBS = 4
 JOB_SECONDS = 120
 SHARD_SECONDS = 75
 UNRECORDED_SECONDS = 15
@@ -811,8 +846,7 @@ def makespan(seconds, workers):
 def plan(jobs=JOBS, durations=None):
     """What each CI job runs: every suite of JOBS, or each of a long one's shards,
     packed into jobs by recorded duration, the longest first. The first makes the
-    source checks too, so there is always one. Same commit, same plan: each job
-    of a run works out its own part."""
+    source checks too, so there is always one."""
     durations = recorded_durations() if durations is None else durations
     units = []
     for suite in (suite for job in jobs for suite in job.suites):
@@ -847,16 +881,15 @@ UNREAD = ("src/**", "crates/**", "vendor/**", "examples/**", "tests/**.rs", "tes
 # and a suite whose own process comes to read one fails until it says so.
 UNTESTED = tuple(f"scripts/{name}" for name in (
     "benchmark-terminal", "darwin-ar", "generate-bundled-sqlite", "hot-development", "measure-cagents-memory",
-    "measure-idle-actors", "measure-idle-wakeups", "measure-watch-wakeups", "mobile-emulator", "mobile-pair-fixture",
+    "measure-idle-actors", "measure-idle-wakeups", "measure-watch-wakeups",
     "package-appimage", "package-ceditor-linux.sh", "package-portable-linux", "package-release-linux",
     "probe-editable-accessibility", "probe-terminal-accessibility", "qualify-macos-authorization.swift"))
 # The names above that only say what each suite is, or what the checks that
 # every run makes look at, with whatever they are written in terms of.
 DECLARATIONS = ("JOBS", "SOURCE_FIXTURES", "UNSCHEDULED", "SHELL_SYNTAX")
-# The plan's first job, which has the source checks too, and the rest.
-WORKFLOWS = (".github/workflows/script-contracts.yml", ".github/workflows/script-contracts-more.yml")
+WORKFLOW = ".github/workflows/script-contracts.yml"
 # What runs the suites, which changes them all.
-RUNNER = ("scripts/script-contracts", *WORKFLOWS, ".github/actions/script-contracts-setup/**")
+RUNNER = ("scripts/script-contracts", WORKFLOW, ".github/actions/script-contracts-setup/**")
 
 
 def glob_pattern(glob):
@@ -889,19 +922,35 @@ def merge_base(root, base, head="HEAD"):
     return found.stdout.strip() or None
 
 
-def changed_paths(root, base, merge_base=False, head="HEAD"):
-    """The paths that differ between BASE, or its merge base with HEAD, and
-    HEAD; None when Git cannot say."""
+def fetched(root, commit):
+    """Whether the checkout, which may be shallow, has COMMIT now."""
     def git(*arguments):
-        return subprocess.run(["git", "-C", str(root), *arguments], capture_output=True)
+        return subprocess.run(["git", "-C", str(root), *arguments], capture_output=True).returncode == 0
 
-    if merge_base:
-        found = git("merge-base", base, head)
-        if found.returncode:
-            return None
-        base = found.stdout.decode().strip()
+    return git("cat-file", "-e", f"{commit}^{{commit}}") or git("fetch", "--no-tags", "--depth=1", "origin", commit)
+
+
+def last_passed(root):
+    """The commit of main that the newest passing run of WORKFLOW tested, or None
+    when GitHub or Git can't give it. Such a run had what changed since the one
+    before it, so by then every suite has passed as that commit has it."""
+    # A fork's branch can be called main as well, but only this repository's are pushed to it.
+    asked = "branch=main&event=push&status=success&per_page=1"
+    runs = f"repos/{{owner}}/{{repo}}/actions/workflows/{Path(WORKFLOW).name}/runs?{asked}"
+    try:
+        found = subprocess.run(["gh", "api", runs, "--jq", ".workflow_runs[].head_sha"], cwd=root, capture_output=True,
+                               text=True, timeout=60)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    commit = found.stdout.strip()
+    return commit if found.returncode == 0 and re.fullmatch(r"[0-9a-f]{40}", commit) and fetched(root, commit) else None
+
+
+def changed_paths(root, base, head="HEAD"):
+    """The paths that differ between BASE and HEAD; None when Git cannot say."""
     # Without rename detection a moved file is both of its paths.
-    result = git("diff", "--no-renames", "--no-ext-diff", "--name-only", "-z", base, head, "--")
+    result = subprocess.run(["git", "-C", str(root), "diff", "--no-renames", "--no-ext-diff", "--name-only", "-z",
+                             base, head, "--"], capture_output=True)
     if result.returncode:
         return None
     return sorted({os.fsdecode(path) for path in result.stdout.split(b"\0") if path})
@@ -1265,23 +1314,23 @@ def run_all(root, jobs=JOBS, source_fixtures=SOURCE_FIXTURES, verbose=None, work
     return failures[0][1] if failures else 0
 
 
-def protocol_base(root, event, before=None, fetch=True):
+def protocol_base(root, event, before=None):
     """The commit the protocol contract compares this revision with.
 
     A main push is compared with the commit it replaced, fetched if the
     checkout is shallow.
     """
-    def git(*arguments, **options):
-        return subprocess.run(["git", "-C", str(root), *arguments], capture_output=True, text=True, **options)
-
     if event != "push":
         raise ContractError(f"No protocol comparison base for a {event!r} event")
     if not re.fullmatch(r"[0-9a-f]{40}", before or "") or before == "0" * 40:
         raise ContractError("A trusted comparison base is required for the protocol contract")
-    if git("cat-file", "-e", f"{before}^{{commit}}").returncode:
-        if not fetch or git("fetch", "--no-tags", "--depth=1", "origin", before).returncode:
-            raise ContractError(f"Cannot fetch the comparison base {before}")
+    if not fetched(root, before):
+        raise ContractError(f"Cannot fetch the comparison base {before}")
     return before
+
+
+def compact(value):
+    return json.dumps(value, separators=(",", ":"))
 
 
 def worker_count(text):
@@ -1346,9 +1395,12 @@ def main():
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("verify")
     plan_parser = commands.add_parser("plan")
-    plan_parser.add_argument("--base", help="plan only what HEAD's committed changes since its merge base with BASE affect")
-    plan_parser.add_argument("--job", type=int, choices=range(1, MAX_JOBS + 1),
-                             help="print only this job's units, none when the plan needs fewer jobs")
+    since = plan_parser.add_mutually_exclusive_group()
+    since.add_argument("--base", help="plan only what HEAD's committed changes since its merge base with BASE affect")
+    since.add_argument("--since-passed", action="store_true",
+                       help="plan only what changed since the commit of main that last passed on GitHub")
+    plan_parser.add_argument("--outputs", action="store_true",
+                             help="print the first job's units and a matrix of the other jobs, as a GitHub step's outputs")
     base_parser = commands.add_parser("protocol-base")
     base_parser.add_argument("--event", required=True)
     base_parser.add_argument("--before")
@@ -1378,14 +1430,18 @@ def main():
             print(protocol_base(root, args.event, args.before))
             return 0
         if args.command == "plan":
-            changed = changed_paths(root, args.base, merge_base=True) if args.base is not None else None
-            entries = redeclared(root, merge_base(root, args.base)) if RUNNER[0] in (changed or ()) else None
+            base = last_passed(root) if args.since_passed else merge_base(root, args.base) if args.base is not None else None
+            changed = changed_paths(root, base) if base else None
+            entries = redeclared(root, base) if RUNNER[0] in (changed or ()) else None
             jobs, reason = select(JOBS, changed, entries=entries)
-            print(f"Selected {sum(len(job.suites) for job in jobs)} suites: {reason}", file=sys.stderr)
+            print(f"Selected {sum(len(job.suites) for job in jobs)} suites{f' since {base}' if base else ''}: {reason}",
+                  file=sys.stderr)
             planned_jobs = plan(jobs)
-            if args.job is not None:
-                planned_jobs = [unit for job in planned_jobs[args.job - 1:args.job] for unit in job["units"]]
-            print(json.dumps(planned_jobs, separators=(",", ":")))
+            if args.outputs:
+                first, *others = (compact(job["units"]) for job in planned_jobs)
+                print(f"units={first}\nmore={compact([{'job': number, 'units': units} for number, units in enumerate(others, 2)])}")
+            else:
+                print(compact(planned_jobs))
             return 0
         if args.command == "durations":
             lines = [line for log in args.logs for line in log.read_text(errors="replace").splitlines()] \

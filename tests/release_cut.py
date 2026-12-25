@@ -300,6 +300,15 @@ echo "ssh-keygen $*" >> "$FIXTURE/calls.log"
 touch "${@: -1}.sig"
 """
 
+# Logs its command, commit, protocol and archive.
+FILE_LISTS = r"""#!/bin/bash
+command=$1 commit=$3 protocol=$5 files=$7 archive=${8##*/}
+echo "release-files $command $commit $protocol $archive" >> "$FIXTURE/calls.log"
+if [[ $command == make ]]; then
+    for kind in files.json pieces; do echo "$kind" > "$files/${archive%.tar.gz}.$kind"; done
+fi
+"""
+
 
 class ReleaseCut(unittest.TestCase):
     def setUp(self):
@@ -396,6 +405,15 @@ class ReleaseCut(unittest.TestCase):
         self.git("add", ".")
         self.git("commit", "-q", "--allow-empty", "-m", message)
         return self.git("rev-parse", "HEAD")
+
+    def missing_worktree(self, repository):
+        """Somebody's worktree whose folder is gone, with staged work: its record holds the only trace of it."""
+        folder = repository / ".worktrees/theirs"
+        self.git("worktree", "add", "-q", "--detach", str(folder), "origin/main", cwd=repository)
+        (folder / "staged").touch()
+        self.git("add", "staged", cwd=folder)
+        shutil.rmtree(folder)
+        return repository / ".git/worktrees/theirs/index"
 
     def set_version(self, version):
         for path in [*self.repo.rglob("Cargo.toml"), self.repo / "Cargo.lock"]:
@@ -550,6 +568,36 @@ class ReleaseCut(unittest.TestCase):
         self.assertIn("SHA256SUMS-android", metadata["assets"])
         self.assertFalse((bundle / receipt.name).exists())
         self.assertEqual(self.git("rev-parse", "v0.2.5^{commit}"), commit)
+
+    def test_cut_adds_file_lists_and_pieces_from_0_2_20_on_before_it_signs(self):
+        self.set_version("0.2.20")
+        # tests/release_files.py exercises the tool itself.
+        self.tool(self.repo / "scripts/release-files", FILE_LISTS)
+        commit = self.commit("feat(update): fetch only what changed")
+        self.git("push", "-q", "origin", "main")
+        self.bundle(commit, version="0.2.20")
+        result = self.release("cut", "--key", str(self.root / "key"))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        bundle = self.root / "bundles/0.2.20"
+        metadata = json.loads((bundle / "release-metadata.json").read_text())
+        for name in (f"cagents-0.2.20-{TARGET}.files.json", f"cagents-0.2.20-{TARGET}.pieces"):
+            self.assertEqual(metadata["assets"][name]["sha256"], hashlib.sha256((bundle / name).read_bytes()).hexdigest())
+        calls = [line for line in self.log("calls.log") if line.startswith(("release-files", "ssh-keygen"))]
+        self.assertEqual(calls[:2], [f"release-files {command} {commit} 9 cagents-0.2.20-{TARGET}.tar.gz"
+                                     for command in ("make", "check")])
+        self.assertTrue(calls[2].startswith("ssh-keygen "), calls)
+        self.assertEqual(len(calls), 3)
+
+    def test_a_release_whose_pieces_fail_their_check_is_not_signed(self):
+        self.set_version("0.2.20")
+        self.tool(self.repo / "scripts/release-files", FILE_LISTS + "[[ $1 == make ]]\n")
+        commit = self.commit("feat(update): fetch only what changed")
+        self.git("push", "-q", "origin", "main")
+        self.bundle(commit, version="0.2.20")
+        self.assertNotEqual(self.release("cut", "--key", str(self.root / "key")).returncode, 0)
+        self.assertFalse(any(line.startswith("ssh-keygen ") for line in self.log("calls.log")))
+        self.assertFalse((self.root / "bundles/0.2.20").exists())
+        self.assertEqual(self.git("tag", "--list", "v0.2.20"), "")
 
     def test_actions_cut_refuses_prepared_android_assets(self):
         result = self.release("cut", "--actions", "--android-assets", "/fixture")
@@ -761,6 +809,19 @@ class ReleaseCut(unittest.TestCase):
         self.assertEqual(sum(line.startswith("release download") for line in self.log("gh.log")), 1)
         self.assertEqual(self.release("rehearse", "0.2.4").returncode, 0)
         self.assertEqual(sum(line.startswith("release download") for line in self.log("gh.log")), 1)
+
+    def test_a_rehearsal_drops_only_its_own_record_of_a_missing_harness(self):
+        self.cut_signed()
+        self.git("push", "-q", "origin", "main")
+        host = self.host / "repo"
+        harness = host / ".worktrees/.rehearse-release"
+        self.git("worktree", "add", "-q", "--detach", str(harness), "origin/main", cwd=host)
+        shutil.rmtree(harness)
+        theirs = self.missing_worktree(host)
+        result = self.release("rehearse", "0.2.4")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.log("rehearse-heads.log"), [self.fix])
+        self.assertTrue(theirs.exists())
 
     def test_rehearsal_reads_what_the_published_source_tag_supports(self):
         candidate = self.bundle(self.fix, where=self.root / "candidate", version="0.2.6")
@@ -1155,6 +1216,21 @@ exec /usr/bin/git "$@"
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("signed already", result.stdout)
         self.assertEqual(self.git("rev-parse", "v0.2.4^{commit}"), self.feature)
+
+    def test_a_bump_drops_only_its_own_record_of_a_missing_worktree(self):
+        self.cut_signed()
+        self.git("push", "-q", "origin", "main")
+        (self.root / "release-draft").write_text("false\n")
+        # An attempt that opened no pull request, whose worktree was then deleted by hand.
+        leftover = self.repo / ".worktrees/release-bump-0.2.5"
+        self.git("worktree", "add", "-q", "-b", "release/bump-0.2.5", str(leftover))
+        shutil.rmtree(leftover)
+        theirs = self.missing_worktree(self.repo)
+        result = self.release("publish", "0.2.4")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('version = "0.2.5"',
+                      self.git("show", "release/bump-0.2.5:Cargo.lock", cwd=self.origin))
+        self.assertTrue(theirs.exists())
 
     def test_a_bump_attempt_that_opened_nothing_is_rebuilt(self):
         self.cut_signed()

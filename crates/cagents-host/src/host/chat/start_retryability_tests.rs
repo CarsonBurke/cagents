@@ -118,7 +118,6 @@ fn connect(session: &Session, intent: chat::Intent) -> Result<ClientHandle, chat
         intent,
         None,
         false,
-        None,
         |_| {},
     )
 }
@@ -322,6 +321,41 @@ fn executable_permission_repair_retries_the_same_saved_conversation() {
     );
     client.close().unwrap();
     assert!(host.lock().unwrap().chats.is_empty());
+}
+
+/// Reconnect or Send, pressed while the conversation's saved page still opens,
+/// starts it: neither admission nor publication takes the reader for a start.
+#[test]
+fn a_saved_conversation_starts_while_its_page_is_still_opening() {
+    #[cfg(target_os = "linux")]
+    if crate::retained_fixture::run_isolated() {
+        return;
+    }
+    let Some(root) = isolated("a_saved_conversation_starts_while_its_page_is_still_opening") else {
+        return;
+    };
+    write_omp_fixture(&root.join("bin/omp"), "/usr/bin/python3");
+    fs::set_permissions(root.join("bin/omp"), fs::Permissions::from_mode(0o700)).unwrap();
+    let source = session(&root, Provider::Omp, vec![]);
+    let (host, proof) = setup(&root, "start-beside-reader");
+    let paths = crate::daemon::RuntimePaths::discover().unwrap();
+    let _lease = crate::daemon::HostLease::acquire(&paths, &proof).unwrap();
+    let _wire = super::retained_admission_tests::HostClientWire::start_native(&host, &proof);
+    let mut reader = source.clone();
+    reader.id = TerminalId::new();
+    let opening = capacity::Reservation::for_history(&host, &reader)
+        .unwrap()
+        .unwrap();
+    let client = connect(&source, chat::Intent::Start).unwrap();
+    wait_for_ready(&host, &source, &client);
+    assert!(opening.holds(&host.lock().unwrap(), reader.id));
+    assert_eq!(
+        fs::read_to_string(root.join("launches")).unwrap(),
+        format!("{THREAD}\n")
+    );
+    client.close().unwrap();
+    drop(opening);
+    assert!(host.lock().unwrap().chat_spawning.is_empty());
 }
 
 #[test]
@@ -710,6 +744,68 @@ fn an_unmatched_ended_actor_waits_for_a_restart_rather_than_a_retry() {
     assert_ne!(session.id, source.id);
     assert_eq!(session.launch, source.launch);
     assert!(host.lock().unwrap().chats.is_empty());
+}
+
+/// Only the ended actor's own record names the terminal that was paired with
+/// it. Reopen refuses that chat, so a window isn't told that it stopped.
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+)]
+fn a_chat_whose_ended_actor_had_a_paired_terminal_is_not_said_to_have_stopped() {
+    if crate::retained_fixture::run_isolated() {
+        return;
+    }
+    let Some(root) =
+        isolated("a_chat_whose_ended_actor_had_a_paired_terminal_is_not_said_to_have_stopped")
+    else {
+        return;
+    };
+    let (host, proof) = setup(&root, "paired-actor");
+    let paths = crate::daemon::RuntimePaths::discover().unwrap();
+    let _lease = crate::daemon::HostLease::acquire(&paths, &proof).unwrap();
+    let mut provider = FixtureServer(
+        Command::new("/bin/sleep")
+            .arg("120")
+            .process_group(0)
+            .spawn()
+            .unwrap(),
+    );
+    let process = crate::daemon::holder_registry::Process::read(provider.0.id() as i32).unwrap();
+    provider.0.kill().unwrap();
+    provider.0.wait().unwrap();
+    let earlier = HostSessionProof {
+        host_incarnation: "earlier-in-this-boot".into(),
+        ..proof
+    };
+    for paired in [false, true] {
+        let mut source = retained_claude_source(&root, &earlier);
+        source.id = TerminalId::new();
+        let mut issued = source.clone();
+        if paired {
+            let recipe = source.launch.recipe.clone();
+            issued.terminal = Some(Box::new(crate::model::TerminalSession {
+                id: TerminalId::new(),
+                owned_codex_listener: None,
+                recovery_origin: None,
+                predecessor: None,
+                launch: recipe.clone(),
+                transcript_path: None,
+                resume_hint: None,
+                continuity: crate::model::TerminalContinuity::RelaunchAvailable {
+                    recipe,
+                    last_exit: None,
+                },
+            }));
+        }
+        ended_claude_census(&host, &issued, process.clone());
+        assert!(super::retained_resume::provider_ended(&host, &source).unwrap());
+        assert_eq!(
+            super::retained_resume::ended_saved_chat(&host, &source),
+            !paired
+        );
+    }
 }
 
 #[test]

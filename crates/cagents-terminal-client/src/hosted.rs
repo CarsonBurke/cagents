@@ -15,7 +15,7 @@ use std::{
 use arc_swap::{ArcSwap, ArcSwapOption};
 use crossbeam_channel::{Receiver, Sender, TryRecvError, TrySendError};
 
-use cagents::model::{HostSessionProof, TerminalId, TerminalSession};
+use cagents::model::{DaemonTurn, HostSessionProof, TerminalId, TerminalSession};
 
 use cagents::terminal::{
     HostedTerminalStartError, KeyAction, KeyInput, MouseInput, PasteOrigin, RenderSnapshot,
@@ -30,7 +30,7 @@ use cagents::terminal::{
         SUPPRESS_GRID_REPLAY, ServerEnvelope, ServerMessage, ServerResponse, TerminalDescriptor,
         TerminalScroll, TerminalSnapshot, TerminalSpawnOptions, TerminalVisibility,
         WireTerminalSize,
-        capabilities::{Capabilities, Capability, Hello},
+        capabilities::{Capabilities, Capability, Hello, Trailer},
         named::{
             AttachCheckedTerminal, AttachCheckedTerminalReply, Frame, NamedEnvelope, Operation,
         },
@@ -284,12 +284,23 @@ struct HostedPublishedState {
     typing_unanswered: AtomicUsize,
     /// Whether something typed may not have arrived, for the UI to read once.
     typing_lost: AtomicBool,
+    /// Whether a paste was held back after lost typing, for the UI to read
+    /// once.
+    paste_held: AtomicBool,
     scrollback_clear: Mutex<ScrollbackClearUpdates>,
     output_observation: Mutex<OutputObservation>,
     visibility: AtomicU8,
     proof: Mutex<Option<HostSessionProof>>,
+    /// The daemon's turn that `event_sequence` and `activity` were counted in.
+    turn: Mutex<Option<DaemonTurn>>,
     attachment: Mutex<AttachmentState>,
     attachment_changed: Condvar,
+    /// Why the daemon turned the latest connection away, if it did and said
+    /// to try again. It is the reason to give once trying ends.
+    refusal: Mutex<Option<String>>,
+    /// Copies asked of the daemon whose text has not come. It accepts a copy
+    /// before it sends the text, and doesn't send that again.
+    copies_unanswered: Mutex<Vec<uuid::Uuid>>,
     wake: Arc<WakeCallback>,
 }
 
@@ -332,6 +343,7 @@ impl HostedPublishedState {
             input_resumed: AtomicBool::new(false),
             typing_unanswered: AtomicUsize::new(0),
             typing_lost: AtomicBool::new(false),
+            paste_held: AtomicBool::new(false),
             scrollback_clear: Mutex::default(),
             output_observation: Mutex::new(OutputObservation::default()),
             visibility: AtomicU8::new(Self::visibility_code(if visible {
@@ -340,8 +352,11 @@ impl HostedPublishedState {
                 TerminalVisibility::Hidden
             })),
             proof: Mutex::new(expected_host),
+            turn: Mutex::new(None),
             attachment: Mutex::new(AttachmentState::default()),
             attachment_changed: Condvar::new(),
+            refusal: Mutex::new(None),
+            copies_unanswered: Mutex::new(Vec::new()),
             wake,
         }
     }
@@ -663,6 +678,53 @@ impl HostedPublishedState {
         self.request_semantic_wake();
     }
 
+    /// Keeps the daemon's own reason for a refusal that is tried again.
+    fn refused(&self, message: &str) {
+        *self.refusal.lock().unwrap_or_else(|p| p.into_inner()) = Some(message.to_owned());
+    }
+
+    /// The latest connection's refusal, which the next one starts without.
+    fn take_refusal(&self) -> Option<String> {
+        self.refusal
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take()
+    }
+
+    fn copy_answered(&self, request: uuid::Uuid) {
+        self.copies_unanswered
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .retain(|unanswered| *unanswered != request);
+    }
+
+    /// Says that copies the connection ended on will not come. They are not
+    /// asked for again: by then the clipboard may hold something newer.
+    fn lose_copies(&self, events: &Sender<TerminalEvent>) {
+        let lost = std::mem::take(
+            &mut *self
+                .copies_unanswered
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()),
+        );
+        for request in lost {
+            publish_event(
+                events,
+                self,
+                TerminalEvent::ClipboardText {
+                    request,
+                    result: Err("the connection to the background service was lost".into()),
+                },
+            );
+        }
+    }
+
+    /// A paste wasn't sent, as it followed lost typing too closely.
+    fn hold_paste(&self) {
+        self.paste_held.store(true, Ordering::Release);
+        self.request_semantic_wake();
+    }
+
     /// This handle can't reach the terminal again, so nothing typed that still
     /// waits for an answer will. Said before the failure that ends the handle,
     /// after which nobody listens to it.
@@ -892,6 +954,32 @@ impl HostedPublishedState {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone()
+    }
+
+    fn turn(&self) -> Option<DaemonTurn> {
+        *self
+            .turn
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Follows the daemon into the turn it answered in. A daemon that took
+    /// over the terminal counts its events and activity anew, so nothing it
+    /// says would be news against an earlier one's counts.
+    fn follow_turn(&self, turn: Option<DaemonTurn>) {
+        let mut counted_in = self
+            .turn
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if *counted_in == turn {
+            return;
+        }
+        *counted_in = turn;
+        self.event_sequence.store(0, Ordering::Release);
+        *self
+            .activity
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = None;
     }
 
     fn pin_proof(&self, proof: &HostSessionProof) -> bool {
@@ -1416,6 +1504,16 @@ impl HostedTerminalHandle {
             .swap(false, Ordering::AcqRel)
     }
 
+    /// Whether a paste wasn't sent because it followed lost typing without a
+    /// pause. Someone who types on is told once, by
+    /// [`Self::take_typing_lost`]; a paste is a whole that they expect to see.
+    pub fn take_paste_held(&self) -> bool {
+        self.inner
+            .published
+            .paste_held
+            .swap(false, Ordering::AcqRel)
+    }
+
     /// Acknowledge the scope even if this terminal never became onscreen.
     pub fn acknowledge_updates(&self) -> Result<(), TerminalSendError> {
         let mut observation = self
@@ -1556,7 +1654,15 @@ impl HostedTerminalHandle {
         self.try_command(ClientCommand::CopySelection { request, selection })
     }
 
+    /// Tells the daemon this view is out of sight. A view already hidden says
+    /// nothing: the daemon was told, or is when the connection next attaches.
+    /// One whose hide was refused is still visible here, so it is tried again.
     pub fn hide(&self) -> Result<(), TerminalSendError> {
+        if self.inner.published.desired_visibility() == TerminalVisibility::Hidden
+            && !self.inner.stop.is_requested()
+        {
+            return Ok(());
+        }
         self.try_command(ClientCommand::Visibility(TerminalVisibility::Hidden))?;
         self.inner.published.set_visible(false);
         Ok(())
@@ -1594,8 +1700,35 @@ impl HostedTerminalHandle {
     #[doc(hidden)]
     pub fn blocked_commands_for_test(terminal_id: TerminalId) -> (Self, impl FnOnce()) {
         let (commands, guard) = crossbeam_channel::bounded(0);
+        (
+            Self::without_worker_for_test(terminal_id, commands),
+            move || drop(guard),
+        )
+    }
+
+    /// Queues commands without a worker to take them. The closure returns the
+    /// request and query of the next search queued.
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn queued_searches_for_test(
+        terminal_id: TerminalId,
+    ) -> (Self, impl Fn() -> Option<(u64, String)>) {
+        let (commands, queued) = crossbeam_channel::bounded(16);
+        (
+            Self::without_worker_for_test(terminal_id, commands),
+            move || {
+                queued.try_iter().find_map(|command| match command {
+                    ClientCommand::Search { request, query, .. } => Some((request, query)),
+                    _ => None,
+                })
+            },
+        )
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    fn without_worker_for_test(terminal_id: TerminalId, commands: Sender<ClientCommand>) -> Self {
         let (_, events) = crossbeam_channel::bounded(0);
-        let handle = Self {
+        Self {
             inner: Arc::new(HostedHandleInner {
                 terminal_id,
                 commands,
@@ -1604,8 +1737,7 @@ impl HostedTerminalHandle {
                 stop: Arc::new(WorkerStop::default()),
                 worker: Mutex::new(None),
             }),
-        };
-        (handle, move || drop(guard))
+        }
     }
 
     /// A stopped surface with an authenticated receipt for reducer fixtures.
@@ -1974,6 +2106,7 @@ fn client_loop(
         match end {
             ConnectionEnd::Stop => break,
             ConnectionEnd::Retry => {
+                published.lose_copies(&events);
                 if typing_unanswered > 0 {
                     published.typing_settled(typing_unanswered);
                     published.lose_typing();
@@ -1981,15 +2114,14 @@ fn client_loop(
                 }
                 let started = reconnect_started.get_or_insert_with(Instant::now);
                 if started.elapsed() >= ATTACHMENT_TIMEOUT {
+                    let reason = published.take_refusal().unwrap_or_else(|| {
+                        "daemon connection was lost; rediscovery is required before this terminal can continue".to_owned()
+                    });
                     reject_handshake(
                         &events,
                         &published,
                         &stop,
-                        ProtocolError::new(
-                            ProtocolErrorCode::InvalidRequest,
-                            "daemon connection was lost; rediscovery is required before this terminal can continue",
-                            false,
-                        ),
+                        ProtocolError::new(ProtocolErrorCode::InvalidRequest, reason, false),
                     );
                     break;
                 }
@@ -2178,6 +2310,7 @@ fn checked_attachment(
             if error.retryable && error.code != ProtocolErrorCode::ProofMismatch {
                 // No worker was confirmed. A failure event could reach the
                 // pane after this transport retry has already attached it.
+                published.refused(&error.message);
                 Err(ConnectionEnd::Retry)
             } else {
                 Err(reject_handshake(events, published, stop, error))
@@ -2260,6 +2393,7 @@ fn serve_connection(
     } = context;
     let terminal_id = *terminal_id;
     published.clear_current_attachment();
+    published.take_refusal();
     let connected_at = Instant::now();
     // Retire currentness on every EOF, retry, stop, or unwind before the next
     // connection can authenticate. The remembered proof remains unchanged.
@@ -2340,13 +2474,18 @@ fn serve_connection(
     if remote.is_some() {
         offer = offer.with(Capability::DeviceIdentity);
     }
-    let mut writer = DeadlineWriter::new(&mut stream, handshake_deadline);
-    let connect_result = if offer == Capabilities::default() {
-        write_frame(&mut writer, &connect)
-    } else {
-        write_frame(&mut writer, &offer.with_device_id(connect, expected_device))
+    // Sent whatever is offered: only an answer to it names the daemon's turn.
+    let offer = Trailer {
+        capabilities: offer,
+        device_id: expected_device,
+        turn: published.turn(),
     };
-    if connect_result.is_err() {
+    if write_frame(
+        &mut DeadlineWriter::new(&mut stream, handshake_deadline),
+        &offer.with_frame(connect),
+    )
+    .is_err()
+    {
         return ConnectionEnd::Retry;
     }
 
@@ -2365,6 +2504,7 @@ fn serve_connection(
             envelope,
             capabilities,
             device_id,
+            turn,
         } = match handshake_codec.read_decoding(
             &mut DeadlineReader::new(&mut stream, handshake_deadline)
                 .with_poll_interval(HANDSHAKE_POLL_INTERVAL),
@@ -2418,6 +2558,7 @@ fn serve_connection(
                         false,
                     ))
                 } else if published.pin_proof(proof) {
+                    published.follow_turn(turn);
                     if remote.is_some() && device_id.is_some() {
                         *verified_device_identity = true;
                     }
@@ -2797,6 +2938,9 @@ fn serve_connection(
         // however long connecting took.
         *last = Instant::now();
     }
+    // Whoever paused as asked while the connection was down typed anew, and
+    // hears only now that it was held back too.
+    let mut held_untold = typing_held.is_some();
     let mut provisional_frames = VecDeque::new();
     let mut provisional_bytes = 0_usize;
     loop {
@@ -2908,6 +3052,11 @@ fn serve_connection(
                 if !attached || last.elapsed() < TYPING_PAUSE {
                     *last = Instant::now();
                     published.typing_settled(1);
+                    if matches!(command, ClientCommand::Paste(..)) {
+                        published.hold_paste();
+                    } else if std::mem::take(&mut held_untold) {
+                        published.lose_typing();
+                    }
                     continue;
                 }
                 *typing_held = None;
@@ -2920,6 +3069,11 @@ fn serve_connection(
                 | ClientCommand::Mouse(_) => PendingRequest::Input(operation),
                 ClientCommand::ClearScrollback => PendingRequest::ClearScrollback(operation),
                 ClientCommand::CopySelection { request, .. } => {
+                    published
+                        .copies_unanswered
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .push(*request);
                     PendingRequest::CopySelection(*request)
                 }
                 ClientCommand::AcknowledgeConversation(_) => PendingRequest::ConversationRead,
@@ -3191,6 +3345,7 @@ fn serve_connection(
                         let _ = completed.try_send(());
                     }
                     (PendingRequest::CopySelection(request), unexpected) => {
+                        published.copy_answered(request);
                         publish_event(
                             events,
                             published,
@@ -3251,7 +3406,9 @@ fn serve_connection(
                     // The frame carries the only accurate reason the UI can
                     // report; without it a drop looks like a dead daemon.
                     let retryable = error.retryable;
-                    if !retryable {
+                    if retryable {
+                        published.refused(&error.message);
+                    } else {
                         published.give_up(error.message.clone());
                     }
                     publish_protocol_error(events, published, "cagents daemon connection", error);
@@ -3364,8 +3521,11 @@ fn serve_connection(
                 }
                 if fatal {
                     published.give_up(format!("{operation}: {}", error.message));
+                } else if attachment_failed {
+                    published.refused(&error.message);
                 }
                 if let Some(request) = copy_request {
+                    published.copy_answered(request);
                     publish_event(
                         events,
                         published,
@@ -3563,7 +3723,14 @@ fn accept_server_event(
             ) {
                 published.observe_agent_activity(events, None)?;
             }
+            let copied = match &event {
+                TerminalEvent::ClipboardText { request, .. } => Some(*request),
+                _ => None,
+            };
             events.try_send(event)?;
+            if let Some(request) = copied {
+                published.copy_answered(request);
+            }
         }
     }
     published.event_sequence.store(sequence, Ordering::Release);
@@ -3584,6 +3751,7 @@ fn reject_handshake(
     // target another incarnation, even when the protocol marks it retryable.
     let retry = error.retryable && error.code != ProtocolErrorCode::ProofMismatch;
     if retry {
+        published.refused(&error.message);
         publish_protocol_error(events, published, "connect to cagents daemon", error);
         return ConnectionEnd::Retry;
     }

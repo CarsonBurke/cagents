@@ -274,7 +274,7 @@ fn shown_sessions(sessions: &[Session]) -> usize {
     }
 }
 
-/// Whose actions menu is open.
+/// Which menu is open: a row's actions, or the pull request filter's.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Menu {
     Project(ProjectId),
@@ -282,12 +282,19 @@ pub enum Menu {
     /// row rather than from the heading above it.
     Folder(ProjectId),
     Worktree(ProjectId, WorktreeId),
+    /// The pull request filter's choices, in the header.
+    PullRequests,
 }
 
 impl Menu {
     /// The row itself, which opens what it lists.
     pub fn row_id(self) -> widget::Id {
         self.control_id("open")
+    }
+
+    /// The control that opens this menu.
+    pub fn actions_id(self) -> widget::Id {
+        self.control_id("actions")
     }
 
     /// One of this row's controls, by `role`, for focus to return to.
@@ -303,7 +310,7 @@ impl Menu {
 pub enum Action {
     /// The filter; [`SearchEvent::Open`] is also Find in pane.
     Filter(SearchEvent),
-    /// Opens a row's actions from its actions control, or closes them.
+    /// Opens a menu from its control, or closes the open one.
     Menu(Option<Menu>),
     /// Opens a row's actions from a right click on the row itself.
     RowMenu(Menu),
@@ -315,8 +322,6 @@ pub enum Action {
     Sidebar(SidebarAction),
     /// Goes to an open pane, in whichever channel holds it.
     FocusPane(CardId),
-    /// Opens or closes the pull request filter's menu.
-    PullRequestMenu(bool),
     /// Lists only the checkouts with, or without, a pull request.
     PullRequests(PullRequestFilter),
     /// Opens the page of the candidate filed from a checkout.
@@ -326,6 +331,8 @@ pub enum Action {
         row: (ProjectId, WorktreeId),
         all: bool,
     },
+    /// A row has shown why its worktree wasn't created.
+    CreationReasonShown(crate::model::OperationId),
     /// A row has shown why its worktree is still there.
     DeletionReasonShown(WorktreeId),
 }
@@ -334,10 +341,7 @@ impl Action {
     /// Whether this only closes the open menu, which nothing ever needs to
     /// refuse.
     pub fn closes_menu(&self) -> bool {
-        matches!(
-            self,
-            Self::Menu(None) | Self::Dismiss(_) | Self::PullRequestMenu(false)
-        )
+        matches!(self, Self::Menu(None) | Self::Dismiss(_))
     }
 }
 
@@ -349,12 +353,17 @@ pub enum Effect {
     /// Hand the keyboard back to this control, which opened a popover just
     /// dismissed, as [`crate::ui_controls::return_focus`] does.
     ReturnFocus(widget::Id),
+    /// Put the keyboard in the menu just opened, whose container this is,
+    /// if a key opened it: see [`crate::ui_controls::enter_popover`].
+    EnterMenu(widget::Id),
     Layout(Layout),
     Sidebar(SidebarAction),
     FocusPane(CardId),
     /// Remember the pull request filter.
     SavePullRequestFilter(PullRequestFilter),
     OpenCandidate(CandidateId),
+    /// The person can read on its row why this creation made no worktree.
+    CreationReasonShown(crate::model::OperationId),
     /// The person can read on its row why this worktree wasn't deleted.
     DeletionReasonShown(WorktreeId),
 }
@@ -411,6 +420,18 @@ impl Entry {
         }
         hasher.finish()
     }
+
+    /// The menu of this line's actions, if it has one.
+    fn menu(&self) -> Option<Menu> {
+        match *self {
+            Self::Project { id, .. } => Some(Menu::Project(id)),
+            Self::Folder { id, .. } => Some(Menu::Folder(id)),
+            Self::Worktree {
+                id, worktree_id, ..
+            } => Some(Menu::Worktree(id, worktree_id)),
+            Self::Operation { .. } | Self::Empty { .. } => None,
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -430,7 +451,6 @@ pub struct State {
     /// were listed from.
     listed: Option<(u64, String, PullRequestFilter)>,
     pull_requests: PullRequestFilter,
-    pull_request_menu: bool,
     /// The open candidate filed from each checkout, by its path.
     candidates: HashMap<std::path::PathBuf, std::sync::Arc<Candidate>>,
     agents: Agents,
@@ -445,7 +465,7 @@ pub struct State {
 
 impl State {
     /// The control `menu` returns the keyboard to when dismissed: the row
-    /// a right click opened it on, or the row's actions control.
+    /// a right click or key opened it on, or the row's actions control.
     fn menu_opener(&self, menu: Menu) -> widget::Id {
         menu.control_id(if self.menu_from_row && self.menu == Some(menu) {
             "open"
@@ -481,7 +501,6 @@ impl State {
     pub fn reset(&mut self) {
         self.filter = SearchToggle::default();
         self.menu = None;
-        self.pull_request_menu = false;
         self.entries.clear();
         self.listed = None;
         self.agents.clear();
@@ -491,17 +510,44 @@ impl State {
     }
 
     /// Lists the rows again if the projects or the query changed since.
-    pub fn refresh(&mut self, revision: u64, projects: &[SidebarProject]) {
+    ///
+    /// A menu closes with the row it opened from, and with it goes the
+    /// keyboard inside: this returns the control nearest that row, for the
+    /// keyboard to go to.
+    pub fn refresh(&mut self, revision: u64, projects: &[SidebarProject]) -> Option<widget::Id> {
         if self.listed.as_ref().is_some_and(|(listed, query, filter)| {
             *listed == revision && *query == self.filter.query() && *filter == self.pull_requests
         }) {
-            return;
+            return None;
         }
-        self.entries = list(projects, self.filter.query(), self.pull_requests);
+        let before = std::mem::replace(
+            &mut self.entries,
+            list(projects, self.filter.query(), self.pull_requests),
+        );
         self.listed = Some((revision, self.filter.query().to_owned(), self.pull_requests));
-        if self.menu.is_some_and(|menu| !self.lists(menu)) {
-            self.menu = None;
-        }
+        let gone = self.menu.filter(|menu| !self.lists(*menu))?;
+        self.menu = None;
+        self.beside(&before, gone)
+    }
+
+    /// The control nearest the row of `gone`, which is no longer listed as it
+    /// was in `before`: that of the next row of its project, else of the one
+    /// above, else of whatever is left below.
+    fn beside(&self, before: &[Entry], gone: Menu) -> Option<widget::Id> {
+        let at = before.iter().position(|entry| entry.menu() == Some(gone))?;
+        let (above, below) = (&before[..at], &before[at + 1..]);
+        below
+            .iter()
+            .take_while(|entry| !matches!(entry, Entry::Project { .. }))
+            .chain(above.iter().rev())
+            .chain(below)
+            .filter_map(Entry::menu)
+            .find(|menu| self.lists(*menu))
+            .map(|menu| match menu {
+                // A project's heading isn't pressed itself.
+                Menu::Project(_) => menu.control_id("actions"),
+                _ => menu.row_id(),
+            })
     }
 
     /// Renames the listed panes whose titles changed since they were
@@ -583,24 +629,19 @@ impl State {
         &self.agents
     }
 
+    /// Whether what `menu` opens from is still shown.
     fn lists(&self, menu: Menu) -> bool {
-        self.entries.iter().any(|entry| match (entry, menu) {
-            (Entry::Project { id, .. }, Menu::Project(project))
-            | (Entry::Folder { id, .. }, Menu::Folder(project)) => *id == project,
-            (
-                Entry::Worktree {
-                    id, worktree_id, ..
-                },
-                Menu::Worktree(project, worktree),
-            ) => *id == project && *worktree_id == worktree,
-            _ => false,
-        })
+        // The filter stands in the header, whatever is listed.
+        if menu == Menu::PullRequests {
+            return true;
+        }
+        self.entries.iter().any(|entry| entry.menu() == Some(menu))
     }
 
     pub fn update(&mut self, action: Action) -> Option<Effect> {
         match action {
             Action::Filter(event) => {
-                // Opening or typing in the filter takes over from a row's
+                // Opening or typing in the filter takes over from any open
                 // menu. Leaving the field does not: a press anywhere outside
                 // it blurs it, including one inside the open menu.
                 if matches!(event, SearchEvent::Open | SearchEvent::Input(_)) {
@@ -618,7 +659,9 @@ impl State {
             Action::RowMenu(menu) => {
                 self.menu = Some(menu);
                 self.menu_from_row = true;
-                None
+                Some(Effect::EnterMenu(crate::ui_controls::popover_scope(
+                    &self.menu_opener(menu),
+                )))
             }
             // A dismissal queued behind another close moves nothing.
             Action::Dismiss(opener) => self.menu.take().map(|_| Effect::ReturnFocus(opener)),
@@ -629,16 +672,10 @@ impl State {
                 Some(Effect::Sidebar(action))
             }
             Action::FocusPane(card) => Some(Effect::FocusPane(card)),
+            Action::CreationReasonShown(creation) => Some(Effect::CreationReasonShown(creation)),
             Action::DeletionReasonShown(worktree) => Some(Effect::DeletionReasonShown(worktree)),
-            Action::PullRequestMenu(open) => {
-                self.pull_request_menu = open;
-                if open {
-                    self.menu = None;
-                }
-                None
-            }
             Action::PullRequests(filter) => {
-                self.pull_request_menu = false;
+                self.menu = None;
                 // Listed again by the next projection, which follows this
                 // update.
                 (self.pull_requests != filter).then(|| {
@@ -925,7 +962,8 @@ impl<'a> View<'a> {
     /// menu button showing the choice.
     fn pull_request_picker(&self) -> Element<'a, Action> {
         let current = self.state.pull_requests;
-        let open = self.state.pull_request_menu;
+        let menu = Menu::PullRequests;
+        let open = self.state.menu == Some(menu);
         let label = match current {
             PullRequestFilter::Any => "Any PR",
             PullRequestFilter::With => "With PR",
@@ -953,7 +991,7 @@ impl<'a> View<'a> {
             None,
         ))
         .padding([space::XS, space::S])
-        .on_press_maybe(self.gated(Action::PullRequestMenu(!open)));
+        .on_press_maybe(self.gated(Action::Menu((!open).then_some(menu))));
         let content = (open && !self.modal_open).then(|| {
             pointer_moves_focus(
                 widget::column::with_children(
@@ -984,7 +1022,7 @@ impl<'a> View<'a> {
             content,
             widget::popover::Position::Bottom,
             Close::new(
-                Action::PullRequestMenu(false),
+                Action::Menu(None),
                 widget::Id::new(PULL_REQUESTS_CONTROL_ID),
                 Action::Dismiss,
             ),
@@ -1003,10 +1041,16 @@ impl<'a> View<'a> {
         }
         let entries = &self.state.entries;
         if entries.is_empty() {
+            // The pull request filter may be what hides the one looked for.
+            let searched = match self.state.pull_requests {
+                PullRequestFilter::Any => "No project, branch or pull request",
+                PullRequestFilter::With => "No project or worktree with a pull request",
+                PullRequestFilter::Without => "No project or worktree without a pull request",
+            };
             return placeholder("No worktrees match")
                 .icon(Icon::Search.handle())
                 .detail(format!(
-                    "No project, branch or pull request mentions “{}”.",
+                    "{searched} mentions “{}”.",
                     self.state.filter.query().trim()
                 ))
                 .into();
@@ -1280,7 +1324,7 @@ impl<'a> View<'a> {
         let open = self.state.menu == Some(menu);
         let anchor = icon_button(Icon::More, label)
             .compact()
-            .id(menu.control_id("actions"))
+            .id(menu.actions_id())
             .selected(open)
             .on_press_maybe(self.gated(Action::Menu((!open).then_some(menu))));
         let content = (open && !self.modal_open).then(|| {
@@ -1383,6 +1427,29 @@ impl<'a> View<'a> {
         })
     }
 
+    /// Why something failed, as its row says it. Read in the focused pane it
+    /// reports `shown`, and the status bar stops saying it too. `key` tells
+    /// one reason from another.
+    fn reason(
+        &self,
+        said: impl Into<Element<'a, Action>>,
+        key: impl Clone + PartialEq + 'static,
+        shown: Action,
+    ) -> Element<'a, Action> {
+        let said: Element<'a, Action> = said.into();
+        // A dialog over the pane refuses the report. The sensor is made
+        // afresh each time the reason can be read again.
+        if self.focused && !self.modal_open {
+            iced::widget::sensor(said)
+                .key(key)
+                .delay(std::time::Duration::from_secs(1))
+                .on_show(move |_| shown.clone())
+                .into()
+        } else {
+            said
+        }
+    }
+
     /// A worktree being created, or whose creation stopped.
     fn operation(&self, operation: &'a WorktreeOperationRow) -> Element<'a, Action> {
         let failed = operation.phase == WorktreeOperationPhase::Failed;
@@ -1401,26 +1468,35 @@ impl<'a> View<'a> {
             .center(Length::Fixed(f32::from(design::ROW_ICON_SIZE)))
             .into()
         };
+        let id = operation.id;
+        let detail = design::caption(operation.detail.as_str())
+            .class(cosmic::theme::Text::Custom(if failed {
+                design::warning_text
+            } else {
+                design::muted_text
+            }))
+            .width(Length::Fill);
+        let detail = if failed {
+            self.reason(
+                detail,
+                (id, operation.detail.clone()),
+                Action::CreationReasonShown(id),
+            )
+        } else {
+            detail.into()
+        };
         let mut row = vec![
             glyph,
             widget::column::with_children(vec![
                 design::body(operation.label.as_str())
                     .wrapping(iced::widget::text::Wrapping::None)
                     .into(),
-                design::caption(operation.detail.as_str())
-                    .class(cosmic::theme::Text::Custom(if failed {
-                        design::warning_text
-                    } else {
-                        design::muted_text
-                    }))
-                    .width(Length::Fill)
-                    .into(),
+                detail,
             ])
             .spacing(space::XXS)
             .width(Length::Fill)
             .into(),
         ];
-        let id = operation.id;
         if failed && operation.reopenable {
             row.push(
                 crate::ui_controls::button::secondary("Edit…")
@@ -1522,12 +1598,7 @@ impl<'a> View<'a> {
             .on_press_maybe(self.sidebar(SidebarAction::ActivateRow(Activation::open(
                 Current::Project(project),
             ))));
-        let row = widget::mouse_area(button);
-        if self.modal_open {
-            row.into()
-        } else {
-            row.on_right_press(Action::RowMenu(menu)).into()
-        }
+        crate::interaction::row_menu(button, (!self.modal_open).then_some(Action::RowMenu(menu)))
     }
 
     /// A checkout: its name and the facts about it, then its path and the
@@ -1663,8 +1734,6 @@ impl<'a> View<'a> {
                 .align_y(Alignment::Center)
                 .into(),
         ];
-        // The row says why. Read in the focused pane, the status bar stops
-        // saying it too.
         if let Some(RowDeletion::Failed { reason, review, .. }) = deletion {
             let said = design::caption(reason.to_string())
                 .class(cosmic::theme::Text::Custom(if *review {
@@ -1674,17 +1743,7 @@ impl<'a> View<'a> {
                 }))
                 .width(Length::Fill);
             let id = worktree.id;
-            // A dialog over the pane refuses the report. The sensor is made
-            // afresh each time the reason can be read again.
-            details.push(if self.focused && !self.modal_open {
-                iced::widget::sensor(said)
-                    .key((id, reason.clone()))
-                    .delay(std::time::Duration::from_secs(1))
-                    .on_show(move |_| Action::DeletionReasonShown(id))
-                    .into()
-            } else {
-                said.into()
-            });
+            details.push(self.reason(said, (id, reason.clone()), Action::DeletionReasonShown(id)));
         }
         // The panes get a line of their own, so a busy checkout's path keeps
         // its width instead of shrinking to its first characters.
@@ -1726,12 +1785,8 @@ impl<'a> View<'a> {
             .padding([space::XS + space::XXS, ROW_INSET])
             .width(Length::Fill)
             .on_press_maybe(open.and_then(|open| self.sidebar(open)));
-        let row = widget::mouse_area(button);
-        if self.modal_open || deleting {
-            row.into()
-        } else {
-            row.on_right_press(Action::RowMenu(menu)).into()
-        }
+        let offers = !self.modal_open && !deleting;
+        crate::interaction::row_menu(button, offers.then_some(Action::RowMenu(menu)))
     }
 
     /// What is true of the checkout now: its changes, conflicts, how far it
@@ -1825,7 +1880,11 @@ impl<'a> View<'a> {
         .class(crate::ui_controls::control_style(false, None))
         .padding([space::XXS, space::XS])
         .on_press_maybe(self.gated(Action::OpenCandidate(candidate.id)));
-        crate::interaction::tooltip(button, format!("{state} candidate: {}", candidate.title))
+        crate::interaction::tooltip_described(
+            button,
+            format!("{state} candidate: {}", candidate.title),
+            state,
+        )
     }
 
     /// The sessions working in a checkout, the first few of them unless
@@ -1961,10 +2020,14 @@ impl<'a> View<'a> {
         .width(Length::Fill)
         .on_press_maybe(self.gated(Action::FocusPane(session.lead)));
         // As wide as the others, or as the pane when it is narrower.
-        widget::container(crate::interaction::tooltip(button, description))
-            .width(Length::Fill)
-            .max_width(SESSION_WIDTH)
-            .into()
+        widget::container(crate::interaction::tooltip_described(
+            button,
+            description,
+            "",
+        ))
+        .width(Length::Fill)
+        .max_width(SESSION_WIDTH)
+        .into()
     }
 
     /// The way to a worktree's pull request, or to creating one, which is
@@ -2018,7 +2081,7 @@ impl<'a> View<'a> {
         let deleting = worktree.deletion == Some(RowDeletion::Deleting);
         let anchor = icon_button(Icon::More, format!("{} actions", worktree.label()))
             .compact()
-            .id(menu.control_id("actions"))
+            .id(menu.actions_id())
             .selected(open)
             .on_press_maybe(
                 self.gated(Action::Menu((!open).then_some(menu)))
@@ -2083,16 +2146,22 @@ impl<'a> View<'a> {
                 .into(),
             );
             if git {
+                let (detail, action) = match branch {
+                    None => ("Detached HEAD has no branch".to_owned(), None),
+                    Some(_) if worktree.unborn => ("Commit something first".to_owned(), None),
+                    Some(branch) => (
+                        format!("Starting at {branch}"),
+                        Some(command(ProjectCommand::NewWorktreeFromBranch)),
+                    ),
+                };
                 items.push(
                     popover_item(
                         Icon::WorktreeAdd.handle(),
                         "New worktree from this branch…",
-                        branch.map_or("Detached HEAD has no branch".into(), |branch| {
-                            format!("Starting at {branch}")
-                        }),
+                        detail,
                         command(ProjectCommand::NewWorktreeFromBranch),
                     )
-                    .on_press_maybe(branch.map(|_| command(ProjectCommand::NewWorktreeFromBranch)))
+                    .on_press_maybe(action)
                     .into(),
                 );
                 items.extend(self.pull_request_item(project, worktree));

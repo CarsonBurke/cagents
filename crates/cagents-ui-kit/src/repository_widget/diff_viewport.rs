@@ -1,4 +1,5 @@
 use super::*;
+use crate::github::ReviewDiffSide;
 
 impl RepositoryRuntime {
     /// The state of one comparison, or `None` when it has never been asked for.
@@ -21,6 +22,7 @@ impl RepositoryRuntime {
         let mut rebuilt = None;
         let rests = self.rests_where_opened();
         let mut reveal = None;
+        let mut emptied = None;
         if restores_current
             && let Some(DiffState::Ready(
                 RenderedDiff::Text {
@@ -36,6 +38,13 @@ impl RepositoryRuntime {
                 layout.carry_wrapping(model, (previous, previous_layout));
             }
             self.carry_diff_selection(previous, model);
+            if model.sides_match() && !previous.sides_match() {
+                emptied = self.selected_path().map(|path| EmptiedDiff {
+                    path: path.to_path_buf(),
+                    basis: basis.clone(),
+                    model: Arc::clone(previous),
+                });
+            }
             // A pending anchor is logical and is applied below as it stands.
             if self.pending_diff_anchor.is_none() {
                 let mut anchor = self.current_diff_viewport();
@@ -84,6 +93,9 @@ impl RepositoryRuntime {
         if restores_current {
             self.stale_diff = None;
         }
+        if emptied.is_some() {
+            self.emptied = emptied;
+        }
         match self
             .diffs
             .iter_mut()
@@ -117,6 +129,9 @@ impl RepositoryRuntime {
         }
         if restores_current {
             self.settle_pending_start();
+        }
+        if restores_current && self.source_surface == SourceSurface::Diff {
+            self.settle_pending_reviewed_line();
         }
     }
 
@@ -176,7 +191,7 @@ impl RepositoryRuntime {
             .saturating_sub(diff_layout::FOLD_CONTEXT + 1);
         let rows = layout.rows(self.diff_mode);
         let offset = self.reachable_diff_offset(rows, rows.offset(above));
-        self.viewports.diff = [None; 2];
+        self.viewports.clear_diff();
         self.apply_diff_viewport(DiffViewportAnchor {
             offset,
             row: None,
@@ -204,9 +219,12 @@ impl RepositoryRuntime {
         if self.diff_basis != *shown || !opened || !basis.is_immutable() || self.is_saving() {
             return None;
         }
-        self.hand_over_rows(&basis);
+        let follows = self.hand_over_rows(&basis);
         self.diffs.retain(|(candidate, _)| candidate != shown);
         self.diff_basis = basis.clone();
+        if !follows {
+            self.reset_diff_viewports();
+        }
         self.committed_selection = Some((basis, old_path));
         Some(self.ensure_current_diff(card))
     }
@@ -454,16 +472,23 @@ impl RepositoryRuntime {
             && self.source_surface == SourceSurface::Diff
             && self.basis_resolution.is_none()
             && self.diff_basis.is_immutable()
-            && self.diff_basis != basis;
+            && self.diff_basis != basis
+            && follows_same_subject(&self.diff_basis, &basis);
         let retained = self
             .retained_viewports
             .iter()
             .position(|(candidate, _)| *candidate == path)
             .and_then(|index| self.retained_viewports.remove(index))
-            .map(|(_, anchors)| anchors);
+            .map(|(_, mut anchors)| {
+                anchors.retain_diff_for_basis(&basis);
+                anchors
+            });
         self.retain_viewports();
         let follows = follows && self.hand_over_rows(&basis);
         self.retain_current_file_history();
+        if self.selected_path() != Some(path.as_path()) {
+            self.leave_diff_text();
+        }
         // What the reader looks for in one file of a review they look for in
         // the next.
         let find = self.find_carried_to_next_diff();
@@ -534,7 +559,7 @@ impl RepositoryRuntime {
         });
         // These name rows of the comparison that is going.
         self.pending_diff_anchor = None;
-        self.viewports.diff = [None; 2];
+        self.viewports.clear_diff();
         true
     }
 
@@ -608,7 +633,7 @@ impl RepositoryRuntime {
         basis: DiffBasis,
         followed: Option<Followed>,
     ) -> Task<RepositoryAction> {
-        let task = self.open_file_entry(card, file);
+        let task = self.open_file_entry_with_basis(card, file, Some(basis.clone()));
         self.set_source_surface(SourceSurface::Diff);
         self.diff_basis = basis;
         self.followed = followed;
@@ -625,10 +650,24 @@ impl RepositoryRuntime {
         card: CardId,
         file: RepositoryFile,
     ) -> Task<RepositoryAction> {
+        self.open_file_entry_with_basis(card, file, None)
+    }
+
+    fn open_file_entry_with_basis(
+        &mut self,
+        card: CardId,
+        file: RepositoryFile,
+        basis: Option<DiffBasis>,
+    ) -> Task<RepositoryAction> {
         if let Err(error) = self.protect_editor_worktree(&self.descriptor.worktree.clone()) {
             self.fail_file_open(card, file.path, &error);
             return Task::none();
         }
+        let diff_basis = basis.unwrap_or(if file.unstaged {
+            DiffBasis::IndexToWorktree
+        } else {
+            DiffBasis::HeadToIndex
+        });
         let path = file.path.clone();
         let reopening = self.selected.as_ref().is_some_and(|file| file.path == path);
         if !reopening || self.committed_selection.is_some() {
@@ -637,11 +676,13 @@ impl RepositoryRuntime {
         if !reopening {
             // Coming back to the file is a fresh choice of what to compare.
             self.kept_comparison = None;
+            self.emptied = None;
         }
         // The file actions are the file's: another file's may have no More to
         // hold them, which would keep it open unseen until one does.
         if !reopening {
             self.toolbar_overflow_open = false;
+            self.leave_diff_text();
         }
         // Reading the open file again keeps the reader's place in it, the
         // way a change on disk does.
@@ -657,6 +698,7 @@ impl RepositoryRuntime {
         self.pending_match = None;
         self.pending_editor_focus = None;
         self.pending_start = None;
+        self.pending_reviewed_line = None;
         if self.descriptor.selected_file.is_some() {
             // A line asked of the file before belongs to that file.
             if self.descriptor.selected_file.as_ref() != Some(&file.path) {
@@ -678,6 +720,7 @@ impl RepositoryRuntime {
             self.file_histories.touch(&path);
             self.retain_current_file_history();
         }
+        self.viewports.retain_diff_for_basis(&diff_basis);
         self.preview_scroll_seen.set(None);
         self.preview_user_scrolled.set(false);
         self.pending_preview_scroll = None;
@@ -742,14 +785,10 @@ impl RepositoryRuntime {
         self.diffs.clear();
         self.expect_git_comparison();
         self.basis_resolution = None;
+        self.diff_basis = diff_basis;
         self.apply_diff_viewport(
             self.viewports.diff[self.diff_mode_index()].unwrap_or(DiffViewportAnchor::FIRST_CHANGE),
         );
-        self.diff_basis = if file.unstaged {
-            DiffBasis::IndexToWorktree
-        } else {
-            DiffBasis::HeadToIndex
-        };
         self.source_surface = SourceSurface::Editor;
         // A Reload keeps the reader in the mode they read the file in.
         if !retain_buffer {
@@ -829,6 +868,7 @@ impl RepositoryRuntime {
         };
         self.diffs.clear();
         self.stale_diff = None;
+        self.leave_diff_text();
         self.basis_resolution = None;
         self.source_surface = SourceSurface::Editor;
         self.markdown_mode = MarkdownMode::Edit;
@@ -912,7 +952,16 @@ impl RepositoryRuntime {
             || self.diff_model().is_none_or(|model| {
                 model.ignored_whitespace.is_some() == self.diff_ignore_whitespace
             });
-        self.viewports.diff[index] = lasts.then_some(anchor);
+        self.viewports.retain_diff_for_basis(&self.diff_basis);
+        if lasts {
+            self.viewports.diff_basis = Some(self.diff_basis.clone());
+            self.viewports.diff[index] = Some(anchor);
+        } else {
+            self.viewports.diff[index] = None;
+            if self.viewports.diff.iter().all(Option::is_none) {
+                self.viewports.diff_basis = None;
+            }
+        }
     }
 
     pub(super) fn apply_diff_viewport(&mut self, anchor: DiffViewportAnchor) {
@@ -1009,7 +1058,8 @@ impl RepositoryRuntime {
 
     pub(super) fn reset_diff_viewports(&mut self) {
         self.pending_diff_source = None;
-        self.viewports.diff = [None; 2];
+        self.pending_reviewed_line = None;
+        self.viewports.clear_diff();
         self.apply_diff_viewport(DiffViewportAnchor::FIRST_CHANGE);
     }
 
@@ -1078,19 +1128,26 @@ impl RepositoryRuntime {
             return;
         }
         // Rows have not yet placed the line Diff was entered from: return
-        // to exactly that line.
-        let source = self.pending_diff_source.take().or_else(|| {
-            let Some(diff_layout::Anchor::Row { row, fraction }) = self.current_diff_viewport().row
-            else {
-                return None;
-            };
-            let line = self.diff_model()?.new_line_at_row(self.diff_mode, row)?;
-            Some(SourceLineAnchor {
-                line,
-                fraction,
-                horizontal: self.live_diff_horizontal(),
-            })
-        });
+        // to exactly that line. The editor has no lines of the old side.
+        self.pending_reviewed_line = None;
+        let pending = self.pending_diff_source.take();
+        let source = pending
+            .filter(|source| source.side == ReviewDiffSide::Right)
+            .or_else(|| {
+                let Some(diff_layout::Anchor::Row { row, fraction }) =
+                    self.current_diff_viewport().row
+                else {
+                    return None;
+                };
+                let line = self.diff_model()?.new_line_at_row(self.diff_mode, row)?;
+                Some(SourceLineAnchor {
+                    side: ReviewDiffSide::Right,
+                    line,
+                    fraction,
+                    horizontal: self.live_diff_horizontal(),
+                    exact: false,
+                })
+            });
         if let Some(source) = source {
             self.viewports.editor = text_editor::ScrollPosition {
                 line: self.editor_line_for_source(source.line),
@@ -1111,10 +1168,13 @@ impl RepositoryRuntime {
             return;
         }
         let position = self.viewports.editor;
+        self.pending_reviewed_line = None;
         self.pending_diff_source = Some(SourceLineAnchor {
+            side: ReviewDiffSide::Right,
             line: self.source_for_editor_line(position.line),
             fraction: f64::from((position.vertical / self.editor_line_height()).clamp(0.0, 1.0)),
             horizontal: position.horizontal,
+            exact: false,
         });
         self.settle_pending_diff_source();
     }
@@ -1137,26 +1197,34 @@ impl RepositoryRuntime {
         let Some(source) = self.pending_diff_source else {
             return false;
         };
-        let Some(row) = self
-            .diff_model()
-            .and_then(|model| model.row_at_new_line(self.diff_mode, source.line))
-        else {
+        let Some(row) = self.diff_model().and_then(|model| match source.side {
+            ReviewDiffSide::Left => model.row_at_old_line(self.diff_mode, source.line),
+            ReviewDiffSide::Right if source.exact => {
+                model.exact_row_at_new_line(self.diff_mode, source.line)
+            }
+            ReviewDiffSide::Right => model.row_at_new_line(self.diff_mode, source.line),
+        }) else {
             return false;
         };
         self.reveal_diff_row(row);
         // A deleted row shown above the line starts at its top; only the
         // line itself carries the editor's offset within it.
-        let fraction = if self
-            .diff_model()
-            .is_some_and(|model| diff_row_lines(model, self.diff_mode, row).1 == Some(source.line))
-        {
+        let own_line = self.diff_model().is_some_and(|model| {
+            let (old, new) = diff_row_lines(model, self.diff_mode, row);
+            let line = match source.side {
+                ReviewDiffSide::Left => old,
+                ReviewDiffSide::Right => new,
+            };
+            line == Some(source.line)
+        });
+        let fraction = if own_line {
             source.fraction
         } else {
             Default::default()
         };
         // The other layout's saved place predates this line; switching
         // layouts now keeps the line on screen.
-        self.viewports.diff = [None; 2];
+        self.viewports.clear_diff();
         self.apply_diff_viewport(DiffViewportAnchor {
             row: Some(diff_layout::Anchor::Row { row, fraction }),
             horizontal: source.horizontal,
@@ -1302,7 +1370,8 @@ impl RepositoryRuntime {
         if self.retained_viewports.len() == MAX_RETAINED_FILE_VIEWPORTS {
             self.retained_viewports.pop_front();
         }
-        self.retained_viewports.push_back((path, self.viewports));
+        self.retained_viewports
+            .push_back((path, self.viewports.clone()));
     }
 
     /// Run after the new surface has been mounted. Restoring virtual diff
@@ -1431,7 +1500,7 @@ impl RepositoryRuntime {
 
     /// Whether the rows on screen are still those of the comparison before
     /// this one, whose line numbers may name other lines here.
-    pub(super) fn shows_earlier_rows(&self) -> bool {
+    pub(crate) fn shows_earlier_rows(&self) -> bool {
         !matches!(
             self.diff_state(&self.diff_basis),
             Some(DiffState::Ready(..))
@@ -1615,6 +1684,7 @@ impl RepositoryRuntime {
         // was still waiting to be placed.
         self.pending_diff_anchor = None;
         self.pending_diff_source = None;
+        self.pending_reviewed_line = None;
         let anchor = self.current_diff_viewport();
         let basis = self.diff_basis.clone();
         let Some((_, DiffState::Ready(RenderedDiff::Text { model, .. }, layout))) = self
@@ -1753,5 +1823,29 @@ fn moved_line(from: &str, to: &str, line: u32) -> u32 {
         u32::try_from(new + above + 1 - old).unwrap_or(line)
     } else {
         line
+    }
+}
+
+/// Whether `next` is a new version of the same subject currently on screen
+/// (e.g. a push to the same pull request, toggling changes-since-viewed on it,
+/// a moved branch head on the same base ref, or the same commit against another
+/// parent), rather than an unrelated comparison that happens to touch the same
+/// path.
+fn follows_same_subject(current: &DiffBasis, next: &DiffBasis) -> bool {
+    match (current, next) {
+        (
+            DiffBasis::PullRequest { number: a, .. }
+            | DiffBasis::PullRequestSince { number: a, .. },
+            DiffBasis::PullRequest { number: b, .. }
+            | DiffBasis::PullRequestSince { number: b, .. },
+        ) => a == b,
+        (
+            DiffBasis::MergeBaseToHead { base_ref: a, .. },
+            DiffBasis::MergeBaseToHead { base_ref: b, .. },
+        ) => a == b,
+        (DiffBasis::CommitToParent { oid: a, .. }, DiffBasis::CommitToParent { oid: b, .. }) => {
+            a == b
+        }
+        _ => false,
     }
 }

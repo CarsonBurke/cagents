@@ -10,7 +10,7 @@ impl<E: ProcessExecutor> GitHubService<E> {
         cancellation: &CancellationToken,
     ) -> Result<ReviewMutationOutcome<()>, GitHubError> {
         self.with_transport_scope(&key.repository.authority(), "core", || {
-            key.validate()?;
+            key.validate_plain()?;
             validate_review_oid(commit)?;
             request.validate()?;
             if let Some(limit) = polling::rate_limit_for(&key.repository.authority(), "core") {
@@ -76,20 +76,9 @@ impl<E: ProcessExecutor> GitHubService<E> {
                 &output.stdout[..output.stdout.len() - graphql_body(&output.stdout).len()];
             let response =
                 serde_json::from_slice::<serde_json::Value>(graphql_body(&output.stdout)).ok();
-            let message = response
-                .as_ref()
-                .and_then(|body| body.get("message"))
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or_default();
-            if let Some(limit) = polling::classify(
-                &format!(
-                    "{}\n{}\n{}",
-                    String::from_utf8_lossy(headers),
-                    message,
-                    String::from_utf8_lossy(&output.stderr)
-                ),
-                polling::now(),
-            ) {
+            let limit = classify_failure(&output.stdout, &output.stderr, &polling::resource());
+            let limited = limit.is_some();
+            if let Some(limit) = limit {
                 polling::failed(
                     &key.repository.authority(),
                     &GitHubError::RateLimited { limit },
@@ -100,6 +89,10 @@ impl<E: ProcessExecutor> GitHubService<E> {
                     .as_ref()
                     .is_some_and(|body| body.get("id").is_some())
             {
+                polling::observed(&key.repository.authority(), headers);
+                if !limited {
+                    polling::succeeded(&key.repository.authority());
+                }
                 return Ok(ReviewMutationOutcome::Applied(()));
             }
             let refused = String::from_utf8_lossy(headers).lines().any(|line| {
@@ -232,25 +225,16 @@ impl<E: ProcessExecutor> GitHubService<E> {
                         .collect();
                 }
             };
+            let headers =
+                &output.stdout[..output.stdout.len() - graphql_body(&output.stdout).len()];
             let body =
                 serde_json::from_slice::<serde_json::Value>(graphql_body(&output.stdout)).ok();
-            if let Some(limit) = polling::classify(
-                &format!(
-                    "{}\n{}\n{}",
-                    String::from_utf8_lossy(
-                        &output.stdout[..output.stdout.len() - graphql_body(&output.stdout).len()]
-                    ),
-                    body.as_ref()
-                        .and_then(|body| body.get("errors"))
-                        .map(ToString::to_string)
-                        .unwrap_or_default(),
-                    String::from_utf8_lossy(&output.stderr)
-                ),
-                polling::now(),
-            ) {
+            let limit = classify_failure(&output.stdout, &output.stderr, &polling::resource());
+            let limited = limit.is_some();
+            if let Some(limit) = limit {
                 polling::failed(&repository.authority(), &GitHubError::RateLimited { limit });
             }
-            paths
+            let results: Vec<_> = paths
                 .iter()
                 .enumerate()
                 .map(|(index, path)| {
@@ -305,7 +289,17 @@ impl<E: ProcessExecutor> GitHubService<E> {
                         }),
                     )
                 })
-                .collect()
+                .collect();
+            if results
+                .iter()
+                .any(|(_, result)| matches!(result, Ok(ReviewMutationOutcome::Applied(()))))
+            {
+                polling::observed(&repository.authority(), headers);
+                if !limited {
+                    polling::succeeded(&repository.authority());
+                }
+            }
+            results
         })
     }
 }

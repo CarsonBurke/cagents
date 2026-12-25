@@ -9,6 +9,7 @@ use std::{
 use thiserror::Error;
 
 use crate::fs_safety::{self, ResolveError, Root};
+use retained_save::interrupted;
 
 mod image_load;
 pub mod language;
@@ -45,7 +46,7 @@ pub const MAX_IMAGE_PIXELS: u64 = 64 * 1024 * 1024;
 pub(crate) const MAX_IMAGE_DECODE_BYTES: u64 = 512 * 1024 * 1024;
 
 /// Maximum SVG source size accepted by the safe native previewer.
-const MAX_SVG_BYTES: usize = 2 * 1024 * 1024;
+pub(crate) const MAX_SVG_BYTES: usize = 2 * 1024 * 1024;
 
 /// Tile edge length used to partition large images into GPU-safe textures.
 ///
@@ -295,6 +296,9 @@ pub enum FileIoError {
     /// known of the file.
     #[error("{0}")]
     DeviceLost(String),
+    /// The file's permissions let nobody write it, and the save asked first.
+    #[error("The file is read-only, so your text was not saved.")]
+    WriteProtected,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -473,12 +477,27 @@ pub(crate) fn read_file_at(
         Some(root) => root,
         None => std::sync::Arc::new(open_read_root(worktree)?),
     };
-    let read = validate_read_root_for_worktree(&root, worktree)
-        .and_then(|()| load_file_at_original(&root, relative, tone))
-        .and_then(|read| {
-            validate_read_root_for_worktree(&root, worktree)?;
-            Ok(read)
-        });
+    let read = || -> Result<_, FileIoError> {
+        validate_read_root_for_worktree(&root, worktree)?;
+        let read = load_file_at_original(&root, relative, tone)?;
+        validate_read_root_for_worktree(&root, worktree)?;
+        Ok(read)
+    };
+    if let Some(directory) = relative.parent() {
+        interrupted::finish(&root, directory);
+    }
+    let read = match read() {
+        Err(FileIoError::Missing(_))
+            if interrupted::bring_back(
+                &root,
+                relative,
+                unsaved::find(&worktree.join(relative), None).map(|unsaved| unsaved.base),
+            ) =>
+        {
+            read()
+        }
+        read => read,
+    };
     let (result, local_revision) = match read {
         Ok((loaded, revision)) => (Ok(loaded), revision),
         Err(error) => (Err(error), None),
@@ -513,15 +532,26 @@ pub(crate) fn read_file_at(
     let unsaved = match &result {
         Ok(LoadedFile {
             source,
-            content: FileContent::Editable { text, .. },
-        }) => unsaved::find(&worktree.join(source)).and_then(|unsaved| {
-            if unsaved.text == *text {
-                unsaved.discard();
-                return None;
-            }
-            Some(unsaved)
-        }),
-        Err(FileIoError::Missing(_)) => unsaved::find(&worktree.join(relative)),
+            content: FileContent::Editable {
+                text, content_hash, ..
+            },
+        }) => {
+            // Better to ask about text that is saved than to hide any.
+            let modified = fs_safety::metadata_beneath(&root, source)
+                .ok()
+                .and_then(|metadata| metadata.modified().ok())
+                .unwrap_or(std::time::UNIX_EPOCH);
+            unsaved::find(&worktree.join(source), Some((*content_hash, modified))).and_then(
+                |unsaved| {
+                    if unsaved.text == *text {
+                        unsaved.discard();
+                        return None;
+                    }
+                    Some(unsaved)
+                },
+            )
+        }
+        Err(FileIoError::Missing(_)) => unsaved::find(&worktree.join(relative), None),
         _ => None,
     };
     Ok(FileRead {

@@ -293,6 +293,42 @@ impl RepositoryRuntime {
         self.discussed_files = files;
     }
 
+    /// Keeps the gutter Shift-click anchor aligned with the review's open line
+    /// composer so a posted, cancelled, or refused comment cannot later be
+    /// extended by Shift-click.
+    pub(crate) fn sync_review_line_anchor(
+        &mut self,
+        card: CardId,
+        composer: Option<&crate::pull_request_review::discussion::Anchor>,
+    ) {
+        let Some(composer) = composer else {
+            self.review_line_anchor = None;
+            return;
+        };
+        let Some(selected) = self
+            .selected_path()
+            .filter(|path| *path == Path::new(&composer.path))
+        else {
+            self.review_line_anchor = None;
+            return;
+        };
+        let identity = self.current_identity(card, selected.to_path_buf());
+        let basis = self.diff_basis.clone();
+        if let Some(current) = &self.review_line_anchor
+            && current.identity == identity
+            && current.basis == basis
+            && current.active == *composer
+        {
+            return;
+        }
+        self.review_line_anchor = Some(ReviewLineAnchor {
+            identity,
+            basis,
+            origin: composer.clone(),
+            active: composer.clone(),
+        });
+    }
+
     /// Whether a committed comparison is still being read. An open Find bar
     /// stays over it, so that the keyboard stays in its field.
     pub(super) fn committed_diff_loading(&self) -> bool {
@@ -583,11 +619,75 @@ impl RepositoryRuntime {
         self.show_diff_row(row)
     }
 
-    /// Scrolls model `row` to the middle of the screen, unless it is on it.
-    fn show_diff_row(&mut self, row: usize) -> Task<RepositoryAction> {
+    fn reviewed_line_row(&self, side: crate::github::ReviewDiffSide, line: u64) -> Option<usize> {
+        use crate::github::ReviewDiffSide::{Left, Right};
+        let mode = self.diff_mode;
+        self.diff_model().and_then(|model| {
+            (0..model.row_count(mode)).find(|row| {
+                let (old, new) = diff_row_lines(model, mode, *row);
+                let number = match side {
+                    Left => old,
+                    Right => new,
+                };
+                number.map(u64::from) == Some(line)
+            })
+        })
+    }
+
+    /// Shows the line numbered `line` on `side` of the comparison, unfolding
+    /// and scrolling to it where it isn't on screen. While the comparison is
+    /// still loading (or showing an earlier revision's rows), holds the line
+    /// until the new rows arrive.
+    pub(crate) fn reveal_reviewed_line(
+        &mut self,
+        side: crate::github::ReviewDiffSide,
+        line: u64,
+    ) -> Task<RepositoryAction> {
+        if !self.shows_diff() || self.selected.is_none() {
+            return Task::none();
+        }
+        if self.shows_earlier_rows()
+            || (self.diff_model().is_none()
+                && !matches!(
+                    self.diff_state(&self.diff_basis),
+                    Some(DiffState::Ready(..))
+                ))
+        {
+            self.pending_diff_source = None;
+            self.pending_reviewed_line = Some((side, line));
+            return Task::none();
+        }
+        self.pending_reviewed_line = None;
+        self.reviewed_line_row(side, line)
+            .map_or_else(Task::none, |row| self.show_diff_row(row))
+    }
+
+    /// Reveals the pending reviewed line once the current comparison's rows
+    /// have loaded.
+    pub(super) fn settle_pending_reviewed_line(&mut self) {
+        if self.shows_earlier_rows()
+            || !matches!(
+                self.diff_state(&self.diff_basis),
+                Some(DiffState::Ready(..))
+            )
+        {
+            return;
+        }
+        let Some((side, line)) = self.pending_reviewed_line.take() else {
+            return;
+        };
+        if let Some(row) = self.reviewed_line_row(side, line) {
+            self.place_diff_row(row);
+        }
+    }
+
+    /// Unfolds model `row` and scrolls it to the middle of the screen, unless
+    /// it is already on screen.
+    fn place_diff_row(&mut self, row: usize) {
         // Finding a line supersedes a position still waiting to be placed.
         self.pending_diff_anchor = None;
         self.pending_diff_source = None;
+        self.pending_reviewed_line = None;
         let anchor = self.current_diff_viewport();
         self.reveal_diff_row(row);
         self.apply_diff_viewport(anchor);
@@ -603,10 +703,15 @@ impl RepositoryRuntime {
         {
             self.diff_viewport.offset = self.reachable_diff_offset(
                 layout.rows(self.diff_mode),
-                (top - (shown.height - height) / 2.0).max(0.0),
+                (top - ((shown.height - height) / 2.0).max(0.0)).max(0.0),
             );
         }
         self.capture_diff_viewport();
+    }
+
+    /// Scrolls model `row` to the middle of the screen, unless it is on it.
+    fn show_diff_row(&mut self, row: usize) -> Task<RepositoryAction> {
+        self.place_diff_row(row);
         self.restore_visible_scroll()
     }
 

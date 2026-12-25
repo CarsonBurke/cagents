@@ -19,6 +19,8 @@ use super::pairing;
 mod darwin;
 mod firewall;
 
+use firewall::{Access, Subnet};
+
 /// How long `tailscale status` may take before it counts as not answering.
 const TAILSCALE_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -47,6 +49,9 @@ pub struct Network {
     /// Private IPv4 addresses on physical interfaces, where the firewall
     /// doesn't block SSH.
     pub lan: Vec<String>,
+    /// Those in `lan` where the firewall blocks SSH from some addresses, and
+    /// a phone's may be one of them.
+    pub maybe_blocked: Vec<String>,
     /// Addresses like those in `lan` that the firewall blocks SSH on.
     pub blocked: Vec<String>,
     /// Whether the firewall lets SSH in over Tailscale while it blocks the
@@ -66,6 +71,12 @@ impl Network {
         }
         hosts.extend(self.lan.iter().cloned());
         hosts
+    }
+
+    /// Whether the firewall may keep a phone from every address it could use.
+    pub fn may_be_blocked(&self) -> bool {
+        let hosts = self.hosts();
+        !hosts.is_empty() && hosts.iter().all(|host| self.maybe_blocked.contains(host))
     }
 
     pub fn connect(&self) -> pairing::Connect {
@@ -97,13 +108,27 @@ fn read_network() -> Network {
     let tailscale = tailscale();
     let interfaces = interface_addresses();
     let ufw = firewall::Ufw::read();
-    let allowed = |interface: &str, address: Ipv4Addr| {
-        ufw.as_ref()
-            .is_none_or(|ufw| ufw.allows(interface, address, port))
+    let access = |interface: &str, address: Ipv4Addr, phones: Subnet| {
+        ufw.as_ref().map_or(Access::Allowed, |ufw| {
+            ufw.access(interface, address, port, phones)
+        })
     };
-    let (lan, blocked): (Vec<_>, Vec<_>) = lan_addresses(&interfaces, &tailscale)
-        .into_iter()
-        .partition(|(interface, address)| allowed(interface, *address));
+    let (mut lan, mut maybe_blocked, mut blocked) = (Vec::new(), Vec::new(), Vec::new());
+    for own in lan_addresses(&interfaces, &tailscale) {
+        let address = own.address.to_string();
+        match access(
+            &own.interface,
+            own.address,
+            Subnet::new(own.address, own.mask),
+        ) {
+            Access::Allowed => lan.push(address),
+            Access::Depends => {
+                maybe_blocked.push(address.clone());
+                lan.push(address);
+            }
+            Access::Blocked => blocked.push(address),
+        }
+    }
     let only_tailscale = !blocked.is_empty() && {
         // The Tailscale interface is the one holding its address; tailscale0
         // by default, and when it isn't connected.
@@ -116,9 +141,11 @@ fn read_network() -> Network {
         .unwrap_or(Ipv4Addr::new(100, 64, 0, 1));
         let interface = interfaces
             .iter()
-            .find(|(_, own)| *own == address)
-            .map_or("tailscale0", |(name, _)| name.as_str());
-        allowed(interface, address)
+            .find(|own| own.address == address)
+            .map_or("tailscale0", |own| own.interface.as_str());
+        // Tailscale gives every device an address in 100.64.0.0/10.
+        let phones = Subnet::new(address, Ipv4Addr::new(255, 192, 0, 0));
+        access(interface, address, phones) != Access::Blocked
     };
     Network {
         name: super::host_name().unwrap_or_else(|| "this computer".into()),
@@ -126,14 +153,9 @@ fn read_network() -> Network {
         port,
         listening,
         host_key: host_key(Path::new(SSHD_CONFIG)),
-        lan: lan
-            .into_iter()
-            .map(|(_, address)| address.to_string())
-            .collect(),
-        blocked: blocked
-            .into_iter()
-            .map(|(_, address)| address.to_string())
-            .collect(),
+        lan,
+        maybe_blocked,
+        blocked,
         only_tailscale,
         tailscale,
     }
@@ -205,8 +227,8 @@ fn configured_ports(config: &Path) -> Vec<u16> {
 }
 
 /// The values of `wanted` in `config`, with the files it includes read
-/// where they are included, up to the first `Match`: after it, settings
-/// apply only to some connections.
+/// where they are included. Each file is read up to its first `Match`:
+/// after it, that file's settings apply only to some connections.
 fn sshd_settings(config: &Path, wanted: &str) -> Vec<String> {
     let mut values = Vec::new();
     let mut files = 0;
@@ -214,21 +236,16 @@ fn sshd_settings(config: &Path, wanted: &str) -> Vec<String> {
     values
 }
 
-/// Adds `file`'s values of `wanted` to `values`; false once a `Match` ends
-/// the settings that apply to every connection.
-fn read_sshd_settings(
-    file: &Path,
-    wanted: &str,
-    values: &mut Vec<String>,
-    files: &mut usize,
-) -> bool {
+/// Adds `file`'s values of `wanted` to `values`, up to its first `Match`. As
+/// for sshd, a `Match` in an included file ends with that file.
+fn read_sshd_settings(file: &Path, wanted: &str, values: &mut Vec<String>, files: &mut usize) {
     // sshd refuses deeper nesting; this bounds a loop of includes.
     *files += 1;
     if *files > 64 {
-        return true;
+        return;
     }
     let Ok(text) = fs::read_to_string(file) else {
-        return true;
+        return;
     };
     for line in text.lines() {
         let mut words = line.split_whitespace();
@@ -236,7 +253,7 @@ fn read_sshd_settings(
             continue;
         };
         if keyword.eq_ignore_ascii_case("Match") {
-            return false;
+            return;
         }
         if keyword.eq_ignore_ascii_case(wanted) {
             values.extend(words.next().map(str::to_owned));
@@ -254,14 +271,11 @@ fn read_sshd_settings(
                     .collect();
                 matched.sort();
                 for included in matched {
-                    if !read_sshd_settings(&included, wanted, values, files) {
-                        return false;
-                    }
+                    read_sshd_settings(&included, wanted, values, files);
                 }
             }
         }
     }
-    true
 }
 
 /// TCP ports something listens on, from `/proc/net/tcp` and `tcp6`.
@@ -364,13 +378,21 @@ fn parse_tailscale(output: &[u8]) -> Tailscale {
     Tailscale::Connected { name, addresses }
 }
 
+/// An IPv4 address of this computer.
+struct InterfaceAddress {
+    interface: String,
+    address: Ipv4Addr,
+    /// Which of its bits name the network it is in; none when that isn't
+    /// known.
+    mask: Ipv4Addr,
+}
+
 /// Private IPv4 addresses on interfaces that are up and backed by hardware,
-/// which leaves out container bridges and VPN tunnels a phone can't use,
-/// with their interfaces.
-fn lan_addresses(
-    interfaces: &[(String, Ipv4Addr)],
+/// which leaves out container bridges and VPN tunnels a phone can't use.
+fn lan_addresses<'a>(
+    interfaces: &'a [InterfaceAddress],
     tailscale: &Tailscale,
-) -> Vec<(String, Ipv4Addr)> {
+) -> Vec<&'a InterfaceAddress> {
     let tailscale = match tailscale {
         Tailscale::Connected { addresses, .. } => addresses.clone(),
         _ => Vec::new(),
@@ -378,10 +400,11 @@ fn lan_addresses(
     let hardware = hardware_interfaces();
     interfaces
         .iter()
-        .filter(|(name, address)| {
-            address.is_private() && !tailscale.contains(&address.to_string()) && hardware(name)
+        .filter(|own| {
+            own.address.is_private()
+                && !tailscale.contains(&own.address.to_string())
+                && hardware(&own.interface)
         })
-        .cloned()
         .collect()
 }
 
@@ -403,7 +426,7 @@ fn hardware_interfaces() -> impl Fn(&str) -> bool {
     move |name| hardware.contains(name)
 }
 
-fn interface_addresses() -> Vec<(String, Ipv4Addr)> {
+fn interface_addresses() -> Vec<InterfaceAddress> {
     let mut addresses = Vec::new();
     let mut list: *mut libc::ifaddrs = std::ptr::null_mut();
     // SAFETY: getifaddrs fills `list` with a linked list that freeifaddrs
@@ -425,11 +448,23 @@ fn interface_addresses() -> Vec<(String, Ipv4Addr)> {
             {
                 continue;
             }
-            let address = &*(interface.ifa_addr as *const libc::sockaddr_in);
-            let name = CStr::from_ptr(interface.ifa_name)
-                .to_string_lossy()
-                .into_owned();
-            addresses.push((name, Ipv4Addr::from(u32::from_be(address.sin_addr.s_addr))));
+            let ipv4 = |address: *const libc::sockaddr| {
+                let address = &*(address as *const libc::sockaddr_in);
+                Ipv4Addr::from(u32::from_be(address.sin_addr.s_addr))
+            };
+            let mask = interface.ifa_netmask;
+            let masked = !mask.is_null() && i32::from((*mask).sa_family) == libc::AF_INET;
+            addresses.push(InterfaceAddress {
+                interface: CStr::from_ptr(interface.ifa_name)
+                    .to_string_lossy()
+                    .into_owned(),
+                address: ipv4(interface.ifa_addr),
+                mask: if masked {
+                    ipv4(mask)
+                } else {
+                    Ipv4Addr::UNSPECIFIED
+                },
+            });
         }
         libc::freeifaddrs(list);
     }
@@ -466,6 +501,8 @@ pub mod fixture {
         #[serde(deserialize_with = "present")]
         tailscale: Option<Option<FixtureTailscale>>,
         pub lan: Vec<String>,
+        /// Those in `lan` where the firewall blocks SSH from some addresses.
+        maybe_blocked: Vec<String>,
         /// Network addresses the firewall blocks SSH on, while it allows SSH
         /// over Tailscale.
         blocked: Vec<String>,
@@ -508,6 +545,7 @@ pub mod fixture {
                     },
                 },
                 lan: self.lan.clone(),
+                maybe_blocked: self.maybe_blocked.clone(),
                 only_tailscale: !self.blocked.is_empty(),
                 blocked: self.blocked.clone(),
             }
@@ -575,6 +613,13 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let included = root.path().join("conf.d");
         fs::create_dir(&included).unwrap();
+        // A `Match` ends with its file, for the next one and for the rest of
+        // the file that includes them.
+        fs::write(
+            included.join("05-match.conf"),
+            "Match User nobody\nPort 4444\n",
+        )
+        .unwrap();
         fs::write(included.join("10-port.conf"), "Port 2222\n").unwrap();
         let config = root.path().join("sshd_config");
         fs::write(
@@ -618,7 +663,7 @@ mod tests {
 
     #[test]
     fn hosts_put_tailscale_first() {
-        let network = Network {
+        let mut network = Network {
             name: "box".into(),
             user: "a".into(),
             port: 22,
@@ -629,9 +674,17 @@ mod tests {
                 addresses: vec!["100.1.2.3".into()],
             },
             lan: vec!["10.0.0.2".into()],
+            maybe_blocked: vec!["10.0.0.2".into()],
             blocked: vec!["192.168.1.20".into()],
             only_tailscale: true,
         };
         assert_eq!(network.hosts(), ["box.ts.net", "100.1.2.3", "10.0.0.2"]);
+        assert!(!network.may_be_blocked(), "Tailscale is a way in");
+        network.tailscale = Tailscale::NotConnected;
+        assert!(network.may_be_blocked());
+        network.lan.push("10.0.1.2".into());
+        assert!(!network.may_be_blocked(), "and so is another address");
+        network.lan.clear();
+        assert!(!network.may_be_blocked(), "there is no way in to block");
     }
 }

@@ -853,6 +853,18 @@ impl State {
     pub(super) fn waiting(&self) -> bool {
         self.deferred.is_some()
     }
+    /// Whether a whole pass over `target`'s transcript would still find work,
+    /// though nothing new was published: rows are waiting for a pass, none was
+    /// made since everything staged was dropped, or some still parse, whose
+    /// turns then follow where the reader is now.
+    pub(super) fn owes_pass(&self, target: Target) -> bool {
+        self.waiting()
+            || self
+                .context
+                .as_ref()
+                .is_none_or(|(current, ..)| *current != target)
+            || self.entries.values().any(|entry| entry.running)
+    }
     pub(super) fn take_deferred(&mut self) -> Option<usize> {
         self.deferred.take()
     }

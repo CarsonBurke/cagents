@@ -80,6 +80,8 @@ pub struct OpenMenuItem {
     pub name: std::borrow::Cow<'static, str>,
     /// Whether a checkbox item is checked.
     pub checked: Option<bool>,
+    /// The key binding printed beside it.
+    pub shortcut: Option<menu::KeyBind>,
     /// Whether it can be chosen, or opens a submenu.
     pub enabled: bool,
     /// Whether it opens a submenu.
@@ -123,6 +125,7 @@ impl<Message: Clone + 'static> ContextMenu<'_, Message> {
                                 index,
                                 name: row.name.clone()?,
                                 checked: row.checked,
+                                shortcut: row.shortcut.clone(),
                                 enabled: row.keyboard_selectable(),
                                 folder: !row.children.is_empty(),
                                 highlighted: highlighted == Some(index),

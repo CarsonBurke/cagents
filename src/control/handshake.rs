@@ -9,7 +9,7 @@ use std::{
 };
 
 use crate::{
-    model::HostSessionProof,
+    model::DaemonRun,
     terminal::ipc::{
         ClientEnvelope, ClientRequest, FrameError, MAX_FRAME_BYTES, PROTOCOL_VERSION,
         ProtocolErrorCode, ServerEnvelope, ServerMessage,
@@ -46,6 +46,38 @@ impl ControlClient {
             HandshakePolicy::Correlated(PROTOCOL_VERSION),
             None::<fn() -> Instant>,
         )
+    }
+
+    /// [`Self::connect`] for an answer the caller may stop wanting:
+    /// cancelling closes the connection, from before its handshake for as long
+    /// as the waker is held.
+    #[cfg(feature = "ui")]
+    pub(crate) fn connect_unless<'token>(
+        socket_path: &Path,
+        cancel: &'token crate::process::CancellationToken,
+    ) -> Result<(Self, crate::process::CancellationWaker<'token>), ControlError> {
+        let health_request = crate::daemon_health::begin();
+        let now = Instant::now();
+        let deadline = now + Self::handshake_timeout(crate::device::is_bridge_socket(socket_path));
+        let write_deadline = deadline.min(now + io_timeout());
+        let result = (|| {
+            let stream = connect_until(socket_path, write_deadline, || cancel.is_cancelled())
+                .map_err(ControlError::Connect)?;
+            let hang_up = cancel.hang_up(stream.try_clone().map_err(ControlError::Configure)?);
+            let mut client = Self::from_stream_at(
+                stream,
+                deadline,
+                write_deadline,
+                HandshakePolicy::Correlated(PROTOCOL_VERSION),
+                None::<fn() -> Instant>,
+            )?;
+            client.given_up = Some(cancel.clone());
+            Ok((client, hang_up))
+        })();
+        if !cancel.is_cancelled() {
+            crate::daemon_health::connection(socket_path, &result, health_request);
+        }
+        result
     }
 
     /// Read status from the current daemon or from protocols 266 and 267.
@@ -289,8 +321,7 @@ impl ControlClient {
             next_request_id: 1,
             policy,
         };
-        let (proof, capabilities, device_id) =
-            client.handshake(deadline, write_deadline, extend)?;
+        let (run, capabilities, device_id) = client.handshake(deadline, write_deadline, extend)?;
         client
             .stream
             .set_read_timeout(Some(io_timeout()))
@@ -301,7 +332,7 @@ impl ControlClient {
             .map_err(ControlError::Configure)?;
         Ok(Self {
             stream: client.stream,
-            proof,
+            run,
             device_id,
             protocol: policy.protocol(),
             capabilities,
@@ -323,6 +354,8 @@ impl ControlClient {
             terminal_streams: BTreeSet::new(),
             device_peer: None,
             attachment: None,
+            #[cfg(feature = "ui")]
+            given_up: None,
         })
     }
 }
@@ -382,14 +415,7 @@ impl HandshakeClient {
         deadline: Instant,
         write_deadline: Instant,
         extend: Option<impl FnOnce() -> Instant>,
-    ) -> Result<
-        (
-            HostSessionProof,
-            Capabilities,
-            Option<crate::device::DeviceId>,
-        ),
-        ControlError,
-    > {
+    ) -> Result<(DaemonRun, Capabilities, Option<crate::device::DeviceId>), ControlError> {
         let request_id = self.next_request_id;
         self.next_request_id += 1;
         let protocol = self.policy.protocol();
@@ -419,9 +445,9 @@ impl HandshakeClient {
             HandshakePolicy::Source(protocol)
                 if protocol >= crate::terminal_ipc::named::INTERRUPTION_IMPACT_HELLO_PROTOCOL =>
             {
-                Capabilities::only(
-                    crate::terminal_ipc::capabilities::Capability::UpdateInterruptionImpact,
-                )
+                use crate::terminal_ipc::capabilities::Capability;
+                Capabilities::only(Capability::UpdateInterruptionImpact)
+                    .with(Capability::ChatReopens)
             }
             HandshakePolicy::Source(_) => Capabilities::default(),
             _ if protocol == PROTOCOL_VERSION => Capabilities::for_control_client(),
@@ -442,6 +468,7 @@ impl HandshakeClient {
             mut envelope,
             capabilities: answer,
             device_id,
+            turn,
         }: Hello<ServerEnvelope> =
             decoding_from(protocol, || read_hello(&mut reader, MAX_FRAME_BYTES))
                 .map_err(|error| {
@@ -510,7 +537,11 @@ impl HandshakeClient {
         {
             local.record(device_id);
         }
-        Ok((proof.clone(), capabilities, device_id))
+        let run = DaemonRun {
+            proof: proof.clone(),
+            turn,
+        };
+        Ok((run, capabilities, device_id))
     }
 }
 
