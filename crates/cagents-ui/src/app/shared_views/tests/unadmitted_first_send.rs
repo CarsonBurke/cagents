@@ -842,7 +842,27 @@ fn a_line_says_that_the_disk_is_full_or_the_project_is_not_loaded() {
         "This channel is taking a while to load. This sends once it does.",
     );
 
+    // A saved worktree's channel is published before its view is seeded.
     let scope = window.scope.clone();
+    window.app.shared_views.pending.clear();
+    assert!(!window.app.shared_views.is_seeding(&scope));
+    let publication = SavedCheckoutWait::Publication {
+        attempt: uuid::Uuid::new_v4(),
+        retry: false,
+    };
+    let waits = &mut window.app.shared_views.awaiting_saved_checkouts;
+    waits.insert(scope.clone(), publication);
+    update(&mut window, true);
+    assert_says(
+        &mut window,
+        "The disk is full. This sends once there is space.",
+    );
+    update(&mut window, false);
+    assert_says(
+        &mut window,
+        "This channel is taking a while to load. This sends once it does.",
+    );
+
     let waits = &mut window.app.shared_views.awaiting_saved_checkouts;
     waits.insert(scope, SavedCheckoutWait::Project);
     window.app.explain_first_send_holds();

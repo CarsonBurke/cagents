@@ -296,12 +296,16 @@ impl Cagents {
         {
             return None;
         }
-        if shared.disk_full && shared.is_seeding(scope) {
+        let saved_checkout = shared.awaiting_saved_checkouts.get(scope);
+        // Both the seed and the channel it may wait for are edits, which the
+        // publisher keeps until the disk has room.
+        let publishing = shared.is_seeding(scope)
+            || matches!(saved_checkout, Some(SavedCheckoutWait::Publication { .. }));
+        if shared.disk_full && publishing {
             return Some(Cause::FullDisk);
         }
-        match shared.awaiting_saved_checkouts.get(scope) {
+        match saved_checkout {
             Some(SavedCheckoutWait::Project) => return Some(Cause::Project),
-            // The daemon is looking at its folder.
             Some(SavedCheckoutWait::Publication { .. }) => return Some(Cause::Slow),
             None => {}
         }
