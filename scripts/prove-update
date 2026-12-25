@@ -873,6 +873,7 @@ class Proof(torture.TortureRun):
         options.binaries = str(self.versions[self.route[0]])
         super().__init__(options)
         self.patience += options.installer or 0.0
+        self.patience += 90.0 if options.flushes else 0.0  # strace slows a start with many chats to half a minute
         self.installer_hold = math.ceil(options.installer or 0)  # a turn has to outlast it to see the service change
         options.hold += self.installer_hold
         self.legs = []
