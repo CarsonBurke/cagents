@@ -52,7 +52,6 @@ use worktree_journal::worktree_lease;
 pub use worktree_journal::{
     RemovedWorktree, WorktreeOperationReport, WorktreeOperationState, WorktreeProgress,
     WorktreeProgressEvent, WorktreeProgressStage, release_deleted_worktree_creations,
-    release_vanished_worktree_creations,
 };
 use worktree_journal::{
     WorktreeJournal, canonical_future_path, canonical_managed_directory,

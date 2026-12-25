@@ -312,8 +312,10 @@ impl<E: ProcessExecutor> RepositoryService<E> {
             (commit.clone(), commit)
         } else {
             let tracking = consent.remote_ref();
+            // Forced, as the remote's own refspec is: a rewritten branch
+            // replaces the copy of what it was.
             (
-                format!("{}:{tracking}", consent.head_branch.full_ref()),
+                format!("+{}:{tracking}", consent.head_branch.full_ref()),
                 tracking,
             )
         };
