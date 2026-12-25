@@ -1413,7 +1413,7 @@ impl Writer {
                 .filter_map(|_| {
                     std::thread::Builder::new()
                         .name("change-files".into())
-                        .spawn_scoped(scope, &work)
+                        .spawn_scoped(scope, work)
                         .ok()
                 })
                 .collect();
