@@ -324,13 +324,15 @@ pub fn read_pull_request_branch(
             return Ok(found.kept(name, &why));
         }
         // What another remote has by this name can be the default there, and so
-        // in the repository this goes to.
+        // in the repository this goes to. Without a base here, the default is
+        // one that was never fetched, and may be this.
         if !gone
             && defaults.is_empty()
-            && snapshot
-                .remote_refs
-                .iter()
-                .any(|known| known.branch == to.branch)
+            && (base.is_none()
+                || snapshot
+                    .remote_refs
+                    .iter()
+                    .any(|known| known.branch == to.branch))
         {
             return Ok(found.kept(name, &unsure));
         }
@@ -377,16 +379,21 @@ pub fn read_pull_request_branch(
             found.sends = Sends::More(push);
         }
         _ if follows_there && snapshot.upstream_replaced > 0 => {
-            let others = match snapshot.status.tracking {
+            // As Changes has it: with others' commits brought over as copies,
+            // `--force-if-includes` would refuse.
+            let replace = match snapshot.status.tracking {
                 TrackingState::Compared { behind, .. } if behind > snapshot.upstream_replaced => {
-                    "bring over the other commits there, then "
+                    "It also has commits from elsewhere. In a terminal, cherry-pick those unless \
+                     you have already, then run “git push --force-with-lease”"
                 }
-                _ => "",
+                _ => {
+                    "In a terminal, “git push --force-with-lease --force-if-includes” sends yours \
+                     and deletes those there, whoever made them"
+                }
             };
             let why = format!(
-                "{} still has commits that {name} replaced, as an amend or rebase does, and the pull \
-                 request is made from those. Pulling would bring them back. To send yours, \
-                 {others}replace the old ones in a terminal first",
+                "{} still has commits that {name} replaced, as an amend or rebase does, and the \
+                 pull request is made from those. Pulling would bring them back. {replace}",
                 to.shown
             );
             return Ok(found.kept(name, &why));
@@ -395,7 +402,7 @@ pub fn read_pull_request_branch(
             let pull = if follows_there {
                 "pull in Changes"
             } else {
-                "pull those in a terminal"
+                "bring those in or replace them in a terminal"
             };
             let why = format!(
                 "{} has commits of it that aren't here, and the pull request is made from those. \

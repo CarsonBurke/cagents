@@ -579,21 +579,41 @@ fn a_branch_that_replaced_what_it_pushed_isn_t_told_to_pull() {
     let fixture = Fixture::topic(&["one"]);
     fixture.online(&["push", "--set-upstream", "origin", "topic"]);
     fixture.git(&["commit", "--amend", "-m", "amended"]);
-    let why = |others: &str| {
+    let why = |replace: &str| {
         format!(
             "o/r still has commits that topic replaced, as an amend or rebase does, and the pull \
-             request is made from those. Pulling would bring them back. To send yours, \
-             {others}replace the old ones in a terminal first"
+             request is made from those. Pulling would bring them back. {replace}"
         )
     };
-    fixture.assert_kept("topic", &why(""));
+    fixture.assert_kept(
+        "topic",
+        &why(
+            "In a terminal, “git push --force-with-lease --force-if-includes” sends yours and \
+             deletes those there, whoever made them",
+        ),
+    );
+
+    // Without an upstream nothing here says whose they are.
+    fixture.git(&["branch", "--unset-upstream"]);
+    fixture.assert_kept(
+        "topic",
+        "o/r has commits of it that aren't here, and the pull request is made from those. To \
+         send yours, bring those in or replace them in a terminal first",
+    );
+    fixture.git(&["branch", "--set-upstream-to", "origin/topic"]);
 
     git(&fixture.source, &["fetch"]);
     git(&fixture.source, &["checkout", "topic"]);
     commit(&fixture.source, "theirs");
     git(&fixture.source, &["push", "origin", "topic"]);
     fixture.online(&["fetch", "origin"]);
-    fixture.assert_kept("topic", &why("bring over the other commits there, then "));
+    fixture.assert_kept(
+        "topic",
+        &why(
+            "It also has commits from elsewhere. In a terminal, cherry-pick those unless you have \
+             already, then run “git push --force-with-lease”",
+        ),
+    );
 }
 
 #[test]
@@ -636,6 +656,23 @@ fn a_default_branch_only_the_repository_says_is_known() {
         found.line,
         Some(format!("This doesn't publish trunk: {LANDS}."))
     );
+}
+
+#[test]
+fn a_default_that_was_never_fetched_is_not_published() {
+    let fixture = Fixture::new();
+    fixture.online(&["push", "origin", "main:side"]);
+    fixture.git(&["remote", "set-head", "origin", "--delete"]);
+    fixture.git(&["update-ref", "-d", "refs/remotes/origin/main"]);
+    fixture.git(&["checkout", "-b", "trunk"]);
+    commit(&fixture.work, "ahead");
+    fixture.assert_kept(
+        "trunk",
+        "cagents can't tell whether it is the branch work lands on. Push it to o/r in a terminal \
+         first",
+    );
+    // It is a branch like any other once the repository says so.
+    published(fixture.read_where("trunk", "main"));
 }
 
 #[test]
@@ -783,7 +820,7 @@ fn a_branch_someone_else_published_meanwhile_is_not_replaced() {
     fixture.assert_kept(
         "topic",
         "o/r has commits of it that aren't here, and the pull request is made from those. To \
-         send yours, pull those in a terminal first",
+         send yours, bring those in or replace them in a terminal first",
     );
 }
 
