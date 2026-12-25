@@ -193,6 +193,18 @@ fn only_the_newest_read_says_which_automations_run_a_command() {
     assert_eq!(app.commands.users(command).unwrap()[0].name, "Nightly");
 
     let _ = app.read_command_users();
+    let _ = app.update_commands(Action::Users(app.commands.users_read, answer(&["Nightly"])));
+    // With no command open nobody is about to change one.
+    let read = app.commands.users_read;
+    let changed = crate::app::notification_ui::Action::AutomationsChanged;
+    drop(app.update_notifications(changed.clone()));
+    assert_eq!(app.commands.users_read, read);
+    // With one open it is read again, and what was read stays until then.
+    let _ = app.commands.pane.edit_saved(command);
+    drop(app.update_notifications(changed));
+    assert_eq!(app.commands.users_read, read + 1);
+    assert_eq!(app.commands.users(command).unwrap()[0].name, "Nightly");
+
     let failed = Arc::new(Err("daemon down".into()));
     let _ = app.update_commands(Action::Users(app.commands.users_read, failed));
     assert_eq!(app.commands.users(command), None);
