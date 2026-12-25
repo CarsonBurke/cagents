@@ -1267,15 +1267,18 @@ async fn run_instance<P>(
                 );
                 let _ = ui_caches.remove(&id);
 
+                // X11 window managers disregard what a window asked for before
+                // it was shown.
+                let maximize_when_shown =
+                    maximized && platform_specific::is_x11();
                 if make_visible {
                     window.raw.set_visible(true);
-                    // X11 window managers disregard what a window asked for
-                    // before it was shown.
-                    if maximized && platform_specific::is_x11() {
+                    if maximize_when_shown {
                         window.raw.set_maximized(true);
                     }
                 } else {
                     window.visibility.withhold();
+                    window.maximize_when_shown = maximize_when_shown;
                 }
                 x11_visibility.watch(id, window.raw.as_ref());
 
@@ -1738,6 +1741,9 @@ async fn run_instance<P>(
                         present_span.finish();
                         if window.visibility.presented() {
                             window.raw.set_visible(true);
+                            if window.maximize_when_shown {
+                                window.raw.set_maximized(true);
+                            }
                         }
                         runtime::frame::presented();
                         if let Some(clock) = &frame_clock {
