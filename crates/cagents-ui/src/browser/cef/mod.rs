@@ -3575,6 +3575,9 @@ mod tests {
             &[],
         )
         .unwrap();
+        // Closed for good, also while a program another test starts still has a
+        // copy of it.
+        peer.shutdown().unwrap();
         drop(peer);
 
         client
