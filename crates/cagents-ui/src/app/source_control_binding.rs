@@ -64,6 +64,7 @@ impl Cagents {
             let history = self.load_pending_history();
             return Task::batch([secondary, history]);
         };
+        let lacks_view = self.secondary_read_lacks_view(&key);
         let mut promoted_ready = false;
         let primary_task =
             if let Some((mut promoted, needs_reload)) = self.inspector_sources.take_model(&key) {
@@ -72,7 +73,7 @@ impl Cagents {
                     &mut promoted,
                 );
                 self.sidebar_model.source_control = Some(promoted);
-                if needs_reload {
+                if needs_reload || lacks_view {
                     self.source_control_snapshot_task(key.clone())
                 } else {
                     promoted_ready = true;
@@ -803,6 +804,7 @@ impl Cagents {
             entry.cancel = Some(cancellation.clone());
             entry.dirty = false;
         }
+        self.note_secondary_read_view(&key);
         if self.folder_scope(&key) {
             let expanded = self
                 .sidebar_state
