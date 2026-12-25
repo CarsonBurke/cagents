@@ -14,6 +14,10 @@
 //! through the master the window's sessions share, so nothing is left
 //! forwarding in a master that outlives the window, and nothing has to run on
 //! the device.
+//!
+//! A sign-in that a program on the device started ends the same way: the
+//! provider's page sends the browser to a loopback port, where the program
+//! listens. [`open_login`] carries that one port, for that one sign-in.
 use super::*;
 use std::{
     collections::HashMap,
@@ -44,6 +48,14 @@ const LAST_WORDS: Duration = Duration::from_secs(1);
 /// that closed looks the same until something is written to it, and a server
 /// with nothing to say would keep its connection for good.
 const CLIENT_LEFT: Duration = Duration::from_secs(5 * 60);
+/// How long a port opened for a sign-in waits for the browser to come back
+/// with it, since the person last pressed its link.
+pub const LOGIN_LIMIT: Duration = Duration::from_secs(5 * 60);
+/// How long it stays once the program there has answered, for the page it
+/// may send the browser on to.
+const LOGIN_DONE: Duration = Duration::from_secs(10);
+/// The first port a program can listen on without being an administrator.
+const FIRST_OPEN_PORT: u16 = 1024;
 
 /// Where on the device a link leads.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -78,12 +90,44 @@ impl Destination {
             port: url.port_or_known_default()?,
         })
     }
+
+    /// Where `url`, a page that signs a person in, sends the browser once
+    /// they have, if that is a program on the computer that wrote the link:
+    /// its `redirect_uri`, and whether that speaks plain HTTP.
+    ///
+    /// Without a port of its own, or on one only an administrator's program
+    /// can take, nobody listens: such a link expects the person to copy the
+    /// address the browser fails to open.
+    fn returned_to(url: &Url) -> Option<(Self, bool)> {
+        if !matches!(url.scheme(), "http" | "https") {
+            return None;
+        }
+        let (_, returned) = url.query_pairs().find(|(name, _)| name == "redirect_uri")?;
+        let returned = Url::parse(&returned).ok()?;
+        returned.port().filter(|port| *port >= FIRST_OPEN_PORT)?;
+        let there = Self::of(&returned).filter(|there| there.address == "localhost")?;
+        Some((there, returned.scheme() == "http"))
+    }
 }
 
 /// The port here for each of the devices' this process carries, and since
 /// when. No two of them share one.
 static CARRIED: LazyLock<Mutex<HashMap<(String, Destination), (u16, Instant)>>> =
     LazyLock::new(Default::default);
+
+/// The devices' ports this process carries for a sign-in alone, each on the
+/// same port here. One the person then opens as a link moves to [`CARRIED`].
+/// Locked after that, where both are.
+static LOGINS: LazyLock<Mutex<HashMap<(String, Destination), Login>>> =
+    LazyLock::new(Default::default);
+
+struct Login {
+    since: Instant,
+    /// The person pressed its link again, so it waits anew.
+    renewed: bool,
+    /// Told of that, and of a move to [`CARRIED`].
+    pressed: Arc<Notify>,
+}
 
 /// A link to the device's loopback, made to work here.
 pub struct Opened {
@@ -115,6 +159,12 @@ pub fn open(device: &Device, url: &Url) -> io::Result<Opened> {
     // A browser takes `0.0.0.0` for an address listened on here. Another of
     // the loopback's, such as `127.0.1.1`, is not.
     let listened = destination.address == "localhost";
+    if !carried.contains_key(&key)
+        && let Some(login) = lock_logins().remove(&key)
+    {
+        login.pressed.notify_one();
+        carried.insert(key.clone(), (there, login.since));
+    }
     let (here, since, carry) = match carried.get(&key) {
         Some(&(here, since)) => (here, since, None),
         None => {
@@ -125,8 +175,10 @@ pub fn open(device: &Device, url: &Url) -> io::Result<Opened> {
                 device: device.clone(),
                 destination,
                 plain: url.scheme() == "http",
+                answered: Notify::new(),
             };
-            (here, since, Some(Box::pin(carry(listeners, ends)) as _))
+            let carry = carry(listeners, Arc::new(ends));
+            (here, since, Some(Box::pin(carry) as _))
         }
     };
     Ok(Opened {
@@ -136,6 +188,153 @@ pub fn open(device: &Device, url: &Url) -> io::Result<Opened> {
         since,
         carry,
     })
+}
+
+fn lock_logins() -> std::sync::MutexGuard<'static, HashMap<(String, Destination), Login>> {
+    LOGINS.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// The port of a sign-in, open here for the browser to come back to.
+pub struct OpenedLogin {
+    pub port: u16,
+    /// Carries the port's connections until the sign-in is done or
+    /// [`LOGIN_LIMIT`] has passed; dropped, it closes the port. `None` when
+    /// an earlier press of the link does already.
+    pub carry: Option<std::pin::Pin<Box<dyn Future<Output = ()> + Send>>>,
+}
+
+/// Why a sign-in can't come back to `port`.
+#[derive(Debug)]
+pub struct LoginRefused {
+    pub port: u16,
+    /// [`io::ErrorKind::AddrInUse`] where a program here has it.
+    pub error: io::Error,
+}
+
+/// Makes the program on `device` that waits for `url`'s sign-in reachable
+/// where the browser is sent once it is done. `None` where nothing has to be
+/// opened: `url` names no such program, or its port leads there already.
+///
+/// The provider sends the browser to the port `url` names, so it is that one
+/// here or none.
+pub fn open_login(device: &Device, url: &Url) -> Result<Option<OpenedLogin>, LoginRefused> {
+    let Some((destination, plain)) = Destination::returned_to(url) else {
+        return Ok(None);
+    };
+    let port = destination.port;
+    let key = (device.host.clone(), destination.clone());
+    let carried = CARRIED.lock().unwrap_or_else(|p| p.into_inner());
+    if carried.get(&key).is_some_and(|(here, _)| *here == port) {
+        return Ok(None);
+    }
+    let mut logins = lock_logins();
+    if let Some(login) = logins.get_mut(&key) {
+        login.renewed = true;
+        login.pressed.notify_one();
+        return Ok(Some(OpenedLogin { port, carry: None }));
+    }
+    let (_, listeners) = listen_on(port).map_err(|error| LoginRefused { port, error })?;
+    let ends = Ends {
+        device: device.clone(),
+        destination,
+        plain,
+        answered: Notify::new(),
+    };
+    let turn = Turn::take(&mut logins, key);
+    Ok(Some(OpenedLogin {
+        port,
+        carry: Some(Box::pin(carry_login(listeners, ends, turn))),
+    }))
+}
+
+/// One sign-in's hold on its entry in [`LOGINS`], which ends with it.
+struct Turn {
+    key: (String, Destination),
+    pressed: Arc<Notify>,
+    /// Its entry is gone, and another sign-in may have one by the same key.
+    closed: bool,
+}
+
+enum Next {
+    /// Wait for the sign-in from the start.
+    Again,
+    /// The port is the window's now.
+    Kept,
+    Close,
+}
+
+impl Turn {
+    fn take(
+        logins: &mut HashMap<(String, Destination), Login>,
+        key: (String, Destination),
+    ) -> Self {
+        let pressed = Arc::new(Notify::new());
+        logins.insert(
+            key.clone(),
+            Login {
+                since: Instant::now(),
+                renewed: false,
+                pressed: Arc::clone(&pressed),
+            },
+        );
+        Self {
+            key,
+            pressed,
+            closed: false,
+        }
+    }
+
+    /// Waits until the port has served its sign-in: `answered` hears the
+    /// program there answer.
+    async fn over(&mut self, answered: &Notify) {
+        loop {
+            let returned = async {
+                let first = tokio::time::timeout(LOGIN_LIMIT, answered.notified());
+                if first.await.is_ok() {
+                    tokio::time::sleep(LOGIN_DONE).await;
+                }
+            };
+            let over = tokio::select! {
+                () = self.pressed.notified() => false,
+                () = returned => true,
+            };
+            match self.next(over) {
+                Next::Again => {}
+                Next::Kept => std::future::pending::<()>().await,
+                Next::Close => return,
+            }
+        }
+    }
+
+    fn next(&mut self, over: bool) -> Next {
+        let mut logins = lock_logins();
+        let Some(login) = logins.get_mut(&self.key) else {
+            return Next::Kept;
+        };
+        if std::mem::take(&mut login.renewed) || !over {
+            return Next::Again;
+        }
+        logins.remove(&self.key);
+        self.closed = true;
+        Next::Close
+    }
+}
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        if !self.closed {
+            lock_logins().remove(&self.key);
+        }
+    }
+}
+
+/// [`carry`], until `turn` is over.
+async fn carry_login(listeners: Vec<TcpListener>, ends: Ends, mut turn: Turn) {
+    let ends = Arc::new(ends);
+    tokio::select! {
+        () = carry(listeners, Arc::clone(&ends)) => {}
+        () = turn.over(&ends.answered) => {}
+    }
 }
 
 /// [`open`], for an address a browser here shows or was given. Its port may
@@ -226,29 +425,32 @@ fn reaching(url: &Url, port: u16) -> io::Result<Url> {
 fn listen(wanted: u16) -> io::Result<(u16, Vec<TcpListener>)> {
     /// A port free on one address and not on the other is rare.
     const TRIES: usize = 8;
-    let both = |port| {
-        let four = cagents_os::loopback::listen((Ipv4Addr::LOCALHOST, port).into())?;
-        let port = four.local_addr()?.port();
-        let mut listeners = vec![four];
-        match cagents_os::loopback::listen((Ipv6Addr::LOCALHOST, port).into()) {
-            Ok(six) => listeners.push(six),
-            Err(error) if error.kind() == io::ErrorKind::AddrInUse => return Err(error),
-            // This computer has no IPv6 loopback, so nothing else is there.
-            Err(_) => {}
-        }
-        for listener in &listeners {
-            listener.set_nonblocking(true)?;
-        }
-        Ok((port, listeners))
-    };
-    let mut found = both(wanted);
+    let mut found = listen_on(wanted);
     for _ in 0..TRIES {
         if found.is_ok() {
             break;
         }
-        found = both(0);
+        found = listen_on(0);
     }
     found
+}
+
+/// Listens on `port` of both loopback addresses here, or on any free one for
+/// zero, unless either has a server already.
+fn listen_on(port: u16) -> io::Result<(u16, Vec<TcpListener>)> {
+    let four = cagents_os::loopback::listen((Ipv4Addr::LOCALHOST, port).into())?;
+    let port = four.local_addr()?.port();
+    let mut listeners = vec![four];
+    match cagents_os::loopback::listen((Ipv6Addr::LOCALHOST, port).into()) {
+        Ok(six) => listeners.push(six),
+        Err(error) if error.kind() == io::ErrorKind::AddrInUse => return Err(error),
+        // This computer has no IPv6 loopback, so nothing else is there.
+        Err(_) => {}
+    }
+    for listener in &listeners {
+        listener.set_nonblocking(true)?;
+    }
+    Ok((port, listeners))
 }
 
 /// What a carried port connects to.
@@ -257,10 +459,11 @@ struct Ends {
     destination: Destination,
     /// Whether the port speaks plain HTTP, so a failure can be a page.
     plain: bool,
+    /// Tells whoever waits each time the server there begins to answer.
+    answered: Notify,
 }
 
-async fn carry(listeners: Vec<TcpListener>, ends: Ends) {
-    let ends = Arc::new(ends);
+async fn carry(listeners: Vec<TcpListener>, ends: Arc<Ends>) {
     let room = Arc::new(Semaphore::new(CONNECTIONS));
     let mut accepting = tokio::task::JoinSet::new();
     for listener in listeners {
@@ -388,11 +591,17 @@ async fn relay(
             loop {
                 match from.read(&mut buffer).await {
                     Ok(0) => return any,
-                    Ok(read) if client_to.write_all(&buffer[..read]).await.is_ok() => {
-                        any = true;
+                    Ok(read) => {
+                        if !any {
+                            any = true;
+                            ends.answered.notify_waiters();
+                        }
+                        if client_to.write_all(&buffer[..read]).await.is_err() {
+                            return true;
+                        }
                         given.fetch_add(read as u64, Ordering::Relaxed);
                     }
-                    _ => return true,
+                    Err(_) => return true,
                 }
             }
         };
@@ -516,7 +725,20 @@ mod tests {
                 port: 5173,
             },
             plain: true,
+            answered: Notify::new(),
         }
+    }
+
+    /// A port free a moment ago, so most likely still.
+    fn free_port() -> u16 {
+        let free = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        free.local_addr().unwrap().port()
+    }
+
+    fn login(port: u16) -> Url {
+        url(&format!(
+            "https://accounts.example.test/auth?client_id=a&redirect_uri=http%3A%2F%2Flocalhost%3A{port}%2Fcallback&state=b"
+        ))
     }
 
     #[test]
@@ -678,7 +900,155 @@ mod tests {
         }
     }
 
+    #[test]
+    fn only_a_sign_in_that_returns_to_a_program_there_opens_a_port() {
+        for (returned, port) in [
+            ("http://localhost:8085/", 8085),
+            ("http%3A%2F%2Flocalhost%3A8085%2Fcallback%3Fa%3Db", 8085),
+            ("http%3a%2f%2f127.0.0.1%3a40123", 40123),
+            ("http://[::1]:1455/auth", 1455),
+            ("http%3A%2F%2F%5B%3A%3A1%5D%3A1455%2Fauth", 1455),
+        ] {
+            let link = format!("https://accounts.example.test/o?a=b&redirect_uri={returned}&c=d");
+            let (there, plain) = Destination::returned_to(&url(&link)).expect(returned);
+            assert_eq!(there.address, "localhost", "{returned}");
+            assert_eq!((there.port, plain), (port, true), "{returned}");
+        }
+        for link in [
+            "https://accounts.example.test/o",
+            "https://accounts.example.test/o?redirect_uri=https%3A%2F%2Fexample.test%3A8085",
+            "https://accounts.example.test/o?redirect_uri=http://localhost.example.test:8085",
+            "https://accounts.example.test/o?redirect_uri=http://192.168.1.4:8085",
+            "https://accounts.example.test/o?redirect_uri=http://127.0.1.1:8085",
+            "https://accounts.example.test/o?redirect_uri=urn:ietf:wg:oauth:2.0:oob",
+            "https://accounts.example.test/o?redirect_uri=http://localhost",
+            "https://accounts.example.test/o?redirect_uri=http://localhost:1",
+            "https://accounts.example.test/o?next=http://localhost:8085",
+            "https://accounts.example.test/o#redirect_uri=http://localhost:8085",
+            "file:///o?redirect_uri=http://localhost:8085",
+        ] {
+            assert!(Destination::returned_to(&url(link)).is_none(), "{link}");
+        }
+    }
+
+    /// The browser comes back to the port the program named, so another one
+    /// here would only hide that it can't.
+    #[test]
+    fn a_sign_in_opens_its_own_port_or_none() {
+        let device = ends().device;
+        let mut servers = vec![TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap()];
+        // Without IPv6 here there is only the first.
+        servers.extend(TcpListener::bind((Ipv6Addr::LOCALHOST, 0)));
+        for server in &servers {
+            let port = server.local_addr().unwrap().port();
+            let refused = open_login(&device, &login(port)).err().expect("taken");
+            assert_eq!(refused.port, port);
+            assert_eq!(refused.error.kind(), io::ErrorKind::AddrInUse, "{server:?}");
+        }
+        // Nor does the port that stands here for the one there help.
+        let there = servers[0].local_addr().unwrap().port();
+        let moved = open(&device, &url(&format!("http://localhost:{there}/"))).unwrap();
+        assert!(moved.moved.is_some());
+        assert!(open_login(&device, &login(there)).is_err());
+    }
+
+    #[test]
+    fn a_sign_ins_port_is_its_own_until_the_person_opens_it_as_a_link() {
+        let device = ends().device;
+        let port = free_port();
+        let first = open_login(&device, &login(port)).unwrap().unwrap();
+        assert_eq!(first.port, port);
+        let shown = url(&format!("http://localhost:{port}/"));
+        assert_eq!(carried(&device, &shown), None, "not for a page's history");
+        let again = open_login(&device, &login(port)).unwrap().unwrap();
+        assert!(again.carry.is_none(), "one listener carries every press");
+        assert!(
+            TcpListener::bind((Ipv4Addr::LOCALHOST, port)).is_err(),
+            "listening before the page opens"
+        );
+        drop(first);
+        let after = open_login(&device, &login(port)).unwrap().unwrap();
+        assert!(after.carry.is_some(), "one that ended leaves nothing");
+
+        let opened = open(&device, &shown).unwrap();
+        assert_eq!(opened.moved, None, "the window's own listener has it");
+        assert!(opened.carry.is_none());
+        let kept = open_login(&device, &login(port)).unwrap();
+        assert!(kept.is_none(), "it leads there already");
+        drop(after);
+        assert!(carried(&device, &shown).is_some());
+    }
+
+    /// The port closes once the browser came back, or after a while without
+    /// it, counted from the last press.
+    #[tokio::test(start_paused = true)]
+    async fn a_sign_ins_port_closes_once_it_is_done() {
+        const MINUTE: Duration = Duration::from_secs(60);
+        let started = |host: &str| {
+            let there = Destination {
+                address: "localhost".into(),
+                port: 8085,
+            };
+            Turn::take(&mut lock_logins(), (host.into(), there))
+        };
+        let open = |turn: &Turn| lock_logins().contains_key(&turn.key);
+
+        let answered = Notify::new();
+        let mut turn = started("never-back");
+        let start = tokio::time::Instant::now();
+        turn.over(&answered).await;
+        assert_eq!(start.elapsed().as_secs(), LOGIN_LIMIT.as_secs());
+        assert!(!open(&turn));
+
+        let mut turn = started("back");
+        let start = tokio::time::Instant::now();
+        tokio::join!(turn.over(&answered), async {
+            tokio::time::sleep(MINUTE).await;
+            answered.notify_waiters();
+        });
+        let done = MINUTE + LOGIN_DONE;
+        assert_eq!(start.elapsed().as_secs(), done.as_secs());
+        assert!(!open(&turn));
+
+        let mut turn = started("pressed-again");
+        let key = turn.key.clone();
+        let start = tokio::time::Instant::now();
+        tokio::join!(turn.over(&answered), async {
+            tokio::time::sleep(MINUTE).await;
+            let mut logins = lock_logins();
+            let login = logins.get_mut(&key).unwrap();
+            login.renewed = true;
+            login.pressed.notify_one();
+        });
+        let limit = MINUTE + LOGIN_LIMIT;
+        assert_eq!(start.elapsed().as_secs(), limit.as_secs());
+
+        // Opened as a link meanwhile, it is the window's.
+        let mut turn = started("kept");
+        let login = lock_logins().remove(&turn.key).unwrap();
+        login.pressed.notify_one();
+        let over = tokio::time::timeout(LOGIN_LIMIT * 2, turn.over(&answered));
+        assert!(over.await.is_err(), "it goes on");
+    }
+
+    #[tokio::test]
+    async fn only_an_answer_from_there_counts_as_one() {
+        for (says, counts) in [(&b"HTTP/1.1 200 OK\r\n\r\n"[..], true), (&b""[..], false)] {
+            let ends = ends();
+            let heard = ends.answered.notified();
+            tokio::pin!(heard);
+            heard.as_mut().enable();
+            answer_from(&ends, says, b"").await;
+            let heard = tokio::time::timeout(Duration::ZERO, heard).await;
+            assert_eq!(heard.is_ok(), counts);
+        }
+    }
+
     async fn answer(device_says: &[u8], ssh_says: &[u8]) -> String {
+        answer_from(&ends(), device_says, ssh_says).await
+    }
+
+    async fn answer_from(ends: &Ends, device_says: &[u8], ssh_says: &[u8]) -> String {
         let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
             .await
             .unwrap();
@@ -691,7 +1061,7 @@ mod tests {
             answer
         });
         let (accepted, _) = listener.accept().await.unwrap();
-        relay(accepted, tokio::io::sink(), device_says, ssh_says, &ends()).await;
+        relay(accepted, tokio::io::sink(), device_says, ssh_says, ends).await;
         client.await.unwrap()
     }
 

@@ -7505,7 +7505,8 @@ fn a_saved_device_can_be_edited_and_removed() {
 
 /// A server a device's agent started prints `localhost`, which in the
 /// device's window means the device: its port opens here, on another where
-/// this computer uses that one. Other links open as they are.
+/// this computer uses that one. Other links open as they are, and so does a
+/// sign-in, once the port it returns to is open here for the program there.
 #[test]
 fn a_localhost_link_in_a_device_window_opens_the_devices_port() {
     const CHILD: &str = "CAGENTS_TEST_DEVICE_LOCALHOST";
@@ -7564,7 +7565,8 @@ fn a_localhost_link_in_a_device_window_opens_the_devices_port() {
             assert!(stream.next().await.is_some(), "{link}");
         });
     }
-    let opened = opened.lock().unwrap();
+    let opened_urls = || std::mem::take(&mut *opened.lock().unwrap());
+    let opened = opened_urls();
     assert_eq!(opened[0].as_str(), "https://example.test/docs");
     let here = opened[1].port().unwrap();
     assert_ne!(here, there, "that port is this computer's own server");
@@ -7575,6 +7577,65 @@ fn a_localhost_link_in_a_device_window_opens_the_devices_port() {
     assert_eq!(
         app.status.as_ref().unwrap().message,
         format!("Port {there} on links-test opens as port {here} on this computer.")
+    );
+
+    let sign_in = |port: u16| {
+        let link = format!(
+            "https://accounts.example.test/auth?state=secret&redirect_uri=http%3A%2F%2F127.0.0.1%3A{port}%2Fback"
+        );
+        Url::parse(&link).unwrap()
+    };
+    let taken_here = |port: u16| std::net::TcpListener::bind(("127.0.0.1", port)).is_err();
+    let said = |app: &Cagents| {
+        let notice = app
+            .status
+            .iter()
+            .chain(app.notices.recent().map(|entry| &entry.notice))
+            .find(|notice| {
+                notice.message.contains("links-test") && !notice.message.contains("opens as")
+            })
+            .expect("the window says so");
+        format!("{} {:?}", notice.message, notice.details)
+    };
+    let terminal = app.workspace.focused().unwrap();
+    let press = app.settings.link_open_gesture;
+
+    // The port it returns to is another program's here: signing in would
+    // reach that one, so nothing opens.
+    drop(app.update(Message::OpenLink(terminal, sign_in(there), press)));
+    let refusal = said(&app);
+    assert!(
+        refusal.contains(&format!("port {there} is in use")),
+        "{refusal}"
+    );
+    assert!(!refusal.contains("secret"), "{refusal}");
+    assert!(opened_urls().is_empty());
+
+    // Free a moment ago, so most likely still.
+    let free = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = free.local_addr().unwrap().port();
+    drop(free);
+    // Only a link pressed in a terminal or chat opens it.
+    let elsewhere = app.open_link_in(sign_in(port), LinkOpenDestination::SystemDefault);
+    assert!(!taken_here(port));
+    drop(elsewhere);
+
+    app.status = None;
+    app.notices = Default::default();
+    let task = app.update(Message::OpenLink(terminal, sign_in(port), press));
+    assert!(taken_here(port), "listening before the page opens");
+    let told = said(&app);
+    assert!(told.contains(&format!("port {port}")), "{told}");
+    assert!(!told.contains("secret"), "{told}");
+    let mut stream = iced::runtime::task::into_stream(task).unwrap();
+    runtime.block_on(async {
+        use cosmic::iced::futures::StreamExt as _;
+        assert!(stream.next().await.is_some());
+    });
+    assert_eq!(
+        opened_urls(),
+        [sign_in(port)],
+        "the page itself is as given"
     );
 }
 
