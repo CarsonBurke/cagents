@@ -891,6 +891,29 @@ pub(super) mod tests {
         }
     }
 
+    /// A provider that exits leaves its question on screen, and nothing that a
+    /// close would stop. The close then asks nothing, and keeps the words.
+    #[test]
+    fn words_typed_for_a_question_whose_provider_exited_are_kept_by_a_close() {
+        let (mut app, card) = begun();
+        type_secret(&mut app, card);
+        let mut snapshot = (*chat_runtime(&app, card).snapshot).clone();
+        snapshot.generation += 1;
+        snapshot.busy = false;
+        snapshot.exited = true;
+        show_chat_snapshot_for_test(&mut app, card, snapshot);
+        assert!(app.chat_working_session(card).is_none());
+
+        drop(app.update(Message::EndCard(card)));
+        assert!(!app.chat_close_asked(card));
+
+        let kept = &app.durable.kept_chat_drafts[&card];
+        assert_eq!(kept.text.trim_end(), "It has the trace\nThen tidy up");
+        assert!(!kept.sending);
+        assert!(app.chat_ui.unsent_answers.is_empty());
+        assert_secret_is_nowhere(&app);
+    }
+
     /// The question can go while nobody sees the chat, which holds only what
     /// it needs meanwhile.
     #[test]
