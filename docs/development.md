@@ -750,11 +750,13 @@ the runner. The grace period is meant to leave an instance alone while its
 agent moves on to its next step. A restarted provider is a new process, though,
 so the instance doesn't pass to it: it still stops 10 minutes after the first
 one ended. Outside a cagents session the starter is the process that ran the
-runner, or the one that ran mise if a mise task did. A tool that runs each
-command in a shell of its own, as an agent in a plain terminal does, ends that
-shell as soon as the command returns, so its instance stops 10 minutes later;
-start it with `--keep` or `--ttl` instead. `CAGENTS_INSTANCE_GRACE_SECONDS`
-changes the 10 minutes for the instances a launch starts.
+runner, or the one that ran mise if a mise task did. If that has already ended
+and a service manager such as `systemd --user` has taken its place, the
+instance stops 10 minutes after it started. A tool that runs each command in a
+shell of its own, as an agent in a plain terminal does, ends that shell as soon
+as the command returns, so its instance stops 10 minutes later; start it with
+`--keep` or `--ttl` instead. `CAGENTS_INSTANCE_GRACE_SECONDS` changes the 10
+minutes for the instances a launch starts.
 
 - `--keep` keeps it until someone stops it, so another agent or a person can
   go on using it. Use it when you start an instance for someone else, or
