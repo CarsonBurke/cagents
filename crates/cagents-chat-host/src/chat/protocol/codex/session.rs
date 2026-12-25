@@ -1544,6 +1544,10 @@ impl Codex {
         {
             self.latest_turn = Some(id.into());
             self.latest_turn_evidence = source_order;
+            self.goals.turn_began();
+            if let Some(item) = page["data"][0]["items"].get(0) {
+                self.goals.turn_item(item);
+            }
         }
     }
     /// Ask the account's server which skills apply to this conversation's

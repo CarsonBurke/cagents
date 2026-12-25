@@ -759,3 +759,186 @@ fn a_goal_codex_cannot_take_says_why() {
     assert!(slash(&mut codex, "/goal resume").is_err());
     assert!(codex.pending.is_empty());
 }
+
+/// What cagents sends by itself once an account has usage again.
+fn carry_on(codex: &mut Codex) -> Step {
+    codex
+        .command(Command::Prompt {
+            text: chat::CONTINUE_PAST_LIMIT.into(),
+            attachments: Vec::new(),
+            mode: PromptMode::Send,
+        })
+        .unwrap()
+}
+
+fn item(kind: &str, turn: &str) -> Value {
+    json!({"method":"item/started","params":{"threadId":"thread-exact","turnId":turn,
+        "item":{"type":kind,"id":"item","text":"","content":[],"summary":[]}}})
+}
+
+/// A chat whose goal a usage limit stopped, in a turn whose first item was
+/// `first`.
+fn limited(first: Option<&str>) -> Codex {
+    let mut codex = adapter();
+    let frames = [
+        Some(updated("Fix the build", "active")),
+        Some(turn("turn/started", "one", "inProgress")),
+        first.map(|kind| item(kind, "one")),
+        Some(updated("Fix the build", "usageLimited")),
+        Some(turn("turn/completed", "one", "failed")),
+    ];
+    for frame in frames.into_iter().flatten() {
+        codex.receive(frame).unwrap();
+    }
+    codex
+}
+
+fn refused(asked: &Step) -> Value {
+    json!({"id":asked.writes[0]["id"],
+        "error":{"code":-32600,"message":"cannot update goal: no goal exists"}})
+}
+
+#[test]
+fn a_goal_goes_on_after_a_usage_limit() {
+    // One refused at once shows nothing of its turn.
+    for first in [None, Some("reasoning")] {
+        let mut codex = limited(first);
+        let step = carry_on(&mut codex);
+        assert_eq!(methods(&step), ["thread/goal/set"], "{first:?}");
+        assert_eq!(
+            step.writes[0]["params"],
+            json!({"threadId":"thread-exact","status":"active","origin":"automatic"})
+        );
+        let answered = codex
+            .receive(json!({"id":step.writes[0]["id"],
+                "result":{"goal":goal_of("Fix the build", "active")}}))
+            .unwrap();
+        assert!(answered.writes.is_empty(), "no ordinary turn as well");
+        let mut snapshot = chat::Snapshot::default();
+        for frame in [
+            // Codex tells its usage first, with the status it had.
+            updated("Fix the build", "usageLimited"),
+            updated("Fix the build", "active"),
+            turn("turn/started", "two", "inProgress"),
+        ] {
+            shown(&mut codex, &mut snapshot, frame);
+        }
+        assert_eq!(rows(&snapshot), [(Role::System, "Goal resumed.")]);
+        assert!(snapshot.busy);
+    }
+}
+
+#[test]
+fn only_a_goal_the_limit_stopped_goes_on_by_itself() {
+    for status in ["paused", "blocked", "budgetLimited", "complete", "active"] {
+        let mut codex = limited(None);
+        codex.receive(updated("Fix the build", status)).unwrap();
+        assert_eq!(methods(&carry_on(&mut codex)), ["turn/start"], "{status}");
+    }
+    let mut cleared = limited(None);
+    cleared
+        .receive(json!({"method":"thread/goal/cleared","params":{"threadId":"thread-exact"}}))
+        .unwrap();
+    assert_eq!(methods(&carry_on(&mut cleared)), ["turn/start"]);
+
+    // Nor does a message of the person's start it.
+    let mut codex = limited(None);
+    let step = codex
+        .command(Command::Prompt {
+            text: "What is left?".into(),
+            attachments: Vec::new(),
+            mode: PromptMode::Send,
+        })
+        .unwrap();
+    assert_eq!(methods(&step), ["turn/start"]);
+}
+
+#[test]
+fn a_message_the_limit_stopped_is_answered_rather_than_the_goal() {
+    // From Codex's queue.
+    let mut codex = limited(Some("userMessage"));
+    assert_eq!(methods(&carry_on(&mut codex)), ["turn/start"]);
+
+    // Sent here, and refused before anything showed.
+    let mut codex = limited(None);
+    let sent = codex
+        .command(Command::Prompt {
+            text: "What is left?".into(),
+            attachments: Vec::new(),
+            mode: PromptMode::Send,
+        })
+        .unwrap();
+    for frame in [
+        turn("turn/started", "two", "inProgress"),
+        json!({"id":sent.writes[0]["id"],"result":{"turn":{"id":"two","status":"inProgress","items":[]}}}),
+        turn("turn/completed", "two", "failed"),
+    ] {
+        codex.receive(frame).unwrap();
+    }
+    assert_eq!(methods(&carry_on(&mut codex)), ["turn/start"]);
+}
+
+#[test]
+fn a_reopened_chat_tells_its_goals_turn_from_a_message() {
+    for (first, asked) in [
+        ("reasoning", "thread/goal/set"),
+        ("userMessage", "turn/start"),
+    ] {
+        let mut codex = adapter();
+        codex
+            .receive(updated("Fix the build", "usageLimited"))
+            .unwrap();
+        let page = json!({"data":[{"id":"one","items":[{"type":first,"id":"item"}]}]});
+        codex.observe_latest_turn_page(&page, codex.latest_turn_evidence + 1);
+        assert_eq!(methods(&carry_on(&mut codex)), [asked], "{first}");
+    }
+}
+
+#[test]
+fn a_goal_codex_does_not_take_up_again_leaves_the_message() {
+    let over_budget = |asked: &Step| {
+        json!({"id":asked.writes[0]["id"],
+            "result":{"goal":goal_of("Fix the build", "budgetLimited")}})
+    };
+    let answers: [fn(&Step) -> Value; 2] = [refused, over_budget];
+    for answer in answers {
+        let mut codex = limited(None);
+        let asked = carry_on(&mut codex);
+        let step = codex.receive(answer(&asked)).unwrap();
+        assert_eq!(methods(&step), ["turn/start"]);
+        assert_eq!(
+            step.writes[0]["params"]["input"][0]["text"],
+            chat::CONTINUE_PAST_LIMIT
+        );
+        assert!(
+            !step
+                .events
+                .iter()
+                .any(|event| matches!(event, Event::Error { .. }))
+        );
+        assert!(!codex.goals.goes_on());
+    }
+}
+
+#[test]
+fn a_stop_before_the_goal_goes_on_again_is_kept() {
+    // The person's, which pauses the goal as well.
+    let mut codex = limited(None);
+    let asked = carry_on(&mut codex);
+    let stop = codex.interrupt_by_reader().unwrap();
+    assert_eq!(methods(&stop), ["thread/goal/set"]);
+    assert_eq!(stop.writes[0]["params"]["status"], "paused");
+    assert!(codex.receive(refused(&asked)).unwrap().writes.is_empty());
+
+    // A close, which leaves the goal alone.
+    let mut codex = limited(None);
+    let asked = carry_on(&mut codex);
+    assert!(codex.command(Command::Interrupt).unwrap().writes.is_empty());
+    let mut snapshot = chat::Snapshot {
+        busy: true,
+        ..Default::default()
+    };
+    let answered = shown(&mut codex, &mut snapshot, refused(&asked));
+    assert!(answered.writes.is_empty());
+    assert!(!snapshot.busy, "nothing holds the close");
+}

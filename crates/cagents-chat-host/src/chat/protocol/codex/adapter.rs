@@ -381,6 +381,8 @@ impl Adapter for Codex {
             // one that waited out the turn as a prompt.
             Command::Prompt { text, attachments, .. }
                 if chat::goal_arguments(&text).is_some() => self.goal_command(&text, &attachments, &mut step)?,
+            Command::Prompt { text, attachments, mode: PromptMode::Send }
+                if attachments.is_empty() && self.goes_on_with_goal(&text) => self.go_on_with_goal(text, &mut step)?,
             Command::Prompt { text, attachments, mode } => self.send_prompt(text, attachments, mode, &mut step)?,
             // Only the exact start reply names this request's turn, so a Stop
             // asked before a turn is known waits for that reply.
@@ -388,6 +390,8 @@ impl Adapter for Codex {
                 match self.turn().map(str::to_owned) {
                     Some(turn) => self.call(&mut step, "turn/interrupt", json!({"threadId":self.thread,"turnId":turn}), Pending::Other)?,
                     None if self.starting_turn() => self.held_stop = HeldStop::Waiting,
+                    // First, as it also keeps what it withholds from being sent.
+                    None if self.withhold_text_for_goal() => {}
                     // The turn has stopped, and what was written since is
                     // about to start the next.
                     None if self.stopped.as_ref().is_some_and(|stopped| !stopped.written.is_empty())
@@ -650,6 +654,7 @@ impl Codex {
                 )?;
                 let request = sent_request(step, "turn/start")?;
                 self.submissions.sent(client, request.clone(), Some(input));
+                self.goals.turn_prompted();
                 if steered {
                     step.prompt_acknowledgement = Some(PromptAcknowledgement::Pending(request));
                 }

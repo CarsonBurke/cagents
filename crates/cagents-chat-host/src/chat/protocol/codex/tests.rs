@@ -3070,6 +3070,74 @@ fn a_message_queued_after_a_goal_is_stopped_between_turns_starts_the_queue() {
     assert_eq!(started.as_deref(), Some("older"));
 }
 
+fn goal_told(adapter: &mut Codex, status: &str) {
+    adapter
+        .receive(
+            json!({"method":"thread/goal/updated","params":{"threadId":"thread-exact","turnId":null,
+            "goal":{"threadId":"thread-exact","objective":"Fix the build","status":status}}}),
+        )
+        .unwrap();
+}
+
+#[test]
+fn a_stop_between_a_goals_turns_leaves_the_queue_until_a_message_is_written() {
+    let (mut adapter, older) = turn_with_a_queue();
+    goal_told(&mut adapter, "active");
+    queue_turn(&mut adapter, "first", "completed");
+    let stop = adapter.interrupt_by_reader().unwrap();
+    assert_eq!(stop.writes.len(), 1);
+    assert_eq!(stop.writes[0]["method"], "thread/goal/set");
+    assert_eq!(stop.writes[0]["params"]["status"], "paused");
+    let answered = adapter
+        .receive(json!({"id":stop.writes[0]["id"],"result":{"goal":{"objective":"Fix the build","status":"paused"}}}))
+        .unwrap();
+    assert!(answered.writes.is_empty());
+    goal_told(&mut adapter, "paused");
+    adapter
+        .receive(json!({"method":"thread/queue/changed","params":{"threadId":"thread-exact"}}))
+        .unwrap();
+    assert!(queue_started(&mut adapter, &[&older]).is_none());
+
+    let (request, since) = queue_message(&mut adapter, "since");
+    adapter.receive(json!({"id":request,"result":{}})).unwrap();
+    let started = queue_started(&mut adapter, &[&older, &since]);
+    assert_eq!(started.as_deref(), Some("older"));
+}
+
+/// Stopped while Codex was still asked to go on with a goal a usage limit had
+/// ended, it is sent the message written since and not cagents' own.
+#[test]
+fn a_message_queued_after_a_stop_goes_in_place_of_a_goal_going_on() {
+    let (mut adapter, older) = turn_with_a_queue();
+    goal_told(&mut adapter, "usageLimited");
+    queue_turn(&mut adapter, "first", "failed");
+    let asked = adapter
+        .command(Command::Prompt {
+            text: chat::CONTINUE_PAST_LIMIT.into(),
+            attachments: Vec::new(),
+            mode: PromptMode::Send,
+        })
+        .unwrap();
+    assert_eq!(asked.writes[0]["method"], "thread/goal/set");
+    let stop = adapter.interrupt_by_reader().unwrap();
+    assert_eq!(stop.writes[0]["params"]["status"], "paused");
+    let (request, since) = queue_message(&mut adapter, "since");
+    let queue = [&older, &since];
+    adapter.receive(json!({"id":request,"result":{}})).unwrap();
+    assert!(queue_started(&mut adapter, &queue).is_none());
+    let no_goal = json!({"code":-32600,"message":"cannot update goal: no goal exists"});
+    let refused = adapter
+        .receive(json!({"id":asked.writes[0]["id"],"error":no_goal}))
+        .unwrap();
+    assert!(refused.writes.is_empty());
+    assert!(queue_started(&mut adapter, &queue).is_none());
+    adapter
+        .receive(json!({"id":stop.writes[0]["id"],"error":no_goal}))
+        .unwrap();
+    let started = queue_started(&mut adapter, &queue);
+    assert_eq!(started.as_deref(), Some("older"));
+}
+
 /// The stop may have come before this connection.
 #[test]
 fn a_message_queued_after_reopening_a_stopped_chat_starts_its_queue() {
