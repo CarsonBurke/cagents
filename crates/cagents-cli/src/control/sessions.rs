@@ -282,7 +282,7 @@ pub(super) fn list(arguments: SessionsArgs) -> Result<CommandOutput, AppError> {
             "sessions",
             &topology,
             super::human_output(),
-            topology_human,
+            |topology| topology_human(topology, none_listed(filter)),
             |topology| {
                 json!({
                     "scope": scope_word,
@@ -298,7 +298,7 @@ pub(super) fn list(arguments: SessionsArgs) -> Result<CommandOutput, AppError> {
             "sessions",
             &report,
             super::human_output(),
-            rollup_human,
+            |report| rollup_human(report, none_listed(filter)),
             |report| {
                 json!({
                     "scope": scope_word,
@@ -330,6 +330,7 @@ pub(super) fn list(arguments: SessionsArgs) -> Result<CommandOutput, AppError> {
                     again: &format!("{program} {again}"),
                     widened,
                     answerers_left_out,
+                    none: none_listed(filter),
                 },
                 Bounds::new(limit),
                 now,
@@ -460,9 +461,9 @@ fn push_topology_node(
     }
 }
 
-fn topology_human(topology: &cagents::agent_execution::topology::Topology) -> String {
+fn topology_human(topology: &cagents::agent_execution::topology::Topology, none: &str) -> String {
     if topology.roots.is_empty() {
-        return "No chats or terminals".to_owned();
+        return none.to_owned();
     }
     let mut flags = vec![format!("{} delegated", topology.delegated_agents)];
     if topology.pending_requests > 0 {
@@ -574,9 +575,9 @@ fn format_counted_breakdown(counts: &BTreeMap<String, usize>) -> String {
         .join(", ")
 }
 
-fn rollup_human(report: &cagents::agent_execution::topology::RollupReport) -> String {
+fn rollup_human(report: &cagents::agent_execution::topology::RollupReport, none: &str) -> String {
     if report.projects.is_empty() {
-        return "No chats or terminals".to_owned();
+        return none.to_owned();
     }
     let mut lines = vec![format!("Total: {}", format_scope_summary(&report.totals))];
     if !report.totals.providers.is_empty() {
@@ -638,6 +639,18 @@ struct Listing<'a> {
     again: &'a str,
     widened: bool,
     answerers_left_out: u32,
+    /// What an empty listing says; see [`none_listed`].
+    none: &'static str,
+}
+
+/// What a listing with no rows says: that nothing runs, or only that nothing
+/// `filter` asks for does.
+fn none_listed(filter: cagents::agent_execution::topology::SessionFilter) -> &'static str {
+    if filter.is_active() {
+        "No live chats or terminals match"
+    } else {
+        "No live chats or terminals"
+    }
 }
 
 /// How a hint names the `count` sessions of automations that answer
@@ -677,7 +690,11 @@ fn sessions_human(
         bounds,
         now,
     );
-    let human = listed.text;
+    let human = if shown.is_empty() {
+        listing.none.to_owned()
+    } else {
+        listed.text
+    };
     // What `--all` adds: every project, past one project's listing, and
     // the sessions of automations that answer permission prompts. The count
     // is of those this listing left out, so name its project as theirs.
@@ -1224,6 +1241,7 @@ fn members(
             members_human(
                 members,
                 answerers_left_out,
+                filter,
                 &program,
                 &format!("{program} {again}"),
                 Bounds::new(limit),
@@ -1266,6 +1284,7 @@ fn members(
 fn members_human(
     members: &Members,
     answerers_left_out: u32,
+    filter: cagents::agent_execution::topology::SessionFilter,
     program: &str,
     again: &str,
     bounds: Bounds,
@@ -1279,7 +1298,8 @@ fn members_human(
     let answerers = self::answerers_left_out(answerers_left_out)
         .map(|answerers| format!("also lists {answerers}"));
     if caller.is_none() && sessions.is_empty() {
-        let none = format!("No chats or terminals in channel {channel}");
+        let matching = if filter.is_active() { " match" } else { "" };
+        let none = format!("No chats or terminals in channel {channel}{matching}");
         return match &answerers {
             Some(answerers) => with_hint(
                 none,
