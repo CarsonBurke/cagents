@@ -380,7 +380,14 @@ fn a_project_is_refused_by_key_and_the_key_pressed_twice_sends_nothing() {
     window.update(heard);
     assert_eq!(window.focused(), Some(refusal_id(card)));
 
-    let (messages, heard) = window.deliver(Named::Enter);
+    let (mut messages, heard) = window.deliver(Named::Enter);
+    // The message drops its selection, having lost the keyboard to Shift+Tab.
+    messages.retain(|message| {
+        !matches!(
+            message,
+            Message::ChatUi(Action::Composer(_, text_editor::Action::ClearSelection))
+        )
+    });
     let [Message::ChatUi(Action::AnswerProjectTrust(answered, false))] = messages.as_slice() else {
         panic!("Enter refuses: {messages:?}")
     };

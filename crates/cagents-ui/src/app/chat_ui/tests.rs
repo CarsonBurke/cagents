@@ -5561,10 +5561,12 @@ fn escape_goes_back_with_the_list_of_matches_open_or_closed() {
 fn a_key_that_closes_find_twice_stops_nothing_and_sends_nothing() {
     use crate::app::tests::Keyboard;
     use keyboard::key::Named;
-    for (close, clicked) in [
-        (Action::LeaveFind as fn(Target) -> Action, false),
-        (Action::CloseFind as fn(Target) -> Action, false),
-        (Action::CloseFind as fn(Target) -> Action, true),
+    // Escape in its field closes it, or Enter on its close button, whose press
+    // is given apart here.
+    for (closes, clicked) in [
+        (Named::Escape, false),
+        (Named::Enter, false),
+        (Named::Enter, true),
     ] {
         let (mut app, card, target, handle) = history_app();
         publish_live_history(&mut app, target, &handle);
@@ -5574,13 +5576,16 @@ fn a_key_that_closes_find_twice_stops_nothing_and_sends_nothing() {
             .replace_draft(text_editor::Content::with_text("Half a message"));
         let composer = card_control_id(card, "chat-composer");
         let mut window = Keyboard::new(&mut app);
+        window.update(Message::ChatUi(Action::Find(target, String::new())));
         if clicked {
             window.click(&composer);
         } else {
-            window.press(Named::Shift);
+            window.focus(&card_control_id(card, "chat-find"));
+            window.press(closes);
         }
-        window.update(Message::ChatUi(Action::Find(target, String::new())));
-        window.update(Message::ChatUi(close(target)));
+        if closes == Named::Enter {
+            window.update(Message::ChatUi(Action::CloseFind(target)));
+        }
         assert_eq!(window.focused(), Some(composer));
         let runtime = chat_runtime(window.app, card);
         assert_eq!(runtime.find, None);
@@ -5589,8 +5594,7 @@ fn a_key_that_closes_find_twice_stops_nothing_and_sends_nothing() {
             continue;
         }
 
-        window.press(Named::Escape);
-        window.press(Named::Enter);
+        window.press(closes);
         let runtime = chat_runtime(window.app, card);
         assert!(runtime.commands.is_idle(), "the turn goes on");
         assert!(runtime.queued.is_none() && runtime.followups.is_empty());
