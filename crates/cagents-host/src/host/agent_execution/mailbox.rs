@@ -272,7 +272,7 @@ pub(in crate::host) fn post(
     authority: &Authority,
     outgoing: Outgoing,
 ) -> Result<Delivery, AcceptanceError> {
-    let (delivery, _) = leave(host, authority, outgoing)?;
+    let (delivery, _) = leave(host, authority, outgoing, None)?;
     wake(host);
     Ok(delivery)
 }
@@ -341,7 +341,24 @@ pub(in crate::host) fn hand(
     authority: &Authority,
     outgoing: Outgoing,
 ) -> Result<Handed, AcceptanceError> {
-    let (mut delivery, members) = leave(host, authority, outgoing)?;
+    hand_left(host, leave(host, authority, outgoing, None)?)
+}
+
+/// [`hand`] for a sender that names the message itself, so that asking again
+/// after a lost answer leaves nothing twice and says what became of it.
+pub(in crate::host) fn hand_once(
+    host: &SharedHost,
+    authority: &Authority,
+    id: MessageId,
+    outgoing: Outgoing,
+) -> Result<Handed, AcceptanceError> {
+    hand_left(host, leave(host, authority, outgoing, Some(id))?)
+}
+
+fn hand_left(
+    host: &SharedHost,
+    (mut delivery, members): (Delivery, Option<Vec<Member>>),
+) -> Result<Handed, AcceptanceError> {
     // A reply carried back to the linked device its original came from is
     // that device's to hand over.
     let Some(members) = members else {
@@ -354,11 +371,12 @@ pub(in crate::host) fn hand(
         .recipient
         .as_ref()
         .is_some_and(|member| member.limit.is_some());
+    let pending = delivery.sent.message.state == State::Pending;
     let handoff = (|| {
         // The RPC already holds control admission. Leave the posted message
         // pending just as the courier would, including when it could reopen
         // an agent whose provider exited.
-        if defers_for_update(host) {
+        if pending && defers_for_update(host) {
             return Err(UPDATE_HOLDS.into());
         }
         let registry = registry(host)?;
@@ -367,7 +385,12 @@ pub(in crate::host) fn hand(
             .mailbox_seal()
             .ok_or("The mailbox key is unavailable")?;
         let message = &delivery.sent.message;
-        let route = to_agent(host, &registry, &seal, message, limited, false)?;
+        let route = if pending {
+            to_agent(host, &registry, &seal, message, limited, false)?
+        } else {
+            // Sent before; what is left is to say what became of it.
+            AgentDelivery::Managed(None)
+        };
         if !matches!(
             &route,
             AgentDelivery::Conversation(None) | AgentDelivery::Managed(None)
@@ -415,6 +438,7 @@ pub(in crate::host) fn hand(
     // one takes it, so the sender is told it arrived rather than that it
     // waits.
     if delivery.sent.reach == Reach::Conversation
+        && pending
         && !limited
         && plain
         && let Some(courier) = courier_handle(host)
@@ -888,13 +912,15 @@ fn mailbox_caller(
 
 /// Leaves a message, and returns with it the recipient's members as the
 /// sender's listing shows them, or none for a reply carried back to the
-/// linked device its original came from.
+/// linked device its original came from. Under an `id` the sender gave it, it
+/// is left once however often this is asked.
 fn leave(
     host: &SharedHost,
     authority: &Authority,
     outgoing: Outgoing,
+    id: Option<MessageId>,
 ) -> Result<(Delivery, Option<Vec<Member>>), AcceptanceError> {
-    if let Some(reply) = device_reply(host, authority, &outgoing)? {
+    if let Some(reply) = device_reply(host, authority, &outgoing, id)? {
         return Ok((reply.send()?.record()?, None));
     }
     let (origin, session) = mailbox_caller(host, authority)?;
@@ -906,7 +932,7 @@ fn leave(
             session,
             title: None,
             device: None,
-            relayed: None,
+            id,
         },
         outgoing,
     )?;
@@ -922,6 +948,7 @@ pub(in crate::host) struct DeviceReply {
     original: Message,
     body: String,
     wait_ms: Option<u64>,
+    id: MessageId,
 }
 
 impl DeviceReply {
@@ -938,16 +965,19 @@ impl DeviceReply {
             &self.original,
             self.body,
             self.wait_ms,
+            self.id,
         )
     }
 }
 
 /// `outgoing`, once validated, as a reply to mail a linked device relayed
-/// here, or `None` for any other message.
+/// here, or `None` for any other message. The device keeps one message of the
+/// `id` its sender gave it.
 pub(in crate::host) fn device_reply(
     host: &SharedHost,
     authority: &Authority,
     outgoing: &Outgoing,
+    id: Option<MessageId>,
 ) -> Result<Option<DeviceReply>, AcceptanceError> {
     outgoing.validate()?;
     let To::Sender(handle) = &outgoing.to else {
@@ -965,6 +995,7 @@ pub(in crate::host) fn device_reply(
         original,
         body: outgoing.body.clone(),
         wait_ms: outgoing.wait_ms,
+        id: id.unwrap_or_else(MessageId::new),
     }))
 }
 
@@ -1055,9 +1086,9 @@ struct Sender {
     /// The title of a sender with no session here.
     title: Option<String>,
     device: Option<String>,
-    /// The ID a linked computer gave the message it relays, which is kept
-    /// once however often it arrives.
-    relayed: Option<MessageId>,
+    /// The ID its sender, or the linked computer that relays it, gave the
+    /// message, which is kept once however often it arrives.
+    id: Option<MessageId>,
 }
 
 fn leave_as(
@@ -1068,7 +1099,7 @@ fn leave_as(
         session,
         title: stated_title,
         device,
-        relayed,
+        id,
     }: Sender,
     outgoing: Outgoing,
 ) -> Result<(Delivery, Vec<Member>), AcceptanceError> {
@@ -1099,8 +1130,16 @@ fn leave_as(
             title: session.and_then(title_of).or(stated_title),
             device,
         };
-        let (to, reply_to) = match &outgoing.to {
-            To::Session(handle) => {
+        let kept = id.map(|id| registry.message(id)).transpose()?.flatten();
+        if let Some(kept) = &kept
+            && (kept.from.lineage != from.lineage || kept.body != outgoing.body)
+        {
+            return Err("Another message already has this ID".into());
+        }
+        let (to, reply_to) = match (&kept, &outgoing.to) {
+            // Its recipient may have closed or been renamed since.
+            (Some(kept), _) => (kept.to.lineage, kept.reply_to),
+            (None, To::Session(handle)) => {
                 let find = |handle: &str| resolve(&registry, &live, &lineage_of, &origin, handle);
                 let stopped =
                     |handle: &str| stopped(&listing, &registry, &origin, &model.agents, handle);
@@ -1121,8 +1160,8 @@ fn leave_as(
                 };
                 (Some(lineage), None)
             }
-            To::Parent => (parent(&registry, session, from.lineage)?, None),
-            To::Sender(handle) => {
+            (None, To::Parent) => (parent(&registry, session, from.lineage)?, None),
+            (None, To::Sender(handle)) => {
                 let original = registry.received_session_message(from.lineage, session, handle)?;
                 (original.from.lineage, Some(original.id))
             }
@@ -1165,35 +1204,44 @@ fn leave_as(
                 .find(|entry| lineage_of(entry.id) == to)
                 .and_then(|entry| title_of(entry.id))
         });
-        let message = Message {
-            id: relayed.unwrap_or_else(MessageId::new),
-            from,
-            to: Party {
-                lineage: to,
-                session: None,
-                title: to_title,
-                device: None,
-            },
-            reply_to,
-            body: outgoing.body,
-            // No one can answer before a session of it starts, or before
-            // its usage limit resets, so the asker does not wait and a later
-            // reply is not held for it.
-            wait_until_ms: outgoing
-                .wait_ms
-                .filter(|_| reach != Reach::Offline && !limited)
-                .map(|wait| now.saturating_add(wait)),
-            state: State::Pending,
-            created_ms: now,
+        let message = match kept {
+            Some(kept) => kept,
+            None => {
+                let message = Message {
+                    id: id.unwrap_or_else(MessageId::new),
+                    from,
+                    to: Party {
+                        lineage: to,
+                        session: None,
+                        title: to_title,
+                        device: None,
+                    },
+                    reply_to,
+                    body: outgoing.body,
+                    // No one can answer before a session of it starts, or before
+                    // its usage limit resets, so the asker does not wait and a later
+                    // reply is not held for it.
+                    wait_until_ms: outgoing
+                        .wait_ms
+                        .filter(|_| reach != Reach::Offline && !limited)
+                        .map(|wait| now.saturating_add(wait)),
+                    state: State::Pending,
+                    created_ms: now,
+                };
+                if id.is_some() {
+                    registry.keep_message_once(&message)?;
+                } else {
+                    registry.post_message(&message)?;
+                }
+                message
+            }
         };
-        if relayed.is_some() {
-            registry.keep_relayed_message(&message)?;
-        } else {
-            registry.post_message(&message)?;
-        }
         let wrote = match to {
-            Some(to) => writes(&registry, &origin, &message.from, to)?,
-            None => None,
+            // What it said was settled when it arrived.
+            Some(to) if message.state == State::Pending => {
+                writes(&registry, &origin, &message.from, to)?
+            }
+            _ => None,
         };
         (message, reach, recipient, wrote)
     };
