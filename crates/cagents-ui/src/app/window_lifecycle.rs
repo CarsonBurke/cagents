@@ -4,6 +4,24 @@ use super::*;
 use cosmic::app::Task;
 use cosmic::iced::window;
 
+/// Brings `window`, the application's main one, forward without a Wayland
+/// activation token.
+pub(super) fn raise_window_direct<M: Send + 'static>(window: window::Id) -> Task<M> {
+    #[cfg(target_os = "macos")]
+    {
+        // `winit-appkit`'s `focus_window` is a no-op while the application is
+        // hidden (`Cmd+H`). Present through AppKit so unhiding, deminiaturizing,
+        // ordering front, and activating all happen together.
+        macos_window::present(window)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        iced::window::minimize(window, false)
+            .chain(iced::window::gain_focus(window))
+            .map(cosmic::Action::App)
+    }
+}
+
 /// Brings `window`, the application's main one, forward.
 pub(super) fn raise_window<M: Send + 'static>(
     window: window::Id,
@@ -18,9 +36,7 @@ pub(super) fn raise_window<M: Send + 'static>(
             token.unwrap_or_default(),
         )))
     } else {
-        iced::window::minimize(window, false)
-            .chain(iced::window::gain_focus(window))
-            .map(cosmic::Action::App)
+        raise_window_direct(window)
     }
 }
 
@@ -2207,5 +2223,30 @@ mod window_move_tests {
             step
         });
         assert_eq!(settled(moves.boxed()).collect::<Vec<_>>().await, [9, 19]);
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod macos_raise_tests {
+    use super::*;
+    use iced::{
+        futures::StreamExt,
+        runtime::{Action, window::Action as WindowAction},
+    };
+
+    #[test]
+    fn raise_window_presents_through_appkit_on_macos() {
+        let window = window::Id::RESERVED;
+        for task in [
+            raise_window::<Message>(window, None, None),
+            raise_window_direct::<Message>(window),
+        ] {
+            let mut stream = iced::runtime::task::into_stream(task).expect("non-empty task");
+            let first = iced::futures::executor::block_on(stream.next());
+            assert!(matches!(
+                first,
+                Some(Action::Window(WindowAction::RunWithHandle(id, _))) if id == window
+            ));
+        }
     }
 }

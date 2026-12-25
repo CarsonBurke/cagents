@@ -169,10 +169,21 @@ pub(super) fn measure(window: window::Id) -> iced::Task<Option<WindowControls>> 
     with_window(window, |window, view, _| controls(window, view))
 }
 
-fn with_window(
+/// Unhides the application if hidden (`Cmd+H`), deminiaturizes `window` if
+/// minimized, brings it forward, and activates the application.
+pub(super) fn present<M: Send + 'static>(window: window::Id) -> iced::Task<M> {
+    with_window(window, |window, _, main_thread| {
+        let application = NSApplication::sharedApplication(main_thread);
+        present_window(&application, window);
+        Some(())
+    })
+    .discard()
+}
+
+fn with_window<T: Send + 'static>(
     window: window::Id,
-    act: impl FnOnce(&NSWindow, &NSView, MainThreadMarker) -> Option<WindowControls> + Send + 'static,
-) -> iced::Task<Option<WindowControls>> {
+    act: impl FnOnce(&NSWindow, &NSView, MainThreadMarker) -> Option<T> + Send + 'static,
+) -> iced::Task<Option<T>> {
     window::run_with_handle(window, |handle| {
         let RawWindowHandle::AppKit(handle) = handle.as_raw() else {
             return None;

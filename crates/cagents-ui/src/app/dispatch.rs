@@ -2359,11 +2359,7 @@ impl Cagents {
                     None => self
                         .core
                         .main_window_id()
-                        .map_or_else(Task::none, |window| {
-                            iced::window::minimize(window, false)
-                                .chain(iced::window::gain_focus(window))
-                                .map(cosmic::Action::App)
-                        }),
+                        .map_or_else(Task::none, window_lifecycle::raise_window_direct),
                 };
                 Task::batch([
                     self.handle_chat_ui(chat_ui::Action::OpenSession(session.to_string())),
