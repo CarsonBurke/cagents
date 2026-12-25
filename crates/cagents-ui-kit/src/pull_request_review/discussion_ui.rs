@@ -117,6 +117,20 @@ struct Cancelled {
     /// The version of the saved drafts another window may have taken this
     /// text from, until they are known to have been cleared from here.
     basis: Option<String>,
+    /// Its place among the comments cancelled; a save leaves out those before
+    /// it.
+    number: u64,
+}
+
+/// A save of the drafts.
+struct DraftSave {
+    version: String,
+    /// Whether it holds any, rather than clearing them.
+    drafted: bool,
+    /// The open comment's text in it.
+    text: Option<String>,
+    /// How many comments had been cancelled by then.
+    cancels: u64,
 }
 
 impl Cancelled {
@@ -133,6 +147,7 @@ impl Cancelled {
             composer,
             place,
             basis: None,
+            number: 0,
         }
     }
 }
@@ -308,8 +323,10 @@ pub(super) struct DiscussionState {
     cache_version: Option<String>,
     /// The comment's text in that version.
     cache_text: Option<String>,
-    /// The version being saved, and the comment's text in it.
-    saving: Option<(String, Option<String>)>,
+    /// The saves of the drafts not answered yet, the latest last.
+    saving: Vec<DraftSave>,
+    /// How many written comments were cancelled.
+    cancels: u64,
 }
 
 impl Default for DiscussionState {
@@ -348,7 +365,8 @@ impl Default for DiscussionState {
             composer_revision: 0,
             cache_version: None,
             cache_text: None,
-            saving: None,
+            saving: Vec::new(),
+            cancels: 0,
         }
     }
 }
@@ -402,6 +420,24 @@ impl DiscussionState {
     fn has_draft(&self) -> bool {
         self.has_local_work() || self.unknown.is_some()
     }
+
+    fn composer_text(&self) -> Option<String> {
+        (self.composer.as_ref()).map(|composer| composer.content.text())
+    }
+
+    /// The version of the saved drafts that holds `text`, which another
+    /// window may have taken it from.
+    fn saved_as(&self, text: &str) -> Option<String> {
+        let same = |saved: &Option<String>| {
+            (saved.as_ref()).is_some_and(|saved| saved.trim() == text.trim())
+        };
+        if same(&self.cache_text) && self.cache_version.is_some() {
+            return self.cache_version.clone();
+        }
+        (self.saving.iter().rev())
+            .find(|save| same(&save.text))
+            .map(|save| save.version.clone())
+    }
 }
 
 impl State {
@@ -417,64 +453,64 @@ impl State {
     pub(super) fn draft_cache_basis(&self) -> Option<String> {
         let discussion = &self.discussion;
         discussion.cache_version.clone().or_else(|| {
-            let (version, _) = discussion.saving.as_ref()?;
-            (!discussion.has_draft()).then(|| version.clone())
+            let save = discussion.saving.last()?;
+            (!discussion.has_draft()).then(|| save.version.clone())
         })
     }
-    pub(super) fn drafts_saving(&mut self, version: Option<String>) {
-        self.discussion.saving = version.map(|version| (version, self.composer_text()));
+
+    pub(super) fn drafts_saving(&mut self, version: String) {
+        let discussion = &mut self.discussion;
+        let save = DraftSave {
+            version,
+            drafted: discussion.has_draft(),
+            text: discussion.composer_text(),
+            cancels: discussion.cancels,
+        };
+        discussion.saving.push(save);
     }
-    fn composer_text(&self) -> Option<String> {
-        (self.discussion.composer.as_ref()).map(|composer| composer.content.text())
-    }
+
     /// The drafts at `version` never reached the disk, so nobody else has
     /// them.
     pub(super) fn drafts_not_saved(&mut self, version: &str) {
-        self.discussion
-            .saving
-            .take_if(|(saving, _)| saving == version);
-        for cancelled in &mut self.discussion.cancelled {
-            cancelled.basis.take_if(|basis| basis == version);
-        }
-    }
-    pub(super) fn drafts_cache_saved(&mut self, version: Option<String>) {
-        self.discussion.drafts_saved = true;
-        self.drop_unsaved_notice();
-        if let Some((_, text)) = self.discussion.saving.take() {
-            self.discussion.cache_text = text;
-        }
-        if version.is_some() {
-            self.discussion.cache_version = version.filter(|_| self.discussion.has_draft());
-        }
-    }
-
-    /// The drafts here were cleared. If another window had saved over them it
-    /// may have sent them, so a copy cancelled here isn't offered back;
-    /// otherwise what was cancelled is only here.
-    pub(super) fn drafts_cleared(&mut self, superseded: bool) {
-        let cancelled = &mut self.discussion.cancelled;
-        if superseded {
-            cancelled.retain(|cancelled| cancelled.basis.is_none());
-        } else {
-            for cancelled in cancelled {
+        let discussion = &mut self.discussion;
+        discussion.saving.retain(|save| save.version != version);
+        for cancelled in &mut discussion.cancelled {
+            if cancelled.basis.as_deref() == Some(version) {
                 cancelled.basis = None;
             }
         }
     }
 
-    /// The version of the saved drafts that holds `text`, which another
-    /// window may have taken it from.
-    fn saved_as(&self, text: &str) -> Option<String> {
-        let discussion = &self.discussion;
-        let same = |saved: &Option<String>| {
-            (saved.as_ref()).is_some_and(|saved| saved.trim() == text.trim())
+    /// The drafts at `version` were saved. What was cancelled before then is
+    /// in no saved draft from here any more, and is only here. If another
+    /// window had saved over it, though, it may have been sent from there, so
+    /// it isn't offered back.
+    pub(super) fn draft_version_saved(&mut self, version: &str, kept: bool) {
+        let discussion = &mut self.discussion;
+        // One saved before a later one that has been answered says nothing new.
+        let Some(at) = (discussion.saving.iter()).position(|save| save.version == version) else {
+            return;
         };
-        if same(&discussion.cache_text) && discussion.cache_version.is_some() {
-            return discussion.cache_version.clone();
+        let Some(save) = discussion.saving.drain(..=at).next_back() else {
+            return;
+        };
+        discussion.cache_version = save.drafted.then_some(save.version);
+        discussion.cache_text = save.text;
+        if kept {
+            for cancelled in &mut discussion.cancelled {
+                if cancelled.number <= save.cancels {
+                    cancelled.basis = None;
+                }
+            }
+        } else {
+            (discussion.cancelled)
+                .retain(|cancelled| cancelled.basis.is_none() || cancelled.number > save.cancels);
         }
-        (discussion.saving.as_ref())
-            .filter(|(_, saving)| same(saving))
-            .map(|(version, _)| version.clone())
+    }
+
+    pub(super) fn drafts_cache_saved(&mut self) {
+        self.discussion.drafts_saved = true;
+        self.drop_unsaved_notice();
     }
 
     pub(super) fn local_drafts(&self) -> Option<cache::Drafts> {
@@ -992,8 +1028,8 @@ impl State {
                     && !matches!(outcome, Outcome::Unsent(_))
                 {
                     self.discussion.cache_version = Some(saved);
-                    self.discussion.cache_text = self.composer_text();
-                    self.discussion.saving = None;
+                    self.discussion.cache_text = self.discussion.composer_text();
+                    self.discussion.saving.clear();
                 }
                 match outcome {
                     Outcome::Applied => {
@@ -1191,9 +1227,11 @@ impl State {
                         Destination::Line(_) | Destination::File(_) => "Comment discarded",
                     };
                     let place = self.place(&composer);
-                    let basis = self.saved_as(&composer.content.text());
+                    let basis = self.discussion.saved_as(&composer.content.text());
+                    self.discussion.cancels += 1;
                     self.discussion.cancelled.push(Cancelled {
                         basis,
+                        number: self.discussion.cancels,
                         ..Cancelled::new(what, composer, place)
                     });
                 }

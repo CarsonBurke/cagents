@@ -118,6 +118,21 @@ impl RepositoryRuntime {
         }
     }
 
+    /// Takes a reader in the source view to the comparison, the only place
+    /// that shows discussions.
+    fn show_diff_surface(&mut self, card: CardId) -> Task<RepositoryAction> {
+        if self.source_surface == SourceSurface::Diff {
+            return Task::none();
+        }
+        self.capture_native_viewport();
+        self.set_source_surface(SourceSurface::Diff);
+        self.restore_native_viewport();
+        Task::batch([
+            self.ensure_current_diff(card),
+            self.trigger_diff_surface_working_diff(card),
+        ])
+    }
+
     pub(super) fn update_inner(&mut self, action: RepositoryAction) -> Task<RepositoryAction> {
         if matches!(
             &action,
@@ -2365,35 +2380,26 @@ impl RepositoryRuntime {
                 self.realize_current_change();
                 self.scroll_to_change()
             }
-            RepositoryAction::RevealDiffLine { line, .. } => {
-                if self.selected.is_none() || self.source_surface != SourceSurface::Diff {
+            RepositoryAction::RevealDiffLine { card, line } => {
+                if self.selected.is_none()
+                    || (self.source_surface != SourceSurface::Diff && !self.can_show_diff())
+                {
                     return Task::none();
                 }
+                let surface = self.show_diff_surface(card);
                 self.pending_diff_source = Some(SourceLineAnchor {
                     line,
                     fraction: 0.0,
                     horizontal: self.live_diff_horizontal(),
                 });
                 self.settle_pending_diff_source();
-                self.restore_visible_scroll()
+                Task::batch([surface, self.restore_visible_scroll()])
             }
             RepositoryAction::RevealDiffTop { card } => {
                 if self.is_saving() || self.selected.is_none() || !self.can_show_diff() {
                     return Task::none();
                 }
-                // File discussions exist only above a diff, so a reader in
-                // the source view is taken to it.
-                let surface = if self.source_surface == SourceSurface::Diff {
-                    Task::none()
-                } else {
-                    self.capture_native_viewport();
-                    self.set_source_surface(SourceSurface::Diff);
-                    self.restore_native_viewport();
-                    Task::batch([
-                        self.ensure_current_diff(card),
-                        self.trigger_diff_surface_working_diff(card),
-                    ])
-                };
+                let surface = self.show_diff_surface(card);
                 // The block being revealed is usually not measured yet. An
                 // anchor at the top of the leading block holds the viewport
                 // there when its height arrives, rather than preserving the

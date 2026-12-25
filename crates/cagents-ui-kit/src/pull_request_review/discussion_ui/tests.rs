@@ -702,8 +702,7 @@ fn successful_latest_cache_write_allows_saved_drafts_to_survive_restart() {
         generation: state.generation,
         order: 4,
         draft_version: None,
-        superseded: None,
-        result: Ok(()),
+        result: Ok(true),
     }));
     assert!(state.restart_blocker().is_none());
 }
@@ -723,7 +722,6 @@ fn failed_or_conflicted_cache_write_keeps_the_local_draft_and_restart_fence() {
         generation: state.generation,
         order: 4,
         draft_version: Some("new-version".into()),
-        superseded: None,
         result: Err("Draft changed in another window".into()),
     }));
     assert_eq!(
@@ -780,8 +778,7 @@ fn failed_or_conflicted_cache_write_keeps_the_local_draft_and_restart_fence() {
         generation: state.generation,
         order: 5,
         draft_version: Some("newer-version".into()),
-        superseded: None,
-        result: Ok(()),
+        result: Ok(true),
     }));
     assert_eq!(state.refused(2), None);
     assert!(said(&state).is_empty());
@@ -803,7 +800,6 @@ fn discarding_an_unsaved_draft_takes_its_notice_along() {
             generation: state.generation,
             order: state.cache_order,
             draft_version: None,
-            superseded: None,
             result: Err("No space left on device".into()),
         }));
     };
@@ -1704,6 +1700,63 @@ async fn a_cancelled_comment_can_be_taken_up_after_another_window_posted_its_own
     drop(state.update_discussion(Action::Cancel));
     save(&mut state).await;
     assert!(offers_undo(&state));
+}
+
+/// What a kept save left out is only here, even when that save held other
+/// text that another window went on to send.
+#[tokio::test]
+async fn a_cancelled_comment_outlives_the_text_saved_after_it() {
+    let directory = tempfile::tempdir().unwrap();
+    let store: Arc<dyn cache::Store> =
+        Arc::new(cache::JsonStore::new(directory.path().join("cache")));
+    let save = async |state: &mut State| {
+        state.cache_dirty = true;
+        state.discussion.drafts_saved = false;
+        let task = state.persist_cache();
+        for action in reanchor_receipt_tests::outputs(task).await {
+            drop(state.update_inner(action));
+        }
+        assert_eq!(state.cache_save_error, None);
+    };
+    let mut state = ready();
+    state.cache = Some(store.clone());
+    state.discussion.comment = text_editor::Content::with_text("Reads well.");
+    drop(state.update_discussion(Action::Begin(anchor())));
+    write_draft(&mut state, "Why twice?");
+    save(&mut state).await;
+    drop(state.update_discussion(Action::Cancel));
+    save(&mut state).await;
+
+    let mut other = ready();
+    other.cache = Some(store);
+    other.discussion.cache_version = state.discussion.cache_version.clone();
+    save(&mut other).await;
+
+    state.discussion.comment = text_editor::Content::new();
+    save(&mut state).await;
+    assert!(offers_undo(&state));
+}
+
+/// The answer to an earlier save says nothing about what was cancelled since,
+/// and still tells which version another window may have taken it from.
+#[test]
+fn a_late_answer_leaves_what_was_cancelled_since() {
+    let mut state = ready();
+    drop(state.update_discussion(Action::Begin(anchor())));
+    write_draft(&mut state, "Why twice?");
+    state.drafts_saving("first".into());
+    state.drafts_saving("second".into());
+    state.draft_version_saved("first", true);
+    state.drafts_not_saved("second");
+    drop(state.update_discussion(Action::Cancel));
+    let basis = |state: &State| state.discussion.cancelled[0].basis.clone();
+    assert_eq!(basis(&state).as_deref(), Some("first"));
+
+    state.drafts_saving("third".into());
+    state.draft_version_saved("first", true);
+    assert_eq!(basis(&state).as_deref(), Some("first"));
+    state.draft_version_saved("third", true);
+    assert_eq!(basis(&state), None);
 }
 
 #[test]

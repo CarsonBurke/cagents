@@ -274,10 +274,8 @@ pub enum Action {
         generation: u64,
         order: u64,
         draft_version: Option<String>,
-        /// Whether another window had saved over the drafts this cleared, if
-        /// it cleared any.
-        superseded: Option<bool>,
-        result: Result<(), String>,
+        /// Whether the change to the drafts was kept.
+        result: Result<bool, String>,
     },
     RetryCacheSave,
     /// A shell without its own list asks it to (re)load.
@@ -1143,29 +1141,22 @@ impl State {
             .then(|| uuid::Uuid::new_v4().to_string());
         snapshot.drafts_changed = draft_version.is_some();
         snapshot.drafts_version = draft_version.clone();
-        self.drafts_saving(draft_version.clone());
+        if let Some(version) = &draft_version {
+            self.drafts_saving(version.clone());
+        }
         let order = self.next_cache_order();
         let generation = self.generation;
         ActionTask::perform(
             async move {
-                let (result, superseded) = tokio::task::spawn_blocking(move || {
-                    let result =
-                        write_order.and_then(|write_order| cache.save(&snapshot, &write_order));
-                    let cleared =
-                        result.is_ok() && snapshot.drafts_changed && snapshot.drafts.is_none();
-                    let saved = cleared.then(|| cache.load(&snapshot.key).ok().flatten());
-                    let superseded = saved
-                        .flatten()
-                        .map(|saved| saved.drafts_owner != snapshot.drafts_owner);
-                    (result, superseded)
+                let result = tokio::task::spawn_blocking(move || {
+                    write_order.and_then(|write_order| cache.save(&snapshot, &write_order))
                 })
                 .await
-                .unwrap_or_else(|error| (Err(error.to_string()), None));
+                .unwrap_or_else(|error| Err(error.to_string()));
                 Action::CacheSaved {
                     generation,
                     order,
                     draft_version,
-                    superseded,
                     result,
                 }
             },
@@ -1758,22 +1749,21 @@ impl State {
                 generation,
                 order,
                 draft_version,
-                superseded,
                 result,
             } => {
-                if generation == self.generation {
-                    if let Some(superseded) = superseded {
-                        self.drafts_cleared(superseded);
-                    }
-                    if let (Err(_), Some(version)) = (&result, &draft_version) {
-                        self.drafts_not_saved(version);
+                if generation == self.generation
+                    && let Some(version) = &draft_version
+                {
+                    match &result {
+                        Ok(kept) => self.draft_version_saved(version, *kept),
+                        Err(_) => self.drafts_not_saved(version),
                     }
                 }
                 if generation == self.generation && order == self.cache_order {
                     match result {
-                        Ok(()) => {
+                        Ok(_) => {
                             self.cache_save_error = None;
-                            self.drafts_cache_saved(draft_version);
+                            self.drafts_cache_saved();
                         }
                         Err(error) => {
                             self.cache_save_error = Some(error);

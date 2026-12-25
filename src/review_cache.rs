@@ -258,7 +258,9 @@ impl Snapshot {
 /// the same boot. Legacy epochs and earlier boots remain readable.
 pub trait Store: Send + Sync {
     fn load(&self, key: &PullRequestKey) -> Result<Option<Snapshot>, String>;
-    fn save(&self, snapshot: &Snapshot, order: &WriteOrder) -> Result<(), String>;
+    /// Whether what the snapshot changes in the drafts was kept. Clearing
+    /// them leaves those another window has saved since.
+    fn save(&self, snapshot: &Snapshot, order: &WriteOrder) -> Result<bool, String>;
 }
 
 /// A valid one-file snapshot of pull request 1 in `github.com/o/r`.
@@ -732,7 +734,7 @@ impl Store for JsonStore {
             .map(|record| record.snapshot))
     }
 
-    fn save(&self, snapshot: &Snapshot, order: &WriteOrder) -> Result<(), String> {
+    fn save(&self, snapshot: &Snapshot, order: &WriteOrder) -> Result<bool, String> {
         use std::{
             fs::{File, OpenOptions},
             io::Write,
@@ -758,7 +760,7 @@ impl Store for JsonStore {
             return if snapshot.drafts_changed {
                 Err("A newer local review save finished first. Your draft is not saved yet; retry saving it.".into())
             } else {
-                Ok(())
+                Ok(true)
             };
         }
         let mut effective = snapshot.clone();
@@ -766,6 +768,7 @@ impl Store for JsonStore {
             effective.merge_drafts(&previous.snapshot)?;
         }
         effective.drafts_basis = None;
+        let kept = effective.drafts_changed == snapshot.drafts_changed;
         document.version = 2;
         document.reviews.retain(|record| !same_key(record));
         document.reviews.insert(
@@ -809,7 +812,7 @@ impl Store for JsonStore {
         if result.is_err() {
             let _ = std::fs::remove_file(&temporary);
         }
-        result.map_err(|e| e.to_string())
+        result.map(|()| kept).map_err(|e| e.to_string())
     }
 }
 
@@ -848,13 +851,13 @@ mod draft_durability_tests {
         };
         let save = |snapshot, tick| store.save(&snapshot, &cache::WriteOrder::fixture(tick));
         save(window("a", "v1", None, Some("Reads well.")), 1).unwrap();
-        save(window("a", "v2", Some("v1"), None), 2).unwrap();
+        assert!(save(window("a", "v2", Some("v1"), None), 2).unwrap());
 
         let copy = || window("b", "v3", Some("v1"), Some("Reads well."));
         let refusal = save(copy(), 3).unwrap_err();
         assert!(refusal.contains("sent or cleared"), "{refusal}");
         // Clearing the copy doesn't make it this window's to send.
-        save(window("b", "v4", Some("v1"), None), 4).unwrap();
+        assert!(!save(window("b", "v4", Some("v1"), None), 4).unwrap());
         assert!(save(copy(), 5).is_err());
 
         save(window("b", "v5", None, Some("One more thing.")), 6).unwrap();
