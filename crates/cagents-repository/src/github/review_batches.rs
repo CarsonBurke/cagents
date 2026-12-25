@@ -10,7 +10,7 @@ impl<E: ProcessExecutor> GitHubService<E> {
         cancellation: &CancellationToken,
     ) -> Result<ReviewMutationOutcome<()>, GitHubError> {
         self.with_transport_scope(&key.repository.authority(), "core", || {
-            key.validate()?;
+            key.validate_plain()?;
             validate_review_oid(commit)?;
             request.validate()?;
             if let Some(limit) = polling::rate_limit_for(&key.repository.authority(), "core") {
