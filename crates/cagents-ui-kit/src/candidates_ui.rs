@@ -232,7 +232,7 @@ pub struct Read {
 }
 
 impl Listed {
-    /// Takes what was read, and reads what each description opens with
+    /// Takes what was read, and reads each description's first sentence
     /// here, where the list was read rather than where it is drawn.
     pub fn new(
         candidates: Vec<Candidate>,
@@ -281,7 +281,7 @@ fn last_edited(item: &crate::work::Item) -> Option<u64> {
 
 /// What a filed candidate's description says first.
 fn summary(candidate: &Candidate) -> Option<String> {
-    crate::work::opening(&candidate.description)
+    crate::work::first_sentence(&candidate.description)
 }
 
 /// The list's read, which is checked against the daemon's revision first.
@@ -322,8 +322,10 @@ pub enum Action {
     ProjectMenu(bool),
     Project(Option<PathBuf>),
     PullRequests(PullRequestFilter),
-    /// Shows the work the list leaves out for being under the other tab or
-    /// of another project: see [`State::elsewhere`].
+    /// Shows only the work an agent is on, or all of it again.
+    WorkedOn(bool),
+    /// Shows the work that the choices in the header leave out: see
+    /// [`State::elsewhere`].
     ShowElsewhere,
     /// Lists the work nobody touched for long, or folds it away.
     Old(bool),
@@ -553,14 +555,13 @@ pub struct State {
     /// All the work there is to go through, listed or not.
     rows: Vec<Row>,
     filter: Filter,
-    /// The tab the person last chose, as the settings keep it: pull requests
-    /// or branches. The filter has the one shown, which is Branches where
-    /// there are no pull requests to list. Both keep everything until the
-    /// settings are taken.
-    tab: PullRequestFilter,
-    /// The tab they chose for the project shown, to see whatever is in it.
-    /// Looking further afield stays on a tab the settings don't keep.
-    chosen_tab: Option<PullRequestFilter>,
+    /// Which work the person last chose to list by its pull request, as the
+    /// settings keep it. The filter has what is listed, which is branches
+    /// where there are no pull requests to list.
+    kind: PullRequestFilter,
+    /// What they chose for the project shown, to see whatever there is of it.
+    /// Looking further afield stays on a kind the settings don't keep.
+    chosen_kind: Option<PullRequestFilter>,
     /// Whether the rows were last put in order around those already listed,
     /// so that some may stand where they no longer belong.
     held: bool,
@@ -623,10 +624,10 @@ impl State {
         *self = Self {
             filter: Filter {
                 project: self.filter.project.take(),
-                pull_requests: self.tab,
+                pull_requests: self.kind,
                 ..Filter::default()
             },
-            tab: self.tab,
+            kind: self.kind,
             local: self.local,
             theme: self.theme,
             list,
@@ -676,35 +677,33 @@ impl State {
             .filter(|candidate| rows::is_open(&candidate.state))
     }
 
-    /// Takes the tab the settings keep.
+    /// Takes which work the settings list by its pull request.
     pub fn set_pull_request_filter(&mut self, filter: PullRequestFilter) {
-        let tab = one_tab(filter);
-        if self.tab != tab {
-            self.tab = tab;
-            self.chosen_tab = None;
-            self.filter.pull_requests = self.tab_to_show();
+        if self.kind != filter {
+            self.kind = filter;
+            self.chosen_kind = None;
+            self.filter.pull_requests = self.kind_to_list();
             self.relist();
         }
     }
 
-    /// Shows the tab the person chose, whatever is in it.
-    fn choose_tab(&mut self, filter: PullRequestFilter) {
-        let tab = one_tab(filter);
-        self.chosen_tab = Some(tab);
-        if self.filter.pull_requests != tab {
-            self.filter.pull_requests = tab;
+    /// Lists the kind of work the person chose, whether or not there is any.
+    fn choose_kind(&mut self, filter: PullRequestFilter) {
+        self.chosen_kind = Some(filter);
+        if self.filter.pull_requests != filter {
+            self.filter.pull_requests = filter;
             self.relist();
         }
     }
 
-    /// The tab chosen last, or Branches where the project shown has branches
+    /// The kind chosen last, or branches where the project shown has those
     /// and no pull request, unless the person asked to see that it has none.
-    fn tab_to_show(&self) -> PullRequestFilter {
-        if let Some(chosen) = self.chosen_tab {
+    fn kind_to_list(&self) -> PullRequestFilter {
+        if let Some(chosen) = self.chosen_kind {
             return chosen;
         }
         let shown = || (self.rows.iter()).filter(|row| self.filter.has_project(row));
-        let only_branches = self.tab == PullRequestFilter::With
+        let only_branches = self.kind == PullRequestFilter::With
             && shown().next().is_some()
             && !shown().any(|row| row.pull_request)
             && !self.reads_pull_requests()
@@ -712,7 +711,7 @@ impl State {
         if only_branches {
             PullRequestFilter::Without
         } else {
-            self.tab
+            self.kind
         }
     }
 
@@ -737,31 +736,32 @@ impl State {
             .any(is)
     }
 
-    /// Where the work is that the list has none of: under the other tab, or
-    /// else in the other projects, and how much there is.
+    /// Where the work is that the list has none of, and how much there is:
+    /// what is left out for its kind or because no agent is on it, and else
+    /// what the other projects have.
     fn elsewhere(&self) -> Option<(Filter, usize)> {
         let here = &self.filter;
         let other = match here.pull_requests {
             PullRequestFilter::Without => PullRequestFilter::With,
-            PullRequestFilter::With | PullRequestFilter::Any => PullRequestFilter::Without,
+            PullRequestFilter::With => PullRequestFilter::Without,
+            PullRequestFilter::Any => PullRequestFilter::Any,
         };
-        let all_projects = || Filter {
-            project: None,
-            ..here.clone()
-        };
-        let mut places = vec![Filter {
-            pull_requests: other,
-            ..here.clone()
-        }];
-        if here.project.is_some() {
-            places.push(all_projects());
-            places.push(Filter {
-                pull_requests: other,
-                ..all_projects()
-            });
-        }
-        places
+        [here.project.clone(), None]
             .into_iter()
+            .flat_map(|project| {
+                [
+                    (here.worked_on, here.pull_requests),
+                    (here.worked_on, other),
+                    (false, here.pull_requests),
+                    (false, other),
+                ]
+                .map(|(worked_on, pull_requests)| Filter {
+                    project: project.clone(),
+                    pull_requests,
+                    worked_on,
+                    query: here.query.clone(),
+                })
+            })
             .map(|place| {
                 let found = place.finds(&self.rows);
                 (place, found)
@@ -1263,7 +1263,7 @@ impl State {
         self.now_ms = now_ms();
         self.touched = Some(Instant::now());
         if self.selection.is_empty() && !self.reads_on(Instant::now()) {
-            self.filter.pull_requests = self.tab_to_show();
+            self.filter.pull_requests = self.kind_to_list();
             self.arrange(None);
         }
         self.read_again(include_page)
@@ -1380,32 +1380,37 @@ impl State {
             Action::Project(project) => {
                 self.menu = None;
                 self.filter.project = project;
-                self.chosen_tab = None;
-                self.filter.pull_requests = self.tab_to_show();
+                self.chosen_kind = None;
+                self.filter.pull_requests = self.kind_to_list();
                 self.relist();
                 Vec::new()
             }
             Action::PullRequests(filter) => {
-                self.choose_tab(filter);
-                self.tab = one_tab(filter);
-                vec![Effect::SavePullRequestFilter(self.tab)]
+                self.choose_kind(filter);
+                self.kind = filter;
+                vec![Effect::SavePullRequestFilter(filter)]
+            }
+            Action::WorkedOn(only) => {
+                self.filter.worked_on = only;
+                self.relist();
+                Vec::new()
             }
             Action::ShowElsewhere => {
                 let Some((place, _)) = self.elsewhere() else {
                     return Vec::new();
                 };
-                // Looking further under the tab shown stays on it here, and
-                // the settings keep theirs, which may be the other.
-                let same_tab = place.pull_requests == self.filter.pull_requests;
+                // Looking further for the kind listed stays on it here, and
+                // the settings keep theirs, which may be another.
+                let same_kind = place.pull_requests == self.filter.pull_requests;
                 self.filter.project = place.project;
-                self.choose_tab(place.pull_requests);
+                self.filter.worked_on = place.worked_on;
+                self.choose_kind(place.pull_requests);
                 self.relist();
                 // The button that had the keyboard went with what it said.
                 let mut effects = self.resume();
-                let tab = one_tab(place.pull_requests);
-                if self.tab != tab && !same_tab {
-                    self.tab = tab;
-                    effects.push(Effect::SavePullRequestFilter(self.tab));
+                if self.kind != place.pull_requests && !same_kind {
+                    self.kind = place.pull_requests;
+                    effects.push(Effect::SavePullRequestFilter(self.kind));
                 }
                 effects
             }
@@ -1922,9 +1927,9 @@ impl State {
             self.selection
                 .retain(&self.rows.iter().map(|row| &row.card).collect());
         }
-        // Another tab would move every row there is to press.
+        // Another kind would move every row there is to press.
         if !held || self.lines.is_empty() {
-            self.filter.pull_requests = self.tab_to_show();
+            self.filter.pull_requests = self.kind_to_list();
         }
         self.arrange(standing);
         self.find_stewarded();
@@ -2515,18 +2520,6 @@ fn old_id() -> widget::Id {
 /// The key that opens the chat of the agent that stopped on the row the
 /// keyboard is on, as its button names it.
 const CHAT_KEY: &str = "C";
-
-/// The key that marks the row for stewarding, likewise.
-const STEWARD_KEY: &str = "S";
-
-/// The one of the list's two tabs that shows what `filter` keeps. The setting
-/// can still be to list everything, which the tabs replaced.
-fn one_tab(filter: PullRequestFilter) -> PullRequestFilter {
-    match filter {
-        PullRequestFilter::Without => PullRequestFilter::Without,
-        PullRequestFilter::With | PullRequestFilter::Any => PullRequestFilter::With,
-    }
-}
 
 /// The identity of the old rows' line among the list's widgets.
 const OLD_KEY: u64 = 0;

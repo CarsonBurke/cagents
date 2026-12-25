@@ -1,12 +1,11 @@
 //! Draws the Candidates list: what to look for, the work to go through, and
 //! what can be done with the work selected.
 //!
-//! A row is read as a short paragraph: what the work does, then in sentences
-//! what stands in its way or was done about it, then what it is about. One mark
-//! before it says how it stands, and only what needs the person has a colour.
-//! Rows are as tall as their words, and built only near what is on screen;
-//! everything that costs more than a lookup was worked out in [`super::rows`]
-//! when the work changed.
+//! A row is read in a glance: what the work does, then the latest thing that
+//! matters about it, with how much there is to read in columns that line up
+//! down the list. Rows are built only near what is on screen, and everything
+//! that costs more than a lookup was worked out in [`super::rows`] when the
+//! work changed.
 
 use std::{borrow::Cow, path::PathBuf};
 
@@ -17,92 +16,70 @@ use cosmic::{
 };
 
 use super::{
-    Action, CHAT_KEY, Cursor, FILTER_ID, Halt, LIST_ID, PROJECT_CONTROL_ID, STEWARD_KEY, State,
+    Action, CHAT_KEY, Cursor, FILTER_ID, Halt, LIST_ID, PROJECT_CONTROL_ID, State, author,
     candidates, files, old_id, row_id,
     rows::{self, Group, Line, Row},
 };
 use crate::{
-    candidates::{
-        Candidate,
-        steward::{Mode, Request, State as Stage},
-    },
+    agent::Provider,
+    candidates::{Candidate, steward::Mode},
     design::{self, space},
     interaction::{RichTip, context_menu_lazy, focused_unclaimed_key, is_space, tooltip},
     model::TerminalId,
     settings::PullRequestFilter,
-    sidebar::{
-        AttentionState, MARK_DONE_LABEL, WorktreePullRequestState, attention_mark,
-        sidebar_button_style,
-    },
+    sidebar::{AttentionState, MARK_DONE_LABEL, WorktreePullRequestState},
     steward_ui,
     ui_controls::{
         self, Calendar, CheckState as Checked, ChecksSummary, Close, FadeText, Holds, Icon,
-        MarkSweep, RowFill, hover_reveal, icon_button,
+        MarkSweep, hover_reveal, icon_button,
         listbox::{listbox, option_id, walked_option_of},
         mark_sweep, owned, placeholder, pointer_moves_focus, popover, popover_choice, row_mark,
+        trailing_keeping,
     },
     work::{CheckState, Item, PullRequest, Review, Size, WorkSession as _},
     work_ui::{self, Layout, Toned, sized_glyph},
 };
 
 /// The narrowest the filter field may be before the controls after it wrap
-/// beneath, and the widest it grows: a longer line only parts it from the tabs.
+/// beneath.
 const FILTER_MIN_WIDTH: f32 = 176.0;
-const FILTER_MAX_WIDTH: f32 = 280.0;
 const MENU_WIDTH: f32 = 280.0;
 
-/// A list this wide has how much there is to read at the end of each row. One
-/// beside another pane keeps that room for the words, over a line more of them.
-const WIDE: f32 = 720.0;
-const WIDE_LINES: usize = 2;
-/// How much of what stands in the way of the work is said before what it is
-/// about, which would have no room after more.
-const DRAWN_SENTENCES: usize = 2;
-const SLIM_LINES: usize = 3;
-
-/// The room around a row's words.
-const ROW_TOP: f32 = 10.0;
-const ROW_BOTTOM: f32 = 11.0;
-/// The line a row's title has, over those about it.
-const TITLE_LINE: f32 = 20.0;
-const ABOUT_LINE: f32 = 19.0;
+/// How tall a row is: what the work does, over a line about it.
+const ROW_HEIGHT: f32 = 48.0;
+const ROW_TOP: f32 = 5.0;
 /// From a row's top to the middle of its title, where its mark is.
-const TITLE_CENTER: f32 = ROW_TOP + TITLE_LINE / 2.0;
+const TITLE_CENTER: f32 = ROW_TOP + design::LINE_BODY / 2.0;
 /// The line that names a project over its rows.
-const HEADING_HEIGHT: f32 = 34.0;
+const HEADING_HEIGHT: f32 = 32.0;
 /// The line that folds the old rows away.
-const OLD_HEIGHT: f32 = 32.0;
+const OLD_HEIGHT: f32 = 26.0;
 /// Between one line and the next.
 const LINE_GAP: f32 = design::BORDER_WIDTH;
+/// A row's leading edge, which holds its mark and is where it is selected.
+/// The mark keeps to the list grid's icon column, and what follows starts on
+/// its label column, under the text of the filter field.
+const MARK_WIDTH: f32 = design::list::INSET + design::list::TEXT_INDENT;
+/// What a row says of its agent that stopped keeps this much room from what
+/// blocks the work beside it.
+const LEAST_HALT_WIDTH: f32 = 48.0;
+/// Room for the agent on a row's work, whether or not there is one.
+const AGENT_WIDTH: f32 = 22.0;
+/// The most a figure or a sign takes at the caption size.
+const FIGURE_WIDTH: f32 = 7.0;
 
-/// How tall a row with this many lines about its work is.
-const fn row_height(about: usize) -> f32 {
-    ROW_TOP + TITLE_LINE + space::XXS + about as f32 * ABOUT_LINE + ROW_BOTTOM
-}
-
-/// The most room `lines`, one after another, can take in a list of any width.
+/// How much room `lines` take, one after another.
 pub(super) fn height_of(lines: &[Line]) -> f32 {
     let tall: f32 = lines
         .iter()
         .map(|line| match line {
             Line::Project(_) => HEADING_HEIGHT,
-            Line::Row(_) => row_height(WIDE_LINES.max(SLIM_LINES)),
+            Line::Row(_) => ROW_HEIGHT,
             Line::Old => OLD_HEIGHT,
         })
         .sum();
     tall + lines.len().saturating_sub(1) as f32 * LINE_GAP
 }
-
-/// A row's leading edge, which holds its mark and is where it is selected.
-/// The mark keeps to the list grid's icon column, and what follows starts on
-/// its label column.
-const MARK_WIDTH: f32 = design::list::INSET + design::list::TEXT_INDENT;
-/// The most a figure or a sign takes at the caption size.
-const FIGURE_WIDTH: f32 = 7.0;
-/// The word after a row's count of files.
-const FILES_WORD_WIDTH: f32 = 32.0;
-/// When a row's work last changed, as briefly as the calendar has it.
-const TOUCHED_WIDTH: f32 = 48.0;
 
 pub(super) struct View<'a> {
     pub(super) state: &'a State,
@@ -139,27 +116,15 @@ impl<'a> View<'a> {
         (!self.modal_open).then_some(action)
     }
 
-    /// The kinds of work there are, what to look for among them and where, and
-    /// what of it could not be read.
+    /// What to look for and where, the kinds of work to narrow the list to,
+    /// and what of it could not be read.
     pub(super) fn header(&self) -> Element<'a, Action> {
         let state = self.state;
-        let mut toolbar = if state.ready() && !state.rows.is_empty() {
-            let mut toolbar = ui_controls::pane_toolbar(self.tabs());
-            toolbar = match self.project_picker() {
-                Some(picker) => toolbar.push(picker),
-                None => toolbar,
-            };
-            toolbar.push_flexible(
-                widget::container(
-                    widget::container(self.filter_field()).max_width(FILTER_MAX_WIDTH),
-                )
-                .align_right(Length::Fill),
-                FILTER_MIN_WIDTH,
-            )
-        } else {
-            ui_controls::field_toolbar(self.filter_field(), FILTER_MIN_WIDTH)
-        };
-        toolbar = toolbar
+        let mut toolbar = ui_controls::field_toolbar(self.filter_field(), FILTER_MIN_WIDTH);
+        if let Some(picker) = self.project_picker() {
+            toolbar = toolbar.push(picker);
+        }
+        let toolbar = toolbar
             .push(
                 work_ui::layout_switch(Layout::Candidates, true)
                     .map(|action| Action::Work(Box::new(action))),
@@ -168,6 +133,9 @@ impl<'a> View<'a> {
             .line_spacing(space::XS)
             .line_height(design::PRIMARY_CONTROL_SIZE);
         let mut header = vec![toolbar.into()];
+        if state.ready() && !state.rows.is_empty() {
+            header.push(self.kinds());
+        }
         header.extend(self.notice());
         header.extend(
             self.work
@@ -180,44 +148,11 @@ impl<'a> View<'a> {
             .into()
     }
 
-    /// Work with a pull request, and work that is only a branch yet.
-    fn tabs(&self) -> Element<'a, Action> {
-        let state = self.state;
-        let tab = |label: &'static str, description: &'static str, count: usize, tab| {
-            ui_controls::ViewTab {
-                label: label.into(),
-                description: description.into(),
-                count: Some((count.to_string().into(), ui_controls::CountTone::Neutral)),
-                selected: state.filter.pull_requests == tab,
-                id: None,
-                on_press: self.gated(Action::PullRequests(tab)),
-            }
-        };
-        ui_controls::view_tabs(
-            vec![
-                tab(
-                    PULL_REQUESTS,
-                    PULL_REQUESTS,
-                    state.counts.pull_requests,
-                    PullRequestFilter::With,
-                ),
-                tab(
-                    BRANCHES,
-                    "Branches without a pull request",
-                    state.counts.local,
-                    PullRequestFilter::Without,
-                ),
-            ],
-            false,
-        )
-    }
-
     fn filter_field(&self) -> Element<'a, Action> {
         let state = self.state;
-        let name = match state.filter.pull_requests {
-            PullRequestFilter::With => "Filter pull requests",
-            PullRequestFilter::Without => "Filter branches",
-            PullRequestFilter::Any => "Filter candidates",
+        let name = match state.counts.all {
+            0 => "Filter candidates".to_owned(),
+            count => format!("Filter {}", candidates(count)),
         };
         let mut field = ui_controls::field::search(name, state.filter.query.as_str())
             .id(widget::Id::new(FILTER_ID))
@@ -320,6 +255,102 @@ impl<'a> View<'a> {
         )
     }
 
+    /// Kinds of work to narrow the list to, each with how much there is.
+    fn kinds(&self) -> Element<'a, Action> {
+        let state = self.state;
+        let counts = state.counts;
+        let filter = &state.filter;
+        let words = |text: Cow<'static, str>, on: bool| {
+            design::body(text)
+                .class(if on {
+                    cosmic::theme::Text::Default
+                } else {
+                    cosmic::theme::Text::Custom(design::muted_text)
+                })
+                .wrapping(iced::widget::text::Wrapping::None)
+        };
+        let working = {
+            let on = filter.worked_on;
+            let mut label = vec![words("Working".into(), on).into()];
+            if counts.worked_on > 0 {
+                label.push(words(counts.worked_on.to_string().into(), on).into());
+            }
+            self.toggle(
+                widget::row::with_children(label).spacing(space::XS),
+                on,
+                match counts.worked_on {
+                    0 => "Only what an agent is on".to_owned(),
+                    count => format!("Only what an agent is on, {}", candidates(count)),
+                },
+                "Only what an agent is on",
+                // With nothing to show it only turns off again.
+                (on || counts.worked_on > 0).then_some(Action::WorkedOn(!on)),
+            )
+        };
+        let kind = |icon: Icon, tone: Toned, count: usize, choice, tip: &'static str| {
+            let on = filter.pull_requests == choice;
+            self.toggle(
+                widget::row::with_children(vec![
+                    sized_glyph(icon, tone, design::LEADING_ICON_SIZE),
+                    words(count.to_string().into(), on).into(),
+                ])
+                .spacing(space::XS)
+                .align_y(Alignment::Center),
+                on,
+                format!("{tip}, {}", candidates(count)),
+                tip,
+                Some(Action::PullRequests(if on {
+                    PullRequestFilter::Any
+                } else {
+                    choice
+                })),
+            )
+        };
+        widget::row::with_children(vec![
+            working,
+            widget::Space::new().width(Length::Fill).into(),
+            kind(
+                Icon::Branch,
+                design::muted_color,
+                counts.local,
+                PullRequestFilter::Without,
+                "Only here, no pull request yet",
+            ),
+            kind(
+                Icon::PullRequest,
+                design::success_color,
+                counts.pull_requests,
+                PullRequestFilter::With,
+                "Pull requests",
+            ),
+        ])
+        .spacing(space::XXS)
+        .align_y(Alignment::Center)
+        .into()
+    }
+
+    /// A choice that is on or off, pressed while it narrows the list.
+    fn toggle(
+        &self,
+        content: impl Into<Element<'a, Action>>,
+        on: bool,
+        name: String,
+        tip: &'static str,
+        action: Option<Action>,
+    ) -> Element<'a, Action> {
+        crate::interaction::pressed(
+            tooltip(
+                widget::button::custom(content)
+                    .name(name)
+                    .class(ui_controls::control_style(on, None))
+                    .padding([space::XS, space::S])
+                    .on_press_maybe(action.and_then(|action| self.gated(action))),
+                tip,
+            ),
+            on,
+        )
+    }
+
     /// Says when what is listed stopped following the daemon.
     fn notice(&self) -> Option<Element<'a, Action>> {
         let state = self.state;
@@ -352,19 +383,7 @@ impl<'a> View<'a> {
             return self.empty();
         }
         let view = *self;
-        ui_controls::responsive(move |size| view.list(size.width >= WIDE))
-            .only_by_size()
-            .into()
-    }
-
-    /// The rows, `wide` enough or not to end in how much there is to read.
-    fn list(self, wide: bool) -> Element<'a, Action> {
-        let state = self.state;
-        let view = self;
         let calendar = Calendar::at_unix_ms(state.now_ms.max(1));
-        // What a row says has a colour for each sentence, which one text can
-        // only take as they are now.
-        let theme = cosmic::theme::active();
         // The rows are the options of a list box, which the keyboard moves
         // focus through. Only those near view are built, so each says where
         // it is among them all, not counting the projects' names.
@@ -390,14 +409,12 @@ impl<'a> View<'a> {
                 };
                 match state.lines[index] {
                     Line::Project(group) => view.heading(&state.listing.groups[group]),
-                    Line::Row(row) => {
-                        view.row(&state.rows[row], wide, option, &calendar, &theme, &marks)
-                    }
+                    Line::Row(row) => view.row(&state.rows[row], option, &calendar, &marks),
                     Line::Old => view.old(option),
                 }
             })
             .spacing(LINE_GAP)
-            .estimate(row_height(1))
+            .estimate(ROW_HEIGHT)
             .keep_built(stop.map(|line| state.keys[line])),
             option_id(LIST_ID),
             "Candidates",
@@ -424,8 +441,8 @@ impl<'a> View<'a> {
         ))
     }
 
-    /// Why nothing is listed. Work under the other tab or in another project is
-    /// one press away.
+    /// Why nothing is listed. Work that only the choices in the header hide
+    /// is one press away.
     fn empty(&self) -> Element<'a, Action> {
         let state = self.state;
         let lists_pull_requests = state.filter.pull_requests != PullRequestFilter::Without;
@@ -468,10 +485,20 @@ impl<'a> View<'a> {
         if let Some((place, found)) = state.elsewhere() {
             let show = if place.project != state.filter.project {
                 "Look in all projects".to_owned()
-            } else if place.pull_requests == PullRequestFilter::With {
-                format!("Show {found} in {PULL_REQUESTS}")
             } else {
-                format!("Show {found} in {BRANCHES}")
+                let what = match (place.pull_requests, found) {
+                    (PullRequestFilter::With, 1) => "pull request",
+                    (PullRequestFilter::With, _) => "pull requests",
+                    (PullRequestFilter::Without, 1) => "branch",
+                    (PullRequestFilter::Without, _) => "branches",
+                    (PullRequestFilter::Any, 1) => "candidate",
+                    (PullRequestFilter::Any, _) => "candidates",
+                };
+                if place.worked_on == state.filter.worked_on {
+                    format!("Show {found} {what}")
+                } else {
+                    format!("Show {found} {what} without an agent")
+                }
             };
             nothing = nothing.action(
                 ui_controls::button::secondary(show)
@@ -484,11 +511,14 @@ impl<'a> View<'a> {
     /// What the list has none of, in words, or that it couldn't be read.
     fn nothing(&self, unread: bool) -> Cow<'static, str> {
         let state = self.state;
-        let nothing = match state.filter.pull_requests {
+        let nothing = match (state.filter.pull_requests, state.filter.worked_on) {
             _ if unread => "Couldn’t read the pull requests",
-            PullRequestFilter::With => "No open pull requests",
-            PullRequestFilter::Without => "No branches without a pull request",
-            PullRequestFilter::Any => "No candidates",
+            (PullRequestFilter::With, false) => "No open pull requests",
+            (PullRequestFilter::With, true) => "No agent is on a pull request",
+            (PullRequestFilter::Without, false) => "No branches without a pull request",
+            (PullRequestFilter::Without, true) => "No agent is on a branch without a pull request",
+            (PullRequestFilter::Any, false) => "No candidates",
+            (PullRequestFilter::Any, true) => "No agent is at work",
         };
         match &state.filter.project {
             Some(project) => format!("{nothing} in {}", state.facts.project_name(project)).into(),
@@ -507,7 +537,7 @@ impl<'a> View<'a> {
         )
     }
 
-    /// A project's name over its rows. The room before it selects them all.
+    /// A project's name over its rows, whose picture selects them all.
     fn heading(&self, group: &'a Group) -> Element<'a, Action> {
         let state = self.state;
         let name = state.facts.project_name(&group.project);
@@ -518,7 +548,7 @@ impl<'a> View<'a> {
             .filter(|row| state.selection.contains(&state.rows[**row].card))
             .count();
         let words = |text: String, class: TextClass| {
-            design::caption(text)
+            design::body(text)
                 .class(cosmic::theme::Text::Custom(class))
                 .wrapping(iced::widget::text::Wrapping::None)
         };
@@ -533,15 +563,16 @@ impl<'a> View<'a> {
         };
         widget::row::with_children(vec![
             row_mark(
-                widget::Space::new(),
+                ui_controls::passive_icon(self.picture(&group.project), design::LEADING_ICON_SIZE),
                 Checked::of(picked, total),
                 format!("Select all of {name}"),
             )
             .width(MARK_WIDTH)
             .on_press_maybe(self.gated(Action::CheckProject(group.project.clone())))
             .into(),
-            words(name.into_owned(), design::muted_text)
+            design::body(name)
                 .font(cosmic::font::semibold())
+                .wrapping(iced::widget::text::Wrapping::None)
                 .into(),
             widget::Space::new().width(space::S).into(),
             count,
@@ -558,7 +589,12 @@ impl<'a> View<'a> {
         let number = self.state.listing.old.len();
         let button = widget::button::custom(
             widget::row::with_children(vec![
-                widget::Space::new().width(MARK_WIDTH).into(),
+                widget::container(ui_controls::passive_icon(
+                    Icon::History.handle(),
+                    design::LEADING_ICON_SIZE,
+                ))
+                .center_x(MARK_WIDTH)
+                .into(),
                 design::body(format!("{number} older"))
                     .class(cosmic::theme::Text::Custom(design::muted_text))
                     .wrapping(iced::widget::text::Wrapping::None)
@@ -582,7 +618,7 @@ impl<'a> View<'a> {
             if unfolded { "Hide" } else { "Show" }
         ))
         .id(old_id())
-        .class(sidebar_button_style(self.state.cursor == Some(Cursor::Old)))
+        .class(row_style(self.state.cursor == Some(Cursor::Old), false))
         .padding(0)
         .width(Length::Fill)
         .height(OLD_HEIGHT)
@@ -590,16 +626,14 @@ impl<'a> View<'a> {
         place.option(button, false)
     }
 
-    /// A row: its mark, what the work does, what the person should know about
-    /// it, and at the end how much there is to read. Where the pointer or the
-    /// keyboard is, what can be done with the row takes that end.
+    /// A row: its mark, what the work does and when it last changed, the
+    /// latest thing that matters about it, how much there is to read, and
+    /// who is on it.
     fn row(
         &self,
         row: &'a Row,
-        wide: bool,
         place: Place,
         calendar: &Calendar,
-        theme: &Theme,
         sweep: &MarkSweep,
     ) -> Element<'a, Action> {
         let state = self.state;
@@ -607,99 +641,99 @@ impl<'a> View<'a> {
         let selected = state.selection.contains(&row.card);
         let current = matches!(&state.cursor, Some(Cursor::Card(card)) if *card == row.card);
         let halt = state.halt(row);
-        let said = self.said(&entry, halt.map(|(_, halt)| halt), calendar);
-        let unsaid = entry.unsaid(&said, halt.is_none());
-        let touched = entry.touched(calendar);
-        let name = self.name(&entry, &said, &unsaid, touched.as_ref());
+        let words = self.words(&entry, halt.map(|(_, halt)| halt), calendar);
 
-        let title = widget::container(
+        let mut title = vec![
             // What the person hasn't opened as it is now stands out.
             if state.unread.contains(&row.card) {
                 FadeText::heading(row.title.as_str()).font(cosmic::font::semibold())
             } else {
                 ui_controls::fade_text(row.title.as_str())
             }
-            .width(Length::Fill),
-        )
-        .class(design::transparent())
-        .center_y(TITLE_LINE);
-        let hover = hover_reveal::Region::new();
-        // While rows are selected, the bar at the foot has the actions, which
-        // are about those.
-        let actions = state
-            .selection
-            .is_empty()
-            .then(|| self.actions(&entry, halt))
-            .flatten();
-        // Beside another pane they would leave no room for the title of the
-        // row being read, which keeps them until the pointer or Tab is there.
-        let (shown, revealed) = if current && wide {
-            (actions, None)
-        } else {
-            (None, actions)
-        };
-        let mut title =
-            ui_controls::row_end(title, shown.or_else(|| wide.then(|| self.figures(row))))
-                .gap(space::M)
-                .height(TITLE_LINE);
-        if let Some(actions) = revealed {
-            title = title.actions(
-                actions,
-                &hover,
-                RowFill {
-                    ground: design::base,
-                    selected: false,
-                },
-            );
-        }
-        let mut first = vec![title.into()];
-        first.extend(touched.map(|touched| time(touched, unsaid, wide)));
-        let first = widget::row::with_children(first)
             .width(Length::Fill)
-            .spacing(space::S)
-            .align_y(Alignment::Center);
-        let mut lines = vec![first.into()];
-        lines.extend(self.about(&entry, &said, wide, theme).map(|about| {
-            match self.tip(&entry, halt.map(|(_, halt)| halt), &said) {
-                Some(tip) => tooltip(about, tip),
-                None => about,
-            }
+            .into(),
+        ];
+        let touched = entry.touched(calendar);
+        let name = self.name(&entry, halt.is_some(), words.as_ref(), touched.as_ref());
+        title.extend(touched.map(|touched| {
+            tooltip(
+                design::caption(touched.short)
+                    .class(cosmic::theme::Text::Custom(design::muted_text))
+                    .wrapping(iced::widget::text::Wrapping::None),
+                RichTip::new(touched.said).note(touched.full),
+            )
         }));
 
-        let button = widget::button::custom(
-            widget::row::with_children(vec![
-                row_mark(
-                    self.mark(&entry, halt.map(|(_, halt)| halt)),
-                    selected,
-                    format!("Select {}", row.title),
-                )
+        let mut about = Vec::with_capacity(6);
+        if row.old && state.several_projects && state.facts.avatars.contains_key(&row.card.project)
+        {
+            about.push(tooltip(
+                ui_controls::passive_icon(
+                    self.picture(&row.card.project),
+                    design::COMPACT_ICON_SIZE,
+                ),
+                state.facts.project_name(&row.card.project),
+            ));
+        }
+        about.push(match words {
+            Some(words) => words.line(),
+            None => widget::Space::new().width(Length::Fill).into(),
+        });
+        about.extend(self.size(row));
+        let steward = state.steward.as_deref();
+        let stewarded = steward.zip(state.stewarded(&row.card));
+        about.extend(stewarded.map(|(queue, stewarded)| {
+            let landing = state.landing(row, stewarded);
+            steward_ui::state_text(
+                steward_ui::words(queue, stewarded, landing),
+                stewarded,
+                landing,
+            )
+        }));
+        about.push(entry.status());
+
+        let hover = hover_reveal::Region::new();
+        let button = widget::button::custom(widget::row::with_children(vec![
+            row_mark(entry.glyph(), selected, format!("Select {}", row.title))
                 .region(&hover)
                 .line_center(TITLE_CENTER)
                 .width(MARK_WIDTH)
                 .on_press_maybe(self.gated(Action::Check(row.card.clone())))
                 .sweep(sweep, Action::CheckTo(row.card.clone()))
                 .into(),
-                widget::column::with_children(lines)
-                    .spacing(space::XXS)
-                    .padding(Padding::ZERO.top(ROW_TOP).bottom(ROW_BOTTOM))
-                    .width(Length::Fill)
+            widget::column::with_children(vec![
+                widget::row::with_children(title)
+                    .spacing(space::M)
+                    .align_y(Alignment::Center)
+                    .height(design::LINE_BODY)
+                    .into(),
+                widget::row::with_children(about)
+                    .spacing(space::S)
+                    .align_y(Alignment::Center)
+                    .height(design::LINE_CAPTION)
                     .into(),
             ])
-            .height(Length::Shrink),
-        )
+            .spacing(space::XXS)
+            .padding(Padding::ZERO.top(ROW_TOP))
+            .width(Length::Fill)
+            .into(),
+            widget::Space::new().width(space::S).into(),
+            // Its button is pressed by a Space on it, which selects the row
+            // anywhere else in it.
+            widget::container(crate::interaction::space_presses(self.agent(&entry, halt)))
+                .center_x(AGENT_WIDTH)
+                .center_y(Length::Fill)
+                .into(),
+        ]))
         .name(name)
         .id(row_id(&row.card))
-        .class(if selected {
-            picked_style(current)
-        } else {
-            sidebar_button_style(current)
-        })
-        .padding(Padding::ZERO.right(space::M))
+        .class(row_style(current, selected))
+        .padding(Padding::ZERO.right(space::S))
         .width(Length::Fill)
-        .height(Length::Shrink)
+        .height(ROW_HEIGHT)
         .on_press_maybe(self.gated(Action::Click(row.card.clone())));
         let mut button = owned(row.card.clone(), hover_reveal::region(button, &hover));
-        if let Some((queue, item)) = state.steward.as_deref().zip(entry.item) {
+        if let Some((queue, item)) = steward.zip(entry.item) {
             button = context_menu_lazy(button, move || {
                 let choices = state.steward_choices(queue, item, selected);
                 steward_ui::menu_choices(&choices, Action::Steward)
@@ -712,58 +746,6 @@ impl<'a> View<'a> {
             is_space(event).then(|| toggle.clone()).flatten()
         });
         place.option(button, selected)
-    }
-
-    /// What can be done with one row where it stands.
-    fn actions(
-        &self,
-        entry: &Entry<'a>,
-        halt: Option<(TerminalId, &'a Halt)>,
-    ) -> Option<Element<'a, Action>> {
-        let row = entry.row;
-        let button = |label: &'static str, tip: &'static str, key: &'static str, action| {
-            tooltip(
-                ui_controls::button::secondary(label)
-                    .name(format!("{label}: {}", row.title))
-                    .compact()
-                    .on_press_maybe(self.gated(action)),
-                RichTip::new(tip).shortcut(key),
-            )
-        };
-        let mut actions = Vec::with_capacity(2);
-        // The person can help an agent that can't go on in its chat.
-        let tip = if halt.is_some() {
-            "Go to the agent that stopped"
-        } else {
-            "Go to the agent that waits for you"
-        };
-        actions.extend(
-            (self.state.chat_to_help(row))
-                .map(|chat| button("Open chat", tip, CHAT_KEY, Action::OpenChat(chat))),
-        );
-        actions.extend(self.state.steward_toggle(row).map(|command| {
-            let (label, tip) = match &command {
-                steward_ui::Command::Ask(Request::Remove { .. }) => {
-                    ("Don’t steward", "Take it off the queue")
-                }
-                steward_ui::Command::Ask(Request::Mark { mode, .. }) => (
-                    if self.state.stewarded(&row.card).is_some() {
-                        "Steward again"
-                    } else {
-                        mode.label()
-                    },
-                    steward_ui::mode_detail(*mode),
-                ),
-                _ => (Mode::Soft.label(), steward_ui::mode_detail(Mode::Soft)),
-            };
-            button(label, tip, STEWARD_KEY, Action::Steward(command))
-        }));
-        // A Space on one presses it, and selects the row anywhere else in it.
-        (!actions.is_empty()).then(|| {
-            crate::interaction::space_presses(
-                widget::row::with_children(actions).spacing(space::XS),
-            )
-        })
     }
 
     /// Everything a row says, looked up.
@@ -794,58 +776,54 @@ impl<'a> View<'a> {
         }
     }
 
-    /// What the person should know about a row's work, each as a sentence, what
-    /// needs them most first: an agent there that waits for them or can't go
-    /// on, what stands in the way of landing it, commits left behind, what they
-    /// wrote and didn't send, and what came of stewarding it.
-    fn said(
+    /// The latest thing that matters about a row's work: an agent there that
+    /// waits for the person or can't go on, what stands in the way of landing
+    /// it, commits left behind, what they left unsent, and otherwise what it is about. Work that
+    /// shares its title with other work says which it is first.
+    fn words(
         &self,
         entry: &Entry<'a>,
         halt: Option<&'a Halt>,
         calendar: &Calendar,
-    ) -> Vec<Said<'a>> {
+    ) -> Option<Words<'a>> {
         let state = self.state;
-        let mut said: Vec<Said<'a>> = Vec::new();
-        let mut say = |text: Cow<'a, str>, class: TextClass| {
-            said.push(Said {
-                drawn: said.len() < DRAWN_SENTENCES,
-                text,
-                class,
-            });
-        };
-        let agent = entry.attention();
-        if let Some(waiting) = agent.filter(|agent| agent.waits_on_user()) {
-            say(waiting.look().label.into(), design::warning_text);
-        }
-        if let Some(halt) = halt {
-            say(
-                halt_words(halt, calendar).into(),
-                match halt {
-                    // It goes on without the person once there is usage again.
-                    Halt::OutOfUsage(_) => design::muted_text,
-                    Halt::Stopped(_) => design::warning_text,
-                },
-            );
-        }
-        for trouble in entry.trouble() {
-            say(trouble.into(), design::destructive_text);
-        }
-        if entry.unread_status().is_some() {
-            say(
-                "Its status couldn’t be read".into(),
-                design::destructive_text,
-            );
-        }
-        if entry.unpushed() {
-            say(
-                "Has commits that aren’t pushed".into(),
-                design::warning_text,
-            );
-        }
-        if let Some(unsent) = entry
-            .filed
-            .and_then(|candidate| state.unsent.get(&candidate.id))
+        let row = entry.row;
+        let mut lead = Vec::new();
+        if row.old && state.several_projects && !state.facts.avatars.contains_key(&row.card.project)
         {
+            lead.push(state.facts.project_name(&row.card.project).into_owned());
+        }
+        if row.namesake
+            && let Some(item) = entry.item
+        {
+            lead.push(work_ui::name(item).to_owned());
+        }
+        let waiting = entry
+            .agent()
+            .and_then(|session| AttentionState::of_activity(session.state))
+            .filter(|state| state.waits_on_user());
+        let unsent = entry
+            .filed
+            .and_then(|candidate| state.unsent.get(&candidate.id));
+        let trouble = entry.trouble().into_iter().next();
+        // The person can clear what blocks the work though its agent stopped.
+        let also = trouble
+            .clone()
+            .filter(|_| waiting.is_none() && halt.is_some());
+        let (text, class): (Cow<'a, str>, TextClass) = if let Some(waiting) = waiting {
+            (waiting.look().label.into(), design::warning_text)
+        } else if let Some(halt) = halt {
+            let class: TextClass = match halt {
+                // It goes on without the person once there is usage again.
+                Halt::OutOfUsage(_) => design::muted_text,
+                Halt::Stopped(_) => design::warning_text,
+            };
+            (halt_words(halt, also.is_none(), calendar).into(), class)
+        } else if let Some(trouble) = trouble {
+            (trouble.into(), design::destructive_text)
+        } else if entry.unpushed() {
+            (UNPUSHED.into(), design::warning_text)
+        } else if let Some(unsent) = unsent {
             let words = if unsent.is_sending() {
                 "Sending your feedback…"
             } else if unsent.has_drafts() {
@@ -853,228 +831,132 @@ impl<'a> View<'a> {
             } else {
                 "You have feedback you haven’t sent"
             };
-            say(words.into(), design::accent_text);
-        }
-        // The agent that waits there is the one that stewards it, or else
-        // keeps the one that does from going on.
-        let asks = agent.is_some_and(AttentionState::waits_on_user);
-        if let Some(stewarded) = state
-            .stewarded(&entry.row.card)
-            .filter(|stewarded| !(asks && stewarded.state == Stage::NeedsMe))
-        {
-            let landing = state.landing(entry.row, stewarded);
-            // Only what needs the person has a colour.
-            let class = match stewarded.state {
-                Stage::NeedsMe | Stage::Failed => steward_ui::text_class(stewarded, landing),
-                Stage::Queued | Stage::Running | Stage::Done => design::muted_text,
-            };
-            // What came of the person's own mark is told whatever else is.
-            said.push(Said {
-                text: steward_ui::sentence(stewarded, landing),
-                class,
-                drawn: true,
-            });
-        }
-        said
-    }
-
-    /// Which work a row is, where its title and place don't tell.
-    fn lead(&self, entry: &Entry<'a>) -> Option<String> {
-        let state = self.state;
-        let row = entry.row;
-        let project = (row.old && state.several_projects)
-            .then(|| state.facts.project_name(&row.card.project).into_owned());
-        let branch = entry
-            .item
-            .filter(|_| row.namesake)
-            .map(|item| work_ui::name(item).to_owned());
-        let lead: Vec<_> = project.into_iter().chain(branch).collect();
-        (!lead.is_empty()).then(|| lead.join(" · "))
-    }
-
-    /// The lines under a row's title: what there is to know, and then what the
-    /// work is about in the words of whoever wrote it.
-    fn about(
-        &self,
-        entry: &Entry<'a>,
-        said: &[Said<'a>],
-        wide: bool,
-        theme: &Theme,
-    ) -> Option<Element<'a, Action>> {
-        type Span<'a> = iced::widget::text::Span<'a, ()>;
-        let span = |text: Cow<'a, str>, class: TextClass| -> Span<'a> {
-            Span::new(text).color_maybe(class(theme).color)
-        };
-        let filed = (entry.row.filed).and_then(|filed| self.state.summaries.get(filed)?.as_deref());
-        let summary = rows::summary(entry.item, filed).filter(|summary| !summary.is_empty());
-        let lead = self.lead(entry);
-        let mut spans = Vec::with_capacity(said.len() + 2);
-        let follows = !said.is_empty() || summary.is_some();
-        spans.extend(lead.map(|lead| {
-            let lead = if follows { format!("{lead} · ") } else { lead };
-            span(lead.into(), design::muted_text)
-        }));
-        for said in said.iter().filter(|said| said.drawn) {
-            let stop = if said.text.ends_with(['.', '…', '!', '?']) {
-                " "
-            } else {
-                ". "
-            };
-            spans.push(span(format!("{}{stop}", said.text).into(), said.class));
-        }
-        spans.extend(summary.map(|summary| span(summary.into(), design::timeline_text)));
-        (!spans.is_empty()).then(|| {
-            widget::container(
-                iced::widget::rich_text(spans)
-                    .size(design::TEXT_BODY)
-                    .line_height(iced::widget::text::LineHeight::Absolute(ABOUT_LINE.into()))
-                    .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
-                    .ellipsize(iced::advanced::text::Ellipsize::End(
-                        iced::advanced::text::EllipsizeHeightLimit::Lines(if wide {
-                            WIDE_LINES
-                        } else {
-                            SLIM_LINES
-                        }),
-                    ))
-                    .width(Length::Fill),
+            (words.into(), design::accent_text)
+        } else {
+            let filed = row
+                .filed
+                .and_then(|filed| state.summaries.get(filed)?.as_deref());
+            (
+                rows::summary(entry.item, filed).unwrap_or_default().into(),
+                design::muted_text,
             )
-            .class(design::transparent())
-            .max_width(design::READABLE_MEASURE)
-            .into()
+        };
+        (!lead.is_empty() || !text.is_empty()).then(|| Words {
+            lead: lead.join(" · "),
+            text,
+            class,
+            also,
         })
     }
 
-    /// What is known of a row's work beyond what it says.
-    fn tip(
-        &self,
-        entry: &Entry<'a>,
-        halt: Option<&'a Halt>,
-        said: &[Said<'a>],
-    ) -> Option<RichTip<'static>> {
-        let state = self.state;
-        let mut notes = Vec::new();
-        if let Some(Halt::Stopped(fact)) = halt {
-            notes.extend(fact.detail.clone());
-        }
-        notes.extend(
-            said.iter()
-                .filter(|said| !said.drawn)
-                .map(|said| said.text.to_string()),
-        );
-        notes.extend(entry.unread_status().map(str::to_owned));
-        notes.extend(
-            (entry.item)
-                .filter(|_| entry.agent().is_some())
-                .map(|item| self.work.sessions_tip(item)),
-        );
-        let stewarded = state
-            .stewarded(&entry.row.card)
-            .map(|stewarded| steward_ui::tip(stewarded, state.landing(entry.row, stewarded)));
-        let mut notes = notes.into_iter();
-        let first = stewarded.or_else(|| notes.next().map(RichTip::new))?;
-        Some(notes.fold(first, RichTip::note))
-    }
-
-    /// The one mark that says how a row's work stands: what most needs a look,
-    /// or else what it is.
-    fn mark(&self, entry: &Entry<'a>, halt: Option<&'a Halt>) -> Element<'a, Action> {
-        let glyph =
-            |(icon, tone): (Icon, Toned)| sized_glyph(icon, tone, design::LEADING_ICON_SIZE);
-        let agent = entry.attention();
-        if let Some(waiting) = agent.filter(|agent| agent.waits_on_user()) {
-            return attention_mark(waiting, design::LEADING_ICON_SIZE);
-        }
-        if let Some(halt) = halt {
-            let state = match halt {
-                Halt::OutOfUsage(_) => AttentionState::Limited,
-                Halt::Stopped(fact) => AttentionState::of_left(fact),
-            };
-            return attention_mark(state, design::LEADING_ICON_SIZE);
-        }
-        if !entry.blocked().is_empty() || entry.unread_status().is_some() {
-            return glyph((Icon::Warning, design::destructive_color));
-        }
-        let checks = entry.checks_summary().map(|checks| checks.worst);
-        if checks == Some(CheckState::Failed) {
-            return glyph(ui_controls::check_state_look(CheckState::Failed));
-        }
-        if entry.unpushed() {
-            return glyph((Icon::Push, design::warning_color));
-        }
-        if agent.is_some() {
-            return ui_controls::activity_spinner(
-                f32::from(design::LEADING_ICON_SIZE),
-                design::activity_color,
-            );
-        }
-        match &entry.pull_request {
-            Some(known) => match checks {
-                Some(CheckState::Pending) => {
-                    glyph(ui_controls::check_state_look(CheckState::Pending))
-                }
-                Some(CheckState::Passed) if !known.pull_request.draft => {
-                    glyph(ui_controls::check_state_look(CheckState::Passed))
-                }
-                _ => ui_controls::pull_request_state_glyph(
-                    known.holds.shown(Some(known.state)),
-                    design::LEADING_ICON_SIZE,
-                ),
-            },
-            None => glyph((Icon::Branch, design::muted_color)),
-        }
-    }
-
-    /// How much there is to read. The figures are each in a column as wide as
-    /// the longest listed, and a zero is left blank.
-    fn figures(&self, row: &Row) -> Element<'a, Action> {
-        let column = |text: String, width: f32| -> Element<'a, Action> {
-            widget::container(
-                design::caption(text)
-                    .class(cosmic::theme::Text::Custom(design::muted_text))
-                    .wrapping(iced::widget::text::Wrapping::None),
-            )
-            .width(width)
-            .align_x(iced::alignment::Horizontal::Right)
-            .into()
-        };
+    /// Lines added and removed and files changed, each in a column as wide as
+    /// the longest number listed. A zero is left blank.
+    fn size(&self, row: &Row) -> Vec<Element<'a, Action>> {
         let figures = self.state.figures;
         let size = &row.size;
-        let lines = |sign: char, lines: u64, figures: u8| {
+        let lines = |sign: char, lines: u64, figures: u8, class| {
             (figures > 0).then(|| {
-                let text = match lines {
-                    0 => String::new(),
-                    lines => format!("{sign}{lines}"),
-                };
-                column(text, (f32::from(figures) + 1.0) * FIGURE_WIDTH)
+                widget::container(
+                    design::caption(match lines {
+                        0 => String::new(),
+                        lines => format!("{sign}{lines}"),
+                    })
+                    .class(cosmic::theme::Text::Custom(class))
+                    .wrapping(iced::widget::text::Wrapping::None),
+                )
+                .width((f32::from(figures) + 1.0) * FIGURE_WIDTH)
+                .align_x(iced::alignment::Horizontal::Right)
+                .into()
             })
         };
+        let added = lines('+', size.additions, figures.added, design::added_text);
+        let removed = lines('−', size.deletions, figures.removed, design::removed_text);
         let changed = (figures.files > 0).then(|| {
-            column(
-                match size.files {
-                    0 => String::new(),
-                    count => files(count),
-                },
-                f32::from(figures.files) * FIGURE_WIDTH + FILES_WORD_WIDTH,
-            )
+            let mut count = Vec::new();
+            if size.files > 0 {
+                count.push(ui_controls::passive_icon(
+                    Icon::Files.handle(),
+                    design::COMPACT_ICON_SIZE,
+                ));
+                count.push(
+                    design::caption(size.files.to_string())
+                        .class(cosmic::theme::Text::Custom(design::muted_text))
+                        .wrapping(iced::widget::text::Wrapping::None)
+                        .into(),
+                );
+            }
+            widget::row::with_children(count)
+                .spacing(space::XS)
+                .align_y(Alignment::Center)
+                .width(
+                    f32::from(design::COMPACT_ICON_SIZE)
+                        + space::XS
+                        + f32::from(figures.files) * FIGURE_WIDTH,
+                )
+                .into()
         });
-        let columns: Vec<_> = changed
-            .into_iter()
-            .chain(lines('+', size.additions, figures.added))
-            .chain(lines('−', size.deletions, figures.removed))
-            .collect();
-        widget::row::with_children(columns)
-            .spacing(space::S)
-            .align_y(Alignment::Center)
-            .into()
+        [added, removed, changed].into_iter().flatten().collect()
+    }
+
+    /// Who is on a row's work: turning while they are at it, asking for the
+    /// person when they wait, and faint when they are done. One that can't go
+    /// on opens its chat, where the person can help it.
+    fn agent(
+        &self,
+        entry: &Entry<'a>,
+        halt: Option<(TerminalId, &'a Halt)>,
+    ) -> Element<'a, Action> {
+        if let Some((chat, halt)) = halt {
+            let (state, more) = match halt {
+                Halt::OutOfUsage(_) => (AttentionState::Limited, None),
+                Halt::Stopped(fact) => (AttentionState::of_left(fact), fact.detail.as_deref()),
+            };
+            if let Some(icon) = state.glyph() {
+                let mut tip = RichTip::new("Open its chat").shortcut(CHAT_KEY);
+                if let Some(more) = more {
+                    tip = tip.note(more);
+                }
+                return icon_button(icon, tip)
+                    .compact()
+                    .tone(state.look().tone.color())
+                    .on_press_maybe(self.gated(Action::OpenChat(chat)))
+                    .into();
+            }
+        }
+        let Some((item, session)) = entry.item.zip(entry.agent()) else {
+            // Whoever filed it, while they are still around.
+            return entry
+                .filed
+                .and_then(|candidate| author(candidate, &self.state.sessions))
+                .and_then(|session| session.provider)
+                .map_or_else(|| widget::Space::new().into(), resting);
+        };
+        let mark = match AttentionState::of_activity(session.state) {
+            Some(AttentionState::Working) => match session.provider {
+                Some(provider) => iced::widget::Stack::with_children(vec![
+                    ui_controls::activity_spinner(20.0, design::activity_color),
+                    widget::container(provider_mark(provider, 11.0, 1.0))
+                        .center(20.0)
+                        .into(),
+                ])
+                .into(),
+                None => ui_controls::activity_spinner(20.0, design::activity_color),
+            },
+            Some(state) => crate::sidebar::attention_mark(state, design::LEADING_ICON_SIZE),
+            None => session
+                .provider
+                .map_or_else(|| widget::Space::new().into(), resting),
+        };
+        tooltip(mark, self.work.sessions_tip(item))
     }
 
     /// What a screen reader announces for a row: what pressing it opens, and
-    /// what the row says.
+    /// what the row draws.
     fn name(
         &self,
         entry: &Entry<'a>,
-        said: &[Said<'a>],
-        unsaid: &[String],
+        halted: bool,
+        words: Option<&Words<'a>>,
         touched: Option<&Touched>,
     ) -> String {
         let state = self.state;
@@ -1094,19 +976,30 @@ impl<'a> View<'a> {
             )),
             None => name.push("local".to_owned()),
         }
-        if let Some(item) = entry.item.filter(|_| row.namesake) {
-            name.push(work_ui::name(item).to_owned());
+        // What keeps the agent from going on is among the words.
+        if row.worked_on
+            && !halted
+            && let Some(state @ (AttentionState::Working | AttentionState::Background)) = entry
+                .agent()
+                .and_then(|session| AttentionState::of_activity(session.state))
+        {
+            name.push(format!("an agent is {}", state.in_sentence()));
         }
-        name.extend(said.iter().map(|said| said.text.to_string()));
-        name.extend(unsaid.iter().cloned());
-        let filed = row
-            .filed
-            .and_then(|filed| state.summaries.get(filed)?.as_deref());
-        name.extend(
-            rows::summary(entry.item, filed)
-                .filter(|summary| !summary.is_empty())
-                .map(|summary| summary.trim_end_matches('.').to_owned()),
-        );
+        if let Some(words) = words {
+            name.extend((!words.lead.is_empty()).then(|| words.lead.clone()));
+            name.extend((!words.text.is_empty()).then(|| words.text.to_string()));
+            name.extend(words.also.clone());
+        }
+        // What its status mark says, but for what the line about it does.
+        name.extend(entry.said().into_iter().filter(|said| {
+            words.is_none_or(|words| words.text != *said && words.also.as_ref() != Some(said))
+        }));
+        if let Some((queue, stewarded)) = state.steward.as_deref().zip(state.stewarded(&row.card)) {
+            name.push(format!(
+                "{} in the steward queue",
+                steward_ui::words(queue, stewarded, state.landing(row, stewarded))
+            ));
+        }
         name.extend(size_words(&row.size));
         name.extend(touched.map(|touched| touched.said.clone()));
         name.join(", ")
@@ -1157,48 +1050,19 @@ impl<'a> View<'a> {
                 .spacing(space::XS)
                 .align_y(Alignment::Center),
         );
-        // Each says how many it is about where that isn't all of them.
-        let some = |count: usize,
-                    all: &'static str,
-                    some: &dyn Fn(usize) -> String|
-         -> Cow<'static, str> {
-            if count == listed {
-                all.into()
-            } else {
-                some(count).into()
-            }
-        };
-        let act = |words: Cow<'static, str>, action| {
-            ui_controls::button::secondary(words).on_press_maybe(self.gated(action))
-        };
         let unread = state.selected_unread().count();
         if unread > 0 {
-            toolbar = toolbar.push(act(
-                some(unread, "Mark as read", &|count| {
-                    format!("Mark {count} as read")
-                }),
-                Action::ReadSelected,
-            ));
-        }
-        let stopped = state.selected_stopped().len();
-        if stopped > 0 {
-            toolbar = toolbar.push(act(
-                some(stopped, MARK_DONE_LABEL, &|count| {
-                    format!("Mark {count} as done")
-                }),
-                Action::SettleSelected,
-            ));
-        }
-        let stewardable = state.stewardable().count();
-        if state.steward.is_some() && stewardable > 0 {
-            for mode in [Mode::Soft, Mode::Merge] {
-                toolbar = toolbar.push(act(
-                    some(stewardable, mode.label(), &|count| {
-                        format!("{} {count}", mode.label())
-                    }),
-                    Action::StewardSelected(mode),
-                ));
-            }
+            toolbar = toolbar.push(
+                icon_button(
+                    Icon::Check,
+                    if unread == listed {
+                        "Mark as read".to_owned()
+                    } else {
+                        format!("Mark the {unread} unread as read")
+                    },
+                )
+                .on_press_maybe(self.gated(Action::ReadSelected)),
+            );
         }
         let dismissable = state.targets(rows::is_open).len();
         if state.dismissing {
@@ -1213,12 +1077,48 @@ impl<'a> View<'a> {
                 .align_y(Alignment::Center),
             );
         } else if dismissable > 0 {
-            toolbar = toolbar.push(act(
-                some(dismissable, "Dismiss…", &|count| {
-                    format!("Dismiss {count}…")
-                }),
-                Action::DismissSelected,
-            ));
+            toolbar = toolbar.push(
+                icon_button(
+                    Icon::Delete,
+                    if dismissable == listed {
+                        "Dismiss…".to_owned()
+                    } else {
+                        format!("Dismiss the {dismissable} filed for review…")
+                    },
+                )
+                .on_press_maybe(self.gated(Action::DismissSelected)),
+            );
+        }
+        let stopped = state.selected_stopped().len();
+        if stopped > 0 {
+            toolbar = toolbar.push(
+                icon_button(
+                    Icon::CompletedIssue,
+                    if stopped == listed {
+                        MARK_DONE_LABEL.to_owned()
+                    } else {
+                        format!("Mark the {stopped} that stopped as done")
+                    },
+                )
+                .on_press_maybe(self.gated(Action::SettleSelected)),
+            );
+        }
+        let stewardable = state.stewardable().count();
+        if state.steward.is_some() && stewardable > 0 {
+            for mode in [Mode::Soft, Mode::Merge] {
+                let label = mode.label();
+                toolbar = toolbar.push(
+                    icon_button(
+                        steward_ui::mode_icon(mode),
+                        if stewardable == listed {
+                            label.to_owned()
+                        } else {
+                            format!("{label} ({stewardable} of the {listed})")
+                        },
+                    )
+                    .on_press_maybe(self.gated(Action::StewardSelected(mode))),
+                );
+            }
         }
         let toolbar = toolbar
             .push(
@@ -1264,9 +1164,14 @@ impl<'a> Entry<'a> {
             .find(|session| session.is_agent())
     }
 
-    /// What that agent is doing, unless it is done.
-    fn attention(&self) -> Option<AttentionState> {
-        AttentionState::of_activity(self.agent()?.state)
+    fn glyph(&self) -> Element<'a, Action> {
+        match &self.pull_request {
+            Some(known) => ui_controls::pull_request_state_glyph(
+                known.holds.shown(Some(known.state)),
+                design::LEADING_ICON_SIZE,
+            ),
+            None => sized_glyph(Icon::Branch, design::muted_color, design::LEADING_ICON_SIZE),
+        }
     }
 
     /// Whether its worktree has commits its open pull request lacks, so that
@@ -1319,12 +1224,10 @@ impl<'a> Entry<'a> {
         if let Some(review @ Review::ChangesRequested) = self.review() {
             blocked.push(ui_controls::review_label(review).to_owned());
         }
+        if let Some(error) = self.item.and_then(|item| item.error.as_ref()) {
+            blocked.push(format!("Its status could not be read: {error}"));
+        }
         blocked
-    }
-
-    /// Why its worktree's status is not known.
-    fn unread_status(&self) -> Option<&'a str> {
-        self.item?.error.as_deref()
     }
 
     /// What keeps it from landing, the worst first.
@@ -1357,28 +1260,60 @@ impl<'a> Entry<'a> {
             .is_some_and(|known| known.confirmed && known.pull_request.awaits_merge_answer())
     }
 
-    /// What is known of how the work stands and `said` leaves out: that an
-    /// agent is at it, unless what is said is why it doesn't go on, checks still
-    /// running or done, whether it merges, and changes nobody committed.
-    fn unsaid(&self, said: &[Said<'_>], goes_on: bool) -> Vec<String> {
-        let mut unsaid = Vec::new();
-        let works = goes_on
-            && matches!(
-                self.attention(),
-                Some(AttentionState::Working | AttentionState::Background)
-            );
-        unsaid.extend(works.then(|| "Being worked on".to_owned()));
-        unsaid.extend(self.checks_summary().map(|checks| checks.name()));
-        unsaid.extend(
-            self.awaits_merge_answer()
-                .then(|| "Checking for merge conflicts".to_owned()),
-        );
-        unsaid.extend(
+    /// All its status mark stands for: what keeps the work from landing, or
+    /// may yet, how its checks went, and changes not pushed or committed.
+    fn said(&self) -> Vec<String> {
+        let mut said = self.blocked();
+        said.extend(self.unpushed().then(|| UNPUSHED.to_owned()));
+        let awaited = self
+            .awaits_merge_answer()
+            .then(|| "Checking for merge conflicts".to_owned());
+        // In the order the mark goes by.
+        match self.checks_summary() {
+            Some(checks) if unsettled(checks.worst) => {
+                said.push(checks.name());
+                said.extend(awaited);
+            }
+            checks => {
+                said.extend(awaited);
+                said.extend(checks.map(|checks| checks.name()));
+            }
+        }
+        said.extend(
             self.uncommitted()
                 .map(|paths| ui_controls::uncommitted_label(u64::from(paths), "")),
         );
-        unsaid.retain(|fact| said.iter().all(|said| said.text != *fact));
-        unsaid
+        said
+    }
+
+    /// The one mark that most needs a look, saying all there is on hover:
+    /// what keeps the work from landing, checks still running, commits not
+    /// pushed, changes nobody committed, that GitHub is still checking for conflicts, or that its
+    /// checks passed.
+    fn status(&self) -> Element<'a, Action> {
+        let look = if !self.blocked().is_empty() {
+            Some((Icon::Warning, design::destructive_color as Toned))
+        } else {
+            match self.checks_summary().map(|checks| checks.worst) {
+                Some(worst) if unsettled(worst) => Some(ui_controls::check_state_look(worst)),
+                _ if self.unpushed() => Some((Icon::Push, design::warning_color as Toned)),
+                _ if self.uncommitted().is_some() => {
+                    Some((Icon::Changes, design::muted_icon_color as Toned))
+                }
+                _ if self.awaits_merge_answer() => {
+                    Some(ui_controls::check_state_look(CheckState::Pending))
+                }
+                worst => worst.map(ui_controls::check_state_look),
+            }
+        };
+        let slot = widget::container(match look {
+            Some((icon, tone)) => tooltip(
+                sized_glyph(icon, tone, design::COMPACT_ICON_SIZE),
+                self.said().join("\n"),
+            ),
+            None => widget::Space::new().into(),
+        });
+        slot.center_x(f32::from(design::LEADING_ICON_SIZE)).into()
     }
 
     /// When it last changed, and what that was.
@@ -1401,6 +1336,14 @@ impl<'a> Entry<'a> {
     }
 }
 
+/// What a row says of commits its pull request lacks.
+const UNPUSHED: &str = "Has commits that aren’t pushed";
+
+/// Whether checks that come to `worst` fail or still run.
+const fn unsettled(worst: CheckState) -> bool {
+    matches!(worst, CheckState::Failed | CheckState::Pending)
+}
+
 /// Where a line is among those the keyboard stops on, and whether it is the
 /// one Tab reaches.
 #[derive(Clone, Copy)]
@@ -1420,8 +1363,9 @@ impl Place {
     }
 }
 
-/// What a row says of an agent that can't go on, and when that was.
-fn halt_words(halt: &Halt, calendar: &Calendar) -> String {
+/// What a row says of an agent that can't go on, when that was, and, with
+/// room for `advice`, what the person can do about it.
+fn halt_words(halt: &Halt, advice: bool, calendar: &Calendar) -> String {
     match halt {
         Halt::OutOfUsage(words) => words.clone(),
         Halt::Stopped(fact) => {
@@ -1437,7 +1381,11 @@ fn halt_words(halt: &Halt, calendar: &Calendar) -> String {
                 .and_then(ui_controls::recorded_ms)
                 .map(|at| format!(" {}", calendar.recent(at).in_sentence()))
                 .unwrap_or_default();
-            format!("{words}{when}")
+            if advice {
+                format!("{words}{when}. Open its chat to carry on")
+            } else {
+                format!("{words}{when}")
+            }
         }
     }
 }
@@ -1466,53 +1414,101 @@ struct Touched {
     full: String,
 }
 
-/// One sentence a row says about its work, without its full stop, in the tone
-/// of what it tells.
-struct Said<'a> {
+/// What a row's second line says: which work it is, where its title doesn't
+/// tell, then the latest thing that matters about it, in that thing's tone.
+struct Words<'a> {
+    lead: String,
     text: Cow<'a, str>,
     class: TextClass,
-    /// Whether the row has room for it, or else tells it on hover.
-    drawn: bool,
-}
-
-/// When a row's work last changed, over which is what else is known of it.
-fn time<'a>(touched: Touched, unsaid: Vec<String>, wide: bool) -> Element<'a, Action> {
-    let time = design::caption(touched.short)
-        .class(cosmic::theme::Text::Custom(design::muted_text))
-        .wrapping(iced::widget::text::Wrapping::None);
-    let tip = RichTip::new(touched.said).note(touched.full);
-    let time = tooltip(time, unsaid.into_iter().fold(tip, RichTip::note));
-    if wide {
-        widget::container(time)
-            .width(TOUCHED_WIDTH)
-            .align_x(iced::alignment::Horizontal::Right)
-            .into()
-    } else {
-        time
-    }
+    /// What keeps the work from landing, beside an agent that can't go on.
+    also: Option<String>,
 }
 
 /// How a run of text is drawn, read from the drawing theme.
 type TextClass = fn(&Theme) -> iced::widget::text::Style;
 
-/// The look of a row picked for the bar's actions: the accent, stronger where
-/// the keyboard is and under the pointer.
-fn picked_style(current: bool) -> cosmic::theme::Button {
-    fn appearance<const CURRENT: bool>(
+impl<'a> Words<'a> {
+    /// The line, which fades where it runs out of room. What the person can
+    /// clear stays in view beside an agent that stopped.
+    fn line(self) -> Element<'a, Action> {
+        let sized = |line: FadeText<'a>| {
+            line.size(design::TEXT_DESCRIPTION).line_height(
+                iced::widget::text::LineHeight::Absolute(design::LINE_CAPTION.into()),
+            )
+        };
+        let class = cosmic::theme::Text::Custom(self.class);
+        let line = match (self.lead.as_str(), self.text) {
+            ("", text) => FadeText::caption(text).class(class),
+            (lead, text) if text.is_empty() => FadeText::caption(lead.to_owned()),
+            (lead, text) => {
+                let mut line = format!("{lead} · ");
+                let start = line.len();
+                line.push_str(&text);
+                let said = start..line.len();
+                FadeText::caption(line).tint(said, class)
+            }
+        };
+        let Some(also) = self.also else {
+            return sized(line).width(Length::Fill).into();
+        };
+        let dot = "· ";
+        let also = format!("{dot}{also}");
+        let said = dot.len()..also.len();
+        let also = FadeText::caption(also)
+            .tint(said, cosmic::theme::Text::Custom(design::destructive_text));
+        widget::container(trailing_keeping(
+            sized(line),
+            sized(also),
+            space::XS,
+            LEAST_HALT_WIDTH,
+        ))
+        .width(Length::Fill)
+        .into()
+    }
+}
+
+/// An agent that isn't at work, or whoever filed this: there, and quiet.
+fn resting<'a>(provider: Provider) -> Element<'a, Action> {
+    provider_mark(provider, 13.0, 0.55)
+}
+
+fn provider_mark<'a>(provider: Provider, size: f32, opacity: f32) -> Element<'a, Action> {
+    widget::container(
+        widget::icon(ui_controls::provider_icon(provider))
+            .width(Length::Fixed(size))
+            .height(Length::Fixed(size))
+            .opacity(opacity),
+    )
+    .class(cosmic::theme::Container::custom(|theme| {
+        iced::widget::container::Style {
+            icon_color: Some(theme.current_container().on.into()),
+            ..Default::default()
+        }
+    }))
+    .into()
+}
+
+/// A line's look: nothing at rest, a little of the surface's ink under the
+/// pointer, more where the keyboard is, and the accent once it is selected.
+fn row_style(current: bool, selected: bool) -> cosmic::theme::Button {
+    fn appearance<const CURRENT: bool, const SELECTED: bool>(
         theme: &Theme,
         focused: bool,
         hovered: bool,
     ) -> widget::button::Style {
-        let mut accent = design::accent_color(theme);
-        accent.a *= match (CURRENT, hovered) {
-            (true, _) => 0.24,
-            (false, true) => 0.15,
-            (false, false) => 0.10,
+        let fill = match (SELECTED, CURRENT) {
+            (true, current) => {
+                let mut accent = design::accent_color(theme);
+                accent.a *= if current { 0.24 } else { 0.10 };
+                Some(accent)
+            }
+            (false, true) => Some(design::ink_tint(theme, 0.08)),
+            (false, false) => hovered.then(|| design::ink_tint(theme, 0.05)),
         };
         ui_controls::focus_ring(
             widget::button::Style {
-                background: Some(iced::Background::Color(accent)),
-                border_radius: theme.cosmic().corner_radii.radius_s.into(),
+                background: fill.map(iced::Background::Color),
+                border_radius: design::RADIUS_S.into(),
                 text_color: Some(theme.current_container().on.into()),
                 ..design::button_style()
             },
@@ -1520,30 +1516,60 @@ fn picked_style(current: bool) -> cosmic::theme::Button {
             theme,
         )
     }
-    fn class<const CURRENT: bool>() -> cosmic::theme::Button {
+    fn class<const CURRENT: bool, const SELECTED: bool>() -> cosmic::theme::Button {
         cosmic::theme::Button::Custom {
-            active: Box::new(|focused, theme| appearance::<CURRENT>(theme, focused, false)),
-            disabled: Box::new(|theme| appearance::<CURRENT>(theme, false, false)),
-            hovered: Box::new(|focused, theme| appearance::<CURRENT>(theme, focused, true)),
-            pressed: Box::new(|focused, theme| appearance::<CURRENT>(theme, focused, true)),
+            active: Box::new(|focused, theme| {
+                appearance::<CURRENT, SELECTED>(theme, focused, false)
+            }),
+            disabled: Box::new(|theme| appearance::<CURRENT, SELECTED>(theme, false, false)),
+            hovered: Box::new(|focused, theme| {
+                appearance::<CURRENT, SELECTED>(theme, focused, true)
+            }),
+            pressed: Box::new(|focused, theme| {
+                appearance::<CURRENT, SELECTED>(theme, focused, true)
+            }),
         }
     }
-    if current {
-        class::<true>()
-    } else {
-        class::<false>()
+    match (current, selected) {
+        (false, false) => class::<false, false>(),
+        (false, true) => class::<false, true>(),
+        (true, false) => class::<true, false>(),
+        (true, true) => class::<true, true>(),
     }
 }
-
-/// The tabs, as the header and the way to them from an empty list name them.
-const PULL_REQUESTS: &str = "Pull requests";
-const BRANCHES: &str = "Branches";
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// The daemon's own words, and when it was.
+    /// What blocks the work is whole where the stop beside it is cut.
+    #[test]
+    fn what_blocks_the_work_keeps_its_room_beside_a_stop() {
+        use iced::advanced::{layout, widget::Tree};
+        let renderer = ui_controls::accessibility_probe::headless_renderer();
+        let blocks_at = |width: f32| {
+            let mut line = Words {
+                lead: "fix/labels".into(),
+                text: "Out of usage until tomorrow 17:00".into(),
+                class: design::muted_text,
+                also: Some("Has merge conflicts".into()),
+            }
+            .line();
+            let mut tree = Tree::new(line.as_widget());
+            let node = line.as_widget_mut().layout(
+                &mut tree,
+                &renderer,
+                &layout::Limits::new(iced::Size::ZERO, iced::Size::new(width, 20.0)),
+            );
+            node.children()[0].children()[1].bounds()
+        };
+        let (wide, narrow) = (blocks_at(900.0), blocks_at(220.0));
+        assert!(wide.width > 0.0);
+        assert_eq!(narrow.width, wide.width);
+        assert!(narrow.x + narrow.width <= 220.0, "{narrow:?}");
+    }
+
+    /// The daemon's own words, when it was, and what to do about it.
     #[test]
     fn a_stopped_agent_is_said_with_when_it_stopped() {
         const NOW: u64 = 1_800_000_000_000;
@@ -1559,15 +1585,22 @@ mod tests {
                     restarted_at_ms: None,
                     pull_request: None,
                 }),
+                true,
                 &calendar,
             )
         };
         assert_eq!(
             stopped("cut off", Some(NOW - 5 * 60_000)),
-            "Cut off 5 min ago"
+            "Cut off 5 min ago. Open its chat to carry on"
         );
-        assert_eq!(stopped("crashed", None), "Crashed");
+        assert_eq!(
+            stopped("crashed", None),
+            "Crashed. Open its chat to carry on"
+        );
         let limited = Halt::OutOfUsage("Out of usage until 17:00".into());
-        assert_eq!(halt_words(&limited, &calendar), "Out of usage until 17:00");
+        assert_eq!(
+            halt_words(&limited, true, &calendar),
+            "Out of usage until 17:00"
+        );
     }
 }
