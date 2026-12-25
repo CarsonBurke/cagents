@@ -1083,6 +1083,7 @@ fn feedback_whose_new_agent_ends_while_it_waits_for_a_slot_failed_to_start() {
     let given = Uuid::new_v4();
     let agent = {
         let mut registry = registry.lock().unwrap();
+        registry.use_concurrency(Setting::fixed(2));
         let now = agent_execution::now();
         let mut accepted = registry
             .submit_agent(&Origin::User, &submission(key(given)), now)
