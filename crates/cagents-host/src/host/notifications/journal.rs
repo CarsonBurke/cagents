@@ -1087,6 +1087,24 @@ impl Journal {
         tx.commit().map_err(|error| format_error(&error))
     }
 
+    /// Replaces what `notice` says with its event as it is now, and durably
+    /// withdraws the toast that said otherwise. It stays as read as it was.
+    pub fn restate(&mut self, notice: &Notice) -> Result<(), String> {
+        let event = serde_json::to_string(&notice.event).map_err(|error| error.to_string())?;
+        let id = notice.id.to_string();
+        let tx = self.0.transaction().map_err(|error| error.to_string())?;
+        tx.execute(
+            "UPDATE attention_notices SET event = ?1 WHERE id = ?2",
+            params![event, id],
+        )
+        .map_err(|error| error.to_string())?;
+        if notice.delivered {
+            remember_notice_withdrawal(&tx, &notice.event.target.storage_key(), &id)
+                .map_err(|error| error.to_string())?;
+        }
+        tx.commit().map_err(|error| error.to_string())
+    }
+
     pub fn acknowledge(&mut self, id: Uuid) -> Result<Option<String>, String> {
         let tx = self.0.transaction().map_err(|error| error.to_string())?;
         let key = acknowledge_notice(&tx, id).map_err(|error| error.to_string())?;

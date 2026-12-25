@@ -36,7 +36,7 @@ mod automation_audit;
 mod automation_changes;
 pub(super) mod automation_merges;
 pub(super) use archived_history::ArchivedHistory;
-pub(super) use automation_attention::AutomationAttentionReceipt;
+pub(super) use automation_attention::{AutomationAttentionReceipt, ITS_AUTOMATION_IS_PAUSED};
 pub(crate) use automation_changes::AutomationsChanged;
 pub(super) mod automation_notifications;
 mod automation_proposals;

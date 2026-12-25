@@ -4679,6 +4679,8 @@ fn the_notice_of_a_run_that_paused_its_automation_says_so() {
         .unwrap()
         .unwrap();
     assert_eq!(run_notice(&registry), told);
+    let over = registry.automation_pause_is_over(accepted.run.id);
+    assert!(!over.unwrap());
     let interrupted = LifecycleCause::RunInterrupted.why_paused(None);
     assert_eq!(why_paused(&registry, automation.id).as_deref(), interrupted);
 
@@ -4734,6 +4736,41 @@ fn a_refused_start_with_a_run_already_accepted_tells_of_the_pause_once() {
             .is_empty()
     );
     assert_eq!(why_paused(&registry, automation.id).as_deref(), Some(why));
+}
+
+/// The run still failed, but what its notice says of the automation is over once
+/// the person has dealt with that.
+#[test]
+fn the_notice_of_a_run_stops_telling_of_a_pause_that_is_over() {
+    for enables in [true, false] {
+        let (mut registry, _directory, definition) = fixture();
+        let created = registry
+            .create_automation(definition.clone(), 100, test_identity())
+            .unwrap();
+        let automation = enable_fixture(&mut registry, &created);
+        let claim = run_by_hand(&mut registry, automation.id, 200);
+        let run = claim.accepted.unwrap().run.id;
+        registry
+            .fail_automation_start(
+                claim.firing.id,
+                "private folder diagnostic".into(),
+                300,
+                Some(StartProblem::Folder),
+            )
+            .unwrap();
+        assert!(run_notice(&registry).starts_with("Its automation is paused."));
+        assert!(!registry.automation_pause_is_over(run).unwrap());
+        let paused = registry.automation(automation.id).unwrap();
+        if enables {
+            enable_fixture(&mut registry, &paused);
+        } else {
+            registry
+                .edit_automation(paused.id, paused.revision, definition, 400, test_identity())
+                .unwrap();
+        }
+        assert!(registry.automation_pause_is_over(run).unwrap());
+        assert_eq!(run_notice(&registry), "", "the run's notice is still there");
+    }
 }
 
 #[test]
