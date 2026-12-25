@@ -3163,6 +3163,24 @@ fn ctrl_enter_in_a_review_summary_asks_to_submit_it() {
     );
 }
 
+/// The line of a new comment isn't shown over edits that aren't saved, which
+/// the review says instead. What is to be written waits with it.
+#[test]
+fn a_line_is_not_shown_over_edits_that_are_not_saved() {
+    let card = crate::model::CardId::new();
+    let mut runtime = crate::repository_widget::RepositoryRuntime::dirty_fixture(card);
+    assert!(runtime.blocks_navigation() && !runtime.is_saving());
+    let mut state = ready();
+    let begin = super::super::Action::Discussion(Action::Begin(anchor()));
+    let (_, applied) = state.apply_action(card, begin, &mut runtime);
+    assert!(applied.repository_tasks.is_empty(), "the file stays put");
+    assert_eq!(
+        state.notice.as_deref(),
+        Some(crate::pull_request_review::UNSAVED_EDITS)
+    );
+    assert!(state.discussion.composer.is_some());
+}
+
 /// Choosing a line is followed by typing, and by Ctrl+Enter, which does what
 /// the comment's first button does.
 #[test]
