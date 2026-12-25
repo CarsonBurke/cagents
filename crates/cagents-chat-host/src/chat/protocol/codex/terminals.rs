@@ -28,16 +28,25 @@ pub(super) struct Terminals {
     published: Tasks,
     /// What [`Event::BackgroundCommands`] last said.
     published_commands: Vec<String>,
-    /// The rows of commands stopped from here, which Codex reports as failed.
-    stopped: BTreeSet<String>,
+    /// The commands stopped from here, by Codex's own IDs for their items. It
+    /// reports them as failed.
+    stopped: HashSet<String>,
+    /// Where those are kept for when the conversation is opened again.
+    pub(super) saved_root: Option<PathBuf>,
     /// This server lists its terminals but cannot end one.
     no_end: bool,
 }
 
 impl Terminals {
-    pub(super) fn new(joined_server: bool) -> Self {
+    pub(super) fn new(
+        joined_server: bool,
+        saved_root: Option<PathBuf>,
+        thread: Option<&str>,
+    ) -> Self {
         Self {
             joined_server,
+            stopped: stopped_commands::load(saved_root.as_deref(), thread),
+            saved_root,
             ..Self::default()
         }
     }
@@ -73,6 +82,22 @@ fn unknown_request(error: &Value) -> bool {
             message.contains("unknown variant `thread/backgroundTerminals/")
         }),
         _ => false,
+    }
+}
+
+/// Shows a command that Codex says a signal ended as stopped, if that signal
+/// was a stop from here. One that ended by itself before the stop reached it
+/// has an exit code of its own, whatever Codex answered.
+pub(super) fn show_as_stopped(content: &mut ItemContent, stopped: impl FnOnce() -> bool) {
+    if let ItemContent::Command {
+        status, exit_code, ..
+    } = content
+        && *status == ToolStatus::Failed
+        && *exit_code == Some(KILLED)
+        && stopped()
+    {
+        *status = ToolStatus::Stopped;
+        *exit_code = None;
     }
 }
 
@@ -270,10 +295,24 @@ impl Codex {
         step: &mut Step,
     ) -> Result<(), String> {
         if result["terminated"] == true {
-            self.terminals.stopped.insert(row);
+            self.keep_stopped(provider_item(&row));
             return self.list_terminals(step);
         }
         self.terminal_unstopped(row, "Codex left it running", step)
+    }
+
+    /// Remembers that `item` was stopped from here, past this process too.
+    fn keep_stopped(&mut self, item: &str) {
+        if let Some((root, thread)) = self
+            .terminals
+            .saved_root
+            .as_deref()
+            .zip(self.thread.as_deref())
+            && let Err(error) = stopped_commands::save(root, thread, item, &self.expected_home)
+        {
+            tracing::warn!(%error, "Cannot keep that a command was stopped");
+        }
+        self.terminals.stopped.insert(item.to_owned());
     }
 
     pub(super) fn terminal_stop_refused(
@@ -309,28 +348,22 @@ impl Codex {
     }
 
     /// Shows a command stopped from here as stopped, where Codex says that it
-    /// failed. One that ended by itself before the stop reached it has an exit
-    /// code of its own, whatever Codex answered.
+    /// failed.
     pub(super) fn show_stopped(&self, item: &mut Item) {
-        let ItemContent::Command {
-            status, exit_code, ..
-        } = &mut item.content
-        else {
-            return;
-        };
-        if *status != ToolStatus::Failed || *exit_code != Some(KILLED) {
-            return;
-        }
-        // The command's end can arrive before the answer to its stop.
-        let ending = || {
-            self.pending.values().any(
-                |pending| matches!(pending, Pending::EndTerminal { row, .. } if *row == item.id),
-            )
-        };
-        if self.terminals.stopped.contains(&item.id) || ending() {
-            *status = ToolStatus::Stopped;
-            *exit_code = None;
-        }
+        let Item { id, content, .. } = item;
+        show_as_stopped(content, || {
+            self.terminals.stopped.contains(provider_item(id)) || self.ending(id)
+        });
+    }
+
+    /// Whether Codex was just asked to end the command of `row`, whose end can
+    /// arrive before the answer. A request it never answers says nothing of
+    /// what ends the command later.
+    fn ending(&self, row: &str) -> bool {
+        self.pending.values().any(|pending| {
+            matches!(pending, Pending::EndTerminal { row: of, asked }
+                if of == row && asked.elapsed() < UNDER_WAY)
+        })
     }
 
     /// A command ended. `item` is Codex's own name for it.

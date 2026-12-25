@@ -32,6 +32,7 @@ pub(in crate::chat) use claude::branch::FAILED as BRANCH_FAILED;
 #[derive(Default)]
 pub struct HostedTranscriptSessions {
     pub claude: HashSet<String>,
+    pub codex: HashSet<String>,
     pub antigravity: HashSet<uuid::Uuid>,
     antigravity_scope_unknown: bool,
     antigravity_legacy_scopes: HashSet<String>,
@@ -41,6 +42,7 @@ impl HostedTranscriptSessions {
     pub fn include(&mut self, provider: crate::agent::Provider, id: Option<&str>) {
         match provider {
             crate::agent::Provider::Claude => self.claude.extend(id.map(str::to_owned)),
+            crate::agent::Provider::Codex => self.codex.extend(id.map(str::to_owned)),
             crate::agent::Provider::Antigravity => self.include_antigravity(id, None, None),
             _ => {}
         }

@@ -10089,6 +10089,52 @@ fn a_stopped_command_is_not_given_its_description_as_output() {
     );
 }
 
+/// The task has a row of its own while the call that started it isn't known,
+/// whether or not that row's text is still held.
+#[test]
+fn a_stopped_tasks_own_row_is_not_given_its_description_as_output() {
+    let started = json!({"type":"system","subtype":"task_started","task_id":"bkrmx9jxn","run_id":"0my2b3gc5-becf91f4","tool_use_id":"toolu_one","description":"Serve one","is_backgrounded":true,"task_type":"local_bash","uuid":"4a8b62d1-1b11-4d66-8a33-be8c1b100aa1"});
+    let stopped = |summary: &str| json!({"type":"system","subtype":"task_notification","task_id":"bkrmx9jxn","run_id":"0my2b3gc5-becf91f4","tool_use_id":"toolu_one","status":"stopped","output_file":"/tmp/tasks/bkrmx9jxn.output","summary":summary,"duration_ms":5037,"uuid":"3304ca9c-f467-47eb-9cf0-d480ea8d6490"});
+    let told = "Background command \"Serve one\" was stopped";
+    for (summary, shown) in [("Serve one", ""), (told, told)] {
+        let mut adapter = Claude::default();
+        adapter.receive(started.clone()).unwrap();
+        let step = adapter.receive(stopped(summary)).unwrap();
+        let row = shown_command(&step, "claude-task:bkrmx9jxn");
+        assert!(
+            matches!(&row, Some((None, ItemContent::Command { status: ToolStatus::Stopped, output, .. })) if output == shown),
+            "{row:?}"
+        );
+
+        let mut adapter = Claude::default();
+        adapter.tool_bodies.exhaust_spill();
+        let mut long = started.clone();
+        long["description"] = json!(format!(
+            "npm run dev\n# {}",
+            "x".repeat(tool_bodies::RESIDENT_BYTES)
+        ));
+        adapter.receive(long).unwrap();
+        let step = adapter.receive(stopped(summary)).unwrap();
+        let detail = step.events.iter().find_map(|event| match event {
+            Event::ToolSettlement {
+                id,
+                status: ToolStatus::Stopped,
+                detail,
+                ..
+            } if id == "claude-task:bkrmx9jxn" => Some(detail),
+            _ => None,
+        });
+        assert!(
+            match detail {
+                Some(Some(chat::ToolSettlementDetail::Output(output))) => output == shown,
+                Some(None) => shown.is_empty(),
+                _ => false,
+            },
+            "{step:?}"
+        );
+    }
+}
+
 /// A resumed agent's notification names the `SendMessage` call that
 /// resumed it. How the agent ended is the agent's, not the message's: the
 /// delivered message stays as it settled.

@@ -46,7 +46,7 @@ fn the_roster_includes_reserved_and_retained_start_identities() {
     for (provider, session_id) in [
         (Provider::Antigravity, Some(RESERVED)),
         (Provider::Claude, None),
-        (Provider::Codex, Some("irrelevant")),
+        (Provider::Codex, Some("thread")),
     ] {
         let session = session(provider, session_id);
         state.chat_spawning.insert(session.id, session);
@@ -69,6 +69,7 @@ fn the_roster_includes_reserved_and_retained_start_identities() {
 
     let (roster, _guard) = hosted_transcript_sessions(&host).unwrap();
     assert_eq!(roster.claude, ["requested".into(), "source".into()].into());
+    assert_eq!(roster.codex, ["thread".into()].into());
     assert_eq!(
         roster.antigravity,
         [uuid::Uuid::try_parse(RESERVED).unwrap()].into()

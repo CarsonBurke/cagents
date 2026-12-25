@@ -1008,16 +1008,19 @@ struct RememberedOutcome {
     summary: Body<String>,
 }
 
+/// Whether the summary of a command that ended as `status` tells how it did.
+/// That of a stopped one can be its description alone.
+fn tells_ending(status: ToolStatus, summary: &str) -> bool {
+    status != ToolStatus::Stopped || background_command_outcome(summary.trim()).is_some()
+}
+
 impl TaskOutcome {
-    /// The summary of a command that was stopped can be its description
-    /// alone, which says nothing of how it ended.
     fn new(status: ToolStatus, summary: &str) -> Self {
         let summary = summary.trim();
-        let tells = status != ToolStatus::Stopped || background_command_outcome(summary).is_some();
         Self {
             status,
             exit_code: summary_exit_code(summary),
-            summary: if tells {
+            summary: if tells_ending(status, summary) {
                 summary.to_owned()
             } else {
                 String::new()
@@ -3561,6 +3564,12 @@ impl Claude {
                     self.foreground_tasks.retain(|known| known != task);
                 }
                 let resumed = ended.is_none() && waiting;
+                // A foreground command's summary repeats the command.
+                let of_command = matches!(item.content, ItemContent::Command { .. });
+                let summary = patch["summary"].as_str().filter(|summary| {
+                    !foreground
+                        && (!of_command || ended.is_none_or(|status| tells_ending(status, summary)))
+                });
                 let fields = match &mut item.content {
                     ItemContent::Tool {
                         input,
@@ -3602,10 +3611,7 @@ impl Claude {
                     _ => None,
                 };
                 if let Some((output, status)) = fields {
-                    // A foreground command's summary repeats the command.
-                    if let Some(summary) = patch["summary"].as_str()
-                        && !foreground
-                    {
+                    if let Some(summary) = summary {
                         *output = summary.into();
                     }
                     // `SendMessage` restarts a finished agent under the same task.
@@ -3682,10 +3688,7 @@ impl Claude {
                     }
                     if !represented && self.visible_task_rows.contains(&item.id) {
                         let exit_code = patch["summary"].as_str().and_then(summary_exit_code);
-                        let output = patch["summary"]
-                            .as_str()
-                            .filter(|_| !foreground)
-                            .map(str::to_owned);
+                        let output = summary.map(str::to_owned);
                         step.events.push(key.settlement(status, exit_code, output));
                     }
                 } else {

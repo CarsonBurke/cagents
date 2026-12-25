@@ -555,6 +555,48 @@ fn missing_backing_sessions_expire_after_grace_and_linked_locations_are_ambiguou
     assert!(!blocked.exists() && !stop.exists());
 }
 
+/// A stopped Codex command is kept with its conversation, and goes once that
+/// is gone and nobody has opened it for the whole window.
+#[test]
+fn stopped_codex_commands_last_as_long_as_their_conversation() {
+    let data = tempfile::tempdir().unwrap();
+    let provider = tempfile::tempdir().unwrap();
+    let home = provider.path().canonicalize().unwrap();
+    let name = format!("rollout-2026-12-24T10-00-00-{CLAUDE}.jsonl");
+    let rollout = home.join("sessions/2026/12/24").join(&name);
+    private(&rollout, b"history", SystemTime::now());
+    let stopped = legacy(
+        data.path(),
+        STOPPED_COMMANDS,
+        CLAUDE,
+        "call_one",
+        SystemTime::now(),
+    );
+    let scope = Scope::open(data.path(), STOPPED_COMMANDS, CLAUDE, false, libc::LOCK_EX).unwrap();
+    saved::remember(&scope.directory, &Source::Codex { home: home.clone() });
+    drop(scope);
+
+    let later = SystemTime::now() + MAX_AGE;
+    prune(data.path(), later, BUDGET).unwrap();
+    assert!(stopped.exists());
+    let archived = home.join("archived_sessions").join(&name);
+    fs::create_dir(archived.parent().unwrap()).unwrap();
+    fs::rename(rollout, &archived).unwrap();
+    prune(data.path(), later, BUDGET).unwrap();
+    assert!(stopped.exists());
+
+    fs::remove_file(archived).unwrap();
+    super::prune(data.path(), wall(later), BUDGET, None, || {
+        let mut roster = HostedTranscriptSessions::default();
+        roster.include(crate::agent::Provider::Codex, Some(CLAUDE));
+        Some((roster, ()))
+    })
+    .unwrap();
+    assert!(stopped.exists(), "its conversation is open");
+    prune(data.path(), later, BUDGET).unwrap();
+    assert!(!stopped.parent().unwrap().exists());
+}
+
 #[test]
 fn claude_long_project_keys_require_absence_across_matching_projects() {
     let provider = tempfile::tempdir().unwrap();

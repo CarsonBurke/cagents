@@ -13639,6 +13639,84 @@ fn a_command_stopped_here_never_reads_as_failed() {
     assert_eq!(ended_first.ending("server"), stopped);
 }
 
+/// A thread as Codex names one, which what is kept of it is filed under.
+const STOPPED_THREAD: &str = "019b4f6e-0c1a-7d32-9a51-3f0c6f1e2a01";
+
+impl Backgrounds {
+    /// `thread` opened by an adapter that has seen none of it, over a history
+    /// in which Codex says that its two commands failed.
+    fn reopened(root: &std::path::Path, thread: &str) -> Self {
+        let mut codex = Self::new();
+        codex.adapter.thread = Some(thread.into());
+        codex.adapter.terminals = terminals::Terminals::new(false, Some(root.into()), Some(thread));
+        let mut history = Step::default();
+        codex.adapter.history(&mut history, None).unwrap();
+        codex.receive(json!({"id":history.writes[0]["id"],"result":{"data":[
+            {"id":"one","status":"completed","items":[
+                ended_command("server", "failed", -1),ended_command("watch", "failed", -1)]}],"nextCursor":null}}));
+        codex
+    }
+}
+
+/// Codex keeps saying that the command failed after the chat is closed or the
+/// daemon restarts, so what was stopped here is read back.
+#[test]
+fn a_command_stopped_here_still_reads_as_stopped_when_opened_again() {
+    let root = tempfile::tempdir().unwrap();
+    let stopped = (ToolStatus::Stopped, None, "start-one");
+    let failed = (ToolStatus::Failed, Some(-1), "start-one");
+    let mut codex = Backgrounds::with_left(&["server", "watch"]);
+    codex.adapter.thread = Some(STOPPED_THREAD.into());
+    codex.adapter.terminals.saved_root = Some(root.path().into());
+    let end = codex.ends("server");
+    assert_eq!(
+        Backgrounds::reopened(root.path(), STOPPED_THREAD).ending("server"),
+        failed,
+        "nothing is kept before Codex confirms the stop"
+    );
+    codex.answer(&end, "result", json!({"terminated":true}));
+
+    let reopened = Backgrounds::reopened(root.path(), STOPPED_THREAD);
+    assert_eq!(reopened.ending("server"), stopped);
+    assert_eq!(reopened.ending("watch"), failed);
+    let other = Backgrounds::reopened(root.path(), "019b4f6e-0c1a-7d32-9a51-3f0c6f1e2a02");
+    assert_eq!(other.ending("server"), failed);
+
+    // A record that can't be read says nothing, and the chat still opens.
+    let kept = root
+        .path()
+        .join("codex-stopped-commands")
+        .join(STOPPED_THREAD);
+    for file in std::fs::read_dir(kept).unwrap() {
+        let path = file.unwrap().path();
+        if path.extension().is_some_and(|kind| kind == "json") {
+            std::fs::write(path, "{").unwrap();
+        }
+    }
+    let damaged = Backgrounds::reopened(root.path(), STOPPED_THREAD);
+    assert_eq!(damaged.ending("server"), failed);
+}
+
+/// Codex never answers the request to end the command, and a signal ends it
+/// long after.
+#[test]
+fn an_unanswered_stop_does_not_claim_a_later_failure() {
+    let mut codex = Backgrounds::with_left(&["server"]);
+    codex.ends("server");
+    for pending in codex.adapter.pending.values_mut() {
+        if let Pending::EndTerminal { asked, .. } = pending {
+            *asked = asked
+                .checked_sub(std::time::Duration::from_secs(30))
+                .unwrap();
+        }
+    }
+    codex.command_ends("server", "failed", -1);
+    assert_eq!(
+        codex.ending("server"),
+        (ToolStatus::Failed, Some(-1), "start-one")
+    );
+}
+
 #[test]
 fn a_command_that_failed_by_itself_still_says_so() {
     // Nobody stopped it: a signal did, or its own exit.
