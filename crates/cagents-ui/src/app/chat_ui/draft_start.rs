@@ -3642,15 +3642,12 @@ impl Cagents {
         } else {
             self.restore_saved_exit_queue(card, source, &messages, delivery);
         }
-        // The queue names all of it that was left, but for what was asked back.
-        if complete_current && let Some(mut queue) = self.chat_ui.waiting.remove(&card) {
-            queue.messages.retain(|message| {
-                queue.returning.contains(&message.id)
-                    && !releases.iter().any(|(_, _, ids)| ids.contains(&message.id))
+        if complete_current {
+            self.chat_ui.settle_waiting(card, |id| {
+                releases
+                    .iter()
+                    .any(|(_, _, ids)| ids.iter().any(|named| named == id))
             });
-            if !queue.messages.is_empty() {
-                self.chat_ui.waiting.insert(card, queue);
-            }
         }
         self.persist();
         Task::batch(releases.into_iter().map(|(source, key, ids)| {
@@ -3728,7 +3725,8 @@ impl Cagents {
             self.restore_saved_exit_queue(card, source, messages, delivery);
         }
         if complete || returned {
-            self.chat_ui.waiting.remove(&card);
+            self.chat_ui
+                .settle_waiting(card, |id| messages.iter().any(|message| message.id == id));
         }
         if !returned && let Some(key) = key {
             self.checkpoint_returned_chat_queue(card, key, card);

@@ -910,6 +910,14 @@ impl SavedQueue {
     pub fn is_empty(&self) -> bool {
         self.messages.is_empty() && self.restored.is_none()
     }
+
+    /// Settles the messages against the queue their conversation ended with,
+    /// which names, by ID, all it still held. What is left was asked back and
+    /// isn't in it, so its text is nowhere else.
+    pub fn settle(&mut self, named: impl Fn(&str) -> bool) {
+        self.messages
+            .retain(|message| self.returning.contains(&message.id) && !named(&message.id));
+    }
 }
 
 /// Message IDs already reconciled with a stopped provider's draft. The

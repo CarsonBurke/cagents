@@ -364,11 +364,19 @@ impl Cagents {
                 // afresh, with none of the queue the last one held.
                 let other_daemon =
                     attempt.session.proof.is_none() || attempt.session.proof != session.proof;
-                let saved = self
+                let mut saved = self
                     .chat_ui
                     .waiting
                     .remove(&target.card)
                     .unwrap_or_default();
+                let ended_here = completed_here && attempt.session.id == session.id;
+                if ended_here {
+                    saved.settle(|id| {
+                        completed
+                            .iter()
+                            .any(|receipt| receipt.messages.iter().any(|named| named.id == id))
+                    });
+                }
                 // A queue saved under an earlier daemon than the one
                 // this conversation last connected through is older
                 // than that connection: a build that keeps no queue
@@ -377,7 +385,7 @@ impl Cagents {
                 // is held nowhere now, and comes back with the reopened
                 // conversation unless the conversation shows it arrived.
                 let stopped_in_place = saved.stopped && attempt.session.id == session.id;
-                let (mut waiting, mut stopped) = if saved.stopped {
+                let (mut waiting, stopped) = if saved.stopped {
                     (Vec::new(), saved.messages)
                 } else if saved.host.is_some() && saved.host == attempt.session.proof {
                     (saved.messages, Vec::new())
@@ -526,12 +534,9 @@ impl Cagents {
                         waiting.clear();
                     }
                 }
-                // This chat's own last queue names all of it that was left,
-                // so nothing else saved of it comes back, but for what was
-                // asked back.
-                if completed_here && attempt.session.id == session.id {
+                // This chat's own last queue names all of it that was left.
+                if ended_here {
                     waiting.clear();
-                    stopped.retain(|message| saved.returning.contains(&message.id));
                 }
                 // What the new provider lists is still waiting there,
                 // and what its history shows sent has arrived. The
