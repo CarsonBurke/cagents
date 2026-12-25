@@ -2746,6 +2746,63 @@ fn natural_close_cannot_replace_a_sealed_destructive_close_obligation() {
     );
 }
 
+/// `sudo` runs its command as root, which refuses this user's signals. It
+/// ignores the hangup here, and so outlives the shell.
+#[cfg(target_os = "linux")]
+#[test]
+fn closing_a_terminal_running_something_as_another_user_asks_then_names_what_is_left() {
+    use super::super::ipc::TerminalCloseResult;
+
+    let (mut worker, _events) = capture_worker_for(LaunchRecipe {
+        program: "/bin/sh".into(),
+        arguments: vec!["-c".into(), "(trap '' HUP; exec sleep 60) & wait".into()],
+        working_directory: "/".into(),
+        environment: Default::default(),
+        unset_environment: Default::default(),
+    });
+    let close = |worker: &mut Worker, allow_active| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        match worker.begin_checked_close(allow_active, deadline, true) {
+            CheckedClose::Finished(result) => result,
+            CheckedClose::AwaitNaturalExit => panic!("the job still runs"),
+        }
+    };
+    let started = Instant::now() + Duration::from_secs(10);
+    let job = loop {
+        assert!(Instant::now() < started, "the job never started");
+        let found = close_processes::inspect_session_processes(
+            worker.child.pid(),
+            Instant::now() + Duration::from_secs(5),
+        );
+        if let Some(job) = found.into_iter().find(|process| process.name == "sleep") {
+            break job.process;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    close_processes::refuse_signals_for_test(Some(job.pid as u32));
+
+    assert_eq!(close(&mut worker, false), TerminalCloseResult::Active);
+    assert!(!worker.child.exited_within(Duration::ZERO).unwrap());
+    let TerminalCloseResult::Unconfirmed { processes, .. } = close(&mut worker, true) else {
+        panic!("a close cannot be confirmed while the job runs");
+    };
+    assert_eq!(
+        processes
+            .iter()
+            .map(|process| (process.process, process.proved))
+            .collect::<Vec<_>>(),
+        [(job, true)]
+    );
+    assert!(worker.child.exited_within(Duration::ZERO).unwrap());
+    assert!(!worker.checked_shutdown && !worker.checked_close_started);
+    assert!(!worker.published.input_order.lock().unwrap().cleanup_sealed);
+
+    // Once nothing refuses, closing again ends what is left.
+    close_processes::refuse_signals_for_test(None);
+    assert_eq!(close(&mut worker, true), TerminalCloseResult::Closed);
+    assert!(worker.checked_shutdown);
+}
+
 #[test]
 fn proven_checked_shutdown_does_not_require_natural_pty_eof() {
     let (mut worker, events) = capture_worker_for(LaunchRecipe {

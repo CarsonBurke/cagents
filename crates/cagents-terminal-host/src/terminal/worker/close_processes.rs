@@ -55,6 +55,17 @@ pub fn delay_next_census_for_test(finished: crossbeam_channel::Sender<Duration>)
     DELAY_NEXT_CENSUS.set(Some(finished));
 }
 
+#[cfg(all(test, target_os = "linux"))]
+thread_local! {
+    static REFUSES_SIGNALS: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+/// Refuses this thread's signals to `pid`, as another user's process does.
+#[cfg(all(test, target_os = "linux"))]
+pub(super) fn refuse_signals_for_test(pid: Option<u32>) {
+    REFUSES_SIGNALS.set(pid);
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct CloseProcess {
     pub pid: libc::pid_t,
@@ -254,13 +265,24 @@ struct FrozenProcess {
     /// with live sibling threads — keeps this `false` so external death and
     /// reaping during capture fails closed instead of being silently dropped.
     exited_on_stop: bool,
+    /// This user may not signal it, as when `sudo` started it, so it runs on
+    /// through a capture and a kill. It is work like any other member.
+    unstoppable: bool,
 }
 
 impl FrozenProcess {
-    /// Whether this member was an already-exited zombie and its parent has
-    /// since reaped it.
+    /// Whether this member was an already-exited zombie, or ran on unstopped
+    /// and exited, and its parent has since reaped it.
     fn reaped_exit(&self) -> bool {
-        self.exited_on_stop && self.pidfd.reaped().is_ok_and(|reaped| reaped)
+        (self.exited_on_stop || self.unstoppable) && self.pidfd.reaped().is_ok_and(|reaped| reaped)
+    }
+
+    /// Signals this member, passing over one known to refuse every signal.
+    fn send(&self, number: libc::c_int) -> io::Result<()> {
+        match signal(&self.pidfd, number) {
+            Err(error) if self.unstoppable && error.raw_os_error() == Some(libc::EPERM) => Ok(()),
+            sent => sent,
+        }
     }
 
     /// Whether this stopped member still represents live work. A Linux zombie
@@ -548,6 +570,7 @@ impl FrozenFamily {
                 pidfd: root.pidfd.try_clone().map_err(|error| error.to_string())?,
                 resume: false,
                 exited_on_stop: true,
+                unstoppable: false,
             }],
             root_kill_receipt: Arc::clone(&root.kill_receipt),
             root_exited: true,
@@ -573,6 +596,10 @@ impl FrozenFamily {
         let pidfd = root.pidfd.try_clone().map_err(|error| error.to_string())?;
         let root = Self::stop(current, pidfd, deadline)?
             .ok_or("Terminal child exited during close inspection")?;
+        // Ending the root is what hangs up a member that can't be signalled.
+        if root.unstoppable {
+            return Err("Terminal child runs as another user".into());
+        }
         family.targets.push(root);
         Ok(family)
     }
@@ -691,6 +718,13 @@ impl FrozenFamily {
             if index == 0 && self.root_exited {
                 continue;
             }
+            // It was never stopped, and can end at any moment.
+            if target.unstoppable {
+                if target.pidfd.exited().map_err(|error| error.to_string())? {
+                    target.identity.state = b'Z';
+                }
+                continue;
+            }
             let confirmed = reread_process(&target.identity)
                 .map_err(|error| error.to_string())
                 .and_then(|process| {
@@ -714,7 +748,8 @@ impl FrozenFamily {
     }
 
     /// Stops a pinned member and waits for it to be stopped or exited, or
-    /// `None` when it was reaped first. A member that is exiting ignores the
+    /// `None` when it was reaped first. One this user may not signal is
+    /// returned running, as `unstoppable`. A member that is exiting ignores the
     /// stop, and its parent can reap it moments later: the holder at once
     /// for an orphan, such as the job a shell started in the background and
     /// left behind. That member has nothing left to stop, so it is no more a
@@ -730,6 +765,7 @@ impl FrozenFamily {
             identity: process,
             pidfd,
             exited_on_stop: false,
+            unstoppable: false,
         };
         // A pin that cannot be signaled has exited; the reads below tell a
         // zombie from one already reaped. On Linux, a zombie thread-group
@@ -750,10 +786,15 @@ impl FrozenFamily {
         #[cfg(not(target_os = "linux"))]
         let already_quiescent = quiescent(target.identity.state);
         if !already_quiescent {
-            target.resume = target
-                .pidfd
-                .signal(libc::SIGSTOP)
-                .map_err(|error| error.to_string())?;
+            match signal(&target.pidfd, libc::SIGSTOP) {
+                Ok(()) => target.resume = true,
+                Err(error) if error.raw_os_error() == Some(libc::ESRCH) => {}
+                Err(error) if error.raw_os_error() == Some(libc::EPERM) => {
+                    target.unstoppable = true;
+                    return Ok(Some(target));
+                }
+                Err(error) => return Err(error.to_string()),
+            }
         }
         // Non-child descendants have no waitid stop notifications. This bounded
         // close-time acquisition loop is not a background process/activity poll.
@@ -817,7 +858,7 @@ impl FrozenFamily {
     pub(super) fn hangup(&mut self, child: &super::holder::HeldChild) -> Result<(), String> {
         let mut failure = None;
         for target in self.targets.iter().skip(1).rev() {
-            match signal(&target.pidfd, libc::SIGHUP) {
+            match target.send(libc::SIGHUP) {
                 Ok(()) => {}
                 Err(error) if error.raw_os_error() == Some(libc::ESRCH) => {}
                 Err(error) => {
@@ -832,7 +873,7 @@ impl FrozenFamily {
         // hangup, follow it with CONT for every exact tracked process, including
         // jobs stopped before capture. No numeric PID grants signal authority.
         for target in self.targets.iter_mut().rev() {
-            match signal(&target.pidfd, libc::SIGCONT) {
+            match target.send(libc::SIGCONT) {
                 Ok(()) => target.resume = false,
                 Err(error) if error.raw_os_error() == Some(libc::ESRCH) => {
                     target.resume = false;
@@ -858,6 +899,37 @@ impl FrozenFamily {
         Ok(true)
     }
 
+    /// Whether a member runs that this user may not signal.
+    pub(super) fn has_unstoppable(&self) -> bool {
+        self.targets
+            .iter()
+            .any(|target| target.unstoppable && !target.pidfd.exited().unwrap_or(false))
+    }
+
+    /// The members this user may not signal that still run at `deadline`.
+    /// Once the root is killed, the kernel hangs up the foreground group,
+    /// which ends most of them.
+    pub(super) fn unstoppable_left(
+        &self,
+        deadline: Instant,
+    ) -> Result<Vec<crate::terminal::ipc::LostProcess>, String> {
+        let mut left = Vec::new();
+        for target in self.targets.iter().filter(|target| target.unstoppable) {
+            if !target
+                .pidfd
+                .wait_for_exit(deadline.saturating_duration_since(Instant::now()))
+                .map_err(|error| error.to_string())?
+            {
+                left.push(lost_process(&target.identity, true));
+            }
+        }
+        left.truncate(MAX_UNCONFIRMED_PROCESSES);
+        Ok(left)
+    }
+
+    /// Kills every member that still runs. One this user may not signal is
+    /// left, and [`Self::unstoppable_left`] tells whether it outlives the
+    /// others.
     pub(super) fn kill_survivors(&mut self) -> Result<(), String> {
         let mut failure = None;
         // Checked close holds stopped targets; ordinary shutdown retains the
@@ -887,6 +959,11 @@ impl FrozenFamily {
                     }
                 }
                 Err(error) if error.raw_os_error() == Some(libc::ESRCH) => target.resume = false,
+                // Already stopped by its owner when captured, if not known
+                // as unstoppable yet.
+                Err(error) if index > 0 && error.raw_os_error() == Some(libc::EPERM) => {
+                    target.unstoppable = true;
+                }
                 Err(error) => {
                     failure.get_or_insert_with(|| {
                         format!("Could not close terminal process: {error}")
@@ -1391,6 +1468,10 @@ pub(super) fn session_status(
 
 const MAX_UNCONFIRMED_PROCESSES: usize = 16;
 
+/// Why a close is unconfirmed while a member no signal reaches runs on.
+pub(super) const UNSTOPPABLE_LEFT: &str =
+    "Some of what this terminal runs belongs to another user, so Cagents can't stop it";
+
 /// Read-only snapshot of live non-daemon processes currently occupying
 /// `session`, returned to the UI when exited-root cleanup cannot be proved so
 /// the person can see what is still running without Cagents signalling them.
@@ -1418,19 +1499,21 @@ pub(super) fn inspect_session_processes(
     matching
         .into_iter()
         .take(MAX_UNCONFIRMED_PROCESSES)
-        .map(|process| {
-            let (name, command) = read_process_display(process);
-            crate::terminal::ipc::LostProcess {
-                process: crate::terminal::ipc::ProcessStart {
-                    pid: process.pid,
-                    start: process.start,
-                },
-                name,
-                command,
-                proved: false,
-            }
-        })
+        .map(|process| lost_process(process, false))
         .collect()
+}
+
+fn lost_process(process: &CloseProcess, proved: bool) -> crate::terminal::ipc::LostProcess {
+    let (name, command) = read_process_display(process);
+    crate::terminal::ipc::LostProcess {
+        process: crate::terminal::ipc::ProcessStart {
+            pid: process.pid,
+            start: process.start,
+        },
+        name,
+        command,
+        proved,
+    }
 }
 
 fn sanitize_display_text(text: &str, max_chars: usize) -> String {
@@ -2155,6 +2238,10 @@ fn open_target(process: &CloseProcess) -> io::Result<PinnedProcess> {
 /// Signals through the process pin and reports `ESRCH` for a known exit.
 /// Darwin has the check-to-signal interval documented by `PinnedProcess`.
 fn signal(pin: &PinnedProcess, signal: libc::c_int) -> io::Result<()> {
+    #[cfg(all(test, target_os = "linux"))]
+    if REFUSES_SIGNALS.get() == Some(pin.pid()) {
+        return Err(io::Error::from_raw_os_error(libc::EPERM));
+    }
     if pin.signal(signal)? {
         Ok(())
     } else {
@@ -2618,6 +2705,7 @@ mod tests {
             pidfd: reaped_pin(),
             resume: false,
             exited_on_stop: false,
+            unstoppable: false,
         };
         let mut family = FrozenFamily {
             targets: vec![
@@ -2670,6 +2758,7 @@ mod tests {
                     identity,
                     pidfd: reaped_pin(),
                     resume: false,
+                    unstoppable: false,
                 })
                 .collect(),
             root_kill_receipt: Arc::new(Mutex::new(false)),
@@ -2976,6 +3065,48 @@ mod tests {
         assert!(!family.has_jobs());
     }
 
+    /// `sudo` runs its command as root, which refuses this user's signals.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_member_that_refuses_signals_is_work_and_does_not_hold_up_the_others() {
+        let running = isolated_child("exec sleep 60");
+        let root = RootIdentity::capture(running.0.id() as libc::pid_t, None, None).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut family = FrozenFamily::freeze_root(&root, deadline).unwrap();
+        let mut refusing = isolated_child("exec sleep 60");
+        let ordinary = isolated_child("exec sleep 60");
+        let member = |child: &ChildGuard| read_process(child.0.id() as libc::pid_t).unwrap();
+        refuse_signals_for_test(Some(refusing.0.id()));
+        for _ in 0..2 {
+            assert_eq!(
+                tree::admit(&mut family, &member(&refusing), deadline),
+                Ok(tree::Member::Unstoppable)
+            );
+        }
+        assert_eq!(
+            tree::admit(&mut family, &member(&ordinary), deadline),
+            Ok(tree::Member::Admitted)
+        );
+        assert_eq!(family.targets.len(), 3);
+        family.confirm_stopped(deadline).unwrap();
+        assert!(family.has_jobs() && family.has_unstoppable());
+
+        family.kill(deadline).unwrap();
+        wait_child_state(&running, libc::WEXITED | libc::WNOWAIT);
+        wait_child_state(&ordinary, libc::WEXITED | libc::WNOWAIT);
+        let left = family.unstoppable_left(Instant::now()).unwrap();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].process.pid, refusing.0.id() as libc::pid_t);
+        assert!(left[0].proved);
+
+        refusing.0.kill().unwrap();
+        refusing.0.wait().unwrap();
+        assert!(family.unstoppable_left(deadline).unwrap().is_empty());
+        family.release_reaped();
+        assert_eq!(family.targets.len(), 2);
+        refuse_signals_for_test(None);
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn a_zombie_member_its_parent_reaps_leaves_the_stopped_family_confirmed() {
@@ -3191,6 +3322,7 @@ mod tests {
                     pidfd: reaped_pin(),
                     resume: false,
                     exited_on_stop: true,
+                    unstoppable: false,
                 },
                 stopped,
             ],
@@ -3411,6 +3543,7 @@ mod tests {
             pidfd: reaped_pin(),
             resume: false,
             exited_on_stop: false,
+            unstoppable: false,
         };
         let reused_session_outsider = CloseProcess {
             pid: 502,

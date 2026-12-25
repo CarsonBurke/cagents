@@ -1792,6 +1792,11 @@ impl Worker {
                         .map_err(InputHandoffRefusal::refused)
                     })
                     .and_then(|(active, family)| {
+                        if family.has_unstoppable() {
+                            return Err(InputHandoffRefusal::refused(
+                                "Terminal runs a command as another user",
+                            ));
+                        }
                         self.checkpointable(active, |agent| family.only_agent_tree(agent))
                             .map_err(InputHandoffRefusal::refused)?;
                         Ok(UpgradeSnapshot {
@@ -3231,11 +3236,32 @@ impl Worker {
                     .unwrap_or_else(|p| p.into_inner())
                     .cleanup_sealed = true;
                 self.checked_close_started = true;
-                return CheckedClose::Finished(match family.kill(deadline) {
-                    Ok(()) => {
+                let left = family
+                    .kill(deadline)
+                    .and_then(|()| family.unstoppable_left(deadline));
+                return CheckedClose::Finished(match left {
+                    Ok(processes) if processes.is_empty() => {
                         self.checked_shutdown = true;
                         self.holder.prove_cleanup();
                         TerminalCloseResult::Closed
+                    }
+                    Ok(processes) => {
+                        // The root is gone and all else was killed, so this is
+                        // now a terminal whose root exited and left jobs. Its
+                        // cleanup waits for their pins.
+                        self.child.record_pinned_family(family.pinned_jobs());
+                        self.checked_close_started = false;
+                        let mut order = self
+                            .published
+                            .input_order
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner());
+                        order.cleanup_sealed = false;
+                        order.handoff = false;
+                        TerminalCloseResult::Unconfirmed {
+                            reason: close_processes::UNSTOPPABLE_LEFT.into(),
+                            processes,
+                        }
                     }
                     Err(detail) => TerminalCloseResult::Unknown(detail),
                 });

@@ -1619,7 +1619,17 @@ impl TerminalHandle {
                     }
                     match family.wait_until(deadline) {
                         Ok(true) => {}
-                        Ok(false) => return unconfirmed_with_processes(&child, unconfirmed()),
+                        Ok(false) => {
+                            return match family.unstoppable_left(Instant::now()) {
+                                Ok(processes) if !processes.is_empty() => {
+                                    TerminalCloseResult::Unconfirmed {
+                                        reason: close_processes::UNSTOPPABLE_LEFT.into(),
+                                        processes,
+                                    }
+                                }
+                                _ => unconfirmed_with_processes(&child, unconfirmed()),
+                            };
+                        }
                         Err(detail) => return unconfirmed_with_processes(&child, detail),
                     }
                     drop(family);

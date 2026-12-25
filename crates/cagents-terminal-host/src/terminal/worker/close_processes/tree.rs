@@ -338,6 +338,8 @@ enum Role {
     Holder,
     /// A family member, stopped by the capture.
     Stopped,
+    /// A family member this user may not signal, which runs on.
+    Running,
     /// A family member whose whole thread group has exited.
     Exited,
     /// A young foreign session leader, which may hold family children.
@@ -354,6 +356,8 @@ pub(super) enum Member {
     Known,
     /// Stopped just now.
     Admitted,
+    /// Refuses this user's signals, so it runs on.
+    Unstoppable,
     /// Every thread has exited.
     Exited,
     /// Still running, which ends a cleanup check.
@@ -413,6 +417,8 @@ pub(super) struct Walk<'a, P: Procfs> {
     zombies: HashSet<(libc::pid_t, u64)>,
     /// Each stopped member's threads, as last seen off a CPU.
     stopped: HashMap<libc::pid_t, Vec<(libc::pid_t, ThreadActivity)>>,
+    /// The members that run on because they refuse to be stopped.
+    unstoppable: HashSet<(libc::pid_t, u64)>,
     /// How many passes in a row were unclean.
     unclean: usize,
 }
@@ -434,6 +440,7 @@ impl<'a, P: Procfs> Walk<'a, P> {
             holders: HashSet::new(),
             zombies: HashSet::new(),
             stopped: HashMap::new(),
+            unstoppable: HashSet::new(),
             unclean: 0,
         }
     }
@@ -598,7 +605,8 @@ impl<'a, P: Procfs> Walk<'a, P> {
                     continue;
                 }
                 let in_session = child.session == self.scope.session;
-                let descends = self.scope.descent && matches!(role, Role::Stopped | Role::Exited);
+                let descends = self.scope.descent
+                    && matches!(role, Role::Stopped | Role::Running | Role::Exited);
                 let family =
                     in_session || descends || (self.scope.orphaned && role == Role::Holder);
                 // Only reached once the holder's own tree is walked: an
@@ -661,6 +669,10 @@ impl<'a, P: Procfs> Walk<'a, P> {
                             admitted = true;
                             self.baseline(child.pid, deadline)?;
                             Role::Stopped
+                        }
+                        Member::Unstoppable => {
+                            admitted |= self.unstoppable.insert((child.pid, child.start));
+                            Role::Running
                         }
                         Member::Exited => Role::Exited,
                         Member::Live => return Ok(Pass::Live),
@@ -740,7 +752,10 @@ impl<'a, P: Procfs> Walk<'a, P> {
     ) -> Result<Node, String> {
         // A stopped member's threads cannot exit unseen: the end of the pass
         // checks its whole thread set.
-        let running = matches!(role, Role::Holder | Role::Leader | Role::Foreign);
+        let running = matches!(
+            role,
+            Role::Holder | Role::Running | Role::Leader | Role::Foreign
+        );
         // Whether the main thread was seen exiting, after which every
         // thread's exit has to be read around the lists. A zombie's has.
         let mut exited_main = running && zombie;
@@ -1201,6 +1216,13 @@ pub(super) fn admit(
     process: &CloseProcess,
     deadline: Instant,
 ) -> Result<Member, String> {
+    // One that runs on can still change its parent, group or session.
+    if family.targets.iter().any(|known| {
+        known.unstoppable
+            && (known.identity.pid, known.identity.start) == (process.pid, process.start)
+    }) {
+        return Ok(Member::Unstoppable);
+    }
     if family
         .targets
         .iter()
@@ -1226,8 +1248,13 @@ pub(super) fn admit(
     {
         return Ok(Member::Exited);
     }
+    let admitted = if target.unstoppable {
+        Member::Unstoppable
+    } else {
+        Member::Admitted
+    };
     family.targets.push(target);
-    Ok(Member::Admitted)
+    Ok(admitted)
 }
 
 /// Whether anything of the exited root's session still runs, from its
@@ -1603,6 +1630,34 @@ mod tests {
         assert_eq!(walk.pass(deadline(), stopping(&stopped)), Ok(Pass::Clean));
         assert!(stopped.borrow().is_empty());
         assert_eq!(fake.count(&format!("threads {DAEMON}")), 0);
+    }
+
+    #[test]
+    fn a_member_that_refuses_the_stop_runs_on_while_what_it_started_is_stopped() {
+        let fake = Fake::terminal();
+        // `sudo -u` a command that this user may signal.
+        fake.add(300, ROOT, ROOT, 1_020, b'S');
+        fake.add(310, 300, 310, 1_030, b'S');
+        let stopped = RefCell::new(Vec::new());
+        let member = || {
+            let mut stopping = stopping(&stopped);
+            move |process: &CloseProcess| {
+                if process.pid == 300 {
+                    Ok(Member::Unstoppable)
+                } else {
+                    stopping(process)
+                }
+            }
+        };
+        let mut walk = capture(&fake);
+
+        assert_eq!(walk.pass(deadline(), member()), Ok(Pass::Admitted));
+        // It ran in between, as nothing stopped it.
+        fake.processes.borrow_mut().get_mut(&300).unwrap().threads[0]
+            .activity
+            .switches += 1;
+        assert_eq!(walk.pass(deadline(), member()), Ok(Pass::Clean));
+        assert_eq!(*stopped.borrow(), [310]);
     }
 
     #[test]
