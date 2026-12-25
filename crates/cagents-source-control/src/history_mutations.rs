@@ -87,8 +87,8 @@ impl<'a, E: ProcessExecutor> HistoryMutations<'a, E> {
     /// the user wrote and any later step, such as a `reword`, keeps the
     /// message Git prepared for it.
     ///
-    /// A step that commits and then stops at the next conflict exits
-    /// non-zero, yet HEAD has moved on: that is progress, and is reported as
+    /// A Continue that stops at the next step's conflict exits non-zero, yet
+    /// the operation has moved on: that is progress, and is reported as
     /// applied rather than as a failure.
     ///
     /// `shown`, if given, is the step the person saw and wrote `message` for.
@@ -241,8 +241,10 @@ impl<'a, E: ProcessExecutor> HistoryMutations<'a, E> {
     }
 
     /// Runs a command that advances a stopped operation. One that exits
-    /// non-zero after moving HEAD stopped at a later step's conflict, which
-    /// the next snapshot shows; only one that left HEAD where it was failed.
+    /// non-zero at a conflict that wasn't there before got to a later step,
+    /// which the next snapshot shows. HEAD needn't have moved for that: a
+    /// dropped step commits nothing, nor does Continue when the last step was
+    /// already committed.
     fn run_step(
         &self,
         worktree: &Path,
@@ -251,6 +253,7 @@ impl<'a, E: ProcessExecutor> HistoryMutations<'a, E> {
     ) -> Result<MutationOutcome, RepositoryError> {
         let command = self.repository.running_hooks(command);
         let before = self.repository.resolve_head(worktree, cancellation)?;
+        let conflicted = self.has_conflicts(worktree, cancellation)?;
         let outcome = self.repository.run_mutation(
             &command,
             Vec::new(),
@@ -262,34 +265,42 @@ impl<'a, E: ProcessExecutor> HistoryMutations<'a, E> {
         }
         // A cancelled step still learns how far it got.
         let cancellation = &CancellationToken::new();
-        if !matches!(self.repository.resolve_head(worktree, cancellation), Ok(after) if after != before)
-        {
-            return Ok(outcome);
+        let moved = matches!(
+            self.repository.resolve_head(worktree, cancellation),
+            Ok(after) if after != before
+        );
+        // Stopping at the next step's conflict is how a sequence asks for
+        // help, not a failure. Anything else that stopped it is reported,
+        // with the progress if a step was committed.
+        if (moved || !conflicted) && self.has_conflicts(worktree, cancellation).unwrap_or(false) {
+            return Ok(MutationOutcome::Applied { paths: Vec::new() });
         }
-        // HEAD moved, so at least one step was committed. Stopping at the
-        // next step's conflict is how a sequence asks for help, not a
-        // failure; anything else that stopped it is reported with the
-        // progress.
+        Ok(match outcome {
+            MutationOutcome::NotApplied { failure }
+            | MutationOutcome::OutcomeUnknown { failure }
+                if moved =>
+            {
+                MutationOutcome::PartiallyApplied {
+                    paths: Vec::new(),
+                    failures: vec![failure],
+                }
+            }
+            outcome => outcome,
+        })
+    }
+
+    fn has_conflicts(
+        &self,
+        worktree: &Path,
+        cancellation: &CancellationToken,
+    ) -> Result<bool, RepositoryError> {
         let unmerged = self.repository.run_checked(
             &self
                 .repository
                 .git_literal_read(worktree, ["ls-files", "--unmerged", "-z"]),
             cancellation,
-        );
-        Ok(match (outcome, unmerged) {
-            (_, Ok(output)) if !output.stdout.is_empty() => {
-                MutationOutcome::Applied { paths: Vec::new() }
-            }
-            (
-                MutationOutcome::NotApplied { failure }
-                | MutationOutcome::OutcomeUnknown { failure },
-                _,
-            ) => MutationOutcome::PartiallyApplied {
-                paths: Vec::new(),
-                failures: vec![failure],
-            },
-            (outcome, _) => outcome,
-        })
+        )?;
+        Ok(!unmerged.stdout.is_empty())
     }
 
     /// A refusal when the worktree is not in the `expected` operation.
