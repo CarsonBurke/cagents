@@ -137,6 +137,13 @@ pub enum Message {
         terminal: TerminalId,
         result: Result<Box<StartedTerminal>, String>,
     },
+    /// Automatic recovery proved this terminal already closed on this boot, so
+    /// the pane offers relaunch with its saved transcript instead of spawning.
+    TerminalAlreadyClosed {
+        card: CardId,
+        terminal: TerminalId,
+        directory: saved_terminal::Directory,
+    },
     /// The final screen of a restored ended terminal, or `None` when the
     /// daemon no longer holds one.
     RetainedTerminalAttached {
@@ -605,6 +612,8 @@ pub enum Message {
         result: Result<PathBuf, crate::artifact::kept::NotKept>,
     },
     FileRevealed(Result<file_manager::RevealOutcome, String>),
+    /// Why Git couldn't read the commit message that was to be copied.
+    CommitMessageNotCopied(String),
     NewBrowser,
     ExternalUrlOpened(Result<file_manager::Opened, String>),
     /// A page meant for a browser pane went to the system browser instead,

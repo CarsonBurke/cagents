@@ -120,6 +120,7 @@ impl Runtime {
         // number it first appeared with for as long as it stays listed.
         self.child_ordinals.observe(&snapshot.subagents);
         self.observe_stopped_followups(&snapshot);
+        self.time_send_now(&snapshot);
         self.observe_access_failure(&snapshot);
         self.reveal_draft(&snapshot);
         self.follow_placed_offer(&snapshot);
@@ -128,6 +129,7 @@ impl Runtime {
         if self.snapshot.busy && !snapshot.busy {
             self.stopped_turn = None;
         }
+        self.task_stops.follow(&self.snapshot, &snapshot);
         let now = chat::now_ms().unwrap_or_default();
         // Details of a run that is no longer scheduled are not shown again
         // should another of its name be.

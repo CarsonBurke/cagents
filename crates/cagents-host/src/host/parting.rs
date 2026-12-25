@@ -12,15 +12,19 @@
 //! didn't get to.
 
 use super::{
+    agent_execution::continuation,
+    client::any_version,
     delivery::{InHand, Outbound},
-    state::SharedHost,
+    state::{HostState, SharedHost},
     taking_up::is_here,
 };
 use crate::{
+    chat::NativeContinuity,
     daemon::{
         holder_registry::{self, Kind, holding_process},
         supervision::SERVICE,
     },
+    install::Install,
     instance::AdmissionFence,
     model::{HostSessionProof, TerminalId},
     supervisor::{Expected, LetGo, Line, Note, Unwell},
@@ -37,6 +41,7 @@ use std::{
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
+        mpsc,
     },
     thread,
     time::{Duration, Instant},
@@ -217,7 +222,7 @@ pub(super) fn let_go(host: &SharedHost) -> LetGo {
 
     // Before they hear the last word, after which they leave.
     let connected = host.client_standing().connected_pids();
-    let (deliveries, terminals, mut sessions) = {
+    let (deliveries, terminals, chats, retiring, mut sessions, ending) = {
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
         let deliveries: Vec<_> = state.clients.values().cloned().collect();
         let terminals: Vec<TerminalHandle> = state
@@ -226,11 +231,29 @@ pub(super) fn let_go(host: &SharedHost) -> LetGo {
             .map(|record| record.handle.clone())
             .filter(|handle| !handle.is_completed())
             .collect();
+        let chats: Vec<_> = state.chats.values().map(|chat| chat.handle()).collect();
+        let retiring: Vec<_> = state.retiring_providers.values().cloned().collect();
         let sessions = held_sessions(&state);
-        (deliveries, terminals, sessions)
+        (
+            deliveries,
+            terminals,
+            chats,
+            retiring,
+            sessions,
+            ending_chats(&state),
+        )
     };
+    let modes = (!ending.is_empty()).then(|| save_modes(host, ending));
+    for retirement in &retiring {
+        retirement.wake();
+    }
     for delivery in &deliveries {
         delivery.part(host.proof());
+    }
+    // Requests still waiting to admit an input to a retained helper must fail
+    // cleanly within `ARRIVING` so their client hears that nothing was sent.
+    for chat in &chats {
+        chat.stop_waiting_for_input();
     }
     stop_reading_output();
     if host.lifecycle().taking_up().awaiting().is_some() {
@@ -255,6 +278,10 @@ pub(super) fn let_go(host: &SharedHost) -> LetGo {
         .services()
         .unfinished()
         .is_none_or(|unfinished| unfinished.written_by(deadline));
+    let modes_saved = modes.is_none_or(|saved| {
+        let left = deadline.saturating_duration_since(Instant::now());
+        saved.recv_timeout(left).is_ok()
+    });
     let note = Note {
         sessions: sessions.into_iter().map(TerminalId::as_uuid).collect(),
         windows: connected
@@ -277,6 +304,7 @@ pub(super) fn let_go(host: &SharedHost) -> LetGo {
         unwritten_terminals = typing.len(),
         unfinished_connections = unheard,
         remembered,
+        modes_saved,
         "let go for the daemon that takes this one's place"
     );
     // The next one goes on with it, and it is never free on the way: whoever
@@ -286,7 +314,7 @@ pub(super) fn let_go(host: &SharedHost) -> LetGo {
 }
 
 /// The conversations and terminals that go on in processes of their own.
-fn held_sessions(state: &super::state::HostState) -> Vec<TerminalId> {
+fn held_sessions(state: &HostState) -> Vec<TerminalId> {
     let chats = state
         .chats
         .iter()
@@ -300,6 +328,41 @@ fn held_sessions(state: &super::state::HostState) -> Vec<TerminalId> {
         })
         .map(|(id, _)| *id);
     chats.chain(terminals).collect()
+}
+
+/// The conversations whose process ends with this daemon.
+fn ending_chats(state: &HostState) -> Vec<TerminalId> {
+    state
+        .chats
+        .iter()
+        .filter(|(_, record)| {
+            let handle = record.handle();
+            handle.owns_work()
+                && !handle.is_completed()
+                && handle.native_continuity() == NativeContinuity::ReconnectOnly
+        })
+        .map(|(id, _)| *id)
+        .collect()
+}
+
+/// Saves the permission mode each of `chats` has now, for its next process.
+/// Says so once that is done: the disk can take longer than there is time.
+fn save_modes(host: &SharedHost, chats: Vec<TerminalId>) -> mpsc::Receiver<()> {
+    let (done, saved) = mpsc::channel();
+    let host = Arc::clone(host);
+    let saving = thread::Builder::new()
+        .name("last-modes".into())
+        .spawn(move || match continuation::last_looks(&host, &chats) {
+            // Nobody waits for it any more where it took too long.
+            Ok(()) => drop(done.send(())),
+            Err(error) => {
+                tracing::warn!(%error, "cannot save the permission modes chats had last");
+            }
+        });
+    if let Err(error) = saving {
+        tracing::warn!(%error, "the permission modes chats had last aren't saved");
+    }
+    saved
 }
 
 /// The saved projects and chats.
@@ -370,7 +433,14 @@ pub(super) fn watch_health(
             };
             let took_ms = waiting.started.elapsed().as_millis() as u64;
             match health {
-                Health::Unwell(_) if in_doubt => line.excuse(),
+                Health::Unwell(_) if in_doubt => {
+                    if allow_excuse(&line) {
+                        line.excuse();
+                    } else {
+                        tracing::warn!("doubted version reached the automatic retry limit");
+                        line.blame();
+                    }
+                }
                 _ if in_doubt => line.blame(),
                 Health::Unwell(unwell) => {
                     tracing::error!(why = %unwell.why, took_ms, "this version doesn't do");
@@ -383,6 +453,45 @@ pub(super) fn watch_health(
             }
         })
         .map(drop)
+}
+
+/// Records an automatic retry from `in_doubt` against the persisted try budget,
+/// returning `false` when the doubted version has already exhausted its tries.
+fn allow_excuse(line: &Line) -> bool {
+    let Some(program) = line.doubted_program() else {
+        return true;
+    };
+    let Ok((install, _)) = Install::of_running() else {
+        return true;
+    };
+    let Some(root) = any_version::tree_of(program) else {
+        return true;
+    };
+    let Some(name) = root.file_name().and_then(|name| name.to_str()) else {
+        return true;
+    };
+    let Ok(tree) = install.tree(name) else {
+        return true;
+    };
+    if tree.root() != root {
+        return true;
+    }
+    let seen_tries = install
+        .state()
+        .wanted
+        .as_ref()
+        .filter(|wanted| !crate::install::network::later(&wanted.version, tree.version()))
+        .map(|wanted| wanted.tries);
+    if seen_tries.is_some_and(|tries| tries >= super::network::MAX_SWITCH_TRIES) {
+        return false;
+    }
+    if seen_tries.is_some()
+        && let Ok(lock) = install.lock()
+        && let Ok(false) = install.count_try(&lock, &tree, super::network::MAX_SWITCH_TRIES, None)
+    {
+        return false;
+    }
+    true
 }
 
 /// The sessions that go on in processes of their own, whoever had them.
@@ -440,27 +549,68 @@ impl Waiting {
     fn look(&mut self, host: &SharedHost) -> Health {
         // Before that it hasn't tried to open everything.
         let startup = host.lifecycle().startup_state_for_clients();
+        let open = host.lifecycle().taking_up().is_open();
         {
             let state = host.lock().unwrap_or_else(|p| p.into_inner());
             self.sessions.retain(|&id| {
                 !is_here(&state, Kind::Terminal, id) && !is_here(&state, Kind::Native, id)
             });
         }
-        // Not while the host is locked: each reads a file.
-        self.sessions.retain(|id| helper_lives(*id));
-        self.windows.retain(|pid| is_window(*pid));
         let connected = host.client_standing().connected_pids();
+        // Not while the host is locked: each reads a file.
+        let gone = self.check_liveness(&connected, helper_lives, is_window);
         let without = goes_without(host);
-        self.judge(self.started.elapsed(), startup, &connected, without)
+        self.judge(
+            self.started.elapsed(),
+            startup,
+            open,
+            &connected,
+            without,
+            gone,
+        )
+    }
+
+    /// Drops helpers and windows that ended while on trial: their end is not
+    /// the new version's fault. While in doubt, remembers windows that have
+    /// already connected here, and returns whether any expected helper or
+    /// window ended before this service could take it up.
+    fn check_liveness(
+        &mut self,
+        connected: &BTreeSet<u32>,
+        mut helper_lives: impl FnMut(TerminalId) -> bool,
+        mut window_lives: impl FnMut(u32) -> bool,
+    ) -> bool {
+        if self.in_doubt {
+            self.windows.retain(|pid| !connected.contains(pid));
+            self.sessions.iter().any(|id| !helper_lives(*id))
+                || self.windows.iter().any(|pid| !window_lives(*pid))
+        } else {
+            self.sessions.retain(|id| helper_lives(*id));
+            self.windows.retain(|pid| window_lives(*pid));
+            false
+        }
     }
 
     fn judge(
         &self,
         elapsed: Duration,
         startup: StartupState,
+        open: bool,
         connected: &BTreeSet<u32>,
         mut without: Vec<String>,
+        gone: bool,
     ) -> Health {
+        // A returned service in doubt holds its own launch fence and may still
+        // be adopting sessions until its start is open; excusing earlier makes
+        // `let_go` fail against its own fence and put off the retry.
+        if self.in_doubt && !open {
+            return Health::Coming;
+        }
+        if self.in_doubt && gone {
+            return Health::Unwell(
+                "what was waited for ended before this version took it up".into(),
+            );
+        }
         without.retain(|name| self.without.contains(name) == self.in_doubt);
         let windows: Vec<u32> = self.windows.difference(connected).copied().collect();
         let started = match startup {
@@ -544,7 +694,6 @@ mod tests {
             named::{Frame, read_response},
         },
     };
-    use std::sync::mpsc;
 
     fn queue() -> Arc<DeliveryQueue> {
         Arc::new(DeliveryQueue::new(1, 8))
@@ -672,7 +821,14 @@ mod tests {
         );
         let judge = |waiting: &Waiting, elapsed, connected: &[u32]| {
             let connected = connected.iter().copied().collect();
-            waiting.judge(elapsed, StartupState::Ready, &connected, Vec::new())
+            waiting.judge(
+                elapsed,
+                StartupState::Ready,
+                true,
+                &connected,
+                Vec::new(),
+                false,
+            )
         };
         assert_eq!(judge(&waiting, Duration::ZERO, &[1]), Health::Coming);
         assert_eq!(
@@ -700,7 +856,14 @@ mod tests {
         assert_eq!(judge(&waiting, Duration::ZERO, &[1, 2]), Health::Well);
         let restoring = StartupState::Restoring { awaiting: 1 };
         assert_eq!(
-            waiting.judge(Duration::ZERO, restoring, &BTreeSet::from([1]), Vec::new()),
+            waiting.judge(
+                Duration::ZERO,
+                restoring,
+                false,
+                &BTreeSet::from([1]),
+                Vec::new(),
+                false,
+            ),
             Health::Coming
         );
     }
@@ -717,8 +880,10 @@ mod tests {
                 StartupState::Retained {
                     detail: "a chat's helper is out of reach".into(),
                 },
+                true,
                 &BTreeSet::new(),
                 Vec::new(),
+                false,
             )
         };
         let failed = Health::Unwell(Unwell {
@@ -744,7 +909,14 @@ mod tests {
                 without: names(theirs),
                 ..Note::default()
             };
-            Waiting::new(note, in_doubt).judge(elapsed, startup, &BTreeSet::new(), names(own))
+            Waiting::new(note, in_doubt).judge(
+                elapsed,
+                startup,
+                true,
+                &BTreeSet::new(),
+                names(own),
+                false,
+            )
         };
         let lacks = |why: &str, name: &str| {
             Health::Unwell(Unwell {
@@ -795,5 +967,101 @@ mod tests {
         assert!(names_window(Path::new("/a/bin/cagents-ui")));
         assert!(names_window(Path::new("/a/bin/cagents-ui (deleted)")));
         assert!(!names_window(Path::new("/a/bin/cagents")));
+    }
+
+    #[test]
+    fn a_returned_service_in_doubt_waits_for_its_own_start_and_excuses_ended_work() {
+        let id = TerminalId::new();
+        let mut waiting = Waiting::new(
+            Note {
+                sessions: vec![id.as_uuid()],
+                ..Note::default()
+            },
+            true,
+        );
+        // While its own start is not open yet (holding its launch fence), it
+        // must not excuse early even past TAKING_UP.
+        assert_eq!(
+            waiting.judge(
+                TAKING_UP,
+                StartupState::Restoring { awaiting: 1 },
+                false,
+                &BTreeSet::new(),
+                Vec::new(),
+                false,
+            ),
+            Health::Coming
+        );
+        // If the missing helper died before this service took it up, it must
+        // excuse the other version rather than blame it.
+        let gone = waiting.check_liveness(&BTreeSet::new(), |_| false, |_| true);
+        assert!(gone);
+        assert_eq!(
+            waiting.judge(
+                Duration::ZERO,
+                StartupState::Restoring { awaiting: 1 },
+                false,
+                &BTreeSet::new(),
+                Vec::new(),
+                gone,
+            ),
+            Health::Coming
+        );
+        assert!(matches!(
+            waiting.judge(
+                Duration::ZERO,
+                StartupState::Ready,
+                true,
+                &BTreeSet::new(),
+                Vec::new(),
+                gone,
+            ),
+            Health::Unwell(_)
+        ));
+
+        // Same for a window that closed before reconnecting to the returned
+        // service, whereas one that did connect proves the other version was
+        // at fault even if closed later.
+        let mut closed_before_connect = Waiting::new(
+            Note {
+                windows: vec![42],
+                ..Note::default()
+            },
+            true,
+        );
+        let gone = closed_before_connect.check_liveness(&BTreeSet::new(), |_| true, |_| false);
+        assert!(gone);
+        assert!(matches!(
+            closed_before_connect.judge(
+                Duration::ZERO,
+                StartupState::Ready,
+                true,
+                &BTreeSet::new(),
+                Vec::new(),
+                gone,
+            ),
+            Health::Unwell(_)
+        ));
+
+        let mut connected_then_closed = Waiting::new(
+            Note {
+                windows: vec![42],
+                ..Note::default()
+            },
+            true,
+        );
+        assert!(!connected_then_closed.check_liveness(&BTreeSet::from([42]), |_| true, |_| true));
+        assert!(!connected_then_closed.check_liveness(&BTreeSet::new(), |_| true, |_| false));
+        assert_eq!(
+            connected_then_closed.judge(
+                Duration::ZERO,
+                StartupState::Ready,
+                true,
+                &BTreeSet::new(),
+                Vec::new(),
+                false,
+            ),
+            Health::Well
+        );
     }
 }

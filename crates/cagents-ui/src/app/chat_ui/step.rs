@@ -343,34 +343,28 @@ fn code_frame_with<'a>(
             .width(Length::Fill)
             .into();
     };
-    let mut header = vec![
-        design::caption(caption)
-            .font(design::heading_font())
-            .class(cosmic::theme::Text::Custom(design::timeline_text))
-            .into(),
-    ];
-    if copy.is_some()
-        && let Some(said) = state.said()
-    {
-        header.push(
-            widget::container(said)
-                .width(Length::Fill)
-                .align_x(Alignment::End)
-                .into(),
-        );
-    }
-    let header_bar = widget::container(
-        widget::row::with_children(header)
-            .spacing(GAP_S)
-            .align_y(Alignment::Center),
-    )
-    .padding(
-        iced::Padding::from([0.0, GAP_M])
-            .right(GAP_S + 24.0 + GAP_XS + if also.is_some() { ALSO_WIDTH } else { 0.0 }),
-    )
-    .width(Length::Fill)
-    .height(28)
-    .align_y(Alignment::Center);
+    let said = if copy.is_some() { state.said() } else { None };
+    let caption_widget = crate::ui_controls::FadeText::caption(caption)
+        .edge(super::edit_card::PATH_FADE_EDGE)
+        .font(design::heading_font())
+        .class(cosmic::theme::Text::Custom(design::timeline_text));
+    let header_content: Element<'a, Message> = match said {
+        Some(said) => crate::ui_controls::trailing_apart(
+            caption_widget.width(Length::Fill),
+            said,
+            GAP_S,
+            48.0,
+        ),
+        None => caption_widget.width(Length::Fill).into(),
+    };
+    let header_bar = widget::container(header_content)
+        .padding(
+            iced::Padding::from([0.0, GAP_M])
+                .right(GAP_S + 24.0 + GAP_XS + if also.is_some() { ALSO_WIDTH } else { 0.0 }),
+        )
+        .width(Length::Fill)
+        .height(28)
+        .align_y(Alignment::Center);
     let framed = widget::container(
         widget::column::with_children(vec![header_bar.into(), hairline_divider(), body])
             .width(Length::Fill),
@@ -452,7 +446,15 @@ pub(super) enum DrawnOutput {
     Elsewhere,
 }
 
-pub(super) fn drawn_call(content: &ItemContent, cached: &CachedItem) -> DrawnCall {
+/// Longest single-line shell command shown verbatim in a step's row header
+/// without needing a duplicate `Command` box when expanded.
+const HEADER_COMMAND_LIMIT: usize = 48;
+
+pub(super) fn drawn_call(
+    content: &ItemContent,
+    cached: &CachedItem,
+    conversation_directory: &std::path::Path,
+) -> DrawnCall {
     let returned = |output: &str| {
         if output.is_empty() {
             DrawnOutput::Nothing
@@ -466,9 +468,9 @@ pub(super) fn drawn_call(content: &ItemContent, cached: &CachedItem) -> DrawnCal
     };
     match content {
         // A command not yet known, as while the model writes it, has nothing
-        // to show in its box. A built-in file read whose command is only the
-        // file path already named in the row headline needs no redundant
-        // Command box either.
+        // to show in its box. When the row header already names the exact
+        // target or short single-line command verbatim in the conversation's
+        // own folder, skip the redundant Command box so Output takes focus.
         ItemContent::Command {
             label,
             command,
@@ -478,17 +480,86 @@ pub(super) fn drawn_call(content: &ItemContent, cached: &CachedItem) -> DrawnCal
             ..
         } => {
             let trimmed = command.trim();
-            let repeats_read_path =
-                *action == chat::CommandAction::Read && !label.trim().is_empty() && {
-                    let target = turn::step_label(content);
-                    let target = target.trim();
-                    let dir = std::path::Path::new(working_directory);
-                    trimmed == target
-                        || turn::full_path(trimmed, dir)
-                            .is_some_and(|cmd_path| turn::full_path(target, dir) == Some(cmd_path))
+            let same_directory =
+                turn::command_directory(working_directory, conversation_directory).is_none();
+            let has_output = returned(output) == DrawnOutput::Text;
+            let resolved_dir: std::borrow::Cow<'_, std::path::Path> =
+                if working_directory.is_empty() {
+                    std::borrow::Cow::Borrowed(conversation_directory)
+                } else {
+                    let raw = std::path::Path::new(working_directory);
+                    if raw.is_absolute() {
+                        std::borrow::Cow::Borrowed(raw)
+                    } else {
+                        std::borrow::Cow::Owned(conversation_directory.join(raw))
+                    }
+                };
+            let repeats_header = !trimmed.is_empty()
+                && cached.coordination.is_none()
+                && !trimmed.contains('\n')
+                && match action {
+                    chat::CommandAction::Read => {
+                        let target = turn::step_label(content);
+                        let target = target.trim();
+                        let unlabeled = label.trim().is_empty();
+                        let dir_visible = same_directory
+                            || !unlabeled
+                            || std::path::Path::new(trimmed).is_absolute();
+                        let fits_header =
+                            !unlabeled || trimmed.chars().count() <= HEADER_COMMAND_LIMIT;
+                        dir_visible
+                            && fits_header
+                            && (trimmed == target
+                                || turn::full_path(trimmed, &resolved_dir).is_some_and(
+                                    |cmd_path| {
+                                        turn::full_path(target, &resolved_dir) == Some(cmd_path)
+                                    },
+                                ))
+                    }
+                    chat::CommandAction::Search => {
+                        let target = turn::step_label(content);
+                        let target = target.trim();
+                        // When a built-in search targets a subfolder and has
+                        // output, raw_detail surfaces that folder on the Output
+                        // header instead of repeating the pattern in a second box.
+                        let dir_visible = same_directory || has_output;
+                        dir_visible
+                            && trimmed.chars().count() <= HEADER_COMMAND_LIMIT
+                            && trimmed == target
+                    }
+                    chat::CommandAction::List => {
+                        let target = turn::step_label(content);
+                        let target = target.trim();
+                        let unlabeled = label.trim().is_empty();
+                        let dir_visible = same_directory || has_output;
+                        let fits_header = (!unlabeled && !target.contains(['*', '?']))
+                            || trimmed.chars().count() <= HEADER_COMMAND_LIMIT;
+                        dir_visible
+                            && fits_header
+                            && (trimmed == target
+                                || turn::full_path(trimmed, &resolved_dir).is_some_and(
+                                    |cmd_path| {
+                                        turn::full_path(target, &resolved_dir) == Some(cmd_path)
+                                    },
+                                ))
+                    }
+                    chat::CommandAction::Run => {
+                        let reading = cached
+                            .reading
+                            .as_deref()
+                            .map(std::borrow::Cow::Borrowed)
+                            .unwrap_or_else(|| {
+                                std::borrow::Cow::Owned(chat::command_reading::read(trimmed))
+                            });
+                        same_directory
+                            && trimmed.chars().count() <= HEADER_COMMAND_LIMIT
+                            && matches!(reading.kind, chat::command_reading::Kind::Run)
+                            && reading.directory.is_none()
+                            && reading.shown.trim() == trimmed
+                    }
                 };
             DrawnCall {
-                input: !trimmed.is_empty() && !repeats_read_path,
+                input: !trimmed.is_empty() && !repeats_header,
                 output: returned(output),
             }
         }
@@ -1282,6 +1353,8 @@ impl Runtime {
             (chat::STOPPED_BY_UPDATE_NOTICE, true) => "cagents stopped an earlier turn to update",
             (chat::CUT_OFF_NOTICE, false) => chat::CUT_OFF_NOTICE,
             (chat::CUT_OFF_NOTICE, true) => "An earlier turn was cut off",
+            // The reply just above it, whatever has started since.
+            (chat::CUT_SHORT_NOTICE, _) => chat::CUT_SHORT_NOTICE,
             (_, false) => chat::STOPPED_NOTICE,
             (_, true) => "You stopped an earlier turn",
         })
@@ -1635,20 +1708,29 @@ impl Runtime {
                 .then_some(disclosure::Status::Working)
         });
         let mut said = label;
-        if let ItemContent::Command {
+        let outcome = if let ItemContent::Command {
             exit_code: Some(code),
             ..
         } = item.content
             && code != 0
         {
-            said.push_str(&format!(" · exit {code}"));
-        } else if status.is_none()
-            && let Some(word) = item.content.status().and_then(unsettled_word)
-        {
-            // Where the row marks how it stands, its words do not say it
-            // again; only a row left without a mark does.
-            said.push_str(&format!(" · {word}"));
-        }
+            Some(disclosure::Outcome {
+                text: format!("exit {code}"),
+                error: matches!(
+                    item.content.status(),
+                    Some(ToolStatus::Failed | ToolStatus::Denied)
+                ),
+            })
+        } else {
+            if status.is_none()
+                && let Some(word) = item.content.status().and_then(unsettled_word)
+            {
+                // Where the row marks how it stands, its words do not say it
+                // again; only a row left without a mark does.
+                said.push_str(&format!(" · {word}"));
+            }
+            None
+        };
         let label = if verb.is_empty() {
             said.clone()
         } else {
@@ -1668,11 +1750,12 @@ impl Runtime {
         } else {
             disclosure::Headline::Text(turn::headline(label))
         };
-        disclosure::row(
+        disclosure::row_with_outcome(
             headline,
             name,
             glyph,
             status,
+            outcome,
             elapsed,
             Some(open),
             Some(Action::Toggle(target, self.row_target(item))),
@@ -1770,7 +1853,11 @@ impl Runtime {
         match &item.content {
             ItemContent::Command { .. } => true,
             ItemContent::Tool { .. } => {
-                let drawn = drawn_call(&item.content, cached);
+                let drawn = drawn_call(
+                    &item.content,
+                    cached,
+                    &self.session.launch.recipe.working_directory,
+                );
                 drawn.input
                     || matches!(drawn.output, DrawnOutput::Text | DrawnOutput::Nothing)
                     || entered_plan_mode(&item.content)
@@ -1789,7 +1876,11 @@ impl Runtime {
         settings: markdown::Settings,
     ) -> Vec<Element<'static, Message>> {
         let mut rows: Vec<Element<'static, Message>> = Vec::new();
-        let drawn = drawn_call(&item.content, cached);
+        let drawn = drawn_call(
+            &item.content,
+            cached,
+            &self.session.launch.recipe.working_directory,
+        );
         match &item.content {
             // A notice's body is a log line or a raw result, drawn verbatim.
             ItemContent::Delivery {
@@ -1858,11 +1949,21 @@ impl Runtime {
                 } else if !printed {
                     rows.push(design::caption(no_output(item.content.status())).into());
                 } else {
+                    let output_dir = (!drawn.input).then(|| {
+                        turn::command_directory(
+                            working_directory,
+                            &self.session.launch.recipe.working_directory,
+                        )
+                    });
+                    let caption = match output_dir.flatten() {
+                        Some(dir) => format!("Output · {dir}"),
+                        None => "Output".to_owned(),
+                    };
                     rows.push(self.tool_code_surface(
                         item,
                         cached,
                         CopyPart::Output,
-                        "Output",
+                        &caption,
                         Some(Self::OUTPUT_HEIGHT),
                     ));
                     rows.extend(self.excerpt_note(item, CopyPart::Output));
@@ -2404,8 +2505,9 @@ mod tests {
             runtime.cache.edit().insert(item.id.clone(), opened);
         }
 
+        let root = std::path::Path::new("/project");
         let builtin_cached = &runtime.cache[&builtin_read.id];
-        let builtin_drawn = drawn_call(&builtin_read.content, builtin_cached);
+        let builtin_drawn = drawn_call(&builtin_read.content, builtin_cached, root);
         assert!(!builtin_drawn.input);
         assert!(builtin_drawn.output == DrawnOutput::Text);
         let builtin_texts = collect(runtime.raw_detail(&builtin_read, builtin_cached, settings));
@@ -2426,7 +2528,7 @@ mod tests {
         );
 
         let shell_cached = &runtime.cache[&shell_read.id];
-        let shell_drawn = drawn_call(&shell_read.content, shell_cached);
+        let shell_drawn = drawn_call(&shell_read.content, shell_cached, root);
         assert!(shell_drawn.input);
         assert!(shell_drawn.output == DrawnOutput::Text);
         let shell_texts = collect(runtime.raw_detail(&shell_read, shell_cached, settings));
@@ -2441,6 +2543,279 @@ mod tests {
             shell_texts.iter().any(|text| text == "Output")
                 && shell_texts.iter().any(|text| text.contains("fn main()")),
             "shell Read command must keep its Output box: {shell_texts:?}"
+        );
+    }
+
+    #[test]
+    fn expanded_command_omits_box_when_header_already_shows_it_verbatim() {
+        let settings = design::markdown_settings(&cosmic::theme::active(), design::TEXT_TRANSCRIPT);
+        let make = |id: &str,
+                    action: chat::CommandAction,
+                    label: &str,
+                    command: &str,
+                    working_directory: &str,
+                    status: ToolStatus,
+                    exit_code: Option<i32>| chat::Item {
+            id: id.into(),
+            role: chat::Role::Assistant,
+            content: ItemContent::Command {
+                label: label.into(),
+                command: command.into(),
+                working_directory: working_directory.into(),
+                action,
+                status,
+                exit_code,
+                duration_ms: Some(2_000),
+                output: "14 passed".into(),
+            },
+            started_at: Some(1_000),
+            at: Some(3_000),
+        };
+        let short_run = make(
+            "short-run",
+            chat::CommandAction::Run,
+            "Run the auth tests",
+            "cargo test auth::",
+            "/project",
+            ToolStatus::Succeeded,
+            Some(0),
+        );
+        let long_run = make(
+            "long-run",
+            chat::CommandAction::Run,
+            "",
+            "cargo test --workspace --all-targets -- --nocapture auth::refresh::race",
+            "/project",
+            ToolStatus::Succeeded,
+            Some(0),
+        );
+        let multiline_run = make(
+            "multiline-run",
+            chat::CommandAction::Run,
+            "Check status",
+            "git status\ngit diff --stat",
+            "/project",
+            ToolStatus::Succeeded,
+            Some(0),
+        );
+        let other_dir_run = make(
+            "other-dir",
+            chat::CommandAction::Run,
+            "",
+            "cargo test",
+            "/project/crates/ui",
+            ToolStatus::Succeeded,
+            Some(0),
+        );
+        let builtin_search = make(
+            "builtin-search",
+            chat::CommandAction::Search,
+            "retry_policy",
+            "retry_policy",
+            "/project",
+            ToolStatus::Succeeded,
+            None,
+        );
+        let subdir_search = make(
+            "subdir-search",
+            chat::CommandAction::Search,
+            "retry_policy",
+            "retry_policy",
+            "/project/src/auth",
+            ToolStatus::Succeeded,
+            None,
+        );
+        let long_search = make(
+            "long-search",
+            chat::CommandAction::Search,
+            "retry_policy_with_a_very_long_regex_pattern_that_exceeds_header_width",
+            "retry_policy_with_a_very_long_regex_pattern_that_exceeds_header_width",
+            "/project",
+            ToolStatus::Succeeded,
+            None,
+        );
+        let omp_read = make(
+            "omp-read",
+            chat::CommandAction::Read,
+            "",
+            "/project/src/auth.rs",
+            "/project",
+            ToolStatus::Succeeded,
+            None,
+        );
+        let inherited_dir_read = make(
+            "inherited-dir-read",
+            chat::CommandAction::Read,
+            "src/auth.rs",
+            "/project/src/auth.rs",
+            "",
+            ToolStatus::Succeeded,
+            None,
+        );
+        let failed_run = make(
+            "failed-run",
+            chat::CommandAction::Run,
+            "Run cargo test auth::",
+            "cargo test auth::",
+            "/project",
+            ToolStatus::Failed,
+            Some(101),
+        );
+        let mut empty_failed_run = make(
+            "empty-failed-run",
+            chat::CommandAction::Run,
+            "",
+            "false",
+            "/project",
+            ToolStatus::Failed,
+            Some(1),
+        );
+        if let ItemContent::Command { output, .. } = &mut empty_failed_run.content {
+            output.clear();
+        }
+        let stopped_run = make(
+            "stopped-run",
+            chat::CommandAction::Run,
+            "",
+            "cargo test",
+            "/project",
+            ToolStatus::Stopped,
+            Some(130),
+        );
+        let items = [
+            short_run.clone(),
+            long_run.clone(),
+            multiline_run.clone(),
+            other_dir_run.clone(),
+            builtin_search.clone(),
+            subdir_search.clone(),
+            long_search.clone(),
+            omp_read.clone(),
+            inherited_dir_read.clone(),
+            failed_run.clone(),
+            empty_failed_run.clone(),
+            stopped_run.clone(),
+        ];
+        let (mut runtime, _handle) = super::super::view::prepared_runtime_for_test(&items);
+        runtime.session.launch.recipe.working_directory = std::path::PathBuf::from("/project");
+        for item in &items {
+            let previous = runtime.cache.edit().remove(&item.id);
+            let opened = CachedItem::updated(
+                &item.content,
+                runtime.syntax_theme,
+                previous,
+                true,
+                false,
+                None,
+            );
+            runtime.cache.edit().insert(item.id.clone(), opened);
+        }
+        let root = std::path::Path::new("/project");
+        assert!(!drawn_call(&short_run.content, &runtime.cache["short-run"], root).input);
+        assert!(drawn_call(&long_run.content, &runtime.cache["long-run"], root).input);
+        assert!(
+            drawn_call(
+                &multiline_run.content,
+                &runtime.cache["multiline-run"],
+                root
+            )
+            .input
+        );
+        assert!(drawn_call(&other_dir_run.content, &runtime.cache["other-dir"], root).input);
+        assert!(
+            !drawn_call(
+                &builtin_search.content,
+                &runtime.cache["builtin-search"],
+                root
+            )
+            .input
+        );
+        assert!(
+            !drawn_call(
+                &subdir_search.content,
+                &runtime.cache["subdir-search"],
+                root
+            )
+            .input
+        );
+        assert!(drawn_call(&long_search.content, &runtime.cache["long-search"], root).input);
+        assert!(!drawn_call(&omp_read.content, &runtime.cache["omp-read"], root).input);
+        assert!(
+            !drawn_call(
+                &inherited_dir_read.content,
+                &runtime.cache["inherited-dir-read"],
+                root
+            )
+            .input
+        );
+
+        // Empty-output failed command pins exit 1 in the header and shows plain
+        // "No output." below without repeating the exit code.
+        let mut empty_detail: Element<'_, Message> =
+            widget::column::with_children(runtime.raw_detail(
+                &empty_failed_run,
+                &runtime.cache["empty-failed-run"],
+                settings,
+            ))
+            .into();
+        let empty_texts =
+            super::super::test_support::texts(&mut empty_detail, iced::Size::new(500.0, 200.0));
+        assert!(
+            empty_texts.iter().any(|text| text == "No output.")
+                && !empty_texts.iter().any(|text| text.contains("exit 1")),
+            "empty failed command must not repeat exit code below header: {empty_texts:?}"
+        );
+
+        // Stopped command with non-zero exit still pins exit 130 in its header.
+        let mut stopped_header =
+            runtime.step_header(&stopped_run, &runtime.cache["stopped-run"], false);
+        let stopped_texts =
+            super::super::test_support::texts(&mut stopped_header, iced::Size::new(220.0, 80.0));
+        assert!(
+            stopped_texts.iter().any(|text| text == "exit 130"),
+            "stopped row header must keep exit code pinned: {stopped_texts:?}"
+        );
+
+        // A built-in subfolder search omits the duplicate pattern box and puts
+        // its folder on the Output header instead.
+        let mut search_detail: Element<'_, Message> = widget::column::with_children(
+            runtime.raw_detail(&subdir_search, &runtime.cache["subdir-search"], settings),
+        )
+        .into();
+        let search_texts =
+            super::super::test_support::texts(&mut search_detail, iced::Size::new(500.0, 300.0));
+        assert!(
+            search_texts.iter().any(|text| text == "Output · src/auth"),
+            "subfolder search must carry its directory on the Output header: {search_texts:?}"
+        );
+
+        // Failed short command keeps exit code visible in its row header (even
+        // narrow) without repeating it on the Output header or in a duplicate
+        // Command box or echo description.
+        let mut header = runtime.step_header(&failed_run, &runtime.cache["failed-run"], false);
+        let header_texts =
+            super::super::test_support::texts(&mut header, iced::Size::new(220.0, 80.0));
+        assert!(
+            header_texts.iter().any(|text| text == "exit 101"),
+            "failed row header must keep exit code pinned in narrow widths: {header_texts:?}"
+        );
+        let mut detail: Element<'_, Message> = widget::column::with_children(runtime.raw_detail(
+            &failed_run,
+            &runtime.cache["failed-run"],
+            settings,
+        ))
+        .into();
+        let detail_texts =
+            super::super::test_support::texts(&mut detail, iced::Size::new(500.0, 300.0));
+        assert!(
+            detail_texts.iter().any(|text| text == "Output"),
+            "expanded failed command must keep a clean Output header: {detail_texts:?}"
+        );
+        assert!(
+            !detail_texts.iter().any(|text| text == "Command"
+                || text == "Run cargo test auth::"
+                || text == "Output · exit 101"),
+            "expanded failed short command must omit redundant Command box, description, and repeated exit code: {detail_texts:?}"
         );
     }
 }

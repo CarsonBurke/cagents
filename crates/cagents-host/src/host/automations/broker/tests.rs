@@ -248,6 +248,23 @@ fn save_started(directory: &std::path::Path, firing: &Firing, boot: crate::model
     serde_json::to_writer(file, &started).unwrap();
 }
 
+/// Seeds an unlocked real owner lease and current-boot start record without a
+/// receipt, as when a spawned supervisor ended before finishing cleanup.
+fn save_unconfirmed_owner(root: &std::path::Path, firing: &Firing) {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    crate::secure_file::prepare_private_directory(root).unwrap();
+    let directory = root.join(firing.id.to_string());
+    crate::secure_file::prepare_private_directory(&directory).unwrap();
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(directory.join("lease"))
+        .unwrap();
+    save_started(&directory, firing, crate::daemon::read_boot_id().unwrap());
+}
+
 fn overdue_daily_schedule(
     definition: &mut crate::automations::Definition,
     now: u64,
@@ -278,6 +295,7 @@ fn manual_precheck_claim_defers_only_its_own_recovery_until_worker_publication()
             request,
             None,
             true,
+            None,
             &AccountRoute::Saved,
             200,
         )
@@ -292,6 +310,7 @@ fn manual_precheck_claim_defers_only_its_own_recovery_until_worker_publication()
             request,
             None,
             true,
+            None,
             &AccountRoute::Saved,
             201,
         )
@@ -302,7 +321,7 @@ fn manual_precheck_claim_defers_only_its_own_recovery_until_worker_publication()
     drop(retry_launching);
 
     // This other committed firing has no in-process launch custodian,
-    // exactly as after restart. Its absent receipt must remain uncertain.
+    // and its spawned owner ended without a receipt, exactly as after restart.
     let recovered = {
         let mut registry = handle.0.registry.lock().unwrap();
         let other = registry
@@ -328,6 +347,7 @@ fn manual_precheck_claim_defers_only_its_own_recovery_until_worker_publication()
             .unwrap()
             .firing
     };
+    save_unconfirmed_owner(&handle.0.root, &recovered);
     let observer = handle.clone();
     let observed_host = host.clone();
     let pending_id = claim.firing.id;
@@ -457,6 +477,7 @@ fn a_definition_that_can_no_longer_start_pauses_before_its_precheck() {
             Uuid::new_v4(),
             None,
             true,
+            None,
             &AccountRoute::Saved,
             200,
         )
@@ -708,7 +729,13 @@ fn a_deleted_folder_starts_nothing_and_is_told_the_same_by_hand_and_on_time() {
     let run_now = || {
         let request = Uuid::new_v4();
         let refusal = handle
-            .run_now(automation.id, automation.execution_revision, request, true)
+            .run_now(
+                automation.id,
+                automation.execution_revision,
+                request,
+                true,
+                None,
+            )
             .unwrap_err()
             .to_string();
         let registry = registry();
@@ -976,17 +1003,21 @@ fn failed_or_panicked_manual_launch_does_not_hide_missing_cleanup_forever() {
     for panic in [false, true] {
         let (_directory, host, handle, automation) = manual_precheck_fixture();
         let attempted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let (_claim, _launching) = handle
+            let (claim, _launching) = handle
                 .claim_manual(
                     automation.id,
                     1,
                     Uuid::new_v4(),
                     None,
                     true,
+                    None,
                     &AccountRoute::Saved,
                     200,
                 )
                 .unwrap();
+            // Owner spawned and recorded start before launch panicked/failed
+            // ahead of in-memory worker publication.
+            save_unconfirmed_owner(&handle.0.root, &claim.firing);
             if panic {
                 panic!("launch interrupted before owner publication");
             }
@@ -1072,6 +1103,7 @@ fn a_first_command_that_never_started_fails_without_blocking_its_automation() {
                 Uuid::new_v4(),
                 None,
                 true,
+                None,
                 &AccountRoute::Saved,
                 200,
             )
@@ -1213,6 +1245,7 @@ fn proposal_inspection_does_not_wake_scheduler_but_a_new_decline_does() {
             session_mode: SessionMode::Fresh,
             reuse_minutes: None,
             account_chosen: false,
+            command: None,
             precheck: None,
         };
         proposals.push(
@@ -1443,6 +1476,7 @@ fn an_automation_answering_prompts_stays_on_when_it_cannot_start() {
                 session_mode: SessionMode::Reuse,
                 reuse_minutes: None,
                 account_chosen: false,
+                command: None,
                 precheck: None,
             },
         )
@@ -1557,6 +1591,7 @@ fn a_retry_without_its_folder_pauses_only_an_automation_that_answers_no_prompts(
                 reuse_minutes: None,
                 account_chosen: false,
                 precheck: None,
+                command: None,
             },
         )
         .unwrap();
@@ -1619,9 +1654,9 @@ fn a_retry_without_its_folder_pauses_only_an_automation_that_answers_no_prompts(
     }
 }
 
-/// A provider that dies under a run pauses an automation until a person has
-/// looked, but one answering prompts only reads, and pausing it would leave
-/// every later prompt waiting. Its agent is closed and it stays on.
+/// A provider that exits under a run is known to be gone, so its automation
+/// stays on and the next run goes on in the same chat. One answering prompts
+/// only reads: its agent is closed, and the next prompt starts afresh.
 #[test]
 fn an_automation_answering_prompts_outlives_its_provider() {
     use crate::{
@@ -1659,6 +1694,7 @@ fn an_automation_answering_prompts_outlives_its_provider() {
             session_mode: SessionMode::Reuse,
             reuse_minutes: None,
             account_chosen: false,
+            command: None,
             precheck: None,
         };
         let automation = service::create(&host, definition.clone()).unwrap();
@@ -1713,13 +1749,7 @@ fn an_automation_answering_prompts_outlives_its_provider() {
         };
         agent_execution::dispatch_accepted(&host, accepted.clone()).unwrap();
         let run = settled(&host, accepted.run.id);
-        assert!(
-            matches!(
-                run.state,
-                crate::agent_execution::State::Failed | crate::agent_execution::State::Interrupted
-            ),
-            "{run:?}"
-        );
+        assert!(run.provider_exit().is_some(), "{run:?}");
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         let ended = loop {
             let firing = registry
@@ -1729,10 +1759,9 @@ fn an_automation_answering_prompts_outlives_its_provider() {
                 .unwrap()
                 .unwrap();
             if firing.release_pending {
-                // Past the few seconds a finished provider gets to settle.
-                let settled = if answers { 0 } else { 10_000 };
-                let now = service::now().unwrap() + settled;
-                handle.release_run(&host, &firing, now).unwrap();
+                handle
+                    .release_run(&host, &firing, service::now().unwrap())
+                    .unwrap();
             }
             let ended = registry.lock().unwrap().automation(automation.id).unwrap();
             if ended.active_firing.is_none() || !ended.enabled {
@@ -1741,20 +1770,12 @@ fn an_automation_answering_prompts_outlives_its_provider() {
             assert!(std::time::Instant::now() < deadline, "{ended:?}");
             std::thread::sleep(Duration::from_millis(10));
         };
-        assert_eq!(ended.enabled, answers, "{ended:?}");
-        assert_eq!(ended.blocked.is_none(), answers, "{ended:?}");
-        if answers {
-            assert_eq!(ended.active_firing, None);
-            assert_eq!(ended.reuse_agent, None, "the next run starts afresh");
-            assert!(
-                registry
-                    .lock()
-                    .unwrap()
-                    .agent(accepted.agent.id)
-                    .unwrap()
-                    .closed
-            );
-        }
+        assert!(ended.enabled && ended.blocked.is_none(), "{ended:?}");
+        assert_eq!(ended.active_firing, None);
+        let kept = (!answers).then_some(accepted.agent.id);
+        assert_eq!(ended.reuse_agent, kept, "the chat the next run goes on in");
+        let agent = registry.lock().unwrap().agent(accepted.agent.id).unwrap();
+        assert_eq!(agent.closed, answers);
     }
 }
 
@@ -1801,6 +1822,7 @@ impl OneChat {
                 reuse_minutes: None,
                 account_chosen: false,
                 precheck: None,
+                command: None,
             },
         )
         .unwrap();
@@ -1861,6 +1883,19 @@ impl OneChat {
             crate::agent_execution::State::Succeeded,
             "{run:?}"
         );
+        run
+    }
+
+    /// Runs once with the fixture's provider ending in the middle of it, as
+    /// `flag` has it.
+    fn cut_short(&self, flag: &str, now: u64) -> crate::agent_execution::Run {
+        let flag = self.root.join(flag);
+        std::fs::write(&flag, "").unwrap();
+        let run = agent_execution::tests::settled(&self.host, self.start(now).run.id);
+        std::fs::remove_file(flag).unwrap();
+        let id = self.chat_id(run.agent);
+        let chat = self.host.lock().unwrap().chats[&id].handle();
+        soon("the provider ending", || chat.is_completed());
         run
     }
 
@@ -2181,6 +2216,99 @@ fn an_automation_keeps_a_chat_whose_provider_is_only_stopped_for_now() {
     assert_eq!(released.reuse_agent, Some(run.agent));
 }
 
+/// A chat whose provider crashes under every run would spend one at each
+/// occurrence, so the second in a row pauses its automation. Once a person
+/// ends the chat, the automation is theirs to enable, with a new chat.
+#[test]
+fn an_automation_stops_when_its_provider_crashes_in_two_runs_in_a_row() {
+    if agent_execution::tests::isolated(
+        "host::automations::broker::tests::an_automation_stops_when_its_provider_crashes_in_two_runs_in_a_row",
+    )
+    .is_some()
+    {
+        return;
+    }
+    let fixture = OneChat::new();
+    let mut first = fixture.succeed(200);
+    assert_eq!(fixture.release(first.id).reuse_agent, Some(first.agent));
+    let second = fixture.cut_short("crash-mid-turn", 400);
+    assert_eq!(second.agent, first.agent);
+    assert!(second.provider_exit().is_some(), "{second:?}");
+    // As if the run before it had crashed too. This fixture's provider can't
+    // open its chat again to do so.
+    first.state = second.state;
+    first.result = second.result.clone();
+    fixture
+        .registry
+        .lock()
+        .unwrap()
+        .fixture_connection()
+        .execute(
+            "UPDATE agent_runs SET state='failed',record=?2 WHERE id=?1",
+            [first.id.to_string(), serde_json::to_string(&first).unwrap()],
+        )
+        .unwrap();
+
+    let firing = fixture.firing(second.id);
+    // Looked at again on every later tick, it says the same.
+    for _ in 0..2 {
+        let now = service::now().unwrap();
+        fixture
+            .handle
+            .release_run(&fixture.host, &firing, now)
+            .unwrap();
+        let paused = fixture.saved();
+        assert!(!paused.enabled, "{paused:?}");
+        assert_eq!(paused.blocked.as_deref(), Some(EXITED_AGAIN));
+        assert_eq!(paused.active_firing, Some(firing.id));
+    }
+
+    let agent = fixture
+        .registry
+        .lock()
+        .unwrap()
+        .agent(second.agent)
+        .unwrap();
+    agent_execution::close_owned(&fixture.host, &agent.origin, agent.id, None).unwrap();
+    let now = service::now().unwrap();
+    fixture
+        .handle
+        .release_run(&fixture.host, &firing, now)
+        .unwrap();
+    let ended = fixture.saved();
+    assert!(!ended.enabled && ended.blocked.is_none(), "{ended:?}");
+    assert_eq!((ended.active_firing, ended.reuse_agent), (None, None));
+}
+
+/// A provider that ends without a failure leaves open what became of the run,
+/// so a person has to look before the automation goes on.
+#[test]
+fn an_automation_stops_when_a_run_in_its_chat_is_interrupted() {
+    if agent_execution::tests::isolated(
+        "host::automations::broker::tests::an_automation_stops_when_a_run_in_its_chat_is_interrupted",
+    )
+    .is_some()
+    {
+        return;
+    }
+    let fixture = OneChat::new();
+    let run = fixture.cut_short("exit-before-result", 200);
+    assert_eq!(
+        run.state,
+        crate::agent_execution::State::Interrupted,
+        "{run:?}"
+    );
+    let firing = fixture.firing(run.id);
+    let now = service::now().unwrap();
+    fixture
+        .handle
+        .release_run(&fixture.host, &firing, now)
+        .unwrap();
+    let paused = fixture.saved();
+    assert!(!paused.enabled && paused.blocked.is_some(), "{paused:?}");
+    assert_eq!(paused.active_firing, Some(firing.id));
+}
+
 #[test]
 fn busy_cleanup_preserves_schedule_and_never_reenables_explicit_pause() {
     use crate::{
@@ -2236,6 +2364,7 @@ fn busy_cleanup_preserves_schedule_and_never_reenables_explicit_pause() {
                     session_mode: mode,
                     reuse_minutes: None,
                     account_chosen: false,
+                    command: None,
                     precheck: None,
                 },
             )
@@ -2669,6 +2798,7 @@ fn update_write_gate_defers_precheck_observation_without_blocking_scheduler_shut
         unsent: Mutex::default(),
         unretired: Mutex::default(),
     }));
+    save_unconfirmed_owner(&handle.0.root, &claim.firing);
     let gate = host.lock().unwrap().control_gate.clone();
     let exclusive = gate.exclusive();
     assert_eq!(
@@ -3088,6 +3218,7 @@ fn crash_recovered_accepted_firing_retries_immediately_while_failed_firing_backs
                 reuse_minutes: None,
                 account_chosen: false,
                 precheck: None,
+                command: None,
             },
         )
         .unwrap();
@@ -3206,4 +3337,941 @@ fn crash_recovered_accepted_firing_retries_immediately_while_failed_firing_backs
             .unwrap()
     );
     assert!(!handle.0.unsent.lock().unwrap().contains_key(&in_flight_run));
+}
+
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "a precheck needs a subreaper to prove its executor's tree is gone, which Darwin lacks (#4045)"
+)]
+fn unlaunched_precheck_claim_runs_once_after_restart_for_manual_scheduled_and_merge() {
+    use crate::{
+        agent_execution::Destination,
+        automations::{
+            Definition, Occurrence, Precheck, PromptScope, Schedule, SchedulePattern, SkipReason,
+            When, merges::Merge,
+        },
+        host::agent_execution::tests::{fixture, isolated},
+    };
+    use std::{io::Write, os::unix::fs::OpenOptionsExt};
+
+    if isolated(
+        "host::automations::broker::tests::unlaunched_precheck_claim_runs_once_after_restart_for_manual_scheduled_and_merge",
+    )
+    .is_some()
+    {
+        return;
+    }
+    let (host, request, path) = fixture();
+    let Destination::New(spec) = request.destination else {
+        unreachable!()
+    };
+    let project = spec.target.directory.clone();
+    let registry = agent_execution::registry(&host).unwrap();
+    let now = service::now().unwrap();
+
+    for kind in ["manual", "scheduled", "merge"] {
+        let observation = format!("obs-{kind}");
+        let when = if kind == "merge" {
+            When::PullRequestMerged {
+                scope: PromptScope::Project,
+            }
+        } else {
+            When::Schedule(Schedule {
+                pattern: SchedulePattern::Hourly { minute: 0 },
+                timezone: "UTC".into(),
+            })
+        };
+        let automation = service::create(
+            &host,
+            Definition {
+                name: format!("Unlaunched {kind}"),
+                prompt: "Must never launch a provider".into(),
+                agent: spec.clone(),
+                when,
+                builtin: None,
+                visibility: None,
+                session_mode: SessionMode::Fresh,
+                reuse_minutes: None,
+                account_chosen: false,
+                command: None,
+                precheck: Some(Precheck {
+                    command: format!("printf 'checked\\n' >> {observation}; exit 1"),
+                    timeout_seconds: 5,
+                }),
+            },
+        )
+        .unwrap();
+
+        // Commit the claim in Prechecking without launching a Worker,
+        // simulating daemon loss right after claim commit.
+        let claim = {
+            let mut store = registry.lock().unwrap();
+            match kind {
+                "manual" => {
+                    // Manual runs even while the automation itself is disabled.
+                    assert!(!automation.enabled);
+                    store
+                        .claim_automation(
+                            automation.id,
+                            automation.execution_revision,
+                            None,
+                            Trigger::Manual {
+                                request: Uuid::new_v4(),
+                            },
+                            None,
+                            true,
+                            None,
+                            now,
+                        )
+                        .unwrap()
+                }
+                "scheduled" => {
+                    let due = Occurrence {
+                        due_ms: now,
+                        local: "2026-01-01T00:00".into(),
+                    };
+                    let next = Occurrence {
+                        due_ms: now + 3_600_000,
+                        local: "2026-01-01T01:00".into(),
+                    };
+                    let enabled = store
+                        .set_automation_enabled(
+                            automation.id,
+                            automation.revision,
+                            Some(due.clone()),
+                            true,
+                            now,
+                        )
+                        .unwrap();
+                    store
+                        .claim_automation(
+                            enabled.id,
+                            enabled.execution_revision,
+                            Some(&due),
+                            Trigger::Scheduled {
+                                occurrence: due.clone(),
+                            },
+                            Some(next),
+                            false,
+                            None,
+                            now,
+                        )
+                        .unwrap()
+                }
+                "merge" => {
+                    let enabled = store
+                        .set_event_automation_enabled(
+                            automation.id,
+                            automation.revision,
+                            true,
+                            true,
+                            now,
+                        )
+                        .unwrap();
+                    let merge = Merge {
+                        project: project.clone(),
+                        repository: "owner/code".into(),
+                        number: 42,
+                        title: "Merged fixture".into(),
+                        url: "https://github.com/owner/code/pull/42".into(),
+                        merged_at: "2026-01-01T00:00:00Z".into(),
+                        merged_ms: 1,
+                        worktree: project.clone(),
+                        branch: "fixture".into(),
+                        uncommitted: Some(false),
+                    };
+                    store
+                        .claim_automation(
+                            enabled.id,
+                            enabled.execution_revision,
+                            None,
+                            merge.trigger(Uuid::new_v4()),
+                            None,
+                            false,
+                            Some(&merge.input()),
+                            now,
+                        )
+                        .unwrap()
+                }
+                _ => unreachable!(),
+            }
+        };
+        assert_eq!(claim.firing.state, FiringState::Prechecking);
+        assert!(claim.accepted.is_none());
+
+        let handle = idle_handle(&host, &registry, &path);
+        if kind == "scheduled" {
+            // Also exercise pre-lease partial files (request + staging temp)
+            // left by a crash inside prepare_launch before creating lease.
+            crate::secure_file::prepare_private_directory(&handle.0.root).unwrap();
+            let partial = handle.0.root.join(claim.firing.id.to_string());
+            crate::secure_file::prepare_private_directory(&partial).unwrap();
+            for name in ["request".to_owned(), format!(".request-{}", Uuid::new_v4())] {
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(partial.join(name))
+                    .unwrap()
+                    .write_all(b"{}")
+                    .unwrap();
+            }
+        }
+
+        assert!(
+            handle
+                .observe_precheck(&host, &claim.firing, now + 10)
+                .unwrap(),
+            "{kind}: unlaunched precheck must launch and request polling"
+        );
+        assert!(
+            handle
+                .0
+                .workers
+                .lock()
+                .unwrap()
+                .contains_key(&claim.firing.id)
+        );
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            let current = registry
+                .lock()
+                .unwrap()
+                .automation_firing(claim.firing.id)
+                .unwrap();
+            if current.state == FiringState::Skipped {
+                assert_eq!(current.skip, Some(SkipReason::PrecheckExit));
+                assert!(current.run.is_none());
+                break;
+            }
+            assert!(
+                !matches!(
+                    current.state,
+                    FiringState::Failed | FiringState::Interrupted
+                ),
+                "{kind}: recovered precheck settled unexpectedly: {current:?}"
+            );
+            assert!(
+                Instant::now() < deadline,
+                "{kind}: recovered precheck did not finish: {current:?}"
+            );
+            handle.observe_precheck(&host, &current, now + 20).unwrap();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let saved = registry.lock().unwrap().automation(automation.id).unwrap();
+        assert_eq!(saved.active_firing, None);
+        assert_eq!(saved.blocked, None);
+        assert!(
+            registry
+                .lock()
+                .unwrap()
+                .automation_update_blockers()
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            std::fs::read_to_string(project.join(&observation)).unwrap(),
+            "checked\n",
+            "{kind}: precheck must execute once"
+        );
+        // Subsequent scheduler tick must not repeat the check.
+        handle.tick(&host).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(project.join(&observation)).unwrap(),
+            "checked\n",
+            "{kind}: tick must not repeat the recovered precheck"
+        );
+    }
+}
+
+#[test]
+fn unlaunched_precheck_claim_honors_cancel_and_disable_without_running() {
+    use crate::{
+        agent_execution::Destination,
+        automations::{
+            Definition, Occurrence, Precheck, PromptScope, Schedule, SchedulePattern, SkipReason,
+            When, merges::Merge,
+        },
+        host::agent_execution::tests::{fixture, isolated},
+    };
+
+    if isolated(
+        "host::automations::broker::tests::unlaunched_precheck_claim_honors_cancel_and_disable_without_running",
+    )
+    .is_some()
+    {
+        return;
+    }
+    let (host, request, path) = fixture();
+    let Destination::New(spec) = request.destination else {
+        unreachable!()
+    };
+    let project = spec.target.directory.clone();
+    let registry = agent_execution::registry(&host).unwrap();
+    let handle = idle_handle(&host, &registry, &path);
+    let now = service::now().unwrap();
+    let cleanup_evidence = |firing_id: Uuid| -> Option<String> {
+        let db = rusqlite::Connection::open(&path).unwrap();
+        rusqlite::OptionalExtension::optional(db.query_row(
+            "SELECT evidence FROM automation_precheck_history_cleanup WHERE firing=?1",
+            [firing_id.to_string()],
+            |row| row.get(0),
+        ))
+        .unwrap()
+    };
+    let make_definition = |name: &str, when: When| Definition {
+        name: name.into(),
+        prompt: "Must never run".into(),
+        agent: spec.clone(),
+        when,
+        builtin: None,
+        visibility: None,
+        session_mode: SessionMode::Fresh,
+        reuse_minutes: None,
+        account_chosen: false,
+        command: None,
+        precheck: Some(Precheck {
+            command: "printf 'ran\\n' >> obs-never; exit 1".into(),
+            timeout_seconds: 5,
+        }),
+    };
+
+    // 1. Cancel requested before restart settles directly to Cancelled.
+    let manual = service::create(
+        &host,
+        make_definition(
+            "Cancelled unlaunched",
+            When::Schedule(Schedule {
+                pattern: SchedulePattern::Hourly { minute: 0 },
+                timezone: "UTC".into(),
+            }),
+        ),
+    )
+    .unwrap();
+    let cancelled_firing = {
+        let mut store = registry.lock().unwrap();
+        let claim = store
+            .claim_automation(
+                manual.id,
+                manual.execution_revision,
+                None,
+                Trigger::Manual {
+                    request: Uuid::new_v4(),
+                },
+                None,
+                true,
+                None,
+                now,
+            )
+            .unwrap();
+        store
+            .cancel_unstarted_automation_firing(manual.id, claim.firing.id, now + 5)
+            .unwrap()
+    };
+    assert!(cancelled_firing.cancel_requested);
+    assert!(
+        !handle
+            .observe_precheck(&host, &cancelled_firing, now + 10)
+            .unwrap()
+    );
+    {
+        let store = registry.lock().unwrap();
+        let settled = store.automation_firing(cancelled_firing.id).unwrap();
+        assert_eq!(settled.state, FiringState::Cancelled);
+        let saved = store.automation(manual.id).unwrap();
+        assert_eq!((saved.active_firing, saved.blocked), (None, None));
+        assert!(store.automation_update_blockers().unwrap().is_empty());
+    }
+    assert_eq!(
+        cleanup_evidence(cancelled_firing.id).as_deref(),
+        Some("not_launched")
+    );
+
+    // 2. Disabling a merge automation before recovery skips without running.
+    let merge_auto = service::create(
+        &host,
+        make_definition(
+            "Disabled merge unlaunched",
+            When::PullRequestMerged {
+                scope: PromptScope::Project,
+            },
+        ),
+    )
+    .unwrap();
+    let disabled_firing = {
+        let mut store = registry.lock().unwrap();
+        let enabled = store
+            .set_event_automation_enabled(merge_auto.id, merge_auto.revision, true, true, now)
+            .unwrap();
+        let merge = Merge {
+            project: project.clone(),
+            repository: "owner/code".into(),
+            number: 99,
+            title: "Disabled merge".into(),
+            url: "https://github.com/owner/code/pull/99".into(),
+            merged_at: "2026-01-01T00:00:00Z".into(),
+            merged_ms: 1,
+            worktree: project.clone(),
+            branch: "fixture".into(),
+            uncommitted: Some(false),
+        };
+        let claim = store
+            .claim_automation(
+                enabled.id,
+                enabled.execution_revision,
+                None,
+                merge.trigger(Uuid::new_v4()),
+                None,
+                false,
+                Some(&merge.input()),
+                now,
+            )
+            .unwrap();
+        store
+            .set_event_automation_enabled(enabled.id, enabled.revision, false, false, now + 5)
+            .unwrap();
+        claim.firing
+    };
+    assert!(
+        !handle
+            .observe_precheck(&host, &disabled_firing, now + 10)
+            .unwrap()
+    );
+    {
+        let store = registry.lock().unwrap();
+        let settled = store.automation_firing(disabled_firing.id).unwrap();
+        assert_eq!(settled.state, FiringState::Skipped);
+        assert_eq!(settled.skip, Some(SkipReason::DefinitionChanged));
+        let saved = store.automation(merge_auto.id).unwrap();
+        assert_eq!((saved.active_firing, saved.blocked), (None, None));
+    }
+    assert_eq!(
+        cleanup_evidence(disabled_firing.id).as_deref(),
+        Some("not_launched")
+    );
+
+    // 3. Disabling and re-enabling a scheduled automation bumps
+    //    execution_revision, so the stale unlaunched firing skips without running.
+    let scheduled = service::create(
+        &host,
+        make_definition(
+            "Revision-bumped unlaunched",
+            When::Schedule(Schedule {
+                pattern: SchedulePattern::Hourly { minute: 0 },
+                timezone: "UTC".into(),
+            }),
+        ),
+    )
+    .unwrap();
+    let stale_firing = {
+        let mut store = registry.lock().unwrap();
+        let due = Occurrence {
+            due_ms: now,
+            local: "2026-01-01T00:00".into(),
+        };
+        let next = Occurrence {
+            due_ms: now + 3_600_000,
+            local: "2026-01-01T01:00".into(),
+        };
+        let enabled = store
+            .set_automation_enabled(
+                scheduled.id,
+                scheduled.revision,
+                Some(due.clone()),
+                true,
+                now,
+            )
+            .unwrap();
+        let claim = store
+            .claim_automation(
+                enabled.id,
+                enabled.execution_revision,
+                Some(&due),
+                Trigger::Scheduled {
+                    occurrence: due.clone(),
+                },
+                Some(next.clone()),
+                false,
+                None,
+                now,
+            )
+            .unwrap();
+        let disabled = store
+            .set_automation_enabled(enabled.id, enabled.revision, None, false, now + 5)
+            .unwrap();
+        let reenabled = store
+            .set_automation_enabled(disabled.id, disabled.revision, Some(next), true, now + 6)
+            .unwrap();
+        assert!(reenabled.enabled);
+        assert_ne!(reenabled.execution_revision, claim.firing.revision);
+        claim.firing
+    };
+    assert!(
+        !handle
+            .observe_precheck(&host, &stale_firing, now + 10)
+            .unwrap()
+    );
+    {
+        let store = registry.lock().unwrap();
+        let settled = store.automation_firing(stale_firing.id).unwrap();
+        assert_eq!(settled.state, FiringState::Skipped);
+        assert_eq!(settled.skip, Some(SkipReason::DefinitionChanged));
+        let saved = store.automation(scheduled.id).unwrap();
+        assert_eq!((saved.active_firing, saved.blocked), (None, None));
+        assert!(saved.enabled);
+    }
+    assert_eq!(
+        cleanup_evidence(stale_firing.id).as_deref(),
+        Some("not_launched")
+    );
+    assert!(
+        !project.join("obs-never").exists(),
+        "none of the cancelled, disabled, or superseded firings may run"
+    );
+}
+
+#[test]
+fn unreadable_lease_stays_interrupted_and_blocks_updates() {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt, symlink};
+
+    let cases: &[&str] = if unsafe { libc::geteuid() } != 0 {
+        &["world-readable", "dangling-symlink", "unreadable"]
+    } else {
+        &["world-readable", "dangling-symlink"]
+    };
+    for &case in cases {
+        let (_directory, host, handle, automation) = manual_precheck_fixture();
+        let (claim, launching) = handle
+            .claim_manual(
+                automation.id,
+                1,
+                Uuid::new_v4(),
+                None,
+                true,
+                None,
+                &AccountRoute::Saved,
+                200,
+            )
+            .unwrap();
+        drop(launching);
+        crate::secure_file::prepare_private_directory(&handle.0.root).unwrap();
+        let directory = handle.0.root.join(claim.firing.id.to_string());
+        crate::secure_file::prepare_private_directory(&directory).unwrap();
+        let lease = directory.join("lease");
+        match case {
+            "world-readable" => {
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(&lease)
+                    .unwrap();
+                std::fs::set_permissions(&lease, std::fs::Permissions::from_mode(0o644)).unwrap();
+            }
+            "dangling-symlink" => {
+                symlink(handle.0.root.join("missing"), &lease).unwrap();
+            }
+            "unreadable" => {
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(&lease)
+                    .unwrap();
+                std::fs::set_permissions(&lease, std::fs::Permissions::from_mode(0o000)).unwrap();
+            }
+            _ => unreachable!(),
+        }
+        assert!(
+            !handle.observe_precheck(&host, &claim.firing, 300).unwrap(),
+            "case {case}"
+        );
+        let (interrupted, audit_count) = {
+            let registry = handle.0.registry.lock().unwrap();
+            let firing = registry.automation_firing(claim.firing.id).unwrap();
+            assert_eq!(firing.state, FiringState::Interrupted, "case {case}");
+            let saved = registry.automation(automation.id).unwrap();
+            assert_eq!(saved.active_firing, Some(firing.id), "case {case}");
+            assert!(saved.blocked.is_some(), "case {case}");
+            assert_eq!(
+                registry.automation_update_blockers().unwrap().len(),
+                1,
+                "case {case}"
+            );
+            let count = registry
+                .automation_audit(automation.id, None, 20)
+                .unwrap()
+                .events
+                .len();
+            (firing, count)
+        };
+        assert!(lease.symlink_metadata().is_ok(), "case {case}");
+        // Repeated observation stays interrupted without duplicating audit entries.
+        assert!(
+            !handle.observe_precheck(&host, &interrupted, 400).unwrap(),
+            "case {case}"
+        );
+        let registry = handle.0.registry.lock().unwrap();
+        assert_eq!(
+            registry.automation_firing(interrupted.id).unwrap().state,
+            FiringState::Interrupted
+        );
+        assert_eq!(registry.automation_update_blockers().unwrap().len(), 1);
+        assert_eq!(
+            registry
+                .automation_audit(automation.id, None, 20)
+                .unwrap()
+                .events
+                .len(),
+            audit_count
+        );
+    }
+}
+
+#[test]
+fn already_stuck_unlaunched_precheck_comes_free_without_reboot() {
+    use crate::{
+        automations::{DirectoryIdentity, LifecycleCause, Occurrence},
+        host::model::Registry,
+        model::{BootId, HostIncarnation, HostSessionId, HostSessionProof, ProjectKind},
+        workspace_model::ModelEdit,
+    };
+    use std::{
+        io::Write,
+        os::unix::fs::{MetadataExt, OpenOptionsExt},
+    };
+
+    for legacy_synthetic in [true, false] {
+        let directory = tempfile::tempdir().unwrap();
+        let project = directory.path().join("project");
+        std::fs::create_dir(&project).unwrap();
+        let db_path = directory.path().join("model.sqlite3");
+        let mut model = Registry::at(&db_path).unwrap();
+        model
+            .apply(&ModelEdit::OpenProject {
+                repository: project.clone(),
+                name: "Stuck fixture".into(),
+                kind: ProjectKind::Folder,
+            })
+            .unwrap();
+        let meta = project.metadata().unwrap();
+        let identity = DirectoryIdentity {
+            device: meta.dev(),
+            inode: meta.ino(),
+        };
+        let definition = serde_json::from_value(serde_json::json!({
+            "name": "Stuck check",
+            "prompt": "Must never run",
+            "agent": {
+                "provider": "Claude",
+                "account": null,
+                "target": {"repository": project, "directory": project, "channel": null},
+                "surface": "Chat",
+                "model": null,
+                "permission_mode": null
+            },
+            "schedule": {"pattern": {"daily": {"hour": 9, "minute": 0}}, "timezone": "UTC"},
+            "session_mode": "fresh",
+            "precheck": {"command": "printf 'ran\\n' >> obs; exit 1", "timeout_seconds": 5}
+        }))
+        .unwrap();
+        let automation = model.create_automation(definition, 100, identity).unwrap();
+        let enabled = model
+            .set_automation_enabled(
+                automation.id,
+                automation.revision,
+                Some(Occurrence {
+                    due_ms: u64::MAX / 2,
+                    local: "2099-01-01T00:00".into(),
+                }),
+                true,
+                150,
+            )
+            .unwrap();
+        let claim = model
+            .claim_automation(
+                enabled.id,
+                enabled.execution_revision,
+                None,
+                Trigger::Manual {
+                    request: Uuid::new_v4(),
+                },
+                None,
+                true,
+                None,
+                200,
+            )
+            .unwrap();
+        // Simulate an earlier daemon blocking this firing as Interrupted.
+        model
+            .interrupt_automation_precheck(
+                claim.firing.id,
+                "cagents can't tell whether its first command has ended. Restarting the computer it runs on clears this".into(),
+                250,
+            )
+            .unwrap();
+        let interrupted = model.automation_firing(claim.firing.id).unwrap();
+        assert_eq!(interrupted.state, FiringState::Interrupted);
+        assert_eq!(model.automation_update_blockers().unwrap().len(), 1);
+        let pending_before = model.pending_automation_notifications(100).unwrap();
+        assert_eq!(pending_before.len(), 1);
+        assert_eq!(
+            pending_before[0].event().cause,
+            LifecycleCause::PrecheckInterrupted
+        );
+        assert_eq!(pending_before[0].event().firing, Some(interrupted.id));
+
+        let mut state = HostState::new(HostSessionProof {
+            host_session_id: HostSessionId::new("stuck-recovery"),
+            boot_id: BootId::new("same-boot"),
+            host_incarnation: HostIncarnation::new("stuck-recovery"),
+        });
+        state.install_model(model);
+        let host = Arc::new(HostLock::new(state));
+        let registry = agent_execution::registry(&host).unwrap();
+        let root = directory.path().join("prechecks");
+        let firing_dir = root.join(interrupted.id.to_string());
+        if legacy_synthetic {
+            // Era 1: synthetic started (pid: 0, start: 0) + b"null" lease in same boot.
+            crate::secure_file::prepare_private_directory(&root).unwrap();
+            crate::secure_file::prepare_private_directory(&firing_dir).unwrap();
+            let started = serde_json::json!({
+                "firing": interrupted.id,
+                "revision": interrupted.revision,
+                "boot": crate::daemon::read_boot_id().unwrap(),
+                "pid": 0,
+                "start": 0,
+            });
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(firing_dir.join("started"))
+                .unwrap()
+                .write_all(&serde_json::to_vec(&started).unwrap())
+                .unwrap();
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(firing_dir.join("lease"))
+                .unwrap()
+                .write_all(b"null")
+                .unwrap();
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(firing_dir.join("request"))
+                .unwrap()
+                .write_all(b"{}")
+                .unwrap();
+        }
+        let handle = Handle(Arc::new(Inner {
+            host: Arc::downgrade(&host),
+            registry: registry.clone(),
+            root: root.clone(),
+            wake: Wake::default(),
+            workers: Mutex::default(),
+            launching: Mutex::default(),
+            cleanup: Mutex::new(None),
+            attention: Mutex::default(),
+            notifications: Mutex::default(),
+            sign_in_notices: Mutex::default(),
+            slots: Mutex::default(),
+            unsent: Mutex::default(),
+            unretired: Mutex::default(),
+        }));
+
+        // Same boot, no reboot: observation frees the stuck firing cleanly.
+        assert!(!handle.observe_precheck(&host, &interrupted, 300).unwrap());
+        assert!(
+            !firing_dir.exists(),
+            "legacy_synthetic={legacy_synthetic}: precheck directory must be discarded"
+        );
+        assert!(
+            !project.join("obs").exists(),
+            "stale Interrupted firing must never be resurrected"
+        );
+        {
+            let mut store = registry.lock().unwrap();
+            let saved = store.automation(automation.id).unwrap();
+            assert_eq!(saved.active_firing, None);
+            assert_eq!(saved.blocked, None);
+            assert!(!saved.enabled, "enabled must remain false after recovery");
+            let settled = store.automation_firing(interrupted.id).unwrap();
+            assert_eq!(settled.state, FiringState::Interrupted);
+            assert_eq!(settled.run, None);
+            assert!(store.automation_update_blockers().unwrap().is_empty());
+            assert!(
+                store
+                    .pending_automation_notifications(100)
+                    .unwrap()
+                    .is_empty(),
+                "pending PrecheckInterrupted notification must be suppressed"
+            );
+            let latest = store
+                .automation_audit(automation.id, None, 10)
+                .unwrap()
+                .events
+                .remove(0);
+            assert_eq!(latest.cause, LifecycleCause::PrecheckRecovered);
+            assert_eq!(latest.firing, Some(interrupted.id));
+            assert!(!latest.blocked);
+            assert!(!latest.enabled);
+            // The automation can now be re-enabled normally without rebooting.
+            let reenabled = store
+                .set_automation_enabled(
+                    saved.id,
+                    saved.revision,
+                    Some(Occurrence {
+                        due_ms: u64::MAX / 2,
+                        local: "2099-01-01T00:00".into(),
+                    }),
+                    true,
+                    350,
+                )
+                .unwrap();
+            assert!(reenabled.enabled);
+        }
+        let db = rusqlite::Connection::open(&db_path).unwrap();
+        let evidence: String = db
+            .query_row(
+                "SELECT evidence FROM automation_precheck_history_cleanup WHERE firing=?1 AND revision=?2",
+                rusqlite::params![interrupted.id.to_string(), interrupted.revision],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(evidence, "not_launched");
+    }
+}
+
+#[test]
+fn unlaunched_precheck_claim_with_deleted_target_fails_cleanly_without_looping() {
+    use crate::{
+        automations::{DirectoryIdentity, Occurrence},
+        host::model::Registry,
+        model::{BootId, HostIncarnation, HostSessionId, HostSessionProof, ProjectKind},
+        workspace_model::ModelEdit,
+    };
+    use std::os::unix::fs::MetadataExt;
+
+    let directory = tempfile::tempdir().unwrap();
+    let project = directory.path().join("project");
+    std::fs::create_dir(&project).unwrap();
+    let db_path = directory.path().join("model.sqlite3");
+    let mut model = Registry::at(&db_path).unwrap();
+    model
+        .apply(&ModelEdit::OpenProject {
+            repository: project.clone(),
+            name: "Vanished target fixture".into(),
+            kind: ProjectKind::Folder,
+        })
+        .unwrap();
+    let meta = project.metadata().unwrap();
+    let identity = DirectoryIdentity {
+        device: meta.dev(),
+        inode: meta.ino(),
+    };
+    let definition = serde_json::from_value(serde_json::json!({
+        "name": "Deleted target check",
+        "prompt": "Must never run",
+        "agent": {
+            "provider": "Claude",
+            "account": null,
+            "target": {"repository": project, "directory": project, "channel": null},
+            "surface": "Chat",
+            "model": null,
+            "permission_mode": null
+        },
+        "schedule": {"pattern": {"daily": {"hour": 9, "minute": 0}}, "timezone": "UTC"},
+        "session_mode": "fresh",
+        "precheck": {"command": "exit 0", "timeout_seconds": 5}
+    }))
+    .unwrap();
+    let automation = model.create_automation(definition, 100, identity).unwrap();
+    let enabled = model
+        .set_automation_enabled(
+            automation.id,
+            automation.revision,
+            Some(Occurrence {
+                due_ms: u64::MAX / 2,
+                local: "2099-01-01T00:00".into(),
+            }),
+            true,
+            150,
+        )
+        .unwrap();
+    let claim = model
+        .claim_automation(
+            enabled.id,
+            enabled.execution_revision,
+            None,
+            Trigger::Manual {
+                request: Uuid::new_v4(),
+            },
+            None,
+            true,
+            None,
+            200,
+        )
+        .unwrap();
+    assert_eq!(claim.firing.state, FiringState::Prechecking);
+
+    let mut state = HostState::new(HostSessionProof {
+        host_session_id: HostSessionId::new("deleted-target-recovery"),
+        boot_id: BootId::new("same-boot"),
+        host_incarnation: HostIncarnation::new("deleted-target-recovery"),
+    });
+    state.install_model(model);
+    let host = Arc::new(HostLock::new(state));
+    let registry = agent_execution::registry(&host).unwrap();
+    let handle = Handle(Arc::new(Inner {
+        host: Arc::downgrade(&host),
+        registry: registry.clone(),
+        root: directory.path().join("prechecks"),
+        wake: Wake::default(),
+        workers: Mutex::default(),
+        launching: Mutex::default(),
+        cleanup: Mutex::new(None),
+        attention: Mutex::default(),
+        notifications: Mutex::default(),
+        sign_in_notices: Mutex::default(),
+        slots: Mutex::default(),
+        unsent: Mutex::default(),
+        unretired: Mutex::default(),
+    }));
+
+    // Delete the target directory before restart recovery runs.
+    std::fs::remove_dir(&project).unwrap();
+
+    assert!(!handle.observe_precheck(&host, &claim.firing, 300).unwrap());
+    let settled = {
+        let store = registry.lock().unwrap();
+        let firing = store.automation_firing(claim.firing.id).unwrap();
+        assert_eq!(firing.state, FiringState::Failed);
+        assert_eq!(firing.run, None);
+        assert_eq!(firing.stopped_by, Some(StartProblem::Folder));
+        let saved = store.automation(automation.id).unwrap();
+        assert_eq!(saved.active_firing, None);
+        assert_eq!(saved.blocked, None);
+        assert!(!saved.enabled);
+        assert!(store.active_automation_firings().unwrap().is_empty());
+        assert!(store.automation_update_blockers().unwrap().is_empty());
+        firing
+    };
+    assert!(handle.0.workers.lock().unwrap().is_empty());
+    let db = rusqlite::Connection::open(&db_path).unwrap();
+    let evidence: String = db
+        .query_row(
+            "SELECT evidence FROM automation_precheck_history_cleanup WHERE firing=?1 AND revision=?2",
+            rusqlite::params![claim.firing.id.to_string(), claim.firing.revision],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(evidence, "not_launched");
+    // Re-observing the settled firing is an idempotent no-op without looping.
+    assert!(!handle.observe_precheck(&host, &settled, 400).unwrap());
+    assert!(handle.0.workers.lock().unwrap().is_empty());
 }

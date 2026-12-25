@@ -746,6 +746,138 @@ esac
         self.assertEqual([frame["uuid"] for frame in output if frame.get("isReplay")],
                          ["steer-a", "later-a"])
 
+    def test_fixture_steer_hook_runs_for_each_next_message_and_preserves_wire_stream(self):
+        interpreter = os.path.realpath(sys.executable)
+        (self.config / "fixture-first-turn-seconds").write_text("0\n")
+        work_hook = self.config / "fixture-work"
+        work_hook.write_text(
+            f"#!{interpreter}\n"
+            "import json, sys\n"
+            "step = int(sys.argv[3])\n"
+            "if step == 1:\n"
+            '    print(json.dumps({"type": "assistant", "uuid": "step-1", "message": {"id": "step-1", "role": "assistant", "content": [{"type": "text", "text": "step-1"}]}}))\n'
+            '    print(json.dumps({"_await": "step1"}))\n'
+            "elif step == 2:\n"
+            '    print(json.dumps({"type": "assistant", "uuid": "step-2", "message": {"id": "step-2", "role": "assistant", "content": [{"type": "text", "text": "step-2"}]}}))\n'
+            '    print(json.dumps({"_await": "step2"}))\n'
+            "elif step == 3:\n"
+            '    print(json.dumps({"type": "assistant", "uuid": "step-3", "message": {"id": "step-3", "role": "assistant", "content": [{"type": "text", "text": "step-3"}]}}))\n'
+        )
+        work_hook.chmod(0o755)
+
+        steer_log = self.root / "steer-log.jsonl"
+        steer_hook = self.config / "fixture-steer"
+        steer_hook.write_text(
+            f"#!{interpreter}\n"
+            "import json, os, sys\n"
+            "try:\n"
+            "    os.fstat(3)\n"
+            "    fd3_open = True\n"
+            "except OSError:\n"
+            "    fd3_open = False\n"
+            f"with open({str(steer_log)!r}, 'a', encoding='utf-8') as out:\n"
+            "    out.write(json.dumps({\n"
+            "        'history': sys.argv[1],\n"
+            "        'turn': sys.argv[2],\n"
+            "        'mode': os.environ.get('FIXTURE_MODE'),\n"
+            "        'prompt': sys.stdin.read(),\n"
+            "        'fd3_open': fd3_open,\n"
+            "    }) + '\\n')\n"
+            "print('non-json stdout noise from fixture-steer')\n"
+        )
+        steer_hook.chmod(0o755)
+
+        steer1 = {"type": "user", "uuid": "steer-1", "priority": "next",
+                  "message": {"role": "user", "content": "First steer text"}}
+        later1 = {"type": "user", "uuid": "later-1", "priority": "later",
+                  "message": {"role": "user", "content": "Later queued text"}}
+        steer2 = {"type": "user", "uuid": "steer-2", "priority": "next",
+                  "message": {"role": "user", "content": [
+                      {"type": "text", "text": "Second "},
+                      {"type": "text", "text": "steer"},
+                  ]}}
+
+        peer = self.start_peer()
+        peer.send(prompt(1))
+        peer.until(lambda frame: frame.get("uuid") == "step-1")
+        peer.send(steer1, later1)
+        peer.until(lambda frame: frame.get("type") == "command_lifecycle"
+                   and frame.get("command_uuid") == "later-1"
+                   and frame.get("state") == "queued")
+        (self.config / "fixture-release.step1").touch()
+
+        peer.until(lambda frame: frame.get("uuid") == "step-2")
+        peer.send(steer2)
+        peer.until(lambda frame: frame.get("type") == "command_lifecycle"
+                   and frame.get("command_uuid") == "steer-2"
+                   and frame.get("state") == "queued")
+        (self.config / "fixture-release.step2").touch()
+
+        peer.result()
+        peer.result()
+        output = peer.finish()
+
+        logged = [json.loads(line) for line in steer_log.read_text().splitlines() if line.strip()]
+        self.assertEqual([row["prompt"] for row in logged], ["First steer text", "Second steer"])
+        self.assertEqual([row["turn"] for row in logged], ["1", "1"])
+        self.assertEqual([row["mode"] for row in logged], ["default", "default"])
+        self.assertEqual([row["fd3_open"] for row in logged], [False, False])
+        self.assertTrue(all(row["history"].endswith(".jsonl") for row in logged))
+
+        steered_ids = [frame["uuid"] for frame in output
+                       if frame.get("uuid", "").startswith("fixture-steered-")]
+        self.assertEqual(steered_ids, ["fixture-steered-1-1", "fixture-steered-1-1-2"])
+
+        for steer_uuid, reply_uuid in (("steer-1", "fixture-steered-1-1"),
+                                       ("steer-2", "fixture-steered-1-1-2")):
+            replay_at = next(i for i, f in enumerate(output)
+                             if f.get("uuid") == steer_uuid and f.get("isReplay"))
+            started_at = next(i for i, f in enumerate(output)
+                              if f.get("type") == "command_lifecycle"
+                              and f.get("command_uuid") == steer_uuid
+                              and f.get("state") == "started")
+            reply_at = next(i for i, f in enumerate(output) if f.get("uuid") == reply_uuid)
+            completed_at = next(i for i, f in enumerate(output)
+                                if f.get("type") == "command_lifecycle"
+                                and f.get("command_uuid") == steer_uuid
+                                and f.get("state") == "completed")
+            self.assertLess(replay_at, started_at)
+            self.assertLess(started_at, reply_at)
+            self.assertLess(reply_at, completed_at)
+
+        history_path = next((self.config / "projects").glob("*/*.jsonl"))
+        history_uuids = [json.loads(line)["uuid"] for line in history_path.read_text().splitlines()]
+        self.assertEqual(len(history_uuids), len(set(history_uuids)))
+        self.assertIn("fixture-steered-1-1", history_uuids)
+        self.assertIn("fixture-steered-1-1-2", history_uuids)
+
+        # A failing fixture-steer hook exits 2 and reports the failure on stderr.
+        work_hook.unlink()
+        (self.config / "fixture-first-turn-seconds").unlink()
+        for rel in ("fixture-release.step1", "fixture-release.step2"):
+            (self.config / rel).unlink()
+        self.frames(
+            {"_await": "fail_steer"},
+            {"type": "assistant", "uuid": "after-fail", "message": {
+                "id": "after-fail", "role": "assistant",
+                "content": [{"type": "text", "text": "unreachable"}]}},
+        )
+        steer_hook.write_text("#!/bin/sh\nprintf '%s\\n' 'steer hook failed' >&2\nexit 17\n")
+        steer_hook.chmod(0o755)
+
+        fail_peer = self.start_peer()
+        fail_peer.send(prompt(10))
+        fail_peer.until(lambda frame: frame.get("subtype") == "init")
+        fail_peer.send(dict(prompt(11), uuid="steer-fail", priority="next"))
+        fail_peer.until(lambda frame: frame.get("type") == "command_lifecycle"
+                        and frame.get("command_uuid") == "steer-fail"
+                        and frame.get("state") == "queued")
+        (self.config / "fixture-release.fail_steer").touch()
+        self.assertEqual(fail_peer.process.wait(timeout=HANG_GUARD), 2)
+        stderr_text = fail_peer.process.stderr.read().decode()
+        self.assertIn(f"fixture: {self.config.resolve() / 'fixture-steer'} failed", stderr_text)
+        self.assertIn("steer hook failed", stderr_text)
+
     def test_a_stop_can_take_a_steer_into_its_turn_and_answer_after_its_record(self):
         (self.config / "fixture-stop-takes-steers").touch()
         (self.config / "fixture-stop-answer-seconds").write_text("1.5\n")

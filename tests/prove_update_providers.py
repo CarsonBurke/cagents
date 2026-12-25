@@ -606,6 +606,36 @@ class AntigravityTests(AcpConversation, PrivateRoot):
         self.assertEqual(self.events("A"), ["prompt_start", "prompt_done"])
         self.assertEqual(self.events("M"), ["mail_received", "mail_done"])
 
+    def test_mail_with_reply_back_sent_into_a_turn_replies_back(self):
+        calls_log, fail_once = self.install_fake_cagents()
+        self.open()
+        fail_once.touch()
+        msg_id = "22222222-2222-4222-8222-222222222222"
+        first = self.prompt("Hold [torture-prompt: A steps=3 sleep=0.2]")
+        self.await_event("prompt_start", "A")
+        second = self.prompt(
+            "[cagents message from the user]\n"
+            "Steered [torture-mail: M] reply-back=R-AGY\n"
+            f'[Reply in a shell: cagents reply {msg_id} "…"]'
+        )
+        # Antigravity answers the running prompt and goes on under the new one.
+        self.assertEqual(first(), "completed")
+        self.assertNotIn("prompt_done", self.events("A"))
+        self.assertEqual(second(), "completed")
+        self.assertEqual(self.events("A"), ["prompt_start", "prompt_done"])
+        self.assertEqual(self.events("M"), ["mail_received", "mail_done"])
+        reply_rows = [row for row in self.ledger() if row.get("event") == "mail_reply_sent"]
+        self.assertEqual(len(reply_rows), 1)
+        self.assertEqual(reply_rows[0]["token"], "R-AGY")
+        self.assertEqual(reply_rows[0]["source_token"], "M")
+        self.assertEqual(reply_rows[0]["reply_to"], msg_id)
+        self.assertEqual(reply_rows[0]["provider"], "agy")
+        self.assertEqual(reply_rows[0]["returncode"], 0)
+        calls = self.read_cagents_calls(calls_log)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0][:4], ["--json", "--no-start", "reply", msg_id])
+        self.assertIn("[torture-reply: R-AGY]", calls[0][4])
+
 
 class MuseTests(AcpConversation, PrivateRoot):
     providers, provider, program = ("muse",), "muse", "muse-upstream"
@@ -910,6 +940,35 @@ class CodexTests(Conversations, Approvals, MailSideEffects, PrivateRoot):
         self.assertEqual(self.events("M"), ["mail_received", "mail_done"])
         self.assertEqual({row["turn"] for row in self.ledger()}, {self.turn})
 
+    def test_mail_with_reply_back_steered_into_a_turn_replies_back(self):
+        calls_log, fail_once = self.install_fake_cagents()
+        self.open()
+        fail_once.touch()
+        msg_id = "33333333-3333-4333-8333-333333333333"
+        ended = self.prompt("Hold [torture-prompt: A steps=2 sleep=0.2]")
+        self.client.request({"method": "turn/steer", "params": {
+            "threadId": self.session, "expectedTurnId": self.turn,
+            "input": [{"type": "text", "text": (
+                "[cagents message from the user]\n"
+                "Steered [torture-mail: M] reply-back=R-CDX\n"
+                f'[Reply in a shell: cagents reply {msg_id} "…"]'
+            )}]}})
+        self.assertEqual(ended(), "completed")
+        self.assertEqual(self.events("A"), ["prompt_start", "prompt_done"])
+        self.assertEqual(self.events("M"), ["mail_received", "mail_done"])
+        self.assertEqual({row["turn"] for row in self.ledger()}, {self.turn})
+        reply_rows = [row for row in self.ledger() if row.get("event") == "mail_reply_sent"]
+        self.assertEqual(len(reply_rows), 1)
+        self.assertEqual(reply_rows[0]["token"], "R-CDX")
+        self.assertEqual(reply_rows[0]["source_token"], "M")
+        self.assertEqual(reply_rows[0]["reply_to"], msg_id)
+        self.assertEqual(reply_rows[0]["provider"], "codex")
+        self.assertEqual(reply_rows[0]["returncode"], 0)
+        calls = self.read_cagents_calls(calls_log)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0][:4], ["--json", "--no-start", "reply", msg_id])
+        self.assertIn("[torture-reply: R-CDX]", calls[0][4])
+
     def test_a_stop_withdraws_what_it_asked(self):
         self.open()
         ended = self.prompt("Hold [torture-prompt: A steps=1 sleep=0.05 approve=bash]")
@@ -946,6 +1005,15 @@ class CodexTests(Conversations, Approvals, MailSideEffects, PrivateRoot):
         self.assertEqual(resumed["initialTurnsPage"]["data"][0]["status"], "inProgress")
         self.assertEqual(ended(), "completed")
         self.await_event("session_mail_sent", "SM-LOCK")
+
+
+class StubShebangTests(PrivateRoot):
+    providers = ("codex",)
+
+    def test_generated_stub_uses_running_python_interpreter(self):
+        stub = self.root / "libexec/codex/rehearsal-codex.py"
+        first_line = stub.read_text(encoding="utf-8").splitlines()[0]
+        self.assertEqual(first_line, f"#!{os.path.realpath(sys.executable)}")
 
 
 if __name__ == "__main__":

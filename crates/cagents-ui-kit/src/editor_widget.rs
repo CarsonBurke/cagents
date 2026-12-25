@@ -1088,27 +1088,37 @@ where
 /// Ctrl deletes a word on Linux and Option does on macOS, as each system's
 /// own text fields do; iced's editor treats any modified Backspace as a
 /// single character.
-fn deletion_motion(modifiers: keyboard::Modifiers, key: &keyboard::Key) -> Option<Motion> {
+fn deletion_motion_for(
+    modifiers: keyboard::Modifiers,
+    key: &keyboard::Key,
+    macos: bool,
+) -> Option<Motion> {
     use keyboard::{Modifiers, key::Named};
     let forward = match key.as_ref() {
         keyboard::Key::Named(Named::Backspace) => false,
         keyboard::Key::Named(Named::Delete) => true,
         _ => return None,
     };
-    let (backward, ahead) = if cfg!(target_os = "macos") {
-        if modifiers == Modifiers::ALT {
+    let held = modifiers.difference(Modifiers::CAPS_LOCK);
+    let (backward, ahead) = if macos {
+        if held == Modifiers::ALT {
             (Motion::WordLeft, Motion::WordRight)
-        } else if modifiers == Modifiers::LOGO {
+        } else if held == Modifiers::LOGO {
             (Motion::Home, Motion::End)
         } else {
             return None;
         }
-    } else if modifiers.control() && !modifiers.alt() && !modifiers.shift() {
+    } else if held == Modifiers::CTRL {
         (Motion::WordLeft, Motion::WordRight)
     } else {
         return None;
     };
     Some(if forward { ahead } else { backward })
+}
+
+#[cfg(test)]
+fn deletion_motion(modifiers: keyboard::Modifiers, key: &keyboard::Key) -> Option<Motion> {
+    deletion_motion_for(modifiers, key, cfg!(target_os = "macos"))
 }
 
 /// Whether `press` is a chord the window around the editor switches tabs or
@@ -1171,10 +1181,18 @@ pub fn alt_digit(
 /// chord's own key, which at either end of the text finds nothing to delete
 /// rather than a character on the caret's other side.
 pub fn deletion<Message>(press: &KeyPress, selected: bool) -> Option<Binding<Message>> {
+    deletion_for(press, selected, cfg!(target_os = "macos"))
+}
+
+pub(crate) fn deletion_for<Message>(
+    press: &KeyPress,
+    selected: bool,
+    macos: bool,
+) -> Option<Binding<Message>> {
     if !matches!(press.status, Status::Focused { .. }) {
         return None;
     }
-    let motion = deletion_motion(press.modifiers, &press.key)?;
+    let motion = deletion_motion_for(press.modifiers, &press.key, macos)?;
     let delete = match press.key {
         keyboard::Key::Named(keyboard::key::Named::Delete) => Binding::Delete,
         _ => Binding::Backspace,
@@ -1262,7 +1280,8 @@ pub fn indentation_edit(press: &KeyPress) -> Option<Edit> {
 pub enum FocusChange {
     /// From the keyboard, such as Tab, or a command run from it.
     Keyboard,
-    /// From the pointer, as a click in the text does.
+    /// From the pointer: a click in the text, or its motion into a pane that
+    /// focus follows it to.
     Pointer,
     Lost,
 }
@@ -2715,7 +2734,7 @@ where
             state.reported_focus = Some(state.focus.is_some());
             shell.publish(on_focus(if state.focus.is_none() {
                 FocusChange::Lost
-            } else if crate::interaction::pointer_pressed_last() {
+            } else if crate::interaction::pointer_used_last() {
                 FocusChange::Pointer
             } else {
                 FocusChange::Keyboard

@@ -150,6 +150,7 @@ def scenario_class(peer, storage, listener):
     class RecordedScenario(peer.Scenario):
         def __init__(self):
             super().__init__()
+            self.saved = {}
             if index.exists() or index.is_symlink():
                 self.load(index)
 
@@ -201,15 +202,18 @@ def scenario_class(peer, storage, listener):
             self.restore(state)
 
         def save(self):
-            state = self.state()
+            # Every request ends here, and a long thread's state is large.
+            state = json.dumps(self.state(), sort_keys=True) + "\n"
             for path in (index, thread_path(self.thread), thread_path(self.child)):
+                if self.saved.get(path) == state:
+                    continue
                 temporary = storage / f".state-{uuid.uuid4()}.tmp"
                 descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
                 try:
                     with os.fdopen(descriptor, "w") as stream:
-                        json.dump(state, stream, sort_keys=True)
-                        stream.write("\n")
+                        stream.write(state)
                     temporary.replace(path)
+                    self.saved[path] = state
                 finally:
                     temporary.unlink(missing_ok=True)
 
@@ -221,12 +225,16 @@ def scenario_class(peer, storage, listener):
             return accepted
 
         def request(self, frame, codex_home):
-            if frame.get("method") == "thread/resume":
+            # Codex also tells the goal of a saved thread that it hasn't loaded,
+            # which cagents asks for before it resumes one.
+            asks_goal = str(frame.get("method")).startswith("thread/goal/")
+            if asks_goal or frame.get("method") == "thread/resume":
                 requested = frame.get("params", {}).get("threadId")
                 if requested not in (self.thread, self.child):
                     path = thread_path(requested)
                     if path.exists() or path.is_symlink():
                         self.load(path)
+                        self.unresumed = asks_goal
             responses = super().request(frame, codex_home)
             self.save()
             return responses

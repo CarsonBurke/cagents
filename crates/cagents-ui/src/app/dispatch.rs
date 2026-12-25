@@ -530,6 +530,11 @@ impl Cagents {
                 terminal,
                 result,
             } => self.terminal_started(card, intent, terminal, result),
+            Message::TerminalAlreadyClosed {
+                card,
+                terminal,
+                directory,
+            } => self.terminal_already_closed(card, terminal, directory),
             Message::RetainedTerminalAttached {
                 card,
                 terminal,
@@ -682,6 +687,14 @@ impl Cagents {
                         error,
                     ),
                 });
+                Task::none()
+            }
+            Message::CommitMessageNotCopied(error) => {
+                self.status = Some(TransientNotice::failure(
+                    Raised::Asked,
+                    "Couldn't copy the commit message.",
+                    error,
+                ));
                 Task::none()
             }
             Message::OpenRepository => {
@@ -2354,11 +2367,7 @@ impl Cagents {
                     None => self
                         .core
                         .main_window_id()
-                        .map_or_else(Task::none, |window| {
-                            iced::window::minimize(window, false)
-                                .chain(iced::window::gain_focus(window))
-                                .map(cosmic::Action::App)
-                        }),
+                        .map_or_else(Task::none, window_lifecycle::raise_window_direct),
                 };
                 Task::batch([
                     self.handle_chat_ui(chat_ui::Action::OpenSession(session.to_string())),
@@ -3385,6 +3394,10 @@ impl Cagents {
                 }
                 self.start_git_reads()
             }
+            Message::GitUi(git_ui::Action::FolderGitChanged) => {
+                projection = Projection::Unchanged;
+                self.update_git(git_ui::Action::FolderGitChanged)
+            }
             Message::GitUi(action) => self.update_git(action),
             Message::NotificationUi(notification_ui::Action::Activated(target)) => {
                 self.open_clicked_notice(target)
@@ -3571,17 +3584,18 @@ impl Cagents {
             }
             Message::DeviceModelArrived(arrived) => self.device_model_arrived(arrived),
             Message::DaemonHealth(health) => {
+                let previous = self.daemon_health_ui.health.clone();
                 // A daemon that went away or speaks another protocol may have
                 // been replaced by an install, which is when a stale window
                 // starts losing its terminals: look now, not at the next tick.
-                let inspection = if self.daemon_health_ui.health == health {
+                let inspection = if previous == health {
                     Task::none()
                 } else {
                     self.update_update_ui(update_ui::Action::InspectInstallation)
                 };
-                let answered_again =
-                    self.daemon_health_ui.health.unavailable() && !health.unavailable();
+                let answered_again = previous.unavailable() && !health.unavailable();
                 self.daemon_health_ui.health = health;
+                let succession = self.check_succession_on_daemon_health(&previous);
                 if self.daemon_health_ui.health.unavailable() {
                     self.live_panes.mark_disconnected();
                 }
@@ -3634,6 +3648,7 @@ impl Cagents {
                 let release = self.check_device_release();
                 Task::batch([
                     inspection,
+                    succession,
                     confirmation,
                     reattach,
                     rejoin,
@@ -3701,21 +3716,19 @@ impl Cagents {
                 let changed = match result {
                     Ok(None) => {
                         if let Some(source) = self.sidebar_model.source_control.as_mut() {
-                            source.set_reloading(false);
+                            source.read_unchanged(None);
                         }
-                        false
+                        Some(false)
                     }
                     Ok(Some(source)) => {
                         self.sidebar_model.source_control = Some(*source);
-                        true
+                        Some(true)
                     }
                     Err(error) => {
-                        let source = SourceControlModel::failed_folder(key, error);
-                        let changed = self.sidebar_model.source_control.as_ref() != Some(&source);
-                        if changed {
-                            self.sidebar_model.source_control = Some(source);
+                        if let Some(source) = self.sidebar_model.source_control.as_mut() {
+                            source.read_failed(error);
                         }
-                        changed
+                        None
                     }
                 };
                 self.device_folder_read(changed)

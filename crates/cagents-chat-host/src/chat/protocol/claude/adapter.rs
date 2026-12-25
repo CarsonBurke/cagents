@@ -15,6 +15,21 @@ impl Adapter for Claude {
         }
     }
 
+    fn delegation_restrictions(
+        &self,
+        process: &ProcessSpec,
+    ) -> Vec<crate::agent_execution::permission::Restriction> {
+        if self.history_only {
+            return Vec::new();
+        }
+        crate::agent_execution::permission::Ceiling::conversation_launch_sandbox(
+            Provider::Claude,
+            &spawned_launch(process),
+        )
+        .into_iter()
+        .collect()
+    }
+
     fn restrict(&mut self, limits: &serde_json::Map<String, Value>) {
         if let Some(prepared) = &self.prepared_identity {
             self.restore_settings = prepared.settings.restricted(limits).controls();
@@ -81,6 +96,21 @@ impl Adapter for Claude {
             }
             .event(run),
         );
+        Ok(step)
+    }
+    fn stop_task(&mut self, item: &str) -> Result<Step, String> {
+        let task = self
+            .level_tasks
+            .iter()
+            .map(|(id, _)| id)
+            .find(|id| self.level_task_call(id) == Some(item))
+            .cloned()
+            .ok_or(chat::TASK_NOT_RUNNING)?;
+        let mut step =
+            self.control(json!({"subtype":"stop_task", "task_id":task, "_cagents_task":true}))?;
+        step.prompt_acknowledgement = step.writes[0]["request_id"]
+            .as_str()
+            .map(|request| PromptAcknowledgement::Pending(request.into()));
         Ok(step)
     }
     fn initialization_pending(&self) -> bool {
@@ -342,14 +372,8 @@ impl Adapter for Claude {
             self.handshake()
                 .map_err(super::super::SetupError::Invalid)?
         };
-        if let Some(error) = self.history_error.take() {
-            step.events.push(Event::Item(history_notice(
-                "Earlier messages in this conversation could not be shown",
-                format!(
-                    "cagents could not read this conversation's saved transcript, so its earlier messages are not shown here. Claude Code reads the transcript itself when it resumes, so it may still have the earlier context.\n\nDetails: {error}"
-                ),
-            )));
-        }
+        step.events
+            .extend(self.history_missing.take().map(Event::Item));
         if let Some(mut history) = self.history.take() {
             history.settle_stopped();
             self.refused_agents = history.refused_launches();

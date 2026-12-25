@@ -695,7 +695,7 @@ impl UiUpdateGuard {
     /// use, and takes it back. Windows open and agents start meanwhile, so what
     /// was seen under the fence before has to be looked at again. Why `work`
     /// failed comes before why the fence couldn't be had again.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(crate) fn while_free<T, E: From<io::Error>>(
         &self,
         timeout: Duration,

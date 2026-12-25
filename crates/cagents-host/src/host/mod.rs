@@ -70,6 +70,7 @@ mod taking_up;
 pub(crate) mod torture_fault;
 #[doc(hidden)]
 pub use torture_fault::init_from_env as init_torture_fault_from_env;
+mod transcript_prune;
 mod try_out;
 mod unfinished;
 mod update_board;
@@ -369,6 +370,7 @@ pub struct DaemonAdmission {
     retirement_owned_by_updater: bool,
     #[cfg(target_os = "linux")]
     workspace_candidate: Option<std::path::PathBuf>,
+    replaced_current: Option<String>,
     standby: Option<daemon::standby::Activated>,
     supervision: Supervision,
     #[cfg(all(test, target_os = "linux"))]
@@ -617,13 +619,14 @@ const SUCCESSOR_PATIENCE: Duration = Duration::from_secs(10);
 
 fn wait_for_daemon_admission<T>(
     mut acquire: impl FnMut() -> io::Result<T>,
-    is_successor: bool,
+    waits_for_updates: bool,
     patience: Duration,
     mut may_wait: impl FnMut() -> bool,
 ) -> io::Result<T> {
     // A starting daemon, a worktree removal, or a starting window can hold the
     // launch fence briefly before the daemon lease is taken. Wait those out
-    // instead of exiting early, while failing at once when an update holds it.
+    // instead of exiting early. Only a daemon whose supervisor would start it
+    // again waits for an update too; the others fail at once.
     let deadline = Instant::now() + patience;
     loop {
         match acquire() {
@@ -631,7 +634,7 @@ fn wait_for_daemon_admission<T>(
                 if error.kind() == io::ErrorKind::WouldBlock
                     && Instant::now() < deadline
                     && !daemon::termination_requested()
-                    && (is_successor
+                    && (waits_for_updates
                         || (!crate::instance::is_update_in_progress(&error) && may_wait())) =>
             {
                 thread::sleep(Duration::from_millis(20));
@@ -661,7 +664,11 @@ pub unsafe fn prepare_daemon_admission(
     };
     let admission = wait_for_daemon_admission(
         acquire,
-        supervision.successor().is_some(),
+        // An update that ended the supervisor with the daemon before this one
+        // waits for the place this one has.
+        supervision
+            .successor()
+            .is_some_and(supervisor::Successor::has_supervisor),
         SUCCESSOR_PATIENCE,
         crate::instance::admission_may_wait_for_fence,
     )?;
@@ -674,12 +681,16 @@ pub unsafe fn prepare_daemon_admission(
     #[cfg(target_os = "linux")]
     let workspace_candidate =
         std::env::var_os(crate::install_guard::INSTALL_CANDIDATE_DAEMON_ENV).map(Into::into);
+    let replaced_current = std::env::var(crate::install::REPLACED_CURRENT_ENV)
+        .ok()
+        .filter(|name| !name.is_empty());
     // SAFETY: the caller guarantees that no other thread accesses environment.
     unsafe {
         std::env::remove_var(crate::instance::DAEMON_FENCE_ENV);
         std::env::remove_var(crate::instance::INSTALL_GUARD_ENV);
         #[cfg(target_os = "linux")]
         std::env::remove_var(crate::install_guard::INSTALL_CANDIDATE_DAEMON_ENV);
+        std::env::remove_var(crate::install::REPLACED_CURRENT_ENV);
         crate::instance::take_daemon_at_boot_marker();
     }
     // SAFETY: this is still the single-threaded entry point.
@@ -690,6 +701,7 @@ pub unsafe fn prepare_daemon_admission(
         retirement_owned_by_updater,
         #[cfg(target_os = "linux")]
         workspace_candidate,
+        replaced_current,
         standby: None,
         supervision,
         #[cfg(all(test, target_os = "linux"))]
@@ -724,6 +736,12 @@ const TRANSCRIPT_COLLECTION_RETRY: std::time::Duration = std::time::Duration::fr
 /// active sweep.
 struct DeferredMaintenance {
     wake: Arc<wake::Wake>,
+}
+
+impl DeferredMaintenance {
+    fn wake(&self) -> Arc<wake::Wake> {
+        Arc::clone(&self.wake)
+    }
 }
 
 impl Drop for DeferredMaintenance {
@@ -1506,12 +1524,14 @@ fn open_workspace(
     unopened: UnopenedWorkspace,
 ) -> io::Result<(state::WorkspaceConnections, bool)> {
     // An update or its way back needs the registry as it was left.
-    let opened =
-        if require_durable_workspace || managed_candidate || unopened == UnopenedWorkspace::Left {
-            model::Registry::open()
-        } else {
-            model::Registry::open_or_repair()
-        };
+    let opened = if require_durable_workspace
+        || managed_candidate
+        || unopened != UnopenedWorkspace::Repaired
+    {
+        model::Registry::open()
+    } else {
+        model::Registry::open_or_repair()
+    };
     let mut registry = opened.map_err(|error| {
         io::Error::other(format!("Cannot reopen the shared workspace model: {error}"))
     })?;
@@ -1523,7 +1543,11 @@ fn open_workspace(
             "the agent concurrency limit cannot be configured; the default applies"
         ),
     }
-    prepare_workspace(registry, require_durable_workspace, managed_candidate)
+    prepare_workspace(
+        registry,
+        require_durable_workspace,
+        managed_candidate || unopened == UnopenedWorkspace::Refused,
+    )
 }
 
 /// Does a start's own work in `registry` and opens its writers.
@@ -1661,6 +1685,7 @@ fn initialize_serving_host(
         .unwrap_or_else(|p| p.into_inner())
         .proof_handle();
     crate::lineage_birth::open_instance_epoch(&proof.boot_id, first_this_boot);
+    daemon::settle_boot_epoch(&paths.directory);
     // Before anything is launched or adopted: sessions launched through this
     // entry by an earlier daemon now run the CLI that speaks this protocol.
     if let Err(error) = crate::agent_execution::bundled::publish_serving_cli(&paths.directory) {
@@ -1827,7 +1852,6 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
     };
     #[cfg(not(target_os = "macos"))]
     let proof = daemon::new_host_session_proof()?;
-    let first_this_boot = paths.is_unserved();
     let acquire_runtime = |inherited| {
         #[cfg(target_os = "macos")]
         if let Some(ready) = &ready_admission {
@@ -1850,6 +1874,7 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
         Some(place) => place.acquire(&paths, &proof)?,
         None => acquire_runtime(admission.lease.take())?,
     };
+    let first_this_boot = lease.first_this_boot();
     steps::done("lease");
     // The lease excludes daemons only in this runtime directory. Before this
     // daemon restores, publishes or saves anything, it also claims the saved
@@ -2059,7 +2084,7 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
     } else {
         UnopenedWorkspace::Repaired
     };
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     let unopened = if standby
         .as_ref()
         .is_some_and(|standby| standby.ended().is_some())
@@ -2109,6 +2134,7 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
             Vec::new()
         };
         let line = host.services().supervisor();
+        let expected_before = kept::expected_before();
         let expected = supervision
             .successor()
             .and_then(supervisor::Successor::expects);
@@ -2124,7 +2150,7 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
                 }),
                 kept: Box::new({
                     let line = Arc::clone(&line);
-                    move || kept::stays(&line)
+                    move || kept::stays(&line, expected_before.clone())
                 }),
             },
         );
@@ -2137,6 +2163,8 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
         }
         supervised
     };
+    let from_supervisor = supervision.successor().is_some();
+    let replaced_current = admission.replaced_current.take();
     let mut supervision = Some(supervision);
     let mut supervised = None;
     // Who serves and how far the start has come needs nothing from the saved
@@ -2169,7 +2197,7 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
         unopened,
         notification_application,
     );
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     if let (Err(error), Some(standby)) = (&initialized, &standby) {
         standby.failed(error);
     }
@@ -2213,7 +2241,7 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
     {
         tracing::warn!(%error, "could not keep which turns the update stopped");
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     if let Some(ended) = standby.as_ref().and_then(daemon::standby::Activated::ended)
         && let Err(error) = update_recovery::continue_ended(&host, ended)
     {
@@ -2474,6 +2502,12 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
         if let Err(error) = start_transcript_collection(Arc::downgrade(&host)) {
             tracing::warn!(%error, "saved transcript cleanup service could not start");
         }
+        if let Err(error) = transcript_prune::start(
+            Arc::downgrade(&host),
+            deferred_maintenance.as_ref().unwrap().wake(),
+        ) {
+            tracing::warn!(%error, "terminal transcript pruning service could not start");
+        }
         let collect_host = Arc::downgrade(&host);
         let runtime_root = paths.directory.clone();
         if let Err(error) = start_runtime_collection(
@@ -2662,11 +2696,35 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
             .unwrap_or_else(|p| p.into_inner())
             .request_shutdown();
     }
+    let _supervised = supervised
+        .or_else(|| supervision.and_then(|supervision| supervise(supervision, &listener)));
     // One that ends before this couldn't start, though it answered clients.
     // Whoever sees that the start is finished can rely on this being said.
     host.services().supervisor().started();
+    if !recovery_only
+        && !from_supervisor
+        && let Some(broken_current) = replaced_current
+    {
+        kept::recover_from_broken_current(&host, broken_current);
+    }
     taking_up::again::start(&host);
+    // It goes by what the supervisor's line says from its first look on, and
+    // must be set with the initial board before clients waiting on startup are
+    // admitted. The background loop starts right after `open()` so its first
+    // step never races `!taking_up().is_open()`.
+    let network = match network::prepare(&host) {
+        Ok(network) => network,
+        Err(error) => {
+            tracing::warn!(%error, "this computer won't go on to new versions by itself");
+            None
+        }
+    };
     host.lifecycle().taking_up().open();
+    if let Some(network) = network
+        && let Err(error) = network.start(&host)
+    {
+        tracing::warn!(%error, "this computer won't go on to new versions by itself");
+    }
 
     let mut runtime_error = None;
     let mut ordinary_exit_drain: Option<crate::daemon::child_reaper::ExitDrain> = None;
@@ -2710,12 +2768,6 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
     }
     #[cfg(target_os = "linux")]
     acknowledge_standby(standby.take());
-    let _supervised = supervised
-        .or_else(|| supervision.and_then(|supervision| supervise(supervision, &listener)));
-    // It goes by what the supervisor's line says from its first look on.
-    if let Err(error) = network::start(&host) {
-        tracing::warn!(%error, "this computer won't go on to new versions by itself");
-    }
     // The settlement thread authenticates the serving socket. Start it only
     // when synchronous startup work is done and the accept loop can answer.
     #[cfg(not(target_os = "macos"))]
@@ -2899,12 +2951,26 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
             {
                 // The startup/reply guard, core seal and registration/reply
                 // acquisition fence share this one HostMutex transaction.
+                host.lifecycle().set_shutdown_waiting(None);
                 sealed_deliveries = Some(state.close_ordinary_exit_registration());
                 break;
             }
+            if ordinary_cleanup_finished {
+                let waiting = if state.ordinary_exit_cleanup_blocked() {
+                    "in-flight close replies or terminal retirements".into()
+                } else if !chat::retained_actor::startups_settled_for_exit(&state) {
+                    "pending native helpers to settle".into()
+                } else {
+                    format!("processes to exit ({})", drain.pending_description())
+                };
+                host.lifecycle().set_shutdown_waiting(Some(waiting));
+            }
         } else if exit_requested {
             match begin_ordinary_exit(&host, runtime_error.is_none()) {
-                OrdinaryExit::WaitingForControl => {}
+                OrdinaryExit::WaitingForControl => {
+                    host.lifecycle()
+                        .set_shutdown_waiting(Some("in-flight daemon requests".into()));
+                }
                 OrdinaryExit::CommittedUpgrade => {
                     daemon::supervision::SERVICE.leave();
                     break;
@@ -3137,6 +3203,8 @@ impl OwnerCleanupRetries {
 
     fn record_failure(&mut self, host: &SharedHost, error: &io::Error) {
         self.failed_attempts = (self.failed_attempts + 1).min(Self::MAX_FAILURES);
+        host.lifecycle()
+            .set_shutdown_waiting(Some(format!("cleanup retry after failure: {error}")));
         if let Some(delay) = Self::BACKOFF.get(usize::from(self.failed_attempts - 1)) {
             tracing::error!(name: "shutdown_cleanup_retry", %error, failed_attempts = self.failed_attempts, "Ordinary owner cleanup attempt failed; scheduling retry");
             self.retry_at = Some(Instant::now() + *delay);
@@ -3353,6 +3421,10 @@ fn finish_shutdown_owners(
     if close_deliveries {
         close_shutdown_deliveries(host, &deliveries);
     }
+    if !handles.is_empty() {
+        host.lifecycle()
+            .set_shutdown_waiting(Some(format!("{} terminal(s) to close", handles.len())));
+    }
     for result in finish_terminal_shutdown(&handles) {
         if let Err(error) = result {
             tracing::error!(%error, "daemon terminal shutdown left unconfirmed ownership; recovery evidence retained");
@@ -3360,6 +3432,9 @@ fn finish_shutdown_owners(
                 "terminal shutdown left unconfirmed ownership: {error}"
             )));
         }
+    }
+    if runtime_error.is_none() {
+        host.lifecycle().set_shutdown_waiting(None);
     }
     if !close_deliveries {
         let archive = host.exited_queue_archive();
@@ -3435,6 +3510,13 @@ fn finish_chat_shutdown(host: &SharedHost) -> Result<(), String> {
     }
     let mut result = state::finish_upgrade(host);
     for (session, chat, instance) in chats {
+        if !upgrading {
+            host.lifecycle().set_shutdown_waiting(Some(format!(
+                "{} chat {} to close",
+                session.launch.provider.label(),
+                session.id
+            )));
+        }
         #[cfg(target_os = "linux")]
         let mut workspace_commit_deferred = false;
         #[cfg(not(target_os = "linux"))]

@@ -383,6 +383,7 @@ impl Cagents {
         }
         let seen = &self.pull_request_observations;
         let forgot = self.merge_pull_request.forget_merged(seen);
+        self.carried.forget_merged_unsent_asides(seen);
         for project in &mut self.sidebar_model.projects {
             project.show_newest_pull_requests(seen);
         }
@@ -2072,8 +2073,9 @@ pub(super) mod tests {
             path: fix.canonical_path.clone(),
         };
         drop(app.handle_pull_request_ui(open()));
-        app.sidebar_model.source_control =
-            Some(SourceControlModel::failed(fix.clone(), "No such device"));
+        let mut unread = SourceControlModel::loading(fix.clone());
+        unread.read_failed("No such device");
+        app.sidebar_model.source_control = Some(unread);
         let failed = app.review_read_changes(&fix);
         assert_eq!(opened_change(failed, chat), None);
         assert_eq!(app.pull_request_inspector.unread_review, None);

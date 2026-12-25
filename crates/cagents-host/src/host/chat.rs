@@ -13,9 +13,12 @@ pub(super) mod background_close;
 pub(super) mod capacity;
 pub(super) use capacity::open_saved_history;
 mod codex_owners;
+mod end_codex;
+pub(super) use end_codex::end_codex;
 mod commands;
 mod publish;
 pub(super) mod trust;
+pub(in crate::host) use publish::recorded_agent_for_resume;
 use publish::*;
 pub(super) use publish::{LaunchFence, StartExecutionError};
 pub(in crate::host) use trust::{mode_within_limits, off_notice, settle_payers};
@@ -32,7 +35,8 @@ pub(in crate::host) use account_recovery::{REACHED, Reached};
 mod lost_execution;
 use lost_execution::*;
 pub(in crate::host) use lost_execution::{
-    SCHEDULED_AGENT, fence_lost_automation, let_go_of_lost, lost_processes, nothing_runs,
+    SCHEDULED_AGENT, fence_lost_automation, fence_lost_automation_launch, let_go_of_lost,
+    lost_processes, nothing_runs,
 };
 mod upgrade;
 use commands::*;
@@ -195,7 +199,10 @@ pub(super) fn hosted_transcript_sessions(
     let mut roster = chat::protocol::HostedTranscriptSessions::default();
     for record in state.chats.values() {
         let launch = &record.session().launch;
-        if matches!(launch.provider, Provider::Claude | Provider::Antigravity) {
+        if matches!(
+            launch.provider,
+            Provider::Claude | Provider::Antigravity | Provider::Codex
+        ) {
             // A history page can own the actor snapshot while we own the host
             // roster. Defer collection so ordinary host requests can proceed.
             let current = record.handle().try_session_id()?;
@@ -968,11 +975,14 @@ fn changed_for_instance(
             }
             _ => {}
         }
-        if matches!(update, Update::Activity { .. }) {
+        // A usage limit is a failure, and one may come after the activity.
+        if matches!(update, Update::Activity { .. } | Update::FailureChanged) {
             host.tally_updates().notify_one();
-            if let Some(work) = host.services().work() {
-                work.activity_changed(id);
-            }
+        }
+        if matches!(update, Update::Activity { .. })
+            && let Some(work) = host.services().work()
+        {
+            work.activity_changed(id);
         }
         if matches!(
             &update,
@@ -3538,6 +3548,29 @@ pub(super) fn stop_seen(
     Ok(late)
 }
 
+/// The conversation, if `client` can stop one task its agent left running.
+/// That neither ends a turn nor takes a cagents agent over from its owner,
+/// but only the person does it.
+pub(super) fn stops_tasks(
+    host: &SharedHost,
+    client: ClientId,
+    chat_id: TerminalId,
+) -> Result<Option<Handle>, ProtocolError> {
+    use super::agent_execution::terminals;
+    if terminals::acting_for(host, client).is_some() {
+        return Err(ProtocolError::new(
+            ProtocolErrorCode::PermissionDenied,
+            terminals::Guardrail::AgentTakeover.refusal(),
+            false,
+        ));
+    }
+    let (handle, provider) = host
+        .chat_presentation()
+        .command_target(client, chat_id, false)?;
+    let able = matches!(provider, Provider::Claude | Provider::Codex) && handle.stops_tasks();
+    Ok(able.then_some(handle))
+}
+
 /// Runs `apply` once `request` holds what a person's request to an agent
 /// takes, unless `came_late`; see
 /// [`interactive_unless`](super::agent_execution::interactive_unless).
@@ -3899,6 +3932,52 @@ impl CloseTarget {
     }
 }
 
+/// Closes what a completed local worker of an automation still owns, and
+/// proves that nothing else has its conversation.
+fn close_completed_owner(
+    host: &SharedHost,
+    handle: &Handle,
+    source: &Session,
+) -> Result<(), String> {
+    handle.decide_detached_work(super::agent_execution::detached_work_on_close(
+        host, source.id,
+    ));
+    handle.close_for_resume()?;
+    if has_native_owner(source).map_err(|error| error.message)? {
+        return Err("The automation's native owner has not confirmed its stop".into());
+    }
+    Ok(())
+}
+
+/// Proves that nothing runs any more of an automation's conversation whose
+/// provider exited by itself in the middle of a run. The conversation stays to
+/// be opened again for the next run. An error leaves its owner in place.
+pub(super) fn settle_exited_automation(
+    host: &SharedHost,
+    source: &Session,
+    handle: &Handle,
+) -> Result<(), String> {
+    let hosted = {
+        let state = host.lock().unwrap_or_else(|p| p.into_inner());
+        state
+            .chats
+            .get(&source.id)
+            .filter(|record| record.handle().same_attachment(handle))
+            .map(Record::session)
+            .ok_or("The exact automation provider changed before settlement")?
+    };
+    // A helper publishes how its provider ended only once it is closed.
+    if retained_actor::finish_exited_attachment_for_start(host, &hosted)
+        .map_err(|error| error.to_string())?
+    {
+        return Ok(());
+    }
+    if handle.actor_identity().is_some() || !handle.is_completed() {
+        return Err("The automation provider has not confirmed its stop".into());
+    }
+    close_completed_owner(host, handle, &hosted)
+}
+
 /// The page kept of a conversation whose close is proved: its newest messages,
 /// wherever its readers left the window they share. A helper that did not
 /// publish those as it ended, being older or for want of room, leaves only
@@ -3913,7 +3992,6 @@ fn ended_page(handle: &Handle) -> Option<chat::Snapshot> {
     }
     Some(shown)
 }
-
 /// A settled fresh run keeps its stopped conversation for the workspace or run
 /// history. Its provider and optional console no longer occupy runtime slots.
 pub(super) fn settle_fresh_automation(
@@ -3967,13 +4045,7 @@ pub(super) fn settle_fresh_automation(
         // A completed local worker can still own a detached Codex app-server
         // after transport loss. Join and close its exact owner as ChatClose
         // does before publishing a stop or releasing capacity.
-        handle.decide_detached_work(super::agent_execution::detached_work_on_close(
-            host, source.id,
-        ));
-        handle.close_for_resume()?;
-        if has_native_owner(&target.source).map_err(|error| error.message)? {
-            return Err("The automation's native owner has not confirmed its stop".into());
-        }
+        close_completed_owner(host, handle, &target.source)?;
         let _ = return_listener_allocation(&target.source);
     }
     super::agent_execution::flush_observations(host, source.id, target.instance)?;

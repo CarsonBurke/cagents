@@ -431,7 +431,12 @@ pub(super) fn live_record(
             Ok(Some(record))
         }
         Ok(_) => Ok(None),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error)
+            if error.kind() == io::ErrorKind::NotFound
+                || error.raw_os_error() == Some(libc::ESRCH) =>
+        {
+            Ok(None)
+        }
         Err(error) => Err(super::process_error(error)),
     }
 }
@@ -868,5 +873,20 @@ pub(super) mod tests {
         let title = read.arguments.first().map(Vec::as_slice);
         assert_eq!(titled_agent(Path::new("/bin/node"), title), Some("claude"));
         assert!(read.environment.is_empty());
+    }
+
+    /// Darwin's `table::record` returns raw `ESRCH` when a listed process exits
+    /// before it is read; that must count as absent, not an unread error.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_reaped_process_is_absent_in_live_record() {
+        let mut child = std::process::Command::new("/usr/bin/true").spawn().unwrap();
+        let pid = child.id();
+        assert!(child.wait().unwrap().success());
+        assert!(
+            live_record(pid, crate::daemon::current_uid())
+                .unwrap()
+                .is_none()
+        );
     }
 }

@@ -1431,7 +1431,10 @@ impl Cagents {
     /// Whether `current`, which `runtime`'s conversation is on, has no usage
     /// left as far as is known now, so that a message sent there leaves it.
     fn account_is_out(&self, runtime: &Runtime, current: &Account) -> bool {
-        runtime.reported_account_limit()
+        // A chat that can't move leaves with its provider whether the model
+        // chosen now has quota: Antigravity counts some models' apart.
+        let moves = runtime.is_draft() || runtime.session.launch.provider != Provider::Antigravity;
+        moves && runtime.reported_account_limit()
             || self.routing_account_blocked_since(current, runtime.signed_in_at)
     }
 
@@ -1468,11 +1471,15 @@ impl Cagents {
 
     /// The account `runtime`'s conversation leaves with its next message once
     /// that one is out. `None` where it stays, or has nowhere to go.
-    fn account_to_leave(&self, runtime: &Runtime) -> Option<Account> {
+    pub(super) fn account_to_leave(&self, runtime: &Runtime) -> Option<Account> {
         if self.chat_holds_account(runtime) {
             return None;
         }
         let launch = &runtime.session.launch;
+        // An Antigravity chat can't change accounts.
+        if launch.provider == Provider::Antigravity {
+            return None;
+        }
         self.chat_account(launch.provider, &launch.recipe)
             .and_then(|id| self.known_account(&id))
             .filter(|current| self.another_account(current))

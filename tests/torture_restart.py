@@ -3,15 +3,20 @@
 
 from __future__ import annotations
 
+import io
 import json
 import os
 from pathlib import Path
+import selectors
+import signal
 import sqlite3
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 import unittest.mock
+import uuid
 
 sys.dont_write_bytecode = True
 
@@ -417,6 +422,346 @@ class TortureProviderHookTests(unittest.TestCase):
             cframes = [json.loads(l) for l in cron_step.stdout.splitlines() if l.strip()]
             self.assertEqual(cframes[0]["message"]["content"][0]["name"], "mcp__cagents__CronCreate")
 
+    def test_steer_hook_refuses_unmarked_claude_config_dir(self):
+        with tempfile.TemporaryDirectory(prefix="tw", dir="/var/tmp") as tmp:
+            cfg = Path(tmp) / "unmarked"
+            cfg.mkdir()
+            env = {
+                "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                "CLAUDE_CONFIG_DIR": str(cfg),
+            }
+            res = subprocess.run(
+                [sys.executable, "-I", "-B", str(TORTURE_SCRIPT), "_steer", str(cfg / "s.jsonl"), "1"],
+                input="Steered [torture-mail: mtok-1]",
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(res.returncode, 1)
+            self.assertIn("fixture-home: refusing", res.stderr)
+
+            for bad_args in (["_steer"], ["_steer", str(cfg / "s.jsonl")]):
+                with self.subTest(bad_args=bad_args):
+                    missing = subprocess.run(
+                        [sys.executable, "-I", "-B", str(TORTURE_SCRIPT), *bad_args],
+                        input="",
+                        env=env,
+                        capture_output=True,
+                        text=True,
+                        timeout=15,
+                    )
+                    self.assertEqual(missing.returncode, 2)
+                    self.assertIn("_steer requires HISTORY TURN", missing.stderr)
+
+    def test_steer_hook_records_batched_mail_and_retries_reply_back(self):
+        with tempfile.TemporaryDirectory(prefix="tw", dir="/var/tmp") as tmp:
+            root = Path(tmp)
+            (root / fixture_home.FIXTURE_ROOT_MARKER).touch()
+            cfg = root / "home/.claude"
+            rt = root / "rt"
+            bin_dir = root / "bin"
+            work_dir = root / "work"
+            for path in (cfg, rt, bin_dir, work_dir):
+                path.mkdir(parents=True)
+            (root / "ledger.jsonl").touch()
+
+            calls_log = work_dir / "cagents-calls.jsonl"
+            fail_once = work_dir / "fail-once"
+            fail_once.touch()
+            fake_cagents = bin_dir / "cagents"
+            fake_cagents.write_text(
+                f"#!{os.path.realpath(sys.executable)}\n"
+                "import json, os, sys\n"
+                f"fail_once = {str(fail_once)!r}\n"
+                "if os.path.exists(fail_once):\n"
+                "    os.unlink(fail_once)\n"
+                '    print("daemon is not running", file=sys.stderr)\n'
+                "    sys.exit(1)\n"
+                f"with open({str(calls_log)!r}, 'a', encoding='utf-8') as out:\n"
+                "    out.write(json.dumps(sys.argv[1:]) + '\\n')\n"
+                'print(json.dumps({"ok": True}))\n',
+                encoding="utf-8",
+            )
+            fake_cagents.chmod(0o755)
+
+            env = {
+                "PATH": f"{bin_dir}:/usr/local/bin:/usr/bin:/bin",
+                "HOME": str(root / "home"),
+                "XDG_RUNTIME_DIR": str(rt),
+                "CLAUDE_CONFIG_DIR": str(cfg),
+                "FIXTURE_MODE": "bypassPermissions",
+                "CAGENTS_AGENT_AUTHORITY": "test-authority",
+            }
+            history = str(cfg / "sess-steer.jsonl")
+            msg_id = "11111111-1111-4111-8111-111111111111"
+            batched_mail = (
+                "[cagents message from the user]\n"
+                "First steered [torture-mail: mtok-1] reply-back=rtok-1\n"
+                f'[Reply in a shell: cagents reply {msg_id} "…"]\n\n'
+                "[cagents message from peer]\n"
+                "Second steered relay [torture-mail: mtok-2]\n"
+            )
+            res = subprocess.run(
+                [sys.executable, "-I", "-B", str(TORTURE_SCRIPT), "_steer", history, "3"],
+                input=batched_mail,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertFalse(fail_once.exists(), "transient daemon error should have been retried")
+
+            prompt_steer = "Relay [torture-prompt: ptok-1 send-mail-to=peer-2 mail-token=smtok-1]"
+            res2 = subprocess.run(
+                [sys.executable, "-I", "-B", str(TORTURE_SCRIPT), "_steer", history, "4"],
+                input=prompt_steer,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(res2.returncode, 0, res2.stderr)
+
+            for extra_input in (
+                "Scheduled [torture-sched: stok-1]",
+                "Cron [torture-chat-cron: ctok-1]",
+                "Plain steered note without markers",
+            ):
+                extra = subprocess.run(
+                    [sys.executable, "-I", "-B", str(TORTURE_SCRIPT), "_steer", history, "5"],
+                    input=extra_input,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                )
+                self.assertEqual(extra.returncode, 0, extra.stderr)
+
+            ledger = [
+                json.loads(line)
+                for line in (root / "ledger.jsonl").read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+            self.assertTrue(all(row.get("steered") is True for row in ledger), ledger)
+            self.assertEqual(
+                [(row["event"], row.get("token")) for row in ledger],
+                [
+                    ("mail_received", "mtok-1"),
+                    ("mail_received", "mtok-2"),
+                    ("mail_reply_sent", "rtok-1"),
+                    ("mail_done", "mtok-1"),
+                    ("mail_done", "mtok-2"),
+                    ("prompt_start", "ptok-1"),
+                    ("session_mail_sent", "smtok-1"),
+                    ("prompt_done", "ptok-1"),
+                    ("sched_start", "stok-1"),
+                    ("sched_done", "stok-1"),
+                    ("chat_cron_start", "ctok-1"),
+                    ("chat_cron_done", "ctok-1"),
+                    ("other_start", None),
+                    ("other_done", None),
+                ],
+            )
+            reply_row = next(row for row in ledger if row["event"] == "mail_reply_sent")
+            self.assertEqual(reply_row["source_token"], "mtok-1")
+            self.assertEqual(reply_row["reply_to"], msg_id)
+            self.assertEqual(reply_row["returncode"], 0)
+            self.assertEqual(reply_row["turn"], 3)
+            self.assertEqual(reply_row["session"], "sess-steer")
+
+            send_row = next(row for row in ledger if row["event"] == "session_mail_sent")
+            self.assertEqual(send_row["source_token"], "ptok-1")
+            self.assertEqual(send_row["target"], "peer-2")
+            self.assertEqual(send_row["returncode"], 0)
+            self.assertEqual(send_row["turn"], 4)
+
+            calls = [
+                json.loads(line)
+                for line in calls_log.read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+            self.assertEqual(
+                calls,
+                [
+                    ["--json", "--no-start", "reply", msg_id, "Reply from sess-ste [torture-reply: rtok-1]"],
+                    ["--json", "--no-start", "send", "peer-2", "Relay from sess-ste [torture-mail: smtok-1]"],
+                ],
+            )
+
+    def test_setup_installs_fixture_steer_and_claude_mid_turn_steer_runs_it(self):
+        with tempfile.TemporaryDirectory(prefix="ts", dir="/var/tmp") as tmp:
+            bins = Path(tmp) / "b"
+            bins.mkdir()
+            for program in ("cagents", "cagentsd"):
+                stub = bins / program
+                stub.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+                stub.chmod(0o755)
+            root = Path(tmp) / "r"
+            options = torture.build_parser().parse_args([
+                "run",
+                "--binaries", str(bins),
+                "--root", str(root),
+                "--instance", "s",
+                "--codex-chats", "0",
+                "--acp-chats", "0",
+            ])
+            run = torture.TortureRun(options)
+            run.setup()
+
+            steer_hook = run.home / ".claude/fixture-steer"
+            self.assertTrue(steer_hook.is_file())
+            self.assertEqual(steer_hook.stat().st_mode & 0o777, 0o755)
+            self.assertIn(" _steer ", steer_hook.read_text(encoding="utf-8"))
+
+            calls_log = run.root / "work/cagents-calls.jsonl"
+            fake_cagents = run.root / "bin/cagents"
+            fake_cagents.write_text(
+                f"#!{os.path.realpath(sys.executable)}\n"
+                "import json, sys\n"
+                f"with open({str(calls_log)!r}, 'a', encoding='utf-8') as out:\n"
+                "    out.write(json.dumps(sys.argv[1:]) + '\\n')\n"
+                'print(json.dumps({"ok": True}))\n',
+                encoding="utf-8",
+            )
+            fake_cagents.chmod(0o755)
+
+            session = str(uuid.uuid4())
+            claude_env = {
+                **run.env(),
+                "PATH": f"{run.root / 'bin'}:{run.env()['PATH']}",
+                "CAGENTS_AGENT_AUTHORITY": "test-authority",
+            }
+            proc = subprocess.Popen(
+                [
+                    str(run.root / "bin/claude"),
+                    "--session-id", session,
+                    "--permission-mode", "bypassPermissions",
+                ],
+                cwd=run.project,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                start_new_session=True,
+                env=claude_env,
+            )
+            selector = selectors.DefaultSelector()
+            selector.register(proc.stdout, selectors.EVENT_READ)
+            buf = b""
+            frames = []
+
+            def read_until(predicate, timeout=15.0):
+                nonlocal buf
+                deadline = time.monotonic() + timeout
+                while True:
+                    while b"\n" in buf:
+                        line, buf = buf.split(b"\n", 1)
+                        frame = json.loads(line)
+                        frames.append(frame)
+                        if predicate(frame):
+                            return frame
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0 or not selector.select(remaining):
+                        raise AssertionError(f"timed out waiting for Claude frame; saw {frames[-5:]}")
+                    chunk = os.read(proc.stdout.fileno(), 65536)
+                    if not chunk:
+                        raise AssertionError(f"Claude closed stdout early; saw {frames[-5:]}")
+                    buf += chunk
+
+            msg_id = "22222222-2222-4222-8222-222222222222"
+            try:
+                turn_prompt = {
+                    "type": "user",
+                    "uuid": "prompt-1",
+                    "origin": {"kind": "human"},
+                    "message": {
+                        "role": "user",
+                        "content": "Run [torture-prompt: ptok-e2e-1 steps=2 sleep=0.1]",
+                    },
+                }
+                steer_mail = {
+                    "type": "user",
+                    "uuid": "steer-mail-1",
+                    "priority": "next",
+                    "message": {
+                        "role": "user",
+                        "content": (
+                            "[cagents message from the user]\n"
+                            "Mid-turn mail [torture-mail: mtok-e2e-1] reply-back=rtok-e2e-1\n"
+                            f'[Reply in a shell: cagents reply {msg_id} "…"]'
+                        ),
+                    },
+                }
+                # Write both frames upfront so steer_mail stays buffered in fd 3 until
+                # step 1's wait_stream_input drains it deterministically.
+                proc.stdin.write(
+                    (json.dumps(turn_prompt) + "\n" + json.dumps(steer_mail) + "\n").encode("utf-8")
+                )
+                proc.stdin.flush()
+
+                read_until(lambda f: f.get("type") == "result")
+                stdout_rest, stderr_bytes = proc.communicate(timeout=15)
+                for line in (buf + stdout_rest).splitlines():
+                    if line.strip():
+                        frames.append(json.loads(line))
+                self.assertEqual(proc.returncode, 0, stderr_bytes.decode("utf-8", errors="replace"))
+            finally:
+                selector.close()
+                if proc.returncode is None:
+                    try:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    proc.wait(timeout=10)
+                for stream in (proc.stdin, proc.stdout, proc.stderr):
+                    if stream is not None:
+                        stream.close()
+
+            steer_lifecycle = [
+                frame["state"]
+                for frame in frames
+                if frame.get("type") == "command_lifecycle" and frame.get("command_uuid") == "steer-mail-1"
+            ]
+            self.assertEqual(steer_lifecycle, ["queued", "started", "completed"])
+
+            ledger = [
+                json.loads(line)
+                for line in (run.root / "ledger.jsonl").read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+            self.assertEqual(
+                [(row["event"], row.get("token")) for row in ledger],
+                [
+                    ("prompt_start", "ptok-e2e-1"),
+                    ("mail_received", "mtok-e2e-1"),
+                    ("mail_reply_sent", "rtok-e2e-1"),
+                    ("mail_done", "mtok-e2e-1"),
+                    ("prompt_done", "ptok-e2e-1"),
+                ],
+            )
+            reply_row = next(row for row in ledger if row["event"] == "mail_reply_sent")
+            self.assertEqual(reply_row["returncode"], 0)
+            self.assertEqual(reply_row["source_token"], "mtok-e2e-1")
+            self.assertEqual(reply_row["reply_to"], msg_id)
+            self.assertTrue(reply_row["steered"])
+
+            calls = [
+                json.loads(line)
+                for line in calls_log.read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+            self.assertEqual(
+                calls,
+                [[
+                    "--json",
+                    "--no-start",
+                    "reply",
+                    msg_id,
+                    f"Reply from {session[:8]} [torture-reply: rtok-e2e-1]",
+                ]],
+            )
+
     def test_find_matching_approval_request_supports_raw_and_opaque_ids(self):
         legacy = {
             "id": "req-question-appr-chat-1-0001-1",
@@ -516,6 +861,21 @@ class TortureProviderHookTests(unittest.TestCase):
         self.assertEqual(torture.resolve_allow_action({"id": "r6", "actions": [{"id": "other"}]}), "allow")
         self.assertEqual(torture.resolve_allow_action({"id": "r7"}), "allow")
         self.assertEqual(torture.resolve_allow_action(None), "allow")
+
+    def test_only_an_open_agent_long_without_work_is_at_rest(self):
+        agent = {"closed": False, "session": {"Chat": {"id": "c"}}}
+        idle = torture.IDLE_PROVIDER_MS
+        self.assertTrue(torture.is_at_rest(agent, {"finished_ms": 1000}, 1000 + idle))
+        for what, other, run, now in (
+            ("it worked just now", agent, {"finished_ms": 1000}, 999 + idle),
+            ("it is at work", agent, {"finished_ms": None}, 1000 + idle),
+            ("nothing is known of its work", agent, None, 1000 + idle),
+            ("it is closed", {**agent, "closed": True}, {"finished_ms": 1000}, 1000 + idle),
+            ("it never had a conversation", {**agent, "session": None}, {"finished_ms": 1000}, 1000 + idle),
+            ("the service doesn't know it", None, {"finished_ms": 1000}, 1000 + idle),
+        ):
+            with self.subTest(what):
+                self.assertFalse(torture.is_at_rest(other, run, now))
 
     def test_is_transient_prelaunch_child_edge_cases(self):
         for state in ("Accepted", "accepted", "Running", "running"):
@@ -907,6 +1267,62 @@ class SetupTests(unittest.TestCase):
         ])
         self.assertEqual((opts.codex_chats, opts.acp_chats, opts.acp_provider), (3, 1, "muse"))
 
+    def test_cli_kill_at_kind_option_and_work_send_child(self):
+        opts = torture.build_parser().parse_args([
+            "run", "--kill-at", "agent_dispatch_after_arm_before_input", "--kill-at-kind", "owner",
+        ])
+        self.assertEqual(opts.kill_at, "agent_dispatch_after_arm_before_input")
+        self.assertEqual(opts.kill_at_kind, "owner")
+        default_opts = torture.build_parser().parse_args(["run"])
+        self.assertEqual(default_opts.kill_at_kind, "prompt")
+
+        with tempfile.TemporaryDirectory(prefix="tw", dir="/var/tmp") as directory:
+            root = Path(directory)
+            (root / ".cagents-fixture-root").write_text("fixture\n", encoding="utf-8")
+            home = root / "home"
+            config = root / "claude"
+            runtime = root / "run"
+            for path in (home, config, runtime):
+                path.mkdir(parents=True, exist_ok=True)
+            recorded_arm = {}
+
+            def fake_run(cmd, **kwargs):
+                arm_path = home / ".cagents-torture-kill-arm"
+                recorded_arm["contents"] = arm_path.read_text(encoding="utf-8") if arm_path.is_file() else None
+                recorded_arm["cmd"] = cmd
+                return torture.subprocess.CompletedProcess(
+                    cmd, 0, stdout=json.dumps({"ok": True, "data": {"run": {"id": "run-owner-1"}}}), stderr=""
+                )
+
+            env_patch = {
+                "HOME": str(home),
+                "CLAUDE_CONFIG_DIR": str(config),
+                "XDG_RUNTIME_DIR": str(runtime),
+            }
+            prompt = (
+                "Send owner prompt [torture-prompt: ptok-1 steps=1 sleep=0.05 "
+                "send-child=fault-child-1 child-token=otok-1 arm-fault=agent_dispatch_after_arm_before_input]"
+            )
+            with (
+                unittest.mock.patch.dict(torture.os.environ, env_patch, clear=False),
+                unittest.mock.patch.object(torture.sys, "stdin", io.StringIO(prompt)),
+                unittest.mock.patch.object(torture.subprocess, "run", side_effect=fake_run),
+                unittest.mock.patch("sys.stdout", new=io.StringIO()),
+            ):
+                rc = torture.run_provider_work(str(config / "sess-1.jsonl"), "1", "1")
+            self.assertEqual(rc, 0)
+            self.assertEqual(recorded_arm["contents"], "agent_dispatch_after_arm_before_input\n")
+            self.assertIn("fault-child-1", recorded_arm["cmd"])
+            ledger_rows = [
+                json.loads(line)
+                for line in (root / "ledger.jsonl").read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+            child_sent = [r for r in ledger_rows if r.get("event") == "child_sent"]
+            self.assertEqual(len(child_sent), 1)
+            self.assertEqual(child_sent[0]["token"], "otok-1")
+            self.assertEqual(child_sent[0]["child_run_id"], "run-owner-1")
+
 
 class EndingProcessesTests(unittest.TestCase):
     def signals(self, *searches):
@@ -926,6 +1342,205 @@ class EndingProcessesTests(unittest.TestCase):
 
     def test_nothing_is_signalled_where_nothing_runs(self):
         self.assertEqual(self.signals([]), [])
+
+
+class DarwinPlatformTests(unittest.TestCase):
+    def test_darwin_path_budget_and_allowed_prefixes(self):
+        with unittest.mock.patch.object(torture.sys, "platform", "darwin"):
+            self.assertTrue(torture.is_darwin())
+            self.assertEqual(torture.unix_path_limit(), 103)
+            self.assertEqual(torture.default_temp_dir(), "/private/tmp")
+            # 18-byte /private/tmp/t1a2b + /rt/cagents-development-torture/native-holders/<uuid> = 101 <= 103.
+            self.assertEqual(
+                torture.validate_root_path("/private/tmp/t1a2b", "torture", real_home="/Users/tester"),
+                Path("/private/tmp/t1a2b"),
+            )
+            # 23-byte /private/tmp/tr12345678 exceeds Darwin's 103-byte sun_path limit (106 > 103).
+            with self.assertRaisesRegex(ValueError, "103 bytes"):
+                torture.validate_root_path("/private/tmp/tr12345678", "torture", real_home="/Users/tester")
+            # /dev/shm is Linux-only.
+            with self.assertRaisesRegex(ValueError, "/private/tmp"):
+                torture.validate_root_path("/dev/shm/t1", "torture", real_home="/Users/tester")
+
+    def test_darwin_workspace_db_and_env(self):
+        with tempfile.TemporaryDirectory(prefix="td", dir="/var/tmp") as directory:
+            root = Path(directory)
+            for program in ("cagents", "cagentsd"):
+                (root / program).write_text("#!/bin/sh\n")
+                (root / program).chmod(0o755)
+            (root / fixture_home.FIXTURE_ROOT_MARKER).touch()
+            options = torture.build_parser().parse_args(
+                ["run", "--binaries", directory, "--root", directory, "--instance", "mac"]
+            )
+            with (
+                unittest.mock.patch.object(torture.sys, "platform", "darwin"),
+                unittest.mock.patch.object(torture.TortureRun, "root_is_prepared", True),
+                unittest.mock.patch.object(torture, "validate_root_path", return_value=root),
+            ):
+                run = torture.TortureRun(options)
+                run.runtime_subdir = root / "rt/cagents-development-mac"
+                self.assertEqual(run.data_home, root / "home/Library/Application Support")
+                expected_db = (
+                    root / "home/Library/Application Support/dev.cagents.cagents-development-mac/workspace-model.sqlite3"
+                )
+                self.assertEqual(run.workspace_db_path, expected_db)
+                env = run.env()
+                path_parts = env["PATH"].split(os.pathsep)
+                self.assertIn("/opt/homebrew/bin", path_parts)
+                self.assertLess(path_parts.index("/opt/homebrew/bin"), path_parts.index("/usr/bin"))
+                self.assertEqual(env["LANG"], "en_US.UTF-8")
+
+    def test_darwin_procargs2_and_bsdinfo_parsers(self):
+        raw = (
+            torture.struct.pack("i", 3)
+            + b"/Users/me/Library/Application Support/cagents-install/versions/0.2.20/bin/cagentsd\0\0\0"
+            + b"cagentsd\0--supervised\0--flag\0"
+            + b"HOME=/private/tmp/t1a2b/home\0XDG_RUNTIME_DIR=/private/tmp/t1a2b/rt\0"
+            + b"APP_DIR=/Users/me/Library/Application Support/cagents\0\0"
+            + b"executable_path=/ignored\0"
+        )
+        parsed = torture.parse_darwin_procargs2(raw)
+        self.assertIsNotNone(parsed)
+        argv, env = parsed
+        self.assertEqual(argv, [b"cagentsd", b"--supervised", b"--flag"])
+        self.assertEqual(
+            env,
+            [
+                b"HOME=/private/tmp/t1a2b/home",
+                b"XDG_RUNTIME_DIR=/private/tmp/t1a2b/rt",
+                b"APP_DIR=/Users/me/Library/Application Support/cagents",
+            ],
+        )
+        self.assertEqual(torture.parse_darwin_procargs2(torture.struct.pack("i", 0) + b"/bin/x"), ([], []))
+        self.assertIsNone(torture.parse_darwin_procargs2(b"\x01\x00"))
+        self.assertIsNone(torture.parse_darwin_procargs2(torture.struct.pack("i", -1) + b"/bin/x\0"))
+
+        bsd = bytearray(torture._DARWIN_BSDINFO_SIZE)
+        torture.struct.pack_into("I", bsd, 4, 3)  # SSLEEP -> "S"
+        torture.struct.pack_into("I", bsd, 12, 4242)
+        torture.struct.pack_into("I", bsd, 16, 1001)
+        torture.struct.pack_into("QQ", bsd, 120, 1700000000, 123456)
+        self.assertEqual(
+            torture.parse_darwin_bsdinfo(bytes(bsd), expected_pid=4242),
+            ("S", 1001, 1700000000_123456),
+        )
+        torture.struct.pack_into("I", bsd, 4, 5)  # SZOMB -> "Z"
+        self.assertEqual(torture.parse_darwin_bsdinfo(bytes(bsd), expected_pid=4242)[0], "Z")
+        self.assertIsNone(torture.parse_darwin_bsdinfo(bytes(bsd), expected_pid=9999))
+        self.assertIsNone(torture.parse_darwin_bsdinfo(b"short"))
+
+    def test_darwin_process_pin_and_cgroup_noop(self):
+        class FakeKqueue:
+            def __init__(self):
+                self.events = []
+                self.closed = False
+
+            def control(self, changelist, max_events, timeout):
+                self.events.extend(changelist)
+                return []
+
+            def fileno(self):
+                return 77
+
+            def close(self):
+                self.closed = True
+
+        fake_kq = FakeKqueue()
+        with (
+            unittest.mock.patch.object(torture.sys, "platform", "darwin"),
+            unittest.mock.patch.object(torture.select, "kqueue", return_value=fake_kq, create=True),
+            unittest.mock.patch.object(
+                torture.select, "kevent", side_effect=lambda ident, **kw: (ident, kw), create=True
+            ),
+            unittest.mock.patch.object(torture.select, "KQ_FILTER_PROC", -5, create=True),
+            unittest.mock.patch.object(torture.select, "KQ_EV_ADD", 1, create=True),
+            unittest.mock.patch.object(torture.select, "KQ_EV_ENABLE", 4, create=True),
+            unittest.mock.patch.object(torture.select, "KQ_NOTE_EXIT", 0x80000000, create=True),
+            unittest.mock.patch.object(torture, "read_proc_stat", return_value=("S", 1, 555)),
+        ):
+            self.assertIsNone(torture.read_proc_cgroup_scope(1234))
+            pin = torture.ProcessPin(1234)
+            self.assertEqual(pin.fileno(), 77)
+            self.assertEqual(pin.start_ticks, 555)
+            with (
+                unittest.mock.patch.object(torture.select, "select", return_value=([], [], [])),
+                unittest.mock.patch.object(torture.os, "kill") as killed,
+            ):
+                pin.send_signal(torture.signal.SIGKILL)
+                killed.assert_called_once_with(1234, torture.signal.SIGKILL)
+            torture.close_process_pin(pin)
+            self.assertTrue(fake_kq.closed)
+            # Closing a second time is safe.
+            torture.close_process_pin(pin)
+            # Invalid or init PIDs are rejected before creating a kqueue pin.
+            for bad_pid in (-1, 0, 1):
+                with self.assertRaises(ValueError):
+                    torture.ProcessPin(bad_pid)
+
+    def test_darwin_verify_live_processes_matches_unlinked_cloned_images(self):
+        with tempfile.TemporaryDirectory(prefix="tdi", dir="/var/tmp") as directory:
+            root = Path(directory)
+            (root / "bin").mkdir()
+            for program in ("cagents", "cagentsd"):
+                (root / "bin" / program).write_text("#!/bin/sh\n")
+                (root / "bin" / program).chmod(0o755)
+            (root / "rt/images").mkdir(parents=True)
+            daemon_bin = (root / "bin/cagentsd").resolve()
+            options = torture.build_parser().parse_args(
+                ["run", "--binaries", str(root / "bin"), "--root", str(root), "--instance", "mac"]
+            )
+            with (
+                unittest.mock.patch.object(torture.sys, "platform", "darwin"),
+                unittest.mock.patch.object(torture.TortureRun, "root_is_prepared", True),
+                unittest.mock.patch.object(torture, "validate_root_path", return_value=root),
+            ):
+                run = torture.TortureRun(options)
+                cloned_term = str(root / "rt/images/200-0/cagentsd")
+                cloned_native = str(root / "rt/images/200-1/cagentsd")
+                # Also verify parse_darwin_procargs2_full extracts exec_path cleanly.
+                raw_clone = (
+                    torture.struct.pack("i", 2)
+                    + cloned_term.encode() + b"\0\0"
+                    + b"cagentsd\0--cagents-terminal-holder\0"
+                    + f"HOME={root}/home\0\0".encode()
+                )
+                exec_path, argv_b, _ = torture.parse_darwin_procargs2_full(raw_clone)
+                self.assertEqual(exec_path, cloned_term)
+                self.assertEqual(argv_b, [b"cagentsd", b"--cagents-terminal-holder"])
+
+                # Simulate Darwin unlinked own_image() holders (proc_exe -> "" or unlinked path)
+                # alongside an unrelated process and a path-traversal spoofing attempt.
+                fake_procs = [
+                    {
+                        "pid": 200, "ppid": 1, "state": "S", "start_ticks": 10,
+                        "exe": str(daemon_bin), "exec_path": str(daemon_bin),
+                        "argv": [str(daemon_bin), "--supervised"], "scope": None,
+                    },
+                    {
+                        "pid": 201, "ppid": 200, "state": "S", "start_ticks": 11,
+                        "exe": "", "exec_path": cloned_term,
+                        "argv": [cloned_term, "--cagents-terminal-holder"], "scope": None,
+                    },
+                    {
+                        "pid": 202, "ppid": 200, "state": "S", "start_ticks": 12,
+                        "exe": cloned_native, "exec_path": cloned_native,
+                        "argv": [cloned_native, "--cagents-native-actor"], "scope": None,
+                    },
+                    {
+                        "pid": 203, "ppid": 200, "state": "S", "start_ticks": 13,
+                        "exe": "", "exec_path": str(root / "rt/images/200-2/../../evil/cagentsd"),
+                        "argv": ["cagentsd", "--unexpected-flag"], "scope": None,
+                    },
+                ]
+                holder_recs = {"t1": {"holder": {"pid": 201, "start": 11}}}
+                native_recs = {"s1": {"holder": {"pid": 202, "start": 12}}}
+                with unittest.mock.patch.object(torture, "discover_root_processes", return_value=fake_procs):
+                    run.verify_live_processes(1, 200, holder_recs, native_recs)
+                self.assertEqual(run.failures, [])
+                # Verify traversal attempt is NOT treated as a daemon image.
+                self.assertFalse(
+                    torture.is_daemon_program_process(fake_procs[3], run.daemon_programs(), run.runtime)
+                )
 
 
 if __name__ == "__main__":

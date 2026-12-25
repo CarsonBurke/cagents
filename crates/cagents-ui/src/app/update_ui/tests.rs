@@ -789,6 +789,83 @@ fn automatic_checks_can_be_turned_off() {
 }
 
 #[test]
+fn self_managed_release_checks_keep_wake_subscription_and_catch_up_after_sleep() {
+    let watched = |app: &Cagents, installed: bool| {
+        !cosmic::iced::advanced::subscription::into_recipes(
+            app.computer_wake_subscription_for(installed),
+        )
+        .is_empty()
+    };
+
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    app.settings.check_for_updates = true;
+    app.update_ui.service_gets_versions = false;
+    assert!(app.checks_by_itself());
+    assert!(
+        watched(&app, true),
+        "installed self-managed windows watch for computer wake"
+    );
+    assert!(
+        !watched(&app, false),
+        "development builds do not schedule release checks or wake ticks"
+    );
+
+    // Boot-clock elapsed time across sleep makes overdue release checks due.
+    let attempt_boot = Duration::from_secs(1_000);
+    app.update_ui.last_attempt = Some(std::time::Instant::now());
+    app.update_ui.last_attempt_boot = Some(attempt_boot);
+    assert!(!app.update_check_due_at(
+        Some(attempt_boot + Duration::from_secs(60)),
+        Duration::from_secs(30)
+    ));
+    assert!(app.update_check_due_at(
+        Some(attempt_boot + CHECK_INTERVAL),
+        Duration::from_secs(5 * 60 * 60)
+    ));
+    assert!(
+        app.about_check_due_at(Some(attempt_boot + ABOUT_STALE)),
+        "About staleness counts boot time across sleep too"
+    );
+    assert!(!app.about_check_due_at(Some(attempt_boot + Duration::from_secs(60))));
+
+    // Backoff retries after a failed background check also catch up on wake.
+    app.update_ui.check_failures = 1;
+    assert!(!app.update_check_due_at(
+        Some(attempt_boot + FIRST_CHECK_RETRY - Duration::from_secs(1)),
+        Duration::from_secs(60)
+    ));
+    assert!(app.update_check_due_at(
+        Some(attempt_boot + FIRST_CHECK_RETRY),
+        Duration::from_secs(120)
+    ));
+    app.update_ui.check_failures = 0;
+
+    // An in-flight check or active update job suppresses wake catch-up.
+    app.update_ui.checking = true;
+    assert!(!app.update_check_due_at(Some(attempt_boot + CHECK_INTERVAL), CHECK_INTERVAL));
+    app.update_ui.checking = false;
+
+    app.update_ui.applying = true;
+    assert!(!watched(&app, true));
+    assert!(!app.update_check_due_at(Some(attempt_boot + CHECK_INTERVAL), CHECK_INTERVAL));
+    app.update_ui.applying = false;
+
+    // When the background service handles updates itself, the window does not
+    // keep the wake subscription or run self-managed wake checks.
+    app.update_ui.service_gets_versions = true;
+    stands(&mut app, serde_json::json!({"here": {"running": "0.2.20"}}));
+    assert!(!app.checks_by_itself());
+    assert!(!watched(&app, true));
+    assert!(!app.update_check_due_at(Some(attempt_boot + CHECK_INTERVAL), CHECK_INTERVAL));
+
+    // Turning automatic checks off also stops the wake subscription and check.
+    app.update_ui.service_gets_versions = false;
+    app.settings.check_for_updates = false;
+    assert!(!watched(&app, true));
+    assert!(!app.update_check_due_at(Some(attempt_boot + CHECK_INTERVAL), CHECK_INTERVAL));
+}
+
+#[test]
 fn check_times_read_as_elapsed_time() {
     let now = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
     let ago = |seconds| elapsed_label(now - Duration::from_secs(seconds), now);
@@ -2571,4 +2648,39 @@ fn a_version_that_did_not_work_is_told_until_somebody_has_seen_it() {
     // Another window's person has closed it.
     stands(&mut app, serde_json::json!({"here": {"running": "0.2.20"}}));
     assert!(said(&app).is_empty());
+}
+
+#[test]
+fn concurrent_window_press_does_not_show_failure_when_switch_is_underway_or_done() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let pressed = crate::update::face::Button::Updating {
+        version: "0.2.21".into(),
+    };
+    // Service already moved to updating when this window's press hit the switch.
+    stands(
+        &mut app,
+        serde_json::json!({"here": {"running": "0.2.20", "updating": "0.2.21"}}),
+    );
+    drop(app.update_update_ui(Action::Answered {
+        pressed: pressed.clone(),
+        answer: Err("connection closed".into()),
+    }));
+    assert!(said(&app).is_empty());
+
+    // Or the service already arrived at the target version (or a newer one).
+    stands(&mut app, serde_json::json!({"here": {"running": "0.2.22"}}));
+    drop(app.update_update_ui(Action::Answered {
+        pressed: pressed.clone(),
+        answer: Err("The background service is stopping".into()),
+    }));
+    assert!(said(&app).is_empty());
+
+    // An explicit refusal from the service is still shown.
+    drop(app.update_update_ui(Action::Answered {
+        pressed,
+        answer: Ok(Some(crate::update::direct::Answer::Failed(
+            "cagents 0.2.21 was taken back".into(),
+        ))),
+    }));
+    assert_eq!(said(&app), ["Couldn't update to 0.2.21"]);
 }

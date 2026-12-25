@@ -3,6 +3,7 @@
 use super::*;
 use crate::model::ChannelId;
 use crate::repository::SavedDiscard;
+use cagents_ui_transcript::chat_ui::text_copy::Intent;
 use cosmic::app::Task;
 
 /// How long a commit or push runs before the panel says so in words. Most
@@ -45,32 +46,26 @@ impl Cagents {
             let history = self.load_pending_history();
             return Task::batch([history, self.load_deferred_files(), secondary]);
         }
-        let primary_was_reading = self.refresh_ui.source_cancel.is_some();
+        // What the worktree left behind is still owed, if it stays on screen.
+        let owed = self.refresh_ui.source_cancel.is_some()
+            || self.refresh_ui.source_missed
+            || self.refresh_ui.source_reload.owes_bound();
         self.cancel_source_read();
         crate::ui_trace::forget("changes shown");
         self.reset_device_source_poll();
-        let previous_primary = self.sidebar_model.source_control.take();
-        let Some(key) = self.sidebar_state.active_worktree().cloned() else {
-            if let Some(previous) = previous_primary {
-                self.inspector_sources.store_demoted(
-                    previous.key.clone(),
-                    previous,
-                    primary_was_reading,
-                );
-            }
+        let key = self.sidebar_state.active_worktree().cloned();
+        if let Some(previous) = self.sidebar_model.source_control.take()
+            && key.as_ref() != Some(&previous.key)
+        {
+            self.inspector_sources
+                .store_demoted(previous.key.clone(), previous, owed);
+        }
+        let Some(key) = key else {
             let secondary = self.sync_inspector_sources();
             let history = self.load_pending_history();
             return Task::batch([secondary, history]);
         };
-        if let Some(previous) = previous_primary
-            && previous.key != key
-        {
-            self.inspector_sources.store_demoted(
-                previous.key.clone(),
-                previous,
-                primary_was_reading,
-            );
-        }
+        let lacks_view = self.secondary_read_lacks_view(&key);
         let mut promoted_ready = false;
         let primary_task =
             if let Some((mut promoted, needs_reload)) = self.inspector_sources.take_model(&key) {
@@ -79,22 +74,14 @@ impl Cagents {
                     &mut promoted,
                 );
                 self.sidebar_model.source_control = Some(promoted);
-                if needs_reload {
+                if needs_reload || lacks_view {
                     self.source_control_snapshot_task(key.clone())
                 } else {
                     promoted_ready = true;
                     Task::none()
                 }
             } else {
-                let mut source = if self.folder_scope(&key) {
-                    SourceControlModel::loading_folder(key.clone())
-                } else {
-                    SourceControlModel::loading(key.clone())
-                };
-                show_mutation_in(
-                    self.source_control_mutations.get(&key.canonical_path),
-                    &mut source,
-                );
+                let source = self.unread_source(&key);
                 self.sidebar_model.source_control = Some(source);
                 if !self.folder_scope(&key) {
                     crate::ui_trace::asked("changes shown");
@@ -618,7 +605,8 @@ impl Cagents {
     }
 
     /// Returns the source-control model for `worktree` from either the primary
-    /// bound panel or any open secondary inspector.
+    /// bound panel or what is loaded for the other inspectors and diffs in
+    /// view.
     pub(super) fn source_control_for_worktree(
         &self,
         worktree: &Path,
@@ -682,6 +670,7 @@ impl Cagents {
         self.cancel_source_read();
         // This read begins after every change the watcher has reported.
         self.refresh_ui.source_reload.read_started();
+        self.refresh_ui.source_missed = false;
         self.refresh_ui.device_source_watch.read_started();
         let request = self.refresh_ui.source_generation;
         let cancellation = CancellationToken::default();
@@ -816,6 +805,7 @@ impl Cagents {
             entry.cancel = Some(cancellation.clone());
             entry.dirty = false;
         }
+        self.note_secondary_read_view(&key);
         if self.folder_scope(&key) {
             let expanded = self
                 .sidebar_state
@@ -1643,6 +1633,26 @@ pub(super) fn stage_refused(stage: bool) -> &'static str {
 
 const UPDATE_TO_DISCARD: &str =
     "Update cagents on the device to discard changes from here. Nothing was changed.";
+
+/// Puts the whole message of the commit at `oid` on the clipboard, unless
+/// something else is copied while Git reads it.
+pub(super) fn copy_commit_message(
+    key: &ActiveWorktreeKey,
+    oid: crate::repository::Oid,
+) -> Task<Message> {
+    let intent = Intent::begin();
+    let worktree = key.canonical_path.clone();
+    let read = async move {
+        tokio::task::spawn_blocking(move || read_commit_message(worktree, oid))
+            .await
+            .map_err(|error| error.to_string())
+            .and_then(|result| result)
+    };
+    iced::Task::future(read).then(move |read| match read {
+        Ok(message) => intent.clone().write_literal(message.trim_end().to_owned()),
+        Err(error) => cosmic::task::message(Message::CommitMessageNotCopied(error)),
+    })
+}
 
 /// The message of the commit at `oid`, as far as a device that predates being
 /// asked for it can tell: its history joins the lines of a wrapped subject.

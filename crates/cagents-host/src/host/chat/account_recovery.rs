@@ -604,7 +604,7 @@ fn start_successor(
     execution_environment: crate::terminal_ipc::ChatExecutionEnvironment,
 ) -> Result<ServerResponse, ProtocolError> {
     let id = replacement.id;
-    {
+    let goal = {
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
         if state.chats.get(&source.id).is_some_and(|record| {
             record.session().launch.provider != source.launch.provider
@@ -631,7 +631,11 @@ fn start_successor(
                 "The original conversation still owns work; reconnect or close it before changing accounts",
             ));
         }
-    }
+        state
+            .chats
+            .get(&source.id)
+            .and_then(|record| record.handle().unfinished_goal())
+    };
     // The checks above prove the candidate replaces the source, so it joins the
     // source's lineage, unless another of its sessions runs, before its
     // provider can delegate as anything else. Its pane sees it starting until
@@ -696,9 +700,21 @@ fn start_successor(
                 && !stopping()
                 && let Some(carried) = carried
             {
+                // Codex confirms a thread before it has the mode it was asked
+                // for. Refused only then, that is refused all the same. A
+                // thread that shows its mode goes on without one it doesn't
+                // take.
+                let opening =
+                    source.launch.provider == Provider::Codex && handle.permission_mode().is_none();
                 carried.give(host, id, &handle, TAKES_SETTINGS);
                 #[cfg(test)]
                 given();
+                if opening
+                    && carried.lacks_mode(&handle)
+                    && let Some(failure) = handle.failure()
+                {
+                    return Ok(Err(failure));
+                }
             }
             Ok(confirmed)
         },
@@ -738,6 +754,11 @@ fn start_successor(
             )));
         }
         return Err(failure);
+    }
+    if let Some(goal) = goal
+        && let Err(failure) = handle.goal_stayed_behind(goal)
+    {
+        tracing::warn!(%failure, "cannot say that the goal stayed with the other account");
     }
     if let Ok(ServerResponse::ChatAttached { session, .. }) = &response {
         crate::host::agent_execution::follow_restart(host, session);

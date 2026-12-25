@@ -254,6 +254,7 @@ pub fn press(
                 by: None,
                 press: Some(press.to_owned()),
                 named,
+                tries: 0,
             });
         }
         // Only this computer has one that was built here.
@@ -285,7 +286,11 @@ pub fn follows(state: &State, next: &str, there: &Status) -> bool {
     let offered = newest(state) == Some(next);
     let runs = |it: &Option<String>| it.as_deref() == Some(next);
     let proven = there.serving && runs(&there.running) && runs(&there.selected);
-    let refused = state.failed.iter().any(|it| it.version == next)
+    let now = now().as_secs();
+    let refused = state
+        .failed
+        .iter()
+        .any(|it| it.version == next && it.is_active(now))
         || is_withdrawn(state, next)
         || there.withdrawn.iter().any(|it| it == next);
     offered && proven && !refused && is_release(next)
