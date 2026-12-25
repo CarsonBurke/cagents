@@ -20,7 +20,7 @@ use crate::{
     host::{
         agent_execution::{Live, everything_live, registry},
         chat::capacity::is_handed_work,
-        next_version,
+        network, next_version,
         state::{ClientId, SharedHost},
         taking_up::Needs,
     },
@@ -201,7 +201,7 @@ fn tree() -> Option<PathBuf> {
 }
 
 /// The folder of the version that `program` belongs to.
-fn tree_of(program: PathBuf) -> Option<PathBuf> {
+pub(in crate::host) fn tree_of(program: PathBuf) -> Option<PathBuf> {
     let bin = program.parent()?;
     if bin.file_name()? != "bin" {
         return None;
@@ -244,9 +244,9 @@ fn status(host: &SharedHost) -> Status {
         ShutdownState::CleanupFailed { .. } => {
             Some("It could not end everything it runs, so it could not stop".to_owned())
         }
-        ShutdownState::Running | ShutdownState::Draining => {
-            startup_trouble.or_else(|| host.services().supervisor().trouble())
-        }
+        ShutdownState::Running | ShutdownState::Draining => startup_trouble
+            .or_else(|| host.services().supervisor().trouble())
+            .or_else(|| network::trouble(host)),
     };
     let mut status = Status {
         serving: serving(host),

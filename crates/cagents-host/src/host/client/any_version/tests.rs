@@ -70,10 +70,8 @@ fn a_client_of_any_version_learns_who_serves_and_what_runs() {
     assert_eq!(session.state, None);
     assert_eq!(session.directory.as_deref(), Some("/repo".as_ref()));
     // A word this service doesn't answer leaves the connection open for others.
-    for word in ["dance"] {
-        let answer = asked(&mut stream, &Ask::new(word));
-        assert_eq!(answer.unsupported.as_deref(), Some(word));
-    }
+    let answer = asked(&mut stream, &Ask::new("dance"));
+    assert_eq!(answer.unsupported.as_deref(), Some("dance"));
     let nowhere = asked(&mut stream, &Ask::new(UPDATE)).refused.unwrap();
     assert!(!nowhere.retry, "{nowhere:?}");
     // Only a version on trial goes because one of its windows crashed.
