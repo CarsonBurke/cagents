@@ -4920,7 +4920,9 @@ was asked for, or when no chat was at work, and names each. Where commands go on
 during the switch, none may fail, and none may wait: 300 ms without a service that
 serves is the most, 2 s after a strike, and a command may take that much longer than
 twice what it took before. Updates from 0.2.19 are timed without a limit.
-`--report FILE` keeps every number, `--keep` the private user's files.
+`--report FILE` keeps every number, `--keep` the private user's files, with what the
+service said in `service.log` (`--way update`, up to a strike after which a client
+started it).
 
 `scripts/prove-network` presses Update on one of three linked private users, each
 with a release installed and a service of its own, and puts something in the way:

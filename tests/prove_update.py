@@ -418,6 +418,23 @@ class Families(unittest.TestCase):
             self.assertRegex(line, rf"^{service.pid} service of {version}, child of {os.getpid()}, .*, gone \d+$")
 
 
+    def test_the_programs_own_helpers_are_no_services(self):
+        self.assertTrue(proof.is_service([b"/x/bin/cagentsd", b""]))
+        self.assertTrue(proof.is_service([b"cagentsd", b"--supervised", b"--beside-another", b""]))
+        self.assertFalse(proof.is_service([b"/x/bin/cagentsd", b"--prepare-update", b""]))
+        self.assertFalse(proof.is_service([b"/usr/bin/sleep", b"30", b""]))
+
+    def test_the_one_that_follows_is_found_whoever_started_it(self):
+        """The supervisor may have ended just before, and another have taken over."""
+        family = proof.Family(1 << 30)
+        family.members = {10: ["service of old", 1, 1.0, 5.0], 11: ["supervisor of old", 10, 2.0, None],
+                          12: ["service of new", 11, 3.0, None], 13: ["service of older", 1, 0.5, None],
+                          14: ["service of new", 12, 4.0, None], 15: ["service of old", 10, 2.5, None]}  # not yet a program
+        with patch.object(proof, "is_running", lambda pid: family.members[pid][3] is None):
+            self.assertEqual(family.successor(10), 12)
+            family.members[12][3] = 6.0
+            self.assertIsNone(family.successor(10))
+
     def test_a_process_is_no_service_once_it_runs_another_program(self):
         """It is seen first as a copy of its parent, which is what a process is until it runs its own."""
         with tempfile.TemporaryDirectory(dir="/var/tmp") as version:
@@ -434,7 +451,7 @@ class Families(unittest.TestCase):
                     time.sleep(0.1)
                     self.assertEqual(list(family.running()), [service.pid])
             finally:
-                for child in proof.children_of_all(service.pid):
+                for child in proof.children_of(service.pid):
                     os.kill(child, signal.SIGKILL)
                 service.kill()
                 service.wait()

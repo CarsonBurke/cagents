@@ -299,6 +299,7 @@ fn an_agent_cut_off_is_told_of_unless_it_goes_on_by_itself() {
         run,
         RunState::Failed,
         "The folder is gone".into(),
+        None,
     );
     window.close_after_drain();
     let mut news = std::iter::from_fn(|| window.pop());
