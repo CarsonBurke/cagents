@@ -7,10 +7,12 @@
 //! lock file: the file it stands beside still has its last whole contents.
 //!
 //! Two locks are proven to have no owner. One made before the computer started,
-//! since no process outlives that. And one that [this program made](git_lock),
-//! once nobody holds it: that is looked for on every scan, as the app or the
-//! daemon can be killed at any time. A lock that is merely old stays, as `git
-//! commit` holds one for as long as its editor is open.
+//! since no process outlives that, if it is on a disk of this computer: on a
+//! network disk it can be another computer's, and stays. And one that [this
+//! program made](git_lock), once nobody holds it: that is looked for on every
+//! scan, as the app or the daemon can be killed at any time. A lock that is
+//! merely old stays, as `git commit` holds one for as long as its editor is
+//! open.
 use std::{
     collections::HashMap,
     ffi::{OsStr, OsString},

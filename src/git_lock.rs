@@ -212,8 +212,8 @@ pub struct GitFileLock {
 }
 
 /// What a [`GitFileLock`] contains. Git never reads a lock. Another computer
-/// that shares the disk can't see whether the file is locked, so it takes only
-/// its own for abandoned; no lock is held after a restart either way.
+/// that shares the disk can't see whether the file is locked, so only a lock
+/// from the same start of the same computer is ever taken for abandoned.
 fn marker() -> std::io::Result<String> {
     Ok(format!(
         "cagents {}\n",
