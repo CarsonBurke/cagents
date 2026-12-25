@@ -243,7 +243,7 @@ pub(super) fn state_label(state: cagents::agent_execution::State) -> &'static st
         cagents::agent_execution::State::Succeeded => "Succeeded",
         cagents::agent_execution::State::Failed => "Failed",
         cagents::agent_execution::State::Cancelled => "Cancelled",
-        cagents::agent_execution::State::Interrupted => "Outcome uncertain",
+        cagents::agent_execution::State::Interrupted => "Outcome unknown",
     }
 }
 
@@ -1373,16 +1373,27 @@ impl Session {
         }
     }
 
-    /// Sends a submission once, and once more if the daemon's answer was
-    /// lost: its key makes the retry return the first acceptance rather than
-    /// start the work twice. Says whether it retried.
+    /// Sends a submission, and again if the daemon's answer was lost: its key
+    /// makes that return the first acceptance rather than start the work
+    /// twice. A session's command starts no daemon, so it looks for the one
+    /// that takes over first. Says whether it sent it again.
     fn submit<T>(
         &mut self,
         send: impl Fn(&mut ControlClient, Authority) -> Result<T, ControlError>,
     ) -> Result<(T, bool), AppError> {
         let authority = self.context.authority.clone();
-        match send(self.client()?, authority.clone()) {
-            Ok(reply) => Ok((reply, false)),
+        let mut tries = 0;
+        let sent = if self.context.scoped() {
+            super::patience::repeating(self.client()?, |client| {
+                tries += 1;
+                send(client, authority.clone())
+            })
+        } else {
+            tries += 1;
+            send(self.client()?, authority.clone())
+        };
+        match sent {
+            Ok(reply) => Ok((reply, tries > 1)),
             Err(
                 ControlError::Frame(_) | ControlError::ConnectionClosed | ControlError::Connect(_),
             ) => {
@@ -1571,6 +1582,9 @@ pub(super) fn execute_with_context(
             };
             let owner = channel_repository.as_deref().unwrap_or(&repository);
             // The daemon refuses a checkout whose view it does not hold.
+            let channel = channel
+                .map(|channel| super::channels::channel_id(session.client()?, channel))
+                .transpose()?;
             let explicit = channel
                 .map(cagents::agent_execution::Placement::Channel)
                 .or_else(|| {
@@ -2756,7 +2770,8 @@ fn provider_line(member: &Member) -> Option<&'static str> {
 }
 
 /// Whether an account's standing is worth a line in a run's status: its
-/// allowance is past the warning mark, used up, or needs a new sign-in.
+/// allowance is past the warning mark, used up, or needs a new sign-in, or
+/// its provider still refuses it.
 /// Once one of the reading's windows has reset, its Warning or Limited
 /// counts only while a window that has not reset is still past the warning
 /// mark: the old status no longer says anything about the allowance. A
@@ -2770,6 +2785,9 @@ fn account_needs_attention(account: &cagents::agent_execution::directory::Sessio
                     && window.remaining_fraction < 1.0 - cagents::account::WARNING_FRACTION
             })
     };
+    if account.standing() == Some(UsageStatus::Limited) {
+        return true;
+    }
     match account.status {
         Some(UsageStatus::NeedsLogin) => true,
         Some(UsageStatus::Warning | UsageStatus::Limited) => still_spent(),

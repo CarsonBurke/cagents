@@ -392,6 +392,19 @@ fn what_the_device_cannot_run_or_should_not_get_is_refused_before_sending() {
             "{daemon:?}"
         );
     }
+    // Nor does a daemon still running the build before a newer release, whose
+    // protocol this computer speaks, nor this build staged beside it.
+    let mut newer_release = installed("0.2.5");
+    for staged in [false, true] {
+        let installation = newer_release.installation.as_mut().unwrap();
+        installation.has_wanted = staged;
+        installation.wanted_staged_beside = staged.then(|| "0.2.5".into());
+        let refused = refusal(&OURS, &newer_release, &older());
+        assert!(
+            refused.contains("already selects cagents 0.2.5"),
+            "{refused}"
+        );
+    }
 }
 
 #[test]

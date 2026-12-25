@@ -965,13 +965,58 @@ impl EditorDocument {
             .retain(|(held, _)| Some(*held) == current);
     }
 
+    /// Whether the file, now at `revision` with the hash `disk_hash`, holds
+    /// a save of this buffer whose answer was lost.
+    ///
+    /// Such a save lands on the version it was held to and on no other. The
+    /// same text at a version after one read since, or after one a later
+    /// save was held to, was put back by someone else.
+    fn holds_unanswered_save(
+        &self,
+        disk_hash: blake3::Hash,
+        revision: Option<crate::fs_safety::FileRevision>,
+    ) -> bool {
+        let saves = &self.device_unconfirmed;
+        saves.iter().enumerate().any(|(at, (held, text))| {
+            *text == disk_hash
+                && Some(*held) != revision
+                && self
+                    .disk_version
+                    .as_ref()
+                    .is_none_or(|seen| seen.device_revision == Some(*held))
+                && saves[at + 1..]
+                    .iter()
+                    .all(|(later, _)| later == held || Some(*later) == revision)
+        })
+    }
+
+    /// Makes `text`, which the file holds and the buffer may not, what the
+    /// buffer is compared and saved against.
+    fn compare_against(
+        &mut self,
+        text: String,
+        device_revision: Option<crate::fs_safety::FileRevision>,
+    ) {
+        // The snapshot is what tells a later return to these exact bytes,
+        // typed or undone, that the buffer is clean.
+        self.saved_snapshot =
+            text_editor::Content::<cosmic::Renderer>::with_text(&text).text_snapshot();
+        self.saved_text = text;
+        self.device_revision = device_revision;
+        self.settle_unconfirmed(device_revision);
+        // No state in the history is known to hold these bytes, so none may
+        // claim to be saved until it is shown to match.
+        self.saved_history_revision = self.history.reserve_revision();
+    }
+
     /// Records that the file on disk now holds `text`, which the buffer has
     /// not taken, because it holds unsaved edits or a disk problem the
     /// reader has to see.
     ///
     /// A buffer that already reads exactly `text` is simply in step with the
     /// file again, such as after an agent wrote the same edit, and needs no
-    /// choice.
+    /// choice. Nor does a save of its own whose answer was lost: that is
+    /// saved now, and what was typed since is unsaved as after any save.
     pub(super) fn observe_disk(
         &mut self,
         text: String,
@@ -992,6 +1037,16 @@ impl EditorDocument {
             self.history.set_basis(self.file_basis.clone());
             self.settle_unsaved_copy();
             self.resolve_disk_state();
+            return;
+        }
+        if self.holds_unanswered_save(disk_hash, device_revision) {
+            self.disk_hash = disk_hash;
+            self.compare_against(text, device_revision);
+            self.refresh_dirty();
+            self.resolve_disk_state();
+            // Stepped back past the save since: older text again, which must
+            // not be saved over the file unasked.
+            self.ask_if_older();
             return;
         }
         self.note_document_watch_error(
@@ -1024,20 +1079,12 @@ impl EditorDocument {
             return false;
         };
         // Measured once, on the reader's choice, rather than for every disk
-        // change: the snapshot is what tells a later return to these exact
-        // bytes, typed or undone, that the buffer is clean.
-        self.saved_snapshot =
-            text_editor::Content::<cosmic::Renderer>::with_text(&text).text_snapshot();
-        self.saved_text = text;
+        // change.
+        self.compare_against(text, device_revision);
         self.file_read(disk_hash);
-        self.device_revision = device_revision;
-        self.settle_unconfirmed(device_revision);
         if let Some(basis) = self.history.basis() {
             basis.choose_over(&self.file_basis);
         }
-        // No state in the history holds the disk's bytes, so none may claim
-        // to be saved until it is shown to match.
-        self.saved_history_revision = self.history.reserve_revision();
         self.refresh_dirty();
         self.resolve_disk_state();
         true

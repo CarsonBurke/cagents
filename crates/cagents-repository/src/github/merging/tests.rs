@@ -187,6 +187,67 @@ fn checks_stand_against_it_by_their_last_run() {
     }
 }
 
+/// A finished run of the check `name` for `event`.
+fn run_for(event: &str, name: &str, conclusion: &str, started: u8) -> Value {
+    let mut run = run(name, "COMPLETED", Some(conclusion), started);
+    run["checkSuite"]["workflowRun"]["event"] = event.into();
+    run
+}
+
+#[test]
+fn a_run_for_one_event_does_not_hide_how_another_ended() {
+    let against = |checks: &[Value]| {
+        said(&standing(&repository("UNSTABLE", Some("FAILURE"), checks)).against)
+    };
+    for (first, second) in [(1, 2), (2, 1)] {
+        let two = |name: &str, one: &str, other: &str| {
+            [
+                run_for("pull_request", name, one, first),
+                run_for("push", name, other, second),
+            ]
+        };
+        assert_eq!(
+            against(&two("test", "FAILURE", "SUCCESS")),
+            ["1 check didn't pass: test"]
+        );
+        assert_eq!(
+            against(&two("test", "FAILURE", "FAILURE")),
+            ["1 check didn't pass: test"]
+        );
+        // One a workflow skips for an event is judged by its other run.
+        let mut checks = two("lint", "SKIPPED", "SUCCESS").to_vec();
+        checks.extend(two("test", "FAILURE", "SUCCESS"));
+        assert_eq!(against(&checks), ["1 check didn't pass: test"]);
+    }
+    // Run again for the event it failed for, it passed.
+    let again = [
+        run_for("pull_request", "lint", "FAILURE", 1),
+        run_for("push", "lint", "SUCCESS", 2),
+        run_for("pull_request", "lint", "SUCCESS", 3),
+        run_for("push", "test", "FAILURE", 1),
+    ];
+    assert_eq!(against(&again), ["1 check didn't pass: test"]);
+}
+
+/// GitHub lists a required status that has yet to report as expected, or only
+/// lets its verdict tell of it.
+#[test]
+fn a_required_check_that_is_missing_stands_against_it_beside_runs_for_two_events() {
+    let against = |checks: &[Value]| {
+        said(&standing(&repository("BLOCKED", Some("EXPECTED"), checks)).against)
+    };
+    let mut checks = vec![
+        run_for("pull_request", "test", "SKIPPED", 1),
+        run_for("push", "test", "SUCCESS", 2),
+    ];
+    assert_eq!(against(&checks), ["Not every check has passed"]);
+    checks.push(json!({
+        "__typename": "StatusContext", "context": "deploy", "state": "EXPECTED",
+        "targetUrl": null, "createdAt": "2026-11-01T00:00:00Z",
+    }));
+    assert_eq!(against(&checks), ["1 check is still running: deploy"]);
+}
+
 /// Right after a push GitHub lists no checks for a repository that has some,
 /// and the question says so for as long as the list of work does.
 #[test]

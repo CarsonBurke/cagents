@@ -46,6 +46,7 @@ fn darwin_unreadable_image_needs_independent_evidence() {
         darwin_writer_matches(
             Err(io::Error::from(io::ErrorKind::PermissionDenied)),
             argv,
+            false,
             b"cagents-codex-pane",
             Some("saved-conversation"),
         )
@@ -66,6 +67,24 @@ fn darwin_unreadable_image_needs_independent_evidence() {
             CODEX_PROCESS_STARTING
         );
     }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn darwin_arguments_a_process_wrote_over_exclude_nothing() {
+    let inspect = |executable: io::Result<PathBuf>| {
+        darwin_writer_matches(
+            executable,
+            b"a name\0\0\0",
+            true,
+            b"cagents-codex-pane",
+            Some("saved-conversation"),
+        )
+    };
+    assert!(inspect(Ok("/opt/bin/codex".into())).is_err());
+    assert!(inspect(Err(io::Error::from(io::ErrorKind::PermissionDenied))).is_err());
+    // As npm does, and many development servers.
+    assert!(!inspect(Ok("/opt/bin/node".into())).unwrap());
 }
 
 #[cfg(target_os = "macos")]
@@ -1898,6 +1917,44 @@ fn codex_proof_reports_a_process_starting_before_other_unreadable_state() {
             reason: "Cannot read a process's user".into()
         }
     );
+}
+
+/// Linux cuts a process name to 15 bytes, here inside a character, and prints
+/// it as it is. Neither another user's process nor one of this user's that is
+/// exiting says anything about the pane.
+#[test]
+fn codex_proof_reads_past_a_process_name_cut_inside_a_character() {
+    let root = inspection_tempdir();
+    let holders = inspection_tempdir();
+    let [card, _] = codex_cards(root.path());
+    let processes = fake_table();
+    let uid = crate::daemon::current_uid();
+    let status = |uid: u32| {
+        let mut status = b"Name:\tabc\xd0\n".to_vec();
+        status.extend(format!("Uid:\t{uid}\t{uid}\t{uid}\t{uid}\n").bytes());
+        status
+    };
+    let other = processes.path().join("4242");
+    std::fs::create_dir(&other).unwrap();
+    std::fs::write(other.join("status"), status(uid + 1)).unwrap();
+
+    starting_process(processes.path(), 4243);
+    let exiting = processes.path().join("4243");
+    std::fs::write(exiting.join("status"), status(uid)).unwrap();
+    let thread = exiting.join("task/4243");
+    let mut stat = b"4243 (abc\xd0".to_vec();
+    stat.extend(b") S 1 1 1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0");
+    std::fs::write(thread.join("stat"), stat).unwrap();
+    let mut pending = b"Name:\tabc\xd0\n".to_vec();
+    pending.extend(b"SigPnd: 100\nShdPnd: 0\n");
+    std::fs::write(thread.join("status"), pending).unwrap();
+
+    let table = ExecutionEvidence {
+        processes: processes.path().into(),
+        exec_settle: Duration::ZERO,
+        ..evidence(holders.path(), Vec::new())
+    };
+    assert_eq!(table.codex_execution(&card), CodexExecution::Ended);
 }
 
 #[test]

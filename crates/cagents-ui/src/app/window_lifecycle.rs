@@ -685,7 +685,8 @@ impl Cagents {
     /// Whether what the window draws covers pane `card`'s content: an
     /// inspector over the pane, or a dialog, the workspace switcher, the
     /// palette, a rename or a chrome popup drawn in the window rather than
-    /// as a surface above it.
+    /// as a surface above it, or an inspector's menu, which reaches past its
+    /// own pane.
     /// A browser page's native surface would draw over any of them, so it
     /// is hidden while one is open.
     #[cfg(target_os = "linux")]
@@ -699,6 +700,7 @@ impl Cagents {
             || overlay_in_window
             || popup_in_window
             || self.quick_chat.is_shown()
+            || self.pane_inspectors.menu().is_some()
             || self.pane_inspector_layout(card) == Some(InspectorLayout::Overlay)
     }
 
@@ -809,9 +811,13 @@ impl Cagents {
 
     pub(super) fn request_window_close(&mut self, window: window::Id) -> Task<Message> {
         let _ = crate::operation_recovery::note_close_blocked_shared(&self.operation_recovery);
-        if self.window_close_transient_blocker().is_some() {
+        self.dialogs.close_save_error = None;
+        if self.window_close_transient_blocker().is_some()
+            || self.unsent_changes_at_close().is_some()
+        {
             self.dialogs.automation_close_generation =
                 self.dialogs.automation_close_generation.wrapping_add(1);
+            self.dialogs.update_losing_changes = None;
             self.dialogs.transient_work_close = Some(window);
             return dialog_ui::Question::CloseWithUnsavedWork.focus(
                 widget::Id::new(TRANSIENT_CLOSE_CANCEL),
@@ -821,6 +827,24 @@ impl Cagents {
         self.dialogs.transient_work_close = None;
         let dirty = self.dirty_window_editors().collect();
         self.begin_dirty_close(DirtyCloseIntent::Application(window), dirty)
+    }
+
+    /// Asks whether `update`, which closes this window, may lose changes the
+    /// background service hasn't taken. `None` when it loses none.
+    pub(super) fn ask_before_update_loses_changes(
+        &mut self,
+        update: update_ui::Action,
+    ) -> Option<Task<Message>> {
+        self.unsent_changes_lost_by(LeavingBy::Update)?;
+        self.dialogs.automation_close_generation =
+            self.dialogs.automation_close_generation.wrapping_add(1);
+        self.dialogs.transient_work_close = Some(self.core.main_window_id()?);
+        self.dialogs.close_save_error = None;
+        self.dialogs.update_losing_changes = Some(update);
+        Some(dialog_ui::Question::CloseWithUnsavedWork.focus(
+            widget::Id::new(TRANSIENT_CLOSE_CANCEL),
+            widget::Id::new(TRANSIENT_CLOSE_DISCARD),
+        ))
     }
 
     pub(super) fn dirty_window_editors(&self) -> impl Iterator<Item = CardId> + '_ {
@@ -859,19 +883,22 @@ impl Cagents {
             if *workspace == empty {
                 return self.close_application(None);
             }
-            self.report_window_close_save_error("cagents can't reach its saved data.".into());
-            return Task::none();
+            return self.report_window_close_save_error(
+                window,
+                "cagents can't reach its saved data.".into(),
+            );
         }
         let snapshot = self.persist_workspace();
         let (Some(snapshot), Some(writer)) = (snapshot, self.session.as_ref()) else {
-            self.report_window_close_save_error("cagents can't reach its saved data.".into());
-            return Task::none();
+            return self.report_window_close_save_error(
+                window,
+                "cagents can't reach its saved data.".into(),
+            );
         };
         let flush = match writer.request_flush() {
             Ok(flush) => flush,
             Err(error) => {
-                self.report_window_close_save_error(error);
-                return Task::none();
+                return self.report_window_close_save_error(window, error);
             }
         };
         let attempt = self.window_exit.next_window_close_attempt();
@@ -886,7 +913,14 @@ impl Cagents {
             let result = tokio::task::spawn_blocking(move || {
                 flush
                     .recv_timeout(Duration::from_secs(20))
-                    .map_err(|error| format!("Saving didn't finish: {error}"))?
+                    .map_err(|error| match error {
+                        std::sync::mpsc::RecvTimeoutError::Timeout => {
+                            "The disk didn't answer in time.".to_owned()
+                        }
+                        std::sync::mpsc::RecvTimeoutError::Disconnected => {
+                            "Saving stopped before it finished.".to_owned()
+                        }
+                    })?
             })
             .await
             .unwrap_or_else(|error| Err(format!("Saving didn't finish: {error}")));
@@ -894,7 +928,12 @@ impl Cagents {
         })
     }
 
-    pub(super) fn report_window_close_save_error(&mut self, error: String) {
+    /// Asks whether to close `window`, which couldn't be saved, all the same.
+    fn report_window_close_save_error(
+        &mut self,
+        window: window::Id,
+        error: String,
+    ) -> Task<Message> {
         let next = if self.session.is_some() {
             "Your work is still open. Close the window again to retry."
         } else {
@@ -908,15 +947,25 @@ impl Cagents {
             .with_details(format!("{error} {next}"))
             .with_key(NoticeKey::WindowCloseSave),
         );
-        self.open_chrome_popup_by_itself(chrome_ui::Popup::Notices);
+        self.dialogs.transient_work_close = Some(window);
+        self.dialogs.update_losing_changes = None;
+        self.dialogs.close_save_error = Some(error);
+        dialog_ui::Question::CloseWithUnsavedWork.focus(
+            widget::Id::new(TRANSIENT_CLOSE_CANCEL),
+            widget::Id::new(TRANSIENT_CLOSE_DISCARD),
+        )
     }
 
-    pub(super) fn window_close_saved(&mut self, attempt: u64, result: Result<(), String>) {
+    pub(super) fn window_close_saved(
+        &mut self,
+        attempt: u64,
+        result: Result<(), String>,
+    ) -> Task<Message> {
         let Some(save) = self.window_exit.window_close_save.as_mut() else {
-            return;
+            return Task::none();
         };
         if self.window_exit.window_close_attempt != attempt {
-            return;
+            return Task::none();
         }
         if self.core.main_window_id() != Some(save.window)
             || !self
@@ -926,13 +975,17 @@ impl Cagents {
             || self.durable.id != save.snapshot.id
         {
             self.window_exit.window_close_save = None;
-            return;
+            return Task::none();
         }
         match result {
-            Ok(()) => save.ready = true,
+            Ok(()) => {
+                save.ready = true;
+                Task::none()
+            }
             Err(error) => {
+                let window = save.window;
                 self.window_exit.window_close_save = None;
-                self.report_window_close_save_error(error);
+                self.report_window_close_save_error(window, error)
             }
         }
     }
@@ -951,6 +1004,7 @@ impl Cagents {
             return Task::none();
         }
         if self.window_close_transient_blocker().is_some()
+            || self.unsent_changes_at_close().is_some()
             || self.dirty_window_editors().next().is_some()
         {
             return self.request_window_close(save.window);
@@ -1009,6 +1063,7 @@ impl Cagents {
         // launcher waits for this process to release the window lease and
         // starts a fresh window.
         self.activation_rx.close();
+        self.external_opens.end_fetches();
         let reaped = self.lsp_ui.manager.begin_shutdown();
         let reap = cosmic::task::future(async move {
             reaped.await;
@@ -1417,14 +1472,73 @@ impl Cagents {
 
     pub(super) fn pull_request_submission_allowed(&self) -> bool {
         self.dialogs.pull_request.as_ref().is_some_and(|dialog| {
-            dialog.can_submit()
-                && self
-                    .repository_load
-                    .github_availability
-                    .get(&dialog.project_id)
-                    .and_then(GitHubAvailability::repository_key)
-                    == Some(&dialog.repository)
+            dialog.can_submit() && self.pull_request_refusal(dialog).is_none()
         })
+    }
+
+    /// Why nothing can be created from `dialog` now, however complete it is:
+    /// its project may no longer be the repository it was opened for, or gh
+    /// can't ask GitHub.
+    pub(super) fn pull_request_refusal(&self, dialog: &PullRequestDialog) -> Option<String> {
+        let project = dialog.project_id;
+        let availability = self.repository_load.github_availability.get(&project);
+        let repository = match availability {
+            // A read that failed says nothing against the repository known
+            // before it. The request names that one, and gh answers for
+            // whether it can be created there.
+            Some(GitHubAvailability::Failed { .. } | GitHubAvailability::RateLimited { .. }) => {
+                self.repository_load.read_repository(project)
+            }
+            Some(availability) => availability.repository_key(),
+            None => None,
+        };
+        if repository == Some(&dialog.repository) {
+            return None;
+        }
+        Some(match availability {
+            Some(GitHubAvailability::Ready { repository_key, .. }) => format!(
+                "This project is now {} on GitHub. Cancel, then open Create pull request again. What you wrote is kept.",
+                repository_key.gh_selector()
+            ),
+            Some(availability) => availability.label().to_owned(),
+            None if self.sidebar_model.project(project).is_none() => {
+                device_github::PROJECT_CLOSED.to_owned()
+            }
+            None => self.github_missing(project),
+        })
+    }
+
+    /// The project whose GitHub the open pull request dialog needs read again
+    /// before it can create anything.
+    pub(super) fn pull_request_unread_project(&self) -> Option<&SidebarProject> {
+        let dialog = self.dialogs.pull_request.as_ref()?;
+        self.pull_request_refusal(dialog)?;
+        if let Some(GitHubAvailability::Ready { .. } | GitHubAvailability::Loading { .. }) = self
+            .repository_load
+            .github_availability
+            .get(&dialog.project_id)
+        {
+            return None;
+        }
+        self.sidebar_model.project(dialog.project_id)
+    }
+
+    /// Reads that project again, unless it is being read already.
+    pub(super) fn read_pull_request_project(&mut self) -> Task<Message> {
+        let Some(id) = self.pull_request_unread_project().map(|project| project.id) else {
+            return Task::none();
+        };
+        let Some(project) = self
+            .sidebar_model
+            .projects
+            .iter_mut()
+            .find(|project| project.id == id && !project.reloading)
+        else {
+            return Task::none();
+        };
+        project.reloading = true;
+        let repository = project.repository.clone();
+        self.repository_load_task(repository, Some(id), false)
     }
 
     pub(super) fn restore_pull_request_dialog(

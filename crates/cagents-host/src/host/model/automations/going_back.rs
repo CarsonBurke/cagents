@@ -2,8 +2,10 @@
 
 use rusqlite::Transaction;
 
-use super::{decode, fail_unsent_run, read_automation, write_automation_alone, write_firing};
-use crate::automations::{Firing, FiringState};
+use super::{
+    decode, fail_unsent_run, read_automation, subagents_done, write_automation_alone, write_firing,
+};
+use crate::automations::{Firing, FiringState, SUBAGENTS_AT_WORK};
 
 /// Fails each automation's run that is accepted and not dispatched: never
 /// sent, or held for its account. A daemon from before those takes one for a
@@ -56,6 +58,29 @@ pub(in crate::host::model) fn settle_unsent(tx: &Transaction<'_>) -> Result<(), 
             [],
         )
         .map_err(|error| error.to_string())?;
+    }
+    Ok(())
+}
+
+/// Takes back that subagents of finished runs are still at work, which a daemon
+/// from before that was said would keep saying once they aren't.
+pub(in crate::host::model) fn settle_subagents(tx: &Transaction<'_>) -> Result<(), String> {
+    let firings = tx
+        .prepare(
+            "SELECT record FROM automation_firings
+             WHERE json_valid(record) AND instr(json_extract(record, '$.diagnostic'), ?1) = 1",
+        )
+        .and_then(|mut query| {
+            query
+                .query_map([SUBAGENTS_AT_WORK], |row| row.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()
+        })
+        .map_err(|error| error.to_string())?;
+    for firing in firings {
+        let mut firing: Firing = decode(&firing)?;
+        if subagents_done(&mut firing) {
+            write_firing(tx, &firing)?;
+        }
     }
     Ok(())
 }
