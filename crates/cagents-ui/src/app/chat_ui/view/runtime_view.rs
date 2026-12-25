@@ -3001,9 +3001,9 @@ impl Runtime {
         // composer below doesn't move as it opens or closes.
         let transcript_layer = crate::interaction::exclusive_layer(
             transcript_layer,
-            self.image_viewer
-                .as_ref()
-                .map(|gallery| gallery.pane_view(target, transcript_clearance)),
+            self.image_viewer.as_ref().map(|gallery| {
+                gallery.pane_view(target, transcript_clearance, self.has_keyboard.get())
+            }),
         );
         // Keep the retained transcript subtree pinned at fixed sibling slot 1
         // so opening or closing optional chrome above it (Find, Changes, Plan,

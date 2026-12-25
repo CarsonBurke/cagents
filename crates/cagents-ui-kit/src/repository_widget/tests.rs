@@ -15948,6 +15948,26 @@ fn reverting_a_hunk_is_one_undoable_buffer_edit() {
     }
 }
 
+/// Reverting puts back the old lines' own endings, and leaves those of the
+/// lines between two changes, in a file that mixes them.
+#[test]
+fn reverting_lines_keeps_every_line_ending() {
+    let card = CardId::new();
+    for (before, after) in [
+        ("a\r\nb\r\nmid\nc\nend\n", "a\r\nB\r\nmid\nC\nend\n"),
+        ("one\ntwo\r\nthree\n", "one\ntwo\nthree\n"),
+    ] {
+        let (mut runtime, _) = working_diff_runtime(card, before, after);
+        drop(runtime.diff_text_command(card, DiffTextCommand::SelectAll));
+        let delete = keyboard::Key::Named(keyboard::key::Named::Delete);
+        let action = runtime.diff_text_key(card, &delete).unwrap();
+        drop(runtime.update(action));
+        assert_eq!(buffer_text(&runtime), before);
+        drop(runtime.update(RepositoryAction::Undo { card }));
+        assert_eq!(buffer_text(&runtime), after);
+    }
+}
+
 /// The staged comparison unstages against the index, its new side, and has
 /// no buffer to revert; a created file is one hunk staged as the file.
 #[test]

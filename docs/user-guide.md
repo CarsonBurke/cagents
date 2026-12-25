@@ -1848,6 +1848,22 @@ changed settings. After a wait ends, `cagents automation proposal UUID --wait`
 can resume reading that chat's request. Neither approval nor inspection
 gives a delegated agent permission to change an active schedule.
 
+You can also answer from a terminal:
+
+```sh
+cagents automation proposals
+cagents automation proposals REQUEST_ID
+cagents automation approve REQUEST_ID --revision REVISION
+cagents automation decline REQUEST_ID --revision REVISION
+```
+
+The first lists the unanswered requests of every open project. With an ID it
+shows all that one request would run: its instructions, shell precheck, schedule
+and timezone, directory, channel, account, model and permissions, and the chat
+that asked. `approve` and `decline` take the revision shown there. If the request
+is at another revision, nothing is decided and you are told to look at it again.
+Agents can't use these commands to list or answer requests.
+
 ### Automations that answer permission prompts
 
 An automation can start when an agent asks for permission instead of on a
@@ -2276,6 +2292,11 @@ or repeat an alert: desktop delivery and local persistence are not one transacti
   lines the new version doesn't have. **Copy without removed lines** appears
   when a selection has both. **Open in editor** goes to the line in the file.
   An entry that can't be used says why beneath its name.
+- **Stage 3 added and 1 removed line** in that menu, or **Space**, stages only
+  the selected lines; in the staged comparison it unstages them. **Revert**, or
+  **Delete**, takes only those changes out of the file, and Undo brings them
+  back. In a split diff a row counts with both its lines. A new or deleted file
+  is staged whole.
 - **Ask about these lines** puts the selected lines, and where they
   are, in the message box of a chat. When you opened the diff from a change a
   chat reported, that chat gets them. Otherwise they go to an open chat known
@@ -2493,6 +2514,13 @@ silently attach another image with the same display number. A prompt with
 managed images explains when an attached image's inline reference is missing
 before sending. Text may also refer to earlier images by label; a label alone
 does not select or attach an image.
+
+Opening an image shows it over the chat. An outline shows that a key brought the
+keyboard to it, and the line below the image says which keys act there. **Left**
+and **Right** go through the images beside it, and **Tab** goes on to the
+commands above it. **Escape** closes it, from the message box too. Closed with a
+key, it returns the keyboard to the thumbnail a key opened it from, and brings
+that back into view.
 
 Owned image assets persist separately from disposable preview caches. The
 physical-device store is bounded to 4096 images and 2 GiB; accepted images and
@@ -2976,10 +3004,11 @@ and path so the producer can supply a concrete supported image.
   **New activity** indicates messages received while reading earlier history.
 - Relative file links resolve from the chat's working directory.
   Links such as `src/main.rs:42:5` open the editor at that line and column.
-- **Tab** and **Shift+Tab** also move through links in messages. **Enter**
-  opens the focused link. On a pull request, **Space** or the **Menu** key shows
-  its card and moves to the card's buttons; **Escape** closes it and returns to
-  the link.
+- **Tab** and **Shift+Tab** also move through links in messages, and in plans,
+  side answers, comments and previewed files. **Enter** opens the focused link.
+  On a pull request in a message, **Space** or the **Menu** key shows its card
+  and moves to the card's buttons; **Escape** closes it and returns to the link.
+  **Space** opens any other link.
 - Drop files anywhere on a chat, or choose them from the composer's **+** menu,
   to attach them. In a device window, files from this computer are sent to the
   device first. A folder can't be sent there, so the composer names it as left out.

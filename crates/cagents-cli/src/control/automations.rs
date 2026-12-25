@@ -5,6 +5,8 @@ use cagents::automations::{
     Automation, Definition, HistoryCursor, Request, Response, StartProblem, Visibility,
 };
 
+mod proposals;
+
 pub(super) fn execute(command: AutomationCommand) -> Result<CommandOutput, AppError> {
     execute_with_context(command, &ServiceRequestContext::capture())
 }
@@ -13,6 +15,17 @@ pub(super) fn execute_with_context(
     command: AutomationCommand,
     context: &ServiceRequestContext,
 ) -> Result<CommandOutput, AppError> {
+    let command = match command {
+        AutomationCommand::Proposals { id: None } => return proposals::list(context),
+        AutomationCommand::Proposals { id: Some(id) } => return proposals::show(id, context),
+        AutomationCommand::Approve { id, revision } => {
+            return proposals::resolve(id, revision, true, context);
+        }
+        AutomationCommand::Decline { id, revision } => {
+            return proposals::resolve(id, revision, false, context);
+        }
+        command => command,
+    };
     let authority = &context.authority;
     let wait = match &command {
         AutomationCommand::Propose {
@@ -42,13 +55,11 @@ pub(super) fn execute_with_context(
         _ => None,
     };
     let (name, request) = request(command)?;
-    if (unchanged.is_some() || !request.allowed_from_hosted_conversation())
-        && context.hosted_agent()
-    {
-        return Err(AppError::new(
-            "automation_authority",
+    if unchanged.is_some() || !request.allowed_from_hosted_conversation() {
+        person_only(
+            context,
             "An inherited agent capability cannot alter unattended schedules; use automation propose for user approval",
-        ));
+        )?;
     }
     let mut client = context.connect()?;
     let mut reply = match client.automation_with_visibility(authority.clone(), request) {
@@ -192,6 +203,14 @@ pub(super) fn execute_with_context(
         data,
         human,
     })
+}
+
+/// Refuses an agent what only the person may do, saying `refusal`.
+fn person_only(context: &ServiceRequestContext, refusal: &str) -> Result<(), AppError> {
+    if context.hosted_agent() {
+        return Err(AppError::new("automation_authority", refusal));
+    }
+    Ok(())
 }
 
 /// `automation`, why it is paused and what turns it on again. One just saved
@@ -597,6 +616,11 @@ fn request(command: AutomationCommand) -> Result<(&'static str, Request), AppErr
             },
         ),
         AutomationCommand::Proposal { id, .. } => ("automation.proposal", Request::Proposal { id }),
+        AutomationCommand::Proposals { .. }
+        | AutomationCommand::Approve { .. }
+        | AutomationCommand::Decline { .. } => {
+            unreachable!("answering requests to schedule work has its own path")
+        }
         AutomationCommand::Create { definition } => (
             "automation.create",
             Request::Create {

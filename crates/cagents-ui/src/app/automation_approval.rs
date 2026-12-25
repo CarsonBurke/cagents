@@ -578,14 +578,6 @@ fn approval_summary(
             "A run appears only if it stops to ask you something. Find the others in Run history."
         }
     };
-    let each_run = match (definition.session_mode, definition.reuse_minutes) {
-        (crate::automations::SessionMode::Fresh, _) => "Starts a new chat".to_owned(),
-        (crate::automations::SessionMode::Reuse, None) => "Continues the same chat".to_owned(),
-        (crate::automations::SessionMode::Reuse, minutes) => format!(
-            "Continues the same chat, starting a new one after {} idle",
-            crate::automation_ui::reuse_time_label(minutes)
-        ),
-    };
     vec![
         format!("Name: {}", definition.name),
         format!("Provider: {}", definition.agent.provider.label()),
@@ -628,7 +620,7 @@ fn approval_summary(
                 crate::agent_execution::Surface::Terminal => "A terminal",
             }
         ),
-        format!("Each run: {each_run}"),
+        format!("Each run: {}", definition.each_run()),
         format!(
             "Schedule: {}",
             crate::automation_ui::when_description(&definition.when, calendar)

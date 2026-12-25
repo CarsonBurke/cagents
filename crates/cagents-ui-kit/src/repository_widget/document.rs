@@ -359,6 +359,26 @@ impl EditorDocument {
         Some((change, protocol))
     }
 
+    /// Puts `text` in place of `start..end` with its own line breaks, whatever
+    /// the lines around it end in, as one undo step.
+    pub(super) fn restore(
+        &mut self,
+        start: text_editor::Position,
+        end: text_editor::Position,
+        text: &str,
+    ) -> Applied {
+        self.settle_closers();
+        let before = self.content.selected_cursor();
+        let Some((change, protocol)) = self.replace_measured(start, end, text) else {
+            return Applied::Unchanged;
+        };
+        let now = self.now();
+        self.history
+            .record(change, EditKind::Other, before, self.content.cursor(), now);
+        self.text_changed();
+        Applied::Changed(protocol)
+    }
+
     /// Records one typed change that left the caret at `caret`.
     pub(super) fn finish_typed(
         &mut self,

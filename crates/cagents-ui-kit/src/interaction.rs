@@ -1240,6 +1240,9 @@ thread_local! {
     /// Whether the last press a [`notes_input`] surface saw was the
     /// pointer's or a finger's rather than a key's.
     static POINTER_PRESSED_LAST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Whether the pointer pressed or moved since the last key: see
+    /// [`pointer_used_last`].
+    static POINTER_USED_LAST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Whether Tab came last, with no pointer motion since: see [`focus_stepped_last`].
     static FOCUS_STEPPED_LAST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static HELD_MODIFIERS: std::cell::Cell<cosmic::iced::keyboard::Modifiers> =
@@ -1249,6 +1252,8 @@ thread_local! {
     static TAB_START: RefCell<Option<Id>> = const { RefCell::new(None) };
     /// The popover the last key was pressed in: see [`key_popover`].
     static KEY_POPOVER: RefCell<Option<Id>> = const { RefCell::new(None) };
+    /// The control the last press was a key's on: see [`key_pressed_control`].
+    static KEY_PRESSED_CONTROL: RefCell<Option<Id>> = const { RefCell::new(None) };
     /// Whether the Space held down pressed a control, whose repeats then
     /// type nothing where the press took the keyboard.
     static SPACE_HELD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -1408,6 +1413,23 @@ pub fn pointer_pressed_last() -> bool {
     POINTER_PRESSED_LAST.get()
 }
 
+/// Whether the pointer has pressed or moved since the last key a
+/// [`notes_input`] surface saw, so that focus arriving now is the pointer's
+/// doing: a press, or its motion into a pane that focus follows it to.
+pub fn pointer_used_last() -> bool {
+    POINTER_USED_LAST.get()
+}
+
+/// Notes a press of the pointer's or a finger's, wherever it lands: one
+/// outside still means the reader has the pointer in hand.
+fn note_pointer_press() {
+    POINTER_PRESSED_LAST.set(true);
+    POINTER_USED_LAST.set(true);
+    KEY_PRESSED_CONTROL.set(None);
+    FOCUS_STEPPED_LAST.set(false);
+    TAB_START.set(None);
+}
+
 /// The modifiers held as a [`notes_input`] surface last heard, for a widget
 /// drawn while one is: only a change to them is announced.
 pub(crate) fn held_modifiers() -> cosmic::iced::keyboard::Modifiers {
@@ -1426,6 +1448,16 @@ pub fn focus_stepped_last() -> bool {
 /// keyboard to, or `None` for a key the window beneath took.
 pub fn key_popover() -> Option<Id> {
     KEY_POPOVER.with(|popover| popover.borrow().clone())
+}
+
+/// The control that the reader's last press was on, if they pressed it with
+/// Enter, Space or an assistive technology: where the keyboard goes back to
+/// once what that press opened closes. An item they choose with a key from the
+/// menu that a key opened on a control counts as a press of that control.
+/// `None` after any other key and after the pointer, which draws no ring to go
+/// back to.
+pub fn key_pressed_control() -> Option<Id> {
+    KEY_PRESSED_CONTROL.with(|control| control.borrow().clone())
 }
 
 /// Lets the next Tab or Shift+Tab that finds nothing focused move on from
@@ -3640,6 +3672,54 @@ impl<Message> Effect<'_, Message> {
         focus.0
     }
 
+    /// The focused control inside, if there is one.
+    fn focused_inside(
+        &mut self,
+        tree: &mut Tree,
+        layout: Layout<'_>,
+        renderer: &Renderer,
+    ) -> Option<FocusedControl> {
+        let mut found = focus_report::FindFocused::default();
+        self.content
+            .as_widget_mut()
+            .operate(&mut tree.children[0], layout, renderer, &mut found);
+        found.0
+    }
+
+    /// Notes the control `event`, no pointer's, presses for
+    /// [`key_pressed_control`]. [`Self::press_with_space`] notes a Space's,
+    /// which presses nothing in a field that types it.
+    fn note_key_pressed_control(
+        &mut self,
+        tree: &mut Tree,
+        event: &Event,
+        layout: Layout<'_>,
+        renderer: &Renderer,
+    ) {
+        use cosmic::iced::keyboard::{self, Key, key::Named};
+        let control = match event {
+            Event::A11y(id, request)
+                if request.action == iced_accessibility::accesskit::Action::Click =>
+            {
+                Some(id.clone())
+            }
+            Event::Keyboard(keyboard::Event::KeyPressed {
+                key: Key::Named(Named::Enter),
+                ..
+            }) => {
+                let focused = self.focused_inside(tree, layout, renderer);
+                // The window notes the press before a surface drawn inside
+                // it, which knows better only while the keyboard is there.
+                if focused.is_none() && matches!(self.kind, Kind::NotesInput { .. }) {
+                    return;
+                }
+                focused.and_then(FocusedControl::into_id)
+            }
+            _ => None,
+        };
+        KEY_PRESSED_CONTROL.set(control);
+    }
+
     /// Presses the focused control inside with a Space that nothing took, by
     /// sending it the Enter it answers. A held Space presses once. One that
     /// does nothing on Enter leaves the Space for whatever else answers it.
@@ -3660,9 +3740,10 @@ impl<Message> Effect<'_, Message> {
         let Some(enter) = space_as_enter(event) else {
             return;
         };
-        if !self.child_focused(tree, layout, renderer) {
+        let Some(focused) = self.focused_inside(tree, layout, renderer) else {
             return;
-        }
+        };
+        KEY_PRESSED_CONTROL.set(focused.into_id());
         self.content.as_widget_mut().update(
             &mut tree.children[0],
             &enter,
@@ -3889,17 +3970,16 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
             self.kind,
             Kind::NotesInput { .. } | Kind::WindowInput { .. }
         ) {
-            // Wherever the press lands: one outside still means the reader
-            // has the pointer in hand.
             match event {
                 Event::Mouse(mouse::Event::ButtonPressed(_))
                 | Event::Touch(cosmic::iced::touch::Event::FingerPressed { .. }) => {
-                    POINTER_PRESSED_LAST.set(true);
-                    FOCUS_STEPPED_LAST.set(false);
-                    TAB_START.set(None);
+                    note_pointer_press()
                 }
                 // Focus follows the pointer into a pane.
-                Event::Mouse(mouse::Event::CursorMoved { .. }) => FOCUS_STEPPED_LAST.set(false),
+                Event::Mouse(mouse::Event::CursorMoved { .. }) => {
+                    POINTER_USED_LAST.set(true);
+                    FOCUS_STEPPED_LAST.set(false);
+                }
                 // A reader back from another window starts afresh.
                 Event::Window(window::Event::Unfocused) => {
                     TAB_START.set(None);
@@ -3913,6 +3993,7 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
                 Event::Keyboard(cosmic::iced::keyboard::Event::KeyPressed { .. })
                 | Event::A11y(..) => {
                     POINTER_PRESSED_LAST.set(false);
+                    POINTER_USED_LAST.set(false);
                     if !is_modifier_press(event) {
                         FOCUS_STEPPED_LAST.set(tab_step(event).is_some());
                     }
@@ -3926,6 +4007,9 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
                             Kind::NotesInput { popover } => popover.clone(),
                             _ => None,
                         });
+                        if !is_modifier_press(event) {
+                            self.note_key_pressed_control(tree, event, layout, renderer);
+                        }
                     }
                 }
                 _ => {}
@@ -4114,6 +4198,10 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
                 &mut menu,
             );
             if menu.focus.0 {
+                // The menu takes the keys that choose from it before the
+                // window notes them, so what they choose is this control's.
+                let control = self.focused_inside(tree, layout, renderer);
+                KEY_PRESSED_CONTROL.set(control.and_then(FocusedControl::into_id));
                 let at =
                     mouse::Cursor::Available(menu.at.unwrap_or_else(|| layout.bounds().center()));
                 for click in [

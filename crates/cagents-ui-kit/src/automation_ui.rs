@@ -8,8 +8,10 @@ use crate::{
     agent_execution::{Agent, Origin, Spec, Surface, Target},
     automations::{
         Automation, Definition, Firing, HistoryCursor, PromptScope, Request, Response, RunDetail,
-        Schedule, SchedulePattern, SessionMode, StartProblem, Summary, Visibility, When, builtin,
+        Schedule, SchedulePattern, SessionMode, StartProblem, Summary, Visibility, WEEKDAYS, When,
+        builtin,
         prompts::{Decision, Outcome},
+        reuse_time_label,
     },
     candidates::steward::MAX_AT_ONCE,
     design::space,
@@ -103,31 +105,9 @@ const REUSE_TIMES: [Option<u32>; 7] = [
     Some(7 * 24 * 60),
 ];
 
-/// A reuse time as the editor and an automation's page say it.
-pub fn reuse_time_label(minutes: Option<u32>) -> String {
-    const DAY: u32 = 24 * 60;
-    let plural =
-        |count: u32, unit: &str| format!("{count} {unit}{}", if count == 1 { "" } else { "s" });
-    match minutes {
-        None => "Never".into(),
-        Some(minutes) if minutes % (7 * DAY) == 0 => plural(minutes / (7 * DAY), "week"),
-        Some(minutes) if minutes % DAY == 0 => plural(minutes / DAY, "day"),
-        Some(minutes) if minutes % 60 == 0 => plural(minutes / 60, "hour"),
-        Some(minutes) => plural(minutes, "minute"),
-    }
-}
 /// The decisions an answering automation's page shows until all are asked
 /// for.
 const RECENT_DECISIONS: usize = 10;
-const WEEKDAYS: [&str; 7] = [
-    "Monday",
-    "Tuesday",
-    "Wednesday",
-    "Thursday",
-    "Friday",
-    "Saturday",
-    "Sunday",
-];
 
 #[derive(Debug, Clone)]
 pub struct TargetChoice {
