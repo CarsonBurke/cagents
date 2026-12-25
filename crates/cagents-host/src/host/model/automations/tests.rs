@@ -4718,6 +4718,8 @@ fn the_notice_of_a_run_that_paused_its_automation_says_so() {
         .unwrap()
         .unwrap();
     assert_eq!(run_notice(&registry), told);
+    let over = registry.automation_pause_is_over(accepted.run.id);
+    assert!(!over.unwrap());
     let interrupted = LifecycleCause::RunInterrupted.why_paused(None);
     assert_eq!(why_paused(&registry, automation.id).as_deref(), interrupted);
 
@@ -4740,6 +4742,14 @@ fn the_notice_of_a_run_that_paused_its_automation_says_so() {
             .is_empty(),
         "the run's notice is the only one"
     );
+
+    // Renamed, it is still blocked.
+    let mut renamed = blocked.definition.clone();
+    renamed.name = "Renamed".into();
+    registry
+        .edit_automation(blocked.id, blocked.revision, renamed, 310, test_identity())
+        .unwrap();
+    assert_eq!(run_notice(&registry), told);
 }
 
 #[test]
@@ -4773,6 +4783,52 @@ fn a_refused_start_with_a_run_already_accepted_tells_of_the_pause_once() {
             .is_empty()
     );
     assert_eq!(why_paused(&registry, automation.id).as_deref(), Some(why));
+}
+
+/// The run still failed, but what its notice says of the automation is over once
+/// the person has dealt with that.
+#[test]
+fn the_notice_of_a_run_stops_telling_of_a_pause_that_is_over() {
+    for change in ["enabled", "given another prompt", "renamed"] {
+        let (mut registry, _directory, mut definition) = fixture();
+        let created = registry
+            .create_automation(definition.clone(), 100, test_identity())
+            .unwrap();
+        let automation = enable_fixture(&mut registry, &created);
+        let claim = run_by_hand(&mut registry, automation.id, 200);
+        let run = claim.accepted.unwrap().run.id;
+        registry
+            .fail_automation_start(
+                claim.firing.id,
+                "private folder diagnostic".into(),
+                300,
+                Some(StartProblem::Folder),
+            )
+            .unwrap();
+        assert!(run_notice(&registry).starts_with("Its automation is paused."));
+        assert!(!registry.automation_pause_is_over(run).unwrap());
+        let paused = registry.automation(automation.id).unwrap();
+        if change == "enabled" {
+            enable_fixture(&mut registry, &paused);
+        } else {
+            if change == "renamed" {
+                definition.name = "Renamed".into();
+            } else {
+                definition.prompt = "Review something else".into();
+            }
+            registry
+                .edit_automation(paused.id, paused.revision, definition, 400, test_identity())
+                .unwrap();
+        }
+        // A name changes nothing about why it is paused, nor that it is.
+        let over = change != "renamed";
+        assert_eq!(
+            registry.automation_pause_is_over(run).unwrap(),
+            over,
+            "{change}"
+        );
+        assert_eq!(run_notice(&registry).is_empty(), over, "{change}");
+    }
 }
 
 #[test]

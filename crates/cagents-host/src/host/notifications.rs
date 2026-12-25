@@ -39,7 +39,7 @@ use uuid::Uuid;
 
 use super::state::{ClientId, HostLock, SharedHost};
 use crate::{
-    model::{BootId, TerminalId, agent_recovery::AgentProcessIdentity},
+    model::{BootId, RunId, TerminalId, agent_recovery::AgentProcessIdentity},
     notifications::{Event, Kind, Notice, Preferences, Presence, Snapshot, Target, TestOutcome},
 };
 
@@ -2216,6 +2216,7 @@ fn check_automation_attention(
     if !snapshot.notices.iter().any(|notice| {
         matches!(notice.event.target, Target::Automation { .. })
             && (reopening || !notice.acknowledged)
+            || tells_of_pause(notice).is_some()
     }) {
         return Ok(());
     }
@@ -2224,9 +2225,68 @@ fn check_automation_attention(
     };
     let registry = super::agent_execution::registry(&host)?;
     let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
-    reconcile_automation_attention(journal, snapshot, withdrawals, reopening, |id, sequence| {
-        registry.automation_attention_resolved(id, sequence)
-    })
+    let resolved = reconcile_automation_attention(
+        journal,
+        snapshot,
+        withdrawals,
+        reopening,
+        |id, sequence| registry.automation_attention_resolved(id, sequence),
+    );
+    let restated = drop_past_pauses(journal, snapshot, withdrawals, |run| {
+        registry.automation_pause_is_over(run)
+    });
+    resolved.and(restated)
+}
+
+/// The run `notice` is about, where it also says that the run paused its
+/// automation.
+fn tells_of_pause(notice: &Notice) -> Option<RunId> {
+    let Target::AgentRun(run) = notice.event.target else {
+        return None;
+    };
+    let content = notice.event.content.as_ref()?;
+    content
+        .preview
+        .starts_with(super::model::ITS_AUTOMATION_IS_PAUSED)
+        .then_some(run)
+}
+
+/// Has the notice of a run that paused its automation tell only of the run once
+/// the pause is `over`. Its toast can't be changed without alerting again, so
+/// that goes, and the notice stays in the app until it is read.
+fn drop_past_pauses(
+    journal: &mut Journal,
+    snapshot: &mut Snapshot,
+    withdrawals: &mut Withdrawals,
+    over: impl Fn(RunId) -> Result<bool, String>,
+) -> Result<(), String> {
+    let mut failure = None;
+    for notice in &mut snapshot.notices {
+        let Some(run) = tells_of_pause(notice) else {
+            continue;
+        };
+        let restated = over(run).and_then(|over| {
+            if !over {
+                return Ok(None);
+            }
+            let mut restated = notice.clone();
+            if let Some(content) = &mut restated.event.content {
+                content.preview.clear();
+            }
+            journal.restate(&restated).map(|()| Some(restated))
+        });
+        match restated {
+            Ok(Some(restated)) => {
+                *notice = restated;
+                if notice.delivered {
+                    withdraw_notice(withdrawals, notice);
+                }
+            }
+            Ok(None) => {}
+            Err(error) => failure = Some(error),
+        }
+    }
+    failure.map_or(Ok(()), Err)
 }
 
 fn reconcile_automation_attention(
@@ -3140,6 +3200,15 @@ async fn run(
             .map(|notice| notice.id)
             .collect::<BTreeSet<_>>();
         delivery.retain(|_, notice| !notice.acknowledged && retained.contains(&notice.id));
+        // One yet to be shown says what its notice says by now.
+        for notice in &snapshot.notices {
+            if matches!(notice.event.target, Target::AgentRun(_))
+                && let Some(waiting) = delivery.get_mut(&notice.event.target)
+                && waiting.id == notice.id
+            {
+                waiting.event.content.clone_from(&notice.event.content);
+            }
+        }
         // A delayed completion stops being a desktop alert once the user has
         // returned to that pane or disabled its category.
         delivery.retain(|_, notice| {

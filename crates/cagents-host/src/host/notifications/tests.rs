@@ -1131,6 +1131,63 @@ fn an_automation_toast_is_withdrawn_again_after_acknowledgement_survives_restart
     assert!(withdrawals.is_empty());
 }
 
+/// The news that the run failed stays unread; only what it said of its
+/// automation goes, with the toast that said it.
+#[test]
+fn a_run_notice_drops_a_pause_that_is_over_and_stays_unread() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("attention.sqlite3");
+    let mut journal = Journal::open(&path).unwrap();
+    let run = RunId::new();
+    let event = Event {
+        target: Target::AgentRun(run),
+        source_session: None,
+        provider: None,
+        directory: None,
+        destination: None,
+        evidence: crate::notifications::Evidence {
+            key: run.to_string(),
+            kind: Kind::Failed,
+        },
+        content: Some(crate::notifications::Content {
+            conversation: "Nightly".into(),
+            preview: format!(
+                "{} Check its folder.",
+                crate::host::model::ITS_AUTOMATION_IS_PAUSED
+            ),
+            request: None,
+        }),
+    };
+    let notice = journal.record(event, false).unwrap().unwrap();
+    journal.delivered(notice.id).unwrap();
+    let mut snapshot = Snapshot {
+        notices: journal.list().unwrap(),
+        ..Snapshot::default()
+    };
+    let before = snapshot.clone();
+    let mut withdrawals = Withdrawals::default();
+    drop_past_pauses(&mut journal, &mut snapshot, &mut withdrawals, |_| Ok(false)).unwrap();
+    assert_eq!(snapshot, before);
+    assert!(withdrawals.is_empty());
+
+    drop_past_pauses(&mut journal, &mut snapshot, &mut withdrawals, |asked| {
+        Ok(asked == run)
+    })
+    .unwrap();
+    assert!(withdrawals.contains(&batching::desktop_id(&notice.event.target)));
+    drop(journal);
+    let mut journal = Journal::open(&path).unwrap();
+    let kept = journal.list().unwrap();
+    assert_eq!(kept, snapshot.notices);
+    assert_eq!(kept.len(), 1);
+    assert!(!kept[0].acknowledged);
+    assert_eq!(kept[0].event.evidence.kind, Kind::Failed);
+    let content = kept[0].event.content.as_ref().unwrap();
+    assert_eq!(content.conversation, "Nightly");
+    assert_eq!(content.preview, "");
+    assert!(!journal.group_withdrawals().unwrap().is_empty());
+}
+
 #[test]
 fn failed_automation_acknowledgement_retries_even_with_no_portal_work() {
     let root = tempfile::tempdir().unwrap();
