@@ -2381,6 +2381,7 @@ async fn deleting_a_worktree_gives_up_a_chat_that_has_yet_to_start_in_it() {
             started_at: Instant::now(),
             target: target.clone(),
             consent: Answer::clean().consent(false).unwrap(),
+            cause: Cause::Chosen,
             failure: None,
         },
     );
