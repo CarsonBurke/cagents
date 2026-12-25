@@ -77,6 +77,7 @@ pub const FIELDS: &[&str] = &[
     "state",
     "exited",
     "title",
+    "background",
     "project",
     "directory",
     "worktree",

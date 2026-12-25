@@ -1662,6 +1662,17 @@ fn a_shells_json_row_has_no_state() {
     );
 }
 
+/// `--fields` offers every field a row can carry.
+#[test]
+fn every_field_of_a_session_can_be_selected() {
+    let complete = session_row(&live(entry()), None, Detail::Complete, 0);
+    let mut carried: Vec<_> = complete.as_object().unwrap().keys().collect();
+    let mut offered = FIELDS.to_vec();
+    carried.sort();
+    offered.sort();
+    assert_eq!(carried, offered);
+}
+
 /// The caller's row says `me` whether or not an agent was observed in
 /// it: a terminal with none may still run one.
 #[test]

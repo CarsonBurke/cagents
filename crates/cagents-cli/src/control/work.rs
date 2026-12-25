@@ -926,8 +926,7 @@ fn list(
     if let Some(column) = arguments.column {
         board.items.retain(|item| item.column == column);
     }
-    let holders_shown = !board.items.is_empty()
-        && (arguments.fields.is_empty() || arguments.fields.iter().any(|field| field == "holder"));
+    let holders_shown = !board.items.is_empty() && tells_of_holders(&arguments.fields);
     // The board is worth listing without its holders.
     let mut reads_on = true;
     let (holders, holders_unavailable) = if holders_shown {
@@ -972,6 +971,15 @@ fn list(
         |board| board_human(&board, &listing, now_ms),
         |board| board_json(&board, &scope, &listing, &arguments.fields, now_ms),
     ))
+}
+
+/// Whether a listing of the `selected` fields, or of all where none is, says
+/// what the daemon knows of holders: who they are, and what went back to them.
+fn tells_of_holders(selected: &[String]) -> bool {
+    selected.is_empty()
+        || selected
+            .iter()
+            .any(|field| matches!(field.as_str(), "holder" | "sent_back"))
 }
 
 fn local_directory() -> Option<PathBuf> {
@@ -1118,9 +1126,7 @@ fn board_json(
         })
         .collect();
     if detail == Detail::Complete {
-        let holders = selected
-            .iter()
-            .any(|field| matches!(field.as_str(), "holder" | "sent_back"));
+        let holders = tells_of_holders(selected);
         return Row::new(Detail::Sparse)
             .put("cards", super::fields::select(cards, selected))
             .put("omitted", &listed.omitted)
