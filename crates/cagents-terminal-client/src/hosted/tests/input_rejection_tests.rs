@@ -13,13 +13,35 @@ pub(super) struct MockHost {
     pub(super) proof: HostSessionProof,
     pub(super) session: TerminalSession,
     pub(super) attachment: u64,
+    /// What it can do besides the baseline.
+    pub(super) speaks: Capabilities,
     /// The turn that the next connection's reply names.
     pub(super) turn: Option<DaemonTurn>,
     wakes: Arc<AtomicUsize>,
 }
 
+/// Answers a connection's first request.
+fn connected(stream: &mut UnixStream, id: u64, proof: &HostSessionProof, trailer: Trailer) {
+    let connected = ServerEnvelope {
+        version: PROTOCOL_VERSION,
+        request_id: Some(id),
+        proof: proof.clone(),
+        message: ServerMessage::Response {
+            response: ServerResponse::Connected {
+                proof: proof.clone(),
+                resumed: Vec::new(),
+            },
+        },
+    };
+    write_frame(stream, &trailer.with_frame(connected)).unwrap();
+}
+
 impl MockHost {
     pub(super) fn begin(spawn: bool) -> Self {
+        Self::speaking(spawn, Capabilities::default())
+    }
+
+    pub(super) fn speaking(spawn: bool, speaks: Capabilities) -> Self {
         let directory = tempfile::tempdir().unwrap();
         let socket = directory.path().join("host.sock");
         let listener = cagents::descriptor::bind(&socket).unwrap();
@@ -50,21 +72,15 @@ impl MockHost {
         assert!(
             matches!(&connect.request, ClientRequest::Connect { expected_host: Some(expected), .. } if expected == &proof)
         );
-        write_frame(
+        connected(
             &mut stream,
-            &ServerEnvelope {
-                version: PROTOCOL_VERSION,
-                request_id: Some(connect.request_id),
-                proof: proof.clone(),
-                message: ServerMessage::Response {
-                    response: ServerResponse::Connected {
-                        proof: proof.clone(),
-                        resumed: Vec::new(),
-                    },
-                },
+            connect.request_id,
+            &proof,
+            Trailer {
+                capabilities: speaks,
+                ..Trailer::default()
             },
-        )
-        .unwrap();
+        );
         let attachment: ClientEnvelope = read_frame(&mut stream).unwrap().unwrap();
         assert_eq!(attachment.proof, Some(proof.clone()));
         assert!(match &attachment.request {
@@ -87,6 +103,7 @@ impl MockHost {
             proof,
             session,
             attachment: attachment.request_id,
+            speaks,
             turn: None,
             wakes,
         };
@@ -196,22 +213,16 @@ impl MockHost {
     pub(super) fn greet(&mut self) {
         let connect: ClientEnvelope = read_frame(&mut self.stream).unwrap().unwrap();
         assert!(matches!(connect.request, ClientRequest::Connect { .. }));
-        let reply = ServerEnvelope {
-            version: PROTOCOL_VERSION,
-            request_id: Some(connect.request_id),
-            proof: self.proof.clone(),
-            message: ServerMessage::Response {
-                response: ServerResponse::Connected {
-                    proof: self.proof.clone(),
-                    resumed: Vec::new(),
-                },
+        connected(
+            &mut self.stream,
+            connect.request_id,
+            &self.proof,
+            Trailer {
+                capabilities: self.speaks,
+                turn: self.turn,
+                ..Trailer::default()
             },
-        };
-        let trailer = Trailer {
-            turn: self.turn,
-            ..Trailer::default()
-        };
-        write_frame(&mut self.stream, &trailer.with_frame(reply)).unwrap();
+        );
         let attachment = self.request();
         assert!(matches!(attachment.request, ClientRequest::Attach { .. }));
         self.attachment = attachment.request_id;
