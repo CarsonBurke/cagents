@@ -379,14 +379,14 @@ pub mod find {
         RichTip::new("Next match").shortcut("Enter")
     }
 
-    /// Where the matches are listed from the newest, which is up.
-    pub fn newer() -> RichTip<'static> {
-        RichTip::new("Newer match").shortcut("Shift+Enter")
+    /// Where the matches in one message are followed by the older messages.
+    pub fn down() -> RichTip<'static> {
+        RichTip::new("Next match down, then older messages").shortcut("Enter")
     }
 
-    /// See [`newer`].
-    pub fn older() -> RichTip<'static> {
-        RichTip::new("Older match").shortcut("Enter")
+    /// See [`down`].
+    pub fn up() -> RichTip<'static> {
+        RichTip::new("Previous match up, then newer messages").shortcut("Shift+Enter")
     }
 
     pub fn close() -> RichTip<'static> {

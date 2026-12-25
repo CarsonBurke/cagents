@@ -19,6 +19,8 @@ pub enum Unavailable {
     MetadataMissing,
     #[error("The device can't be reached, so its transcript folder can't open")]
     DeviceUnreachable,
+    #[error("The device didn't answer in time, so its transcript folder didn't open. Try again")]
+    DeviceSilent,
     #[error("The transcript is not in safe private storage")]
     UnsafeStorage,
     #[error("The transcript location has changed")]

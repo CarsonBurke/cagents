@@ -255,6 +255,21 @@ pub struct GitHubHeadRepository {
     pub name: String,
 }
 
+/// What a listing reads of the repository a pull request is opened against.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitHubBaseRepository {
+    pub is_fork: bool,
+    /// `None` while it has no commits.
+    #[serde(default)]
+    pub default_branch_ref: Option<GitHubBranchName>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitHubBranchName {
+    pub name: String,
+}
+
 /// Source identity is never inferred from the PR's base repository or author.
 impl PullRequest {
     /// Keeps only what its description opens with. A listing is held
@@ -318,6 +333,9 @@ pub struct PullRequest {
     /// The base branch tip as the forge last computed the pull request against.
     #[serde(default)]
     pub base_ref_oid: Option<String>,
+    /// The repository `url` names, where a listing asked about it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_repository: Option<GitHubBaseRepository>,
     #[serde(default)]
     pub author: Option<GitHubActor>,
     #[serde(default)]
@@ -1645,6 +1663,9 @@ impl GitHubError {
 /// completed successful refresh. It therefore survives an in-flight refresh,
 /// which `Loading` carries forward, and is revoked only by a completed refresh
 /// that reports the repository unauthenticated, unassociated or unreadable.
+/// An unreadable one names no repository, so it opens no new mutation, but a
+/// pull request form already open may still create in the one it was opened
+/// for, as long as that is the last one known.
 /// Cached presentation rows deliberately live outside this value and cannot
 /// supply a repository to a mutation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

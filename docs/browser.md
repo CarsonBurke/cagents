@@ -12,7 +12,16 @@ clipboard, and a page's file input opens the system's file dialog.
 
 A pane that hibernates, or that cagents reopens after a restart, comes
 back on the page it showed, scrolled where it was left, with its back and
-forward history.
+forward history. What was typed in the page isn't part of that, so a page the
+person has typed or pasted into stays open instead, until another document
+replaces it: a link, a reload or a form the page submits by loading its answer.
+An anchor, a route the page's own script changes to, a frame inside the page
+and a form sent by script leave it open, since the UI can't tell whether the
+text is still wanted. Only keys that change the text of a focused field count,
+so shortcuts, Enter, keys that scroll the page and the address bar don't. At
+most four pages stay open off screen for this alone, beyond the panes the
+window keeps live; past that, the one typed in longest ago hibernates and its
+text is lost. Closing the pane, a restart or a crash loses it too.
 
 A window a page opens gets a pane of its own, beside the page's, and the two
 stay connected as in any browser: a sign-in's popup reaches the page that opened
