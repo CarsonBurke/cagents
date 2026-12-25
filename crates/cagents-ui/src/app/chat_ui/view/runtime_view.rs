@@ -1016,7 +1016,6 @@ impl Runtime {
             again.map(|words| self.closing_schedule_control(words)),
         );
         let mut controls = Vec::new();
-        let mut telling = false;
         if let Some(item) = self.closing_answer().and_then(|answer_id| {
             self.snapshot
                 .items
@@ -1040,15 +1039,14 @@ impl Runtime {
             } else {
                 Action::Copy(self.target, self.row_target(item), CopyPart::Text)
             };
-            if let Some(said) = state.said() {
-                controls.push(said);
-            }
+            // The answer's own copy footer directly above already pins
+            // "Copied" / refusal text; keeping just the icon here avoids
+            // shifting the button under the pointer or showing a duplicate pill.
             controls.push(small_icon(
                 state.icon(),
                 state.label("Copy this message"),
                 copy_action,
             ));
-            telling = state.is_telling();
         }
         if controls.is_empty() {
             return base;
@@ -1063,7 +1061,9 @@ impl Runtime {
         .padding(iced::Padding::ZERO.right(step::TIMELINE_EDGE))
         .align_x(Alignment::End)
         .align_y(Alignment::Center);
-        super::super::hover::over_pinned(base, trailing, telling)
+        // Hovering the settled status row still lets you copy the answer, but
+        // doesn't pin a second "Copied" pill beneath the answer's own confirmation.
+        super::super::hover::over(base, trailing)
     }
 
     /// Whether the queue docked on the composer says a message is on its way:

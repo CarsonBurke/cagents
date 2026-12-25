@@ -844,15 +844,25 @@ impl Renderer {
             measures.hash(&mut style);
             style
         };
-        let descriptors = (0..=rows.len())
+        let last_row = rows.len();
+        let descriptors = (0..=last_row)
             .map(|row| {
                 use std::hash::{Hash, Hasher};
                 let renderer = self.child(row as u32);
-                let revision = renderer.node_revision(&style).finish();
+                let has_divider = row < last_row;
+                let mut revision = renderer.node_revision(&style);
+                has_divider.hash(&mut revision);
+                let revision = revision.finish();
                 let style = style.clone();
                 let key = selection::logical_identity(&self.item, &renderer.path);
                 let descendants = renderer.descendants(false);
-                let estimate = renderer.stats().estimate(settings) + settings.spacing.0;
+                let row_estimate = renderer.stats().estimate(settings) + settings.spacing.0;
+                let estimate = row_estimate
+                    + if has_divider {
+                        design::BORDER_WIDTH
+                    } else {
+                        0.0
+                    };
                 let alignments = alignments.clone();
                 let widths = widths.clone();
                 let mut descriptor =
@@ -894,7 +904,14 @@ impl Renderer {
                                 descriptor
                             })
                             .collect();
-                        virtualized::row(descriptors, estimate, Default::default())
+                        let line = virtualized::row(descriptors, row_estimate, Default::default());
+                        if has_divider {
+                            widget::column::with_children(vec![line, step::hairline_divider()])
+                                .width(Length::Fill)
+                                .into()
+                        } else {
+                            line
+                        }
                     });
                 descriptor.descendants = descendants;
                 descriptor.anchor = true;
@@ -902,7 +919,7 @@ impl Renderer {
             })
             .collect();
         let table = widths.body(virtualized::column(descriptors, Default::default()));
-        let table = scroll::block(
+        let table = crate::interaction::overflow_fade_x(scroll::block(
             iced::widget::scrollable(selection::wrap(
                 table,
                 selection::Kind::Table {
@@ -923,7 +940,7 @@ impl Renderer {
             self.reader_context.clone(),
             selection::logical_identity(&self.item, &self.path),
             false,
-        );
+        ));
         widths.fitted(table)
     }
 
@@ -1019,28 +1036,33 @@ impl Renderer {
             Some(reader_source.clone()),
         );
         step::code_frame(
-            scroll::block_source(
-                widget::scrollable(scroll::minimum_width(
-                    widget::container(text).padding([step::GAP_S as u16, step::GAP_M as u16]),
-                    self.reader_memory.reader_width_for(
+            crate::interaction::overflow_fade_x_over(
+                scroll::block_source(
+                    widget::scrollable(scroll::minimum_width(
+                        widget::container(text).padding(design::with_horizontal_rail(
+                            iced::Padding::from([step::GAP_S, step::GAP_M]),
+                        )),
+                        self.reader_memory.reader_width_for(
+                            self.reader_context.as_deref(),
+                            selection::logical_identity(&self.item, &self.path),
+                            reader_source,
+                        ),
+                    ))
+                    .direction(iced::widget::scrollable::Direction::Horizontal(
+                        design::scrollbar(),
+                    ))
+                    .id(scroll::block_id(
+                        self.target,
                         self.reader_context.as_deref(),
                         selection::logical_identity(&self.item, &self.path),
-                        reader_source,
-                    ),
-                ))
-                .direction(iced::widget::scrollable::Direction::Horizontal(
-                    design::scrollbar(),
-                ))
-                .id(scroll::block_id(
-                    self.target,
-                    self.reader_context.as_deref(),
+                    )),
+                    self.reader_memory.clone(),
+                    self.reader_context.clone(),
                     selection::logical_identity(&self.item, &self.path),
-                )),
-                self.reader_memory.clone(),
-                self.reader_context.clone(),
-                selection::logical_identity(&self.item, &self.path),
-                false,
-                Some(reader_source.clone()),
+                    false,
+                    Some(reader_source.clone()),
+                ),
+                design::sunken,
             ),
             Some(
                 language

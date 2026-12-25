@@ -459,6 +459,8 @@ impl ToolText {
                 &self.reader_source,
             )
         });
+        let base_padding =
+            design::with_vertical_rail(iced::Padding::from([step::GAP_S, step::GAP_M]));
         let body = widget::container(prose::code_text(
             self.text.clone(),
             highlight,
@@ -470,10 +472,11 @@ impl ToolText {
             Some(self.flow_cache.clone()),
             Some(self.reader_source.clone()),
         ))
-        .padding(design::with_vertical_rail(iced::Padding::from([
-            step::GAP_S,
-            step::GAP_M,
-        ])));
+        .padding(if wrap {
+            base_padding
+        } else {
+            design::with_horizontal_rail(base_padding)
+        });
         let body: Element<'static, Message> = if wrap {
             body.width(Length::Fill).into()
         } else {
@@ -522,7 +525,7 @@ impl ToolText {
                 scroll::reader_key(identity, scroll::ReaderAxis::Horizontal),
             ));
         }
-        match reader {
+        let sideways: Element<'static, Message> = match reader {
             Some((memory, context, identity)) => scroll::block_source(
                 horizontal,
                 memory.clone(),
@@ -532,7 +535,8 @@ impl ToolText {
                 Some(self.reader_source.clone()),
             ),
             None => horizontal.into(),
-        }
+        };
+        crate::interaction::overflow_fade_x_over(sideways, design::sunken)
     }
 
     /// `body` within `height`, scrolling down and following its end when
@@ -577,7 +581,12 @@ impl ToolText {
             ),
             None => scrolled,
         };
-        widget::container(scrolled).max_height(height).into()
+        widget::container(crate::interaction::overflow_fade_y(
+            scrolled,
+            design::sunken,
+        ))
+        .max_height(height)
+        .into()
     }
 }
 

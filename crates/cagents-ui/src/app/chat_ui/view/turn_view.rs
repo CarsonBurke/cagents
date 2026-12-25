@@ -2182,7 +2182,7 @@ impl Runtime {
         {
             controls.push(
                 widget::tooltip(
-                    design::body(stamp.clone())
+                    design::caption(stamp.clone())
                         .class(cosmic::theme::Text::Custom(design::timeline_text)),
                     design::caption(full.clone()),
                     widget::tooltip::Position::Top,
