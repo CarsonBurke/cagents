@@ -1993,7 +1993,7 @@ fn recreating_a_missing_worktree_keeps_the_work_only_its_record_holds() {
 
 #[test]
 fn final_device_worktree_removal_preserves_a_new_untracked_file() {
-    use crate::process::{CancellationToken, ProcessExecutor, SystemProcessExecutor};
+    use std::time::{Duration, Instant};
 
     let Some(_git_fixture) = crate::repository::isolated_git_test(concat!(
         module_path!(),
@@ -2013,28 +2013,94 @@ fn final_device_worktree_removal_preserves_a_new_untracked_file() {
     );
     git_output(root, &["config", "status.showUntrackedFiles", "no"]);
 
-    let path = managed_worktree_path(root, "feature").unwrap();
-    check_removable_worktree(root, &path).unwrap();
-    let command = remove_worktree_command(root, &path);
     let draft = root.join(".worktrees/feature/notes.txt");
+    let remove = |meanwhile: &dyn Fn()| {
+        PreparedWorktreeRemoval::prepare(root.to_owned(), "feature")
+            .unwrap()
+            .remove(Instant::now() + Duration::from_secs(60), || {
+                meanwhile();
+                Ok(())
+            })
+    };
     // An editor can save new work after the preflight census.
-    std::fs::write(&draft, "unsaved in Git\n").unwrap();
-    let output = SystemProcessExecutor
-        .execute(&command, &CancellationToken::new())
-        .unwrap();
-    assert!(!output.success);
+    let error = remove(&|| std::fs::write(&draft, "unsaved in Git\n").unwrap()).unwrap_err();
+    assert!(error.contains("changed or untracked files"), "{error}");
     assert_eq!(std::fs::read_to_string(&draft).unwrap(), "unsaved in Git\n");
     assert_eq!(
         git_output(root, &["config", "--get", "status.showUntrackedFiles"]),
         b"no\n"
     );
-    std::fs::remove_file(draft).unwrap();
-    assert!(
-        SystemProcessExecutor
-            .execute(&command, &CancellationToken::new())
-            .unwrap()
-            .success
+    std::fs::remove_file(&draft).unwrap();
+    remove(&|| {}).unwrap();
+    assert!(!root.join(".worktrees/feature").exists());
+}
+
+/// Killed at the worst moment, a removal has taken the folder away while Git
+/// still knows the worktree.
+#[test]
+fn a_device_removal_cut_short_can_be_tried_again() {
+    use crate::process::{
+        CancellationToken, CommandSpec, ProcessExecutor, ProcessFailure, ProcessOutput,
+        SystemProcessExecutor,
+    };
+    use std::{
+        sync::Arc,
+        time::{Duration, Instant},
+    };
+
+    /// Ends the removal once the folder was taken away.
+    struct Killed;
+
+    impl ProcessExecutor for Killed {
+        fn execute(
+            &self,
+            command: &CommandSpec,
+            token: &CancellationToken,
+        ) -> Result<ProcessOutput, ProcessFailure> {
+            if command
+                .arguments
+                .iter()
+                .any(|argument| argument.to_string_lossy().contains(".cagents-deleted-"))
+            {
+                std::panic::resume_unwind(Box::new("killed"));
+            }
+            SystemProcessExecutor.execute(command, token)
+        }
+    }
+
+    let Some(_git_fixture) = crate::repository::isolated_git_test(concat!(
+        module_path!(),
+        "::a_device_removal_cut_short_can_be_tried_again"
+    )) else {
+        return;
+    };
+    let directory = crate::repository::retained_managed_fixture_directory();
+    let root = directory.path();
+    git_output(root, &["init", "-q", "-b", "main"]);
+    git_output(root, &["config", "user.name", "Test"]);
+    git_output(root, &["config", "user.email", "test@example.invalid"]);
+    git_output(root, &["commit", "--allow-empty", "-m", "initial"]);
+    git_output(
+        root,
+        &["worktree", "add", "-b", "feature", ".worktrees/feature"],
     );
+    let checkout = root.join(".worktrees/feature");
+    let prepare = || PreparedWorktreeRemoval::prepare(root.to_owned(), "feature").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(60);
+
+    let service = crate::repository::RepositoryService::new("git", Arc::new(Killed));
+    let removing =
+        std::panic::AssertUnwindSafe(|| prepare().remove_with(deadline, || Ok(()), &service));
+    std::panic::catch_unwind(removing).unwrap_err();
+    assert!(!checkout.exists());
+
+    // Asking for it again puts the folder back first.
+    let again = prepare();
+    assert!(checkout.join(".git").is_file());
+    again.remove(deadline, || Ok(())).unwrap();
+    assert!(!checkout.exists());
+    let left = String::from_utf8(git_output(root, &["worktree", "list", "--porcelain"])).unwrap();
+    assert!(!left.contains("feature"), "{left}");
 }
 
 #[test]
