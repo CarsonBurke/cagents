@@ -483,6 +483,71 @@ pub(in crate::app) fn published_events_with_conflict(
     std::iter::from_fn(|| received.try_recv().ok()).collect()
 }
 
+/// The publisher's receipt for this window's own deletion of channel `id`.
+pub(in crate::app) fn channel_deleted(model: &WorkspaceModel, id: ChannelId) -> ModelUpdate {
+    let scope = Scope::Channel(id);
+    let sequence = model.sequence + 1;
+    let view = model.views.iter().find(|view| view.scope == scope);
+    ModelUpdate::Committed {
+        receipt: EditReceipt {
+            identity: model.identity,
+            sequence,
+            effects: EditEffects {
+                removed_channels: vec![id],
+                closed: view
+                    .into_iter()
+                    .flat_map(|view| &view.panes)
+                    .map(|pane| pane.id)
+                    .collect(),
+                ..Default::default()
+            },
+        },
+        edit: ModelEdit::DeleteChannel { id },
+        views: ViewChanges {
+            sequence,
+            removed: view
+                .map(|view| (scope, view.revision))
+                .into_iter()
+                .collect(),
+            ..Default::default()
+        },
+    }
+}
+
+/// What the publisher tells the window when the daemon refuses `edit` for
+/// good, saying `reason`.
+pub(in crate::app) fn refused(edit: ModelEdit, reason: &str) -> Vec<ModelUpdate> {
+    let expected = edit.clone();
+    let reason = reason.to_owned();
+    let (mut client, server) = publisher_connection(move |peer, proof| {
+        let request: ClientEnvelope = read_frame(peer).unwrap().unwrap();
+        assert_eq!(
+            request.request,
+            ClientRequest::ApplyWorkspaceEdit { edit: expected }
+        );
+        publisher_reply(
+            peer,
+            proof,
+            request.request_id,
+            ServerMessage::Error(ProtocolError::new(
+                ProtocolErrorCode::StartupRecoveryHeld,
+                reason,
+                false,
+            )),
+        );
+    });
+    let (requests, receiver) = async_channel::unbounded();
+    requests.try_send(edit.into()).unwrap();
+    drop(requests);
+    let mut pending = None;
+    let (updates, received) = async_channel::unbounded();
+    let _ = publish_with_client(&updates, &receiver, &mut pending, &mut client);
+    drop(client);
+    server.join().unwrap();
+    assert!(pending.is_none(), "a refusal is not retried");
+    std::iter::from_fn(|| received.try_recv().ok()).collect()
+}
+
 /// Sends a stale revision to the publisher. A moved source refuses the edit,
 /// while a revision-only race retries the edit against the current view.
 pub(in crate::app) fn conflicted_view(

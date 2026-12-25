@@ -2122,7 +2122,7 @@ fn the_keyboard_scrolls_the_list_it_builds_to_the_selection() {
         press(&mut app, keyboard::key::Named::PageDown);
     }
     let selected = app.resume_ui.selected_index();
-    assert_eq!(selected, 320);
+    assert_eq!(selected, 40 * view::ROWS.page(viewport));
     let scroll = app.resume_ui.results.offset();
     let top = view::ROWS.top(selected);
     assert!(
@@ -2710,18 +2710,12 @@ fn recovering_an_inert_queue_checkpoints_the_exact_origin_across_reload() {
         app.durable.returned_chat_queues[&entry.card][&key],
         Some(inert)
     );
-    let now = unix_millis();
+    // The record of returning it ages out with the entry it is kept on.
     let drafts = &mut Arc::make_mut(&mut app.durable).kept_chat_drafts;
-    for index in 0..=crate::model::KeptChatDraft::LIMIT {
-        drafts.insert(
-            CardId::new(),
-            crate::model::KeptChatDraft {
-                text: format!("independent draft {index}"),
-                closed_at_unix_ms: now + index as i64,
-                ..Default::default()
-            },
-        );
-    }
+    let kept = drafts
+        .get_mut(&entry.card)
+        .expect("the returned queue leaves its receipt");
+    kept.closed_at_unix_ms -= crate::model::KeptChatDraft::RETENTION_MS + 1;
     let snapshot = app.persistent_workspace();
     let boot = crate::model::BootId::new("fixture-boot");
     let path = directory.path().join("state.sqlite3");
@@ -2740,10 +2734,6 @@ fn recovering_an_inert_queue_checkpoints_the_exact_origin_across_reload() {
 
     let store = crate::persistence::StateStore::open(&path, boot).unwrap();
     let read = store.load_workspace(snapshot.id, None).unwrap().unwrap();
-    assert_eq!(
-        read.kept_chat_drafts.len(),
-        crate::model::KeptChatDraft::LIMIT
-    );
     assert!(!read.kept_chat_drafts.contains_key(&entry.card));
     assert_eq!(read.returned_chat_queues[&entry.card][&key], None);
     let original = store
@@ -3351,10 +3341,11 @@ fn the_keyboard_reaches_every_row() {
         (0..120).map(|_| saved(directory.path())).collect(),
     );
     assert_eq!(app.resume_ui.visible.len(), 120);
-    for _ in 0..12 {
+    let page = view::ROWS.page(view::FIRST_VIEW);
+    for _ in 0..10 {
         press(&mut app, Named::PageDown);
     }
-    assert_eq!(app.resume_ui.selected_index(), 12 * PAGE_STEP);
+    assert_eq!(app.resume_ui.selected_index(), 10 * page);
     while app.resume_ui.selected_index() < 110 {
         press(&mut app, Named::ArrowDown);
     }
@@ -3363,10 +3354,18 @@ fn the_keyboard_reaches_every_row() {
     }
     assert_eq!(app.resume_ui.selected_index(), 119, "and stops at the last");
     press(&mut app, Named::PageUp);
-    assert_eq!(app.resume_ui.selected_index(), 119 - PAGE_STEP);
+    assert_eq!(app.resume_ui.selected_index(), 119 - page);
     press(&mut app, Named::ArrowDown);
     press(&mut app, Named::ArrowUp);
-    assert_eq!(app.resume_ui.selected_index(), 119 - PAGE_STEP);
+    assert_eq!(app.resume_ui.selected_index(), 119 - page);
+    // With nothing typed, Home and End are the list's; with text, the field's.
+    press(&mut app, Named::Home);
+    assert_eq!(app.resume_ui.selected_index(), 0);
+    press(&mut app, Named::End);
+    assert_eq!(app.resume_ui.selected_index(), 119);
+    app.resume_ui.query = "typed".into();
+    press(&mut app, Named::Home);
+    assert_eq!(app.resume_ui.selected_index(), 119);
 }
 
 /// Focus stays in the search while the keys move the selection, so the
@@ -3457,7 +3456,10 @@ fn the_search_names_the_chosen_conversation_to_assistive_technologies() {
     press(&mut app, Named::PageDown);
     press(&mut app, Named::PageDown);
     press(&mut app, Named::ArrowDown);
-    assert_eq!(app.resume_ui.selected_index(), 2 * PAGE_STEP + 1);
+    assert_eq!(
+        app.resume_ui.selected_index(),
+        2 * view::ROWS.page(400.0) + 1
+    );
     check(&app);
 }
 

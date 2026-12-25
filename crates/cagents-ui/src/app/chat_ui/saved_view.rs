@@ -363,8 +363,9 @@ impl Cagents {
 #[cfg(test)]
 mod tests {
     use super::super::tests::{
-        answer_start, chat_runtime, chat_runtime_attempt, chat_runtime_mut, fixture_handle,
-        found_before_the_window, item, live_app_for, text, texts, visible_text,
+        answer_start, chat_runtime, chat_runtime_attempt, chat_runtime_mut,
+        close_tab_of_sending_chat, fixture_handle, found_before_the_window, item, live_app_for,
+        text, texts, visible_text,
     };
     use super::*;
     use crate::workspace_widget::WorkspaceViewportEvent;
@@ -694,6 +695,56 @@ mod tests {
         assert!(!said.contains(REASON), "{said}");
     }
 
+    /// With its tab closed, the card that says so isn't on screen, so the
+    /// chat's row says it, whatever else the composer has to say.
+    #[test]
+    fn a_send_that_could_not_connect_out_of_sight_is_marked_on_its_row() {
+        for noted in [false, true] {
+            let (mut app, card, target) = unconnected(Provider::Claude);
+            drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Send))));
+            let attempt = chat_runtime_attempt(&app, card);
+            assert!(chat_runtime(&app, card).send_under_way());
+            close_tab_of_sending_chat(&mut app, card);
+            if noted {
+                chat_runtime_mut(&mut app, card).note_waiting_message("fixture: another note");
+            }
+            answer_start(&mut app, attempt, Err(chat::StartFailure::retry(REASON)));
+            let runtime = chat_runtime(&app, card);
+            assert!(!runtime.send_under_way());
+            assert_eq!(runtime.composer.text().trim_end(), "Kept words");
+            let facts = app.window_facts();
+            let fact = facts.get(&card).expect("its row says so");
+            assert_eq!(fact.words, "couldn’t send");
+            assert_eq!(
+                fact.detail.as_deref(),
+                Some(draft_start::NOT_CONNECTED_NOT_SENT)
+            );
+        }
+    }
+
+    /// A start whose chat became another one meanwhile brings nothing up, so
+    /// what waited for it is over and closing the window needn't wait.
+    #[test]
+    fn a_send_ends_with_a_start_its_chat_can_no_longer_take() {
+        let (mut app, card, target) = unconnected(Provider::Claude);
+        drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Send)));
+        let attempt = chat_runtime_attempt(&app, card);
+        let mut session = chat_runtime(&app, card).session.clone();
+        session.id = crate::model::TerminalId::new();
+        app.card_state_mut(card).unwrap().kind = CardKind::Chat(session);
+        drop(app.handle_chat_ui(Action::Ready(
+            attempt,
+            Ready(Arc::new(Mutex::new(Some(Err(chat::StartFailure::retry(
+                REASON,
+            )))))),
+        )));
+        let runtime = chat_runtime(&app, card);
+        assert!(runtime.idle_resume.is_none());
+        assert!(!runtime.send_under_way());
+        assert_eq!(runtime.composer.text().trim_end(), "Kept words");
+        assert!(runtime.declined_send_note().is_some());
+    }
+
     /// Words changed while it connected are not what was sent.
     #[test]
     fn words_changed_while_connecting_wait_for_another_press() {
@@ -702,6 +753,7 @@ mod tests {
         let attempt = chat_runtime_attempt(&app, card);
         chat_runtime_mut(&mut app, card)
             .replace_draft(text_editor::Content::with_text("Other words"));
+        assert!(!chat_runtime(&app, card).send_under_way());
         let handle = fixture_handle(&app, card, Some(THREAD));
         answer_start(&mut app, attempt, Ok(handle));
         let runtime = chat_runtime(&app, card);

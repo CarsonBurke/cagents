@@ -1219,7 +1219,9 @@ fn installed_entry_admits_supported_sources_and_uses_the_candidate_worker() {
     };
     let discovery_connect = postcard::to_stdvec(&connect).unwrap();
     let authenticated_connect = postcard::to_stdvec(
-        &Capabilities::only(Capability::UpdateInterruptionImpact).with_frame(connect),
+        &Capabilities::only(Capability::UpdateInterruptionImpact)
+            .with(Capability::ChatReopens)
+            .with_frame(connect),
     )
     .unwrap();
     let current_reply = postcard::to_stdvec(&ServerEnvelope {

@@ -6993,6 +6993,21 @@ fn a_push_refused_for_missing_commits_offers_to_pull_them() {
         let names = accessible_names(&renderer, git_panel(&model, &state, 380.0, false));
         (pulls, names.join("\n"))
     };
+    // Each pressed by keyboard, in a narrow panel.
+    let copies = |source: SourceControlModel| {
+        let mut model = panel_model();
+        model.source_control = Some(source);
+        let mut commands =
+            frame_enter_presses_at_width(&renderer, git_panel(&model, &state, 240.0, false), 240.0)
+                .into_iter()
+                .filter_map(|action| match action {
+                    SidebarAction::CopyCommand { command, .. } => Some(command),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+        commands.dedup();
+        commands
+    };
     assert_eq!(shows(refused(clean("main", 0), true)).0, 2);
     assert_eq!(
         shows(refused(clean("main", 0), false)).0,
@@ -7002,9 +7017,36 @@ fn a_push_refused_for_missing_commits_offers_to_pull_them() {
     // Joining them would undo the amend that made the remote refuse.
     let (pulls, names) = shows(refused(clean("main", 1), true));
     assert_eq!(pulls, 0);
-    assert!(names.contains("would bring them back"), "{names}");
-    assert!(names.contains("--force-if-includes"), "{names}");
-    assert!(names.contains("deletes 1 commit there too"), "{names}");
+    assert!(
+        names.contains(
+            "main dropped 1 commit of origin/main. Pulling would bring it back. In a terminal, this deletes it"
+        ),
+        "{names}"
+    );
+    let push = "git push --force-with-lease=main:aaaaaaaaaaaa origin main:main";
+    assert_eq!(copies(refused(clean("main", 1), true)), [push]);
+    // The name is another's to choose, and the command is pasted.
+    assert_eq!(
+        copies(refused(clean("a;id", 1), true)),
+        ["git push --force-with-lease=main:aaaaaaaaaaaa origin 'a;id:main'"]
+    );
+    // Nor is a command given that couldn't name what it deletes.
+    let mut unknown = clean("main", 1);
+    unknown.upstream_oid = None;
+    let unknown = refused(unknown, true);
+    assert_eq!(copies(unknown.clone()), Vec::<String>::new());
+    let (_, names) = shows(unknown);
+    assert!(
+        names.contains("Replacing origin/main in a terminal deletes it"),
+        "{names}"
+    );
+    // As where the branch was switched while it was read.
+    let mut switched = snapshot();
+    if let HeadState::Branch { name, .. } = &mut switched.status.head {
+        *name = "other".into();
+    }
+    let switched = SourceControlModel::ready(main_key(), &switched);
+    assert_eq!(switched.upstream_oid, None);
     // Without an upstream there is nothing to pull from, only words.
     let mut unpublished = clean("main", 0);
     unpublished.upstream = None;
@@ -7017,13 +7059,58 @@ fn a_push_refused_for_missing_commits_offers_to_pull_them() {
     shared.tracking = TrackingState::Compared {
         upstream: "refs/remotes/origin/main".into(),
         ahead: 1,
-        behind: 2,
+        behind: 3,
     };
-    let (pulls, names) = shows(refused(shared, true));
+    let shared = |others: Option<&[u8]>| {
+        let mut shared = shared.clone();
+        shared.upstream_others = others.map(|seeds| UpstreamOthers {
+            missing: seeds.iter().copied().map(oid_of).collect(),
+            noted: false,
+        });
+        refused(shared, true)
+    };
+    let (pulls, names) = shows(shared(Some(&[0xbb, 0xcc])));
     assert_eq!(pulls, 0);
-    assert!(names.contains("1 commit from elsewhere"), "{names}");
-    assert!(names.contains("cherry-pick it onto main"), "{names}");
-    assert!(!names.contains("--force-if-includes"), "{names}");
+    assert!(
+        names.contains("origin/main also has 2 commits from elsewhere."),
+        "{names}"
+    );
+    // The push waits for the copies, and is not offered beside them.
+    let bring =
+        |commits: &str| format!("git switch main && git cherry-pick -x {commits} && {push}");
+    assert_eq!(
+        copies(shared(Some(&[0xbb, 0xcc]))),
+        [bring("bbbbbbbbbbbb cccccccccccc")]
+    );
+    // With one brought over, only the other is left to name.
+    let one = shared(Some(&[0xcc]));
+    assert_eq!(copies(one.clone()), [bring("cccccccccccc")]);
+    let (_, names) = shows(one);
+    assert!(
+        names.contains("also has 1 commit from elsewhere"),
+        "{names}"
+    );
+    let (_, names) = shows(shared(Some(&[])));
+    assert!(names.contains("has the changes of the rest"), "{names}");
+    assert_eq!(copies(shared(Some(&[]))), [push]);
+    // A mark says nothing of what the copy kept.
+    let marked = |seeds: &[u8]| {
+        let mut marked = shared(Some(seeds));
+        if let Some(others) = &mut marked.upstream_others {
+            others.noted = true;
+        }
+        marked
+    };
+    let (_, names) = shows(marked(&[]));
+    assert!(names.contains("marked as copies of the rest"), "{names}");
+    assert!(!names.contains("has the changes"), "{names}");
+    assert_eq!(copies(marked(&[])), [push]);
+    let (_, names) = shows(marked(&[0xcc]));
+    assert!(names.contains("marked as copies of others"), "{names}");
+    // Nothing here can tell whether what a list shows was brought over.
+    assert_eq!(copies(shared(None)), ["git log main..aaaaaaaaaaaa"]);
+    let (_, names) = shows(shared(None));
+    assert!(!names.contains("git push"), "{names}");
     // Read again, the offer stays with the refusal, and only on its branch.
     let reread = |branch: &str| {
         let mut next = clean(branch, 0);
@@ -17328,8 +17415,8 @@ fn every_pane_state_offers_its_action_under_an_accessible_name() {
     assert!(
         button_labels(error("disk on fire", false, false))
             .iter()
-            .any(|label| label == "Try again"),
-        "the error state's retry button must carry its own accessible name"
+            .any(|label| label == "Choose a folder"),
+        "the error state's button must carry its own accessible name"
     );
 
     for (query, filter, expected) in [
@@ -17830,6 +17917,7 @@ fn branch_only_changes_keep_historical_paths_and_accent() {
             remote_heads: Vec::new(),
             operation: None,
             upstream_replaced: 0,
+            upstream_others: None,
             created_base: None,
         },
     );
@@ -21581,6 +21669,34 @@ fn the_inspector_git_views_are_named_pills() {
             })
             .collect();
     assert_eq!(tabs, vec![ChangesTab::Branch, ChangesTab::History]);
+}
+
+/// Under a summary that counts them, the uncommitted files aren't counted
+/// again on their pill, whose name still says how many there are.
+#[test]
+fn a_summary_and_the_pill_beneath_it_count_the_changes_once() {
+    let model = panel_model();
+    let mut state = panel_state(&model);
+    state.changes_tab = ChangesTab::Changes;
+    let source = model.source_control.as_ref();
+    let count = source.unwrap().change_count_label.clone().unwrap();
+    let counts = |panel: InspectorPanel<'_>| {
+        laid_out_texts(panel.body, Size::new(400.0, 2000.0))
+            .iter()
+            .filter(|(text, _)| text.as_str() == &*count)
+            .count()
+    };
+    let scope = PanelScope::Standalone;
+    let alone = git_inspector_panel_for(&model, &state, source, scope, false);
+    let beneath = || summarized_git_inspector_panel_for(&model, &state, source, scope, false);
+    assert_eq!(counts(alone), counts(beneath()) + 1);
+    let names = accessible_names(&headless_renderer(), beneath().body);
+    assert!(
+        names
+            .iter()
+            .any(|name| name == "Uncommitted changes in this worktree: 4"),
+        "{names:?}"
+    );
 }
 
 /// Changed files list flat until someone picks the tree, and a saved pick

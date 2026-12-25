@@ -148,7 +148,8 @@ fn a_chat_cut_off_by_a_restart_of_the_computer_says_so() {
     assert!(!asked.contains("look at which still run"), "{asked}");
 }
 
-/// What the reader has written is theirs to send, and is the other way on.
+/// What the reader has written is theirs to send. A check goes in front of it
+/// once, for them to send together.
 #[test]
 fn a_cut_off_chat_never_sets_a_draft_aside() {
     let (mut app, card, target, _handle) = answered();
@@ -160,11 +161,32 @@ fn a_cut_off_chat_never_sets_a_draft_aside() {
         "{shown}"
     );
     assert!(!offers(&app, card));
+    assert!(shown.contains("Add a check first"), "{shown}");
+    for _ in 0..2 {
+        drop(app.handle_chat_ui(Action::CheckAndContinue(target)));
+        let draft = chat_runtime(&app, card).composer.text();
+        assert!(draft.starts_with("You were cut off."), "{draft}");
+        assert_eq!(draft.matches("You were cut off.").count(), 1, "{draft}");
+        assert!(draft.trim_end().ends_with("My own words"), "{draft}");
+    }
+    let shown = visible_text(&app, card).join("\n");
+    assert!(!shown.contains("Add a check first"), "{shown}");
+}
+
+/// Nor does it take along a file that still waits for its device.
+#[test]
+fn a_cut_off_chat_leaves_a_file_waiting_for_its_device() {
+    let (mut app, card, target, _handle) = answered();
+    told(&mut app, card, Some(CUT_OFF), Some(COMMANDS));
+    app.leave_attachment_unsent(card);
+    assert!(!offers(&app, card));
     drop(app.handle_chat_ui(Action::CheckAndContinue(target)));
-    assert_eq!(
-        chat_runtime(&app, card).composer.text().trim(),
-        "My own words"
-    );
+    let runtime = chat_runtime(&app, card);
+    assert!(runtime.commands.is_idle());
+    assert!(runtime.attachment_inserts.unsent.is_some());
+    // The check waits beside the file, for the reader to send both.
+    let draft = runtime.composer.text();
+    assert!(draft.starts_with("You were cut off."), "{draft}");
 }
 
 /// It goes once the daemon no longer says so, as when the person marked the

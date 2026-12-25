@@ -1017,6 +1017,312 @@ fn worktree_creation_uses_the_exact_device_branch_tip() {
     assert_eq!(git(&["branch", "--show-current"]), "main\n");
 }
 
+/// The files the project's setup names are copied as a window's New worktree
+/// copies them. Its commands need a terminal, so they aren't run.
+#[cfg(feature = "host")]
+#[test]
+fn a_worktree_made_for_a_phone_or_device_gets_the_setup_files() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let Some(_git_fixture) = crate::repository::isolated_git_test(concat!(
+        module_path!(),
+        "::a_worktree_made_for_a_phone_or_device_gets_the_setup_files"
+    )) else {
+        return;
+    };
+    let directory = crate::repository::retained_managed_fixture_directory();
+    let root = directory.path().canonicalize().unwrap();
+    git_output(&root, &["init", "-q", "-b", "main"]);
+    git_output(&root, &["config", "user.name", "Test"]);
+    git_output(&root, &["config", "user.email", "test@example.invalid"]);
+    std::fs::write(root.join("tracked"), "committed\n").unwrap();
+    git_output(&root, &["add", "tracked"]);
+    git_output(&root, &["commit", "-m", "initial"]);
+    std::fs::write(root.join("tracked"), "being edited\n").unwrap();
+    std::fs::write(root.join(".env"), "KEY=value\n").unwrap();
+    std::fs::set_permissions(root.join(".env"), PermissionsExt::from_mode(0o600)).unwrap();
+    std::fs::create_dir(root.join(".cagents")).unwrap();
+    let config = root.join(".cagents/worktree.toml");
+    std::fs::write(
+        &config,
+        "copy = [\".env\", \"tracked\"]\nsetup = \"touch ran\"\n",
+    )
+    .unwrap();
+    let make = |name: &str| {
+        execute(Operation::Git {
+            root: root.clone(),
+            operation: GitOperation::CreateWorktree {
+                name: name.into(),
+                branch: name.into(),
+            },
+        })
+    };
+    let from_branch = execute(Operation::Git {
+        root: root.clone(),
+        operation: GitOperation::CreateWorktreeFromBranch {
+            repository: root.join(".git"),
+            name: "window".into(),
+            branch: "window".into(),
+            base: "main".into(),
+        },
+    });
+    let window = root.join(".worktrees/window");
+    assert_eq!(
+        from_branch,
+        Ok(Reply::WorktreeCreated {
+            path: window.clone()
+        })
+    );
+    let Ok(Reply::Text(told)) = make("phone") else {
+        panic!("a worktree");
+    };
+    assert!(told.contains("setup commands weren't run"), "{told}");
+    for worktree in [&window, &root.join(".worktrees/phone")] {
+        let copy = worktree.join(".env");
+        assert_eq!(std::fs::read_to_string(&copy).unwrap(), "KEY=value\n");
+        let mode = std::fs::metadata(&copy).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        assert_eq!(
+            std::fs::read_to_string(worktree.join("tracked")).unwrap(),
+            "committed\n"
+        );
+        assert!(!worktree.join("ran").exists());
+    }
+
+    // A hook that fails makes Git fail with the worktree there. These
+    // fixtures run no hooks, so it is told here what Git answers then.
+    let hook_failed = Ok(crate::process::ProcessOutput {
+        exit_code: Some(1),
+        signal: None,
+        success: false,
+        stdout: Vec::new(),
+        stderr: b"hook failed\n".to_vec(),
+    });
+    let until = std::time::Instant::now() + CHECKOUT_BUDGET;
+    let hooked = root.join(".worktrees/hooked");
+    git_output(&root, &["worktree", "add", "-q", ".worktrees/hooked"]);
+    // Refused because it was there already, so it isn't this request's.
+    assert_eq!(
+        set_up_checkout(&root, &hooked, true, &hook_failed, until),
+        None
+    );
+    assert!(!hooked.join(".env").exists());
+    set_up_checkout(&root, &hooked, false, &hook_failed, until).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(hooked.join(".env")).unwrap(),
+        "KEY=value\n"
+    );
+
+    // Out of time, or with a setup that can't be read, the worktree stays.
+    std::fs::remove_file(window.join(".env")).unwrap();
+    let late = copy_setup_files(&root, &window, std::time::Instant::now()).unwrap();
+    assert!(late.contains("took too long"), "{late}");
+    assert!(!window.join(".env").exists());
+    std::fs::write(&config, "copy = 1\n").unwrap();
+    let Ok(Reply::Text(told)) = make("unreadable") else {
+        panic!("a worktree");
+    };
+    assert!(told.contains("weren't all copied"), "{told}");
+    assert!(root.join(".worktrees/unreadable/tracked").is_file());
+}
+
+/// A hook or a filter can start a watcher or a server that holds Git's output
+/// open. These fixtures run no hooks, so a filter does it here.
+#[cfg(feature = "host")]
+#[test]
+fn a_worktree_is_made_when_git_is_done_not_what_it_left_running() {
+    let Some(_git_fixture) = crate::repository::isolated_git_test(concat!(
+        module_path!(),
+        "::a_worktree_is_made_when_git_is_done_not_what_it_left_running"
+    )) else {
+        return;
+    };
+    let directory = crate::repository::retained_managed_fixture_directory();
+    let root = directory.path().canonicalize().unwrap();
+    git_output(&root, &["init", "-q", "-b", "main"]);
+    git_output(&root, &["config", "user.name", "Test"]);
+    git_output(&root, &["config", "user.email", "test@example.invalid"]);
+    git_output(&root, &["commit", "--allow-empty", "-m", "initial"]);
+    std::fs::write(root.join(".gitattributes"), "watched filter=watch\n").unwrap();
+    std::fs::write(root.join("watched"), "content\n").unwrap();
+    git_output(&root, &["add", "."]);
+    git_output(&root, &["commit", "-m", "watched"]);
+    let go = root.join(".git/go");
+    let survived = root.join(".git/survived");
+    let smudge = format!(
+        "(tries=0; while [ ! -e '{}' ] && [ $tries -lt 1200 ]; do sleep 0.05; \
+         tries=$((tries + 1)); done; : > '{}') >/dev/null & cat",
+        go.display(),
+        survived.display()
+    );
+    git_output(&root, &["config", "filter.watch.smudge", &smudge]);
+
+    execute(Operation::Git {
+        root: root.clone(),
+        operation: GitOperation::CreateWorktree {
+            name: "topic".into(),
+            branch: "topic".into(),
+        },
+    })
+    .unwrap();
+    assert!(!survived.exists(), "the creation waited for it");
+    assert_eq!(
+        std::fs::read_to_string(root.join(".worktrees/topic/watched")).unwrap(),
+        "content\n"
+    );
+
+    std::fs::write(&go, b"").unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !survived.exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the creation stopped it"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+/// Git keeps a worktree whose files are written when it is stopped in a hook.
+#[cfg(feature = "host")]
+#[test]
+fn a_stopped_checkout_says_whether_the_worktree_is_there() {
+    let Some(_git_fixture) = crate::repository::isolated_git_test(concat!(
+        module_path!(),
+        "::a_stopped_checkout_says_whether_the_worktree_is_there"
+    )) else {
+        return;
+    };
+    let directory = crate::repository::retained_managed_fixture_directory();
+    let root = directory.path().canonicalize().unwrap();
+    git_output(&root, &["init", "-q", "-b", "main"]);
+    git_output(&root, &["config", "user.name", "Test"]);
+    git_output(&root, &["config", "user.email", "test@example.invalid"]);
+    git_output(&root, &["commit", "--allow-empty", "-m", "initial"]);
+    git_output(
+        &root,
+        &["worktree", "add", "-b", "topic", ".worktrees/topic"],
+    );
+    let there = stopped_checkout(&root.join(".worktrees/topic"));
+    assert!(there.contains("made with all its files"), "{there}");
+
+    std::fs::remove_file(root.join(".git/worktrees/topic/index")).unwrap();
+    for folder in ["topic", "gone"] {
+        let gone = stopped_checkout(&root.join(".worktrees").join(folder));
+        assert!(gone.contains("before the worktree was made"), "{gone}");
+    }
+}
+
+/// Git leaves the branch of a checkout that was stopped, and refuses to make
+/// it again.
+#[cfg(feature = "host")]
+#[test]
+fn a_branch_a_stopped_checkout_left_is_used_when_asked_again() {
+    let Some(_git_fixture) = crate::repository::isolated_git_test(concat!(
+        module_path!(),
+        "::a_branch_a_stopped_checkout_left_is_used_when_asked_again"
+    )) else {
+        return;
+    };
+    let directory = crate::repository::retained_managed_fixture_directory();
+    let root = directory.path().canonicalize().unwrap();
+    git_output(&root, &["init", "-q", "-b", "main"]);
+    git_output(&root, &["config", "user.name", "Test"]);
+    git_output(&root, &["config", "user.email", "test@example.invalid"]);
+    git_output(&root, &["commit", "--allow-empty", "-m", "initial"]);
+    let ask = |name: &str, base: Option<&str>| {
+        execute(Operation::Git {
+            root: root.clone(),
+            operation: match base {
+                None => GitOperation::CreateWorktree {
+                    name: name.into(),
+                    branch: name.into(),
+                },
+                Some(base) => GitOperation::CreateWorktreeFromBranch {
+                    repository: root.join(".git"),
+                    name: name.into(),
+                    branch: name.into(),
+                    base: base.into(),
+                },
+            },
+        })
+    };
+    git_output(&root, &["branch", "left"]);
+    git_output(&root, &["branch", "base"]);
+    git_output(&root, &["branch", "left-from-base"]);
+    git_output(&root, &["branch", "older"]);
+    ask("left", None).unwrap();
+    git_output(&root, &["commit", "--allow-empty", "-m", "later"]);
+    ask("left-from-base", Some("base")).unwrap();
+    for name in ["left", "left-from-base"] {
+        assert_eq!(
+            git_output(
+                &root.join(".worktrees").join(name),
+                &["branch", "--show-current"]
+            ),
+            format!("{name}\n").into_bytes()
+        );
+    }
+
+    // A branch that stands elsewhere isn't what was asked for.
+    assert!(ask("older", None).unwrap_err().contains("already exists"));
+    assert!(!root.join(".worktrees/older").exists());
+}
+
+/// A checkout writes the repository's files, which can take longer than any
+/// other Git command here, but not longer than whoever asked waits.
+#[cfg(feature = "host")]
+#[test]
+fn a_worktree_is_checked_out_for_as_long_as_its_asker_waits() {
+    use std::time::Instant;
+
+    assert!(CHECKOUT_BUDGET + CHECKOUT_CLEANUP < crate::control::DEVICE_OPERATION_DEADLINE);
+
+    let Some(_git_fixture) = crate::repository::isolated_git_test(concat!(
+        module_path!(),
+        "::a_worktree_is_checked_out_for_as_long_as_its_asker_waits"
+    )) else {
+        return;
+    };
+    let directory = crate::repository::retained_managed_fixture_directory();
+    let root = directory.path().canonicalize().unwrap();
+    git_output(&root, &["init", "-q", "-b", "main"]);
+    git_output(&root, &["config", "user.name", "Test"]);
+    git_output(&root, &["config", "user.email", "test@example.invalid"]);
+    git_output(&root, &["commit", "--allow-empty", "-m", "initial"]);
+    let gone = root.join(".worktrees/gone");
+    git_output(&root, &["worktree", "add", "-b", "gone", ".worktrees/gone"]);
+    std::fs::remove_dir_all(&gone).unwrap();
+
+    let create =
+        |deadline| create_worktree_command(git_command(&root), "topic", "topic", None, deadline);
+    let recreate = |deadline| {
+        recreate_worktree_command(
+            git_command(&root),
+            &crate::repository::RepositoryService::system("git"),
+            &root.join(".git"),
+            &gone,
+            None,
+            deadline,
+        )
+    };
+
+    // Another change to the repository used up the time. The missing
+    // worktree's record stays, so it can be asked for again.
+    let late = Instant::now();
+    assert!(create(late).is_err());
+    assert!(recreate(late).is_err());
+    assert!(root.join(".git/worktrees/gone").is_dir());
+
+    let deadline = Instant::now() + CHECKOUT_BUDGET;
+    for command in [create(deadline).unwrap(), recreate(deadline).unwrap()] {
+        let timeout = command.timeout.unwrap();
+        assert!(
+            timeout > DEVICE_GIT_TIMEOUT && timeout <= CHECKOUT_BUDGET,
+            "{timeout:?}"
+        );
+    }
+}
+
 /// Recreate checks a removed worktree's own branch out again where it
 /// was: taking over only that worktree's missing record, reading the
 /// branch from it, and refusing a branch the record doesn't name, a
@@ -1230,6 +1536,66 @@ fn a_removed_worktree_is_recreated_on_its_own_branch_where_it_was() {
         .contains("selected repository")
     );
     assert_eq!(git(&["branch", "--show-current"]), "main\n");
+}
+
+/// Git keeps a missing worktree's detached HEAD and index in its record, which
+/// recreating it would replace.
+#[test]
+fn recreating_a_missing_worktree_keeps_the_work_only_its_record_holds() {
+    let Some(_git_fixture) = crate::repository::isolated_git_test(concat!(
+        module_path!(),
+        "::recreating_a_missing_worktree_keeps_the_work_only_its_record_holds"
+    )) else {
+        return;
+    };
+    let directory = crate::repository::retained_managed_fixture_directory();
+    let root = directory.path().canonicalize().unwrap();
+    git_output(&root, &["init", "-q", "-b", "main"]);
+    git_output(&root, &["config", "user.name", "Test"]);
+    git_output(&root, &["config", "user.email", "test@example.invalid"]);
+    git_output(&root, &["commit", "--allow-empty", "-m", "initial"]);
+    for (name, work) in [
+        ("detached", "1 commit on no branch"),
+        ("staged", "staged changes"),
+    ] {
+        let path = root.join(".worktrees").join(name);
+        let folder = path.to_str().unwrap();
+        git_output(&root, &["worktree", "add", "-q", "-b", name, folder]);
+        if name == "detached" {
+            git_output(&path, &["checkout", "-q", "--detach"]);
+            git_output(&path, &["commit", "--allow-empty", "-m", "only here"]);
+        } else {
+            std::fs::write(path.join("staged"), "only here\n").unwrap();
+            git_output(&path, &["add", "staged"]);
+        }
+        std::fs::remove_dir_all(&path).unwrap();
+        let recreate = || {
+            execute(Operation::Git {
+                root: root.clone(),
+                operation: GitOperation::RecreateWorktree {
+                    repository: root.join(".git"),
+                    path: path.clone(),
+                    branch: Some(name.into()),
+                },
+            })
+        };
+        let refused = recreate().unwrap_err();
+        assert!(refused.contains(work), "{refused}");
+        assert!(!path.exists());
+        assert!(
+            root.join(".git/worktrees")
+                .join(name)
+                .join("HEAD")
+                .is_file()
+        );
+
+        // Discarded as the refusal says, it can be made again.
+        git_output(&root, &["worktree", "remove", "--force", folder]);
+        assert_eq!(
+            recreate(),
+            Ok(Reply::WorktreeCreated { path: path.clone() })
+        );
+    }
 }
 
 #[test]
@@ -1694,6 +2060,73 @@ fn final_device_worktree_removal_rechecks_checkout_after_registration_read() {
         "replacement work"
     );
     assert!(root.join(".git/worktrees/feature/gitdir").is_file());
+}
+
+#[test]
+fn final_device_worktree_removal_may_take_what_is_left_of_the_request() {
+    use crate::process::{
+        CancellationToken, CommandSpec, ProcessExecutor, ProcessFailure, ProcessOutput,
+        SystemProcessExecutor,
+    };
+    use crate::repository::RepositoryService;
+    use std::{
+        sync::{Arc, Mutex},
+        time::{Duration, Instant},
+    };
+
+    /// Keeps how long each `git worktree remove` may take.
+    struct RemovalTimeouts(Arc<Mutex<Vec<Option<Duration>>>>);
+
+    impl ProcessExecutor for RemovalTimeouts {
+        fn execute(
+            &self,
+            command: &CommandSpec,
+            token: &CancellationToken,
+        ) -> Result<ProcessOutput, ProcessFailure> {
+            if command
+                .arguments
+                .windows(2)
+                .any(|pair| pair[0] == "worktree" && pair[1] == "remove")
+            {
+                self.0.lock().unwrap().push(command.timeout);
+            }
+            SystemProcessExecutor.execute(command, token)
+        }
+    }
+
+    let Some(_git_fixture) = crate::repository::isolated_git_test(concat!(
+        module_path!(),
+        "::final_device_worktree_removal_may_take_what_is_left_of_the_request"
+    )) else {
+        return;
+    };
+    let directory = crate::repository::retained_managed_fixture_directory();
+    let root = directory.path();
+    git_output(root, &["init", "-q", "-b", "main"]);
+    git_output(root, &["config", "user.name", "Test"]);
+    git_output(root, &["config", "user.email", "test@example.invalid"]);
+    git_output(root, &["commit", "--allow-empty", "-m", "initial"]);
+    git_output(
+        root,
+        &["worktree", "add", "-b", "feature", ".worktrees/feature"],
+    );
+    let timeouts = Arc::new(Mutex::new(Vec::new()));
+    let service = RepositoryService::new("git", Arc::new(RemovalTimeouts(timeouts.clone())));
+    let request = Duration::from_secs(100);
+    PreparedWorktreeRemoval::prepare(root.to_owned(), "feature")
+        .unwrap()
+        .remove_with(Instant::now() + request, || Ok(()), &service)
+        .unwrap();
+
+    assert!(!root.join(".worktrees/feature").exists());
+    let timeouts = timeouts.lock().unwrap();
+    let [Some(timeout)] = timeouts[..] else {
+        panic!("one bounded removal, not {timeouts:?}");
+    };
+    assert!(
+        timeout > DEVICE_GIT_TIMEOUT && timeout <= request,
+        "{timeout:?}"
+    );
 }
 
 #[test]
