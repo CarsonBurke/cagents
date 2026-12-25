@@ -1084,6 +1084,20 @@ pub fn tooltip_described<'a, Message: 'a>(
     )
 }
 
+/// [`tooltip_described`], placed as [`tooltip_above`] is.
+pub(crate) fn tooltip_above_described<'a, Message: 'a>(
+    content: impl Into<Element<'a, Message>>,
+    label: impl Into<TipBody<'a>>,
+    description: impl Into<Cow<'a, str>>,
+) -> Element<'a, Message> {
+    tooltip_with(
+        content,
+        label,
+        TipPlacement::Above,
+        Some(description.into()),
+    )
+}
+
 /// Like [`tooltip_above`], but builds its body on demand while open and
 /// refreshes it only when `generation` advances. Used by live status
 /// indicators that redraw without rebuilding the window's view.
@@ -3221,13 +3235,15 @@ impl TipSource<'_> {
 }
 
 /// Whether a control's `name` already says `line` of its tip: the whole line,
-/// but for a closing full stop, as a phrase of its own. "Close" is one in
-/// "Close, unsaved" and not in "Close other tabs", which says something else.
+/// but for a closing full stop and its capitals, as a phrase of its own.
+/// "Close" is one in "Close, unsaved" and not in "Close other tabs", which
+/// says something else.
 fn name_says(name: &str, line: &str) -> bool {
     const SEPARATORS: [char; 7] = [',', ';', ':', '.', '·', '—', '–'];
 
+    let name = name.to_ascii_lowercase();
     let line = line.trim();
-    let phrase = line.strip_suffix('.').unwrap_or(line);
+    let phrase = line.strip_suffix('.').unwrap_or(line).to_ascii_lowercase();
     let starts = |before: &str| match before.chars().next_back() {
         None | Some('\n' | '(') => true,
         Some(last) => last.is_whitespace() && before.trim_end().ends_with(SEPARATORS),
@@ -3244,7 +3260,7 @@ fn name_says(name: &str, line: &str) -> bool {
     };
     phrase.is_empty()
         || name
-            .match_indices(phrase)
+            .match_indices(phrase.as_str())
             .any(|(at, _)| starts(&name[..at]) && ends(&name[at + phrase.len()..]))
 }
 

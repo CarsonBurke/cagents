@@ -1825,7 +1825,11 @@ impl<'a> View<'a> {
         .class(crate::ui_controls::control_style(false, None))
         .padding([space::XXS, space::XS])
         .on_press_maybe(self.gated(Action::OpenCandidate(candidate.id)));
-        crate::interaction::tooltip(button, format!("{state} candidate: {}", candidate.title))
+        crate::interaction::tooltip_described(
+            button,
+            format!("{state} candidate: {}", candidate.title),
+            state,
+        )
     }
 
     /// The sessions working in a checkout, the first few of them unless

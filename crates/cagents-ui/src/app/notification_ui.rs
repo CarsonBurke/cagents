@@ -246,8 +246,22 @@ struct Pending {
 pub(super) struct Preview {
     pub notice: uuid::Uuid,
     pub rank: usize,
+    /// The notice's title, then its body on the lines after it.
     pub text: String,
     seen: u64,
+}
+
+impl Preview {
+    /// What it says to someone who already knows it is about `title`: a
+    /// notice is usually titled as the chat it is from.
+    pub(super) fn beyond(&self, title: &str) -> &str {
+        match self.text.split_once('\n') {
+            Some((about, body)) if about == crate::notifications::presentation::title(title) => {
+                body
+            }
+            _ => &self.text,
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

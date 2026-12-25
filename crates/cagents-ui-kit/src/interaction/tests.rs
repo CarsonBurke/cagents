@@ -4920,6 +4920,10 @@ fn a_tooltip_describes_its_control_once() {
         ("Fix login · Cagents", "Fix login"),
         ("Open (Ready)", "Ready"),
         ("Nothing to commit", "Nothing to commit."),
+        (
+            "Runs again at 09:00, show the schedule",
+            "Show the schedule",
+        ),
         ("Load\nUp to date", "Up to date"),
     ] {
         assert_eq!(
@@ -4928,6 +4932,20 @@ fn a_tooltip_describes_its_control_once() {
             "{name}"
         );
     }
+
+    // A row can show what the name says in other words.
+    let picker = RichTip::new("Choose a model")
+        .row(TipRow::new("Model", "Synthetic").named())
+        .note("Applies from the next turn");
+    assert!(
+        TipBody::from(picker.clone())
+            .plain()
+            .contains("Model: Synthetic")
+    );
+    assert_eq!(
+        described(tooltip(named("Choose a model, now Synthetic"), picker)),
+        says("Applies from the next turn")
+    );
 
     // A tip can come with the words to say, or with none.
     assert_eq!(

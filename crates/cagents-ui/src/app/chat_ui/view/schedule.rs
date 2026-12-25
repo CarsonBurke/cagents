@@ -641,14 +641,11 @@ impl Runtime {
             }
             several => {
                 let label = format!("{} missed", several.len());
+                let name = format!("{label} scheduled runs");
                 (
-                    label.clone(),
-                    format!("{label} scheduled runs"),
-                    crate::interaction::RichTip::new(format!(
-                        "{} scheduled runs missed",
-                        several.len()
-                    ))
-                    .note(
+                    label,
+                    name.clone(),
+                    crate::interaction::RichTip::new(name).note(
                         "They came due while the agent had exited. Run or discard each in \
                          Scheduled.",
                     ),

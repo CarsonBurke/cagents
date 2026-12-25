@@ -2085,7 +2085,12 @@ impl State {
             1 => lead,
             _ => format!("{lead}; {}", members.description()),
         };
-        Some(crate::interaction::tooltip(
+        let tip = self.sessions_tip(item);
+        // The name says the first of them.
+        let others = tip
+            .split_once('\n')
+            .map_or_else(String::new, |(_, others)| others.to_owned());
+        Some(crate::interaction::tooltip_described(
             owned(
                 first.id,
                 widget::button::custom(mark)
@@ -2094,7 +2099,8 @@ impl State {
                     .padding([space::XXS, space::XS])
                     .on_press(Action::FocusSession(CardRef::of(item), first.id)),
             ),
-            self.sessions_tip(item),
+            tip,
+            others,
         ))
     }
 

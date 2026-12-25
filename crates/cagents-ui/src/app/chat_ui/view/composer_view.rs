@@ -1270,10 +1270,7 @@ impl Runtime {
         let tip = if fit == FooterFit::Wide {
             tip
         } else {
-            tip.row(crate::interaction::TipRow::new(
-                "Account",
-                accounts.current.to_owned(),
-            ))
+            tip.row(crate::interaction::TipRow::new("Account", accounts.current.to_owned()).named())
         };
         let tip = match self.rerouted(&accounts) {
             Some(why) => tip.note(why),
@@ -1486,7 +1483,7 @@ impl Runtime {
         let named = fit != FooterFit::Tight;
         let limit = fit.label_limit();
         let mut tooltip = if !named || label.chars().count() > limit {
-            tip.row(crate::interaction::TipRow::new("Model", label.to_string()))
+            tip.row(crate::interaction::TipRow::new("Model", label.to_string()).named())
         } else {
             tip
         };

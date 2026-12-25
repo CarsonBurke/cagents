@@ -3260,7 +3260,7 @@ impl Cagents {
         .width(Length::Fill)
         .height(Length::Fill)
         .on_press(Message::FocusCard(id));
-        let tip = chrome.map_or_else(
+        let mut tip = chrome.map_or_else(
             || {
                 Cow::Owned(match caption {
                     Some(caption) => format!("{title}\n{caption}"),
@@ -3269,31 +3269,42 @@ impl Cagents {
             },
             |chrome| Cow::Borrowed(chrome.tooltip.as_str()),
         );
-        let tip = if attention != sidebar::AttentionSummary::default() {
-            let mut tip = format!("{tip}\n{}", attention.description());
+        // The name already says the title, the caption and the marks, so a
+        // screen reader hears only what the tip adds to them.
+        let mut unsaid: Vec<Cow<'_, str>> = Vec::new();
+        let mut add = |line: &str| {
+            let tip = tip.to_mut();
+            tip.push('\n');
+            tip.push_str(line);
+        };
+        if attention != sidebar::AttentionSummary::default() {
+            add(&attention.description());
+            // The one mark a tab leaves out, for being in sight elsewhere.
+            if attention.limited != marked.limited {
+                let limited = sidebar::AttentionSummary {
+                    limited: attention.limited,
+                    ..Default::default()
+                };
+                unsaid.push(Cow::Owned(limited.description()));
+            }
             if attention.unread != 0
                 && self.settings.notifications.message_previews
                 && let Some(preview) = card
                     .and_then(super::notification_ui::card_session)
                     .and_then(|session| self.notification_ui.previews.get(&session))
             {
-                tip.push('\n');
-                tip.push_str(&preview.text);
+                add(&preview.text);
+                unsaid.push(Cow::Borrowed(preview.beyond(visible_title)));
             }
-            Cow::Owned(tip)
-        } else {
-            tip
-        };
+        }
         // The mark the status replaced had no tip of its own, so the tab's
         // says what the status is.
-        let tip = match status {
-            Some(TabStatus { label, .. }) => Cow::Owned(format!("{tip}\n{label}")),
-            None => tip,
-        };
-        let tip = match self.slots_tab_note(id) {
-            Some(note) => Cow::Owned(format!("{tip}\n{note}")),
-            None => tip,
-        };
+        let status = status.map(|status| status.label);
+        let slot = self.slots_tab_note(id).map(Cow::Owned);
+        for line in status.into_iter().chain(slot) {
+            add(&line);
+            unsaid.push(line);
+        }
         // A key on it may be meant for the pane this one replaced: the tab
         // then takes it, or Tab and Enter would act on it here. Otherwise Down
         // goes from the tab into its pane, as Enter does.
@@ -3306,7 +3317,11 @@ impl Cagents {
                 crate::interaction::is_plain_down(event).then_some(Message::FocusCard(id))
             }
         });
-        let mut children = vec![tooltip(crate::reorder::handle(title_control, id), tip)];
+        let mut children = vec![crate::interaction::tooltip_described(
+            crate::reorder::handle(title_control, id),
+            tip,
+            unsaid.join("\n"),
+        )];
         // In the workspace, the tab names its slot, and marks the one what
         // is opened next goes into.
         if let Some(mark) = self.slots_tab_mark(id) {

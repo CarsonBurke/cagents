@@ -61,7 +61,8 @@ impl<'a> TipBody<'a> {
 
     /// What the tooltip says beyond its title, for a control whose
     /// accessible name is the title: its shortcut, rows and notes, one to a
-    /// line and shortcuts in words. `None` when the title is all it says.
+    /// line and shortcuts in words, but for a [`TipRow::named`] row. `None`
+    /// when the title is all it says.
     pub fn description(&self) -> Option<String> {
         let Self::Rich(tip) = self else {
             return None;
@@ -70,7 +71,7 @@ impl<'a> TipBody<'a> {
             .shortcut
             .iter()
             .map(|chord| format!("Shortcut: {}", chord.spoken()))
-            .chain(tip.rows.iter().map(TipRow::spoken))
+            .chain(tip.rows.iter().filter(|row| !row.named).map(TipRow::spoken))
             .chain(tip.notes.iter().map(|(text, _)| text.to_string()))
             .collect();
         (!lines.is_empty()).then(|| lines.join("\n"))
@@ -254,6 +255,7 @@ pub struct TipRow<'a> {
     value: TipValue<'a>,
     detail: Option<Cow<'a, str>>,
     tone: TipTone,
+    named: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -283,6 +285,7 @@ impl<'a> TipRow<'a> {
             value: TipValue::Text(value.into()),
             detail: None,
             tone: TipTone::Primary,
+            named: false,
         }
     }
 
@@ -294,6 +297,7 @@ impl<'a> TipRow<'a> {
             value: TipValue::Shortcut(chord.into()),
             detail: None,
             tone: TipTone::Primary,
+            named: false,
         }
     }
 
@@ -306,7 +310,16 @@ impl<'a> TipRow<'a> {
             },
             detail: self.detail.map(|detail| Cow::Owned(detail.into_owned())),
             tone: self.tone,
+            named: self.named,
         }
+    }
+
+    /// Marks what the control's accessible name already says, such as the
+    /// current choice of a picker: the row is shown, and left out of the
+    /// control's description.
+    pub fn named(mut self) -> Self {
+        self.named = true;
+        self
     }
 
     pub fn detail(mut self, detail: impl Into<Cow<'a, str>>) -> Self {

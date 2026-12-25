@@ -475,17 +475,13 @@ impl cosmic::Application for Reconnect {
                         }
                         rows.push(super::command_text::command_row(
                             trailing.command,
-                            crate::interaction::tooltip(
-                                crate::ui_controls::icon_button(
-                                    Icon::Copy,
-                                    format!("Copy the command {}", trailing.command),
-                                )
+                            crate::ui_controls::icon_button(Icon::Copy, "Copy command")
+                                .name(format!("Copy the command {}", trailing.command))
                                 .compact()
-                                .on_press(
-                                    ReconnectMessage::CopyCommand(trailing.command.to_owned()),
-                                ),
-                                "Copy command",
-                            ),
+                                .on_press(ReconnectMessage::CopyCommand(
+                                    trailing.command.to_owned(),
+                                ))
+                                .into(),
                             design::base,
                         ));
                     }

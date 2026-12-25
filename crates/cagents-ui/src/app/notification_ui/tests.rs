@@ -5,6 +5,29 @@ mod unfinished;
 use super::*;
 use crate::agent::Provider;
 
+/// A tab's name says its chat's title, which most of its notices lead with.
+#[test]
+fn a_preview_leaves_out_a_title_already_known() {
+    let preview = |text: &str| Preview {
+        notice: uuid::Uuid::nil(),
+        rank: 0,
+        text: text.into(),
+        seen: 0,
+    };
+    let titled = preview("Fix login\nResponse ready\nThe redirect works");
+    assert_eq!(
+        titled.beyond("Fix login"),
+        "Response ready\nThe redirect works"
+    );
+    assert_eq!(titled.beyond("Fix"), titled.text);
+    let long = "Fix login ".repeat(100);
+    let cut = crate::notifications::presentation::title(&long);
+    assert_eq!(
+        preview(&format!("{cut}\nRun failed")).beyond(&long),
+        "Run failed"
+    );
+}
+
 #[test]
 fn a_terminal_mid_close_refusing_presence_raises_no_notice() {
     use crate::control::ControlError;

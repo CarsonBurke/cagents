@@ -1371,11 +1371,16 @@ impl Runtime {
         .height(design::DENSE_ROW_HEIGHT)
         .on_press(action(Action::SelectSubagent(target, None)));
         let mut tip = crate::interaction::RichTip::new("Back to the chat").shortcut("Escape");
+        let goes_to = "Messages you write go to the main agent";
+        // The name says how the chat stands.
+        let unsaid = crate::interaction::TipBody::from(tip.clone().note(goes_to))
+            .description()
+            .unwrap_or_default();
         if let Some((_, state)) = &parent {
             tip = tip.note(format!("The chat: {state}"));
         }
-        tip = tip.note("Messages you write go to the main agent");
-        let mut row = vec![crate::interaction::tooltip(back, tip)];
+        tip = tip.note(goes_to);
+        let mut row = vec![crate::interaction::tooltip_described(back, tip, unsaid)];
 
         // Whose transcript it is: that it is a subagent's, its state's glyph,
         // its name, which fades where the bar runs short, then how it
