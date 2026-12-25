@@ -2153,6 +2153,7 @@ impl TerminalHandle {
                     | Command::Paste(..)
                     | Command::Key(_)
                     | Command::Mouse(_)
+                    | Command::OwedRelease(_)
                     | Command::Focus(_)
             )
         {
@@ -2241,9 +2242,11 @@ impl TerminalHandle {
             // Settling sent the program every release it was owed, so an
             // update declined after this point resumes with those keys and
             // buttons already up. The view's own release then finds nothing
-            // to release and is dropped. That is the safer side: a key the
-            // program saw go up early costs at most a repeat, while one held
-            // across a handoff no view can release stays down for good.
+            // to release and is dropped, or goes to the next daemon, which
+            // can't know that and sends the program a second one. That is the
+            // safer side: a key the program saw go up early or twice costs at
+            // most a repeat, while one held across a handoff no view can
+            // release stays down for good.
             return Err(TerminalSendError::Closed);
         }
         if let Some((identity, KeyAction::Release)) = command_pair(&command) {

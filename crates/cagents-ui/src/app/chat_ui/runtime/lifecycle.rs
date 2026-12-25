@@ -322,7 +322,7 @@ impl Runtime {
     ) -> Option<IdleResumeAction> {
         let (_, pending) = self
             .idle_resume
-            .take_if(|(waits_for, _)| *waits_for == attempted)?;
+            .take_if(|(waits_for, _)| *waits_for == Some(attempted))?;
         let _ = self.present();
         Some(pending)
     }

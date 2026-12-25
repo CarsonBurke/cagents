@@ -282,7 +282,7 @@ cagents daemon stop --confirm
   [Configuration](configuration.md#default-shell); `--cwd` sets its directory.
   Its latest output is kept, as in a window, and shown again when the terminal
   is started again after a restart of the computer.
-- `terminal write ID 'npm test' --enter` types a line and submits it; without `--enter` or a line break it is only typed. `--enter` alone presses Enter, `--` passes text beginning with `-`, and `-` or `--file FILE` gives longer text.
+- `terminal write ID 'npm test' --enter` types a line and submits it; without `--enter` or a line break it is only typed. `--enter` alone presses Enter, `--` passes text beginning with `-`, and `-` or `--file FILE` gives longer text. The text arrives once even if the background service is replaced meanwhile; where nobody can tell whether it arrived, the command says so and types nothing again.
 - Inside a hosted session, `terminal write` and `close` reach only the
   terminals that session controls; see
   [Hosted agent execution](agent-execution.md#finding-other-sessions).
@@ -299,6 +299,11 @@ cagents daemon stop --confirm
   works too, even through `..`.
 
 ## Compatible upgrades
+
+On Linux, `install.sh` updates an older cagents that is running: it puts the new
+version beside it and runs that version's `cagents update`, which closes the
+windows, replaces the daemon and opens the windows again. What follows is for a
+downgrade, `--restart-daemon` and installing over the same version.
 
 By default, `install.sh` verifies the staged CLI against the running daemon
 before switching the `current` symlink. Compatible upgrades keep the daemon PID,
@@ -634,6 +639,17 @@ place of the greeting on a new one. It says that first and then finishes what it
 has begun, so a change it hasn't answered may still be made. While a supervisor
 is about to start a daemon that ended unasked, `cagents daemon status` says so
 instead of waiting for an answer, and has `restarting` in its JSON.
+
+A window says nothing of it for 10 seconds. Its chats and terminals show what
+they last knew while it attaches them again, and a message written in the
+meantime goes once its chat is back. Keys typed into a terminal arrive once and
+in order when it is back. Only an older daemon, which keeps no record of them,
+can leave open whether those typed just before arrived: they are then reported
+lost, with what followed them until the next pause. A daemon that stays away
+longer is named in the window. One that the window knew to be stopping is named
+at once, and one that nobody is bringing back, as after `cagents daemon stop`,
+after 2 seconds. A daemon that goes away again within a minute has only what is
+left of the 10 seconds. One on another device is named at once.
 
 ### When the daemon stops without an upgrade
 

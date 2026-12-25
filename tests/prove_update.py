@@ -6,8 +6,6 @@ import sys
 sys.dont_write_bytecode = True
 
 from collections import Counter
-from importlib.machinery import SourceFileLoader
-import importlib.util
 import json
 from pathlib import Path
 import random
@@ -22,17 +20,11 @@ import unittest
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "scripts"))
 
+import script_loader
 
-def load():
-    loader = SourceFileLoader("prove_update", str(ROOT / "scripts/prove-update"))
-    module = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
-    sys.modules[loader.name] = module
-    loader.exec_module(module)
-    return module
-
-
-proof = load()
+proof = script_loader.load_repo_script(ROOT, "scripts/prove-update")
 
 
 def said(kind, text):
