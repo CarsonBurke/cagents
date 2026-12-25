@@ -1481,6 +1481,7 @@ fn unsaved_or_saving_editors_block_silent_channel_deletion() {
                 deadline,
                 requested_here: true,
                 asked: false,
+                accepted: None,
             },
         );
         drop(app.handle_channel_ui(Action::RetryDelete(doomed, deadline)));

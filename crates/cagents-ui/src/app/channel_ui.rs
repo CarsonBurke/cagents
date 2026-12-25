@@ -1003,6 +1003,8 @@ struct PendingDeletion {
     /// Nothing of the channel's is left to close, and the registry was asked
     /// to delete it. Its answer finishes the deletion or ends it.
     asked: bool,
+    /// The registry that deleted it, and at which sequence.
+    accepted: Option<(uuid::Uuid, u64)>,
 }
 
 #[derive(Debug)]
@@ -3082,6 +3084,7 @@ impl Cagents {
                     deadline,
                     requested_here: requested_here || self.project_cleanup_requested_here(project),
                     asked: false,
+                    accepted: None,
                 },
             );
             // A channel the user deleted stays deleted; reopening one of its
@@ -3422,6 +3425,7 @@ impl Cagents {
                 && self.publish_model_edit(ModelEdit::DeleteChannel { id });
             if asked && let Some(deletion) = self.channel_ui.deleting.get_mut(&id) {
                 deletion.asked = true;
+                deletion.accepted = None;
             } else {
                 self.channel_ui.deleting.remove(&id);
                 retired.push(id);
@@ -3430,12 +3434,86 @@ impl Cagents {
         self.retire_channels(&retired, Removal::Here, None)
     }
 
-    /// The registry deleted channel `id`, which this window may have asked for.
+    /// Registry `registry` deleted channel `id` at `sequence`, as this window
+    /// may have asked.
+    pub(super) fn note_channel_deletion_accepted(
+        &mut self,
+        id: ChannelId,
+        registry: uuid::Uuid,
+        sequence: u64,
+    ) {
+        if let Some(deletion) = self.channel_ui.deleting.get_mut(&id)
+            && deletion.asked
+        {
+            deletion.accepted = Some((registry, sequence));
+        }
+    }
+
+    /// Finishes the deletion of channel `id`, whose receipt is installed,
+    /// unless a pane of its is neither closed nor listed elsewhere. The
+    /// receipt can overtake the edit that moved such a pane away, so the
+    /// deletion then waits until the window has observed everything before it
+    /// (see [`Self::settled_channel_deletions`]).
     pub(super) fn channel_deletion_accepted(&mut self, id: ChannelId) -> Task<Message> {
-        if !self.channel_ui.deletion_asked(id) {
+        if !self.channel_ui.deletion_asked(id) || self.deletion_leaves_pane_unplaced(id) {
             return Task::none();
         }
         self.finish_delete_channel(id)
+    }
+
+    /// Whether channel `id`, which the registry deleted, holds an open pane
+    /// the registry had listed in it and that the model says nothing of now.
+    fn deletion_leaves_pane_unplaced(&self, id: ChannelId) -> bool {
+        use crate::workspace_model::views::Scope;
+        let scope = Scope::Channel(id);
+        self.durable
+            .channels
+            .iter()
+            .filter(|channel| channel.id == id)
+            .flat_map(|channel| &channel.cards)
+            .any(|&card| {
+                self.card_state(card)
+                    .is_some_and(|state| state.existence.is_open())
+                    && !self.shared_views.closed.contains(&card)
+                    && self.view_listed_pane(&scope, card)
+                    && !self.workspace_model.views.iter().any(|view| {
+                        view.scope != scope && view.panes.iter().any(|pane| pane.id == card)
+                    })
+            })
+    }
+
+    /// The accepted deletions with nothing more to wait for: the window has
+    /// observed everything through the deletion, or has left the registry
+    /// that made it.
+    pub(super) fn settled_channel_deletions(&self) -> Vec<ChannelId> {
+        self.channel_ui
+            .deleting
+            .iter()
+            .filter(|(_, deletion)| {
+                deletion.accepted.is_some_and(|(registry, sequence)| {
+                    registry != self.workspace_model.identity
+                        || self.browser_agents.knows_through(sequence)
+                })
+            })
+            .map(|(id, _)| *id)
+            .collect()
+    }
+
+    /// Finishes one of [`Self::settled_channel_deletions`]. A registry that
+    /// replaced the one that deleted the channel can list it again, from
+    /// another window, and is then asked in turn.
+    pub(super) fn finish_settled_deletion(&mut self, id: ChannelId) -> Task<Message> {
+        let replaced = self
+            .channel_ui
+            .deleting
+            .get(&id)
+            .and_then(|deletion| deletion.accepted)
+            .is_some_and(|(registry, _)| registry != self.workspace_model.identity);
+        if replaced && self.workspace_model.channel(id).is_some() {
+            self.delete_closed_channels(vec![id])
+        } else {
+            self.finish_delete_channel(id)
+        }
     }
 
     /// The registry refused to delete channel `id`, with `error` saying why.
@@ -3501,7 +3579,10 @@ impl Cagents {
     /// moved to another channel before that is not the deleted channel's.
     pub(super) fn finish_delete_channel(&mut self, id: ChannelId) -> Task<Message> {
         let outliving = self.panes_outliving_channel(id, &self.workspace_model, Removal::Here);
-        self.retire_peer_channel(id, outliving, Removal::Here)
+        let retired = self.retire_peer_channel(id, outliving, Removal::Here);
+        // Also when the channel had already gone.
+        self.channel_ui.deleting.remove(&id);
+        retired
     }
 
     /// Retires a channel the registry removed, leaving `outliving` open.

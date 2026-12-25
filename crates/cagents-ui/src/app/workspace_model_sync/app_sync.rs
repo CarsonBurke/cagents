@@ -562,6 +562,13 @@ impl Cagents {
         update: ModelUpdate,
     ) -> (Task<Message>, Projection) {
         let (task, projection) = self.apply_workspace_model_update_rows(update);
+        let (deleted, deleted_projection) = self.settle_channel_deletions();
+        let task = if deleted.units() == 0 {
+            task
+        } else {
+            Task::batch([task, deleted])
+        };
+        let projection = projection.widen(deleted_projection);
         // Agent panes the update listed, or panes waiting for it to say
         // whose they are.
         let (settled, settled_projection) = self.settle_browser_agents();
@@ -583,6 +590,22 @@ impl Cagents {
             }
         };
         (task, projection.widen(settled_projection))
+    }
+
+    /// Finishes this window's channel deletions that waited for the update
+    /// just applied.
+    fn settle_channel_deletions(&mut self) -> (Task<Message>, Projection) {
+        let settled = self.settled_channel_deletions();
+        if settled.is_empty() {
+            return (Task::none(), Projection::Unchanged);
+        }
+        let mut tasks = Vec::new();
+        self.settle_observed_run(&mut tasks);
+        for id in settled {
+            tasks.push(self.finish_settled_deletion(id));
+        }
+        self.adopt_strip_cards();
+        (Task::batch(tasks), Projection::Full)
     }
 
     pub(super) fn apply_workspace_model_update_rows(
@@ -733,6 +756,15 @@ impl Cagents {
         } = &update
         {
             self.note_channel_retitle_answered(*id);
+        }
+        // Nor does another answer follow for a channel this window deletes.
+        if let ModelUpdate::Committed {
+            receipt,
+            edit: ModelEdit::DeleteChannel { id },
+            ..
+        } = &update
+        {
+            self.note_channel_deletion_accepted(*id, receipt.identity, receipt.sequence);
         }
         let foreign = match &update {
             ModelUpdate::Committed { receipt, .. } => {
@@ -1174,12 +1206,7 @@ impl Cagents {
                 views,
             } => {
                 if receipt.identity != self.workspace_model.identity {
-                    // The registry that answered is gone, and with it the only
-                    // answer a deletion waiting on it gets.
-                    return match edit {
-                        ModelEdit::DeleteChannel { id } => self.channel_deletion_accepted(id),
-                        _ => Task::none(),
-                    };
+                    return Task::none();
                 }
                 let operation = match &edit {
                     ModelEdit::ChangeView { operation, .. } => Some(*operation),

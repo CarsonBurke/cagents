@@ -3234,11 +3234,16 @@ impl Cagents {
             mut settled,
         } = projected;
         // Ownership is global even when only one destination is published: a
-        // transfer's source can be outside the projected scopes.
+        // transfer's source can be outside the projected scopes. A channel
+        // being deleted publishes nothing, and its baseline may still list a
+        // pane someone has since moved out of it.
         let previous_owners = self
             .shared_views
             .baseline
             .iter()
+            .filter(
+                |(scope, _)| !matches!(scope, Scope::Channel(id) if self.channel_ui.is_deleting(*id)),
+            )
             .flat_map(|(scope, panes)| panes.iter().map(|pane| (pane.id, scope.clone())))
             .collect::<HashMap<_, _>>();
         // A settled scope's panes are its baseline. It publishes nothing

@@ -1004,3 +1004,146 @@ fn a_reconnect_after_a_channel_lost_its_panes_and_went_publishes_no_move() {
     assert_eq!(published, []);
     assert!(app.shared_views.pending.is_empty());
 }
+
+/// Whether this window's deletion of `channel` is done.
+fn deleted_here(app: &Cagents, channel: ChannelId) -> bool {
+    !app.channel_ui.is_deleting(channel)
+        && app.channel_ui.was_deleted(channel)
+        && app.durable.channels.iter().all(|row| row.id != channel)
+}
+
+/// This window deletes a channel just after someone moved a pane out of it,
+/// and the registry's receipt arrives ahead of the edit that moved the pane.
+/// The pane is in neither channel then, and must not close for it.
+#[test]
+fn a_deletion_answered_ahead_of_a_move_keeps_the_moved_pane() {
+    for run in [false, true] {
+        let (mut app, source, destination, [moved, stays]) = two_panes(1);
+        let (tx, rx) = test_model_channel();
+        app.workspace_model_tx = tx;
+        let mut registry = app.workspace_model.clone();
+        registry.sequence += 1;
+        let (transfer, views) = transfer_over(
+            registry.identity,
+            registry.sequence,
+            registry.views.clone(),
+            moved.id,
+            source,
+            destination,
+            uuid::Uuid::new_v4(),
+        );
+        registry.views = views;
+        drop(app.delete_channel(source));
+        let answer = test_server::channel_deleted(&registry, source);
+        let ModelUpdate::Committed {
+            receipt,
+            edit,
+            views,
+        } = answer.clone()
+        else {
+            unreachable!()
+        };
+        let echo = ModelUpdate::Changed {
+            sequence: receipt.sequence,
+            edit,
+            changes: EdgeChanges {
+                identity: Some(receipt.identity),
+                views,
+                effects: receipt.effects,
+            },
+        };
+
+        deliver(&mut app, vec![answer], false);
+        assert!(is_open(&app, moved.id), "in a run: {run}");
+        assert!(app.channel_ui.is_deleting(source));
+
+        deliver(&mut app, vec![transfer, echo], run);
+        assert!(deleted_here(&app, source), "in a run: {run}");
+        assert!(is_open(&app, moved.id), "in a run: {run}");
+        assert!(holds(&app, destination, moved.id));
+        assert!(!app.channel_ui.deleted_cards.contains(&moved.id));
+        assert!(!is_open(&app, stays.id));
+        let published = std::iter::from_fn(|| rx.try_recv().ok())
+            .filter(|edit| matches!(edit, ModelEdit::ChangeView { .. }))
+            .collect::<Vec<_>>();
+        assert_eq!(published, [], "in a run: {run}");
+    }
+}
+
+/// The registry that deleted the channel is replaced before the window
+/// handles its receipt, the only answer it will get. The deletion is done,
+/// unless the new registry lists the channel, which is then asked as well.
+#[test]
+fn a_deletion_a_replaced_registry_answered_is_settled() {
+    for listed in [false, true] {
+        let (mut app, source, _, [first, second]) = two_panes(0);
+        let (tx, rx) = test_model_channel();
+        app.workspace_model_tx = tx;
+        let asked = || {
+            std::iter::from_fn(|| rx.try_recv().ok())
+                .filter(|edit| matches!(edit, ModelEdit::DeleteChannel { id } if *id == source))
+                .count()
+        };
+        drop(app.delete_channel(source));
+        assert_eq!(asked(), 1);
+        let answer = test_server::channel_deleted(&app.workspace_model, source);
+        let mut replacement = app.workspace_model.clone();
+        replacement.identity = uuid::Uuid::new_v4();
+        if !listed {
+            replacement.channels.retain(|row| row.id != source);
+            replacement
+                .views
+                .retain(|view| view.scope != Scope::Channel(source));
+        }
+        deliver(&mut app, vec![test_server::connected(replacement)], false);
+        assert!(app.channel_ui.is_deleting(source), "listed: {listed}");
+        assert_eq!(asked(), 0);
+
+        deliver(&mut app, vec![answer], false);
+        if listed {
+            assert!(app.channel_ui.is_deleting(source));
+            assert!(is_open(&app, first.id) && is_open(&app, second.id));
+            assert_eq!(asked(), 1, "the new registry is asked");
+            let answer = test_server::channel_deleted(&app.workspace_model, source);
+            deliver(&mut app, vec![answer], false);
+        }
+        assert!(deleted_here(&app, source), "listed: {listed}");
+        assert!(!is_open(&app, first.id) && !is_open(&app, second.id));
+        assert_eq!(asked(), 0, "listed: {listed}");
+    }
+}
+
+/// The connection drops while the registry is still to answer a deletion,
+/// which it either made or never received. The publisher sends the deletion
+/// again on the next connection, and that answer finishes it.
+#[test]
+fn a_deletion_waiting_through_a_lost_connection_is_settled() {
+    for received in [false, true] {
+        let (mut app, source, _, [first, second]) = two_panes(0);
+        let (tx, _rx) = test_model_channel();
+        app.workspace_model_tx = tx;
+        Arc::make_mut(&mut app.durable).workspace_model_identity =
+            Some(app.workspace_model.identity);
+        drop(app.delete_channel(source));
+        let mut registry = app.workspace_model.clone();
+        registry.sequence += 1;
+        if received {
+            registry.channels.retain(|row| row.id != source);
+            registry
+                .views
+                .retain(|view| view.scope != Scope::Channel(source));
+        }
+        let mut answer = test_server::channel_deleted(&registry, source);
+        if received && let ModelUpdate::Committed { receipt, views, .. } = &mut answer {
+            // Deleting it again changes nothing.
+            receipt.sequence = registry.sequence;
+            views.sequence = registry.sequence;
+        }
+        deliver(&mut app, vec![test_server::connected(registry)], false);
+        assert!(app.channel_ui.is_deleting(source), "received: {received}");
+
+        deliver(&mut app, vec![answer], false);
+        assert!(deleted_here(&app, source), "received: {received}");
+        assert!(!is_open(&app, first.id) && !is_open(&app, second.id));
+    }
+}
