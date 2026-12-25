@@ -829,6 +829,12 @@ impl Cagents {
             Message::Repository(RepositoryAction::OpenInDeviceFiles { path, .. }) => {
                 self.update_device(device_ui::Action::OpenAt(path))
             }
+            Message::Repository(RepositoryAction::OpenDeviceFileHere { card, path }) => {
+                if self.refuse_card_elsewhere(card) {
+                    return Task::none();
+                }
+                self.open_device_file_in_system(path)
+            }
             Message::Repository(RepositoryAction::MarkdownLink { card, uri }) => {
                 self.open_document_link(Some(card), &uri)
             }

@@ -619,6 +619,41 @@ async fn an_older_device_can_read_without_accepting_an_unfenced_save() {
     );
 }
 
+/// A pane that can't show the device's file offers this computer's app for
+/// it, and one that shows its file doesn't.
+#[test]
+fn a_file_the_pane_cannot_show_offers_this_computers_app() {
+    let executor = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let device = FixtureDevice::with(&[("notes.md", "text\n")]);
+    device
+        .state()
+        .files
+        .insert("data.bin".into(), vec![0, 159, 146, 150]);
+    for (path, offered) in [("data.bin", true), ("notes.md", false)] {
+        let (mut runtime, card) = device_pane(&device);
+        executor.block_on(open(&mut runtime, card, path));
+        assert_eq!(
+            matches!(runtime.document, DocumentState::ReadOnly { .. }),
+            offered,
+            "{path}"
+        );
+        let controls = crate::ui_controls::accessibility_probe::control_bounds(
+            super::super::view(card, &runtime),
+            900.0,
+        );
+        assert_eq!(
+            controls
+                .iter()
+                .any(|(name, _)| name == "Open in this computer's app"),
+            offered,
+            "{path}: {controls:?}"
+        );
+    }
+}
+
 /// A folder tab on the device lists the device's folder.
 #[test]
 fn a_device_folder_tab_lists_the_devices_folder() {

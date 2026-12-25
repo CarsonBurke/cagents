@@ -1539,7 +1539,7 @@ pub(super) fn editor_surface<'a>(
             ),
         )
         .into(),
-        DocumentState::ReadOnly { path, reason } => read_only_state(path, reason),
+        DocumentState::ReadOnly { path, reason } => read_only_state(card, runtime, path, reason),
         DocumentState::Editable(document) => editable_document_view(card, runtime, document, tab),
         DocumentState::Image {
             image,
@@ -5559,24 +5559,46 @@ pub(super) fn read_only_detail(path: &Path, reason: &ReadOnlyReason) -> String {
     }
 }
 
-fn read_only_state(path: &Path, reason: &ReadOnlyReason) -> Element<'static, RepositoryAction> {
-    let detail = read_only_detail(path, reason);
-    information_state(
-        match reason {
-            ReadOnlyReason::Image(_)
-            | ReadOnlyReason::Oversize {
-                kind: OversizeKind::Image,
-                ..
-            } => "Image preview unavailable",
-            ReadOnlyReason::Document(_)
-            | ReadOnlyReason::Oversize {
-                kind: OversizeKind::Document,
-                ..
-            } => "Document preview unavailable",
-            _ => "Read-only file",
-        },
-        &detail,
-    )
+fn read_only_state<'a>(
+    card: CardId,
+    runtime: &RepositoryRuntime,
+    path: &Path,
+    reason: &ReadOnlyReason,
+) -> Element<'a, RepositoryAction> {
+    let title = match reason {
+        ReadOnlyReason::Image(_)
+        | ReadOnlyReason::Oversize {
+            kind: OversizeKind::Image,
+            ..
+        } => "Image preview unavailable",
+        ReadOnlyReason::Document(_)
+        | ReadOnlyReason::Oversize {
+            kind: OversizeKind::Document,
+            ..
+        } => "Document preview unavailable",
+        _ => "Read-only file",
+    };
+    let mut state = crate::ui_controls::placeholder(title)
+        .icon(Icon::Info)
+        .detail(read_only_detail(path, reason));
+    // This computer has apps for what a pane can't show, once the device's
+    // file is copied here. A link the pane wouldn't follow isn't copied.
+    if runtime.files_on_device()
+        && !matches!(
+            reason,
+            ReadOnlyReason::Symlink { .. } | ReadOnlyReason::NotRegularFile
+        )
+    {
+        state = state.action(
+            crate::ui_controls::button::secondary("Open in this computer's app").on_press(
+                RepositoryAction::OpenDeviceFileHere {
+                    card,
+                    path: runtime.descriptor.worktree.join(path),
+                },
+            ),
+        );
+    }
+    state.into()
 }
 
 /// The card while its file list is still on its way: one spinner, and no
