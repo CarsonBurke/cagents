@@ -718,6 +718,9 @@ pub struct Step {
     /// A provider reply for one exact interactive submission, separate from
     /// the output and lifecycle of whichever turn is currently running.
     pub prompt_acknowledgement: Option<PromptAcknowledgement>,
+    /// The prompt only went to the provider's queue, so no turn begins until
+    /// the provider says one did.
+    pub prompt_queued: bool,
     /// The reader's messages in these events that the reader queued for
     /// after the turn under way, by item ID, where the provider takes them
     /// into the same run. Each begins an exchange of its own rather than

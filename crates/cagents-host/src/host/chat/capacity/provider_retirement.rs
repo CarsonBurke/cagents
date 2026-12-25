@@ -1083,7 +1083,7 @@ exec /usr/bin/python3 -I "{}" "$@" 2>>"$CAGENTS_TOOL_ROWS_FIXTURE_ROOT/codex.std
         drop(host_lease);
     }
 
-    /// The next server knows nothing of a mode chosen in the chat, and the
+    /// The next server has forgotten the mode chosen in the chat, and the
     /// account's config allows more in it than the chat had.
     #[cfg(target_os = "linux")]
     #[test]
@@ -1099,7 +1099,7 @@ exec /usr/bin/python3 -I "{}" "$@" 2>>"$CAGENTS_TOOL_ROWS_FIXTURE_ROOT/codex.std
         let root = path.parent().unwrap();
         std::fs::write(
             root.join("home/.codex/fixture-permissions.json"),
-            r#"{"approvalPolicy":"on-request","sandbox":{"type":"readOnly"},
+            r#"{"approvalPolicy":"on-request","sandbox":{"type":"readOnly"},"forgetsPermissions":true,
                 "sandbox_workspace_write":{"network_access":true,"writable_roots":["/srv/shared"]}}"#,
         )
         .unwrap();
