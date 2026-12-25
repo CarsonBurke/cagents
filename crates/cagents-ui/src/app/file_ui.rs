@@ -279,8 +279,10 @@ impl Cagents {
                 ));
                 return Task::none();
             }
-            return self
-                .copy_device_item_to_system(DeviceFileSource::ShownPage(shown.path.clone()), None);
+            return self.copy_device_item_to_system(
+                DeviceFileSource::ShownPage(shown.path.clone()),
+                false,
+            );
         }
         let Some(directory) = crate::artifact::store_directory() else {
             self.status = Some(TransientNotice::error(
@@ -549,8 +551,8 @@ impl Cagents {
                 let Some(writable) = save_back else {
                     return self.hand_to_system(&copy, in_dialog);
                 };
-                // Why its copy is read-only, for someone who may expect to
-                // edit it. The dialog, which stays open, says either way.
+                // Whether edits made there come back, for someone who may
+                // expect to edit it.
                 let said = match &writable {
                     Ok(_) => format!(
                         "Opened {} in this computer's app. Saves there go back to {}.",
@@ -564,8 +566,12 @@ impl Cagents {
                 };
                 if in_dialog && self.device_ui.open {
                     self.device_ui.notice = Some(said);
-                } else if writable.is_err() {
-                    self.status = Some(TransientNotice::warning(Raised::Asked, said));
+                } else {
+                    self.status = Some(if writable.is_ok() {
+                        TransientNotice::success(Raised::Asked, said)
+                    } else {
+                        TransientNotice::warning(Raised::Asked, said)
+                    });
                 }
                 if let Ok(writable) = writable {
                     self.watch_device_copy(copy.clone(), writable, in_dialog);
@@ -636,18 +642,20 @@ impl Cagents {
         if source.is_some_and(|card| self.refuse_card_elsewhere(card)) {
             return Task::none();
         }
-        // With nothing to place it beside, it opens in the active channel.
-        if source.is_none()
-            && let Some(channel) = self.durable.active_channel
-            && self.refuse_channel_elsewhere(channel)
-        {
+        // With nothing to place it beside, as in a channel with no panes, it
+        // opens in the active channel.
+        let active = self.durable.active_channel.filter(|_| source.is_none());
+        if active.is_some_and(|channel| self.refuse_channel_elsewhere(channel)) {
             return Task::none();
         }
         let channel = self
             .durable
             .channels
             .iter()
-            .find(|channel| source.is_some_and(|source| channel.cards.contains(&source)))
+            .find(|channel| match source {
+                Some(source) => channel.cards.contains(&source),
+                None => active == Some(channel.id),
+            })
             .map(|channel| (channel.id, channel.project_id));
         let scope = if channel.is_some() {
             None
@@ -732,11 +740,14 @@ impl Cagents {
             .or_else(|| beside.map(|card| (card, false)));
         if let Some((card, true)) = candidate {
             self.shared_views.pending_reveals.remove(&card);
-            let jump = match (self.cards.get_mut(&card), fragment) {
-                (Some(CardRuntime::Repository(runtime)), Some(fragment)) => {
+            let jump = if let Some(CardRuntime::Repository(runtime)) = self.cards.get_mut(&card) {
+                let load = repository_task(runtime.retry_failed_open(card));
+                let jump = fragment.map_or_else(Task::none, |fragment| {
                     repository_task(runtime.preview_fragment(card, &fragment))
-                }
-                _ => Task::none(),
+                });
+                Task::batch([load, jump])
+            } else {
+                Task::none()
             };
             let update = self
                 .workspace
@@ -878,6 +889,15 @@ mod tests {
     use super::*;
     use crate::app::tests::repository_runtime as runtime;
     use cosmic::iced::futures::StreamExt;
+
+    #[test]
+    fn a_device_too_old_to_take_edits_back_says_so() {
+        assert_eq!(
+            read_only_reason(&ReadOnly::Outdated, "mini"),
+            "mini runs an older cagents that can't take edits back; update it from the device \
+             banner"
+        );
+    }
 
     fn app() -> Cagents {
         let mut app = super::super::tests::context_inspector_test_app(true);

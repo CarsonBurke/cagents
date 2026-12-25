@@ -1609,6 +1609,7 @@ fn opening_a_project_replaces_the_previous_directory_listing_even_on_failure() {
             symlink: false,
         }];
         app.device_ui.output = "old Git output".into();
+        app.device_ui.pathspec = "src/lib.rs".into();
         drop(app.update_device(Action::Path("/remote/other".into())));
         drop(app.update_device(Action::OpenProject));
         drop(app.update_device(Action::Path("/remote/draft".into())));
@@ -1632,6 +1633,10 @@ fn opening_a_project_replaces_the_previous_directory_listing_even_on_failure() {
         assert_eq!(app.device_ui.path, "/remote/draft");
         assert!(app.device_ui.entries.is_empty());
         assert!(app.device_ui.output.is_empty());
+        assert!(
+            app.device_ui.pathspec.is_empty(),
+            "a path of the last folder"
+        );
         assert!(
             matches!(&app.device_ui.pending, Some(Operation::List { path })
             if path == Path::new("/remote/other"))
@@ -3673,12 +3678,6 @@ fn closing_the_window_waits_for_the_device_to_finish() {
 #[test]
 fn a_copy_opened_from_files_reports_to_the_dialog() {
     // What the window's notices hold, which `update` reports `status` to.
-    let in_window = |app: &Cagents, message: &str| {
-        app.status
-            .iter()
-            .chain(app.notices.recent().map(|entry| &entry.notice))
-            .any(|notice| notice.message == message)
-    };
     let only = |app: &Cagents| {
         let mut ids = app.external_opens.device_file_opens.keys().copied();
         let id = ids.next().unwrap();
@@ -3776,6 +3775,14 @@ fn listed_files() -> Cagents {
     app
 }
 
+/// Whether the window's notices, or the one it is about to post, say `message`.
+fn in_window(app: &Cagents, message: &str) -> bool {
+    app.status
+        .iter()
+        .chain(app.notices.recent().map(|entry| &entry.notice))
+        .any(|notice| notice.message == message)
+}
+
 /// What the dialog is copying here, by device path.
 fn dialog_opens(app: &Cagents) -> Vec<PathBuf> {
     app.external_opens
@@ -3842,10 +3849,10 @@ fn choosing_a_listed_file_opens_it_in_a_pane() {
 }
 
 /// A pane that can't show the device's file copies it here for this
-/// computer's app, reporting to the window rather than to the dialog.
+/// computer's app, and the window says that saves there go back.
 #[test]
 fn a_pane_opens_its_devices_file_in_this_computers_app() {
-    let mut app = super::super::tests::context_inspector_test_app(false);
+    let mut app = super::super::tests::context_inspector_test_app(true);
     let card = app.workspace.focused().unwrap();
     drop(
         app.update(Message::Repository(RepositoryAction::OpenDeviceFileHere {
@@ -3860,6 +3867,76 @@ fn a_pane_opens_its_devices_file_in_this_computers_app() {
         .map(|open| (open.source.path().to_owned(), open.in_dialog))
         .collect();
     assert_eq!(opens, [(PathBuf::from("/remote/project/data.bin"), false)]);
+
+    let id = *app.external_opens.device_file_opens.keys().next().unwrap();
+    let test = super::device_copy::tests::writable("/remote/project", "data.bin", "data");
+    drop(app.update(Message::DeviceFileFetched(
+        id,
+        Ok(Box::new(super::file_ui::Fetched {
+            copy: test.copy.clone(),
+            save_back: Some(Ok(test.writable.clone())),
+        })),
+    )));
+    assert!(in_window(
+        &app,
+        "Opened data.bin in this computer's app. Saves there go back to the device."
+    ));
+}
+
+/// Coming back to the folder a file was opened from puts the keyboard on
+/// that file's row.
+#[test]
+fn device_files_comes_back_to_the_file_last_opened() {
+    let mut app = listed_files();
+    let entries = app.device_ui.entries.clone();
+    drop(app.update_device(Action::Read("notes.txt".into())));
+    assert!(!app.device_ui.open);
+    drop(app.update_device(Action::Open));
+    drop(app.update_device(Action::Loaded {
+        generation: app.device_ui.generation,
+        result: Ok(Reply::Directory {
+            path: "/remote/project".into(),
+            entries: entries.clone(),
+        }),
+    }));
+    let focused = app.device_ui.file_list.focused.get();
+    assert_eq!(
+        focused.map(|index| entries[index].name.as_str()),
+        Some("notes.txt")
+    );
+}
+
+/// Another folder starts at the top of its list and with no path to stage,
+/// which would name a file of the folder before it. The same folder read
+/// again keeps both.
+#[test]
+fn listing_another_folder_starts_afresh() {
+    let mut app = browsed_folder();
+    let entries = file_list_entries();
+    app.device_ui
+        .replace_file_entries("/remote/project".into(), entries.clone());
+    let offset = FILE_ROWS.top(300);
+    drop(app.update_device(Action::FilesScrolled {
+        offset,
+        height: 680.0,
+    }));
+    drop(app.update_device(Action::Pathspec("src/lib.rs".into())));
+    for (folder, pathspec, scrolled) in [
+        ("/remote/project", "src/lib.rs", offset),
+        ("/remote/other", "", 0.0),
+    ] {
+        drop(app.update_device(Action::Visit(folder.into())));
+        drop(app.update_device(Action::Loaded {
+            generation: app.device_ui.generation,
+            result: Ok(Reply::Directory {
+                path: folder.into(),
+                entries: entries.clone(),
+            }),
+        }));
+        assert_eq!(app.device_ui.directory, Path::new(folder));
+        assert_eq!(app.device_ui.pathspec, pathspec, "{folder}");
+        assert_eq!(app.device_ui.file_list.scroll.current(), scrolled);
+    }
 }
 
 /// A file of a worktree being deleted opens nothing, and the dialog stays.

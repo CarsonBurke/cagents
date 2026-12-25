@@ -1159,6 +1159,19 @@ impl RepositoryRuntime {
         self.load_files(card)
     }
 
+    /// Reads the file again when the pane says it couldn't open it, as when
+    /// the person chooses that file once more. Does nothing for any other
+    /// pane.
+    pub fn retry_failed_open(&mut self, card: CardId) -> Task<RepositoryAction> {
+        if !matches!(self.document, DocumentState::Failed { .. }) {
+            return Task::none();
+        }
+        if self.descriptor.selected_file.is_some() {
+            return self.initial_load(card);
+        }
+        self.update(RepositoryAction::Reload { card })
+    }
+
     /// Reuses a clean file pane without resetting async generations: an older
     /// read must not win after links switch A → B → A before loading finishes.
     pub fn retarget_file(&mut self, card: CardId, view: RepositoryView) -> Task<RepositoryAction> {

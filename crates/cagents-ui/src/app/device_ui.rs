@@ -107,8 +107,9 @@ pub(super) struct State {
     /// A device file copy's two versions in conflict, shown in place of the
     /// dialog's tools.
     pub(super) comparison: Option<super::device_copy::Comparison>,
-    /// A folder being opened to show where a file in it is, and that file,
-    /// whose row takes the keyboard once the folder is listed.
+    /// A folder being opened to show where a file in it is, or the one a
+    /// file was last opened from, and that file, whose row takes the
+    /// keyboard once the folder is listed.
     shown_file: Option<(PathBuf, String)>,
     pub(super) notice: Option<String>,
     pub devices: Vec<String>,
@@ -1744,7 +1745,7 @@ impl Cagents {
     /// [`Self::browse_device_folder`], with the keyboard on file `name` in it.
     pub(super) fn browse_device_file(&mut self, folder: PathBuf, name: String) -> Task<Message> {
         let task = self.browse_device_folder(folder.clone());
-        // Files stays as it is while it holds unsaved edits or is busy.
+        // Files stays as it is while it is busy.
         let pending = matches!(&self.device_ui.pending,
             Some(Operation::List { path }) if *path == folder);
         let queued = self
@@ -2267,6 +2268,7 @@ impl Cagents {
                 self.device_ui.panel = Panel::Files;
                 self.device_ui.entries.clear();
                 self.device_ui.file_list = FileList::default();
+                self.device_ui.shown_file = None;
                 // Start at home with no previously loaded folder.
                 self.device_ui.directory.clear();
                 self.device_ui.path.clear();
@@ -2430,7 +2432,7 @@ impl Cagents {
                 if crate::chat::is_image_path(&path) {
                     return self.open_device_image(path, name);
                 }
-                return self.open_listed_file(path);
+                return self.open_listed_file(path, &name);
             }
             Action::CreateWorktreeFromBranch => {
                 let Some(source) = &self.device_ui.worktree_source else {
@@ -2990,11 +2992,16 @@ impl Cagents {
 
     /// Closes the dialog and opens the listed file at `path` in a pane, as
     /// any other file opens. What it holds unsaved is the pane's to keep, so
-    /// a file already open keeps its text and comes back into view.
-    fn open_listed_file(&mut self, path: PathBuf) -> Task<Message> {
+    /// a file already open keeps its text and comes back into view. Opening
+    /// the folder again puts the keyboard back on the file's row.
+    fn open_listed_file(&mut self, path: PathBuf, name: &Path) -> Task<Message> {
         // The message box lies over the workspace too, and would hide it.
         let quick_chat = self.close_quick_chat();
         let closed = self.update_device(Action::Close);
+        self.device_ui.shown_file = Some((
+            self.device_ui.directory.clone(),
+            name.to_string_lossy().into_owned(),
+        ));
         // The pane takes the keyboard after the dialog gives it back.
         let opened = self.open_file_in_pane(None, path, None);
         Task::batch([quick_chat, closed.chain(opened)])

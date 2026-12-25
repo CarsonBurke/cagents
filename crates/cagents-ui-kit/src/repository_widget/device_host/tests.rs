@@ -619,6 +619,25 @@ async fn an_older_device_can_read_without_accepting_an_unfenced_save() {
     );
 }
 
+/// Choosing a file again reads it again in a pane that couldn't open it,
+/// whether the pane is that file's own or a folder's.
+#[tokio::test]
+async fn a_file_that_could_not_open_is_read_when_chosen_again() {
+    for own in [true, false] {
+        let device = FixtureDevice::with(&[("notes.md", "text\n")]);
+        let (mut runtime, card) = device_pane(&device);
+        runtime.descriptor.selected_file = own.then(|| "notes.md".into());
+        device.state().unreachable = true;
+        open(&mut runtime, card, "notes.md").await;
+        assert!(matches!(runtime.document, DocumentState::Failed { .. }));
+
+        device.state().unreachable = false;
+        let task = runtime.retry_failed_open(card);
+        drop(super::super::test_support::finish(&mut runtime, task).await);
+        assert_eq!(text(&runtime), "text\n");
+    }
+}
+
 /// A pane that can't show the device's file offers this computer's app for
 /// it, and one that shows its file doesn't.
 #[test]
