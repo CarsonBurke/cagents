@@ -15,7 +15,11 @@ VERIFY_ONLY=false
 PUSH_TAG=false
 DRAFT=false
 DIST_SET=
+# Promotion and the offer to everybody both work on the release on GitHub, and
+# take the digest of the metadata that was rehearsed.
 PROMOTE=
+OFFER=false
+CANARIES=
 EXPECTED_METADATA=
 SMOKE_ROOTFS=
 BRIDGE_DIR=
@@ -33,15 +37,19 @@ usage() {
     printf '%s\n' \
         'Usage: scripts/publish-release [--version VERSION] [--dist DIR] [--smoke-rootfs DIR] [--bridge DIR] [--summaries FILE] [--verify-only | --push-tag | --draft]' \
         '       scripts/publish-release --version VERSION --promote SHA256 [--bridge DIR] [--summaries FILE]' \
+        '       scripts/publish-release --version VERSION --offer SHA256 --canaries FILE [--bridge DIR] [--summaries FILE]' \
         'Validate an existing local bundle and publish it through authenticated gh.' \
+        'Publishing makes a prerelease, which only those who name the version get. --offer then offers it to everybody.' \
         '--draft uploads and verifies it as a draft release, and publishes nothing.' \
         '--expect-metadata SHA256 checks that the draft input is the metadata signed by the Release workflow.' \
         "--promote SHA256 publishes VERSION's existing draft, uploading nothing: it downloads the draft, verifies it" \
         "again as a bundle, and requires its own trust generation's metadata to have the SHA-256 digest SHA256," \
         'which a passing rehearsal of the draft records.' \
+        "--offer SHA256 downloads and verifies VERSION's prerelease the same way, then makes it the latest release." \
+        'It requires the results of the canaries in --canaries FILE; see docs/releasing.md#publishing.' \
         'Defaults: version from Cargo manifests; dist from CAGENTS_DIST_DIR or checkout/dist.' \
         '--verify-only validates local files and the local tag without network access.' \
-        'Every mode but --promote, whose draft was smoke-tested before it was left, installs/runs/removes artifacts in private offline rootfs copies first.' \
+        'Every mode but --promote and --offer, whose release was smoke-tested before its draft was left, installs/runs/removes artifacts in private offline rootfs copies first.' \
         '--smoke-rootfs overrides the runtime image prepared by the local release builder.' \
         "Older trust generations' metadata names carry the metadata of the release that began the next generation:" \
         '--verify-only reads those files, as published, from --bridge DIR; publication downloads them and compares any --bridge.' \
@@ -50,18 +58,22 @@ usage() {
         "--summaries FILE reads the website's curated release summaries (default: the checkout's website/releases.json);" \
         "the release body leads with VERSION's summary there, and promotion sets the body again from it." \
         'Only drafts owned by this local publisher for this exact bundle may be resumed.' \
-        'This command never builds, runs Actions, creates tags, or changes published releases.'
+        'This command never builds, runs Actions or creates tags, and changes nothing of a published release but what --offer does.'
 }
 
 while (($#)); do
     case $1 in
-        --version|--dist|--smoke-rootfs|--bridge|--promote|--expect-metadata|--summaries)
+        --version|--dist|--smoke-rootfs|--bridge|--promote|--offer|--canaries|--expect-metadata|--summaries)
             (($# >= 2)) || fail "missing value for $1"
             [[ -n $2 ]] || fail "empty value for $1"
             case $1 in
                 --version) VERSION=$2 ;; --dist) DIST_DIR=$2; DIST_SET=true ;; --smoke-rootfs) SMOKE_ROOTFS=$2 ;;
-                --bridge) BRIDGE_DIR=$2 ;; --promote) PROMOTE=$2 ;; --expect-metadata) EXPECTED_METADATA=$2 ;;
-                --summaries) SUMMARIES=$2 ;;
+                --bridge) BRIDGE_DIR=$2 ;; --promote) ! "$OFFER" || fail 'a release is offered to everybody after it was promoted, not with it'
+                    PROMOTE=$2 ;;
+                --expect-metadata) EXPECTED_METADATA=$2 ;;
+                --summaries) SUMMARIES=$2 ;; --canaries) CANARIES=$2 ;;
+                --offer) [[ -z $PROMOTE ]] || fail 'a release is offered to everybody after it was promoted, not with it'
+                    PROMOTE=$2; OFFER=true ;;
             esac
             shift 2
             ;;
@@ -79,9 +91,15 @@ if [[ -n $EXPECTED_METADATA ]]; then
         || fail '--expect-metadata takes a SHA-256 digest and is for --draft'
 fi
 if [[ -n $PROMOTE ]]; then
-    [[ $PROMOTE =~ ^[0-9a-f]{64}$ ]] || fail '--promote takes the SHA-256 of the rehearsed metadata'
+    [[ $PROMOTE =~ ^[0-9a-f]{64}$ ]] || fail '--promote and --offer take the SHA-256 of the rehearsed metadata'
     ! "$VERIFY_ONLY" && ! "$PUSH_TAG" && ! "$DRAFT" && [[ -z $SMOKE_ROOTFS && -z $DIST_SET ]] \
-        || fail '--promote publishes the draft on GitHub; it takes no --dist, --smoke-rootfs, --verify-only, --push-tag or --draft'
+        || fail '--promote and --offer work on the release on GitHub; they take no --dist, --smoke-rootfs, --verify-only, --push-tag or --draft'
+fi
+if "$OFFER"; then
+    [[ -n $CANARIES ]] || fail '--offer needs the results of the canaries: --canaries FILE'
+    [[ -f $CANARIES ]] || fail "the results of the canaries are not at $CANARIES"
+else
+    [[ -z $CANARIES ]] || fail '--canaries is for --offer'
 fi
 
 for command in git jq sed sort sha256sum tar mktemp cp cmp ssh-keygen; do
