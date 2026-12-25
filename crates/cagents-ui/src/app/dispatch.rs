@@ -1468,7 +1468,7 @@ impl Cagents {
                             .as_ref()
                             .is_some_and(settings::FileProblem::refuses_file)
                         {
-                            "Couldn't save your settings, because settings.toml can't be read. They are saved once it's fixed."
+                            "Couldn't save your settings, because settings.toml can't be read. If it's fixed while this window is open, they are saved then."
                         } else {
                             "Couldn't save your settings. Change the setting again to retry."
                         };
