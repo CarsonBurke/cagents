@@ -645,7 +645,7 @@ impl<Message> overlay::Overlay<Message, Theme, Renderer> for PointerAwareMenu<'_
             if *repeat || !self.submenu {
                 // Held down, it closes no more than the menu it was pressed on.
                 *self.escaped = !*repeat;
-                super::note_menu_key(event);
+                super::rest_menu_key(event);
                 shell.capture_event();
                 shell.request_redraw();
                 return;
@@ -748,7 +748,7 @@ impl<Message> overlay::Overlay<Message, Theme, Renderer> for PointerAwareMenu<'_
             shell.capture_event();
         }
         if shell.is_event_captured() {
-            super::note_menu_key(event);
+            super::rest_menu_key(event);
         }
     }
     fn draw(
