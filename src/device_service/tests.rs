@@ -1181,6 +1181,66 @@ fn a_removed_worktree_is_recreated_on_its_own_branch_where_it_was() {
     assert_eq!(git(&["branch", "--show-current"]), "main\n");
 }
 
+/// Git keeps a missing worktree's detached HEAD and index in its record, which
+/// recreating it would replace.
+#[test]
+fn recreating_a_missing_worktree_keeps_the_work_only_its_record_holds() {
+    let Some(_git_fixture) = crate::repository::isolated_git_test(concat!(
+        module_path!(),
+        "::recreating_a_missing_worktree_keeps_the_work_only_its_record_holds"
+    )) else {
+        return;
+    };
+    let directory = crate::repository::retained_managed_fixture_directory();
+    let root = directory.path().canonicalize().unwrap();
+    git_output(&root, &["init", "-q", "-b", "main"]);
+    git_output(&root, &["config", "user.name", "Test"]);
+    git_output(&root, &["config", "user.email", "test@example.invalid"]);
+    git_output(&root, &["commit", "--allow-empty", "-m", "initial"]);
+    for (name, work) in [
+        ("detached", "1 commit on no branch"),
+        ("staged", "staged changes"),
+    ] {
+        let path = root.join(".worktrees").join(name);
+        let folder = path.to_str().unwrap();
+        git_output(&root, &["worktree", "add", "-q", "-b", name, folder]);
+        if name == "detached" {
+            git_output(&path, &["checkout", "-q", "--detach"]);
+            git_output(&path, &["commit", "--allow-empty", "-m", "only here"]);
+        } else {
+            std::fs::write(path.join("staged"), "only here\n").unwrap();
+            git_output(&path, &["add", "staged"]);
+        }
+        std::fs::remove_dir_all(&path).unwrap();
+        let recreate = || {
+            execute(Operation::Git {
+                root: root.clone(),
+                operation: GitOperation::RecreateWorktree {
+                    repository: root.join(".git"),
+                    path: path.clone(),
+                    branch: Some(name.into()),
+                },
+            })
+        };
+        let refused = recreate().unwrap_err();
+        assert!(refused.contains(work), "{refused}");
+        assert!(!path.exists());
+        assert!(
+            root.join(".git/worktrees")
+                .join(name)
+                .join("HEAD")
+                .is_file()
+        );
+
+        // Discarded as the refusal says, it can be made again.
+        git_output(&root, &["worktree", "remove", "--force", folder]);
+        assert_eq!(
+            recreate(),
+            Ok(Reply::WorktreeCreated { path: path.clone() })
+        );
+    }
+}
+
 #[test]
 fn final_device_worktree_removal_preserves_a_new_untracked_file() {
     use crate::process::{CancellationToken, ProcessExecutor, SystemProcessExecutor};

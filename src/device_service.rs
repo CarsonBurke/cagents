@@ -1279,6 +1279,7 @@ fn recreate_worktree_command(
             elsewhere.path.display()
         ));
     }
+    service.refuse_replacing_recorded_work(&root, path, &CancellationToken::new())?;
     // The worktree's own missing record goes first, so the add needs no
     // --force, which would also pass over Git's own checks of the branch,
     // such as another worktree rebasing it. Without --force, Git keeps a

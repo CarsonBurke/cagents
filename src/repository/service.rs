@@ -528,8 +528,28 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         worktree: &WorktreeRecord,
         cancellation: &CancellationToken,
     ) -> Result<(), String> {
+        match self.unkept_commits(repository, worktree, cancellation)? {
+            None => Ok(()),
+            Some((short, count)) => Err(format!(
+                "Detached HEAD {short} has {count} commit{} on no branch, tag or remote, \
+                 which deleting the worktree would lose. Keep {} on a branch first, \
+                 for example with `git branch NAME {short}`.",
+                if count == 1 { "" } else { "s" },
+                if count == 1 { "it" } else { "them" },
+            )),
+        }
+    }
+
+    /// The detached HEAD of `worktree`, shortened, and how many commits only
+    /// it holds, when there are any.
+    pub(super) fn unkept_commits(
+        &self,
+        repository: &Path,
+        worktree: &WorktreeRecord,
+        cancellation: &CancellationToken,
+    ) -> Result<Option<(String, u64)>, String> {
         if !worktree.detached {
-            return Ok(());
+            return Ok(None);
         }
         let Some(head) = worktree.head_oid.as_deref() else {
             return Err(
@@ -572,16 +592,7 @@ impl<E: ProcessExecutor> RepositoryService<E> {
                      tag or remote, so the worktree was kept: {error}"
                 )
             })?;
-        match count {
-            0 => Ok(()),
-            count => Err(format!(
-                "Detached HEAD {short} has {count} commit{} on no branch, tag or remote, \
-                 which deleting the worktree would lose. Keep {} on a branch first, \
-                 for example with `git branch NAME {short}`.",
-                if count == 1 { "" } else { "s" },
-                if count == 1 { "it" } else { "them" },
-            )),
-        }
+        Ok((count > 0).then(|| (short.to_owned(), count)))
     }
 
     /// Hold the checkout's HEAD writer lock through the final removal check.

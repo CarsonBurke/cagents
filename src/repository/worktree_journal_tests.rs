@@ -441,6 +441,72 @@ fn a_worktree_deleted_without_git_can_be_created_again_where_it_was() {
     assert!(destination.join("tracked.txt").is_file());
 }
 
+/// Git keeps a worktree's detached HEAD and its index apart from its folder,
+/// and creating it again would drop both. It is refused until they are kept
+/// as the refusal says.
+#[test]
+fn creating_a_missing_worktree_again_keeps_the_work_only_its_record_holds() {
+    let mut fixture = Fixture::new();
+    fixture.resolve(fixture.input("foo"));
+    let original = fixture.run(&CancellationToken::new());
+    assert_eq!(
+        original.state,
+        WorktreeOperationState::Created,
+        "{original:?}"
+    );
+    let destination = fixture.request.destination.clone();
+    let folder = destination.to_str().unwrap().to_owned();
+    let admin = fixture.removal(&destination).admin_dir;
+    fixture.git(&["-C", &folder, "checkout", "--quiet", "--detach"]);
+    fixture.git(&["-C", &folder, "commit", "--allow-empty", "-m", "only here"]);
+    let commit = fixture.git(&["-C", &folder, "rev-parse", "HEAD"]);
+    fs::write(destination.join("staged.txt"), "staged only\n").unwrap();
+    fixture.git(&["-C", &folder, "add", "staged.txt"]);
+    fs::remove_dir_all(&destination).unwrap();
+
+    let mut again = fixture.input("foo");
+    again.destination.clone_from(&folder);
+    fixture.resolve(again);
+    assert!(fixture.request.replaces_missing);
+    let refused = |fixture: &Fixture| {
+        let report = fixture.run(&CancellationToken::new());
+        assert_eq!(
+            report.state,
+            WorktreeOperationState::NotCreated,
+            "{report:?}"
+        );
+        assert!(!destination.exists());
+        assert!(admin.join("index").is_file());
+        assert!(fixture.holds(original.operation_id));
+        report.detail
+    };
+
+    let detail = refused(&fixture);
+    let short = &commit[..12];
+    assert!(detail.contains("1 commit on no branch"), "{detail}");
+    assert!(
+        detail.contains(&format!("`git branch NAME {short}`")),
+        "{detail}"
+    );
+    fixture.git(&["branch", "kept", short]);
+
+    let detail = refused(&fixture);
+    let git_dir = format!("--git-dir={}", admin.display());
+    assert!(detail.contains("staged changes"), "{detail}");
+    assert!(
+        detail.contains(&format!("`git {git_dir} commit`")),
+        "{detail}"
+    );
+    fixture.git(&[&git_dir, "commit", "--quiet", "-m", "was staged"]);
+    let staged = fixture.git(&[&git_dir, "rev-parse", "HEAD"]);
+    fixture.git(&["branch", "--force", "kept", &staged]);
+
+    let report = fixture.run(&CancellationToken::new());
+    assert_eq!(report.state, WorktreeOperationState::Created, "{report:?}");
+    assert!(destination.join("tracked.txt").is_file());
+    assert_eq!(fixture.git(&["show", "kept:staged.txt"]), "staged only");
+}
+
 #[test]
 fn a_rejected_worktree_recreation_preserves_the_original_journal() {
     let mut fixture = Fixture::new();
