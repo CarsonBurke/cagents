@@ -2899,12 +2899,26 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
             {
                 // The startup/reply guard, core seal and registration/reply
                 // acquisition fence share this one HostMutex transaction.
+                host.lifecycle().set_shutdown_waiting(None);
                 sealed_deliveries = Some(state.close_ordinary_exit_registration());
                 break;
             }
+            if ordinary_cleanup_finished {
+                let waiting = if state.ordinary_exit_cleanup_blocked() {
+                    "in-flight close replies or terminal retirements".into()
+                } else if !chat::retained_actor::startups_settled_for_exit(&state) {
+                    "pending native helpers to settle".into()
+                } else {
+                    format!("processes to exit ({})", drain.pending_description())
+                };
+                host.lifecycle().set_shutdown_waiting(Some(waiting));
+            }
         } else if exit_requested {
             match begin_ordinary_exit(&host, runtime_error.is_none()) {
-                OrdinaryExit::WaitingForControl => {}
+                OrdinaryExit::WaitingForControl => {
+                    host.lifecycle()
+                        .set_shutdown_waiting(Some("in-flight daemon requests".into()));
+                }
                 OrdinaryExit::CommittedUpgrade => {
                     daemon::supervision::SERVICE.leave();
                     break;
@@ -3137,6 +3151,8 @@ impl OwnerCleanupRetries {
 
     fn record_failure(&mut self, host: &SharedHost, error: &io::Error) {
         self.failed_attempts = (self.failed_attempts + 1).min(Self::MAX_FAILURES);
+        host.lifecycle()
+            .set_shutdown_waiting(Some(format!("cleanup retry after failure: {error}")));
         if let Some(delay) = Self::BACKOFF.get(usize::from(self.failed_attempts - 1)) {
             tracing::error!(name: "shutdown_cleanup_retry", %error, failed_attempts = self.failed_attempts, "Ordinary owner cleanup attempt failed; scheduling retry");
             self.retry_at = Some(Instant::now() + *delay);
@@ -3353,6 +3369,10 @@ fn finish_shutdown_owners(
     if close_deliveries {
         close_shutdown_deliveries(host, &deliveries);
     }
+    if !handles.is_empty() {
+        host.lifecycle()
+            .set_shutdown_waiting(Some(format!("{} terminal(s) to close", handles.len())));
+    }
     for result in finish_terminal_shutdown(&handles) {
         if let Err(error) = result {
             tracing::error!(%error, "daemon terminal shutdown left unconfirmed ownership; recovery evidence retained");
@@ -3360,6 +3380,9 @@ fn finish_shutdown_owners(
                 "terminal shutdown left unconfirmed ownership: {error}"
             )));
         }
+    }
+    if runtime_error.is_none() {
+        host.lifecycle().set_shutdown_waiting(None);
     }
     if !close_deliveries {
         let archive = host.exited_queue_archive();
@@ -3435,6 +3458,13 @@ fn finish_chat_shutdown(host: &SharedHost) -> Result<(), String> {
     }
     let mut result = state::finish_upgrade(host);
     for (session, chat, instance) in chats {
+        if !upgrading {
+            host.lifecycle().set_shutdown_waiting(Some(format!(
+                "{} chat {} to close",
+                session.launch.provider.label(),
+                session.id
+            )));
+        }
         #[cfg(target_os = "linux")]
         let mut workspace_commit_deferred = false;
         #[cfg(not(target_os = "linux"))]

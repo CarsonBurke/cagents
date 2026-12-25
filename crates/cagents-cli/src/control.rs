@@ -100,6 +100,9 @@ use cagents::{
 use std::os::{fd::AsRawFd, unix::net::UnixStream};
 
 const DAEMON_STOP_TIMEOUT: Duration = Duration::from_secs(30);
+/// After this long, ask the stopping daemon what it is still waiting on so
+/// `daemon stop` does not stay silent for the full timeout.
+const DAEMON_STOP_WAIT_REPORT_DELAY: Duration = Duration::from_secs(3);
 /// How long `cagents ui` waits for a window that has closed, and so refuses
 /// activations, to finish exiting and release its lease. An exiting UI waits
 /// for its language servers (bounded at 5s) and its window's removal (2s),
@@ -2424,19 +2427,35 @@ fn execute_daemon(command: DaemonCommand) -> Result<CommandOutput, AppError> {
             let mut daemon_version = None;
             let mut startup = None;
             let mut shutdown = None;
+            let mut shutdown_waiting = None;
             // One that isn't there yet would only answer once it is.
             let returns = cagents::control::daemon_returns(socket);
             let running = match (!returns).then(|| {
                 match cagents::device::take_prepared_client(socket, &effective_authority()) {
-                    Some(mut client) => client.daemon_status(),
-                    None => ControlClient::inspect_daemon(socket),
+                    Some(mut client) => {
+                        let status = client.daemon_status()?;
+                        let waiting = if matches!(
+                            status.shutdown,
+                            Some(
+                                terminal::ipc::ShutdownState::Draining
+                                    | terminal::ipc::ShutdownState::CleanupFailed { .. }
+                            )
+                        ) {
+                            client.daemon_shutdown_waiting().ok().flatten().flatten()
+                        } else {
+                            None
+                        };
+                        Ok((status, waiting))
+                    }
+                    None => ControlClient::inspect_daemon_with_waiting(socket),
                 }
             }) {
                 None => false,
-                Some(Ok(status)) => {
+                Some(Ok((status, waiting))) => {
                     daemon_version = Some(status.version);
                     startup = Some(status.startup);
                     shutdown = status.shutdown;
+                    shutdown_waiting = waiting;
                     true
                 }
                 Some(Err(ControlError::Connect(error)))
@@ -2542,6 +2561,10 @@ fn execute_daemon(command: DaemonCommand) -> Result<CommandOutput, AppError> {
                     human.push_str(detail);
                 }
                 Some(terminal::ipc::StartupState::Ready) | None => {}
+            }
+            if let Some(waiting) = &shutdown_waiting {
+                data["shutdown_waiting"] = json!(waiting);
+                human.push_str(&format!("\nwaiting: {waiting}"));
             }
             if matches!(shutdown, Some(ShutdownState::CleanupFailed { .. })) {
                 human.push_str(
@@ -2834,6 +2857,26 @@ fn stop_daemon_at(
     no_wait: bool,
     timeout: Duration,
 ) -> Result<CommandOutput, AppError> {
+    stop_daemon_at_with_report_delay(
+        socket,
+        require_empty,
+        expected_generation,
+        confirm,
+        no_wait,
+        timeout,
+        DAEMON_STOP_WAIT_REPORT_DELAY,
+    )
+}
+
+fn stop_daemon_at_with_report_delay(
+    socket: &Path,
+    require_empty: bool,
+    expected_generation: Option<u64>,
+    confirm: Option<Option<String>>,
+    no_wait: bool,
+    timeout: Duration,
+    report_delay: Duration,
+) -> Result<CommandOutput, AppError> {
     let mut reached = match cagents::device::take_prepared_client(socket, &effective_authority()) {
         Some(client) => Ok(client),
         None => ControlClient::connect(socket),
@@ -2926,13 +2969,15 @@ fn stop_daemon_at(
             .map_err(protocol_error)?,
     };
     drop(client);
-    finish_daemon_stop(outcome, target, timeout)
+    finish_daemon_stop(socket, outcome, target, timeout, report_delay)
 }
 
 fn finish_daemon_stop(
+    socket: &Path,
     outcome: ShutdownOutcome,
     target: Option<Result<cagents::daemon::ShutdownTarget, cagents::daemon::PlatformError>>,
     timeout: Duration,
+    report_delay: Duration,
 ) -> Result<CommandOutput, AppError> {
     let mut output = shutdown_output(outcome)?;
     if let Some(target) = target {
@@ -2950,15 +2995,50 @@ fn finish_daemon_stop(
         {
             eprintln!("{notice}");
         }
-        let stopped = target
-            .wait(timeout)
-            .map_err(|error| AppError::new("daemon_process", error))?;
+        let deadline = Instant::now() + timeout;
+        let report_slice = report_delay.max(Duration::from_millis(10));
+        let mut last_waiting: Option<String> = None;
+        let mut stopped = false;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            let slice = remaining.min(report_slice);
+            if target
+                .wait(slice)
+                .map_err(|error| AppError::new("daemon_process", error))?
+            {
+                stopped = true;
+                break;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            let probe_deadline = Instant::now() + remaining.min(Duration::from_secs(1));
+            if let Some(waiting) = probe_shutdown_waiting(socket, probe_deadline)
+                && last_waiting.as_deref() != Some(waiting.as_str())
+            {
+                if human_output() {
+                    eprintln!("Still waiting for the background service to stop: {waiting}");
+                }
+                last_waiting = Some(waiting);
+            }
+        }
         output.data["stopped"] = json!(stopped);
         if !stopped {
+            let detail = match &last_waiting {
+                Some(waiting) => {
+                    output.data["waiting_for"] = json!(waiting);
+                    format!(" (waiting on: {waiting})")
+                }
+                None => String::new(),
+            };
             return Err(AppError {
                 kind: "shutdown_timeout",
                 message: format!(
-                    "Shutdown was accepted, but the background service did not exit within {} seconds; it may still be draining. Check `cagents daemon status` before restarting.",
+                    "Shutdown was accepted, but the background service did not exit within {} seconds{detail}; it may still be draining. Check `cagents daemon status` before restarting.",
                     timeout.as_secs()
                 ),
                 details: Some(output.data),
@@ -2970,6 +3050,20 @@ fn finish_daemon_stop(
         );
     }
     Ok(output)
+}
+
+fn probe_shutdown_waiting(socket: &Path, deadline: Instant) -> Option<String> {
+    let mut client = ControlClient::connect_before(socket, deadline).ok()?;
+    if let Ok(Some(Some(waiting))) = client.daemon_shutdown_waiting_before(deadline) {
+        return Some(waiting);
+    }
+    let status = client.daemon_status_before(deadline).ok()?;
+    match status.shutdown {
+        Some(terminal::ipc::ShutdownState::CleanupFailed { failed_attempts }) => Some(format!(
+            "cleanup retry after {failed_attempts} failed attempt(s)"
+        )),
+        _ => None,
+    }
 }
 
 fn stop_wait_notice(human: bool, stderr_is_terminal: bool, timeout: Duration) -> Option<String> {
