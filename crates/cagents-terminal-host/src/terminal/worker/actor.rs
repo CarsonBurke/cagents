@@ -737,6 +737,10 @@ impl Worker {
                 }
             }
         }
+        super::hit_torture_fault_if(
+            self.holder.adoption_pending(),
+            super::ADOPT_TERMINAL_BEFORE_COMMIT,
+        );
         #[cfg(any(test, feature = "test-support"))]
         let retained = if self
             .published

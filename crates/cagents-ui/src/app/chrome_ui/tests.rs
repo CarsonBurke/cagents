@@ -3590,3 +3590,408 @@ fn window_controls_divider_mounts_and_accounts_width_only_when_window_controls_s
         "no dangling divider when close has no main window ID to bind"
     );
 }
+
+#[test]
+fn rename_overlay_cycles_tab_through_its_controls_while_shell_nav_is_off() {
+    use dialog_ui::tests::{enter_control, focus_after_key, key_press, shift_tab};
+
+    let mut app = super::super::tests::context_inspector_test_app(true);
+    app.core.set_keyboard_nav(true);
+    let card = app.workspace.focused().unwrap();
+    let _ = app.update(Message::ChromeUi(Action::Rename(card)));
+    let _ = app.update(Message::ChromeUi(Action::RenameChanged("Build".into())));
+    assert!(
+        !app.core.keyboard_nav(),
+        "shell Tab traversal stays off while the rename overlay owns the keyboard"
+    );
+
+    let input = widget::Id::new(RENAME_INPUT);
+    let cancel = widget::Id::new(RENAME_CANCEL);
+    let submit = widget::Id::new(RENAME_SUBMIT);
+    let tab = key_press(keyboard::key::Named::Tab);
+    let back = shift_tab();
+
+    for (from, event, to) in [
+        (&input, &tab, &cancel),
+        (&cancel, &tab, &submit),
+        (&submit, &tab, &input),
+        (&input, &back, &submit),
+        (&submit, &back, &cancel),
+        (&cancel, &back, &input),
+    ] {
+        let (focused, captured) = focus_after_key(
+            app.pane_rename_surface().expect("rename overlay"),
+            from.clone(),
+            event.clone(),
+        );
+        assert_eq!(focused.as_ref(), Some(to), "{from:?} with {event:?}");
+        assert!(captured, "{from:?} with {event:?}");
+    }
+
+    // Arrows stay with the text field rather than stepping buttons.
+    let (focused, _) = focus_after_key(
+        app.pane_rename_surface().expect("rename overlay"),
+        input.clone(),
+        key_press(keyboard::key::Named::ArrowLeft),
+    );
+    assert_eq!(focused.as_ref(), Some(&input));
+
+    // Both buttons can be activated from the keyboard once focused.
+    assert!(matches!(
+        enter_control(
+            app.pane_rename_surface().expect("rename overlay"),
+            cancel.clone(),
+        ),
+        Message::ChromeUi(Action::RenameCancel)
+    ));
+    assert!(matches!(
+        enter_control(app.pane_rename_surface().expect("rename overlay"), submit),
+        Message::ChromeUi(Action::RenameSubmit)
+    ));
+
+    // A blank draft on an unnamed pane disables Rename, so Tab skips it.
+    let _ = app.update(Message::ChromeUi(Action::RenameChanged(String::new())));
+    for (from, event, to) in [
+        (&input, &tab, &cancel),
+        (&cancel, &tab, &input),
+        (&input, &back, &cancel),
+        (&cancel, &back, &input),
+    ] {
+        let (focused, captured) = focus_after_key(
+            app.pane_rename_surface().expect("rename overlay"),
+            from.clone(),
+            event.clone(),
+        );
+        assert_eq!(focused.as_ref(), Some(to), "blank {from:?} with {event:?}");
+        assert!(captured, "blank {from:?} with {event:?}");
+    }
+
+    // The subscription's key handler does not fight the scope or close it.
+    let _ = app.update(Message::KeyEvent {
+        event: tab,
+        captured: true,
+    });
+    assert!(app.pane_rename_surface().is_some());
+    assert!(!app.core.keyboard_nav());
+
+    let _ = app.update(Message::ChromeUi(Action::RenameCancel));
+    assert!(app.pane_rename_surface().is_none());
+    assert!(app.core.keyboard_nav());
+}
+
+#[test]
+fn settings_reset_opened_over_palette_or_popup_restores_keyboard_nav() {
+    let mut app = super::super::tests::context_inspector_test_app(false);
+    app.core.set_keyboard_nav(true);
+
+    // Opened from the command palette, which closes as the confirmation opens.
+    let _ = app.update(Message::Palette(palette_ui::Action::Open));
+    assert!(!app.core.keyboard_nav());
+    let _ = app.update(Message::Palette(palette_ui::Action::Run(
+        palette_ui::MessageBox(Box::new(Message::ResetSettings)),
+    )));
+    assert!(app.settings_ui.reset_confirm);
+    assert!(
+        !app.core.keyboard_nav(),
+        "the reset confirmation keeps shell Tab traversal off while open"
+    );
+    assert_eq!(app.settings_ui.reset_keyboard_nav, Some(true));
+    let _ = app.update(Message::CancelResetSettings);
+    assert!(!app.settings_ui.reset_confirm);
+    assert!(
+        app.core.keyboard_nav(),
+        "cancelling the reset restores the reader's shell Tab traversal"
+    );
+
+    // Opened while the palette stays open underneath.
+    let _ = app.update(Message::Palette(palette_ui::Action::Open));
+    assert!(!app.core.keyboard_nav());
+    let _ = app.update(Message::ResetSettings);
+    assert!(app.settings_ui.reset_confirm);
+    assert!(!app.core.keyboard_nav());
+    assert_eq!(app.settings_ui.reset_keyboard_nav, Some(true));
+    let _ = app.update(Message::CancelResetSettings);
+    assert!(!app.settings_ui.reset_confirm);
+    assert!(
+        !app.core.keyboard_nav(),
+        "the still-open palette keeps owning Tab until dismissed"
+    );
+    assert_eq!(app.chrome_ui.restore_keyboard_nav, Some(true));
+    let _ = app.update(Message::Palette(palette_ui::Action::Dismiss));
+    assert!(app.core.keyboard_nav());
+
+    // Opened over an open chrome popup that closes before the dialog ends.
+    let _ = app.update(Message::ChromeUi(Action::ToggleNewTab));
+    assert_eq!(app.chrome_ui.popup, Some(Popup::NewTab));
+    assert!(!app.core.keyboard_nav());
+    let _ = app.update(Message::ResetSettings);
+    assert!(!app.core.keyboard_nav());
+    assert_eq!(app.settings_ui.reset_keyboard_nav, Some(true));
+    let _ = app.update(Message::ChromeUi(Action::Close));
+    let _ = app.update(Message::CancelResetSettings);
+    assert!(app.core.keyboard_nav());
+
+    // A shell that had keyboard navigation off keeps it off.
+    app.core.set_keyboard_nav(false);
+    let _ = app.update(Message::Palette(palette_ui::Action::Open));
+    let _ = app.update(Message::Palette(palette_ui::Action::Run(
+        palette_ui::MessageBox(Box::new(Message::ResetSettings)),
+    )));
+    assert!(!app.core.keyboard_nav());
+    assert_eq!(app.settings_ui.reset_keyboard_nav, Some(false));
+    let _ = app.update(Message::CancelResetSettings);
+    assert!(!app.core.keyboard_nav());
+}
+
+#[test]
+fn arrow_keys_step_focus_in_list_popups() {
+    use cosmic::iced::Size;
+    use cosmic::iced::advanced::{
+        Layout, layout,
+        widget::{Operation, Tree, operation},
+    };
+    use cosmic::iced::futures::StreamExt;
+
+    #[derive(Default)]
+    struct FocusProbe {
+        total: usize,
+        focused: Option<usize>,
+    }
+
+    impl Operation for FocusProbe {
+        fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
+            visit(self);
+        }
+
+        fn focusable(
+            &mut self,
+            _id: Option<&widget::Id>,
+            _bounds: iced::Rectangle,
+            state: &mut dyn operation::Focusable,
+        ) {
+            if !state.is_focus_stop() && !state.is_focused() {
+                return;
+            }
+            if state.is_focused() {
+                self.focused = Some(self.total);
+            }
+            self.total += 1;
+        }
+    }
+
+    fn apply_task(
+        element: &mut Element<'_, Message>,
+        tree: &mut Tree,
+        node: &layout::Node,
+        renderer: &cosmic::Renderer,
+        task: Task<Message>,
+    ) {
+        iced::futures::executor::block_on(async {
+            if let Some(mut stream) = iced::runtime::task::into_stream(task) {
+                while let Some(action) = stream.next().await {
+                    if let iced::runtime::Action::Widget(mut operation) = action {
+                        loop {
+                            element.as_widget_mut().operate(
+                                tree,
+                                Layout::new(node),
+                                renderer,
+                                operation.as_mut(),
+                            );
+                            match operation.finish() {
+                                operation::Outcome::Chain(next) => operation = next,
+                                _ => break,
+                            }
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    fn probe_focus(
+        element: &mut Element<'_, Message>,
+        tree: &mut Tree,
+        node: &layout::Node,
+        renderer: &cosmic::Renderer,
+    ) -> FocusProbe {
+        let mut probe = FocusProbe::default();
+        element
+            .as_widget_mut()
+            .operate(tree, Layout::new(node), renderer, &mut probe);
+        probe
+    }
+
+    fn phone_scope_fixture(_: &Cagents, popup: Popup) -> Element<'_, Message> {
+        widget::container(widget::column::with_children(vec![
+            crate::ui_controls::button::primary("Pair a phone")
+                .on_press(Message::ChromeUi(Action::Close))
+                .into(),
+            crate::ui_controls::button::secondary("Connection details")
+                .on_press(Message::ChromeUi(Action::Close))
+                .into(),
+        ]))
+        .id(popup.focus_scope().expect("phone popup has a scope"))
+        .into()
+    }
+
+    fn assert_scope_popup(
+        app: &mut Cagents,
+        popup: Popup,
+        element_for: for<'a> fn(&'a Cagents, Popup) -> Element<'a, Message>,
+        down: &keyboard::Event,
+        up: &keyboard::Event,
+        shift_down: &keyboard::Event,
+    ) {
+        let open = app.open_chrome_popup(popup);
+        let (captured_task, captured_projection) = app
+            .chrome_key_event_captured(down, true)
+            .expect("popup owns keys");
+        assert_eq!(
+            captured_task.units(),
+            0,
+            "{popup:?} respects captured arrow"
+        );
+        assert_eq!(captured_projection, Projection::Unchanged);
+        let (shifted_task, shifted_projection) = app
+            .chrome_key_event_captured(shift_down, false)
+            .expect("popup owns keys");
+        assert_eq!(shifted_task.units(), 0, "{popup:?} ignores modified arrow");
+        assert_eq!(shifted_projection, Projection::Unchanged);
+
+        let steps: Vec<(bool, Task<Message>)> = [false, false, true, true, true, false]
+            .into_iter()
+            .map(|backwards| {
+                let event = if backwards { up } else { down };
+                let (task, projection) = app
+                    .chrome_key_event_captured(event, false)
+                    .expect("popup handles arrow key");
+                assert_eq!(projection, Projection::Unchanged, "{popup:?}");
+                assert!(task.units() > 0, "{popup:?} steps focus on arrow key");
+                (backwards, task)
+            })
+            .collect();
+
+        let renderer = super::super::tests::headless_renderer();
+        let mut element = element_for(app, popup);
+        let mut tree = Tree::new(element.as_widget());
+        let node = element.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, Size::new(500.0, 900.0)),
+        );
+        apply_task(&mut element, &mut tree, &node, &renderer, open);
+        let initial = probe_focus(&mut element, &mut tree, &node, &renderer);
+        let total = initial.total;
+        assert!(total >= 2, "{popup:?} has controls to step through");
+        assert_eq!(initial.focused, Some(0), "{popup:?} opens on first control");
+
+        let mut current = 0usize;
+        for (backwards, task) in steps {
+            let expected = if backwards {
+                (current + total - 1) % total
+            } else {
+                (current + 1) % total
+            };
+            apply_task(&mut element, &mut tree, &node, &renderer, task);
+            let after = probe_focus(&mut element, &mut tree, &node, &renderer);
+            assert_eq!(
+                after.focused,
+                Some(expected),
+                "{popup:?} backwards={backwards} from {current}"
+            );
+            current = expected;
+        }
+    }
+
+    let down = dialog_ui::tests::key_press(keyboard::key::Named::ArrowDown);
+    let up = dialog_ui::tests::key_press(keyboard::key::Named::ArrowUp);
+    let shift_down = super::super::tests::KeyPress::named(keyboard::key::Named::ArrowDown)
+        .shift(true)
+        .event();
+
+    // Device chooser popup.
+    let mut app = super::super::tests::context_inspector_test_app(false);
+    app.device_ui.devices = vec!["local".into(), "workstation".into()];
+    assert_scope_popup(
+        &mut app,
+        Popup::Device,
+        Cagents::chrome_popup_content,
+        &down,
+        &up,
+        &shift_down,
+    );
+
+    // Accounts list popup.
+    app.account_ui
+        .set_cli_for_test(crate::agent::Provider::Claude, true);
+    app.account_ui.set_answer_for_test(
+        crate::agent::Provider::Claude,
+        crate::account::UsageStatus::Ok,
+        Some("one@example.test"),
+    );
+    app.account_ui
+        .set_cli_for_test(crate::agent::Provider::Antigravity, true);
+    app.account_ui.set_answer_for_test(
+        crate::agent::Provider::Antigravity,
+        crate::account::UsageStatus::Ok,
+        Some("two@example.test"),
+    );
+    assert_scope_popup(
+        &mut app,
+        Popup::Accounts,
+        Cagents::chrome_popup_content,
+        &down,
+        &up,
+        &shift_down,
+    );
+
+    // Phone popup focus scope.
+    assert_scope_popup(
+        &mut app,
+        Popup::Phone,
+        phone_scope_fixture,
+        &down,
+        &up,
+        &shift_down,
+    );
+
+    // Notices popup (focus-ring based).
+    app.notices
+        .record(TransientNotice::warning(Raised::Background, "first"));
+    app.notices
+        .record(TransientNotice::error(Raised::Background, "second"));
+    let _ = app.update_chrome(Action::ToggleNotices);
+    let ring = app.popup_focus_ring(Popup::Notices);
+    assert_eq!(ring[app.chrome_ui.focus_index], NOTICES_CLOSE_ID);
+    let ids: Vec<String> = app
+        .notices
+        .recent()
+        .map(|entry| notice_dismiss_id(entry.id))
+        .collect();
+    for (event, expected) in [
+        (&down, ids[0].as_str()),
+        (&down, ids[1].as_str()),
+        (&down, NOTICES_DISMISS_ALL_ID),
+        (&up, ids[1].as_str()),
+        (&up, ids[0].as_str()),
+    ] {
+        let (task, projection) = app
+            .chrome_key_event_captured(event, false)
+            .expect("notices handles arrow key");
+        assert_eq!(projection, Projection::Unchanged);
+        assert!(task.units() > 0);
+        assert_eq!(ring[app.chrome_ui.focus_index], expected);
+    }
+    // Captured arrows and modified arrows leave Notices focus where it is.
+    let index = app.chrome_ui.focus_index;
+    let (captured_task, _) = app
+        .chrome_key_event_captured(&down, true)
+        .expect("notices owns keys");
+    assert_eq!(captured_task.units(), 0);
+    assert_eq!(app.chrome_ui.focus_index, index);
+    let (shifted_task, _) = app
+        .chrome_key_event_captured(&shift_down, false)
+        .expect("notices owns keys");
+    assert_eq!(shifted_task.units(), 0);
+    assert_eq!(app.chrome_ui.focus_index, index);
+}

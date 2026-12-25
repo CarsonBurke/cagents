@@ -23,7 +23,7 @@
 
 use super::{
     AWAITS_CONTINUATION, ExecutionError, Registry, Settler, advance_agent_run_in,
-    continuation_forgone, decode, encode, read_agent, resumes_after_update, take_back_in,
+    continuation_forgone, decode, encode, holds, read_agent, resumes_after_update, take_back_in,
     update_suspension,
 };
 use crate::{
@@ -1060,6 +1060,9 @@ pub(in crate::host) struct HeldRun {
     /// Whether the daemon still decides what the agent does next, not a
     /// person who took it over.
     pub may_go_on: bool,
+    /// Whether a later version of cagents decides that instead, once it is
+    /// back.
+    pub waits_for_newer: bool,
 }
 
 impl HeldRun {
@@ -1073,10 +1076,11 @@ impl Registry {
         let rows = self
             .db
             .prepare_cached(&format!(
-                "SELECT r.id, a.record, l.session, l.stopped_ms, l.stops, l.result
+                "SELECT r.id, a.record, l.session, l.stopped_ms, l.stops, l.result, {newer}
                  FROM agent_run_limits l
                  JOIN agent_runs r ON r.id = l.run JOIN agents a ON a.id = r.agent
-                 WHERE {HELD} ORDER BY r.rowid"
+                 WHERE {HELD} ORDER BY r.rowid",
+                newer = holds::WAITS_FOR_NEWER,
             ))
             .map_err(|error| error.to_string())?
             .query_map([], |row| {
@@ -1087,26 +1091,31 @@ impl Registry {
                     row.get::<_, u64>(3)?,
                     row.get::<_, u32>(4)?,
                     row.get::<_, String>(5)?,
+                    row.get::<_, bool>(6)?,
                 ))
             })
             .and_then(Iterator::collect::<rusqlite::Result<Vec<_>>>)
             .map_err(|error| error.to_string())?;
         rows.into_iter()
-            .map(|(run, agent, session, stopped_ms, stops, result)| {
-                let agent: Agent = decode(&agent)?;
-                let cause = Cause::of(agent.spec.provider, &decode(&result)?).unwrap_or_default();
-                Ok(HeldRun {
-                    run: run.parse().map_err(|_| "Invalid stored run ID")?,
-                    may_go_on: may_go_on(&self.db, &agent)?,
-                    agent,
-                    session: session.parse().map_err(|_| "Invalid stored session ID")?,
-                    stopped_ms,
-                    cause,
-                    again_ms: cause
-                        .asks_again_after(stops)
-                        .map(|wait| stopped_ms.saturating_add(wait)),
-                })
-            })
+            .map(
+                |(run, agent, session, stopped_ms, stops, result, waits_for_newer)| {
+                    let agent: Agent = decode(&agent)?;
+                    let cause =
+                        Cause::of(agent.spec.provider, &decode(&result)?).unwrap_or_default();
+                    Ok(HeldRun {
+                        run: run.parse().map_err(|_| "Invalid stored run ID")?,
+                        may_go_on: may_go_on(&self.db, &agent)?,
+                        agent,
+                        session: session.parse().map_err(|_| "Invalid stored session ID")?,
+                        stopped_ms,
+                        cause,
+                        again_ms: cause
+                            .asks_again_after(stops)
+                            .map(|wait| stopped_ms.saturating_add(wait)),
+                        waits_for_newer,
+                    })
+                },
+            )
             .collect()
     }
 
