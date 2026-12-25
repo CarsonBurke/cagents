@@ -2407,6 +2407,11 @@ fn disk_notice<'a>(
         cause = Some(unconfirmed);
         let (heading, detail) = match document.error.as_deref() {
             Some(error) => (None, error),
+            // The cause below names where it is.
+            None if crate::repository::editor_file::kept_another_version(unconfirmed) => (
+                Some("Saved, and another version was kept"),
+                runtime.kept_version_detail(),
+            ),
             // Says what each button does to the text, since the file and
             // the buffer may differ by now.
             None if runtime.auto_save => (

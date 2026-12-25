@@ -3083,6 +3083,11 @@ impl Cagents {
                         self.device_ui.set_original(content);
                         self.device_ui.file_revision = file_revision;
                         self.device_ui.notice = match reply {
+                            Reply::SavedUnconfirmed { error }
+                                if crate::repository::editor_file::kept_another_version(&error) =>
+                            {
+                                Some(format!("Saved on the device, but {error}"))
+                            }
                             Reply::SavedUnconfirmed { error } => Some(format!(
                                 "Saved on the device, but it might not survive a power cut there, because its disk didn't confirm it: {error}"
                             )),

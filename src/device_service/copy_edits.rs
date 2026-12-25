@@ -20,8 +20,8 @@ use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
 
 use super::editor::Loaded;
-use crate::fs_safety::FileRevision;
-use crate::repository::editor_file::FileFingerprint;
+use crate::fs_safety::{FileRevision, exchange, lacks_exchange};
+use crate::repository::editor_file::{FileFingerprint, KEPT_ANOTHER_VERSION, names_kept_version};
 
 /// What a file holds: text the device's editor saves, itself, or anything
 /// else, by its lowercase SHA-256.
@@ -289,45 +289,6 @@ pub fn replace(copy: &Path, bytes: &[u8]) -> std::io::Result<()> {
     write_whole(copy, bytes)
 }
 
-/// Swaps the files `one` and `other` name, in one step.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-fn exchange(one: &Path, other: &Path) -> std::io::Result<()> {
-    use std::os::unix::ffi::OsStrExt;
-    let one = std::ffi::CString::new(one.as_os_str().as_bytes())?;
-    let other = std::ffi::CString::new(other.as_os_str().as_bytes())?;
-    // SAFETY: both paths are NUL-terminated and outlive the call.
-    #[cfg(target_os = "linux")]
-    let exchanged = unsafe {
-        libc::renameat2(
-            libc::AT_FDCWD,
-            one.as_ptr(),
-            libc::AT_FDCWD,
-            other.as_ptr(),
-            libc::RENAME_EXCHANGE,
-        )
-    };
-    // SAFETY: as above; RENAME_SWAP is Darwin's atomic exchange.
-    #[cfg(target_os = "macos")]
-    let exchanged = unsafe {
-        libc::renameatx_np(
-            libc::AT_FDCWD,
-            one.as_ptr(),
-            libc::AT_FDCWD,
-            other.as_ptr(),
-            libc::RENAME_SWAP,
-        )
-    };
-    if exchanged == -1 {
-        return Err(std::io::Error::last_os_error());
-    }
-    Ok(())
-}
-
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn exchange(_: &Path, _: &Path) -> std::io::Result<()> {
-    Err(std::io::ErrorKind::Unsupported.into())
-}
-
 /// Replaces the copy's content with `bytes` only while it holds what `holds`
 /// accepts, or answers what it holds instead and leaves it be. A save the
 /// app makes up to the moment the copy is replaced is never lost: the copy
@@ -379,12 +340,7 @@ fn swap_holding(
     match exchange(&staged, copy) {
         Ok(()) => {}
         // A file system that can't swap two files: look, then replace.
-        Err(error)
-            if matches!(
-                error.kind(),
-                std::io::ErrorKind::InvalidInput | std::io::ErrorKind::Unsupported
-            ) =>
-        {
+        Err(error) if lacks_exchange(&error) => {
             let now = match Content::read(copy) {
                 Ok(now) => now,
                 Err(error) => return discard(Err(error)),
@@ -671,7 +627,12 @@ pub enum Sent {
     /// Refused, and the device file is no longer where the copy was
     /// taken from.
     Gone(Gone),
-    Conflict(Base),
+    /// Refused: the device file is now `device`. `kept` is the device's own
+    /// words when the save also left another version beside that file.
+    Conflict {
+        device: Base,
+        kept: Option<String>,
+    },
 }
 
 /// A save of a copy, as its device takes it.
@@ -790,6 +751,12 @@ pub fn send(
         Err(SaveFailure::Failed(failure)) => (Sent::Failed(failure), None),
         Err(SaveFailure::Unanswered(failure)) => (Sent::Unconfirmed(failure), None),
     };
+    // What the device file holds now doesn't tell of a version left beside it,
+    // so whatever the save came to, the person is told.
+    let kept = match &unsaved {
+        Sent::Failed(why) | Sent::Unconfirmed(why) if names_kept_version(why) => Some(why.clone()),
+        _ => None,
+    };
     // Earlier submissions stay recorded: this save says nothing of them.
     let unsaved = || {
         if matches!(unsaved, Sent::Failed(_)) {
@@ -803,6 +770,7 @@ pub fn send(
             revision: Some(revision),
         }) => Base { content, revision },
         Ok(_) => return unsaved(),
+        Err(_) if kept.is_some() => return unsaved(),
         // Told apart from a refusal only once the file can't be read back.
         Err(_) => {
             return match gone(&record.root.join(&record.path), listed) {
@@ -822,16 +790,19 @@ pub fn send(
     ) {
         Outcome::Saved(base) => {
             settle(&base);
+            let durability =
+                durability.or_else(|| kept.map(|why| format!("{KEPT_ANOTHER_VERSION}: {why}")));
             Sent::Saved { base, durability }
         }
+        Outcome::Resend(_) if kept.is_some() => unsaved(),
         Outcome::Resend(base) => {
             settle(&base);
             Sent::Resend(base)
         }
         Outcome::Unsaved => unsaved(),
-        Outcome::Conflict(theirs) => {
+        Outcome::Conflict(device) => {
             settle(&record.base);
-            Sent::Conflict(theirs)
+            Sent::Conflict { device, kept }
         }
     }
 }
@@ -1254,6 +1225,10 @@ mod tests {
             EarlierSubmission,
             Unsaved,
             Conflict,
+            KeptAndConflict,
+            KeptAndSaved,
+            KeptAndEarlierSubmission,
+            KeptAndGone,
         }
         for case in [
             ReplyCase::LostAfterSave,
@@ -1261,6 +1236,10 @@ mod tests {
             ReplyCase::EarlierSubmission,
             ReplyCase::Unsaved,
             ReplyCase::Conflict,
+            ReplyCase::KeptAndConflict,
+            ReplyCase::KeptAndSaved,
+            ReplyCase::KeptAndEarlierSubmission,
+            ReplyCase::KeptAndGone,
         ] {
             let device = tempfile::tempdir_in("/var/tmp").unwrap();
             let path = device.path().join("notes.md");
@@ -1273,6 +1252,7 @@ mod tests {
             } = prepare(&copy, "fixture", &path, read_device).unwrap();
             let folder = copy.parent().unwrap();
             let failure = "the device did not answer the save";
+            let kept = "the file changed twice; one version is kept beside it as .cagents-tmp-1";
             let warning = "the parent directory did not sync";
             let content = "latest draft";
             std::fs::write(&copy, content).unwrap();
@@ -1298,11 +1278,27 @@ mod tests {
                         }
                         ReplyCase::Unsaved => {}
                         ReplyCase::Conflict => std::fs::write(&path, "other editor").unwrap(),
+                        ReplyCase::KeptAndConflict
+                        | ReplyCase::KeptAndSaved
+                        | ReplyCase::KeptAndEarlierSubmission
+                        | ReplyCase::KeptAndGone => {
+                            let held = match case {
+                                ReplyCase::KeptAndConflict => Some("other editor"),
+                                ReplyCase::KeptAndSaved => Some(content),
+                                ReplyCase::KeptAndEarlierSubmission => Some("earlier draft"),
+                                _ => None,
+                            };
+                            match held {
+                                Some(held) => std::fs::write(&path, held).unwrap(),
+                                None => std::fs::remove_file(&path).unwrap(),
+                            }
+                            return Err(SaveFailure::Failed(kept.into()));
+                        }
                     }
                     Err(SaveFailure::Failed(failure.into()))
                 },
                 read_device,
-                |_| None,
+                |_| Some(Vec::new()),
             );
 
             let observed = |text: &str| Base {
@@ -1320,14 +1316,28 @@ mod tests {
                 },
                 ReplyCase::EarlierSubmission => Sent::Resend(observed("earlier draft")),
                 ReplyCase::Unsaved => Sent::Failed(failure.into()),
-                ReplyCase::Conflict => Sent::Conflict(observed("other editor")),
+                ReplyCase::Conflict => Sent::Conflict {
+                    device: observed("other editor"),
+                    kept: None,
+                },
+                ReplyCase::KeptAndConflict => Sent::Conflict {
+                    device: observed("other editor"),
+                    kept: Some(kept.into()),
+                },
+                ReplyCase::KeptAndSaved => Sent::Saved {
+                    base: observed(content),
+                    durability: Some(format!("{KEPT_ANOTHER_VERSION}: {kept}")),
+                },
+                ReplyCase::KeptAndEarlierSubmission | ReplyCase::KeptAndGone => {
+                    Sent::Failed(kept.into())
+                }
             };
             assert_eq!(outcome, expected, "{case:?}");
             let mut persisted = record;
             if let Sent::Saved { base, .. } | Sent::Resend(base) = outcome {
                 persisted.base = base;
                 persisted.submitted.clear();
-            } else if matches!(case, ReplyCase::Conflict) {
+            } else if matches!(case, ReplyCase::Conflict | ReplyCase::KeptAndConflict) {
                 persisted.submitted.clear();
             }
             assert_eq!(read_record(folder).unwrap(), persisted, "{case:?}");

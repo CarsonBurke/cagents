@@ -54,7 +54,6 @@ pub struct FileRevision {
     changed_nanoseconds: i64,
 }
 
-#[cfg(any(feature = "ui", feature = "host"))]
 impl FileRevision {
     pub fn of(file: &File) -> io::Result<Self> {
         file.metadata()
@@ -1566,6 +1565,213 @@ pub fn fixture_no_exclusive_rename() -> impl Drop {
     FaultGuard(std::marker::PhantomData)
 }
 
+/// Swaps the entries two names in already-open directories hold, in one step:
+/// both names always exist, and nothing is replaced.
+///
+/// # Errors
+///
+/// Returns an error, with nothing moved, when either name is missing or not a
+/// single component, or the filesystem refuses; see [`lacks_exchange`].
+pub fn exchange_between(
+    one_directory: &Root,
+    one: &OsStr,
+    other_directory: &Root,
+    other: &OsStr,
+) -> io::Result<()> {
+    exchange_at(
+        one_directory.descriptor(),
+        &c_name(one)?,
+        other_directory.descriptor(),
+        &c_name(other)?,
+    )
+}
+
+/// [`exchange_between`] for two paths the caller trusts.
+///
+/// # Errors
+///
+/// As [`exchange_between`].
+pub fn exchange(one: &Path, other: &Path) -> io::Result<()> {
+    exchange_at(
+        libc::AT_FDCWD,
+        &CString::new(one.as_os_str().as_bytes())?,
+        libc::AT_FDCWD,
+        &CString::new(other.as_os_str().as_bytes())?,
+    )
+}
+
+fn exchange_at(
+    one_directory: RawFd,
+    one: &CStr,
+    other_directory: RawFd,
+    other: &CStr,
+) -> io::Result<()> {
+    #[cfg(any(test, feature = "test-support"))]
+    if NO_EXCHANGE.with(std::cell::Cell::get) {
+        return Err(io::Error::from_raw_os_error(EXCLUSIVE_RENAME_UNSUPPORTED));
+    }
+    // SAFETY: both names are NUL-terminated and outlive the call, and each
+    // descriptor is `AT_FDCWD` or owned by the caller's directory.
+    #[cfg(target_os = "linux")]
+    let status = unsafe {
+        libc::renameat2(
+            one_directory,
+            one.as_ptr(),
+            other_directory,
+            other.as_ptr(),
+            libc::RENAME_EXCHANGE,
+        )
+    };
+    // SAFETY: as above; `RENAME_SWAP` is Darwin's atomic exchange.
+    #[cfg(target_os = "macos")]
+    let status = unsafe {
+        libc::renameatx_np(
+            one_directory,
+            one.as_ptr(),
+            other_directory,
+            other.as_ptr(),
+            libc::RENAME_SWAP,
+        )
+    };
+    if status < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// What a rename leaves as it was: all of a file's version but its change time.
+pub fn lasting_version(metadata: &Metadata) -> impl Eq + use<> {
+    use std::os::unix::fs::MetadataExt;
+
+    (
+        (metadata.dev(), metadata.ino(), metadata.len()),
+        (metadata.mode(), metadata.uid(), metadata.gid()),
+        (metadata.mtime(), metadata.mtime_nsec()),
+    )
+}
+
+/// How [`undo_exchange`] left the two names.
+#[derive(Debug)]
+pub enum UndoneExchange {
+    /// The file has what the exchange took from it. The replacement is still
+    /// at its private name, to be removed, unless somebody removed it already.
+    Restored { replacement_left: bool },
+    /// Another version has the file's name, and one more is at the private
+    /// one, to be kept. That one is what the exchange took from the file, and
+    /// so the older, unless it `may_be_newer`.
+    Newer { may_be_newer: bool },
+    /// Why an entry couldn't be compared with the replacement, after which
+    /// nothing was moved. When `restored`, the file has what the exchange took
+    /// from it, and what came out is at the private name. Otherwise the file
+    /// may still have the replacement, and what the exchange took from it is at
+    /// the private name. Either is to be kept.
+    Unchecked { restored: bool, error: ResolveError },
+    /// Why the file still has the replacement. What the exchange took from it
+    /// is at the private name, to be kept.
+    Published(io::Error),
+    /// Why a version other than the replacement is stuck at the private name,
+    /// where it is to be kept.
+    Stuck(String),
+}
+
+/// Gives `name` back after [`exchange_between`] put a replacement there and
+/// took something from it, to `staged`, that the caller refuses.
+///
+/// `is_replacement` answers whether an entry is the replacement, exactly as
+/// written. Any other entry that comes out of `name` is newer than what the
+/// first exchange took, and gets the name again. Nothing is removed here.
+pub fn undo_exchange(
+    directory: &Root,
+    name: &OsStr,
+    private: &Root,
+    staged: &OsStr,
+    is_replacement: impl Fn(&Root, &OsStr) -> Result<bool, ResolveError>,
+) -> UndoneExchange {
+    let version = || {
+        metadata_beneath(private, Path::new(staged))
+            .ok()
+            .map(|metadata| lasting_version(&metadata))
+    };
+    let displaced = version();
+    let exchanged = match is_replacement(directory, name) {
+        Ok(true) => match exchange_between(directory, name, private, staged) {
+            Ok(()) => true,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+            Err(error) => return UndoneExchange::Published(error),
+        },
+        Ok(false) => {
+            return UndoneExchange::Newer {
+                may_be_newer: false,
+            };
+        }
+        Err(error) if error.is_not_found() => false,
+        Err(error) => {
+            return UndoneExchange::Unchecked {
+                restored: false,
+                error,
+            };
+        }
+    };
+    if !exchanged {
+        // Someone removed the file, and with it the replacement.
+        return match rename_new_between(private, staged, directory, name) {
+            Ok(()) => UndoneExchange::Restored {
+                replacement_left: false,
+            },
+            Err(error) => UndoneExchange::Stuck(error.to_string()),
+        };
+    }
+    match is_replacement(private, staged) {
+        Ok(true) => UndoneExchange::Restored {
+            replacement_left: true,
+        },
+        // Another program was faster than the exchange. What it wrote gets
+        // the name, unless yet another is faster than this one: which of
+        // those is newer can't be told, so neither moves again.
+        Ok(false) => match exchange_between(directory, name, private, staged) {
+            Ok(()) => UndoneExchange::Newer {
+                may_be_newer: displaced.is_none() || version() != displaced,
+            },
+            Err(error) => UndoneExchange::Stuck(error.to_string()),
+        },
+        Err(error) => UndoneExchange::Unchecked {
+            restored: true,
+            error,
+        },
+    }
+}
+
+/// Whether `error`, from an exchange, says that the filesystem or the kernel
+/// has none, rather than that this one failed.
+#[must_use]
+pub fn lacks_exchange(error: &io::Error) -> bool {
+    // Not a pattern: two of these are the same number on Linux.
+    error.raw_os_error().is_some_and(|code| {
+        [libc::EINVAL, libc::ENOSYS, libc::ENOTSUP, libc::EOPNOTSUPP].contains(&code)
+    })
+}
+
+#[cfg(any(test, feature = "test-support"))]
+std::thread_local! {
+    static NO_EXCHANGE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Until the guard is dropped, this thread's exchanges fail as they do on a
+/// filesystem that has none.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+#[must_use = "the fault lasts as long as the guard"]
+pub fn fixture_no_exchange() -> impl Drop {
+    struct FaultGuard(std::marker::PhantomData<std::rc::Rc<()>>);
+    impl Drop for FaultGuard {
+        fn drop(&mut self) {
+            NO_EXCHANGE.with(|fault| fault.set(false));
+        }
+    }
+    NO_EXCHANGE.with(|fault| fault.set(true));
+    FaultGuard(std::marker::PhantomData)
+}
+
 /// Moves a file or link like [`rename_new_between`], also where the filesystem
 /// can't rename without the risk of replacing an entry. There the entry is
 /// linked at `to`, which refuses anything already there just as atomically,
@@ -2982,6 +3188,82 @@ pub(crate) mod tests {
         let error = metadata_beneath(&root, Path::new("missing.txt")).expect_err("missing");
 
         assert!(error.is_not_found(), "{error:?}");
+    }
+
+    #[test]
+    fn an_exchange_swaps_two_names_or_moves_nothing() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        fs::create_dir(directory.path().join("private")).expect("mkdir");
+        let one = directory.path().join("one");
+        let other = directory.path().join("private/other");
+        fs::write(&one, "one").expect("write");
+        fs::write(&other, "other").expect("write");
+        let root = Root::open(directory.path()).expect("root");
+        let private = Root::open(&directory.path().join("private")).expect("private");
+        let held = || {
+            (
+                fs::read(&one).expect("one"),
+                fs::read(&other).expect("other"),
+            )
+        };
+
+        exchange_between(&root, OsStr::new("one"), &private, OsStr::new("other")).expect("swap");
+        assert_eq!(held(), (b"other".to_vec(), b"one".to_vec()));
+        exchange(&one, &other).expect("swap back");
+        assert_eq!(held(), (b"one".to_vec(), b"other".to_vec()));
+
+        let missing = exchange(&one, &directory.path().join("missing")).expect_err("missing");
+        assert_eq!(missing.kind(), io::ErrorKind::NotFound);
+        assert!(!lacks_exchange(&missing));
+        let _fault = fixture_no_exchange();
+        assert!(lacks_exchange(
+            &exchange(&one, &other).expect_err("refused")
+        ));
+        assert_eq!(held(), (b"one".to_vec(), b"other".to_vec()));
+    }
+
+    #[test]
+    fn an_exchange_is_not_undone_blindly() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let held = |name: &str| fs::read_to_string(directory.path().join(name)).expect(name);
+        fs::write(directory.path().join("file"), "saved").expect("write");
+        fs::write(directory.path().join("staged"), "theirs").expect("write");
+        let root = Root::open(directory.path()).expect("root");
+        let (file, staged) = (OsStr::new("file"), OsStr::new("staged"));
+        let unreadable = || {
+            Err(ResolveError::io(
+                Path::new("file"),
+                &io::Error::from_raw_os_error(libc::EMFILE),
+            ))
+        };
+
+        let undone = undo_exchange(&root, file, &root, staged, |_, _| unreadable());
+        assert!(
+            matches!(
+                undone,
+                UndoneExchange::Unchecked {
+                    restored: false,
+                    ..
+                }
+            ),
+            "{undone:?}"
+        );
+        assert_eq!(
+            (held("file"), held("staged")),
+            ("saved".into(), "theirs".into())
+        );
+
+        let undone = undo_exchange(&root, file, &root, staged, |_, name| {
+            if name == file { Ok(true) } else { unreadable() }
+        });
+        assert!(
+            matches!(undone, UndoneExchange::Unchecked { restored: true, .. }),
+            "{undone:?}"
+        );
+        assert_eq!(
+            (held("file"), held("staged")),
+            ("theirs".into(), "saved".into())
+        );
     }
 
     #[test]

@@ -7,8 +7,8 @@ use cagents::file_read::Reader;
 use cagents::fs_safety::{FileRevision, ResolveError, Root};
 use cagents::repository::editor_file::{
     EditorSource, FILE_PART_BYTES, FileReadReply, FileReadRequest, FileWriteOutcome,
-    FileWriteRequest, MAX_EDITABLE_FILE_BYTES, SaveExpectation, publish_replacement,
-    resolve_editor_source,
+    FileWriteRequest, MAX_EDITABLE_FILE_BYTES, ReplaceRefusal, SaveExpectation,
+    publish_replacement, resolve_editor_source,
 };
 use cagents::repository::{RepoPath, RepositoryError};
 use std::path::Path;
@@ -190,27 +190,38 @@ pub(crate) fn write(
     if !expected(current, &disk_hash) {
         return Ok(FileWriteOutcome::Conflict { disk_hash });
     }
-    let mut changed = None;
+    let accepted = std::cell::Cell::new(disk_hash);
     let published = publish_replacement(
         root,
         &request.path,
         request.content.as_bytes(),
         || {
-            let (current, now) =
-                current_version(root, &request.path).map_err(|error| error.to_string())?;
-            if expected(current, &now) {
-                return Ok(());
+            let (current, now) = current_version(root, &request.path)
+                .map_err(|error| ReplaceRefusal::Failed(error.to_string()))?;
+            if !expected(current, &now) {
+                return Err(ReplaceRefusal::Changed);
             }
-            changed = Some(now);
-            Err(String::new())
+            accepted.set(now);
+            Ok(())
+        },
+        |folder, replaced| {
+            current_version(folder, replaced).is_ok_and(|(_, hash)| hash == accepted.get())
         },
         sync_parent,
     );
-    if let Some(disk_hash) = changed {
-        return Ok(FileWriteOutcome::Conflict { disk_hash });
-    }
-    let published = published
-        .map_err(|error| failure(format!("Couldn't save {}: {error}", name(&request.path))))?;
+    let published = match published {
+        Ok(published) => published,
+        Err(ReplaceRefusal::Changed) => {
+            let (_, disk_hash) = current_version(root, &request.path)?;
+            return Ok(FileWriteOutcome::Conflict { disk_hash });
+        }
+        Err(ReplaceRefusal::Failed(error)) => {
+            return Err(failure(format!(
+                "Couldn't save {}: {error}",
+                name(&request.path)
+            )));
+        }
+    };
     if matches!(request.expected, SaveExpectation::Observed { .. }) {
         return Ok(FileWriteOutcome::SavedObserved {
             revision: FileRevision::of(&published.file).ok(),
