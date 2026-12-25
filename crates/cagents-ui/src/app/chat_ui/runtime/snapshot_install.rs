@@ -593,7 +593,9 @@ impl Runtime {
         self.leave_gone_request();
         self.aim_empty_draft();
         if snapshot.composer != self.snapshot.composer {
-            self.placed_offer = None;
+            let offer = snapshot.composer.as_deref().unwrap_or_default();
+            self.placed_offer = (self.placed_offer.take())
+                .filter(|placed| composer_history::offer_beyond(placed, offer).is_some());
             if self.composer.text().trim().is_empty()
                 && let Some(text) = &snapshot.composer
             {

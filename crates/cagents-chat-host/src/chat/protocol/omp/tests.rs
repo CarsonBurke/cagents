@@ -8155,6 +8155,15 @@ fn returned_messages_and_a_suggestion_are_both_offered() {
         offered(&mut stored, step).as_deref(),
         Some("Then the tests\nCheck the docs\nGo on with the lexer")
     );
+    // Sent on its own, each goes on its own.
+    adapter.ready = true;
+    adapter.receive(json!({"type":"agent_start"})).unwrap();
+    let (sent, _) = hand(&mut adapter, "Then the tests", PromptMode::Queue);
+    let step = adapter.receive(answer(&sent, None)).unwrap();
+    assert_eq!(
+        offered(&mut stored, step).as_deref(),
+        Some("Check the docs\nGo on with the lexer")
+    );
 }
 
 const LEFT_UNREAD: &str = "Oh My Pi changed conversations before it read your message. Send it again if you still want it read.";

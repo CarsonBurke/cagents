@@ -991,17 +991,22 @@ impl Omp {
         self.publish_draft_offers(step);
     }
 
-    fn return_draft(&mut self, text: String, step: &mut Step) {
-        let returned = self.draft_offers.iter().filter(|offer| offer.returned);
-        let after = returned.count();
-        self.draft_offers.insert(
-            after,
-            DraftOffer {
-                text,
+    /// Each message is an offer of its own, as the reader may send one at a time.
+    fn return_drafts<'a>(&mut self, messages: impl Iterator<Item = &'a Handed>, step: &mut Step) {
+        let suggested = self.draft_offers.iter().position(|offer| !offer.returned);
+        let after = suggested.unwrap_or(self.draft_offers.len());
+        let returned = messages
+            .map(|message| message.typed.trim_end())
+            .filter(|words| !words.is_empty())
+            .map(|words| DraftOffer {
+                text: words.into(),
                 returned: true,
-            },
-        );
-        self.publish_draft_offers(step);
+            })
+            .collect::<Vec<_>>();
+        if !returned.is_empty() {
+            self.draft_offers.splice(after..after, returned);
+            self.publish_draft_offers(step);
+        }
     }
 
     /// OMP took the reader's message `said`, and with it the offers it holds.
@@ -1464,10 +1469,7 @@ impl Omp {
                 body,
             )));
         }
-        let words = typed_words(returned.iter().map(|(message, _)| message));
-        if !words.is_empty() {
-            self.return_draft(words, step);
-        }
+        self.return_drafts(returned.iter().map(|(message, _)| message), step);
     }
 
     /// Returns to the reader what the Stop `stop` took back from OMP's queue.

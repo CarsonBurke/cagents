@@ -1700,10 +1700,11 @@ impl Cagents {
                     && let Some(provided) = &runtime.snapshot.composer
                 {
                     let mut text = runtime.composer.text();
+                    let offer = runtime.offer_beyond_draft(provided, &text);
                     if !text.trim().is_empty() {
                         text.push('\n');
                     }
-                    text.push_str(provided);
+                    text.push_str(&offer);
                     runtime.placed_offer = Some(provided.clone());
                     runtime.replace_draft(text_editor::Content::with_text(&text));
                     runtime.adopt_recalled_prompt();

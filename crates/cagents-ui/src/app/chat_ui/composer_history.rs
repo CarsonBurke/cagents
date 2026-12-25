@@ -13,6 +13,18 @@ pub(super) struct EditorDraft {
     plan: Option<u64>,
 }
 
+/// The lines `offer` has besides those of `placed`, which it holds around
+/// them; `None` when it doesn't hold them all.
+pub(super) fn offer_beyond(placed: &str, offer: &str) -> Option<String> {
+    let placed = placed.split('\n').collect::<Vec<_>>();
+    let offer = offer.split('\n').collect::<Vec<_>>();
+    let same = |pair: &(&&str, &&str)| pair.0 == pair.1;
+    let before = placed.iter().zip(&offer).take_while(same).count();
+    let after = placed.len() - before;
+    let end = offer.len().checked_sub(after)?;
+    (before <= end && placed[before..] == offer[end..]).then(|| offer[before..end].join("\n"))
+}
+
 impl Runtime {
     pub(super) fn remember_with_attachments(&mut self, text: String, attachments: Vec<Attachment>) {
         self.history.remember(text, attachments);
@@ -144,6 +156,16 @@ impl Runtime {
         self.replace_draft(composer);
     }
 
+    /// What of the provider's suggested draft `offer` to put below the draft
+    /// `text`: all of it but what this window put there and is there still.
+    pub(super) fn offer_beyond_draft(&self, offer: &str, text: &str) -> String {
+        self.placed_offer
+            .as_deref()
+            .filter(|placed| text.contains(placed))
+            .and_then(|placed| offer_beyond(placed, offer))
+            .unwrap_or_else(|| offer.to_owned())
+    }
+
     /// Replaces the unsent draft, including any draft set aside during recall.
     pub(super) fn replace_edited_draft(&mut self, composer: impl Into<quotes::Composer>) {
         self.replace_draft(composer);
@@ -151,6 +173,7 @@ impl Runtime {
     }
 
     pub(super) fn finish_history_walk_after_send(&mut self, sent: &[Attachment]) {
+        self.placed_offer = None;
         let parked = self.history.finish_send(sent);
         // An empty draft doesn't hold back one that waits.
         if let Some(draft) = parked.filter(|draft| {

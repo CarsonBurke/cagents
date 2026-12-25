@@ -15882,11 +15882,10 @@ fn appended_provider_draft_leaves_history_and_persists_the_visible_text() {
     assert_eq!(app.chat_ui.drafts[&card], unsent);
 }
 
-/// Once in the composer the text is the reader's to edit or clear.
+/// Once in the composer a suggested draft is the reader's to edit or clear.
 #[test]
-fn a_provider_draft_is_offered_until_it_is_in_the_composer() {
+fn a_provider_draft_is_offered_unless_it_was_put_in_the_composer() {
     let (mut app, card, _) = live_app(Some("history"));
-    write(&mut app, card, "my own draft");
     let target = chat_runtime(&app, card).target;
     let offers = |app: &Cagents| {
         visible_text(app, card)
@@ -15900,22 +15899,39 @@ fn a_provider_draft_is_offered_until_it_is_in_the_composer() {
         snapshot.composer = Some(text.into());
         runtime.install_snapshot(Arc::new(snapshot), None);
     };
-    suggest(&mut app, "provider suggestion");
-    assert!(offers(&app));
-    drop(app.update(Message::ChatUi(Action::AppendProviderDraft(target))));
-    write(&mut app, card, "provider's idea, in my words");
-    assert!(!offers(&app));
-    suggest(&mut app, "another suggestion");
-    assert!(offers(&app));
+    let edit = |app: &mut Cagents, text: &str| {
+        app.chat_runtime_mut(target)
+            .unwrap()
+            .replace_draft(text_editor::Content::with_text(text));
+    };
+    let append = |app: &mut Cagents| {
+        drop(app.update(Message::ChatUi(Action::AppendProviderDraft(target))));
+        chat_runtime(app, card).composer.text()
+    };
 
-    write(&mut app, card, "");
-    suggest(&mut app, "a third suggestion");
-    assert_eq!(
-        chat_runtime(&app, card).composer.text(),
-        "a third suggestion"
-    );
-    write(&mut app, card, "");
+    suggest(&mut app, "Review <file>");
+    assert_eq!(chat_runtime(&app, card).composer.text(), "Review <file>");
+    edit(&mut app, "Review main.rs");
     assert!(!offers(&app));
+    // Sent in other words, it can be had again, as when it is suggested again.
+    app.chat_runtime_mut(target)
+        .unwrap()
+        .finish_history_walk_after_send(&[]);
+    suggest(&mut app, "Review <file>");
+    assert!(offers(&app));
+    assert_eq!(append(&mut app), "Review <file>");
+    assert!(!offers(&app));
+
+    // Another beside it adds only what is new.
+    suggest(&mut app, "Check the docs\nReview <file>");
+    assert!(offers(&app));
+    assert_eq!(append(&mut app), "Review <file>\nCheck the docs");
+    assert!(!offers(&app));
+    edit(&mut app, "My own draft");
+    assert!(!offers(&app));
+    suggest(&mut app, "Run the tests");
+    assert!(offers(&app));
+    assert_eq!(append(&mut app), "My own draft\nRun the tests");
 }
 
 #[test]
