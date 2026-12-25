@@ -1208,12 +1208,18 @@ fn tooltip_positioned<'a, Message: 'a>(
 /// loses every child cursor. The transparent front layer owns menu gestures;
 /// the real content retains its native input, cursor and accessibility tree.
 /// Schedule a frame when a stationary right click opens the menu.
+///
+/// `subject` is what the menu acts on, such as a row's path or a pane's card.
+/// A row that takes another's place in a list closes the menu open on that one.
+/// Leave out what changes about the same subject, such as its title, status or
+/// place, or an open menu closes as it changes.
 pub fn context_menu<'a, Message: Clone + 'static>(
+    subject: impl std::hash::Hash,
     content: impl Into<Element<'a, Message>>,
     menu: Vec<widget::menu::Tree<Message>>,
 ) -> Element<'a, Message> {
     Effect {
-        content: layer(content.into(), context_menu::surface(menu)),
+        content: layer(content.into(), context_menu::surface(subject, menu)),
         kind: Kind::ContextMenu,
         tip: None,
         on_focused_key: None,
@@ -1224,11 +1230,12 @@ pub fn context_menu<'a, Message: Clone + 'static>(
 /// [`context_menu`] whose entries are built only when the menu opens, for
 /// rows whose menu would otherwise be assembled on every view.
 pub fn context_menu_lazy<'a, Message: Clone + 'static>(
+    subject: impl std::hash::Hash,
     content: impl Into<Element<'a, Message>>,
     builder: impl Fn() -> Vec<widget::menu::Tree<Message>> + 'a,
 ) -> Element<'a, Message> {
     Effect {
-        content: layer(content.into(), context_menu::lazy_surface(builder)),
+        content: layer(content.into(), context_menu::lazy_surface(subject, builder)),
         kind: Kind::ContextMenu,
         tip: None,
         on_focused_key: None,

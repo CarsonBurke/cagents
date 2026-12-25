@@ -278,6 +278,12 @@ pub fn menu_items<
     }
     let key_class = theme::Text::Custom(key_style);
 
+    // cagents: wide enough for the label and its shortcut.
+    fn item_width(label: &str, key: &str) -> u16 {
+        ((label.chars().count() + key.chars().count()) as f32 * 8.5 + 80.0).clamp(240.0, 480.0)
+            as u16
+    }
+
     let size = children.len();
 
     children
@@ -291,8 +297,7 @@ pub fn menu_items<
                 MenuItem::Button(label, icon, action) => {
                     let l: Cow<'static, str> = label.into();
                     let key = find_key(&action, key_binds);
-                    let width = ((l.chars().count() + key.chars().count()) as f32 * 8.5 + 80.0)
-                        .clamp(240.0, 480.0) as u16;
+                    let width = item_width(&l, &key);
                     let name = l.clone();
                     let mut items = vec![
                         widget::text(l)
@@ -335,8 +340,7 @@ pub fn menu_items<
                     let l: Cow<'static, str> = label.into();
 
                     let key = find_key(&action, key_binds);
-                    let width = ((l.chars().count() + key.chars().count()) as f32 * 8.5 + 80.0)
-                        .clamp(240.0, 480.0) as u16;
+                    let width = item_width(&l, &key);
 
                     let name = l.clone();
                     let mut items = vec![
@@ -380,6 +384,7 @@ pub fn menu_items<
                     let label: Cow<'static, str> = label.into();
                     let name = label.clone();
                     let key = find_key(&action, key_binds);
+                    let width = item_width(&label, &key);
                     let mut items = vec![
                         if value {
                             widget::icon::from_name("object-select-symbolic")
@@ -424,6 +429,7 @@ pub fn menu_items<
                     let message = action.message();
                     let mut tree =
                         MenuTree::from(Element::from(menu_button(items).on_press(message.clone())))
+                            .width(width)
                             .named(name);
                     tree.checked = Some(value);
                     tree.keyboard_action = Some(RcWrapper::new(message));

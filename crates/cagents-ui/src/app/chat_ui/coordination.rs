@@ -2989,7 +2989,8 @@ impl Runtime {
                 ],
             )
         };
-        crate::ui_controls::owned(owner, crate::interaction::context_menu_lazy(card, menu))
+        let card = crate::interaction::context_menu_lazy(&owner, card, menu);
+        crate::ui_controls::owned(owner, card)
     }
 
     fn spawn_row(&self, step: &Step, spawn: &Spawn, status: ToolStatus, output: &str) -> Row {
@@ -3351,7 +3352,8 @@ impl Runtime {
             }
             widget::menu::items(&HashMap::new(), entries)
         };
-        crate::ui_controls::owned(owner, crate::interaction::context_menu_lazy(line, menu))
+        let line = crate::interaction::context_menu_lazy(&owner, line, menu);
+        crate::ui_controls::owned(owner, line)
     }
 
     /// What a row's open detail says first: how its step went, in a
@@ -3468,7 +3470,11 @@ impl Runtime {
             entries.push(widget::menu::Item::Button(shows, None, command(false)));
             widget::menu::items(&HashMap::new(), entries)
         };
-        Some(crate::interaction::context_menu_lazy(row, menu))
+        Some(crate::interaction::context_menu_lazy(
+            (self.target, &turn.key),
+            row,
+            menu,
+        ))
     }
 
     /// How the agents a step started are doing now, for as long as this

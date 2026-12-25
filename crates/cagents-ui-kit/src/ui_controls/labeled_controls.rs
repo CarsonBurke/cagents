@@ -205,14 +205,21 @@ impl<Message> Widget<Message, Theme, Renderer> for LabeledControls<'_, Message> 
         shell: &mut Shell<'_, Message>,
         viewport: &Rectangle,
     ) {
-        for ((child, state), layout) in self
+        for ((child, state), child_layout) in self
             .children
             .iter_mut()
             .zip(&mut tree.children)
             .zip(layout.children())
         {
             child.as_widget_mut().update(
-                state, event, layout, cursor, renderer, clipboard, shell, viewport,
+                state,
+                event,
+                child_layout.with_virtual_offset(layout.virtual_offset()),
+                cursor,
+                renderer,
+                clipboard,
+                shell,
+                viewport,
             );
         }
     }
@@ -229,10 +236,14 @@ impl<Message> Widget<Message, Theme, Renderer> for LabeledControls<'_, Message> 
             .iter()
             .zip(&tree.children)
             .zip(layout.children())
-            .map(|((child, state), layout)| {
-                child
-                    .as_widget()
-                    .mouse_interaction(state, layout, cursor, viewport, renderer)
+            .map(|((child, state), child_layout)| {
+                child.as_widget().mouse_interaction(
+                    state,
+                    child_layout.with_virtual_offset(layout.virtual_offset()),
+                    cursor,
+                    viewport,
+                    renderer,
+                )
             })
             .max()
             .unwrap_or_default()
@@ -248,16 +259,22 @@ impl<Message> Widget<Message, Theme, Renderer> for LabeledControls<'_, Message> 
         cursor: mouse::Cursor,
         viewport: &Rectangle,
     ) {
-        for ((child, state), layout) in self
+        for ((child, state), child_layout) in self
             .children
             .iter()
             .zip(&tree.children)
             .zip(layout.children())
-            .filter(|(_, layout)| layout.bounds().intersects(viewport))
+            .filter(|(_, child_layout)| child_layout.bounds().intersects(viewport))
         {
-            child
-                .as_widget()
-                .draw(state, renderer, theme, style, layout, cursor, viewport);
+            child.as_widget().draw(
+                state,
+                renderer,
+                theme,
+                style,
+                child_layout.with_virtual_offset(layout.virtual_offset()),
+                cursor,
+                viewport,
+            );
         }
     }
 

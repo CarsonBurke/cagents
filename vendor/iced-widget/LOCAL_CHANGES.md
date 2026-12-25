@@ -223,6 +223,8 @@ pinned upstream `Scrollable` animates wheel notches natively.
 Text selected with the pointer becomes the desktop's primary selection once the
 button is let go, and a middle click puts the caret there and pastes it, as in
 other Linux text fields. libcosmic's `text_input` does the same.
+The selection is read at the first frame after the button is let go: until then
+the drag's last step can be a message the application has yet to apply.
 Coverage: `ui_controls::editable::tests` in `crates/cagents-ui-kit`. Remove this
 when upstream's `TextEditor` handles the primary selection.
 

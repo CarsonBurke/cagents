@@ -242,7 +242,10 @@ impl Runtime {
             Some(handle) => {
                 let image = ImageRef::Transcript(self.target, handle.id());
                 let path = clipboard::has_copyable_path(self, &item.content);
-                crate::interaction::context_menu_lazy(tile, move || {
+                // The picture's own identity, which outlasts its row's: that
+                // changes when the item is published again.
+                let picture = (self.target, &item.id);
+                crate::interaction::context_menu_lazy(picture, tile, move || {
                     clipboard::menu(image, path, false)
                 })
             }

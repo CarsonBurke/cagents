@@ -714,7 +714,7 @@ impl<'a> View<'a> {
         .on_press_maybe(self.gated(Action::Click(row.card.clone())));
         let mut button = owned(row.card.clone(), hover_reveal::region(button, &hover));
         if let Some((queue, item)) = steward.zip(entry.item) {
-            button = context_menu_lazy(button, move || {
+            button = context_menu_lazy(&row.card, button, move || {
                 let choices = state.steward_choices(queue, item, selected);
                 steward_ui::menu_choices(&choices, Action::Steward)
             });

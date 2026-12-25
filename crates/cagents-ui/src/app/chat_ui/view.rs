@@ -2097,7 +2097,7 @@ fn queue_row<'a>(row: QueueRow<'a>, ends: QueueRowEnds<'a>) -> Element<'a, Messa
     let files = row.files();
     let preview: Cow<'a, str> = row.title().into_owned().into();
     let QueueRow {
-        key: _,
+        key,
         timing,
         text,
         full,
@@ -2259,7 +2259,7 @@ fn queue_row<'a>(row: QueueRow<'a>, ends: QueueRowEnds<'a>) -> Element<'a, Messa
         fill,
         design::RADIUS_S,
     );
-    crate::interaction::context_menu_lazy(line, move || {
+    crate::interaction::context_menu_lazy(key, line, move || {
         widget::menu::items(
             &HashMap::new(),
             controls
