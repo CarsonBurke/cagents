@@ -440,6 +440,9 @@ pub enum Action {
     ProbeFigures(Target),
     /// What a device's daemon said of the images asked about.
     FiguresProbed(Target, Vec<images::figure::Probed>),
+    /// A picture a person waits for lacks memory that Markdown images out of
+    /// sight hold.
+    MakeImageRoom,
     /// A while after a Markdown image could not be shown: it is looked at
     /// again if it is still near the viewport.
     RecheckFigure(Target, u64),
@@ -1158,6 +1161,7 @@ impl Action {
             Self::RecheckPagePreview(..) => "RecheckPagePreview",
             Self::ProbeFigures(..) => "ProbeFigures",
             Self::FiguresProbed(..) => "FiguresProbed",
+            Self::MakeImageRoom => "MakeImageRoom",
             Self::RecheckFigure(..) => "RecheckFigure",
             Self::FigureOutOfSight => "FigureOutOfSight",
             Self::Figure(..) => "Figure",
@@ -1422,6 +1426,7 @@ impl Action {
                 | Self::RecheckPagePreview(..)
                 | Self::ProbeFigures(..)
                 | Self::FiguresProbed(..)
+                | Self::MakeImageRoom
                 | Self::RecheckFigure(..)
                 | Self::FigureOutOfSight
                 | Self::SelectionPrepared(..)
