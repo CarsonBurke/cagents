@@ -265,6 +265,7 @@ impl Cagents {
             Ok(GitHubRead {
                 availability: GitHubAvailability::NotAssociated,
                 head_repositories: Vec::new(),
+                remotes: Some(Vec::new()),
             }),
         )
     }
@@ -291,6 +292,7 @@ impl Cagents {
             // around the folder.
             _ if project.kind == ProjectKind::Folder => {
                 state.heads.clear();
+                remotes = Some(Vec::new());
                 GitHubAvailability::NotAssociated
             }
             Ok(read) => {

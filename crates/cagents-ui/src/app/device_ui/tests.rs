@@ -7872,6 +7872,7 @@ fn a_localhost_link_in_a_device_window_opens_the_devices_port() {
         format!("Port {there} on links-test opens as port {here} on this computer.")
     );
 }
+
 /// The folder is read as what it is on the device, whatever this window or the
 /// registry had it for.
 #[test]
@@ -7926,7 +7927,7 @@ fn a_device_folder_follows_its_own_repository() {
         assert_eq!(row.repository, folder);
         assert!(row.unreachable.is_none());
         // One asked for before the repository went may answer after.
-        app.device_statuses_read(project, Ok(vec![(folder.clone(), status.clone())]));
+        drop(app.device_statuses_read(project, Ok(vec![(folder.clone(), status.clone())])));
         let row = app.sidebar_model.project(project).unwrap();
         assert_eq!(
             row.worktrees.iter().any(|tree| tree.shows_status(&status)),
