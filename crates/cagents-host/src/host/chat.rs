@@ -2985,7 +2985,7 @@ impl RetainedStart {
             &self.handle,
             &self.expected,
             true,
-            Instant::now() + Duration::from_secs(15),
+            Instant::now() + OPENING_SAVED,
             || {
                 crate::daemon::termination_requested()
                     || host
@@ -3152,6 +3152,13 @@ fn saved_conversation_status(
     }
     None
 }
+
+/// How long a provider may take to open a saved conversation. A long one is
+/// read whole first, and the actor watches that: it fails a provider that says
+/// nothing for a while, and this wait ends with it. So this only has to end
+/// before the client that asked stops waiting for the reply; see
+/// `CHAT_ATTACH_TIMEOUT` in `chat::client`.
+const OPENING_SAVED: Duration = Duration::from_secs(55);
 
 /// With `require_ready`, confirmation also waits for the provider to answer
 /// initialize, for a caller that goes on to require a ready provider.
