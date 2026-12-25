@@ -1,4 +1,4 @@
-use crate::github_identity::PullRequestKey;
+use crate::github_identity::{PullRequestKey, issue_urls, pull_request_urls};
 
 /// An issue or pull request as a person or another command gives it: by its
 /// number, or by its link, which names its repository too.
@@ -13,11 +13,13 @@ impl std::str::FromStr for Numbered {
 
     fn from_str(value: &str) -> Result<Self, String> {
         if value.contains("://") {
-            return PullRequestKey::from_url(value)
-                .or_else(|_| PullRequestKey::from_issue_url(value))
+            return pull_request_urls(value)
+                .into_iter()
+                .chain(issue_urls(value))
+                .next()
                 .map(Self::Link)
-                .map_err(|_| {
-                    "use a link that ends in /OWNER/REPOSITORY/pull/NUMBER or /issues/NUMBER".into()
+                .ok_or_else(|| {
+                    "use a link such as https://github.com/OWNER/REPOSITORY/pull/NUMBER".into()
                 });
         }
         value
@@ -44,7 +46,7 @@ pub enum GhCommand {
         /// Repository owner/name. Required with a number, so a cached read needs no discovery request.
         #[arg(short = 'R', long = "repo")]
         repository: Option<String>,
-        /// GitHub host (defaults to github.com); enterprise hosts are supported.
+        /// GitHub host of -R; a link names its own. Enterprise hosts are supported.
         #[arg(long, default_value = "github.com")]
         hostname: String,
     },
@@ -63,7 +65,7 @@ pub enum GhCommand {
         /// Repository owner/name. Required unless a link names it.
         #[arg(short = 'R', long = "repo")]
         repository: Option<String>,
-        /// GitHub host (defaults to github.com); enterprise hosts are supported.
+        /// GitHub host of -R; a link names its own. Enterprise hosts are supported.
         #[arg(long, default_value = "github.com")]
         hostname: String,
     },
