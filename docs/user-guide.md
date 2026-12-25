@@ -1154,7 +1154,8 @@ branch changes. That page lists its commits and the diff of each file against
 the branch it started from, followed by the files that aren't committed yet,
 marked "Uncommitted". `↓` and `↑` there open the next and the previous branch,
 and `Escape` goes back to the list. **Open worktree** is on the page and in the
-row's menu.
+row's menu. If there is nothing to open, or the worktree is open already, a
+notice says so.
 
 A pull request opened from here shows its description with the pictures, then
 the files it changes; press one for its diff. The box beneath has the keyboard.

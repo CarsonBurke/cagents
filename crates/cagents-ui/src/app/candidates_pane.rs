@@ -470,6 +470,9 @@ impl Cagents {
             }
             Effect::Show(card) => self.open_candidate(card),
             Effect::Work(action) => self.update_work_ui(*action),
+            Effect::Board(crate::work_ui::Effect::OpenWorktree { project, path }) => {
+                self.open_listed_worktree(project, path)
+            }
             Effect::Board(effect) => self.work_effect(effect),
             Effect::SavePullRequestFilter(filter) => self.save_candidates_filter(filter),
             Effect::List(ticket, known) => {
@@ -542,6 +545,7 @@ impl Cagents {
         let worktree = item
             .and_then(|item| item.worktree.as_ref())
             .map(|worktree| worktree.path.clone());
+        let title = item.map(|item| item.title().into_owned());
         let filed = self.candidates_ui.filed_from(&card).map(|filed| filed.id);
         if pull_request.is_none()
             && let Some(filed) = filed
@@ -566,11 +570,57 @@ impl Cagents {
             return self.review_candidate(project, card, number);
         }
         match destination {
+            Some(Destination::Worktree(path)) => self.open_listed_worktree(card.project, path),
             Some(destination) => {
                 self.update_work_ui(crate::work_ui::Action::OpenDestination(card, destination))
             }
-            None => Task::none(),
+            None => {
+                let said = match title {
+                    Some(title) => nothing_to_open(&title, !self.git_is_here(&card.project)),
+                    None => "That work isn’t in Candidates any more.".to_owned(),
+                };
+                self.status = Some(TransientNotice::success(Raised::Asked, said));
+                Task::none()
+            }
         }
+    }
+
+    /// Whether the project at `repository` is one this computer's Git reads.
+    fn git_is_here(&self, repository: &Path) -> bool {
+        self.sidebar_model.device.is_none()
+            && !(self.sidebar_model.projects.iter())
+                .find(|project| project.repository == repository)
+                .is_some_and(|project| self.project_is_elsewhere(project.id))
+    }
+
+    /// Opens a worktree from the list, and says so when that changes nothing
+    /// on screen.
+    fn open_listed_worktree(&mut self, project: PathBuf, path: PathBuf) -> Task<Message> {
+        let in_front = |app: &Self| {
+            (
+                app.active_workspace.clone(),
+                app.durable.active_channel,
+                app.workspace.focused(),
+                app.slots_target(),
+            )
+        };
+        let before = in_front(self);
+        // What opening it says is told from what was said before.
+        let said = self.status.take();
+        let opened = self.work_effect(crate::work_ui::Effect::OpenWorktree {
+            project,
+            path: path.clone(),
+        });
+        if self.status.is_none() {
+            self.status = if in_front(self) == before {
+                // A refused one leaves the window where it was, elsewhere.
+                let shown = self.active_workspace.as_deref() == Some(path.as_path());
+                Some(worktree_stayed(&path, shown))
+            } else {
+                said
+            };
+        }
+        opened
     }
 
     /// Opens what the branch of `card` changes in the pane its project's pull
@@ -639,10 +689,7 @@ impl Cagents {
                 .into_iter()
                 .map(|effect| match effect {
                     PageEffect::OpenWorktree(path) => {
-                        self.work_effect(crate::work_ui::Effect::OpenWorktree {
-                            project: project.clone(),
-                            path,
-                        })
+                        self.open_listed_worktree(project.clone(), path)
                     }
                     effect => read_git(effect, move |action| Message::BranchPage(visit, action)),
                 })
@@ -1004,6 +1051,38 @@ impl Cagents {
             // The list and page read the promotion back, or the failure
             // leaves the candidate open to promote again.
             |_| Action::Refresh,
+        )
+    }
+}
+
+/// Why pressing the row of the work called `title` opens nothing: it has no
+/// worktree, and what its branch changes can't be told, as Git is on another
+/// computer or has nothing to compare it with.
+fn nothing_to_open(title: &str, elsewhere: bool) -> String {
+    let why = if elsewhere {
+        "what it changes can be read only on its own computer"
+    } else {
+        "its project has no main branch to compare it with"
+    };
+    format!("“{title}” has no worktree to open, and {why}.")
+}
+
+/// What to say when opening the worktree at `path` changed nothing on screen:
+/// it was `shown` already, or it could not be opened.
+fn worktree_stayed(path: &Path, shown: bool) -> TransientNotice {
+    let name = path.file_name().unwrap_or(path.as_os_str());
+    let name = name.to_string_lossy();
+    if shown {
+        TransientNotice::success(
+            Raised::Asked,
+            format!("The worktree “{name}” is already open here."),
+        )
+    } else {
+        TransientNotice::warning(
+            Raised::Asked,
+            format!(
+                "The worktree “{name}” didn’t open. Its folder may have been moved or deleted."
+            ),
         )
     }
 }
@@ -1643,6 +1722,52 @@ mod tests {
         let action = crate::pull_request_review::Action::OpenNumber(7);
         drop(app.update(Message::PullRequestReview { card: pane, action }));
         assert_eq!(shown(&app), None);
+    }
+
+    /// A row that leads nowhere says why, and so does one whose worktree is
+    /// open already.
+    #[test]
+    fn a_row_that_changes_nothing_on_screen_says_so() {
+        let (mut app, project) = crate::app::tests::pull_request_test_app(&[]);
+        let said = |app: &mut Cagents| app.status.take().map(|notice| notice.message);
+        // One the sidebar doesn't list opens by its path alone.
+        let open = Effect::Board(crate::work_ui::Effect::OpenWorktree {
+            project: "/unlisted".into(),
+            path: "/repo".into(),
+        });
+        drop(app.candidates_effect(open.clone()));
+        assert_eq!(said(&mut app), None);
+        drop(app.candidates_effect(open));
+        assert_eq!(
+            said(&mut app).as_deref(),
+            Some("The worktree “repo” is already open here.")
+        );
+        assert_eq!(
+            worktree_stayed(Path::new("/repo/zoom"), false).message,
+            "The worktree “zoom” didn’t open. Its folder may have been moved or deleted."
+        );
+
+        let card = CardRef {
+            project: "/repo".into(),
+            key: crate::work::ItemKey::Branch("fix/zoom".into()),
+        };
+        drop(app.open_candidate(card));
+        assert_eq!(
+            said(&mut app).as_deref(),
+            Some("That work isn’t in Candidates any more.")
+        );
+        assert!(app.sidebar_model.project(project).is_some());
+        assert!(app.git_is_here(Path::new("/repo")));
+        assert_eq!(
+            nothing_to_open("Keep the zoom", false),
+            "“Keep the zoom” has no worktree to open, and its project has no main branch to \
+             compare it with."
+        );
+        assert_eq!(
+            nothing_to_open("Keep the zoom", true),
+            "“Keep the zoom” has no worktree to open, and what it changes can be read only on \
+             its own computer."
+        );
     }
 
     /// Whether feedback on its way arrives is not known yet, so the window
