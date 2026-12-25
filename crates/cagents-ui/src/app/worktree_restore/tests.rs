@@ -213,13 +213,14 @@ fn restoring_gives_the_pane_in_front_the_keyboard() {
     use keyboard::key::Named;
 
     for left in [false, true] {
-        let mut app = crate::app::tests::context_inspector_test_app(false);
+        // Its project gives the sidebar a search to go to.
+        let (mut app, _) = crate::app::tests::pull_request_test_app(&[]);
         drop(app.new_native_chat(crate::agent::Provider::Claude, Some("/repo".into())));
         drop(app.workspace.resize_viewport(1600.0));
         let chat = app.workspace.focused().unwrap();
         let id = offer(&mut app, vec![deleted("feature")]).unwrap();
         let entry = app.notices.recent().next().unwrap().id;
-        let button = widget::Id::from(chrome_ui::notice_restore_id(entry));
+        let button = widget::Id::from(format!("row.{}", chrome_ui::notice_restore_id(entry)));
         let mut window = Keyboard::new(&mut app);
         window.press(Named::Shift);
         window.focus(&button);
