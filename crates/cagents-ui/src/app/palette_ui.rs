@@ -144,6 +144,9 @@ struct Entry {
     search: String,
     /// Other words that find it, lowercased; see [`ranking::other_names`].
     also: &'static [&'static str],
+    /// The names of what can be chosen where it leads, lowercased; see
+    /// [`Cagents::palette_choices`].
+    choices: &'static [&'static str],
     kind: ranking::Kind,
     detail: Detail,
     message: Message,
@@ -1987,6 +1990,7 @@ impl Cagents {
         Entry {
             search: matching::lowercase(search_label(&label, moving)),
             also: ranking::other_names(&message),
+            choices: self.palette_choices(&message),
             kind: ranking::Kind::of(&message),
             label,
             detail: match message {
@@ -2007,6 +2011,19 @@ impl Cagents {
                 _ => (recent, common),
             },
             message,
+        }
+    }
+
+    /// The names of a choice `message` leads to, for one people know by
+    /// another name than the command's, while the chat in front offers it.
+    fn palette_choices(&self, message: &Message) -> &'static [&'static str] {
+        match message {
+            Message::RunCommand(Command::ChatPermissions)
+                if self.composing_chat_offers_allowed_only() =>
+            {
+                ranking::ALLOWED_ONLY_NAMES
+            }
+            _ => &[],
         }
     }
 
@@ -2049,7 +2066,10 @@ impl Cagents {
                 } else {
                     #[cfg(test)]
                     SCORES.with(|scores| scores.set(scores.get() + 1));
-                    (ranked.rate(&entry.search, entry.also)?, entry.kind)
+                    (
+                        ranked.rate(&entry.search, entry.also, entry.choices)?,
+                        entry.kind,
+                    )
                 };
                 // Of two that answer alike, the shorter is the closer.
                 let length = if query.is_empty() || moving {
@@ -3236,8 +3256,15 @@ impl Cagents {
             self.recently_closed.remove(index);
             return self.open_utility_card(card.kind);
         }
+        // Asked for from another folder than it was closed in, as from the
+        // notice of its close, a chat goes back to its own.
+        let elsewhere = saved_scope != scope
+            && matches!(
+                saved_scope,
+                Some(WorkspaceDestination::Worktree(_) | WorkspaceDestination::Folder(_))
+            );
         if let Some(entry) = self.kept_chat_entry(id)
-            && self.kept_chat_lost_checkout(&entry)
+            && (elsewhere || self.kept_chat_lost_checkout(&entry))
         {
             return self.reopen_kept_chat(entry);
         }
@@ -3344,7 +3371,7 @@ impl Cagents {
     }
 
     /// The draft a closed terminal came from, where it is kept, or `card`.
-    fn returned_reopen_origin(&self, card: &CardState) -> CardId {
+    pub(super) fn returned_reopen_origin(&self, card: &CardState) -> CardId {
         match &card.kind {
             CardKind::Terminal(terminal) => self
                 .terminal_return_draft(terminal.id, None)
@@ -3366,17 +3393,27 @@ impl Cagents {
             .map(|entry| entry.card)
     }
 
+    /// Whether the terminal the chat `card` was switched to is still open. It
+    /// gives back what the chat kept once it is switched back.
+    pub(super) fn kept_beside_open_terminal(&self, card: CardId) -> bool {
+        self.durable
+            .kept_chat_drafts
+            .get(&card)
+            .and_then(|draft| draft.returned_terminal)
+            .is_some_and(|returned| {
+                self.durable.cards.iter().any(|card| {
+                    card.existence.is_open()
+                        && matches!(&card.kind, CardKind::Terminal(terminal) if terminal.id == returned)
+                })
+            })
+    }
+
     fn can_reopen_kept_chat_here(
         &self,
         entry: &crate::persistence::SavedConversation,
         scope: Option<WorkspaceDestination>,
     ) -> bool {
-        if let Some(returned) = self.durable.kept_chat_drafts[&entry.card].returned_terminal
-            && self.durable.cards.iter().any(|card| {
-                card.existence.is_open()
-                    && matches!(&card.kind, CardKind::Terminal(terminal) if terminal.id == returned)
-            })
-        {
+        if self.kept_beside_open_terminal(entry.card) {
             return false;
         }
         let directory = &entry.session.launch.recipe.working_directory;

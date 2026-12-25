@@ -410,18 +410,24 @@ Point at a header, or tab to its grip, to show the grip: drag the grip, or press
 **Alt+Up** or **Alt+Down** while it has focus, to move the section. The window
 remembers the order and which sections are expanded.
 
+A pane opened beside one whose inspector already shows the same worktree starts
+with its own closed.
+
 Drag the inspector's edge to change its width, or double-click it for the default.
 Drag it well past its narrowest to close it. While the edge has focus, the
 left and right arrow keys move it. In a pane too narrow to show both, the inspector
 floats over the side. The sidebar's edge works the same way.
 
-- **Environment** always heads the inspector. Its header names the device the
-  pane works on, or shows only its icon in a narrow inspector, and ends with
-  the pane's controls: a new terminal in its folder, open in your editor, show
-  in the file manager, and the inspector toggle. Expand it for the project, its folder and the branch with its
-  upstream.
-- **Source control**, **Files** and **Search** share one section, titled for the view shown,
-  behind a switch in its header. In a chat it shows a worktree of the chat's work
+- The header names the pane's branch and ends with the **⋯** menu and the
+  inspector toggle. The menu opens a terminal in the pane's folder, opens the
+  folder in your editor or the file manager, copies the branch, and shows the
+  folder's details: the project, its path and the branch with its upstream. For
+  a pane on another device the header names that device instead. It names the
+  pane's folder when the section beneath shows a different worktree, or when you
+  moved another section above that one. Press either for the same details.
+- **Source control**, **Files** and **Search** share one section, behind a
+  switch in the inspector's header, or in the section's own when the header
+  names a device or a folder. In a chat it shows a worktree of the chat's work
   and names its branch, after the number of the pull request in **Work** it
   belongs to. Folding it folds it in every chat in the window. In a
   terminal or an editor, which follows no chat, it opens by default, and
@@ -561,10 +567,12 @@ of the one that was open. One opened from [Candidates](#candidates) goes on to
 the next one listed there instead, whichever project it is in, and Candidates
 keeps its order meanwhile.
 
-A pull request opens on its description. Its start is shown whole, and so is a
-section of a few lines of text. A longer one is a single line, the heading and the first
-sentence, which opens in place when you press it. **Expand all sections**, above the description, opens
-them all, and descriptions you read later start the way you left it. Choosing a
+A pull request opens on its description. Its start is shown whole, and so are the
+section that says what changes, under a heading such as **What changes** or
+**Summary**, and any of a few lines of text. A longer one is a single line, the
+heading and the first sentence, which opens in place when you press it. **Expand
+all sections**, above the description or, with the files hidden, in the **…**
+menu, opens them all, and descriptions you read later start the way you left it. Choosing a
 file shows its diff instead; **Description**, above the files, leads back.
 Pictures are links, and a description with parts written in HTML, which aren't
 shown, says so and links to GitHub.
@@ -712,7 +720,7 @@ menu.
 
 ### Work on a pull request's code
 
-**Check out pull request** in the PR header opens the pull request's own branch in
+**Check out pull request** in the header's **…** menu opens the pull request's own branch in
 a worktree. Commits that you or an agent push from there go to that pull request.
 If you can't push to it, or its branch was deleted, you get a local `pr/N` branch
 instead, as you do if your own branch of that name has commits the pull request
@@ -2177,6 +2185,15 @@ agent has ended in a terminal pane continues in chat in that pane's place, as
 **Switch to chat** on the pane does. Claude's own
 resume list in a terminal leaves out chats you had here, so use this one for them.
 
+A closed chat with a message you didn't send says **Unsent message**, or **May
+not have been sent** when the agent might already have it. One you never sent
+anything in is listed by how its message begins. Search finds the words you
+wrote. Opening the chat puts the text and files back in the message box and
+sends nothing. If the chat is open in another window, choosing it copies the
+text, so you can paste it there. Unsent messages are kept for 30 days in the
+window you wrote them in. If the chat's folder is gone, the message opens in a
+new chat in the open project.
+
 If the folder a Claude chat ran in is gone, the chat opens to
 read and names the folder. Put the folder back, then press **Resume
 chat**.
@@ -2422,8 +2439,9 @@ chats can do.
 
 Speak messages directly into a native chat composer without sending audio off
 your machine. Speech recognition runs locally in the companion `cagents-dictate`
-helper, which starts when you dictate. The microphone stops when you do. The
-helper stays ready for two minutes, using about 900 MB of memory, and then exits.
+helper, which starts when you dictate. The microphone closes a quarter of a second
+after you stop, so that your last word isn't cut off; **Discard** closes it at once.
+The helper stays ready for two minutes, using about 900 MB of memory, and then exits.
 
 - **Start and stop:** click the microphone button beside the chat composer,
   press `Ctrl+Shift+Space` (`Cmd+Shift+Space` on macOS), or run **Dictate** from
@@ -2620,7 +2638,8 @@ A chat offers what its agent supports:
 - **Antigravity**: its models, thinking levels and modes, approvals, stop, and
   images where it accepts them. Choosing **Always proceed**, or leaving it for a
   mode that asks, restarts Antigravity on the same chat once any running turn
-  ends, and the chat keeps that choice when it is reopened.
+  ends, and the chat keeps that choice when it is reopened. If your organization
+  requires approval for something, Antigravity still asks for it.
 
 Usage and cost are what the agent reports.
 
@@ -2628,6 +2647,7 @@ In a Codex chat, `/goal` followed by what to finish gives Codex a goal, which it
 keeps working on turn after turn until it is done. `/goal` alone shows the goal,
 and `/goal pause`, `/goal resume` and `/goal clear` pause it, carry on and drop
 it; each also works while Codex is busy. A new goal replaces the old one.
+A model you pick while Codex works on a goal counts from the goal's next turn.
 Stopping Codex pauses its goal too, as does an update that interrupts it or a
 message that does, until you send `/goal resume`. Closing the chat doesn't.
 A goal belongs to the account it was set on: after moving the chat to another
@@ -2652,19 +2672,26 @@ path.
   copy the selected text. Double-click selects a word; triple-click selects
   a paragraph. Shift-click extends the selection, and dragging beyond the
   transcript scrolls it. `Ctrl+A` selects the transcript when its text has
-  focus. Each code block also has its own **Copy** button.
+  focus. Each code block also has its own **Copy** button. On Linux, a middle
+  click pastes the text you last selected with the pointer, whatever you last
+  copied.
 - With chat focused, `Ctrl+F` searches the whole chat: messages,
   commands and tool input and output, changes, reasoning and agents' reports.
   The count is of messages and steps that contain the text. The title a pull
   request or issue link shows, and formatted text inside steps that start or
-  message agents, count once that part is loaded. Matches run from the newest:
-  Enter goes to the next older one, Shift+Enter to the next newer one, and
-  Escape closes find. The match you are at opens if it is folded, and folds
+  message agents, count once that part is loaded. Enter goes down through the
+  matches in a message, then to the next older message that has one;
+  Shift+Enter goes back the same way, and Escape closes find. The count says
+  where you are, such as `2 of 5 in message 1 of 24`, or `2/5 · 1/24` in a
+  narrow chat; `5+` means the message may hold more, as while it is still being
+  written. The match you are at opens if it is folded, and folds
   again when you move on. A line below the text says when part of the chat isn't
   searched.
 - Right-click the text of a chat to **Copy** it or to **Quote in your message**,
   which puts it there as a quotation to write under. The menu is for what is
-  selected, or for the paragraph you clicked where nothing is.
+  selected, or for the paragraph you clicked where nothing is. Right-click the
+  message field to **Cut**, **Copy**, **Paste** or **Select all**; images in
+  the text you cut or copy go with it into another message.
 - **Home** and **End** go to the start and end of the chat while the
   message field is empty; with a draft they move the cursor, and `Ctrl+Home`
   and `Ctrl+End` (`Cmd+Home` and `Cmd+End` on macOS) move the chat.
@@ -2690,7 +2717,10 @@ path.
   side answers, comments and previewed files. **Enter** opens the focused link.
   On a pull request in a message, **Space** or the **Menu** key shows its card
   and moves to the card's buttons; **Escape** closes it and returns to the link.
-  **Space** opens any other link.
+  **Space** opens any other link. In a previewed file and in a pull request's
+  description, the arrow keys, **Page Up**, **Page Down**, **Home** and **End**
+  still scroll while a link has the keyboard. Tab stops on a description itself
+  when it is longer than its pane and has nothing else to stop on.
 - Drop files anywhere on a chat, or choose them from the composer's **+** menu,
   to attach them. In a device window, files from this computer are sent to the
   device first. A folder can't be sent there, so the composer names it as left out.
@@ -2745,7 +2775,9 @@ bring the tab back; when you closed several tabs of one channel, each click
 brings back one, first a chat that waits for you. From wherever you are,
 **Ctrl+Shift+Z** brings the tab back, as does going to the chat from a
 notification or search. A chat that is done and that you have seen closes with
-its tab; **Ctrl+Shift+Z** or **Resume chat** opens it again.
+its tab; **Ctrl+Shift+Z** or **Resume chat** opens it again. If it had a message
+you didn't send, a notice says the message is kept, and **Reopen** on it brings
+the chat back. Later, find it in **Resume chat**.
 
 **End chat**, in a tab's menu and the command palette, stops a chat that is
 still working. It asks first. If the background service doesn't answer, cagents

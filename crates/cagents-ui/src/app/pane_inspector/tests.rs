@@ -1675,8 +1675,8 @@ fn panel_and_controls(
 }
 
 /// The toggle ends the open card's toolbar, in the card's top-right
-/// corner at the card's padding, a toolbar control the size of the
-/// quick actions beside it and level with them.
+/// corner at the card's padding, a toolbar control level with the controls
+/// beside it.
 #[test]
 fn the_open_inspectors_toggle_ends_its_toolbar() {
     let size = iced::Size::new(1400.0, 800.0);
@@ -1706,7 +1706,7 @@ fn the_open_inspectors_toggle_ends_its_toolbar() {
         (card_right - CARD_PADDING - (toggle.x + toggle.width)).abs() <= 0.5,
         "at the card's trailing padding: {toggle:?} in {panel:?}"
     );
-    // The quick actions on its line are the same size and level with it.
+    // The controls on its line are level with it.
     let line: Vec<iced::Rectangle> = controls
         .iter()
         .filter(|(id, bounds)| {
@@ -1719,22 +1719,21 @@ fn the_open_inspectors_toggle_ends_its_toolbar() {
         })
         .map(|(_, bounds)| *bounds)
         .collect();
-    assert!(!line.is_empty(), "the toolbar holds the quick actions");
+    assert!(!line.is_empty(), "the header holds the pane's controls");
     for other in &line {
-        assert_eq!(
-            (other.y, other.height),
-            (toggle.y, toggle.height),
+        assert!(
+            (other.center_y() - toggle.center_y()).abs() <= 0.5,
             "{other:?} beside the toggle {toggle:?}"
         );
     }
-    // The Environment section's disclosure leads the line; the quick
-    // actions close up to the toggle with no gap among them.
+    // The branch leads the line; the controls close up to the toggle, with
+    // no more between any two than the view switch's own edge.
     let mut line = line;
     line.sort_by(|a, b| a.x.total_cmp(&b.x));
     let mut edge = toggle.x;
     let mut cluster = 0;
     for control in line.iter().rev() {
-        if edge - (control.x + control.width) > space::XXS + 0.5 {
+        if edge - (control.x + control.width) > 2.0 * space::XXS + 0.5 {
             break;
         }
         edge = control.x;
@@ -1743,7 +1742,7 @@ fn the_open_inspectors_toggle_ends_its_toolbar() {
     assert_eq!(
         cluster,
         line.len() - 1,
-        "only the disclosure stands apart from the toggle: {line:?} {toggle:?}"
+        "only the branch stands apart from the toggle: {line:?} {toggle:?}"
     );
     assert!(
         !controls.iter().any(|(id, _)| {
@@ -1755,6 +1754,50 @@ fn the_open_inspectors_toggle_ends_its_toolbar() {
         }),
         "Environment always heads the inspector, so it has no grip"
     );
+}
+
+/// A narrow inspector's header takes a second line rather than losing any of
+/// its controls, or the branch's room to them.
+#[test]
+fn a_narrow_inspectors_header_keeps_every_control() {
+    let mut app = super::super::tests::context_inspector_test_app(true);
+    let card = app.workspace.focused().unwrap();
+    let mut drawn = |width: f32| {
+        let size = iced::Size::new(width, 800.0);
+        drop(app.workspace.resize_viewport(size.width));
+        app.sync_pane_inspectors();
+        app.open_pane_inspector_now(card);
+        assert_eq!(
+            app.pane_inspector_layout(card),
+            Some(InspectorLayout::Docked),
+            "{width}"
+        );
+        let (panel, controls) = panel_and_controls(&app, card, size);
+        let controls: Vec<iced::Rectangle> = controls
+            .into_iter()
+            .map(|(_, bounds)| bounds)
+            .filter(|bounds| bounds.width > crate::splitter::WIDTH && bounds.x >= panel.x)
+            .collect();
+        for bounds in &controls {
+            assert!(
+                bounds.x + bounds.width <= panel.x + panel.width + 0.5,
+                "{width}: {bounds:?} in {panel:?}"
+            );
+        }
+        let lines: std::collections::BTreeSet<i32> = controls
+            .iter()
+            .map(|bounds| bounds.center_y().round() as i32)
+            .collect();
+        (controls.len(), lines.len(), panel.width)
+    };
+    let (wide, one, _) = drawn(1600.0);
+    let (narrow, two, room) = drawn(920.0);
+    assert!(
+        room < 320.0,
+        "narrow enough to need the second line: {room}"
+    );
+    assert_eq!(narrow, wide);
+    assert_eq!(two, one + 1);
 }
 
 #[test]
@@ -2090,6 +2133,240 @@ fn active_worktree(app: &Cagents) -> Option<PathBuf> {
     app.sidebar_state
         .active_worktree()
         .map(|key| key.canonical_path.clone())
+}
+
+/// Two half-width panes fit beside each other, and inspectors open by
+/// default. The app's terminal, in the fix worktree, shows its own.
+fn split_app() -> (Cagents, CardId) {
+    let (mut app, terminal) = worktree_app();
+    app.card_state_mut(terminal).unwrap().width_fraction = 0.5;
+    app.workspace
+        .set_card_width(terminal, crate::workspace::CardWidth::Fraction(0.5))
+        .unwrap();
+    app.workspace.resize_viewport(1800.0);
+    app.set_inspectors_open_by_default(true);
+    app.sync_pane_inspectors();
+    assert!(app.pane_inspectors.is_open(terminal));
+    (app, terminal)
+}
+
+/// Beside a pane whose inspector shows the same worktree, a second card
+/// would only repeat it.
+#[test]
+fn a_pane_opened_beside_its_worktrees_inspector_starts_closed() {
+    let (mut app, terminal) = split_app();
+    drop(app.clone_focused_pane());
+    let split = app.workspace.focused().unwrap();
+    assert_ne!(split, terminal);
+    assert!(app.workspace.rests_in_view(terminal) && app.workspace.rests_in_view(split));
+    assert!(app.pane_inspectors.is_open(terminal), "left as it was");
+    assert!(!app.pane_inspectors.is_open(split));
+    assert!(app.pane_shows_inspector_toggle(split));
+    // A restart finds both as they were.
+    let choices = app.saved_inspector_choices();
+    assert_eq!(choices.closed, vec![split]);
+    assert!(choices.opened.is_empty());
+
+    // Opened by the user, it stays open beside the other.
+    app.open_pane_inspector_now(split);
+    app.sync_pane_inspectors();
+    assert!(app.pane_inspectors.is_open(terminal) && app.pane_inspectors.is_open(split));
+}
+
+/// Nothing is repeated where the neighbour's inspector is closed, is on
+/// another worktree, or is out of view.
+#[test]
+fn a_pane_opened_beside_no_such_inspector_follows_the_default() {
+    let (mut app, terminal) = split_app();
+    drop(app.set_pane_inspector_open(terminal, false));
+    app.settle_pane_inspectors();
+    let id = app.new_terminal_id();
+    let launch = super::super::tests::launch_recipe(FIX);
+    drop(app.insert_terminal_card(terminal_session_with_id(launch, id), None));
+    let beside_closed = app.workspace.focused().unwrap();
+    assert_ne!(beside_closed, terminal);
+    assert!(app.pane_inspectors.is_open(beside_closed));
+
+    let (mut app, _) = split_app();
+    let id = app.new_terminal_id();
+    let launch = super::super::tests::launch_recipe(MAIN);
+    drop(app.insert_terminal_card(terminal_session_with_id(launch, id), None));
+    let elsewhere = app.workspace.focused().unwrap();
+    assert!(app.pane_inspectors.is_open(elsewhere));
+
+    let (mut app, terminal) = split_app();
+    app.card_state_mut(terminal).unwrap().width_fraction = 1.0;
+    app.workspace
+        .set_card_width(terminal, crate::workspace::CardWidth::Fraction(1.0))
+        .unwrap();
+    drop(app.clone_focused_pane());
+    let alone = app.workspace.focused().unwrap();
+    assert!(!app.workspace.rests_in_view(terminal));
+    assert!(app.pane_inspectors.is_open(alone));
+}
+
+/// A pane taking another's place isn't one more beside it.
+#[test]
+fn a_successor_keeps_the_inspector_of_the_pane_it_replaces() {
+    let panes = cards(1);
+    let mut inspectors = PaneInspectors::default().with_default(true);
+    let sync = |inspectors: &mut PaneInspectors, cards: &[CardId]| {
+        inspectors.sync(
+            cards,
+            cards.first().copied(),
+            |_| Availability::Available,
+            |_| false,
+            |_| true,
+        );
+    };
+    sync(&mut inspectors, &panes);
+    let successor = CardId::new();
+    inspectors.succeed(panes[0], successor);
+    assert!(!inspectors.starts_open_by_default(successor));
+    sync(&mut inspectors, &[panes[0], successor]);
+    assert!(inspectors.is_open(successor));
+    assert_eq!(inspectors.choices(|_| true), Choices::default());
+
+    close(&mut inspectors, successor);
+    let next = CardId::new();
+    inspectors.succeed(successor, next);
+    sync(&mut inspectors, &[successor, next]);
+    assert!(!inspectors.is_open(next));
+}
+
+/// The shortcut opens an inspector that started closed, and closes it again.
+#[test]
+fn the_shortcut_opens_an_inspector_that_started_closed() {
+    let (mut app, _) = split_app();
+    drop(app.clone_focused_pane());
+    let split = app.workspace.focused().unwrap();
+    assert!(!app.pane_inspectors.is_open(split));
+    for open in [true, false] {
+        drop(app.update(Message::ToggleContextInspector));
+        assert_eq!(app.pane_inspectors.is_open(split), open);
+    }
+}
+
+/// The view switch fits the header's line, so the toggle doesn't move as the
+/// inspector opens.
+#[test]
+fn the_toggle_stays_put_as_the_inspector_opens() {
+    let (mut app, terminal) = worktree_app();
+    let size = iced::Size::new(1400.0, 800.0);
+    app.workspace.resize_viewport(size.width);
+    app.sync_pane_inspectors();
+    let closed = toggle_bounds(&app, terminal, size);
+    app.open_pane_inspector_now(terminal);
+    assert!(app.workspace_heads(terminal));
+    let open = toggle_bounds(&app, terminal, size);
+    assert!(
+        (open.y - closed.y).abs() <= 0.01,
+        "from {closed:?} to {open:?}"
+    );
+    let (panel, controls) = panel_and_controls(&app, terminal, size);
+    let switch = controls
+        .iter()
+        .filter(|(_, bounds)| {
+            bounds.x > panel.x
+                && bounds.y < open.y + open.height
+                && (bounds.height - design::DENSE_ROW_HEIGHT).abs() <= 0.01
+        })
+        .count();
+    assert!(switch >= 2, "the switch keeps its size: {controls:?}");
+}
+
+/// The section's own header is pinned above the list, so asking for the
+/// changes takes the list back to its start, where they are.
+#[test]
+fn showing_changes_scrolls_back_to_them_beneath_the_cards_header() {
+    use cosmic::iced::advanced::widget::{Operation, operation};
+    use std::sync::Mutex;
+
+    struct Offset {
+        list: widget::Id,
+        seen: Arc<Mutex<Option<f32>>>,
+    }
+    impl<T> Operation<T> for Offset {
+        fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation<T>)) {
+            visit(self);
+        }
+        fn scrollable(
+            &mut self,
+            id: Option<&widget::Id>,
+            _: iced::Rectangle,
+            _: iced::Rectangle,
+            translation: iced::Vector,
+            _: &mut dyn operation::Scrollable,
+        ) {
+            if id == Some(&self.list) {
+                *self.seen.lock().unwrap() = Some(translation.y);
+            }
+        }
+    }
+
+    let (mut app, terminal) = worktree_app();
+    // The main worktree with its changes, which binding the fix worktree let
+    // go of, in a pane too short for them.
+    app.sidebar_model = sidebar::test_support::panel_model();
+    app.sidebar_state = sidebar::test_support::panel_state(&app.sidebar_model);
+    let CardKind::Terminal(session) = &mut app.card_state_mut(terminal).unwrap().kind else {
+        unreachable!("the test app's pane is a terminal")
+    };
+    session.launch.working_directory = MAIN.into();
+    let size = iced::Size::new(1400.0, 120.0);
+    app.workspace.resize_viewport(size.width);
+    app.open_pane_inspector_now(terminal);
+    assert!(app.workspace_heads(terminal));
+    let mut cache = cosmic::iced::runtime::user_interface::Cache::new();
+    let list = card_sections_id(terminal);
+    let mut offset_after = |app: &Cagents, task: Task<Message>| {
+        let seen = Arc::new(Mutex::new(None));
+        drop(pane_keyboard(app, terminal, size, &mut cache, task, &[]));
+        let read = iced::runtime::task::widget(Offset {
+            list: list.clone(),
+            seen: seen.clone(),
+        });
+        drop(pane_keyboard(app, terminal, size, &mut cache, read, &[]));
+        let offset = *seen.lock().unwrap();
+        offset.expect("the card's list is drawn")
+    };
+    let down = iced::widget::scrollable::scroll_to(
+        card_sections_id(terminal),
+        iced::widget::scrollable::AbsoluteOffset {
+            x: None,
+            y: Some(20.0),
+        },
+    );
+    assert!(offset_after(&app, down) > 0.0, "the list scrolls");
+    let show = app.handle_pull_request_ui(pull_request_ui::Action::ShowChanges {
+        card: terminal,
+        path: MAIN.into(),
+    });
+    assert_eq!(offset_after(&app, show), 0.0);
+}
+
+/// A menu left open in a pane that leaves the screen closes, rather than
+/// hiding the pages of browsers it no longer covers.
+#[test]
+fn an_inspectors_menu_closes_once_its_pane_leaves_the_screen() {
+    let (mut app, terminal) = split_app();
+    assert!(app.pane_inspectors.toggle_menu(terminal));
+    app.sync_pane_inspectors();
+    assert_eq!(app.pane_inspectors.menu(), Some(terminal));
+
+    // Three more half-width panes page it away from the focused one.
+    for _ in 0..3 {
+        drop(app.clone_focused_pane());
+    }
+    while app.workspace.is_animating() {
+        app.workspace.tick(Duration::from_millis(100));
+    }
+    app.sync_pane_inspectors();
+    assert!(!app.workspace.is_in_viewport(terminal));
+    assert!(app.pane_inspectors.is_open(terminal), "the inspector stays");
+    assert_eq!(app.pane_inspectors.menu(), None);
+    #[cfg(target_os = "linux")]
+    assert!(!app.pane_page_covered(app.workspace.focused().unwrap()));
 }
 
 /// Toggling an inspector, by its shortcut or its button, saves the

@@ -186,6 +186,7 @@ mod disclosure;
 mod edits;
 mod failed_reply;
 mod failure;
+mod field_menu;
 mod field_value;
 mod file_suggestions;
 mod filed_turn;
@@ -1332,6 +1333,8 @@ pub(super) struct State {
     pub(super) dictation: dictation::Shared,
     /// The turn that filed a candidate, while the reader is on the way to it.
     filed_turn: filed_turn::State,
+    /// The session links being looked for, by the ID or start of one in them.
+    session_links_sought: HashSet<String>,
 }
 impl Default for State {
     fn default() -> Self {
@@ -1414,6 +1417,7 @@ impl Default for State {
             copied_images: None,
             dictation: dictation::Shared::default(),
             filed_turn: filed_turn::State::default(),
+            session_links_sought: HashSet::new(),
         }
     }
 }
@@ -1547,6 +1551,8 @@ impl State {
             unsent_answers: _,
             // One wish for the window, which lapses by itself.
             filed_turn: _,
+            // Each goes with its answer.
+            session_links_sought: _,
         } = self;
 
         channel_names.retain(|target, _| target.card != card);
@@ -2421,6 +2427,9 @@ impl<'c> turn::Presented<'c> for Grouping<'c> {
     }
     fn working(&self) -> bool {
         self.working
+    }
+    fn being_written(&self, item: &chat::Item) -> bool {
+        self.working && self.provider == Provider::Claude && item.being_written()
     }
     fn settled(&self, key: &str) -> bool {
         self.settled_folds.contains(key)
@@ -4527,8 +4536,11 @@ pub(super) struct Runtime {
     composer_actions: bool,
     /// The `+` menu's search, cleared each time the menu opens.
     composer_actions_query: String,
+    /// The control of the row the arrows marked in the `+` menu's search.
+    /// Until they do, its first row that can be pressed is the marked one.
+    composer_marked: Option<widget::Id>,
     /// Whether the `+` menu's search has the keyboard, so Enter there takes
-    /// the menu's first row and that row shows the key.
+    /// the marked row and that row shows the key.
     composer_search_focused: bool,
     /// The permission mode plan mode replaced, which leaving it restores.
     mode_before_plan: Option<String>,
@@ -4966,6 +4978,10 @@ pub(super) const PERMISSION_RESOLVE_CONTROL: &str = "chat-permission-resolve";
 pub(super) const COMPOSER_SEARCH: &str = "chat-actions-search";
 /// What the open `+` menu, or its fork chooser, holds.
 const COMPOSER_MENU: &str = "chat-actions-menu";
+/// The `+` menu's rows, which scroll beneath its search.
+const COMPOSER_ROWS: &str = "chat-actions-rows";
+/// Those rows as the list box its search controls.
+const COMPOSER_OPTIONS: &str = "chat-actions-options";
 /// The way from the fork chooser back to the `+` menu.
 const FORK_BACK_CONTROL: &str = "chat-fork-back";
 /// The permission mode in which a provider plans before it changes anything.

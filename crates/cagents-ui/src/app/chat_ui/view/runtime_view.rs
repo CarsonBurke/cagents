@@ -573,7 +573,8 @@ impl Runtime {
     /// of its own, the work under way: a thought still streaming, or a step
     /// still running. The transcript shows one activity indicator, and it
     /// belongs there; otherwise the closing line carries it. A coordination
-    /// card states its own runs in words, so the closing line spins for it.
+    /// card states its own runs in words, so the closing line spins for it, as
+    /// it does for a command being written that has no row yet.
     pub(super) fn work_shown(&self, selected: Option<&chat::Subagent>) -> bool {
         match selected {
             Some(agent) => agent
@@ -585,6 +586,7 @@ impl Runtime {
                 snapshot.busy
                     && !snapshot.has_later
                     && !self.says_sending()
+                    && !self.turns.last().is_some_and(|turn| turn.writing)
                     && snapshot
                         .items
                         .last()
@@ -1744,6 +1746,7 @@ impl Runtime {
             job,
             key,
             copy: None,
+            primary: None,
         });
         let previous = document.built.as_ref().map(|(_, catalog)| catalog.clone());
         let source = self.selection_source();
@@ -1802,7 +1805,11 @@ impl Runtime {
         let mut document = self.selection_document.borrow_mut();
         let build = document.building.as_mut().expect("cold catalog worker");
         if build.key == key {
-            build.copy = Some(request);
+            let slot = match request.purpose {
+                selection::Purpose::Copy | selection::Purpose::Quote => &mut build.copy,
+                selection::Purpose::Primary => &mut build.primary,
+            };
+            *slot = Some(request);
             return task;
         }
 
@@ -1830,9 +1837,11 @@ impl Runtime {
         if self.visible.load(Ordering::Relaxed) && build.key == key {
             document.built = Some((build.key, catalog.clone()));
         }
-        Some(build.copy.map_or_else(Task::none, |request| {
+        let waiting = [build.copy, build.primary].into_iter().flatten();
+        Some(Task::batch(waiting.map(|request| {
+            let catalog = catalog.clone();
             request.copy(self.target, move || catalog)
-        }))
+        })))
     }
 
     #[cfg(test)]
@@ -2666,7 +2675,7 @@ impl Runtime {
         // The bar's field names the row the list is at, so the list says
         // first how many it has room for.
         let find_list = self.find_list_view(pane_height, content_width);
-        content.extend(self.find_bar());
+        content.extend(self.find_bar(content_width));
         let covered = find_list.map_or(0.0, |(list, height)| {
             content.push(list);
             height + space::S
@@ -3483,6 +3492,21 @@ impl Runtime {
             Some(active) => editor.suggestions(completion_listbox_id(target.card), Some(active)),
             None => editor,
         };
+        // An Enter or Escape pressed twice on a card or in a dialog is no
+        // message to send, line to break, turn to stop or send to cancel.
+        let second_press = move |press: &text_editor::KeyPress| {
+            (matches!(
+                completion_key(press),
+                Some(CompletionKey::Dismiss | CompletionKey::Confirm)
+            ) || submit_chord(
+                press,
+                Some(PromptMode::Send),
+                Some(PromptMode::Send),
+                enter_sends,
+            )
+            .is_some())
+                && self.composer_keys_rest()
+        };
         let editor: Element<'_, Message> = if read_only && self.composer.is_empty() {
             // An empty box that takes no typing has nothing to select or
             // copy, so it takes no focus either: a caret there would invite
@@ -3510,6 +3534,11 @@ impl Runtime {
                 .read_only()
                 .on_action(move |event| action(Action::ReadComposer(target, event)))
                 .key_binding(move |press| {
+                    if second_press(&press) {
+                        return Some(text_editor::Binding::Custom(action(
+                            Action::RequestKeyIgnored,
+                        )));
+                    }
                     if cancels_send
                         && matches!(completion_key(&press), Some(CompletionKey::Dismiss))
                     {
@@ -3616,20 +3645,7 @@ impl Runtime {
                             target,
                         ))));
                     }
-                    // An Enter or Escape pressed twice on a card is no
-                    // message to send, line to break or turn to stop.
-                    if (matches!(
-                        completion_key(&press),
-                        Some(CompletionKey::Dismiss | CompletionKey::Confirm)
-                    ) || submit_chord(
-                        &press,
-                        Some(PromptMode::Send),
-                        Some(PromptMode::Send),
-                        enter_sends,
-                    )
-                    .is_some())
-                        && self.composer_keys_rest()
-                    {
+                    if second_press(&press) {
                         return Some(text_editor::Binding::Custom(action(
                             Action::RequestKeyIgnored,
                         )));
@@ -3804,6 +3820,7 @@ impl Runtime {
                 })
                 .into()
         };
+        let editor = self.with_field_menu(editor, target, read_only);
         // Commands are reached by typing `/`, which is how every agent surface
         // a user arrives from works and what the composer already answers to.
         // A dropdown listing them duplicated that path in a control that was
@@ -3959,13 +3976,23 @@ impl Runtime {
         // Where a pane shown in another project works, at every
         // width: it says which files the conversation edits.
         if let Some(works_in) = &place.works_in {
+            // The tightest footer has room for the place alone, which the
+            // folder's icon and the tooltip introduce.
+            let shown = match works_in.strip_prefix("Works in ") {
+                Some(place) if fit == FooterFit::Tight => place,
+                _ => works_in.as_str(),
+            };
+            let label = crate::ui_controls::FadeText::caption(shown.to_owned()).limit(FOOTER_LABEL);
+            let label: Element<'_, Message> = if fit == FooterFit::Tight {
+                crate::ui_controls::labelled(label, works_in.clone())
+            } else {
+                label.into()
+            };
             status.push(crate::interaction::tooltip_above(
                 footer_cell(
                     widget::row::with_children(vec![
                         crate::ui_controls::passive_icon(Icon::Folder.handle(), 12),
-                        crate::ui_controls::FadeText::caption(works_in.clone())
-                            .limit(FOOTER_LABEL)
-                            .into(),
+                        label,
                     ])
                     .spacing(step::GAP_XS)
                     .align_y(Alignment::Center),
@@ -3979,7 +4006,7 @@ impl Runtime {
             let label =
                 crate::ui_controls::FadeText::caption(branch.clone()).limit(fit.label_limit());
             let label = if fit == FooterFit::Narrow {
-                label.least(ACCOUNT_NAME_LEAST)
+                label.least(FOOTER_NAME_LEAST)
             } else {
                 label
             };
@@ -4001,9 +4028,9 @@ impl Runtime {
             Some(footer) if footer.part == DefaultPart::Model => (Some(footer), None),
             footer => (None, footer),
         };
-        let mut engine = Vec::new();
+        let mut controls = SessionControls::default();
         if !self.closed_elsewhere {
-            let (context, controls) = self.session_controls(
+            controls = self.session_controls(
                 transitioning,
                 accounts,
                 offers,
@@ -4012,8 +4039,12 @@ impl Runtime {
                 fit,
                 status_bar,
             );
-            status.extend(context);
-            engine = controls;
+            // The tightest footer sets the account with what the reader acts
+            // on, whose glyphs keep their width while a project's name gives
+            // way beside them.
+            if fit != FooterFit::Tight {
+                status.extend(controls.account.take());
+            }
         }
         let notice = permissions::notice(snapshot).map(|notice| {
             // A narrow footer shows the mark alone, so the tooltip says what
@@ -4113,15 +4144,26 @@ impl Runtime {
             } else if usage.input_tokens + usage.output_tokens > 0 {
                 // Without a context window there is no proportion to draw, so the
                 // figures the provider does report stay legible as text.
-                spend.push(
-                    design::caption(format!(
-                        "{} tokens in · {} out",
-                        token_count(usage.input_tokens),
-                        token_count(usage.output_tokens)
-                    ))
-                    .wrapping(iced::widget::text::Wrapping::None)
-                    .into(),
+                let counts = format!(
+                    "{} tokens in · {} out",
+                    token_count(usage.input_tokens),
+                    token_count(usage.output_tokens)
                 );
+                spend.push(if fit == FooterFit::Tight {
+                    // Their sum, which leaves the model's name its room.
+                    let sum = token_count(usage.input_tokens + usage.output_tokens);
+                    crate::interaction::tooltip_above(
+                        crate::ui_controls::labelled(
+                            crate::ui_controls::FadeText::caption(format!("{sum} tokens")),
+                            counts.clone(),
+                        ),
+                        counts,
+                    )
+                } else {
+                    design::caption(counts)
+                        .wrapping(iced::widget::text::Wrapping::None)
+                        .into()
+                });
             }
         }
         if !cost_shown && let Some((label, tooltip)) = cost {
@@ -4135,22 +4177,50 @@ impl Runtime {
         }
         // A footer with nothing spent yet, as a fresh draft's is, ends on its
         // last picker rather than on an empty cell's inset.
-        if !spend.is_empty() {
-            engine.push(footer_cell(
+        let spend = (!spend.is_empty()).then(|| {
+            footer_cell(
                 widget::row::with_children(spend)
                     .spacing(step::GAP_S)
                     .align_y(Alignment::Center),
-            ));
-        }
+            )
+        });
         // What the reader acts on: a blocked permission and the schedule.
-        let mut actions: Vec<Element<'_, Message>> = notice.into_iter().collect();
+        let mut actions: Vec<Element<'_, Message>> =
+            controls.account.into_iter().chain(notice).collect();
         actions.extend(self.schedule_controls(fit, status_bar.schedule));
         // Every item carries `CONTROL_PADDING` on each side, so the items
         // themselves sit only `GAP_XS` apart, as the composer's controls do.
-        let trailing: Element<'_, Message> = widget::row::with_children(engine)
+        let trailing: Element<'_, Message> = if fit == FooterFit::Tight {
+            // Here the model's name gives way first, then the permission
+            // mode's; the icons, chevrons and context ring stay.
+            let beside = |lead: Option<Element<'a, Message>>,
+                          trail: Option<Element<'a, Message>>,
+                          keep: f32|
+             -> Option<Element<'a, Message>> {
+                match (lead, trail) {
+                    (Some(lead), Some(trail)) => Some(crate::ui_controls::trailing_keeping(
+                        lead,
+                        trail,
+                        step::GAP_XS,
+                        keep,
+                    )),
+                    (lead, trail) => lead.or(trail),
+                }
+            };
+            let mode = beside(controls.permissions, spend, TIGHT_PERMISSIONS_LEAST);
+            beside(controls.model, mode, TIGHT_MODEL_LEAST).unwrap_or_else(|| {
+                widget::row::with_children(Vec::<Element<'a, Message>>::new()).into()
+            })
+        } else {
+            widget::row::with_children(
+                [controls.model, controls.permissions, spend]
+                    .into_iter()
+                    .flatten(),
+            )
             .spacing(step::GAP_XS)
             .align_y(Alignment::Center)
-            .into();
+            .into()
+        };
         let footer_row: Element<'_, Message> = if fit == FooterFit::Wide {
             // The leading group wraps when the place is long; the trailing
             // one holds the footer's far edge. The flex row stays shrink-wide
@@ -4193,16 +4263,28 @@ impl Runtime {
                     step::GAP_XS,
                 )
             };
-            widget::row::with_children(vec![
-                widget::container(crate::ui_controls::shrinkable(leading))
-                    .width(Length::Fill)
-                    .into(),
-                trailing,
-            ])
-            .spacing(step::GAP_S)
-            .align_y(Alignment::Center)
-            .width(Length::Fill)
-            .into()
+            if fit == FooterFit::Tight {
+                // The leading group is little more than glyphs here, so it
+                // is sure of their room while the trailing one, its model's
+                // name first, is cut to the rest.
+                crate::ui_controls::trailing_apart(
+                    leading,
+                    trailing,
+                    step::GAP_S,
+                    TIGHT_LEADING_LEAST,
+                )
+            } else {
+                widget::row::with_children(vec![
+                    widget::container(crate::ui_controls::shrinkable(leading))
+                        .width(Length::Fill)
+                        .into(),
+                    trailing,
+                ])
+                .spacing(step::GAP_S)
+                .align_y(Alignment::Center)
+                .width(Length::Fill)
+                .into()
+            }
         };
         let footer = crate::ui_controls::scrolling_popover(
             footer_row,

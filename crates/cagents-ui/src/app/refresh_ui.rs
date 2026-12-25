@@ -20,6 +20,9 @@ const MAX_PROJECT_BACKOFF: Duration = Duration::from_secs(30 * 60);
 /// State reconciliation that has no completion event gets a bounded retry,
 /// but never keeps a permanent application clock alive.
 const RECONCILIATION_RETRY: Duration = Duration::from_secs(10);
+/// How soon it is retried once what held it back is gone. A draft cleared to
+/// be written again gets this long before its pane is replaced.
+const RECONCILIATION_SOON: Duration = Duration::from_secs(1);
 /// How long after a watched change to the Changes panel's checkout the panel
 /// reads it again, and the least time between one such read ending and the
 /// next beginning. An agent's edits come in bursts, and every change of one
@@ -407,6 +410,13 @@ impl State {
         self.reconciliation_due.get_or_insert_with(Instant::now);
     }
 
+    /// Brings the reconciliation wake forward, now that what held it back is
+    /// gone.
+    pub(super) fn hasten_reconciliation(&mut self) {
+        let soon = Instant::now() + RECONCILIATION_SOON;
+        self.reconciliation_due = Some(self.reconciliation_due.map_or(soon, |due| due.min(soon)));
+    }
+
     fn reconcile_deadline(&mut self, needed: bool) {
         if needed {
             self.reconciliation_due
@@ -775,7 +785,7 @@ impl Cagents {
     /// The one next refresh wake.  This is deliberately a deadline instead of
     /// an interval: a quiet workspace has no subscription at all, while a
     /// GitHub backoff or failed watch wakes exactly when it can do work again.
-    fn refresh_deadline(&self, now: Instant) -> Option<Instant> {
+    pub(super) fn refresh_deadline(&self, now: Instant) -> Option<Instant> {
         let mut deadline = None;
         let mut include = |candidate: Option<Instant>| {
             if let Some(candidate) = candidate {
@@ -786,6 +796,7 @@ impl Cagents {
 
         include(self.refresh_ui.reconciliation_due);
         include(self.refresh_ui.pull_requests_due);
+        include(self.first_send_reason_due());
 
         if crate::device::is_remote() {
             include(self.project_refresh_deadline(now, true));
@@ -1104,8 +1115,15 @@ impl Cagents {
         }
         if regained_watching {
             tasks.push(self.catch_up_watching());
-        } else if agents_listed {
-            tasks.push(self.accounts_watching_regained());
+        } else {
+            if agents_listed {
+                tasks.push(self.accounts_watching_regained());
+            }
+            // So may GitHub, which an open pull request form waits on. A
+            // window still out of view reads it once it is seen again.
+            if regained_focus && now_watching && !self.window_exit.update_prepared {
+                tasks.push(self.read_pull_request_project());
+            }
         }
         Task::batch(tasks)
     }
@@ -1283,8 +1301,17 @@ impl Cagents {
     fn refresh(&mut self, regained_focus: bool) -> Task<Message> {
         // Device windows refresh their navigation catalog through the daemon.
         // Git, editor and filesystem refreshes below remain local-only.
-        if !self.refresh_ui.watching() || self.modal_is_open() || self.window_exit.update_prepared {
+        if !self.refresh_ui.watching() || self.window_exit.update_prepared {
             return Task::none();
+        }
+        if self.modal_is_open() {
+            // Someone back from signing in to GitHub finds that their pull
+            // request can be created.
+            return if regained_focus {
+                self.read_pull_request_project()
+            } else {
+                Task::none()
+            };
         }
         // Focus return may race a deadline which became due while unfocused.
         // This refresh performs the same reconciliation, so consume it rather
@@ -1626,6 +1653,26 @@ mod tests {
         app.refresh_ui.arm_reconciliation();
 
         assert_ne!(app.refresh_subscription().units(), 0);
+    }
+
+    #[test]
+    fn a_blocked_scope_set_free_is_reconciled_sooner_than_its_retry() {
+        let mut app = super::super::tests::context_inspector_test_app(true);
+        app.shared_views
+            .blocked
+            .insert(crate::workspace_model::views::Scope::Channel(
+                crate::model::ChannelId::new(),
+            ));
+        app.sync_refresh_reconciliation_deadline();
+        let retry = app.refresh_ui.reconciliation_due.unwrap();
+
+        app.refresh_ui.hasten_reconciliation();
+        app.sync_refresh_reconciliation_deadline();
+        let soon = app.refresh_ui.reconciliation_due.unwrap();
+        assert!(soon < retry);
+        // Asking again doesn't put it off.
+        app.refresh_ui.hasten_reconciliation();
+        assert_eq!(app.refresh_ui.reconciliation_due, Some(soon));
     }
 
     #[test]

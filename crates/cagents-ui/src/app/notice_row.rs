@@ -204,6 +204,8 @@ pub enum Action {
     ToggleDetails(Source),
     /// Go to the pane a notice is about.
     OpenPane(CardId),
+    /// Reopen the closed chat a notice says kept its unsent message.
+    ReopenKept(CardId),
     /// Go to the page of Settings a notice speaks of.
     OpenSettings(SettingsCategory),
 }
@@ -332,6 +334,12 @@ impl Cagents {
                     self.chrome_ui.close();
                 }
                 return self.focus_attention_card(card);
+            }
+            Action::ReopenKept(card) => {
+                if self.chrome_ui.open_popup() == Some(chrome_ui::Popup::Notices) {
+                    self.chrome_ui.close();
+                }
+                return self.reopen_closed_pane(card);
             }
             Action::OpenSettings(page) => {
                 if self.chrome_ui.open_popup() == Some(chrome_ui::Popup::Notices) {
@@ -524,6 +532,14 @@ impl Cagents {
                 })
                 .collect(),
             Some(NoticeKey::PaneMoved) => self.moved_pane_action().into_iter().collect(),
+            Some(NoticeKey::KeptDraft(card)) if self.kept_chat_entry(*card).is_some() => {
+                vec![NoticeAction::new(
+                    "Reopen",
+                    "Reopen the chat with its unsent message",
+                    chrome_ui::notice_reopen_id(entry.id),
+                    Message::NoticeRow(Action::ReopenKept(*card)),
+                )]
+            }
             Some(NoticeKey::WorktreeRestore(offer)) => self
                 .worktree_restore_action(*offer, chrome_ui::notice_restore_id(entry.id))
                 .into_iter()
