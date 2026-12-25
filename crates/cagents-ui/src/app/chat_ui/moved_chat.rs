@@ -12,9 +12,9 @@ const STILL_CLOSING: &str = "This chat is still closing. Try again in a moment."
 /// What a refused start looks for.
 pub(super) struct MovedChat {
     source: chat::Session,
-    /// The chats other panes of this window show.
+    /// The chats other panes of this window show, or an automation runs.
     shown: BTreeSet<TerminalId>,
-    /// The chats this window is still closing.
+    /// The chats this window is still closing, or deleting with their channel.
     closing: BTreeSet<TerminalId>,
 }
 
@@ -36,13 +36,30 @@ impl Cagents {
             .iter()
             .flat_map(|view| &view.panes)
             .map(|pane| (pane.id, &pane.kind));
-        let mut shown = BTreeSet::new();
         let mut closing = self.chats_still_closing().collect::<BTreeSet<_>>();
+        // An automation's chat can run with no pane. An ordinary pane of it
+        // wouldn't say whose it is, and would end the automation's agent as
+        // it closes. Only the agent's own pane may show it.
+        let mut shown = self
+            .automation_chats_beside(card)
+            .filter(|chat| !closing.contains(chat))
+            .collect::<BTreeSet<_>>();
+        let deleting = self
+            .durable
+            .channels
+            .iter()
+            .filter(|channel| self.channel_ui.is_deleting(channel.id))
+            .flat_map(|channel| &channel.cards)
+            .collect::<BTreeSet<_>>();
         for (other, kind) in saved.chain(shared) {
             let CardKind::Chat(session) = kind else {
                 continue;
             };
-            if other == card || closing.contains(&session.id) {
+            if other == card || closing.contains(&session.id) || shown.contains(&session.id) {
+                continue;
+            }
+            if deleting.contains(&other) {
+                closing.insert(session.id);
                 continue;
             }
             // The shared view can list a pane for a while after it closed.
@@ -57,6 +74,25 @@ impl Cagents {
             shown,
             closing,
         })
+    }
+
+    /// The chats open automation agents run, but for the agent whose own pane
+    /// `card` is.
+    fn automation_chats_beside(&self, card: CardId) -> impl Iterator<Item = TerminalId> {
+        use crate::agent_execution::{HostedSession, Origin};
+        self.workspace_model
+            .agents
+            .iter()
+            .chain(self.withdrawn_automation_agents())
+            .filter(move |agent| {
+                !agent.closed
+                    && matches!(agent.origin, Origin::Automation { .. })
+                    && CardId::from_uuid(agent.id.as_uuid()) != card
+            })
+            .filter_map(|agent| match &agent.session {
+                Some(HostedSession::Chat(session)) => Some(session.id),
+                _ => None,
+            })
     }
 
     /// Whether what the closed pane `card` leaves running isn't settled yet.
@@ -88,7 +124,7 @@ impl Cagents {
     /// it now shows, on an account the person didn't choose for it: what
     /// waited comes back to the composer, also the app's own message to go on
     /// with stopped work, which it offers only once. The pane says so, and
-    /// also where it went when that isn't the account of `asked`. `kept_send`
+    /// also where it runs when that isn't the account of `asked`. `kept_send`
     /// says whether a message that was being sent already stayed there, and
     /// `moved` whether the chat runs on another account than the pane's.
     pub(super) fn keep_waiting_from_moved_chat(
@@ -121,19 +157,30 @@ impl Cagents {
         if returned {
             self.persist();
         }
+        let another_asked = self.chat_account(asked.launch.provider, &asked.launch.recipe)
+            != self.chat_account(running.provider, &running.recipe);
         if !moved {
+            // The person can have chosen another account for it meanwhile.
+            let ran = if another_asked {
+                let account = self
+                    .chat_account_name(running.provider, &running.recipe)
+                    .unwrap_or("its own account");
+                format!("This chat was already running on {account}, so it stays there.")
+            } else {
+                "This chat was already running.".to_owned()
+            };
             if doubtful {
                 self.say_in_chat(
                     target.card,
-                    "This chat was already running. Some of what’s in the message box may have \
-                     been sent before. Check the chat before you send it.",
+                    format!(
+                        "{ran} Some of what’s in the message box may have been sent before. \
+                         Check the chat before you send it."
+                    ),
                 );
-            } else if (returned || kept_send)
-                && let Some(runtime) = self.chat_runtime_mut(target)
-            {
-                runtime.note_attempt(
-                    "Your message wasn’t sent. This chat was already running.".to_owned(),
-                );
+            } else if returned || kept_send {
+                self.say_in_chat(target.card, format!("Your message wasn’t sent. {ran}"));
+            } else if another_asked {
+                self.say_in_chat(target.card, ran);
             }
             return;
         }
@@ -141,10 +188,7 @@ impl Cagents {
             self.note_cancelled_account_send(target);
             return;
         }
-        if doubtful
-            || self.chat_account(asked.launch.provider, &asked.launch.recipe)
-                != self.chat_account(running.provider, &running.recipe)
-        {
+        if doubtful || another_asked {
             let account = self
                 .chat_account_name(running.provider, &running.recipe)
                 .unwrap_or("another account")
@@ -518,6 +562,58 @@ mod tests {
         }
     }
 
+    /// Choosing another account for a reopened chat can find it running on
+    /// its own. The pane says that it stays there.
+    #[test]
+    fn a_choice_of_account_says_that_the_chat_stays_where_it_runs() {
+        for waiting in [false, true] {
+            let directory = tempfile::tempdir().unwrap();
+            let mut proof = None;
+            let (mut app, card, target, _) = saved_as(directory.path(), |session| {
+                proof = session.proof.take();
+                let environment = &mut session.launch.recipe.environment;
+                environment.insert("HOME".into(), "/home/fixture".into());
+            });
+            if waiting {
+                app.chat_runtime_mut(target)
+                    .unwrap()
+                    .hold_followup("And then this".into());
+            }
+            let own = app.account_ui.add_managed_fixture(Provider::Claude, 107);
+            let chosen = app.account_ui.add_managed_fixture(Provider::Claude, 108);
+            let mut source = chat_runtime(&app, card).session.clone();
+            bind_chat_account(&mut source.launch.recipe, &app.known_account(&own).unwrap())
+                .unwrap();
+            app.chat_runtime_mut(target).unwrap().session = source.clone();
+            app.install_chat_session(card, source.clone());
+            app.persist();
+            flush_session(&app);
+            let name = app
+                .chat_account_name(Provider::Claude, &source.launch.recipe)
+                .expect("a known account")
+                .to_owned();
+            let mut running = source.account_successor();
+            running
+                .launch
+                .recipe
+                .arguments
+                .extend(["--model".into(), "opus".into()]);
+            running.proof = proof;
+            assert!(!chat::is_account_recovery(&source, &running));
+
+            app.chat_ui.removed_accounts.insert(card);
+            drop(app.update(Message::ChatUi(Action::RecoverAccount(card, chosen))));
+            take_over(&mut app, card, &running);
+
+            let runtime = chat_runtime(&app, card);
+            assert!(runtime.commands.is_idle(), "a message was sent by itself");
+            let told = format!("This chat was already running on {name}, so it stays there.");
+            let note = runtime.composer_note().unwrap_or_default();
+            assert!(note.ends_with(&told), "{note}");
+            assert_eq!(note.starts_with("Your message wasn’t sent."), waiting);
+        }
+    }
+
     /// Closing the pane while it attaches a chat that ran before leaves that
     /// chat running: the pane may already be open again and attaching it, or
     /// an agent this window hasn't heard of may work in it. One the pane
@@ -649,5 +745,58 @@ mod tests {
         let mut unnamed = source;
         unnamed.launch.session_id = None;
         assert!(app.moved_chat(card, &unnamed).is_none());
+    }
+
+    /// An automation's chat runs with no pane. A row of its conversation is
+    /// refused as before, rather than shown in a pane that doesn't say whose
+    /// it is. Only the agent's own pane, or anyone's once a person took the
+    /// agent over, may show it.
+    #[test]
+    fn a_chat_an_automation_runs_is_not_looked_for() {
+        use crate::agent_execution::{HostedSession, Origin};
+        let (mut app, card, _) = live_app_for(Provider::Claude, Some(KNOWN_THREAD));
+        let source = chat_runtime(&app, card).session.clone();
+        let running = source.account_successor();
+        let agent = crate::app::channel_ui::close_tests::agent(&running);
+        assert_eq!(agent.session, Some(HostedSession::Chat(running.clone())));
+        app.workspace_model.agents.push(agent);
+        let shown = |app: &Cagents| {
+            let found = app.moved_chat(card, &source).unwrap();
+            assert!(!found.closing.contains(&running.id));
+            found.shown.contains(&running.id)
+        };
+        assert!(shown(&app), "it isn't this pane's");
+
+        let own = crate::model::AgentId::from_uuid(card.as_uuid());
+        let other = std::mem::replace(&mut app.workspace_model.agents[0].id, own);
+        assert!(!shown(&app), "the agent's own pane");
+        app.workspace_model.agents[0].id = other;
+
+        app.workspace_model.agents[0].closed = true;
+        assert!(!shown(&app), "it ended");
+        app.workspace_model.agents[0].closed = false;
+        app.workspace_model.agents[0].origin = Origin::User;
+        assert!(!shown(&app), "a person took it over");
+    }
+
+    /// The chats of a channel being deleted are about to end.
+    #[test]
+    fn a_chat_deleted_with_its_channel_counts_as_closing() {
+        let (mut app, card, _) = live_app_for(Provider::Claude, Some(KNOWN_THREAD));
+        let other = live_chat(&mut app, Some("another-conversation"));
+        crate::app::device_keys::place_card_on(&mut app, other, crate::device::DeviceKey::Primary);
+        let source = chat_runtime(&app, card).session.clone();
+        let id = chat_runtime(&app, other).session.id;
+        let channel = app
+            .durable
+            .channels
+            .iter()
+            .find(|channel| channel.cards.contains(&other))
+            .unwrap()
+            .id;
+        assert!(app.moved_chat(card, &source).unwrap().shown.contains(&id));
+        app.channel_ui.delete_for_test(channel);
+        let ending = app.moved_chat(card, &source).unwrap();
+        assert!(!ending.shown.contains(&id) && ending.closing.contains(&id));
     }
 }

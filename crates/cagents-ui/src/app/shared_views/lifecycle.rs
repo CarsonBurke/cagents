@@ -1636,6 +1636,12 @@ impl Cagents {
         self.shared_views.withdrawn_automation_agents.get(&card)
     }
 
+    pub(in crate::app) fn withdrawn_automation_agents(
+        &self,
+    ) -> impl Iterator<Item = &crate::agent_execution::Agent> {
+        self.shared_views.withdrawn_automation_agents.values()
+    }
+
     pub(in crate::app) fn clear_withdrawn_automation_agents(&mut self) {
         self.shared_views.withdrawn_automation_agents.clear();
     }

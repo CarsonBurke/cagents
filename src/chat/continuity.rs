@@ -109,11 +109,14 @@ pub fn is_account_recovery(source: &Session, replacement: &Session) -> bool {
 /// Whether a pane saved as `source` may show `running` in its place: the same
 /// conversation, on another account (`is_account_recovery`) or on its own.
 ///
-/// On its own account only a pane that never ran may, one placed to resume the
-/// conversation. A history found on disk names no launch options, so such a
-/// pane holds the account's defaults, which say nothing about the process that
-/// runs. That one keeps its own options, and the pane takes them over. What
-/// has to match is where the history is kept and the folder it runs in.
+/// On its own account only a pane whose chat was never attached under its
+/// present ID may (`Session::proof`): one placed to resume a conversation. A
+/// history found on disk names no launch options, so its pane holds the
+/// account's defaults. A saved chat that is reopened did run, and its pane
+/// holds the options it was saved with, under a new ID. Neither says what the
+/// process that runs was started with, so that one keeps its own options, and
+/// the pane takes them over. What has to match is where the history is kept
+/// and the folder it runs in.
 pub fn goes_on_as(source: &Session, running: &Session) -> bool {
     is_account_recovery(source, running) || runs_on_own_account(source, running)
 }
