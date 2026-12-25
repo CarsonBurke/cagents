@@ -5157,6 +5157,12 @@ fn known_append(
         || prose.proves(previous, current)
 }
 
+/// Whether what `previous` was prepared as is true of `current` too, as when
+/// a new connection has read a message again.
+fn says_the_same(previous: &chat::Item, current: &chat::Item) -> bool {
+    previous.role == current.role && previous.content == current.content
+}
+
 fn observed_launch(session: &TerminalSession) -> Option<LaunchRecipe> {
     session
         .resume_hint

@@ -1297,6 +1297,51 @@ mod tests {
         assert_eq!(sent(&app, card), None);
     }
 
+    /// The box has the keyboard from the first moment, whether or not the
+    /// page is read yet, and keeps it when the agent has come up.
+    #[test]
+    fn the_box_has_the_keyboard_while_the_agent_connects() {
+        let (mut app, card, attempt, _) = resumed(Provider::Claude);
+        let composer = card_control_id(card, "chat-composer");
+        assert!(app.chat_start_pending(card));
+        assert!(app.chat_input_drawn(card));
+        assert_eq!(app.card_keyboard_focus(card), composer);
+
+        let view = opening(&app, card);
+        let handle = saved(&app, card, page("The shed is tidy."));
+        answer(&mut app, view, Ok(handle));
+        assert!(app.chat_input_drawn(card));
+        assert_eq!(app.card_keyboard_focus(card), composer);
+
+        let handle = fixture_handle(&app, card, Some(THREAD));
+        answer_start(&mut app, attempt, Ok(handle));
+        assert!(app.chat_input_drawn(card));
+        assert_eq!(app.card_keyboard_focus(card), composer);
+    }
+
+    /// The agent reads again what the page shows. What says the same stays
+    /// drawn when it has come up, and only what has changed is made anew.
+    #[test]
+    fn what_the_page_shows_stays_drawn_when_the_agent_connects() {
+        let (mut app, card, attempt, _) = resumed_to_page(Provider::Claude);
+        let drawn = |app: &Cagents, id: &str| {
+            chat_runtime(app, card)
+                .cache
+                .get(id)
+                .is_some_and(|cached| !cached.placeholder)
+        };
+        assert!(drawn(&app, "ask") && drawn(&app, "answer"));
+
+        let handle = fixture_handle(&app, card, Some(THREAD));
+        republish(&handle, |snapshot| {
+            snapshot.items = page("The shed was sold.").items;
+        });
+        answer_start(&mut app, attempt, Ok(handle));
+        assert!(chat_runtime(&app, card).connected());
+        assert!(drawn(&app, "ask"));
+        assert!(!drawn(&app, "answer"));
+    }
+
     /// A file being chosen when the agent has come up still gets into the
     /// draft: the page stays until it has, and connects then.
     #[test]

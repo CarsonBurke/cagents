@@ -144,6 +144,15 @@ impl From<bool> for ViewTransition<'_> {
     }
 }
 
+/// What takes a page's agent so long.
+fn connecting_words(provider: Provider, long: bool) -> Cow<'static, str> {
+    if long {
+        "Reading a long conversation…".into()
+    } else {
+        format!("Connecting to {}…", provider.label()).into()
+    }
+}
+
 /// What a pane in the middle of `transition` says it is doing. A message
 /// waiting for its conversation to move to another account can be taken
 /// back until the move is done.
@@ -174,6 +183,7 @@ fn transition_status(transition: ViewTransition<'_>, card: CardId) -> Element<'s
             long,
             quiet: _,
         } => {
+            let words = connecting_words(provider, long);
             let provider = provider.label();
             match attaching {
                 _ if sends => format!("Your message is sent once {provider} connects."),
@@ -183,8 +193,7 @@ fn transition_status(transition: ViewTransition<'_>, card: CardId) -> Element<'s
                 Some(Attaching::Loading) => {
                     format!("{provider} connects once your file has loaded.")
                 }
-                None if long => "Reading a long conversation…".into(),
-                None => format!("Connecting to {provider}…"),
+                None => words.into_owned(),
             }
         }
         ViewTransition::Resuming => "Resuming chat…".into(),

@@ -2472,6 +2472,18 @@ impl Runtime {
         let transition = transition.into();
         let transitioning = transition.holds_pane();
         let connecting_to_page = matches!(transition, ViewTransition::ConnectingToPage { .. });
+        // A page that only waits for its agent says so where the agent's
+        // model will be named, so that nothing moves when it connects.
+        let connecting = match transition {
+            ViewTransition::ConnectingToPage {
+                provider,
+                sends: false,
+                attaching: None,
+                long,
+                quiet,
+            } => Some((!quiet).then(|| connecting_words(provider, long))),
+            _ => None,
+        };
         if self.awaiting_admission() {
             return self.pending_admission_view(
                 transcript_clearance,
@@ -3160,10 +3172,7 @@ impl Runtime {
         // An explicit resume says so on its own stopped control, whereas a
         // silently parked conversation wakes with a subtle inline status.
         if (transitioning || connecting_to_page)
-            && !matches!(
-                transition,
-                ViewTransition::ConnectingToPage { quiet: true, .. }
-            )
+            && connecting.is_none()
             && self.queued.is_none()
             && (!matches!(transition, ViewTransition::Resuming) || self.silently_parked())
             && !(matches!(transition, ViewTransition::Connecting)
@@ -4227,6 +4236,18 @@ impl Runtime {
             if fit != FooterFit::Tight {
                 status.extend(controls.account.take());
             }
+        }
+        if let Some(words) = connecting {
+            // The line is as tall with nothing to say yet.
+            status.push(footer_cell(
+                widget::container(words.map_or_else(
+                    || widget::Space::new().into(),
+                    |words| -> Element<'_, Message> {
+                        crate::ui_controls::FadeText::caption(words).into()
+                    },
+                ))
+                .height(design::LINE_CAPTION),
+            ));
         }
         let notice = permissions::notice(snapshot).map(|notice| {
             // A narrow footer shows the mark alone, so the tooltip says what
