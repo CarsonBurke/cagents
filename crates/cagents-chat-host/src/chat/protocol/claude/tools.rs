@@ -783,6 +783,35 @@ pub(super) fn blocked_by_permissions(text: &str) -> bool {
         .is_some_and(|(tool, _)| !tool.is_empty() && !tool.contains(char::is_whitespace))
 }
 
+/// Whether a failed Agent result is Claude Code refusing to start the agent,
+/// in the words it has for each reason, rather than an agent that ran and
+/// failed. Read only where nothing better says whether one ran: other words
+/// are no refusal.
+pub(super) fn refused_agent_start(text: &str) -> bool {
+    let text = text.trim_start();
+    if blocked_by_permissions(text) {
+        return true;
+    }
+    let text = text.strip_prefix("<tool_use_error>").unwrap_or(text);
+    [
+        "InputValidationError",
+        "No such tool available",
+        "Concurrent subagent limit reached",
+        "Subagent nesting limit reached",
+        "Subagent spawn denied by a plugin",
+        "Cannot run the agent in another directory",
+    ]
+    .iter()
+    .any(|refusal| text.starts_with(refusal))
+        || text
+            .strip_prefix("Agent type '")
+            .and_then(|rest| rest.split_once("' "))
+            .is_some_and(|(_, why)| {
+                why.starts_with("not found")
+                    || why.starts_with("has been denied by permission rule")
+            })
+}
+
 /// The harness's complete terminal outcome, excluding its quoted subject.
 pub(super) fn background_command_outcome(summary: &str) -> Option<&str> {
     let rest = summary.strip_prefix("Background command ")?.trim();
