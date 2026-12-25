@@ -4519,8 +4519,20 @@ fn closing_the_window_waits_for_a_message_on_its_way_back() {
 /// replaced it leaves the message to come back once with the rest it held.
 #[test]
 fn a_message_on_its_way_back_survives_a_lost_connection() {
-    for (daemon, let_go) in [("fixture", true), ("old", true), ("old", false)] {
+    for (daemon, let_go, on_screen) in [
+        ("fixture", true, false),
+        ("fixture", true, true),
+        ("old", true, false),
+        ("old", false, false),
+    ] {
         let (mut app, card, target, handle) = history_app_for(Provider::Claude);
+        if on_screen {
+            drop(app.workspace.resize_viewport(1_200.0));
+        }
+        assert_eq!(
+            app.workspace.visibility(card) == Some(VisibilityClass::Visible),
+            on_screen
+        );
         publish(&mut app, target, &handle, |snapshot| {
             snapshot.capabilities.queue_remove = true;
             snapshot.queued_messages = vec![provider_message("queued", "still waiting")];
@@ -4573,7 +4585,7 @@ fn a_message_on_its_way_back_survives_a_lost_connection() {
         assert_eq!(
             runtime.composer.text().trim(),
             "still waiting\ndraft",
-            "{daemon} let_go={let_go}"
+            "{daemon} let_go={let_go} on_screen={on_screen}"
         );
         assert!(runtime.recalling.is_empty());
         assert!(
@@ -4602,6 +4614,29 @@ fn a_message_taken_back_returns_to_a_chat_out_of_sight() {
     assert_eq!(runtime.composer.text().trim(), "still waiting");
     assert!(runtime.recalling.is_empty());
     assert!(!handle.is_visible_for_test());
+}
+
+/// Nobody waits any longer for an answer that was lost, so a chat out of
+/// sight isn't followed for it. What became of the message is taken once the
+/// chat is shown.
+#[test]
+fn a_lost_answer_to_a_take_back_is_looked_for_when_the_chat_is_shown() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let (card, target, handle) =
+        provider_queue(&mut app, vec![provider_message("queued", "still waiting")]);
+    drop(app.handle_chat_ui(Action::TakeBackQueued(target, None)));
+    settle(
+        &mut app,
+        card,
+        Err(chat::failure::COMMAND_UNACKNOWLEDGED.into()),
+    );
+    app.chat_runtime_mut(target).unwrap().show(false);
+    assert!(!handle.is_visible_for_test());
+    provider_drops(&mut app, target, &handle, "queued", Some(true));
+    app.chat_runtime_mut(target).unwrap().show(true);
+    let runtime = chat_runtime(&app, card);
+    assert_eq!(runtime.composer.text().trim(), "still waiting");
+    assert!(runtime.recalling.is_empty());
 }
 
 /// A refusal at the composer answers the draft it was tried on: whatever
