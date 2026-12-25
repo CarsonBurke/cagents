@@ -845,8 +845,6 @@ if "$MACOS"; then PLATFORMS='Windows builds are not provided; macOS is below.'; 
 # upgrade guidance, whatever its number: v0.2.5 was tagged but never published.
 NEWEST_EARLIER=
 if ((${#EARLIER[@]})); then NEWEST_EARLIER=${EARLIER[-1]%% *}; fi
-LINUX_RESTART=' --restart-daemon'
-if [[ $NEWEST_EARLIER == v0.2.4 ]]; then LINUX_RESTART=; fi
 # The signed notes lead with the summary the tagged source had. The body
 # leads with SUMMARY instead, so it takes only their changes after it.
 if [[ -n $SUMMARY ]]; then
@@ -912,8 +910,12 @@ mkdir "cagents-$VERSION" &&
 cd "cagents-$VERSION" &&
 curl --disable --fail --fail-early --location --remote-name-all "\$base/$FULL_ARCHIVE" "\$base/SHA256SUMS" "\$base/install.sh" &&
 sha256sum --check --strict --ignore-missing SHA256SUMS &&
-CAGENTS_ARCHIVE="\$PWD/$FULL_ARCHIVE" CAGENTS_CHECKSUMS="\$PWD/SHA256SUMS" sh ./install.sh --version $VERSION$LINUX_RESTART
+CAGENTS_ARCHIVE="\$PWD/$FULL_ARCHIVE" CAGENTS_CHECKSUMS="\$PWD/SHA256SUMS" sh ./install.sh --version $VERSION
 \`\`\`
+
+If you are updating while cagents runs, your chats and terminals keep running
+and the background service stays on the earlier version. Run
+\`cagents daemon upgrade\` to update it too; it shows what that affects and asks first.
 
 EOF
     if ((BUNDLED_EDITOR)); then

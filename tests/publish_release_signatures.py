@@ -1119,6 +1119,13 @@ class PublisherSignatures(unittest.TestCase):
         self.assertNotIn("installer was invoked", result.stdout)
         self.assertEqual(result.returncode, 1, result.stderr)
 
+    def test_terminal_install_notes_leave_the_background_service_running(self):
+        self.historical_draft()
+        notes = self.body("0.2.4")
+        self.assertIn("sh ./install.sh --version 0.2.4\n", notes)
+        self.assertNotIn("--restart-daemon", notes)
+        self.assertIn("`cagents daemon upgrade`", notes)
+
     def test_v025_release_notes_describe_the_v024_upgrade_by_platform(self):
         self.drafted()
         path = self.directory / "github/releases/v0.2.5/release.json"

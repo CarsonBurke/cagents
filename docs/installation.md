@@ -342,9 +342,11 @@ Agents that are working stop and carry on after the update; `--wait-for-idle` le
 finish first. `--yes` skips the question. Without `--version`, it finishes an update
 that is already downloaded.
 
-On Linux, running the installer again also updates. Your background service and
-terminals keep running. If the new version needs a new service, the installer says so
-and leaves the running one until you use `cagents daemon upgrade` or the update notice.
+On Linux, running the installer again also updates. Your chats and terminals keep
+running and the background service stays on the earlier version. Run
+`cagents daemon upgrade` to update it too; it shows what that affects and asks first.
+If the new version needs a new service, the installer says so, and the update notice
+offers the same.
 
 On a Mac, the installer doesn't replace a running installation. Finish or close every
 chat and terminal, quit cagents, and stop the background service before you run it:

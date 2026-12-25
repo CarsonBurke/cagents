@@ -449,11 +449,11 @@ encoding, not meaning, and not JSON carried as text inside a message.
 A full upgrade replaces the daemon without ending its terminals: each one is
 carried across, processes, screen and scrollback intact. Native chats, and
 terminals a chat owns, are resumed in new processes. The in-app **Update** action coordinates saving and closing windows
-automatically. From the command line, close the application windows and run the
-verified installer with `--restart-daemon` (see
-[Updating](installation.md#updating)).
+automatically, and `cagents daemon upgrade` does the same from the command line
+(see [Updating](installation.md#updating)). The verified installer's
+`--restart-daemon` replaces the daemon at once, without that review.
 
-Before switching any executable, the installer checks that the old installed
+With that option, before switching any executable, the installer checks that the old installed
 CLI advertises `daemon prepare-upgrade`, calls it with
 `--json daemon prepare-upgrade --yes`, and waits for the old daemon to report
 that it has stopped. Preparation is daemon-owned: it validates recovery
@@ -467,8 +467,8 @@ an ordinary `daemon stop`.
 `--yes` it refuses before contacting the daemon. Its JSON success command is
 `daemon.prepare_upgrade`, with `terminals` and `chats` checkpoint counts.
 Success means the checkpoint was persisted and shutdown requested, so callers
-must still wait for `daemon status` to report stopped. Prefer the installer's
-`--restart-daemon` flow when replacing an installed release.
+must still wait for `daemon status` to report stopped. Prefer `cagents daemon upgrade`
+when replacing an installed release.
 
 A terminal is carried by handing it to its holder process, which keeps its
 processes running and waits for the next daemon to adopt it. Carried terminals
