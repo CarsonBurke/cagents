@@ -280,9 +280,11 @@ fn a_message_the_chat_already_has_does_not_go_again() {
             snapshot.items.push(user_text("u-1", "Run the tests"));
         });
         assert_eq!(chat.going().is_empty(), fate == Fate::Unknown);
-        let shown = visible_text(&chat.app, chat.card);
-        let rows = shown.iter().filter(|line| *line == "Run the tests");
-        assert_eq!(rows.count(), 1 + usize::from(fate == Fate::NotTaken));
+        // The conversation's own row stands for it, or it has one beside that.
+        assert_eq!(
+            chat.runtime().commands.outgoing().count(),
+            usize::from(fate == Fate::NotTaken)
+        );
         chat.says_nothing();
     }
 }
