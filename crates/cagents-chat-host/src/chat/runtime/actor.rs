@@ -1448,13 +1448,6 @@ impl Actor {
                 &command,
                 Command::Prompt { .. } | Command::RunScheduled { .. }
             ) && !self.state.lock().unwrap_or_else(|p| p.into_inner()).busy;
-            let queues = matches!(
-                &command,
-                Command::Prompt {
-                    mode: super::super::PromptMode::Queue,
-                    ..
-                }
-            );
             // A scheduled run the provider refuses waits for the next idle
             // moment; the conversation has nothing to show for it.
             let scheduled_run = matches!(&command, Command::RunScheduled { .. });
@@ -1539,14 +1532,9 @@ impl Actor {
             };
             match prepared {
                 Ok(step) => {
-                    // Until the provider answers, a message only given to its
-                    // queue has started nothing that would end again.
-                    let starts_turn = starts_turn
-                        && !(queues
-                            && matches!(
-                                step.prompt_acknowledgement,
-                                Some(PromptAcknowledgement::Pending(_))
-                            ));
+                    // A message only given to the provider's queue has
+                    // started nothing that would end again.
+                    let starts_turn = starts_turn && !step.prompt_queued;
                     let prompt_request = match &step.prompt_acknowledgement {
                         Some(PromptAcknowledgement::Pending(request)) if interactive_prompt => {
                             Some(request.clone())
@@ -2102,6 +2090,7 @@ impl Actor {
             execution_without_usage: None,
             execution_capture: None,
             prompt_acknowledgement: None,
+            prompt_queued: false,
             // Its messages begin the turn it starts, as follow-ups would.
             follow_ups: _,
             held_prompt: Some(HeldPrompt::Turn(request)),
@@ -2691,15 +2680,27 @@ impl Actor {
         if let Some((reply, outcome)) = courier_answer {
             let _ = reply.send(outcome);
         }
-        if let Some(PromptAcknowledgement::Settled { request, result }) =
-            step.prompt_acknowledgement
-            && let Some(index) = self
+        for (request, result) in step
+            .prompt_acknowledgement
+            .map_or_else(Vec::new, PromptAcknowledgement::settled)
+        {
+            if let Some(index) = self
                 .prompt_replies
                 .iter()
                 .position(|(pending, _)| *pending == request)
-            && let Some((_, reply)) = self.prompt_replies.remove(index)
-        {
-            let _ = reply.send(result.map_err(Rejection::Refused));
+                && let Some((_, reply)) = self.prompt_replies.remove(index)
+            {
+                let _ = reply.send(result.map_err(|reason| {
+                    // The adapter may be unable to tell what became of it.
+                    if crate::chat::failure::DeliveryOutcome::parse(&reason)
+                        .is_some_and(|outcome| outcome.unknown)
+                    {
+                        Rejection::Unacknowledged(reason)
+                    } else {
+                        Rejection::Refused(reason)
+                    }
+                }));
+            }
         }
         if self.first_model_reply.is_some()
             && !self.adapter.first_model_pending()
