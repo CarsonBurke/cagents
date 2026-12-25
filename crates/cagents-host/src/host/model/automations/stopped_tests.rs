@@ -137,6 +137,25 @@ fn a_run_by_hand_whose_automation_was_paused_ends_at_its_limit() {
     assert_eq!(firing.diagnostic, Some(stopped_by_pause()));
 }
 
+/// Its Stop leaves the conversation the automation's, so nothing else keeps
+/// the run from going on.
+#[test]
+fn a_run_stopped_as_it_reaches_its_limit_ends_as_stopped() {
+    let (mut registry, _directory, definition) = fixture();
+    let claim = stopped_by_hand(&mut registry, definition);
+    let run = stopped_at_work(&mut registry, &claim);
+    let agent = registry.agent(claim.firing.agent.unwrap()).unwrap();
+    registry
+        .ask_agent_to_stop(agent.session.unwrap().id(), true)
+        .unwrap();
+    stopped_by_limit(&mut registry, run);
+    assert!(!registry.agent_run_is_held(run).unwrap());
+    let ended = registry.agent_run(run).unwrap();
+    assert_eq!(ended.state, crate::agent_execution::State::Cancelled);
+    let firing = stopped_and_let_go(&mut registry, &claim);
+    assert_eq!(firing.state, FiringState::Cancelled);
+}
+
 #[test]
 fn a_run_by_hand_held_at_its_limit_ends_once_its_automation_is_paused() {
     let (mut registry, _directory, definition) = fixture();

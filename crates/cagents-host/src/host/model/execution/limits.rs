@@ -554,6 +554,9 @@ pub(super) fn keep_over_update(
 /// stops, the conversation must have the work and nobody else may be deciding
 /// what its agent does next. Where someone chose the account of the agent, the
 /// run waits for that one.
+///
+/// Where someone had asked it to stop before its provider said so, their stop
+/// stands: it ends as one does that they stop while it is held.
 pub(super) fn hold(
     tx: &Transaction<'_>,
     run: &Run,
@@ -606,6 +609,7 @@ pub(super) fn hold(
         run.provider_key = None;
         run.started_ms = None;
     }
+    let stopped = stopped_by_someone(tx, run.id)?;
     let run = take_back_in(tx, run, !unsent)?;
     tx.execute(
         "INSERT OR REPLACE INTO agent_run_limits(run, session, stopped_ms, stops, result, prompt)
@@ -618,7 +622,27 @@ pub(super) fn hold(
             encode(&result)?
         ],
     )?;
-    Ok(Some(run))
+    if !stopped {
+        return Ok(Some(run));
+    }
+    let cancelled = Update::Finished {
+        state: State::Cancelled,
+        result: ResultSummary::default(),
+    };
+    super::apply_run_update(tx, run, cancelled, now_ms, Settler::Daemon).map(Some)
+}
+
+/// Whether someone is known to have asked that `run` stop, rather than only an
+/// update, which has it go on.
+fn stopped_by_someone(db: &Connection, run: RunId) -> Result<bool, ExecutionError> {
+    Ok(db.query_row(
+        "SELECT stop_asked = 1
+                AND NOT EXISTS(SELECT 1 FROM agent_run_update_suspensions s
+                               WHERE s.run = r.id AND s.stopped = 1)
+         FROM agent_runs r WHERE id = ?1",
+        [run.to_string()],
+        |row| row.get(0),
+    )?)
 }
 
 /// Takes `run`, whose turn ended with its process and no word of how, back to
