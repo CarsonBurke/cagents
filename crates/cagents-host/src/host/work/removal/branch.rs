@@ -751,8 +751,19 @@ exec /usr/bin/git "$@"
     #[cfg(target_os = "linux")]
     fn a_missing_worktree_folder_is_named_with_what_to_do_about_it() {
         let directory = tempfile::tempdir().unwrap();
-        let (repository, y, _, oid) = registration_fixture(directory.path());
-        fs::remove_dir_all(&y).unwrap();
+        let (repository, y, z, oid) = registration_fixture(directory.path());
+        let gone = directory.path().join("it's gone");
+        git(
+            &repository,
+            &[
+                "worktree",
+                "move",
+                y.to_str().unwrap(),
+                gone.to_str().unwrap(),
+            ],
+        );
+        fs::remove_dir_all(&gone).unwrap();
+        fs::remove_dir_all(&z).unwrap();
         let delete = || {
             delete_branch_checked_at(
                 &repository,
@@ -763,11 +774,22 @@ exec /usr/bin/git "$@"
             )
         };
         let error = delete().unwrap_err().to_string();
-        assert!(error.contains(y.to_str().unwrap()), "{error}");
-        assert!(error.contains("git worktree prune"), "{error}");
+        assert!(error.contains(gone.to_str().unwrap()), "{error}");
+        let quoted = crate::process::shell_quote(gone.to_str().unwrap());
+        assert!(
+            error.contains(&format!("`git worktree remove {quoted}`")),
+            "{error}"
+        );
+        assert!(!error.contains("prune"), "{error}");
         assert_eq!(git(&repository, &["rev-parse", "refs/heads/topic"]), oid);
 
-        git(&repository, &["worktree", "prune"]);
+        let remove =
+            |path: &Path| git(&repository, &["worktree", "remove", path.to_str().unwrap()]);
+        remove(&gone);
+        // The other missing worktree keeps its record, and is named next.
+        let error = delete().unwrap_err().to_string();
+        assert!(error.contains(z.to_str().unwrap()), "{error}");
+        remove(&z);
         delete().unwrap();
         assert!(git(&repository, &["branch", "--list", "topic"]).is_empty());
     }

@@ -1,6 +1,7 @@
 //! Fence native registered admins, never deduplicated forward-locator guesses.
 use crate::{
     fs_safety::{self, Root},
+    process::shell_quote,
     repository::{
         CancellationToken, CommandSpec, GitFileLock, ProcessExecutor, RepositoryService,
         WorktreeRecord,
@@ -43,6 +44,17 @@ fn strip_line(bytes: &[u8]) -> &[u8] {
 }
 fn path(bytes: &[u8]) -> &Path {
     Path::new(OsStr::from_bytes(bytes))
+}
+/// What to do about a linked worktree that isn't where Git recorded it. Not
+/// `git worktree prune`, which would forget every other missing worktree too.
+fn recover_worktree(place: &Path) -> String {
+    format!(
+        "If its folder was moved, run `git worktree repair` in it. If it is on a disk that isn't \
+         connected, connect the disk first. If it is gone for good, run \
+         `git worktree remove {}` in the project, which also drops anything staged there and any \
+         commits on no branch. Then delete the branch again.",
+        shell_quote(&place.to_string_lossy())
+    )
 }
 
 struct NamedRoot {
@@ -190,8 +202,22 @@ impl RegisteredHeads {
                 result.heads.push(admin);
                 let backlink = result.file(admin, "gitdir")?;
                 let marker = path(strip_line(&backlink));
-                let record=records.iter().find(|record| !record.bare && record.path.join(".git")==marker)
-                    .ok_or("Registered admin has no matching checkout; repair or prune it before deleting branches")?;
+                let record = records
+                    .iter()
+                    .find(|record| !record.bare && record.path.join(".git") == marker)
+                    .ok_or_else(|| {
+                        let recorded = result.roots[admin].root.path().join(marker);
+                        let place: &Path = if recorded.ends_with(".git") {
+                            recorded.parent().unwrap_or(&recorded)
+                        } else {
+                            &recorded
+                        };
+                        format!(
+                            "Git has a record of a worktree at {} but doesn't list it there. {}",
+                            place.display(),
+                            recover_worktree(place)
+                        )
+                    })?;
                 if !linked.insert(record.path.clone()) {
                     return Err(
                         "Multiple registered admins claim the same checkout; repair them first"
@@ -289,9 +315,15 @@ impl RegisteredHeads {
     }
     fn associate(&mut self, record: &WorktreeRecord, admin: usize) -> Result<(), String> {
         let root = Root::open(&record.path).map_err(|error| match error.kind() {
-            std::io::ErrorKind::NotFound => format!(
-                "The folder of the worktree {} is missing. Put it back, or run git worktree prune, then delete the branch again",
+            // Git removes no primary checkout, so only its folder helps.
+            std::io::ErrorKind::NotFound if admin == 0 => format!(
+                "The project's folder at {} is gone. Put it back, then delete the branch again.",
                 record.path.display()
+            ),
+            std::io::ErrorKind::NotFound => format!(
+                "The folder of the worktree at {} is gone. {}",
+                record.path.display(),
+                recover_worktree(&record.path)
             ),
             _ => io(error),
         })?;
