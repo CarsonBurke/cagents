@@ -3978,8 +3978,8 @@ fn a_search_that_could_not_hear_everything_says_so() {
     assert_eq!(
         app.resume_unlisted(),
         [
-            "Only titles and excerpts were searched, because this computer's cagents service is \
-          older than this window."
+            "Only titles and excerpts were searched. This computer's cagents service is older \
+             than this window and can't search every message."
         ]
     );
     let _ = app.update_resume(Action::Query(String::new()));

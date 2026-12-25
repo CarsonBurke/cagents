@@ -99,19 +99,12 @@ impl Listening {
         if self.partly {
             return Some("Some messages couldn't be searched, so chats may be missing.".into());
         }
-        let only = "Only titles and excerpts were searched.";
         Some(match self.unheard? {
             Unheard::Failed => "Messages couldn't be searched just now. Trying again…".to_owned(),
-            Unheard::Outdated => match crate::device::selected() {
-                Some(device) => format!(
-                    "{only} Update cagents on {} to search every message.",
-                    device.name
-                ),
-                None => crate::device_service::selected_older_service(
-                    "Only titles and excerpts were searched, because this computer's cagents \
-                     service is older than this window.",
-                ),
-            },
+            Unheard::Outdated => format!(
+                "Only titles and excerpts were searched. {}",
+                crate::device_service::selected_outdated("can't search every message")
+            ),
         })
     }
 

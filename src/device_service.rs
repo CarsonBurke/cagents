@@ -363,6 +363,12 @@ pub fn selected_older_service(state: &str) -> String {
     older_service(selected_name(), state)
 }
 
+/// `state`, which says that this computer's background service is older, and
+/// then what updates it, whichever device this process works with.
+pub fn local_older_service(state: &str) -> String {
+    older_service(None, state)
+}
+
 fn older_service(device: Option<&str>, state: &str) -> String {
     match device {
         Some(device) => format!("{state} Run `cagents device update {device}`."),

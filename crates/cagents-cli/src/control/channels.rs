@@ -165,7 +165,10 @@ pub(super) fn move_pane(
     let moved = client.move_pane(pane, to).map_err(|error| match error {
         ControlError::UnsupportedVersion { .. } => AppError::new(
             "unsupported",
-            older_service("The running background service is older than this command and can't make a channel in another project. You can move the pane with `--to CHANNEL`."),
+            format!(
+                "{} Or move the pane to an existing channel with `--to CHANNEL`.",
+                older_service("The running background service is older than this command and can't make a channel in another project.")
+            ),
         ),
         error => refusal(error),
     })?;

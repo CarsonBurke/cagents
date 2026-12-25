@@ -74,7 +74,8 @@ pub struct Paired {
 
 fn ask(daemon: &mut impl AccessRecord, request: Request) -> Result<Reply, String> {
     daemon.phone_access(request)?.ok_or_else(|| {
-        crate::device_service::selected_older_service(
+        // Phones are this computer's, also in a device's window.
+        crate::device_service::local_older_service(
             "The cagents service on this computer is older than this version.",
         )
     })
@@ -262,4 +263,61 @@ pub fn find<'a>(
         return Err("More than one phone has that name. Use its SSH fingerprint.");
     }
     Ok(found)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Older than the record of phones.
+    struct Older;
+
+    impl AccessRecord for Older {
+        fn phone_access(&mut self, _: Request) -> Result<Option<Reply>, String> {
+            Ok(None)
+        }
+    }
+
+    /// It runs in a process of its own: a process selects its device once.
+    #[test]
+    fn an_older_service_here_is_not_blamed_on_the_device_a_window_shows() {
+        const CHILD: &str = "CAGENTS_TEST_PHONES_IN_DEVICE_WINDOW";
+        const TEST: &str = "mobile::phones::tests::\
+            an_older_service_here_is_not_blamed_on_the_device_a_window_shows";
+        if std::env::var_os(CHILD).is_none() {
+            let root = tempfile::tempdir().unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", TEST, "--nocapture"])
+                .env(CHILD, "1")
+                .env("HOME", root.path())
+                .env("XDG_CONFIG_HOME", root.path().join("config"))
+                .env("XDG_DATA_HOME", root.path().join("data"))
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+            return;
+        }
+        crate::device::save(crate::device::Device {
+            name: "studio".into(),
+            host: "studio".into(),
+            executable: "cagents".into(),
+        })
+        .unwrap();
+        crate::device::select(Some("studio")).unwrap();
+        assert_eq!(
+            crate::device_service::selected_older_service("It is older."),
+            "It is older. Run `cagents device update studio`."
+        );
+        // A test is a development build, for which no command is known.
+        assert_eq!(
+            recorded(&mut Older).unwrap_err(),
+            "The cagents service on this computer is older than this version."
+        );
+    }
 }
