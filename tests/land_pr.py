@@ -1371,6 +1371,46 @@ unittest.main()
                       "and #7 changes what they build", self.output)
         self.assertIn('add "Repairs #3839", "Repairs #9098" and "Repairs #9099" to its description', self.output)
 
+    def hold(self, reason, repo=None):
+        self.git(repo or self.repo, "config", "--local", "cagents.landingHold", reason)
+
+    def test_a_hold_refuses_every_landing_and_says_why(self):
+        self.hold("ui-build: main's UI doesn't compile; only its repair lands")
+        for arguments in ((), ("--dry-run",), ("--allow-red-main",), ("--during-hold", "editor-build")):
+            with self.subTest(arguments=arguments):
+                self.assertEqual(self.run_land(*arguments), land.REFUSED, self.output)
+                self.assertIn("ui-build: main's UI doesn't compile; only its repair lands", self.output)
+                self.assertIn("--during-hold ui-build", self.output)
+                self.assertIsNone(self.merged())
+        self.git(self.repo, "config", "--local", "--unset-all", "cagents.landingHold")
+        self.assertEqual(self.run_land(), 0, self.output)
+
+    def test_a_pr_the_hold_lets_through_lands_by_naming_it(self):
+        self.hold("ui-build: only the repair lands")
+        self.assertEqual(self.run_land("--during-hold", "ui-build"), 0, self.output)
+        self.assertIsNotNone(self.merged())
+
+    def test_naming_a_hold_that_is_gone_lands(self):
+        self.assertEqual(self.run_land("--during-hold", "ui-build"), 0, self.output)
+
+    def test_a_hold_set_in_one_worktree_stops_a_landing_from_another(self):
+        other = self.root / "other"
+        self.git(self.repo, "worktree", "add", "--quiet", "--detach", str(other), "HEAD")
+        self.hold("ui-build: only the repair lands", repo=other)
+        self.assertEqual(self.run_land(), land.REFUSED, self.output)
+
+    def test_a_hold_that_begins_during_the_checks_stops_the_merge(self):
+        check = land.check_merged_tree
+
+        def held_meanwhile(*args):
+            result = check(*args)
+            self.hold("ui-build: only the repair lands")
+            return result
+
+        with patch.object(land, "check_merged_tree", held_meanwhile):
+            self.assertEqual(self.run_land(), land.REFUSED, self.output)
+        self.assertIsNone(self.merged())
+
     def test_a_dry_run_reports_the_red_lane_refusal(self):
         self.sentinel(red=("host", "cli"))
         self.cargo_feature("crates/os/src/lib.rs")
