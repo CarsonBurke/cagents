@@ -6360,7 +6360,7 @@ fn a_mode_picked_during_a_long_turn_stays_picked() {
     assert!(shown.is_some_and(|mode| mode != "bypassPermissions"));
     assert!(handle.turn_state().running);
     let chats = host.services().unfinished().unwrap();
-    chats.pick_mode(&conversation_of(&session), "bypassPermissions");
+    chats.pick_mode(session.id, &conversation_of(&session), "bypassPermissions");
     for _ in 0..3 {
         see_picked_modes(host);
     }

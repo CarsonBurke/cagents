@@ -5131,7 +5131,7 @@ pub(in crate::host) fn goes_on_as(host: &SharedHost, ended: &chat::Session, next
         if is_picked(host, ended, &mode)
             && let Some(chats) = host.services().unfinished()
         {
-            chats.pick_mode(&conversation, &mode);
+            chats.pick_mode(next.id, &conversation, &mode);
         }
         if let Err(error) = owed_modes::owe(host, &conversation, Some(&mode)) {
             tracing::warn!(chat = %next.id, %error, "cannot save which permission mode a conversation is owed");
