@@ -774,7 +774,44 @@ impl Cagents {
             ));
             return raise;
         };
-        Task::batch([self.update_notifications(Action::Activated(target)), raise])
+        Task::batch([self.open_clicked_notice(target), raise])
+    }
+
+    /// Opens what a clicked desktop notification is about. A menu or the
+    /// message box makes way, and the box keeps its text. Behind a dialog, the
+    /// command palette or a rename it waits, and says so: the click was made
+    /// outside the window, where nothing shows what is in the way.
+    pub(super) fn open_clicked_notice(&mut self, target: Target) -> Task<Message> {
+        // The click only brings the window forward.
+        if matches!(target, Target::PullRequest(_)) {
+            return self.update_notifications(Action::Activated(target));
+        }
+        let covered =
+            self.modal_is_open() || self.palette.is_open() || self.chrome_ui.is_renaming();
+        let held = covered
+            || self.window_exit.exit.is_some()
+            || self.window_exit.update_prepared
+            || self.focused_repository_is_saving();
+        if held {
+            // The others say at once that they don't open.
+            let waits = matches!(target, Target::Session(_) | Target::MergedWorktree(_));
+            let opened = self.update_notifications(Action::Activated(target));
+            let reason = if self.window_exit.update_prepared {
+                Some("An update is being prepared. This opens if the update doesn't go ahead.")
+            } else if covered {
+                Some("Finish what is open in this window, and what you clicked opens.")
+            } else {
+                None
+            };
+            if let Some(reason) = reason.filter(|_| waits) {
+                self.status = Some(TransientNotice::warning(Raised::Asked, reason));
+            }
+            return opened;
+        }
+        if self.chrome_ui.is_open() {
+            self.chrome_ui.close();
+        }
+        self.leave_quick_chat_for(|app| app.update_notifications(Action::Activated(target)))
     }
 
     pub(super) fn acknowledge_card_notices(&mut self, card: CardId) {

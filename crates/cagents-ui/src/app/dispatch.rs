@@ -3197,6 +3197,9 @@ impl Cagents {
                 self.start_git_reads()
             }
             Message::GitUi(action) => self.update_git(action),
+            Message::NotificationUi(notification_ui::Action::Activated(target)) => {
+                self.open_clicked_notice(target)
+            }
             Message::NotificationUi(action) => self.update_notifications(action),
             Message::ReviewRequests(action) => self.update_review_requests(action),
             Message::RefreshUi(action) => {
