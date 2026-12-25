@@ -292,6 +292,16 @@ fn a_finished_worktree_goes_only_if_nothing_would_miss_it() {
     let handle = fixture.service.handle();
     let board = handle.board(&fixture.host, &Scope::All, false).unwrap();
     let card = Handle::card(&board, "landed").unwrap();
+
+    // Whoever asks why it is there hears nothing until the setting is on.
+    use crate::work::Staying;
+    let settings = crate::instance::settings_path().unwrap();
+    assert_eq!(handle.staying(), Ok(Staying::Off));
+    std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
+    std::fs::write(&settings, "delete_finished_worktrees = true\n").unwrap();
+    assert_eq!(handle.staying(), Ok(Staying::NotLooked));
+    std::fs::remove_file(&settings).unwrap();
+
     let judged = std::cell::Cell::new(0);
     // The daemon stops at this judgement, if it comes to that.
     let stops_at = std::cell::Cell::new(None);

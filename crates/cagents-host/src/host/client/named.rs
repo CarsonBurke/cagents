@@ -297,6 +297,9 @@ fn dispatch(
         Some(crate::work::PlanClearing::CAPABILITY) => {
             worktrees::plan_clearing(host, client_id, frame, proof)
         }
+        Some(crate::work::StayingWorktrees::CAPABILITY) => {
+            worktrees::staying(host, client_id, frame, proof)
+        }
         Some(device_service::file_upload::TerminalFilePart::CAPABILITY) => {
             device::receive_terminal_file(host, client_id, frame, proof)
         }

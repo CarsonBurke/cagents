@@ -18,7 +18,7 @@ mod journal;
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
-    sync::{Arc, Weak},
+    sync::{Arc, Mutex, MutexGuard, Weak},
     thread::JoinHandle,
     time::{Duration, Instant, SystemTime},
 };
@@ -34,7 +34,7 @@ use crate::{
         wake::Wake,
     },
     process::CancellationToken,
-    work::{Board, Column, Item, ItemKey, Scope},
+    work::{Board, Column, Item, ItemKey, Scope, Staying, StayingWorktree},
 };
 
 /// How long the daemon runs before the first look, so what it reopens after a
@@ -111,9 +111,87 @@ struct Rest {
     facts: Facts,
     since: Instant,
     length: Duration,
+    /// Why it stayed.
+    reason: String,
 }
 
 type Facts = (Option<String>, Option<u64>);
+
+fn facts(item: &Item) -> Facts {
+    (
+        item.head.as_ref().map(|head| head.oid.clone()),
+        item.touched_at_unix_ms(),
+    )
+}
+
+/// The landed worktrees the last look left, by their path on the board, for a
+/// person who wonders why they are there. Nothing here decides a deletion.
+/// `None` until a look began.
+#[derive(Default)]
+pub(super) struct LastLook(Mutex<Option<Vec<(PathBuf, StayingWorktree)>>>);
+
+impl LastLook {
+    fn lock(&self) -> MutexGuard<'_, Option<Vec<(PathBuf, StayingWorktree)>>> {
+        self.0.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn begins(&self, left: Vec<(PathBuf, StayingWorktree)>) {
+        *self.lock() = Some(left);
+    }
+
+    fn forget(&self) {
+        *self.lock() = None;
+    }
+
+    /// Notes that the worktree of `item` stays for `reason`.
+    fn stays(&self, item: &Item, reason: &Stays) {
+        if let (Some(left), Some(worktree)) = (self.lock().as_mut(), &item.worktree)
+            && let Some((_, staying)) = left.iter_mut().find(|(path, _)| *path == worktree.path)
+        {
+            staying.reason = Some(reason.to_string());
+        }
+    }
+
+    /// What is left by now. One removed since the look isn't.
+    fn left(&self) -> Option<Vec<StayingWorktree>> {
+        let left = self.lock().clone()?;
+        Some(
+            left.into_iter()
+                .filter(|(path, _)| path.exists())
+                .map(|(_, staying)| staying)
+                .collect(),
+        )
+    }
+}
+
+/// The landed worktrees on `board`, with what is known of why they stay
+/// before any is read again.
+fn left(
+    board: &Board,
+    managed: &str,
+    now: SystemTime,
+    stayed: &Stayed,
+) -> Vec<(PathBuf, StayingWorktree)> {
+    board
+        .items
+        .iter()
+        .filter_map(|item| {
+            let reason = match finished(board, item, managed, now) {
+                Ok(path) => stayed
+                    .get(&path)
+                    .filter(|rest| rest.facts == facts(item))
+                    .map(|rest| rest.reason.clone()),
+                Err(reason) => Some(reason?.to_owned()),
+            };
+            let staying = StayingWorktree {
+                project: item.project.clone(),
+                item: item.label(),
+                reason,
+            };
+            Some((item.worktree.as_ref()?.path.clone(), staying))
+        })
+        .collect()
+}
 
 impl Rest {
     /// The rest after `stays`, following `before` if it rested already.
@@ -128,6 +206,7 @@ impl Rest {
             facts,
             since: now,
             length,
+            reason: stays.to_string(),
         }
     }
 
@@ -180,27 +259,30 @@ impl Inner {
     }
 
     fn look(&self, host: &SharedHost, stayed: &mut Stayed) -> Result<(), String> {
+        let work = host.services().work();
         let Some(managed) = allowed_in(host)? else {
             stayed.clear();
+            if let Some(work) = work {
+                work.0.finished.forget();
+            }
             return Ok(());
         };
         let Some(cancellation) = self.begin(host) else {
             return Ok(());
         };
-        let Some(work) = host.services().work() else {
+        let Some(work) = work else {
             return Ok(());
         };
         let board = work.glance(host, &Scope::All)?;
         stayed.retain(|path, _| path.exists());
+        let last = &work.0.finished;
+        last.begins(left(&board, &managed, SystemTime::now(), stayed));
         // The longest untouched first.
         for item in board.items.iter().rev() {
-            let Some(path) = finished(&board, item, &managed, SystemTime::now()) else {
+            let Ok(path) = finished(&board, item, &managed, SystemTime::now()) else {
                 continue;
             };
-            let facts = (
-                item.head.as_ref().map(|head| head.oid.clone()),
-                item.touched_at_unix_ms(),
-            );
+            let facts = facts(item);
             let started = Instant::now();
             if stayed
                 .get(&path)
@@ -213,10 +295,11 @@ impl Inner {
                 return Ok(());
             }
             let still = |board: &Board, item: &Item| match allowed_in(host)? {
-                Some(managed) => finished(board, item, &managed, SystemTime::now())
-                    .filter(|now| *now == path)
-                    .map(drop)
-                    .ok_or_else(|| "it is no longer finished".to_owned()),
+                Some(managed) => match finished(board, item, &managed, SystemTime::now()) {
+                    Ok(now) if now == path => Ok(()),
+                    Ok(_) | Err(None) => Err("it is no longer finished".to_owned()),
+                    Err(Some(reason)) => Err(reason.to_owned()),
+                },
                 None => Err("the setting was turned off".to_owned()),
             };
             let removed = work.remove_finished(host, item, &path, still, &cancellation);
@@ -229,6 +312,7 @@ impl Inner {
                 Err(_) if cancellation.is_cancelled() => return Ok(()),
                 Err(reason) => {
                     tracing::info!(path = %path.display(), %reason, "a finished worktree stays");
+                    last.stays(item, &reason);
                     let rest = Rest::after(&reason, facts, stayed.get(&path), Instant::now());
                     stayed.insert(path, rest);
                 }
@@ -255,38 +339,78 @@ fn allowed_in(host: &SharedHost) -> Result<Option<String>, String> {
 
 /// The worktree of `item`, if by what the board says it is finished and lies
 /// in the `managed` directory. A pin, a lock or an error reading it keeps it.
-fn finished(board: &Board, item: &Item, managed: &str, now: SystemTime) -> Option<PathBuf> {
-    let worktree = item.worktree.as_ref()?;
+/// Otherwise why it stays, or `None` for one that nobody expects to go: its
+/// work hasn't landed, or it is no worktree to delete at all.
+fn finished(
+    board: &Board,
+    item: &Item,
+    managed: &str,
+    now: SystemTime,
+) -> Result<PathBuf, Option<&'static str>> {
+    let Some(worktree) = &item.worktree else {
+        return Err(None);
+    };
+    if item.derived != Column::Landed || worktree.primary {
+        return Err(None);
+    }
     let project = board
         .projects
         .iter()
-        .find(|project| project.repository == item.project)?;
-    let branch = item.branch.as_deref()?;
-    if !matches!(item.key, ItemKey::Branch(_))
-        || item.derived != Column::Landed
-        || item.pinned
-        || item.error.is_some()
-        || worktree.primary
-        || worktree.locked
-        || !item.sessions.is_empty()
-        || project.scan_error.is_some()
-        || project.is_default_branch(branch)
-    {
-        return None;
+        .find(|project| project.repository == item.project)
+        .ok_or("its project is no longer open")?;
+    let branch = item
+        .branch
+        .as_deref()
+        .ok_or("no branch is checked out in it")?;
+    let kept = [
+        (item.pinned, "you pinned its card on the Work board"),
+        (worktree.locked, "it is locked"),
+        (
+            !item.sessions.is_empty(),
+            "a terminal or chat is open there",
+        ),
+        (
+            !matches!(item.key, ItemKey::Branch(_)),
+            "its branch is checked out in another worktree too",
+        ),
+        (
+            project.is_default_branch(branch),
+            "the default branch is checked out in it",
+        ),
+        (
+            item.error.is_some() || project.scan_error.is_some(),
+            "Git couldn't read it or its project",
+        ),
+    ];
+    if let Some((_, reason)) = kept.into_iter().find(|(keeps, _)| *keeps) {
+        return Err(Some(reason));
     }
-    let now = u64::try_from(now.duration_since(SystemTime::UNIX_EPOCH).ok()?.as_millis()).ok()?;
-    let untouched = u64::try_from(UNTOUCHED.as_millis()).ok()?;
-    // One made a moment ago for a branch merged long ago is about to be used.
+    let millis = |time: Duration| u64::try_from(time.as_millis()).ok();
     let touched = item
-        .touched_at_unix_ms()?
+        .touched_at_unix_ms()
+        .ok_or("nothing says when it was last touched")?
+        // One made a moment ago for a branch merged long ago is about to be
+        // used.
         .max(worktree.created_at_unix_ms.unwrap_or_default());
-    if now.checked_sub(touched)? < untouched {
-        return None;
-    }
+    now.duration_since(SystemTime::UNIX_EPOCH)
+        .ok()
+        .and_then(millis)
+        .and_then(|now| now.checked_sub(touched))
+        .zip(millis(UNTOUCHED))
+        .filter(|(age, untouched)| age >= untouched)
+        .ok_or("it or its pull request changed within the last day")?;
     // Links are resolved on both sides, so neither can name another place.
-    let managed = project.root.as_ref()?.join(managed).canonicalize().ok()?;
-    let path = worktree.path.canonicalize().ok()?;
-    (path != managed && path.starts_with(&managed)).then_some(path)
+    let path = worktree
+        .path
+        .canonicalize()
+        .map_err(|_| "its folder can't be opened")?;
+    project
+        .root
+        .as_ref()
+        .and_then(|root| root.join(managed).canonicalize().ok())
+        .filter(|managed| path != *managed && path.starts_with(managed))
+        .ok_or("it is outside the project's folder for worktrees")?;
+    Ok(path)
 }
 
 /// Refuses a worktree whose own folder, or an entry right in it, changed
@@ -316,6 +440,23 @@ fn untouched_on_disk(path: &Path, now: SystemTime) -> Result<(), String> {
 }
 
 impl Handle {
+    /// Why landed worktrees are still there, as the last look found them.
+    pub(in crate::host) fn staying(&self) -> Result<Staying, String> {
+        let on = cfg!(target_os = "linux")
+            && match crate::instance::settings_path() {
+                Some(path) => crate::settings::finished_worktrees_deleted_in(&path)?.is_some(),
+                None => false,
+            };
+        Ok(if on {
+            self.0
+                .finished
+                .left()
+                .map_or(Staying::NotLooked, Staying::Left)
+        } else {
+            Staying::Off
+        })
+    }
+
     /// Deletes the worktree of `card`, at `path` with links resolved, if
     /// nothing would be lost by it, or says why it stays. `still` judges the
     /// card as the board has it by then, both before the worktree is read and

@@ -119,6 +119,15 @@ impl ControlClient {
         self.request_named_until(request, Instant::now() + timeout)
     }
 
+    /// Why landed worktrees are still there with the setting to delete finished
+    /// ones on. `Ok(None)` from a daemon that predates it.
+    pub fn staying_worktrees(
+        &mut self,
+        timeout: Duration,
+    ) -> Result<Option<crate::work::Staying>, ControlError> {
+        self.request_named_until(crate::work::StayingWorktrees, Instant::now() + timeout)
+    }
+
     /// Makes a removed worktree again. `Ok(None)` from a daemon that predates
     /// it.
     pub fn restore_worktree(

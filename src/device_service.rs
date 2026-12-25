@@ -2314,6 +2314,15 @@ fn editor_client() -> Result<crate::control::ControlClient, String> {
     )
 }
 
+/// Why landed worktrees are still there on the computer this window works
+/// with. `None` from a daemon that can't say.
+#[cfg(feature = "ui")]
+pub fn request_staying_worktrees() -> Result<Option<crate::work::Staying>, String> {
+    editor_client()?
+        .staying_worktrees(std::time::Duration::from_secs(10))
+        .map_err(reader_message)
+}
+
 /// Why a worktree review, deletion or restore gave no answer.
 #[cfg(feature = "ui")]
 #[derive(Debug, Clone, PartialEq, Eq)]
