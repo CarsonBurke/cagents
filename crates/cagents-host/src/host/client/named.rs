@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::daemon::holder_registry::Kind;
+use crate::terminal::typing::Typing;
 use crate::terminal_ipc::named::{
     AccountCheck, AccountCheckReply, AccountChecked, AccountModels, AccountReport,
     AccountReportReply, AccountsHistory, AgentSchedule, AgentSettings, AgentStanding,
@@ -283,9 +284,7 @@ fn dispatch(
         Some(AttachCheckedTerminal::CAPABILITY) => {
             terminals::attach_checked(host, client_id, stream, frame, proof)
         }
-        Some(crate::terminal::typing::Typing::CAPABILITY) => {
-            terminals::typing(host, client_id, stream, frame, proof)
-        }
+        Some(Typing::CAPABILITY) => terminals::typing(host, client_id, stream, frame, proof),
         Some(ReopenObservedProject::CAPABILITY) => {
             workspace::reopen_project(host, client_id, stream, frame, proof)
         }
@@ -594,6 +593,9 @@ fn needs(frame: &NamedEnvelope, capability: Option<Capability>) -> Needs {
             .map_or(Needs::Nothing, |attach| {
                 Needs::Session(Kind::Terminal, attach.terminal_id)
             }),
+        Some(Typing::CAPABILITY) => payload::<Typing>(frame).map_or(Needs::Nothing, |typing| {
+            Needs::Session(Kind::Terminal, typing.terminal)
+        }),
         _ => Needs::Everything,
     }
 }
@@ -879,4 +881,33 @@ fn answer_pending(
         answer.answers.into_iter().map(Into::into).collect(),
         answer.expires_at_ms,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn typing_waits_only_for_its_own_terminal() {
+        let terminal = TerminalId::new();
+        let typing = Typing {
+            terminal,
+            writer: uuid::Uuid::new_v4(),
+            first: 1,
+            input: None,
+        };
+        let proof = HostSessionProof {
+            host_session_id: crate::model::HostSessionId::new("session"),
+            boot_id: crate::model::BootId::new("boot"),
+            host_incarnation: crate::model::HostIncarnation::new("incarnation"),
+        };
+        let capability = Typing::CAPABILITY;
+        let frame = NamedEnvelope::new(PROTOCOL_VERSION, 1, proof, capability, typing).unwrap();
+        assert_eq!(
+            needs(&frame, Some(capability)),
+            Needs::Session(Kind::Terminal, terminal)
+        );
+        // One that wasn't agreed on is answered like any that isn't known.
+        assert_eq!(needs(&frame, None), Needs::Everything);
+    }
 }

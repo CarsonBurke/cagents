@@ -74,8 +74,13 @@ impl UpdateFenceRelease {
     pub fn observe(runtime: &Path) -> io::Result<Option<Self>> {
         match Self::observe_at(&daemon_admission::fence_path_in(runtime))? {
             Some(fence) => Ok(Some(fence)),
-            None => Self::observe_at(&drain_path_in(runtime)),
+            None => Self::observe_drain(runtime),
         }
+    }
+
+    /// The drain lock alone, if held, for whoever holds the fence itself.
+    pub fn observe_drain(runtime: &Path) -> io::Result<Option<Self>> {
+        Self::observe_at(&drain_path_in(runtime))
     }
 
     fn observe_at(path: &Path) -> io::Result<Option<Self>> {
@@ -527,7 +532,6 @@ impl UiUpdateGuard {
 
     /// An already committed close is recorded in the retained checkpoint.
     /// Leave those windows there when no launch can yet reach the successor.
-    #[cfg(target_os = "macos")]
     pub(crate) fn defer_reopening_to_recovery(&mut self) {
         self.closed.clear();
     }

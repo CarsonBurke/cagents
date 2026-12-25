@@ -30,6 +30,7 @@ use crate::{
 use super::{
     control_gate::{self, ControlGate, Exclusive, Shared, WaitFailure},
     delivery::DeliveryQueue,
+    parting,
     state::{
         ClientId, DescriptorProjection, HostState, SharedHost, resolve_current_transcript,
         send_error, spawn_terminal,
@@ -41,7 +42,7 @@ pub(super) mod older_clients;
 use older_clients::{is_cli_peer, older_client};
 
 mod abandonment;
-mod any_version;
+pub(super) mod any_version;
 mod device_files;
 mod dispatch;
 use dispatch::process_admitted_request;
@@ -520,6 +521,10 @@ fn serve_connection_inner<R: Into<Answer>>(
                         let _ = push_error(&delivery, &host, frame.request_id, error);
                         break;
                     }
+                    let Some(in_hand) = delivery.take() else {
+                        break;
+                    };
+                    let _request = parting::carry_out(in_hand);
                     if !named::serve(
                         &host,
                         client_id,
@@ -561,6 +566,11 @@ fn serve_connection_inner<R: Into<Answer>>(
             };
             (envelope, capabilities, device_id, turn)
         };
+        // Until this round ends, the frame counts as in hand.
+        let Some(in_hand) = delivery.take() else {
+            break;
+        };
+        let carrying_out = parting::carry_out(in_hand);
         if protocol.is_none() {
             let starting = !host.lifecycle().taking_up().is_open();
             let peer = record_peer(
@@ -755,7 +765,11 @@ fn serve_connection_inner<R: Into<Answer>>(
             {
                 break;
             }
+            host.client_standing().admit(client_id);
             negotiated = answer.map(|answer| answer.capabilities).unwrap_or_default();
+            if negotiated.contains(Capability::DaemonLeaving) {
+                delivery.knows_last_word();
+            }
             for message in replay {
                 let message = ServerEnvelope {
                     version: PROTOCOL_VERSION,
@@ -917,6 +931,8 @@ fn serve_connection_inner<R: Into<Answer>>(
                 let response_failed =
                     push_response(&delivery, &proof, request_id, response).is_err();
                 if shutdown {
+                    // It is answered before the daemon says its last word.
+                    drop(carrying_out);
                     host.lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner())
                         .request_shutdown();
@@ -2866,11 +2882,15 @@ fn answer_later(
     request_id: u64,
     unanswered: super::chat::Unanswered,
 ) {
+    // Here too, until the client heard about a thread that didn't start.
+    let in_hand = Arc::new(parting::hand_over());
     let answering = {
         let (host, delivery) = (Arc::clone(host), Arc::clone(delivery));
+        let in_hand = Arc::clone(&in_hand);
         // A connection that closed meanwhile hears nothing. The outcome is
         // saved all the same, for whoever asks for the message next.
         move || {
+            let _in_hand = in_hand;
             let _ = match unanswered.settle() {
                 Ok(response) => {
                     push_response(&delivery, &current_proof(&host), request_id, response)
@@ -2903,6 +2923,7 @@ fn writer_loop(mut stream: UnixStream, delivery: Arc<DeliveryQueue>) {
             break;
         }
     }
+    delivery.finish_writing();
     let _ = stream.shutdown(Shutdown::Both);
 }
 

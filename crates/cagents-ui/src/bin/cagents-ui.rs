@@ -722,10 +722,31 @@ fn prepare_device(caller_reports_startup_failure: bool) -> std::io::Result<()> {
     if caller_reports_startup_failure {
         return cagents::device::prepare();
     }
+    with_wait_notice(
+        StartupWaitKind::Device(device.name.clone()),
+        cagents::device::prepare,
+    )
+    .unwrap_or_else(|| Err(std::io::Error::other("connecting to the device panicked")))
+}
+
+/// Replaces a version that a package manager put this one over, whose service
+/// and windows may still be running.
+fn finish_package_upgrade() -> Result<(), Box<dyn std::error::Error>> {
+    with_wait_notice(
+        StartupWaitKind::Update,
+        cagents::update::finish_package_upgrade,
+    )
+    .ok_or("switching to the installed version panicked")??;
+    Ok(())
+}
+
+/// What `work` returns, or `None` if it panicked. If it takes a while, a
+/// notice says what the window waits for.
+fn with_wait_notice<T: Send>(kind: StartupWaitKind, work: impl FnOnce() -> T + Send) -> Option<T> {
     std::thread::scope(|scope| {
         let (done, finished) = std::sync::mpsc::channel();
-        let connecting = scope.spawn(move || {
-            let result = cagents::device::prepare();
+        let working = scope.spawn(move || {
+            let result = work();
             let _ = done.send(());
             result
         });
@@ -734,11 +755,9 @@ fn prepare_device(caller_reports_startup_failure: bool) -> std::io::Result<()> {
         {
             // Shown from this thread, which outlives startup: the notice
             // ends with the thread that started it.
-            show_startup_wait_notice(StartupWaitKind::Device(device.name.clone()));
+            show_startup_wait_notice(kind);
         }
-        connecting
-            .join()
-            .unwrap_or_else(|_| Err(std::io::Error::other("connecting to the device panicked")))
+        working.join().ok()
     })
 }
 
@@ -813,6 +832,14 @@ fn run(options: Options<'_>, first_frame_probe: bool) -> Result<(), Box<dyn std:
     cagents::descriptor_limit::raise();
     let fixture =
         cfg!(feature = "latency-harness") && std::env::var_os("CAGENTS_LATENCY_OUTPUT").is_some();
+    // Before this window is one of those that close for it.
+    if !fixture
+        && !first_frame_probe
+        && !cagents::device::is_remote()
+        && restore_policy != cagents::instance::WindowRestorePolicy::ExistingOnly
+    {
+        finish_package_upgrade()?;
+    }
     #[cfg(target_os = "linux")]
     let gpu_wake = std::cell::RefCell::new(None);
     let startup = (|| -> Result<_, Box<dyn std::error::Error>> {

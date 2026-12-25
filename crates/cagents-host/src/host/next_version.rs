@@ -9,14 +9,14 @@
 
 use std::{
     io::{self, BufRead as _, BufReader, Read as _},
-    os::unix::process::CommandExt as _,
+    os::{fd::AsFd as _, unix::process::CommandExt as _},
     path::Path,
     process::{Command, ExitCode, Stdio},
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use cagents_stage::{Event, Feed, Looked, Schedule, Stager};
@@ -26,6 +26,7 @@ use super::{
     wake::Wake,
 };
 use crate::{
+    descriptor::wait_for_activity,
     install::{self, Install},
     process::clock::{SleepWatch, since_boot},
     settings::AppSettings,
@@ -34,6 +35,10 @@ use crate::{
 
 /// The argument that makes `cagentsd` look once and end.
 pub const PREPARE: &str = "--prepare-update";
+
+/// The argument that makes `cagentsd` say why this version was taken back, if
+/// it was, and end.
+pub const TAKEN_BACK: &str = "--taken-back";
 
 /// How often it notices that the computer slept or changed networks.
 const TICK: Duration = Duration::from_secs(30);
@@ -44,6 +49,8 @@ const UNSELECTED: Duration = Duration::from_secs(if cfg!(test) { 0 } else { 10 *
 const NAP: Duration = Duration::from_secs(60);
 /// A line is one event, and what a broken program prints is none.
 const LINE_LIMIT: u64 = 1 << 20;
+/// Why a version was taken back is one sentence.
+const ANSWER_LIMIT: usize = 16 << 10;
 
 /// Looks for a newer version once, gets it ready to run and says on standard
 /// output how that goes, one line of JSON for each event. `from` is a folder
@@ -113,9 +120,8 @@ fn feed(from: Option<&Path>) -> Result<Feed, String> {
 }
 
 /// Why this version must not take over: its publisher took it back since it
-/// was offered, or offers an older one again. For a service that warms up. It
-/// asks the network once, so it belongs on a thread of its own, and an answer
-/// that is not there by the time the service is warm is as good as none.
+/// was offered, or offers an older one again. It asks the network once, which
+/// can take half a minute.
 pub fn taken_back() -> Option<String> {
     let (install, running) = Install::of_running().ok()?;
     let feed = feed(None).ok()?;
@@ -133,6 +139,49 @@ pub fn taken_back() -> Option<String> {
             None
         }
     }
+}
+
+/// [`taken_back`], for a service that is about to take over and must not have
+/// a second thread yet: a process of its own asks. An answer that is not there
+/// within `patience` is as good as none, and so is a computer without a
+/// network.
+pub(crate) fn taken_back_meanwhile(patience: Duration) -> Option<String> {
+    if !updates_itself() {
+        return None;
+    }
+    let mut asking = Command::new(crate::process::current_executable().ok()?);
+    asking.arg(TAKEN_BACK);
+    first_line(asking, patience)
+}
+
+/// What `command` prints first, if it does so within `patience`. It has ended
+/// when this returns.
+fn first_line(mut command: Command, patience: Duration) -> Option<String> {
+    let deadline = Instant::now() + patience;
+    crate::install_guard::sanitize_child_environment(&mut command);
+    let mut asked = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut said = Vec::new();
+    if let Some(mut output) = asked.stdout.take() {
+        let mut piece = [0; 512];
+        while said.len() < ANSWER_LIMIT
+            && !said.contains(&b'\n')
+            && wait_for_activity(output.as_fd(), libc::POLLIN, Some(deadline)).unwrap_or(false)
+            && let Ok(count @ 1..) = output.read(&mut piece)
+        {
+            said.extend_from_slice(&piece[..count]);
+        }
+    }
+    // It has nothing in hand that a kill could spoil.
+    let _ = asked.kill();
+    let _ = asked.wait();
+    let (line, _) = str::from_utf8(&said).ok()?.split_once('\n')?;
+    let line = line.trim();
+    (!line.is_empty()).then(|| line.to_owned())
 }
 
 #[derive(Default)]
@@ -590,7 +639,7 @@ fn look(shared: &Shared, mut cagentsd: Command) -> Looked {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{fs, time::Instant};
+    use std::fs;
 
     const PROMPT: Duration = Duration::from_secs(20);
 
@@ -765,6 +814,27 @@ echo '{"event":"ready","version":"0.2.21","tree":"/x/versions/0.2.21-1"}'"#,
         handle.0.asked.store(false, Ordering::Release);
         handle.0.say(&ready);
         assert_eq!(handle.preparing(), None);
+    }
+
+    #[test]
+    fn an_answer_that_comes_too_late_is_none() {
+        let say = |script: &str, patience| {
+            let mut command = Command::new("/bin/sh");
+            command.args(["-c", script]);
+            first_line(command, patience)
+        };
+        let soon = Duration::from_secs(10);
+        let why = "cagents 0.2.21 was taken back: it loses chats";
+        assert_eq!(say(&format!("echo '{why}'"), soon).as_deref(), Some(why));
+        // It is heard without waiting for the end.
+        let asked = Instant::now();
+        let heard = say(&format!("echo '{why}'; exec sleep 60"), soon);
+        assert_eq!(heard.as_deref(), Some(why));
+        assert!(asked.elapsed() < soon);
+        for silent in ["exit 1", "echo", "printf 'half a senten'"] {
+            assert_eq!(say(silent, soon), None, "{silent}");
+        }
+        assert_eq!(say("exec sleep 60", Duration::from_millis(50)), None);
     }
 
     #[test]
