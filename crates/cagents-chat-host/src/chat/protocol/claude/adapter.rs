@@ -9,6 +9,13 @@ impl Adapter for Claude {
         }
     }
 
+    fn restrict(&mut self, limits: &serde_json::Map<String, Value>) {
+        if let Some(prepared) = &self.prepared_identity {
+            self.restore_settings = prepared.settings.restricted(limits).controls();
+        }
+        self.limits.clone_from(limits);
+    }
+
     fn approval_line(&self, request: &Request) -> Option<chat::ApprovalLine> {
         if request.kind != chat::RequestKind::Approval {
             return None;
@@ -76,18 +83,23 @@ impl Adapter for Claude {
     fn stopped_continuity(&self) -> super::super::StoppedContinuity {
         // A failed restart may have confirmed its session on another frame.
         // Keep the last complete overlay for a retry if only part was applied.
+        let prepared = self
+            .prepared_identity
+            .as_ref()
+            .map(|prepared| &prepared.settings);
         let settings = if self.ready {
-            &self.settings
+            self.settings
+                .without(&self.limits, prepared, &self.added_rules)
         } else {
-            let Some(prepared) = self.prepared_identity.as_ref() else {
+            let Some(prepared) = prepared else {
                 return super::super::StoppedContinuity::None;
             };
-            &prepared.settings
+            prepared.clone()
         };
         if settings.is_empty() {
             super::super::StoppedContinuity::None
         } else {
-            super::super::StoppedContinuity::Claude(settings.clone())
+            super::super::StoppedContinuity::Claude(settings)
         }
     }
     fn outcome_pending(&self) -> bool {
@@ -383,6 +395,10 @@ impl Adapter for Claude {
                     description,
                     status: history.agent_status.get(&parent).copied(),
                 });
+                // Shares what the page it opens beside may read.
+                for frame in frames.iter().rev() {
+                    self.read_saved_outputs(frame);
+                }
                 for mut frame in frames {
                     frame["parent_tool_use_id"] = json!(parent);
                     self.observe_nested(&frame);
@@ -724,13 +740,25 @@ impl Adapter for Claude {
                 // A read or change already asked for reports the settings as
                 // they are once it is answered, so asking again adds nothing.
                 let mut step = Step::default();
-                if !self.asking_permissions(&mut step) {
+                if self.restoring_settings() {
+                    self.permissions_wanted = true;
+                } else if !self.asking_permissions(&mut step) {
                     let read = self.ask_permissions(json!({"subtype":"get_settings"}))?;
                     step.writes.extend(read.writes);
                 }
                 Ok(step)
             }
             Command::UpdatePermissionSettings { update } => {
+                if self.restoring_settings() {
+                    return Err("Claude is still starting, so the permission settings weren't changed. Make the change again once it's ready.".into());
+                }
+                if let chat::PermissionSettingsUpdate::RemoveRule { behavior, rule } = &update
+                    && self.limits_with(*behavior, rule)
+                {
+                    return Err(
+                        "This rule is the project’s. It stays while the project is off.".into(),
+                    );
+                }
                 let mut step = Step::default();
                 let asking = self.asking_permissions(&mut step);
                 let mut pending = self
@@ -753,13 +781,19 @@ impl Adapter for Claude {
                         "Wait for Claude to confirm the previous permission settings change".into(),
                     ),
                     _ => {
-                        let settings = self
-                            .permissions
-                            .as_ref()
-                            .ok_or("Claude hasn't reported its permission settings yet")?
-                            .update(&update)?;
-                        let change = self.ask_permissions(json!({"subtype":"apply_flag_settings", "settings":settings, "_cagents_permissions":true, "_cagents_permission_update":update}))?;
-                        step.writes.extend(change.writes);
+                        let request = match &self.permissions {
+                            Some(settings) => {
+                                json!({"subtype":"apply_flag_settings", "settings":settings.update(&update)?, "_cagents_permissions":true, "_cagents_permission_update":update})
+                            }
+                            // A chat that just came back has no settings yet,
+                            // nor has one whose last change is unconfirmed.
+                            // The change is made to what this read reports.
+                            None => {
+                                json!({"subtype":"get_settings", "_cagents_deferred_update":update})
+                            }
+                        };
+                        let asked = self.ask_permissions(request)?;
+                        step.writes.extend(asked.writes);
                         Ok(step)
                     }
                 }
@@ -863,8 +897,26 @@ impl Adapter for Claude {
         Ok(step)
     }
 
+    fn answer_lasts(&self, request_id: &str, action: &str) -> Option<bool> {
+        let raw = self.pending.get(request_id)?;
+        let offered = if string(&raw["request"], "subtype") == "elicitation" {
+            matches!(action, "accept" | "decline" | "cancel")
+        } else if plan::is_plan(raw) {
+            // The mode a plan is approved into is limited where the agent's
+            // own mode is known.
+            action == chat::DENY || plan::offers(raw, action)
+        } else {
+            matches!(action, "allow" | "allow_session") || action == chat::DENY
+        };
+        offered.then_some(action == "allow_session")
+    }
     fn compaction_pending(&self) -> bool {
         self.tracked_compaction.is_some()
+    }
+
+    fn unread_prompts(&self) -> chat::UnreadPrompts {
+        // Its queue lists those too.
+        chat::UnreadPrompts::Known(Vec::new())
     }
 
     /// Claude Code reports a compaction, its own or `/compact`'s, by its
@@ -924,6 +976,19 @@ impl Adapter for Claude {
 
     fn courier_steer_unrun_at_close(&self) -> bool {
         self.courier_steer_pending()
+    }
+
+    fn unkept_change_at_exit(&self) -> Option<Item> {
+        let unkept = !self.unconfirmed_permissions.is_empty()
+            || self.controls.values().any(changes_permissions);
+        unkept.then(|| {
+            notice_item(
+                format!("permission-settings:{}", uuid::Uuid::new_v4()),
+                "The permission settings change wasn't kept",
+                "Claude closed before it confirmed the change. Make it again if you still want it."
+                    .into(),
+            )
+        })
     }
 
     fn busy_only_for_courier(&self) -> bool {

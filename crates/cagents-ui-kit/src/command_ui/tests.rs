@@ -229,6 +229,44 @@ fn editing_saves_against_the_revision_read_and_reopens_unchanged() {
     assert_eq!((id, revision), (Uuid::from_u128(7), 4));
 }
 
+/// A command saved elsewhere meanwhile isn't replaced unasked, however often
+/// Save is pressed, and what was written is still there to replace it with.
+#[test]
+fn an_edit_of_a_command_changed_elsewhere_can_be_saved_over_it() {
+    let mut state = State::default();
+    open(&mut state, command("Review PR", 3));
+    state.update(Action::Edit);
+    type_name(&mut state, "Mine");
+    let save = state.update(Action::Save);
+    let Some(&Request::Edit { request: first, .. }) = requested(&save) else {
+        panic!("an edit saves as an edit");
+    };
+    let read = reply(
+        &mut state,
+        save,
+        Response::Refused(RunError::CommandChanged {
+            current_revision: 4,
+        }),
+    );
+    assert!(matches!(requested(&read), Some(Request::Show { .. })));
+    reply(
+        &mut state,
+        read,
+        Response::Command(Box::new(command("Theirs", 4))),
+    );
+    assert!(state.changed_bar().is_some());
+    assert!(state.update(Action::Save).is_none());
+    // Working on doesn't put the question away.
+    state.update(Action::Background(true));
+    assert!(state.changed_bar().is_some());
+    assert!(state.has_draft());
+    assert!(matches!(
+        sent(state.update(Action::SaveOver)),
+        Request::Edit { request, revision: 4, definition, .. }
+            if request != first && definition.name == "Mine"
+    ));
+}
+
 #[test]
 fn a_late_reply_to_an_earlier_choice_is_ignored() {
     let mut state = State::default();

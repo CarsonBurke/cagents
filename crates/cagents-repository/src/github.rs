@@ -272,12 +272,12 @@ pub struct GitHubBranchName {
 
 /// Source identity is never inferred from the PR's base repository or author.
 impl PullRequest {
-    /// Keeps only what its description opens with. A listing is held
+    /// Keeps only the first sentence of its description. A listing is held
     /// in memory, on disk and in caches other processes read, and shows no
     /// more of it than that.
     pub fn summarize(&mut self) {
         if let Some(body) = self.body.take() {
-            self.summary = crate::work::opening(&body);
+            self.summary = crate::work::first_sentence(&body);
         }
     }
 
@@ -316,7 +316,8 @@ pub struct PullRequest {
     pub title: String,
     #[serde(default)]
     pub body: Option<String>,
-    /// What its description opens with, in a listing that kept no more of it.
+    /// The first sentence of its description, in a listing that kept no more
+    /// of it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summary: Option<String>,
     pub state: RemoteValue,
@@ -923,6 +924,10 @@ pub enum PullRequestCreationOutcome {
     },
     NotCreated {
         failure: ProcessFailure,
+        /// The open pull request that was there already, where it could be
+        /// read. An older device never says.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        existing: Option<Box<PullRequest>>,
     },
     OutcomeUnknown {
         failure: ProcessFailure,
@@ -1663,6 +1668,9 @@ impl GitHubError {
 /// completed successful refresh. It therefore survives an in-flight refresh,
 /// which `Loading` carries forward, and is revoked only by a completed refresh
 /// that reports the repository unauthenticated, unassociated or unreadable.
+/// An unreadable one names no repository, so it opens no new mutation, but a
+/// pull request form already open may still create in the one it was opened
+/// for, as long as that is the last one known.
 /// Cached presentation rows deliberately live outside this value and cannot
 /// supply a repository to a mutation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1691,6 +1699,12 @@ pub enum GitHubAvailability {
 impl GitHubAvailability {
     pub fn refresh_succeeded(&self) -> bool {
         !matches!(self, Self::Failed { .. } | Self::RateLimited { .. })
+    }
+
+    /// Whether the read failed for want of a connection, before GitHub was
+    /// asked anything.
+    pub fn is_out_of_reach(&self) -> bool {
+        matches!(self, Self::Failed { detail } if is_connection_failure(detail))
     }
 
     /// Whether nothing can be read from GitHub until gh is installed,
@@ -2039,6 +2053,9 @@ struct GhAuthAccount {
     scopes: Option<String>,
     #[serde(default)]
     git_protocol: Option<String>,
+    /// Why gh couldn't check the account, where it couldn't.
+    #[serde(default)]
+    error: Option<String>,
 }
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -2545,15 +2562,23 @@ impl<E: ProcessExecutor> GitHubService<E> {
                     return Ok(PullRequestCreationOutcome::OutcomeUnknown { failure });
                 }
                 Err(failure) => {
-                    return Ok(PullRequestCreationOutcome::NotCreated { failure });
+                    return Ok(PullRequestCreationOutcome::NotCreated {
+                        failure,
+                        existing: None,
+                    });
                 }
             };
             if !output.success {
                 let failure = output.require_success(&self.gh).unwrap_err();
-                let refused =
-                    failure.exit_code == Some(4) || CreationRefusal::of(&failure).is_some();
-                return Ok(if refused {
-                    PullRequestCreationOutcome::NotCreated { failure }
+                let refusal = CreationRefusal::of(&failure);
+                return Ok(if failure.exit_code == Some(4) || refusal.is_some() {
+                    let existing = match refusal {
+                        Some(CreationRefusal::AlreadyOpen { url: Some(url) }) => {
+                            self.view_existing(&url, &request.repository)
+                        }
+                        _ => None,
+                    };
+                    PullRequestCreationOutcome::NotCreated { failure, existing }
                 } else {
                     PullRequestCreationOutcome::OutcomeUnknown { failure }
                 });
@@ -2613,6 +2638,16 @@ impl<E: ProcessExecutor> GitHubService<E> {
                 normalization_warning: normalization_warning.map(Box::new),
             })
         })
+    }
+
+    /// The pull request gh said is at `url` already. Reading it is best-effort,
+    /// with a fresh token as the answer it adds to is known.
+    fn view_existing(&self, url: &Url, repository: &GitHubRepoKey) -> Option<Box<PullRequest>> {
+        let number = pull_request_number(url, repository).ok()?;
+        let key = PullRequestKey::new(repository.clone(), number).ok()?;
+        self.view(&key, &CancellationToken::new())
+            .ok()
+            .map(Box::new)
     }
 
     /// Every `gh` process goes through here so the concurrency bound holds for
@@ -3534,6 +3569,18 @@ pub fn parse_auth_status(output: &[u8], host: &str) -> Result<GhAuthStatus, GitH
         .iter()
         .find(|account| account.active)
         .ok_or_else(|| GitHubError::NoActiveAccount(host.into()))?;
+    // Offline, gh reports the account as one it couldn't check. That says
+    // nothing about whether it is signed in.
+    let unreached = match (account.state.as_str(), account.error.as_deref()) {
+        ("timeout", _) => Some("the check of its account timed out"),
+        ("error", Some(error)) if is_connection_failure(error) => Some(error),
+        _ => None,
+    };
+    if let Some(why) = unreached {
+        return Err(GitHubError::Inspection(format!(
+            "error connecting to {host}: {why}"
+        )));
+    }
     let state = match account.state.as_str() {
         "success" => GhAuthState::Authenticated,
         "none" | "unauthenticated" => GhAuthState::Unauthenticated,

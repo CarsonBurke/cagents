@@ -274,7 +274,10 @@ impl Acp {
                     {
                         return Err(format!("{label} does not offer the mode {mode:?}."));
                     }
-                    // The new process records the choice once it confirms it.
+                    if mode != BYPASS {
+                        self.save_awaited_mode(&mode)?;
+                    }
+                    // The new process records Always proceed once it runs so.
                     self.restart_to = Some(mode);
                     if self.restart_waits() {
                         step.events.extend(self.restart_status());
@@ -294,6 +297,14 @@ impl Acp {
                 }
                 self.chosen_mode = Some(mode.clone());
                 if self.bypass {
+                    self.save_antigravity_mode(BYPASS, &mut step);
+                    // The conversation can have left the mode that goes with
+                    // the switch, as `/plan` does; choosing again returns.
+                    let own = crate::agent::antigravity::BYPASS_SESSION_MODE;
+                    if self.config.offers_mode(own) && self.config.current_mode() != Some(own) {
+                        self.settings.push_back(Setting::Mode(own.into()));
+                        self.advance_settings(&mut step);
+                    }
                     return Ok(step);
                 }
                 let own = self.profile.own_mode(&mode).to_owned();
@@ -574,6 +585,11 @@ impl Adapter for Acp {
         }
     }
 
+    fn unread_prompts(&self) -> chat::UnreadPrompts {
+        // Its queue lists those too.
+        chat::UnreadPrompts::Known(Vec::new())
+    }
+
     fn recovery_queue(&self) -> Option<Vec<chat::QueuedMessage>> {
         Some(
             self.staged_queue
@@ -723,16 +739,39 @@ impl Adapter for Acp {
             })
     }
 
-    fn answer_lasts(&self, request_id: &str, action: &str) -> bool {
-        // An option remembered from now on, either way, by its kind.
-        self.permissions
-            .get(request_id)
-            .is_some_and(|permission| match &permission.asks {
-                Asks::Approval(options) => options
-                    .iter()
-                    .any(|(option, kind)| option == action && kind.ends_with("_always")),
-                Asks::Form { .. } => false,
-            })
+    fn answer_lasts(&self, request_id: &str, action: &str) -> Option<bool> {
+        match &self.permissions.get(request_id)?.asks {
+            // Remembered from now on or not, by the option's kind; one of a
+            // kind the protocol doesn't have says neither.
+            Asks::Approval(options) => {
+                let (_, kind) = options.iter().find(|(option, _)| option == action)?;
+                match kind.as_str() {
+                    "allow_once" | "reject_once" => Some(false),
+                    "allow_always" | "reject_always" => Some(true),
+                    _ => None,
+                }
+            }
+            // One that can't be shown can only be skipped.
+            Asks::Form { form, .. } => {
+                (action == "decline" || (action == "accept" && form.is_some())).then_some(false)
+            }
+        }
+    }
+
+    fn only_a_person_answers(&self, request: &crate::chat::Request) -> Option<bool> {
+        for choice in &request.actions {
+            match &self.permissions.get(&request.id)?.asks {
+                // An option of a kind that isn't known takes nothing from
+                // one beside it that is.
+                Asks::Approval(options) => {
+                    options.iter().find(|(option, _)| *option == choice.id)?;
+                }
+                Asks::Form { .. } => {
+                    self.answer_lasts(&request.id, &choice.id)?;
+                }
+            }
+        }
+        Some(false)
     }
 
     fn plain_answer(

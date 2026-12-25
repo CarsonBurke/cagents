@@ -25,7 +25,7 @@
 //! A short form only examines a bounded prompt when conversation content
 //! changes; it does not run inference or read history.
 
-use crate::github_identity::PullRequestKey;
+use crate::{github_identity::PullRequestKey, prompt_data};
 use pulldown_cmark::{Event, LinkType, Options, Parser, Tag, TagEnd};
 use std::{borrow::Cow, ops::Range};
 
@@ -260,6 +260,8 @@ fn candidates(
     prompt: &str,
     mut has_image: bool,
 ) -> impl Iterator<Item = (Option<usize>, String)> + '_ {
+    // What cagents says of the values under a request is no part of it.
+    let prompt = prompt_data::instructions(prompt).unwrap_or(prompt);
     let limit = prompt.floor_char_boundary(prompt.len().min(INPUT_BYTES));
     let prompt = &prompt[..limit];
     let command = crate::chat::claude_command_parts(prompt);
@@ -413,11 +415,14 @@ fn words(line: &str) -> Option<String> {
     channel_title(line)
 }
 
-/// How cagents introduces what it attaches to a prompt.
+/// How cagents introduces what it attaches to a prompt, and the comments a
+/// person sends an agent.
 const ATTACHMENT_CAPTIONS: &[&str] = &[
     "image inputs (in order)",
     "unlabeled image",
     "attached file",
+    "context: the person's feedback on candidate ",
+    "comment 1",
 ];
 
 /// `line` less a courtesy such as "please", whose next word then opens it.
@@ -1010,6 +1015,13 @@ fn reference(text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_request_with_values_under_it_is_called_after_its_own_words() {
+        let mut prompt = prompt_data::Prompt::new("ok");
+        prompt.data([("title", "Fix the saved rows".into())]);
+        assert_eq!(request_title(&prompt.finish()).as_deref(), Some("ok"));
+    }
 
     #[test]
     fn a_chat_is_called_what_the_person_called_it_before_anything_else() {

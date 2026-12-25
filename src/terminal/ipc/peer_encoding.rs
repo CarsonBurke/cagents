@@ -160,6 +160,15 @@ pub fn before_background_work<T>(_: &T) -> bool {
     encoding_before(BACKGROUND_WORK)
 }
 
+/// The first protocol whose snapshots say what of a draft on offer the person
+/// wrote (`Snapshot::returned_draft`). A client before it takes the draft for
+/// one the provider suggests.
+pub const RETURNED_DRAFTS: u16 = 331;
+
+pub fn before_returned_drafts<T>(_: &T) -> bool {
+    encoding_before(RETURNED_DRAFTS)
+}
+
 /// The first protocol whose snapshots distinguish an unreported ACP model's
 /// levels from a confirmed empty list.
 pub const ACP_REASONING_OBSERVATIONS: u16 = 220;
@@ -757,6 +766,7 @@ mod tests {
             unknown_turn_stopped_by_reader: true,
             compacting: true,
             plan_turn: Some(4),
+            returned_draft: Some("Then the tests".into()),
             send_now: Some(SendNow::Requested),
             reasoning_observed_at: Some(std::sync::Arc::new(
                 [("model".into(), 5)].into_iter().collect(),
@@ -803,6 +813,8 @@ mod tests {
             KEPT_SCHEDULES,
             PLAN_TURN - 1,
             PLAN_TURN,
+            RETURNED_DRAFTS - 1,
+            RETURNED_DRAFTS,
         ] {
             let bytes = encoding_for(protocol, || {
                 postcard::to_stdvec(&(&snapshot, 42_u8)).unwrap()
@@ -831,6 +843,9 @@ mod tests {
             }
             if protocol < PLAN_TURN {
                 expected.plan_turn = None;
+            }
+            if protocol < RETURNED_DRAFTS {
+                expected.returned_draft = None;
             }
             // An older peer keeps offering images; the adapter refuses them
             // at Send as it did before.
@@ -861,9 +876,11 @@ mod tests {
         );
         json.as_object_mut().unwrap().remove("history");
         json.as_object_mut().unwrap().remove("plan_turn");
+        json.as_object_mut().unwrap().remove("returned_draft");
         let legacy: Snapshot = serde_json::from_value(json).unwrap();
         assert_eq!(legacy.history, HistoryExtent::default());
         assert_eq!(legacy.plan_turn, None);
+        assert_eq!(legacy.returned_draft, None);
     }
 
     /// A message already with the agent reaches a client that knows the

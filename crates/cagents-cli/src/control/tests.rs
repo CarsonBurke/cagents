@@ -264,6 +264,8 @@ fn upgrade_is_never_handed_to_an_older_owner_cli() {
     assert!(routed(&["cagents", "daemon", "start"]));
     // The installer asks the replacement it names, never a staged owner.
     assert!(!routed(&["cagents", "daemon", "store-schema"]));
+    // A device's staged build is asked before it is the selected one.
+    assert!(!routed(&["cagents", "daemon", "latest-update"]));
     assert!(!routed(&["cagents", "daemon", "downgrade-store", "22"]));
 }
 
@@ -1093,6 +1095,186 @@ fn hosted_daemon_lifecycle_refuses_before_routing_and_user_framing_stays_usable(
     );
     assert!(!page.path.exists());
     assert!(cagents::artifact::store::record(&directory, page.id).is_err());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_cagents_terminal_starts_no_window_but_a_window_there_still_opens_others() {
+    use cagents::terminal_ipc::capabilities::{Capabilities, Capability};
+    use std::{
+        io::{BufRead as _, BufReader},
+        os::unix::{fs::PermissionsExt as _, net::UnixListener},
+    };
+    const CHILD: &str = "CAGENTS_TEST_WINDOW_FROM_TERMINAL";
+    let name = thread::current().name().unwrap().to_owned();
+    let Some(caller) = std::env::var_os(CHILD) else {
+        for caller in ["typed", "app", "menu"] {
+            let directory = tempfile::Builder::new().prefix("wt-").tempdir().unwrap();
+            let mut command = Command::new(std::env::current_exe().unwrap());
+            command
+                .env_clear()
+                .args(["--exact", &name, "--nocapture", "--test-threads=1"])
+                .current_dir(directory.path())
+                .env(CHILD, caller)
+                .env("PATH", "/usr/bin:/bin")
+                .env(
+                    cagents::agent_execution::AUTHORITY_ENV,
+                    "inert-fixture-role",
+                )
+                .stdin(Stdio::null());
+            for (variable, leaf) in [
+                ("HOME", "home"),
+                ("XDG_RUNTIME_DIR", "runtime"),
+                ("XDG_CONFIG_HOME", "config"),
+                ("XDG_DATA_HOME", "data"),
+                ("XDG_CACHE_HOME", "cache"),
+            ] {
+                let path = directory.path().join(leaf);
+                std::fs::create_dir(&path).unwrap();
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+                command.env(variable, path);
+            }
+            if caller == "app" {
+                command.env(instance::UI_LAUNCH_FROM_APP_ENV, "1");
+            }
+            let told = directory.path().join("home/told");
+            if caller == "menu" {
+                command.env("DISPLAY", "fixture").env(
+                    "PATH",
+                    format!("{}:/usr/bin:/bin", directory.path().display()),
+                );
+            }
+            let output = command.output().unwrap();
+            let stdout = String::from_utf8(output.stdout).unwrap();
+            let stderr = String::from_utf8(output.stderr).unwrap();
+            assert!(output.status.success(), "{stdout}\n{stderr}");
+            assert!(stdout.contains("1 passed; 0 failed; 0 ignored;"));
+            let errors = stderr
+                .lines()
+                .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                .collect::<Vec<_>>();
+            if caller == "menu" {
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while !told.exists() {
+                    assert!(Instant::now() < deadline, "nothing was shown: {stderr}");
+                    thread::sleep(Duration::from_millis(5));
+                }
+                let told = std::fs::read_to_string(told).unwrap();
+                assert!(told.contains("restart it outside cagents"), "{told}");
+                continue;
+            }
+            if caller == "app" {
+                // Nothing refused it: this build has no window program to start.
+                assert_eq!(errors.len(), 1, "{stderr}");
+                assert_eq!(errors[0]["error"]["kind"], "launch", "{}", errors[0]);
+                continue;
+            }
+            assert_eq!(errors.len(), 4, "{stderr}");
+            for error in &errors {
+                assert_eq!(error["error"]["kind"], "permission_denied", "{error}");
+                let message = error["error"]["message"].as_str().unwrap();
+                assert!(
+                    message.contains("a system terminal outside cagents."),
+                    "{message}"
+                );
+            }
+        }
+        return;
+    };
+    let run = |arguments: &[&str]| {
+        run_from_with_staged_lookup(
+            ["cagents", "--json"].iter().chain(arguments).copied(),
+            |_, _| Ok(None),
+        )
+    };
+    if caller == "app" {
+        assert_eq!(run(&["ui", "--new-window"]), ExitCode::FAILURE);
+        return;
+    }
+    if caller == "menu" {
+        // Written here, where no parallel test can hold it open while it runs.
+        std::fs::write(
+            "zenity",
+            "#!/bin/sh\nfor text; do :; done\nprintf %s \"$text\" >\"$HOME/part\"\nmv \"$HOME/part\" \"$HOME/told\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions("zenity", std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(
+            run_from_with_staged_lookup(["cagents", "ui"], |_, _| Ok(None)),
+            ExitCode::FAILURE
+        );
+        return;
+    }
+
+    // A daemon that knows this process as the person's own shell.
+    let paths = cagents::daemon::RuntimePaths::discover().unwrap();
+    std::fs::create_dir(&paths.directory).unwrap();
+    std::fs::set_permissions(&paths.directory, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let lease = std::fs::File::create(&paths.lock).unwrap();
+    assert_eq!(
+        unsafe { libc::flock(lease.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+        0
+    );
+    let daemon = UnixListener::bind(&paths.socket).unwrap();
+    thread::spawn(move || {
+        while let Ok((mut stream, _)) = daemon.accept() {
+            let hello: ClientEnvelope = read_frame(&mut stream).unwrap().unwrap();
+            let peer = proof("fixture-host", "fixture-boot", "fixture-incarnation");
+            let welcome = connected_envelope(hello.request_id, peer.clone(), peer);
+            write_frame(
+                &mut stream,
+                &Capabilities::only(Capability::PersonStanding).with_frame(welcome),
+            )
+            .unwrap();
+        }
+    });
+    assert!(caller_is_person_in_shell());
+
+    for arguments in [
+        &["ui"][..],
+        &["ui", "--new-window"],
+        &["ui", "--window", "work"],
+        &["restart-windows", "--instance", "missing-instance"],
+    ] {
+        assert_eq!(run(arguments), ExitCode::FAILURE, "{arguments:?}");
+    }
+
+    let window = UnixListener::bind(paths.directory.with_file_name(
+        if cagents::instance::IS_DEVELOPMENT {
+            "cagents-development-ui.activate"
+        } else {
+            "cagents-ui.activate"
+        },
+    ))
+    .unwrap();
+    let raised = thread::spawn(move || {
+        let (mut stream, _) = window.accept().unwrap();
+        let mut request = String::new();
+        BufReader::new(&stream).read_line(&mut request).unwrap();
+        stream.write_all(b"ok\n").unwrap();
+        request
+    });
+    assert_eq!(run(&["ui"]), ExitCode::SUCCESS);
+    assert_eq!(raised.join().unwrap(), "activate\n");
+
+    // A window that switches device says so, and gets as far as starting the
+    // window program, which this build doesn't have.
+    let refusal = |from_window| {
+        launch_ui(false, Some("work"), None, from_window)
+            .err()
+            .map(|error| error.kind)
+    };
+    assert_eq!(refusal(true), Some("launch"));
+    let devices = cagents::device::configuration_path().unwrap();
+    std::fs::create_dir_all(devices.parent().unwrap()).unwrap();
+    std::fs::write(
+        devices,
+        br#"{"devices":[{"name":"fixture-remote","host":"window-fixture.invalid","executable":"cagents"}]}"#,
+    )
+    .unwrap();
+    cagents::device::select(Some("fixture-remote")).unwrap();
+    assert_eq!(refusal(true), Some("launch"));
+    assert_eq!(refusal(false), Some("permission_denied"));
 }
 
 #[test]
@@ -2851,4 +3033,39 @@ fn a_channel_verb_resolves_every_channel_it_names() {
             to: cagents::workspace_model::PaneDestination::Channel(channel),
         } if channel == two
     ));
+}
+
+#[test]
+fn terminal_write_types_its_text_and_presses_enter_where_asked() {
+    use clap::Parser as _;
+    let typed = |argv: &[&str]| {
+        let id = cagents::model::TerminalId::new().to_string();
+        let argv = ["cagents", "terminal", "write", &id]
+            .into_iter()
+            .chain(argv.iter().copied());
+        let super::TopCommand::Terminal {
+            command:
+                super::TerminalCommand::Write {
+                    text, file, enter, ..
+                },
+        } = super::Cli::try_parse_from(argv).unwrap().command
+        else {
+            panic!("terminal write");
+        };
+        String::from_utf8(super::terminal_input(text, file, enter).unwrap()).unwrap()
+    };
+    assert_eq!(typed(&["npm test"]), "npm test");
+    assert_eq!(typed(&["npm test", "--enter"]), "npm test\r");
+    assert_eq!(typed(&["--enter", "-y"]), "-y\r");
+    assert_eq!(typed(&["--enter"]), "\r");
+    let file = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(file.path(), "one\ntwo\n").unwrap();
+    let path = file.path().to_str().unwrap();
+    assert_eq!(typed(&["--file", path]), "one\ntwo\n");
+    assert_eq!(typed(&["--file", path, "--enter"]), "one\ntwo\r");
+    std::fs::write(file.path(), "one\r\n").unwrap();
+    assert_eq!(typed(&["--file", path, "--enter"]), "one\r");
+
+    let id = cagents::model::TerminalId::new().to_string();
+    assert!(super::Cli::try_parse_from(["cagents", "terminal", "write", &id]).is_err());
 }

@@ -25,8 +25,10 @@ terminals or agent work asks for a counted confirmation first.
 The daemon starts with the `PATH` from your login shell, so terminals can
 find tools such as those in `~/.local/bin`, and Homebrew's `gh` on macOS, even
 after a desktop or SSH launch with a shorter `PATH`. A window opened from the
-Dock or Finder does the same, starting from what the shell told the window
-before it. [Devices](devices.md) describes how
+application menu, or from the Dock or Finder on macOS, does the same, starting
+from what the shell told the window before it. On Linux the menu entry, and an
+AppImage opened without a terminal, set `CAGENTS_FROM_MENU=1` to ask for this;
+a window opened any other way keeps the `PATH` it was given. [Devices](devices.md) describes how
 startup combines the two paths.
 
 Accounts and new native provider processes read login and interactive shell
@@ -279,6 +281,7 @@ cagents daemon stop --confirm
   [Configuration](configuration.md#default-shell); `--cwd` sets its directory.
   Its latest output is kept, as in a window, and shown again when the terminal
   is started again after a restart of the computer.
+- `terminal write ID 'npm test' --enter` types a line and submits it; without `--enter` or a line break it is only typed. `--enter` alone presses Enter, and `-` or `--file FILE` gives longer text.
 - Inside a hosted session, `terminal write` and `close` reach only the
   terminals that session controls; see
   [Hosted agent execution](agent-execution.md#finding-other-sessions).

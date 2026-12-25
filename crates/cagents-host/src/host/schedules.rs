@@ -48,7 +48,7 @@ use crate::{
     model::TerminalId,
 };
 
-const FILE_NAME: &str = "schedules.sqlite3";
+pub(super) const FILE_NAME: &str = "schedules.sqlite3";
 /// How often it looks again with nothing due, in case a wake was missed.
 const IDLE_RECHECK: Duration = Duration::from_secs(60);
 /// How often it looks again while something due waits for its conversation,
@@ -448,8 +448,15 @@ impl Handle {
 
     /// [`Self::open`] with the `wake` its thread waits on.
     fn open_with(host: Weak<HostLock>, path: &Path, wake: Arc<Wake>) -> Result<Self, String> {
-        let store = Store::open(path)?;
-        let schedules = store.load()?;
+        let (store, schedules) = super::damaged::open_or_repair(
+            path,
+            |_, _| Ok(()),
+            |path| {
+                let store = Store::open(path)?;
+                let schedules = store.load()?;
+                Ok::<_, String>((store, schedules))
+            },
+        )?;
         Ok(Self(Arc::new(Inner {
             host,
             work: Mutex::new(Work {
@@ -1386,9 +1393,13 @@ fn apply(schedule: &mut Schedule, request: Request, now: u64) -> Result<Outcome,
                     format!("Cron expression {cron:?} matches no time in the future: {error}")
                 })?
                 .due_ms;
+            // A one-time job's cron would be worded as though it repeated.
+            let words = recurring
+                .then(|| crate::automations::schedule::cadence(&cron))
+                .flatten();
             let job = ScheduledJob {
                 id: new_id(schedule),
-                description: chat::schedule::describe(&cron),
+                description: words.unwrap_or_else(|| cron.clone()),
                 cron,
                 prompt,
                 recurring,

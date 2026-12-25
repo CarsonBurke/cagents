@@ -250,6 +250,8 @@ impl Claude {
                 // the conversation.
                 prepared_identity,
                 settings,
+                limits,
+                added_rules,
                 restore_settings,
                 reported_permission_mode,
                 resumed,
@@ -262,6 +264,7 @@ impl Claude {
                 send_now_advertised,
                 saved_root,
                 saved_source,
+                saved_outputs,
                 plans,
                 mode_before_plan,
                 history_only,
@@ -342,6 +345,8 @@ impl Claude {
                 retired_prompts,
                 controls,
                 permissions_asked,
+                permissions_wanted,
+                unconfirmed_permissions,
                 attention_generation,
                 stop_requests,
                 deferred_attention,
@@ -818,20 +823,11 @@ impl Claude {
                             side_failure(response),
                         )));
                     } else if permission_control(&request) {
-                        // The panel keeps the settings last reported, which
-                        // the next read replaces.
-                        self.permissions_asked = None;
-                        let what = if request.get("_cagents_permission_update").is_some()
-                            || request.get("_cagents_deferred_update").is_some()
-                        {
-                            "Claude couldn't change its permission settings"
-                        } else {
-                            "Claude couldn't report its permission settings"
-                        };
-                        step.events.push(Event::Error {
-                            message: format!("{what}: {}", string(response, "error")),
-                            fatal: false,
-                        });
+                        self.permission_request_failed(
+                            &request,
+                            string(response, "error"),
+                            &mut step,
+                        );
                     } else if request["_cagents_automatic"] != true {
                         let what = if request["send_now"] == true {
                             "send now"
@@ -905,8 +901,15 @@ impl Claude {
                                 &response["response"],
                             ) {
                                 Ok(snapshot) => {
-                                    step.events
-                                        .push(Event::PermissionSettings(snapshot.settings.clone()));
+                                    step.events.push(Event::PermissionSettings(
+                                        self.shown_permissions(&snapshot.settings),
+                                    ));
+                                    for update in std::mem::take(&mut self.unconfirmed_permissions)
+                                    {
+                                        if snapshot.confirm(&update).is_ok() {
+                                            self.keep_permission_change(&snapshot, &update);
+                                        }
+                                    }
                                     if let Some(update) = request.get("_cagents_permission_update")
                                     {
                                         let update = serde_json::from_value::<
@@ -923,8 +926,7 @@ impl Claude {
                                                 fatal: false,
                                             });
                                         } else {
-                                            let (key, value) = snapshot.flag_setting(&update);
-                                            self.settings.flags.insert(key.into(), value);
+                                            self.keep_permission_change(&snapshot, &update);
                                         }
                                     }
                                     let deferred =
@@ -957,19 +959,7 @@ impl Claude {
                                     // A malformed or older-CLI `get_settings` reply (for
                                     // example from a background settings-watcher refresh)
                                     // must not fatally tear down the live conversation.
-                                    self.permissions_asked = None;
-                                    let what =
-                                        if request.get("_cagents_permission_update").is_some()
-                                            || request.get("_cagents_deferred_update").is_some()
-                                        {
-                                            "Claude couldn't change its permission settings"
-                                        } else {
-                                            "Claude couldn't report its permission settings"
-                                        };
-                                    step.events.push(Event::Error {
-                                        message: format!("{what}: {error}"),
-                                        fatal: false,
-                                    });
+                                    self.permission_request_failed(&request, &error, &mut step);
                                 }
                             }
                         }

@@ -626,6 +626,46 @@ fn a_worktree_deleted_without_git_can_be_created_again_where_it_was() {
     assert!(destination.join("tracked.txt").is_file());
 }
 
+/// Creating a missing worktree again, cancelled before Git took its record
+/// over, made nothing, and doesn't stand in the way of the next try.
+#[test]
+fn a_cancelled_try_at_a_missing_worktree_can_be_repeated() {
+    let mut fixture = Fixture::new();
+    fixture.resolve(fixture.input("foo"));
+    let report = fixture.run(&CancellationToken::new());
+    assert_eq!(report.state, WorktreeOperationState::Created, "{report:?}");
+    let destination = fixture.request.destination.clone();
+    fs::remove_dir_all(&destination).unwrap();
+
+    let again = |fixture: &Fixture| {
+        let mut again = fixture.input("foo");
+        again.destination = destination.display().to_string();
+        again
+    };
+    fixture.resolve(again(&fixture));
+    assert!(fixture.request.replaces_missing);
+    let service = RepositoryService::new("git", Arc::new(CancelAtGit { after_exit: false }));
+    let (sender, _) = async_channel::bounded(8);
+    let report = service.create_worktree_journaled(
+        &fixture.store,
+        &fixture.request,
+        7,
+        &CancellationToken::new(),
+        &sender,
+    );
+    assert_eq!(
+        report.state,
+        WorktreeOperationState::NotCreated,
+        "{report:?}"
+    );
+    assert!(!destination.exists());
+
+    fixture.resolve(again(&fixture));
+    let report = fixture.run(&CancellationToken::new());
+    assert_eq!(report.state, WorktreeOperationState::Created, "{report:?}");
+    assert!(destination.join("tracked.txt").is_file());
+}
+
 /// A worktree on a new branch foo whose folder is gone after `work` ran in
 /// it, by its path and its administrative directory.
 fn missing_worktree(
@@ -2455,6 +2495,52 @@ fn intelligent_creation_rejects_checked_out_dirty_branch_without_reset() {
     assert!(!fixture.request.destination.exists());
 }
 
+/// Git lists a submodule's main checkout as the directory holding its data,
+/// where a person has nothing to open.
+#[test]
+fn a_branch_in_a_submodules_own_folder_names_that_folder() {
+    let mut fixture = Fixture::new();
+    let folder = fixture.request.repository.canonicalize().unwrap();
+    // As `git submodule add` leaves one.
+    fixture.git(&["init", "--separate-git-dir", "../data"]);
+    fixture.git(&["config", "core.worktree", "../repo"]);
+    fixture.request.repository = folder.parent().unwrap().join("data");
+    assert!(matches!(
+        fixture
+            .service
+            .resolve_worktree_request(&fixture.input("main"), &CancellationToken::new()),
+        Err(RepositoryError::Validation(
+            ValidationError::BranchCheckedOut { path, missing: false, .. }
+        )) if path == folder
+    ));
+    // The same for one checked out there after the name was accepted.
+    fixture.request.repository.clone_from(&folder);
+    fixture.git(&["branch", "topic"]);
+    fixture.resolve(fixture.input("topic"));
+    fixture.git(&["switch", "topic"]);
+    let report = fixture.run(&CancellationToken::new());
+    assert_eq!(
+        report.state,
+        WorktreeOperationState::NotCreated,
+        "{report:?}"
+    );
+    let place = format!("already checked out at {}", folder.display());
+    assert!(report.detail.contains(&place), "{report:?}");
+    // And for one being rebased there, which has no branch checked out.
+    fixture.git(&["-c", "sequence.editor=echo break >", "rebase", "-i", "main"]);
+    assert!(matches!(
+        fixture.service.refuse_branch_in_use(
+            &fixture.request,
+            &folder.parent().unwrap().join("data"),
+            false,
+            &CancellationToken::new()
+        ),
+        Err(RepositoryError::Validation(
+            ValidationError::BranchCheckedOut { path, missing: false, .. }
+        )) if path == folder
+    ));
+}
+
 #[test]
 fn intelligent_creation_disambiguates_remotes_before_fetching() {
     let mut fixture = Fixture::new();
@@ -2793,7 +2879,7 @@ fn a_failed_fetch_is_not_told_as_why_a_creation_stopped() {
             "{journal:?}"
         );
         let unexplained = "The branch offline/new was left without a worktree. \
-             Create the worktree again to use that branch.";
+             Create the worktree again, with the base left empty, to use that branch.";
         fixture
             .service
             .reconcile_quiescent_worktree_journal(&mut journal);

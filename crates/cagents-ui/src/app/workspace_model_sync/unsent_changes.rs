@@ -498,6 +498,53 @@ mod tests {
         );
     }
 
+    /// The window stays open when the update is held up, and while one that
+    /// goes ahead is fetched. The control it was asked for from may be gone,
+    /// as one in a popover is, so the answer gives the pane the keyboard.
+    #[test]
+    fn answering_before_an_update_gives_the_keyboard_back() {
+        use crate::app::tests::{Keyboard, context_inspector_test_app};
+        use crate::app::update_ui::Action;
+
+        for held_up in [false, true] {
+            let mut app = context_inspector_test_app(false);
+            app.core.set_main_window_id(Some(window::Id::unique()));
+            let (publisher, _requests) = test_model_channel();
+            app.workspace_model_tx = publisher;
+            drop(app.update(Message::Sidebar(SidebarAction::OpenSettings)));
+            drop(app.workspace.resize_viewport(1600.0));
+            app.daemon_health_ui.health = DAEMON_OUTAGE;
+            rename(&mut app, ChannelId::new(), "Lexer");
+            app.update_ui.superseded = Some("/nonexistent/current/bin/cagents-ui".into());
+
+            let mut window = Keyboard::new(&mut app);
+            window.update(Message::UpdateUi(Action::Restart));
+            let question = window
+                .app
+                .modal_focus_target(ModalLayer::TransientWorkClose)
+                .unwrap();
+            assert_eq!(window.focused(), Some(question));
+
+            // Nothing to install any more, so the test starts no update.
+            window.app.update_ui.superseded = None;
+            if held_up {
+                let typed = (1, "1.25".to_owned());
+                let pending = &mut window.app.settings_ui.pending;
+                pending.insert(SettingsField::UiScale, typed);
+            }
+            let asked = window.app.dialogs.automation_close_generation;
+            window.update(Message::DiscardUnsentChangesAndClose(asked));
+            assert!(window.app.dialogs.transient_work_close.is_none());
+            let kept = window.app.unsent_changes_lost_by(LeavingBy::Update);
+            assert_eq!(kept.is_some(), held_up);
+            assert_eq!(
+                window.focused(),
+                Some(crate::settings_widgets::search_id()),
+                "held up: {held_up}"
+            );
+        }
+    }
+
     #[test]
     fn the_question_names_each_lost_change_once_as_it_was_left() {
         let (mut app, _window, channel, _requests, _directory) = fixture();

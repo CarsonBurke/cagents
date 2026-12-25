@@ -324,7 +324,9 @@ impl Cagents {
                 .iter()
                 .any(|request| &request.id == request_id)
         {
-            return Some(format!("{provider} no longer waits for that answer."));
+            return Some(format!(
+                "{provider} no longer waits on that prompt. Nothing was answered. Read what it asks now."
+            ));
         } else {
             return None;
         };
@@ -533,6 +535,23 @@ mod tests {
         assert!(chat_runtime(&app, card).commands.is_idle());
     }
 
+    /// An answer to a prompt the chat no longer shows isn't sent, and says so.
+    #[test]
+    fn an_answer_to_a_prompt_that_has_gone_is_not_sent() {
+        let (mut app, card, target) = live_app_for(Provider::Codex, Some("answered"));
+        let answer = Command::Answer {
+            request_id: "gone".into(),
+            action: "accept".into(),
+            answers: Vec::new(),
+        };
+        drop(app.chat_send(target, answer, false));
+        assert_eq!(
+            note(&app, card),
+            "Codex no longer waits on that prompt. Nothing was answered. Read what it asks now."
+        );
+        assert!(chat_runtime(&app, card).commands.is_idle());
+    }
+
     /// Pressed again while the first is on its way, a command is not refused.
     #[test]
     fn a_command_already_on_its_way_is_not_refused() {
@@ -586,6 +605,32 @@ mod tests {
             chat_runtime(&app, card).error.as_deref(),
             Some(chat::failure::COMMAND_UNACKNOWLEDGED)
         );
+    }
+
+    /// A rule refused while Claude was still starting stays as it was typed,
+    /// and adding it again sends it again.
+    #[test]
+    fn a_refused_rule_stays_typed_and_can_be_added_again() {
+        let (mut app, card, target) = live_app_for(Provider::Claude, Some("starting"));
+        let rule = "Bash(npm test)";
+        drop(app.handle_chat_ui(Action::PermissionRuleText(target, rule.into())));
+        let add = || {
+            Action::PermissionSetting(
+                target,
+                chat::PermissionSettingsUpdate::AddRule {
+                    behavior: chat::PermissionBehavior::Deny,
+                    rule: rule.into(),
+                },
+            )
+        };
+        for _ in 0..2 {
+            drop(app.handle_chat_ui(add()));
+            assert!(chat_runtime(&app, card).commands.awaiting_permissions());
+            settle(&mut app, card, Err("Claude is still starting".into()));
+            let runtime = chat_runtime(&app, card);
+            assert!(!runtime.commands.awaiting_permissions());
+            assert_eq!(runtime.permissions_form.rule, rule);
+        }
     }
 
     /// Codex says nothing of a turn it was told to stop, so the chat does,
