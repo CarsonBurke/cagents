@@ -196,6 +196,15 @@ fn protocol_error_classifies_reply_timeouts_and_unwraps_unsent_errors() {
     assert_eq!(unsent_closed.kind, "connection");
     assert_eq!(error_exit_code(&unsent_closed), ExitCode::FAILURE);
     assert_eq!(unsent_closed.details, Some(json!({ "sent": false })));
+    assert!(unsent_closed.message.contains("nothing was done"));
+
+    let reset = protocol_error(ControlError::Frame(FrameError::Io(
+        io::ErrorKind::ConnectionReset.into(),
+    )));
+    assert_eq!(reset.kind, "connection");
+    assert_eq!(error_exit_code(&reset), ExitCode::FAILURE);
+    assert_eq!(reset.details, None);
+    assert!(reset.message.contains("check whether it did"), "{reset:?}");
 
     let unsent_timeout = protocol_error(ControlError::NotSent(Box::new(reply_timeout())));
     assert_eq!(unsent_timeout.kind, "timeout");

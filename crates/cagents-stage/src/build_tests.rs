@@ -5,7 +5,7 @@ use crate::{
     only_one,
 };
 use cagents_install::{
-    FileList, Wanted, Withdrawn,
+    FileList, State, Wanted, Withdrawn,
     signature::{Purpose, sign_for_test},
 };
 use ed25519_dalek::SigningKey;

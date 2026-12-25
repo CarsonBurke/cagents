@@ -3625,6 +3625,11 @@ impl Cagents {
             // begun the first start: its draft is fixed until it goes, and
             // the message says what it waits on.
             ViewTransition::FirstStart
+        } else if self.chat_rejoins_quietly(card) {
+            ViewTransition::Idle
+        } else if self.waits_for_chat_return(card) {
+            // One thing to read, whether or not an attempt is out right now.
+            ViewTransition::Connecting
         } else {
             self.chat_view_transition(card)
         }
