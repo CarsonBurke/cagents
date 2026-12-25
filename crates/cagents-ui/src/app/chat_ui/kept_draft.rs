@@ -205,6 +205,15 @@ impl Cagents {
         }
     }
 
+    /// What the attachments kept from the closed `card` are called, which its
+    /// device never received.
+    pub(in crate::app) fn kept_attachment_names(&self, card: CardId) -> Vec<String> {
+        self.chat_ui
+            .kept_attachments
+            .get(&card)
+            .map_or_else(Vec::new, attachment_inserts::Unsent::names)
+    }
+
     /// The attachments the device of `card`'s chat hasn't received.
     fn attachments_left_unsent(&self, card: CardId) -> Option<attachment_inserts::Unsent> {
         let runtime = match self.cards.get(&card) {
@@ -633,14 +642,14 @@ impl Cagents {
                     .map_or(card, |state| self.returned_reopen_origin(state));
                 TransientNotice::success(
                     Raised::Asked,
-                    format!("Your unsent message is kept.{attachments} Find it in Resume chat."),
+                    format!("Your unsent message is kept. Find it in Resume chat.{attachments}"),
                 )
                 .with_key(NoticeKey::KeptDraft(origin))
             }
             _ => TransientNotice::success(
                 Raised::Asked,
                 format!(
-                    "Unsent messages from {} chats are kept.{attachments} Open Resume chat to get them back.",
+                    "Unsent messages from {} chats are kept. Open Resume chat to get them back.{attachments}",
                     kept.len()
                 ),
             ),
@@ -1744,7 +1753,7 @@ mod tests {
         ]);
         assert!(app.notices.recent().any(|entry| {
             entry.notice.message
-                == "Unsent messages from 2 chats are kept. Attachments that weren't sent are kept until this window closes. Open Resume chat to get them back."
+                == "Unsent messages from 2 chats are kept. Open Resume chat to get them back. Attachments that weren't sent are kept until this window closes."
         }));
         assert!(reopen_offer(&app).is_none());
     }

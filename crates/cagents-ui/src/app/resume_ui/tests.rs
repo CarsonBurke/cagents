@@ -5009,6 +5009,32 @@ fn unsent_text_of_a_chat_open_again_is_found_on_its_row() {
     }
 }
 
+/// The notice that kept them sends the reader here, so a chat nobody started
+/// is listed for a file alone, and so is a conversation that has one.
+#[test]
+fn a_file_a_device_never_received_is_found_with_its_closed_chat() {
+    let directory = tempfile::tempdir().unwrap();
+    for started in [false, true] {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let entry = if started {
+            saved(directory.path())
+        } else {
+            never_started(directory.path())
+        };
+        closed_with(&mut app, &entry, "");
+        app.keep_undelivered_file(entry.card);
+
+        list_kept(&mut app);
+        assert_eq!(app.resume_ui.rows.len(), 1, "started: {started}");
+        assert_eq!(row_label(&app, entry.card), Some("Unsent message"));
+        let work = app.resume_ui.rows[0].unsent.as_ref().unwrap();
+        assert_eq!(work.files, ["first.txt"]);
+        assert_eq!(work.beginning().as_deref(), Some("first.txt"));
+        let _ = app.update_resume(Action::Query("first.txt".into()));
+        assert_eq!(app.resume_ui.visible.len(), 1);
+    }
+}
+
 /// This window can't go to a chat another one has open, but it has the words
 /// written for it here: choosing the chat copies them, and they stay kept.
 #[test]
@@ -5086,7 +5112,7 @@ fn unsent_work_counts_the_queue_and_files_and_says_when_it_may_have_gone() {
         attachments: vec![chat::Attachment::file("/work/plan.txt")],
         ..Default::default()
     };
-    let work = unsent::Unsent::of(&draft, false).unwrap();
+    let work = unsent::Unsent::of(&[&draft], false, Vec::new()).unwrap();
     assert_eq!(work.messages, ["Then the tests"]);
     assert_eq!(work.files, ["plan.txt"]);
     assert_eq!(
@@ -5094,17 +5120,17 @@ fn unsent_work_counts_the_queue_and_files_and_says_when_it_may_have_gone() {
         "May not have been sent",
         "nobody saw what became of the queue"
     );
-    let returned = unsent::Unsent::of(&draft, true).unwrap();
+    let returned = unsent::Unsent::of(&[&draft], true, Vec::new()).unwrap();
     assert!(returned.messages.is_empty(), "its queue already went back");
     assert_eq!(returned.beginning().as_deref(), Some("plan.txt"));
     assert_eq!(returned.label(), "Unsent message");
     draft.text = "Go".into();
     draft.sending = true;
-    let work = unsent::Unsent::of(&draft, true).unwrap();
+    let work = unsent::Unsent::of(&[&draft], true, Vec::new()).unwrap();
     assert_eq!(work.messages, ["Go"]);
     assert_eq!(work.label(), "May not have been sent");
     draft.text = "long ".repeat(1_000_000);
-    let work = unsent::Unsent::of(&draft, true).unwrap();
+    let work = unsent::Unsent::of(&[&draft], true, Vec::new()).unwrap();
     let kept: usize = work
         .messages
         .iter()
@@ -5112,5 +5138,5 @@ fn unsent_work_counts_the_queue_and_files_and_says_when_it_may_have_gone() {
         .map(String::len)
         .sum();
     assert!(kept < 4_000, "the preview and search hold {kept} bytes");
-    assert!(unsent::Unsent::of(&Default::default(), false).is_none());
+    assert!(unsent::Unsent::of(&[&Default::default()], false, Vec::new()).is_none());
 }

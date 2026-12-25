@@ -62,13 +62,14 @@ pub(super) fn expired(draft: &KeptChatDraft) -> bool {
 }
 
 impl Unsent {
-    /// What `draft` holds, or `None` for no words and no file.
-    pub(super) fn of(draft: &KeptChatDraft, returned: bool) -> Option<Self> {
-        Self::of_all(&[draft], returned)
-    }
-
-    /// The same of several drafts of one conversation, oldest first.
-    fn of_all(drafts: &[&KeptChatDraft], returned: bool) -> Option<Self> {
+    /// What `drafts` of one conversation hold, oldest first, or `None` for no
+    /// words and no file. `undelivered` names the files kept beside them that
+    /// a device never received.
+    pub(super) fn of(
+        drafts: &[&KeptChatDraft],
+        returned: bool,
+        undelivered: Vec<String>,
+    ) -> Option<Self> {
         let written = || {
             drafts
                 .iter()
@@ -79,8 +80,9 @@ impl Unsent {
         let files: Vec<_> = drafts
             .iter()
             .flat_map(|draft| files(draft, returned))
-            .take(SHOWN_ITEMS)
             .map(chat::Attachment::label)
+            .chain(undelivered)
+            .take(SHOWN_ITEMS)
             .collect();
         if shown.is_empty() && files.is_empty() {
             return None;
@@ -144,7 +146,10 @@ impl Cagents {
             return false;
         };
         let returned = self.kept_queue_returned(entry.card, draft);
-        if messages(draft, returned).next().is_none() && files(draft, returned).next().is_none() {
+        if messages(draft, returned).next().is_none()
+            && files(draft, returned).next().is_none()
+            && self.kept_attachment_names(entry.card).is_empty()
+        {
             return false;
         }
         // A queue its stopped agent confirmed opens in a new chat, whatever
@@ -164,13 +169,22 @@ impl Cagents {
     /// chat, so it isn't offered there.
     pub(super) fn unsent_work(&self, entry: &SavedConversation) -> Option<Unsent> {
         if entry.open {
-            return Unsent::of_all(&self.kept_for_open_chat(entry), true);
+            let undelivered = self
+                .closed_panes_of_open_chat(entry)
+                .into_iter()
+                .flat_map(|card| self.kept_attachment_names(card))
+                .collect();
+            return Unsent::of(&self.kept_for_open_chat(entry), true, undelivered);
         }
         if !self.offers_unsent_work(entry) {
             return None;
         }
         let draft = self.durable.kept_chat_drafts.get(&entry.card)?;
-        Unsent::of(draft, self.kept_queue_returned(entry.card, draft))
+        Unsent::of(
+            &[draft],
+            self.kept_queue_returned(entry.card, draft),
+            self.kept_attachment_names(entry.card),
+        )
     }
 
     /// The drafts panes closed here keep for the open chat `entry`, oldest
@@ -208,14 +222,17 @@ impl Cagents {
             return None;
         }
         let words = words.join("\n");
+        let files = kept.iter().any(|draft| files(draft, true).next().is_some())
+            || self
+                .closed_panes_of_open_chat(entry)
+                .into_iter()
+                .any(|card| !self.kept_attachment_names(card).is_empty());
         let mut said = "This chat is open in another window, so its unsent message was copied. Paste it there.".to_owned();
-        said.push_str(
-            if kept.iter().any(|draft| files(draft, true).next().is_some()) {
-                " It stays kept here too, with its files."
-            } else {
-                " It stays kept here too."
-            },
-        );
+        said.push_str(if files {
+            " It stays kept here too, with its files."
+        } else {
+            " It stays kept here too."
+        });
         if kept.iter().any(|draft| in_doubt(draft, true)) {
             said.push_str(" It may have been sent already, so check the chat first.");
         }

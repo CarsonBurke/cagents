@@ -245,17 +245,35 @@ impl Cagents {
     /// Leaves `card`'s draft a file its device didn't receive, whether or not
     /// its chat has a runtime.
     pub(in crate::app) fn leave_attachment_unsent(&mut self, card: CardId) {
-        let unsent = Unsent {
-            sources: vec![Source::Files(vec![PathBuf::from("/fixture/first.txt")])],
-            reason: "Stopped.".into(),
-            send: None,
-            arrived: Vec::new(),
-        };
+        let unsent = Unsent::one_file_for_test();
         match self.cards.get_mut(&card) {
             Some(CardRuntime::Chat(runtime)) => runtime.attachment_inserts.unsent = Some(unsent),
             _ => {
                 self.chat_ui.unsent_attachments.insert(card, unsent);
             }
+        }
+    }
+
+    /// Keeps that file for the closed `card`, as closing its chat does.
+    pub(in crate::app) fn keep_undelivered_file(&mut self, card: CardId) {
+        let drafts = &mut Arc::make_mut(&mut self.durable).kept_chat_drafts;
+        let draft = drafts.entry(card).or_default();
+        draft.unsent_attachments = true;
+        draft.closed_at_unix_ms = unix_millis();
+        self.chat_ui
+            .kept_attachments
+            .insert(card, Unsent::one_file_for_test());
+    }
+}
+
+#[cfg(test)]
+impl Unsent {
+    fn one_file_for_test() -> Self {
+        Self {
+            sources: vec![Source::Files(vec![PathBuf::from("/fixture/first.txt")])],
+            reason: "Stopped.".into(),
+            send: None,
+            arrived: Vec::new(),
         }
     }
 }
@@ -305,6 +323,20 @@ impl Unsent {
                 Source::Files(_) => 0,
             })
             .sum()
+    }
+
+    /// What they are called, as a message lists its attachments.
+    pub(super) fn names(&self) -> Vec<String> {
+        self.sources
+            .iter()
+            .flat_map(|source| match source {
+                Source::Image(_) => vec!["Image".to_owned()],
+                Source::Files(paths) => paths
+                    .iter()
+                    .map(|path| Attachment::file(path).label())
+                    .collect(),
+            })
+            .collect()
     }
 
     /// Adds what a later draft of the same pane left. The two drafts are one
