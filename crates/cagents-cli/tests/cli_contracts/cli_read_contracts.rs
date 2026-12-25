@@ -348,7 +348,9 @@ fn daemon_requests_and_recovery_hints_keep_the_callers_device() {
             stream
                 .set_write_timeout(Some(Duration::from_secs(5)))
                 .unwrap();
-            while let Some(request) = read_frame::<ClientEnvelope>(&mut stream).unwrap() {
+            // An installed CLI first asks which version serves, which the
+            // services before that question don't answer either.
+            while let Ok(Some(request)) = read_frame::<ClientEnvelope>(&mut stream) {
                 let message = match request.request {
                     ClientRequest::Connect { .. } => ServerMessage::Response {
                         response: ServerResponse::Connected {

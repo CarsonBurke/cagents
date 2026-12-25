@@ -2,8 +2,8 @@ use super::*;
 
 use crate::{
     terminal::ipc::{
-        ClientEnvelope, ClientRequest, FrameError, ProtocolErrorCode, ServerEnvelope,
-        ServerMessage, ServerResponse, read_frame, write_frame,
+        ClientEnvelope, ClientRequest, FrameError, OLDEST_PROTOCOL, ProtocolErrorCode,
+        ServerEnvelope, ServerMessage, ServerResponse, read_frame, write_frame,
     },
     test_fixture::terminal::{accept_connection, proof},
 };
@@ -715,7 +715,7 @@ fn readiness_timeout_hands_off_a_running_child() {
 
 #[test]
 fn existing_daemon_is_preserved_before_launch_selection() {
-    for version in [PROTOCOL_VERSION, PROTOCOL_VERSION - 1] {
+    for version in [PROTOCOL_VERSION, OLDEST_PROTOCOL - 1] {
         let directory = tempfile::tempdir().unwrap();
         let socket = directory.path().join("daemon.sock");
         let listener = crate::descriptor::bind(&socket).unwrap();

@@ -1,0 +1,23 @@
+{
+  "client": {
+    "Container": "cagents::terminal::ipc::named::CandidateRevision"
+  },
+  "server": {
+    "Container": "cagents::candidates::Revision"
+  },
+  "containers": {
+    "cagents::candidates::Revision": {
+      "Struct": [
+        [
+          "epoch",
+          "Bytes"
+        ],
+        [
+          "sequence",
+          "U64"
+        ]
+      ]
+    },
+    "cagents::terminal::ipc::named::CandidateRevision": "UnitStruct"
+  }
+}

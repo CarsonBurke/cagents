@@ -230,8 +230,13 @@ impl Install {
 
     /// Waits a moment for whoever else changes this installation.
     pub fn lock(&self) -> Result<Lock> {
+        self.lock_within(LOCK_PATIENCE)
+    }
+
+    /// [`Install::lock`] for a change that can't be put off as easily.
+    pub fn lock_within(&self, patience: Duration) -> Result<Lock> {
         let path = self.prefix.join(LOCK);
-        let deadline = Instant::now() + LOCK_PATIENCE;
+        let deadline = Instant::now() + patience;
         loop {
             let file = OpenOptions::new()
                 .read(true)
