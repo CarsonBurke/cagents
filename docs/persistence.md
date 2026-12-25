@@ -460,6 +460,19 @@ Drafts are written through the daemon (`EditDraft { pane, revision, text,
 attachments }`), debounced in the window per pane and applied with a revision
 check, so a stale window cannot overwrite a newer draft from another window.
 
+### A damaged window database is replaced
+
+SQLite refuses a database with a damaged page, and a window that can't open its
+own could neither show its panes nor save. When such a window is opened,
+its rows are copied to a new database, those on damaged pages left out, and the
+window says so. The damaged file stays beside it as `sessions.sqlite3.damaged`
+(`.damaged-2` and so on for later ones, eight at most); nothing deletes it, and
+while it is there no transcript is removed as orphaned, since only that file may
+name its terminal. A window that is open when a save meets a damaged page
+notes it, and is repaired when it is next opened. A failure that may pass, such
+as a full disk, leaves everything as it was. So does a start that may only open
+a window saved already (`ExistingOnly`), as while an update is undone.
+
 ## Conversation history retention
 
 Claude and Codex own their transcript and rollout files. Cagents resolves them
@@ -560,6 +573,44 @@ recognize those records, so the logs stay at their original paths and remain
 subject to the same retention limits after a downgrade. Each window converts
 claims from intermediate builds when it opens its store. Startup pruning also
 attempts to convert claims in other windows' stores.
+
+## Attached images
+
+Owned image assets persist separately from disposable preview caches. The
+physical-device store is bounded to 4096 images and 2 GiB; accepted images and
+persisted drafts are not silently removed to admit new images. Preview memory
+and provider-specific input limits still apply.
+
+Inspect the receipts of these images from the user's CLI on the device holding
+them. These commands work without a daemon and reject hosted-agent or
+remote-device authority:
+
+```sh
+cagents chat image-assets list
+cagents --json chat image-assets list
+cagents chat image-assets remove UUID --sha256 EXACT_SHA256 --acknowledge-history-loss
+```
+
+Use the exact UUID and SHA-256 shown by `list` to remove one image. Removal is
+explicit and can make that image unavailable in drafts and saved history; it
+does not delete the chat or reuse its image number. A stale digest is
+refused. The inventory prints labels, UUIDs, hashes and byte counts, without
+image bytes, original filenames or private source paths. Omit `--device`, or
+use `--device local`; the command always addresses this physical device.
+Provider history that does not retain verifiable image data cannot reconstruct
+a trusted reference from its label alone.
+
+## Worktree creation
+
+Worktree creation is journaled: a versioned request and an exclusive mutation
+identity are recorded before any directory or Git effects, and progress stays
+visible through validation, base resolution, Git, and reconciliation.
+**Cancel** requests termination once; it does not promise rollback. After a
+restart, journal records are rehydrated without replaying commands, and process
+leases, Git locks, checkout identity, and completion evidence are checked. Only
+a proven **NotCreated** outcome permits a fresh attempt; **OutcomeUnknown**
+requires manual inspection. The Git ownership lock is held through the durable
+Created commit, and a failure to release it is reported rather than hidden.
 
 ## Provider history index
 
@@ -730,7 +781,8 @@ stores, so an old copy can never feed a later upgrade or seed.
   without its files.
 - Schema 69 marks runs that were cut off with their process
   (`agent_run_limits.cut`) and those someone asked to stop
-  (`agent_runs.stop_asked`), and keeps the permission mode an agent had when
+  (`agent_runs.stop_asked`: 1 where someone did, 2 for a run under way at the
+  upgrade, of which that isn't known), and keeps the permission mode an agent had when
   last at work, or that a person chose for it since. An older daemon would carry such a run on as one a usage limit stopped,
   so the 69 → 68 step ends each still waiting as interrupted.
 - Schema 70 adds `automation_sign_in_waits`, the automation runs that wait for

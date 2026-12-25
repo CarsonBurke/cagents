@@ -18,7 +18,7 @@ use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
 
 use super::{
     DEFAULT_BUSY_TIMEOUT, Result, StoreError, configure_connection, enforce_private_database,
-    enforce_sqlite_sidecars, prepare_private_database, sqlite_sidecar_path,
+    enforce_sqlite_sidecars, is_damaged, prepare_private_database, sqlite_sidecar_path,
 };
 use crate::instance::{OwnedLock, owned_file_lock};
 use crate::model::TerminalId;
@@ -182,7 +182,7 @@ impl PullRequestMemoryStore {
         let using_recovered = recovered.try_exists()?;
         let run = |path: &Path| work(&mut open(path, busy_timeout)?);
         match run(if using_recovered { &recovered } else { path }) {
-            Err(error) if corrupt(&error) => {
+            Err(error) if is_damaged(&error) => {
                 tracing::warn!(%error, "Recreating corrupt pull request memory store");
                 // Older windows can hold SQLite connections to the original
                 // files without taking our lock. The recovered path is only
@@ -223,17 +223,6 @@ fn lock(path: &Path, busy_timeout: Duration) -> Result<OwnedLock> {
             Err(error) => return Err(error.into()),
         }
     }
-}
-
-fn corrupt(error: &StoreError) -> bool {
-    matches!(
-        error,
-        StoreError::Sqlite(rusqlite::Error::SqliteFailure(error, _))
-            if matches!(
-                error.code,
-                rusqlite::ErrorCode::DatabaseCorrupt | rusqlite::ErrorCode::NotADatabase
-            )
-    )
 }
 
 fn open(path: &Path, busy_timeout: Duration) -> Result<Connection> {
@@ -525,9 +514,9 @@ mod tests {
             rusqlite::ffi::SQLITE_CANTOPEN,
         ] {
             assert!(!PullRequestMemoryStore::unusable_after(&failure(code)));
-            assert!(!corrupt(&failure(code)));
+            assert!(!is_damaged(&failure(code)));
         }
-        assert!(corrupt(&failure(rusqlite::ffi::SQLITE_NOTADB)));
-        assert!(corrupt(&failure(rusqlite::ffi::SQLITE_CORRUPT)));
+        assert!(is_damaged(&failure(rusqlite::ffi::SQLITE_NOTADB)));
+        assert!(is_damaged(&failure(rusqlite::ffi::SQLITE_CORRUPT)));
     }
 }

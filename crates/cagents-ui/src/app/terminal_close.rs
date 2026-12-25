@@ -472,6 +472,7 @@ impl Cagents {
 
     /// Lists `card` among the panes Reopen closed pane brings back.
     fn log_closed_pane(&mut self, card: CardState, destination: Option<WorkspaceDestination>) {
+        self.put_away.note_closed(card.id);
         self.recently_closed.push((card, destination));
         if self.recently_closed.len() > 32 {
             self.recently_closed.remove(0);
@@ -882,6 +883,21 @@ impl Cagents {
             || self.chat_close_asked(card)
     }
 
+    /// Whether the person closed `card` here and it only has yet to go. One a
+    /// question is still open about may be kept, and nobody asked for a tidied
+    /// one to go.
+    pub(super) fn closing_as_asked(&self, card: CardId) -> bool {
+        let questioned = self
+            .terminal_close_state
+            .intent
+            .as_ref()
+            .is_some_and(|intent| intent.card == card && intent.shows_dialog() && !intent.pending)
+            || self.chat_close_asked(card);
+        self.pane_close_owned(card)
+            && !questioned
+            && self.terminal_close_state.tidying != Some(card)
+    }
+
     /// The title of the terminal close dialog on screen, if one is.
     #[cfg(test)]
     pub(super) fn terminal_close_dialog_title(&self) -> Option<String> {
@@ -907,10 +923,14 @@ impl Cagents {
     /// from recently closed - but asks nothing of its agent. Its saved
     /// session is unconfirmed or held only as saved draft data.
     pub(super) fn close_fenced_card(&mut self, card: CardId) -> Option<Task<Message>> {
-        if !self.shared_views.quarantined.contains(&card) && !self.is_retained_chat_copy(card) {
-            return None;
-        }
-        Some(self.request_card_removal(card))
+        self.close_only_removes_pane(card)
+            .then(|| self.request_card_removal(card))
+    }
+
+    /// Whether closing `card` leaves its agent as it is, as a fenced pane or
+    /// a kept copy of a draft does.
+    pub(super) fn close_only_removes_pane(&self, card: CardId) -> bool {
+        self.shared_views.quarantined.contains(&card) || self.is_retained_chat_copy(card)
     }
 
     pub(super) fn begin_card_close(&mut self, card: CardId) -> Task<Message> {
@@ -1087,9 +1107,7 @@ impl Cagents {
             };
         }
         self.persist();
-        if kept {
-            self.report_kept_chat_work();
-        }
+        self.report_kept_chat_work(kept);
         Task::batch([emptied, self.sync_chrome()])
     }
 
@@ -1697,7 +1715,7 @@ impl Cagents {
         // does once its conversation has reopened.
         let kept = self.keep_unsent_on_close(id);
         if let Some(card) = closed_descriptor.filter(|card| {
-            (!replacing || kept)
+            (!replacing || kept != super::chat_ui::KeptWork::Nothing)
                 && !self.terminal_close_state.proven_gone_cards.remove(&id)
                 && !self.reopen_superseded(id)
                 // Reopened, an install would download and run its script again.
@@ -1727,9 +1745,7 @@ impl Cagents {
         // keeps after all comes back as one that hasn't been closed, so
         // Close works on it again and it shows its ended shell (#3266).
         self.chat_discard(id);
-        if kept {
-            self.report_kept_chat_work();
-        }
+        self.report_kept_chat_work(kept);
         // A draft still waiting out its debounce is the last thing
         // typed into the pane; closing it is not discarding it.
         let settings = if matches!(self.cards.get(&id), Some(CardRuntime::Settings)) {

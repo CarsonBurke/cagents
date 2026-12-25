@@ -5619,17 +5619,26 @@ fn file_discussion_is_offered_only_where_the_diff_can_show_it() {
         !runtime.can_show_file_discussion(),
         "a pending comparison may fail and strand a new file draft"
     );
+    assert_eq!(runtime.comment_room(), CommentRoom::Shown, "it may not");
     runtime.set_diff_state(
         DiffBasis::IndexToWorktree,
         DiffState::ready(RenderedDiff::Error("unreadable".into())),
     );
     assert!(!runtime.can_show_file_discussion());
+    assert_eq!(runtime.comment_room(), CommentRoom::Failed);
     // Once a retry provides a renderable diff, a draft can be offered.
     runtime.set_diff_state(
         DiffBasis::IndexToWorktree,
         DiffState::ready(staged_text_diff(crate::diff_view::build_diff("", "line\n"))),
     );
     assert!(runtime.can_show_file_discussion());
+    assert_eq!(runtime.comment_room(), CommentRoom::Shown);
+    runtime.source_surface = SourceSurface::Editor;
+    assert_eq!(runtime.comment_room(), CommentRoom::Covered);
+    let selected = runtime.selected.take();
+    assert_eq!(runtime.comment_room(), CommentRoom::Elsewhere);
+    runtime.selected = selected;
+    runtime.source_surface = SourceSurface::Diff;
     runtime.set_diff_state(
         DiffBasis::IndexToWorktree,
         DiffState::ready(RenderedDiff::Error("unreadable".into())),
@@ -5640,6 +5649,61 @@ fn file_discussion_is_offered_only_where_the_diff_can_show_it() {
     );
     runtime.basis_resolution = Some(BasisResolution::NoCommits);
     assert!(!runtime.can_show_file_discussion());
+
+    // Pages that say there is nothing to compare have no comments either.
+    runtime.set_diff_state(
+        DiffBasis::IndexToWorktree,
+        DiffState::ready(staged_text_diff(crate::diff_view::build_diff("", "line\n"))),
+    );
+    for resolution in [
+        BasisResolution::NoCommits,
+        BasisResolution::NeedsBase(Vec::new()),
+        BasisResolution::Unavailable("No base.".into()),
+    ] {
+        runtime.basis_resolution = Some(resolution);
+        assert_eq!(runtime.comment_room(), CommentRoom::Failed);
+    }
+    runtime.basis_resolution = None;
+    assert_eq!(runtime.comment_room(), CommentRoom::Shown);
+    runtime.diffs.clear();
+    assert_eq!(runtime.comment_room(), CommentRoom::Failed);
+}
+
+/// A review can't open its file over edits that aren't saved, and says so when
+/// it is asked to.
+#[test]
+fn a_review_says_why_its_file_does_not_open_over_unsaved_edits() {
+    use crate::pull_request_review::{self, Action, Effect};
+
+    let card = CardId::new();
+    let (mut runtime, _) = RepositoryRuntime::open_fixture(card, "notes.md", "# Notes\n");
+    let DocumentState::Editable(document) = &mut runtime.document else {
+        panic!("the fixture opens a text file");
+    };
+    document.dirty = true;
+    let mut review = pull_request_review::discussion_ui::test_support::ready();
+    let path = RepoPath::parse("file.rs").unwrap();
+    let _ = review.apply_action(card, Action::SelectFile(path.clone()), &mut runtime);
+    assert_eq!(runtime.selected_path(), Some(Path::new("notes.md")));
+    let said = pull_request_review::test_support::notice_text(&review).map(str::to_owned);
+    assert!(said.unwrap().contains("Save or discard"));
+    assert!(!review.take_effects().iter().any(|effect| matches!(
+        effect,
+        Effect::OpenFile { .. }
+            | Effect::RevealFileDiscussion
+            | Effect::RevealLineDiscussion { .. }
+    )));
+
+    let DocumentState::Editable(document) = &mut runtime.document else {
+        unreachable!()
+    };
+    document.dirty = false;
+    let _ = review.apply_action(card, Action::SelectFile(path), &mut runtime);
+    assert_eq!(runtime.selected_path(), Some(Path::new("file.rs")));
+    assert_eq!(
+        pull_request_review::test_support::notice_text(&review),
+        None
+    );
 }
 
 #[test]
@@ -15920,6 +15984,42 @@ fn ignoring_whitespace_during_a_push_keeps_the_readers_line() {
     assert_eq!(top_text(&runtime), "line 120");
 }
 
+/// A line of the new version is looked for in that version, not among the
+/// rows that stand in for it until it is read.
+#[test]
+fn revealing_a_diff_line_during_a_push_waits_for_the_new_rows() {
+    let card = CardId::new();
+    let (mut runtime, _) = diff_runtime(card);
+    let new = numbered(1..=200);
+    let old = new.replace("line 90\n", "was 90\n");
+    let pushed = format!("pushed 1\npushed 2\n{new}");
+    read_committed(
+        &mut runtime,
+        card,
+        "notes.txt",
+        &pull_request_basis(),
+        (&old, &new),
+    );
+    let mut head = pull_request_basis();
+    if let DiffBasis::PullRequest { head, .. } = &mut head {
+        *head = fixture_oid(3);
+    }
+    drop(runtime.update(RepositoryAction::OpenCommittedFile {
+        card,
+        path: RepoPath::parse("notes.txt").unwrap(),
+        old_path: None,
+        basis: head.clone(),
+    }));
+    assert!(runtime.shows_earlier_rows());
+    let side = crate::github::ReviewDiffSide::Right;
+    let line = 92;
+    drop(runtime.update(RepositoryAction::RevealDiffLine { card, side, line }));
+    let model = crate::diff_view::build_diff(&old, &pushed);
+    runtime.set_diff_state(head, DiffState::ready(staged_text_diff(model)));
+    assert!(runtime.pending_diff_source.is_none());
+    assert_eq!(diff_source_line(&runtime), Some(92));
+}
+
 /// A fold doesn't call lines unchanged whose whitespace changes are hidden.
 #[test]
 fn a_fold_says_how_many_whitespace_changes_it_hides() {
@@ -16082,6 +16182,29 @@ fn reverting_lines_keeps_every_line_ending() {
         assert_eq!(buffer_text(&runtime), before);
         drop(runtime.update(RepositoryAction::Undo { card }));
         assert_eq!(buffer_text(&runtime), after);
+    }
+}
+
+/// Git compares a file it checks out with CRLF with the LF it stores, so every
+/// line differs. Reverting puts back the words, and the endings only where
+/// nothing else changed.
+#[test]
+fn reverting_a_file_with_converted_endings_keeps_them() {
+    let card = CardId::new();
+    for (before, after, reverted) in [
+        ("a\nb\nc\n", "a\r\nB\r\nc\r\n", "a\r\nb\r\nc\r\n"),
+        ("a\nb", "a\r\nB", "a\r\nb"),
+        ("a\r\nb\r\n", "a\nB\n", "a\nb\n"),
+        ("a\nb\n", "a\r\nb\r\n", "a\nb\n"),
+    ] {
+        let (mut runtime, _) = working_diff_runtime(card, before, after);
+        drop(runtime.diff_text_command(card, DiffTextCommand::SelectAll));
+        let delete = keyboard::Key::Named(keyboard::key::Named::Delete);
+        let action = runtime.diff_text_key(card, &delete).unwrap();
+        drop(runtime.update(action));
+        assert_eq!(buffer_text(&runtime), reverted, "{after:?}");
+        drop(runtime.update(RepositoryAction::Undo { card }));
+        assert_eq!(buffer_text(&runtime), after, "{after:?}");
     }
 }
 

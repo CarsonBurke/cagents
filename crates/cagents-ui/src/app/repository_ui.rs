@@ -204,6 +204,7 @@ impl Cagents {
             .dirty_repository_close
             .as_ref()
             .map(|close| close.card);
+        let holds_keyboard = self.card_holds_keyboard(card);
         let task = match self.cards.get_mut(&card) {
             Some(CardRuntime::Repository(runtime)) => runtime
                 .update(action)
@@ -225,7 +226,13 @@ impl Cagents {
                     .changes_read(&pane.runtime)
                     .map(move |action| Message::PullRequestReview { card, action })
                     .map(cosmic::Action::App);
-                Task::batch([updated, read])
+                // Someone typing in another pane, a web page included, goes
+                // on there.
+                if holds_keyboard {
+                    Task::batch([updated, read])
+                } else {
+                    updated
+                }
             }
             _ => Task::none(),
         };

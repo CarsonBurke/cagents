@@ -862,3 +862,31 @@ fn listings_name_their_enumerations_as_other_listings_do() {
     assert_eq!(data["proposals"][0]["change"], "create");
     assert_eq!(data["proposals"][0]["state"], "pending");
 }
+
+/// A refusal of the daemon that took over doesn't hide that the first may
+/// have accepted the run: its key is told, and what refused it.
+#[test]
+fn a_refusal_after_a_lost_answer_still_tells_the_key() {
+    let key = Uuid::new_v4();
+    let refused = || {
+        Ok(Response::Refused(RunError::PermissionDenied(
+            "The session isn't running".into(),
+        )))
+    };
+    let lost = retry_error(
+        keyed_answer(refused(), true).unwrap_err(),
+        "Retry with this key",
+        json!({ "idempotency_key": key }),
+    );
+    assert_eq!(lost.kind, "connection");
+    assert!(lost.message.contains("may have been done"));
+    assert!(lost.message.contains("The session isn't running"));
+    assert!(lost.message.ends_with("Retry with this key"));
+    assert_eq!(lost.details.unwrap()["idempotency_key"], json!(key));
+
+    // Asked once, it is the daemon's own refusal.
+    assert!(matches!(
+        keyed_answer(refused(), false),
+        Ok(Response::Refused(RunError::PermissionDenied(_)))
+    ));
+}

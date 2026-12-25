@@ -8599,6 +8599,45 @@ fn text_copy_expired_deadline_does_not_wait_for_writer_or_send_a_frame() {
     assert!(error.contains("timed out"));
 }
 
+/// The daemon would read the next frame as the rest of one cut short.
+#[test]
+fn a_request_cut_short_by_a_full_socket_ends_the_connection() {
+    let (stream, mut server) = UnixStream::pair().unwrap();
+    stream
+        .set_write_timeout(Some(Duration::from_millis(50)))
+        .unwrap();
+    server
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let wire = Mutex::new(Wire {
+        stream,
+        codec: FrameCodec::new(ipc::MAX_CLIENT_FRAME_BYTES),
+        body_requested: Arc::new(AtomicBool::new(true)),
+        announced: false,
+        hidings: 0,
+        waiting_finds: Vec::new(),
+    });
+    let text = "x".repeat(ipc::MAX_CLIENT_FRAME_BYTES / 2);
+    let length = text.len();
+    transmit(
+        &wire,
+        &host_proof("cut-short"),
+        1,
+        ClientRequest::ChatCommand {
+            chat_id: TerminalId::new(),
+            command: Command::Prompt {
+                text,
+                attachments: vec![],
+                mode: super::super::PromptMode::Send,
+            },
+        },
+    )
+    .unwrap_err();
+    let mut sent = Vec::new();
+    io::Read::read_to_end(&mut server, &mut sent).expect("the connection ends");
+    assert!(!sent.is_empty() && sent.len() < length);
+}
+
 #[test]
 fn text_copy_wire_is_request_specific_bounded_and_pages_exact_raw_utf8() {
     let mut clients = Vec::new();

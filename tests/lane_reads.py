@@ -65,7 +65,7 @@ class LaneReads(unittest.TestCase):
                     with self.subTest(reader=reader, path=path, lane=lane):
                         self.assertTrue(land.affected(packages, path, script_readers) & reached)
     def test_main_tests_every_push_that_a_rust_lane_can_tell_apart(self):
-        block = re.search(r"^    paths-ignore:\n((?:      - .*\n)+)", (ROOT / ".github/workflows/rust.yml").read_text(), re.MULTILINE)
+        block = re.search(r"^    paths-ignore:\n((?:      - .*\n)+)", (ROOT / ".github/workflows/rust-compile.yml").read_text(), re.MULTILINE)
         ignored = re.findall(r'^      - "(.*)"$', block[1], re.MULTILINE)
         packages, lock = land.workspace(ROOT, "HEAD")
         script_readers = land.script_reads.readers(ROOT, "HEAD")

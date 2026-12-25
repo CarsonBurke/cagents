@@ -49,6 +49,7 @@ mod linear;
 mod messages;
 mod mobile_notify;
 mod mobile_phones;
+mod patience;
 #[cfg(test)]
 mod project_channel_authority_tests;
 mod providers;
@@ -96,8 +97,8 @@ const DAEMON_STOP_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long `cagents ui` waits for a window that has closed, and so refuses
 /// activations, to finish exiting and release its lease. An exiting UI waits
 /// for its language servers (bounded at 5s) and its window's removal (2s),
-/// then flushes its session.
-const UI_PREDECESSOR_EXIT_TIMEOUT: Duration = Duration::from_secs(10);
+/// then flushes its session, which it tries for 15s when the disk is full.
+const UI_PREDECESSOR_EXIT_TIMEOUT: Duration = Duration::from_secs(25);
 const UI_PREDECESSOR_EXIT_POLL: Duration = Duration::from_millis(200);
 /// A project name or path for the daemon. Only a local daemon shares this
 /// shell's current directory and can use it to resolve an argument.
@@ -2691,9 +2692,21 @@ fn terminal_output(
             text,
             timeout,
         } => {
-            let snapshot = client
-                .wait_for_text(terminal_id, &text, Duration::from_secs_f64(timeout))
-                .map_err(protocol_error)?;
+            let deadline = Instant::now() + Duration::from_secs_f64(timeout);
+            let snapshot = patience::patiently(&mut client, Some(deadline), |client| {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                client.wait_for_text(terminal_id, &text, remaining)
+            })
+            .map_err(|error| {
+                protocol_error(if is_timeout_error(&error) && Instant::now() >= deadline {
+                    ControlError::WaitTimeout {
+                        terminal_id,
+                        text: text.clone(),
+                    }
+                } else {
+                    error
+                })
+            })?;
             Ok(CommandOutput {
                 command: "terminal.wait",
                 data: json!({ "matched": true, "text": text, "snapshot": snapshot }),
@@ -2713,6 +2726,9 @@ fn protocol_error(error: ControlError) -> AppError {
             cagents::agent_execution::concurrency::LimitReached::recognize(message, *retryable)
     {
         return limit_reached(*code, message.clone(), &refusal);
+    }
+    if matches!(error, ControlError::UnsupportedVersion { .. }) {
+        return daemon_connection_error(error);
     }
     let kind = match &error {
         ControlError::WaitTimeout { .. }
