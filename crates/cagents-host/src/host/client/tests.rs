@@ -3906,7 +3906,7 @@ extern "C" fn run_slow_probe_claude_fixture() {
             eprintln!("slow-probe claude fixture exec /bin/bash: {error}");
             std::process::exit(1);
         }
-        _ => {}
+        _ => std::process::exit(1),
     }
 }
 

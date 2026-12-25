@@ -93,20 +93,21 @@ impl Roots {
         Self { current, temporary }
     }
 
+    #[cfg(not(target_os = "macos"))]
     fn temporary_roots(temporary_directory: PathBuf) -> Vec<PathBuf> {
-        let temporary = vec![temporary_directory];
-        #[cfg(target_os = "macos")]
-        let temporary = {
-            let mut roots = temporary;
-            for system_root in [DARWIN_SHORT_TEMP, DARWIN_LEGACY_TEMP] {
-                let root = PathBuf::from(system_root);
-                if !roots.contains(&root) {
-                    roots.push(root);
-                }
+        vec![temporary_directory]
+    }
+
+    #[cfg(target_os = "macos")]
+    fn temporary_roots(temporary_directory: PathBuf) -> Vec<PathBuf> {
+        let mut roots = vec![temporary_directory];
+        for system_root in [DARWIN_SHORT_TEMP, DARWIN_LEGACY_TEMP] {
+            let root = PathBuf::from(system_root);
+            if !roots.contains(&root) {
+                roots.push(root);
             }
-            roots
-        };
-        temporary
+        }
+        roots
     }
 
     fn root_fits(root: &Path, id: crate::model::TerminalId) -> bool {
@@ -638,7 +639,7 @@ mod tests {
         assert!(restarted.allocates(session.id, endpoint));
         let relative = Roots::with_temporary_directory(&runtime, "temp".into());
         assert_eq!(relative.current, Path::new(DARWIN_SHORT_TEMP));
-        let temp_only = Roots::in_temporary_directory_at(temp.clone());
+        let temp_only = Roots::in_temporary_directory_at(temp);
         assert_eq!(temp_only.current, Path::new(DARWIN_SHORT_TEMP));
         let short_temp = Roots::in_temporary_directory_at("/tmp".into());
         assert_eq!(short_temp.current, Path::new("/tmp"));
