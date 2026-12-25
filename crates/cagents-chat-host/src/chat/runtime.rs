@@ -328,6 +328,10 @@ enum ActorCommand {
         written: Option<crossbeam_channel::Sender<()>>,
     },
     IdleCompact(Option<uuid::Uuid>),
+    /// Dispatches [`Command::SendQueuedNow`] only if the adapter still holds
+    /// its queue solely for a usage limit (`limit_held_queue()`), preventing a
+    /// race against a concurrent reader Stop upgrading the hold to `ForReader`.
+    SendLimitHeldQueueNow,
     CheckUpdateReadiness(crossbeam_channel::Sender<UpdateReadiness>),
     /// See [`super::protocol::Adapter::mode_wait`].
     ModeWait(crossbeam_channel::Sender<Option<String>>),
@@ -403,6 +407,10 @@ enum CommandRequest {
 struct IdleCloseRequest {
     generation: u64,
     mode: IdleClose,
+    /// True only when the caller is taking custody of a usage-limit-held queue
+    /// to carry onto a successor, so the actor clears `state.queued_messages`
+    /// while leaving `exited_recovery_queue` populated for handover.
+    carry_limit_queue: bool,
     reply: crossbeam_channel::Sender<Result<IdleCloseOutcome, Rejection>>,
     deadline: Instant,
     /// Serializes the caller's timeout with publication of the decision.
@@ -580,6 +588,8 @@ const COURIER_NOT_STEERABLE: &str = "The conversation's turn no longer takes a m
 /// it noted so gave it. [`Handle::already_taken`] says what.
 pub const ALREADY_TAKEN: &str = "The conversation already has part of this input";
 const COMPACT_UNSUPPORTED: &str = "This conversation does not support compaction";
+const LIMIT_HELD_QUEUE_GONE: &str =
+    "The conversation no longer has a usage-limit-held queue to send";
 const COMPACTION_PENDING: &str = "A compaction request is still waiting for the provider";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

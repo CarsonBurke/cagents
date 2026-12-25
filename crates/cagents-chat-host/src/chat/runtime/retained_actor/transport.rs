@@ -174,6 +174,7 @@ enum InputPayload {
     },
     IdleCompact,
     TrackedCompact(uuid::Uuid),
+    SendLimitHeldQueueNow,
     Command {
         run: Option<crate::model::RunId>,
         command: Command,
@@ -1630,6 +1631,18 @@ impl RemoteActor {
             .exited_queue_override
             .lock()
             .unwrap_or_else(|p| p.into_inner()) = Some(None);
+        if let Err(error) = final_snapshot::replace_recovery_queue(
+            &self.0.identity,
+            &self.0.proof,
+            &self.0.source,
+            None,
+        ) {
+            tracing::warn!(
+                %error,
+                session = %self.0.source.id,
+                "could not clear retired recovery queue receipt after taking carried queue"
+            );
+        }
         queue
     }
 
@@ -1638,7 +1651,19 @@ impl RemoteActor {
             .0
             .exited_queue_override
             .lock()
-            .unwrap_or_else(|p| p.into_inner()) = Some(Some(messages));
+            .unwrap_or_else(|p| p.into_inner()) = Some(Some(messages.clone()));
+        if let Err(error) = final_snapshot::replace_recovery_queue(
+            &self.0.identity,
+            &self.0.proof,
+            &self.0.source,
+            Some(&messages),
+        ) {
+            tracing::warn!(
+                %error,
+                session = %self.0.source.id,
+                "could not update retired recovery queue receipt after failed account move"
+            );
+        }
     }
 
     pub fn state(&self) -> Arc<Resident> {

@@ -641,6 +641,16 @@ impl Handle {
         }
     }
 
+    /// Dispatches [`Command::SendQueuedNow`] only if the actor still holds its
+    /// queue solely for a usage limit, failing with [`Rejection::Refused`] if a
+    /// concurrent reader Stop upgraded the hold before dispatch.
+    pub fn send_limit_held_queue_now(&self) -> Result<(), Rejection> {
+        match &self.0 {
+            Owner::Local(local) => local.send_limit_held_queue_now(),
+            Owner::Remote(remote) => remote.send_limit_held_queue_now(),
+        }
+    }
+
     /// At the actor, recheck the same idle admission used for courier prompts.
     pub fn try_idle_compact(&self) -> Result<super::IdleCompaction, Rejection> {
         self.submit_idle_compact(None)
@@ -732,6 +742,22 @@ impl Handle {
         match &self.0 {
             Owner::Local(local) => local.try_close_if_idle_for_resume(generation, detached),
             Owner::Remote(remote) => remote.try_close_if_idle_for_resume(generation, detached),
+        }
+    }
+    /// As [`Self::try_close_if_idle_for_resume`], signaling that the caller is
+    /// taking custody of any usage-limit-held queue to carry onto a successor.
+    pub fn try_close_if_idle_for_resume_carrying_limit_queue(
+        &self,
+        generation: u64,
+        detached: crate::daemon::owned_children::DetachedWork,
+    ) -> Result<IdleCloseOutcome, String> {
+        match &self.0 {
+            Owner::Local(local) => {
+                local.try_close_if_idle_for_resume_with(generation, detached, true)
+            }
+            Owner::Remote(remote) => {
+                remote.try_close_if_idle_for_resume_carrying_limit_queue(generation, detached)
+            }
         }
     }
     pub fn check_update_readiness(&self) -> Result<UpdateReadiness, String> {

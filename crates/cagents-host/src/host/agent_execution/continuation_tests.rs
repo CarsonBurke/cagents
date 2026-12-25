@@ -12981,3 +12981,76 @@ fn a_failed_account_move_keeps_the_limit_held_claude_queue_recoverable() {
     assert_eq!(archived_texts, ["P1", "P2"]);
     assert_eq!(chat.prompt_texts(), ["USAGE_LIMIT LIMIT_ONCE_RELEASED"]);
 }
+
+/// When the chat's own account resets while a Claude queue is held for a usage
+/// limit, the actor-guarded `send_limit_held_queue_now` runs [P1, P2] once
+/// each without sending `CONTINUE_PAST_LIMIT`.
+#[test]
+fn same_account_reset_sends_limit_held_queue_once() {
+    if isolated(
+        "host::agent_execution::continuation::tests::same_account_reset_sends_limit_held_queue_once",
+    )
+    .is_some()
+    {
+        return;
+    }
+    let chat = Limited::held("1", |accounts, root| {
+        std::fs::write(root.join("takes-steers"), "").unwrap();
+        accounts.keep(&accounts.other, UsageStatus::Limited, 1.0);
+    });
+    let (original, _) = chat.open_claude_limit_turn_with_queue(&["P1", "P2"]);
+    std::fs::write(chat.root.join("limit-release"), "").unwrap();
+    eventually(
+        "Account A hitting the usage limit with [P1, P2] held",
+        || ran_out(&original) && original.limit_held_queue(),
+    );
+    chat.settled();
+    assert!(chat.wait().is_some());
+    assert_eq!(chat.prompt_texts(), ["USAGE_LIMIT LIMIT_ONCE_RELEASED"]);
+
+    chat.account_is_back();
+    eventually(
+        "P1 and P2 running on Account A after reset and settling idle",
+        || chat.prompts().len() == 3 && original.takes_courier(),
+    );
+    for _ in 0..3 {
+        chat.scan();
+    }
+    assert_eq!(
+        chat.prompt_texts(),
+        ["USAGE_LIMIT LIMIT_ONCE_RELEASED", "P1", "P2"]
+    );
+    assert!(original.is_idle());
+    assert!(original.snapshot(None).unwrap().queued_messages.is_empty());
+    assert!(chat.wait().is_none());
+}
+
+/// The actor-side guard on `send_limit_held_queue_now` refuses if a reader
+/// Stop upgraded a usage-limit-held queue to `ForReader` before dispatch.
+#[test]
+fn send_limit_held_queue_now_refuses_after_idle_stop() {
+    if isolated(
+        "host::agent_execution::continuation::tests::send_limit_held_queue_now_refuses_after_idle_stop",
+    )
+    .is_some()
+    {
+        return;
+    }
+    let chat = Limited::held("0", |_, root| {
+        std::fs::write(root.join("takes-steers"), "").unwrap();
+    });
+    let (original, _) = chat.open_claude_limit_turn_with_queue(&["P1"]);
+    std::fs::write(chat.root.join("limit-release"), "").unwrap();
+    eventually("Account A hitting the usage limit with P1 held", || {
+        ran_out(&original) && original.limit_held_queue()
+    });
+    original.command(Command::Interrupt).unwrap();
+    eventually("Stop clearing limit_held_queue", || {
+        !original.limit_held_queue()
+    });
+    assert!(matches!(
+        original.send_limit_held_queue_now(),
+        Err(runtime::Rejection::Refused(_))
+    ));
+    assert_eq!(chat.prompt_texts(), ["USAGE_LIMIT LIMIT_ONCE_RELEASED"]);
+}

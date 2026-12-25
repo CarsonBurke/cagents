@@ -14669,6 +14669,7 @@ fn queue_idle_close(
         .send(CommandRequest::CloseIfIdle(IdleCloseRequest {
             generation: handle.snapshot(None).unwrap().generation,
             mode,
+            carry_limit_queue: false,
             reply,
             deadline,
             acknowledgement: Arc::new(Mutex::new(())),

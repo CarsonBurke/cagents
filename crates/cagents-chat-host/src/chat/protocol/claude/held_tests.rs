@@ -1828,8 +1828,7 @@ fn usage_limit_sets_for_usage_limit_outranked_by_stop_and_reports_limit_held_que
     assert!(!adapter.limit_held_queue());
 
     // In-flight steer held with ForUsageLimit keeps limit_held_queue() false
-    // while still on the wire, then true once cancelled into held; Stop
-    // upgrades Hold::ForUsageLimit to Hold::ForReader.
+    // while still on the wire, then true once cancelled into held.
     let mut adapter = working();
     let steer = queue(&mut adapter, "S1", PromptMode::Steer, true);
     adapter
@@ -1846,6 +1845,25 @@ fn usage_limit_sets_for_usage_limit_outranked_by_stop_and_reports_limit_held_que
     assert_eq!(adapter.held_state, BufferedState::ForUsageLimit);
     assert!(adapter.queued.is_empty());
     assert!(adapter.limit_held_queue());
+
+    // Reader Stop upgrades an in-flight steer's Hold::ForUsageLimit to
+    // Hold::ForReader so cancellation lands in ForReader (not ForUsageLimit).
+    let mut adapter = working();
+    let steer = queue(&mut adapter, "S2", PromptMode::Steer, true);
+    adapter
+        .receive(json!({
+            "type": "assistant",
+            "uuid": "limit-a1-stop",
+            "error": "rate_limit",
+            "message": {"id": "limit-a1-stop", "role": "assistant", "model": "<synthetic>", "content": [{"type": "text", "text": LIMIT}]}
+        }))
+        .unwrap();
+    assert_eq!(adapter.submissions[&steer].hold, Some(Hold::ForUsageLimit));
+    adapter.interrupt_by_reader().unwrap();
+    assert_eq!(adapter.submissions[&steer].hold, Some(Hold::ForReader));
+    lifecycle(&mut adapter, &steer, "cancelled");
+    assert_eq!(adapter.held_state, BufferedState::ForReader);
+    assert!(!adapter.limit_held_queue());
 
     // Native stop upgrades ForUsageLimit -> ForReader and clears limit_held_queue().
     let mut adapter = working();
@@ -1868,6 +1886,35 @@ fn usage_limit_sets_for_usage_limit_outranked_by_stop_and_reports_limit_held_que
         .unwrap();
     end_turn(&mut adapter);
     assert_eq!(adapter.held_state, BufferedState::ForReader);
+    assert!(!adapter.limit_held_queue());
+
+    // Idle expiry after native stop also upgrades ForUsageLimit -> ForReader.
+    let mut adapter = ready_idle();
+    send(&mut adapter, "Turn 1");
+    queue(&mut adapter, "P1", PromptMode::Queue, true);
+    adapter
+        .receive(json!({
+            "type": "assistant",
+            "uuid": "limit-a3",
+            "error": "rate_limit",
+            "message": {"id": "limit-a3", "role": "assistant", "model": "<synthetic>", "content": [{"type": "text", "text": LIMIT}]}
+        }))
+        .unwrap();
+    assert_eq!(adapter.held_state, BufferedState::ForUsageLimit);
+    assert!(adapter.limit_held_queue());
+    adapter
+        .receive(json!({
+            "type": "user",
+            "uuid": "native-stop-idle-expiry",
+            "message": {"role": "user", "content": "[Request interrupted by user]"},
+        }))
+        .unwrap();
+    adapter
+        .receive(json!({"type":"system","subtype":"session_state_changed","state":"idle"}))
+        .unwrap();
+    adapter.expire_idle_prompt().unwrap();
+    assert_eq!(adapter.held_state, BufferedState::ForReader);
+    assert!(adapter.capabilities().queue_holds);
     assert!(!adapter.limit_held_queue());
 
     // Non-slash prompt while idle releases ForUsageLimit (not ForSignIn).

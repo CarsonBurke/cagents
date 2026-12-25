@@ -1157,6 +1157,10 @@ impl LocalHandle {
         self.submit_actor_command(ActorCommand::IdleCompact(request))
     }
 
+    pub(crate) fn send_limit_held_queue_now(&self) -> Result<(), Rejection> {
+        self.submit_actor_command(ActorCommand::SendLimitHeldQueueNow)
+    }
+
     pub(crate) fn compaction_outcome(
         &self,
         request: uuid::Uuid,
@@ -1430,12 +1434,22 @@ impl LocalHandle {
         generation: u64,
         mode: IdleClose,
     ) -> Result<IdleCloseOutcome, String> {
+        self.claim_idle_close_with(generation, mode, false)
+    }
+
+    pub(super) fn claim_idle_close_with(
+        &self,
+        generation: u64,
+        mode: IdleClose,
+        carry_limit_queue: bool,
+    ) -> Result<IdleCloseOutcome, String> {
         let (reply, response) = crossbeam_channel::bounded(1);
         let acknowledgement = Arc::new(Mutex::new(()));
         let deadline = Instant::now() + OWNERSHIP_ACKNOWLEDGEMENT;
         self.enqueue_ownership_request(CommandRequest::CloseIfIdle(IdleCloseRequest {
             generation,
             mode,
+            carry_limit_queue,
             reply,
             deadline,
             acknowledgement: acknowledgement.clone(),
@@ -1462,7 +1476,16 @@ impl LocalHandle {
     /// owner. Busy refusals, permission requests and uncertain acknowledgement
     /// remain errors.
     pub(crate) fn try_close_if_idle(&self, generation: u64) -> Result<IdleCloseOutcome, String> {
-        let outcome = self.claim_idle_close(generation, IdleClose::Default)?;
+        self.try_close_if_idle_with(generation, false)
+    }
+
+    pub(crate) fn try_close_if_idle_with(
+        &self,
+        generation: u64,
+        carry_limit_queue: bool,
+    ) -> Result<IdleCloseOutcome, String> {
+        let outcome =
+            self.claim_idle_close_with(generation, IdleClose::Default, carry_limit_queue)?;
         if outcome == IdleCloseOutcome::Granted {
             self.close()?;
         }
@@ -1530,7 +1553,20 @@ impl LocalHandle {
         generation: u64,
         detached: DetachedWork,
     ) -> Result<IdleCloseOutcome, String> {
-        let outcome = self.claim_idle_close(generation, IdleClose::AccountSwitch(detached))?;
+        self.try_close_if_idle_for_resume_with(generation, detached, false)
+    }
+
+    pub(crate) fn try_close_if_idle_for_resume_with(
+        &self,
+        generation: u64,
+        detached: DetachedWork,
+        carry_limit_queue: bool,
+    ) -> Result<IdleCloseOutcome, String> {
+        let outcome = self.claim_idle_close_with(
+            generation,
+            IdleClose::AccountSwitch(detached),
+            carry_limit_queue,
+        )?;
         if outcome == IdleCloseOutcome::Granted {
             self.close()?;
         }

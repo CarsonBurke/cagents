@@ -1256,6 +1256,15 @@ impl Claude {
         if stopped {
             // Claude Code confirmed the Stop, or recorded it, and is at rest:
             // the turn ended as one whose result says it was stopped.
+            let held_before = self.holds_for_reader();
+            for submission in self.submissions.values_mut() {
+                if submission.hold.is_some() {
+                    submission.hold = Some(Hold::ForReader);
+                }
+            }
+            if !self.held.is_empty() {
+                self.held_state = BufferedState::ForReader;
+            }
             let carriers = std::mem::take(&mut self.turn_carriers);
             let stop = carriers.finish(format!("{id}:stopped"), Some(&id));
             self.settle_stopped_turn(native_stop, &stop, &mut step);
@@ -1267,6 +1276,7 @@ impl Claude {
                 chat::TURN_INTERRUPTED.into(),
                 &mut step,
             );
+            self.publish_hold_change(held_before, &mut step);
             return Some(step);
         }
         let turn_sign_in_failed = self.turn_sign_in_failed;

@@ -424,6 +424,43 @@ pub(super) fn read_exited_recovery_queue(
     ))
 }
 
+/// Replaces or clears the recovery queue recorded in an already-published
+/// final receipt on disk so retired-queue attestation matches the exact unsent
+/// messages after an account-limit move takes custody (or restores a remainder
+/// after a full or partial failure).
+pub(super) fn replace_recovery_queue(
+    identity: &ActorIdentity,
+    proof: &HostSessionProof,
+    source: &chat::Session,
+    messages: Option<&[chat::QueuedMessage]>,
+) -> Result<(), String> {
+    let record = &identity.record;
+    let final_receipt = path(record)?;
+    let _gate = storage::edit(&final_receipt)?;
+    let Some((file, receipt_path)) = storage::open(record)? else {
+        return Ok(());
+    };
+    let mut receipt = read_publication(file)?;
+    validate_publication(&receipt, identity, proof, source)?;
+    match messages {
+        Some(messages) if !messages.is_empty() => {
+            let digest = save_recovery_queue(record, messages)?;
+            receipt.queue_digest = Some(digest);
+            receipt.queue_confirmed = false;
+            receipt.snapshot.queued_messages.clear();
+        }
+        _ => {
+            receipt.queue_digest = None;
+            receipt.queue_confirmed = false;
+            receipt.snapshot.queued_messages.clear();
+            let _ = std::fs::remove_file(recovery_path(record)?);
+        }
+    }
+    let bytes = receipt.published()?;
+    storage::save(&receipt_path, &bytes)?;
+    Ok(())
+}
+
 pub(super) fn read(
     identity: &ActorIdentity,
     proof: &HostSessionProof,

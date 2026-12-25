@@ -237,25 +237,31 @@ impl MovingChat {
         source: &Session,
         generation: u64,
         history: crate::account::handoff::Staged,
+        carry_limit_queue: bool,
     ) -> Result<(), ProtocolError> {
         // The actor checks this generation after every previously admitted
         // command. A UI snapshot alone cannot prove a timed-out turn is idle.
         let detached = crate::host::agent_execution::detached_work_on_close(host, source.id);
         #[cfg(test)]
         reached(Reached::Closing);
-        match self
-            .original
-            .handle
-            .try_close_if_idle_for_resume(generation, detached)
-            .map_err(|failure| {
-                // A turn can begin by itself after the last look, such as
-                // when a background task ends.
-                if idle_close_left_open(&failure) {
-                    retryable_unavailable(failure).not_admitted()
-                } else {
-                    unavailable(failure)
-                }
-            })? {
+        let closed = if carry_limit_queue {
+            self.original
+                .handle
+                .try_close_if_idle_for_resume_carrying_limit_queue(generation, detached)
+        } else {
+            self.original
+                .handle
+                .try_close_if_idle_for_resume(generation, detached)
+        };
+        match closed.map_err(|failure| {
+            // A turn can begin by itself after the last look, such as
+            // when a background task ends.
+            if idle_close_left_open(&failure) {
+                retryable_unavailable(failure).not_admitted()
+            } else {
+                unavailable(failure)
+            }
+        })? {
             IdleCloseOutcome::Granted => {}
             // A mode the person chose can wait long for its moment, so they
             // hear what for rather than to look again.
@@ -617,7 +623,8 @@ pub(in crate::host) fn recover_account(
         host.exited_queue_archive()
             .mark_returned(moving.original.instance);
     }
-    if let Err(failure) = moving.close(host, &source, switch.generation, history) {
+    if let Err(failure) = moving.close(host, &source, switch.generation, history, carry_limit_queue)
+    {
         if carry_limit_queue {
             host.exited_queue_archive()
                 .forget_resident(moving.original.instance);

@@ -2571,8 +2571,22 @@ impl<'a> Attempt<'a> {
             self.wait.session = started.clone();
             self.wait.on = Some(choice.account.id());
             self.went_on(&choice.account, choice.left, choice.score);
+            // Save where the conversation moved before submitting the carried
+            // queue so the registry never stays pointing at the closed source.
+            let sent = match self.save_arrival() {
+                Ok(true) => self.send_carried_queue(&started, given, carried),
+                Ok(false) => {
+                    carried.restore_all(self.host);
+                    Ok((After::Over, false))
+                }
+                Err(error) => {
+                    tracing::warn!(%chat, successor = %started.id, %error, "cannot save where a limited conversation moved");
+                    carried.restore_all(self.host);
+                    Ok((After::Over, false))
+                }
+            };
             let mut why = None;
-            let (after, continued_queue) = match self.send_carried_queue(&started, given, carried) {
+            let (after, continued_queue) = match sent {
                 Ok(result) => {
                     tracing::info!(%chat, successor = %started.id, ?result, "a limited conversation carried its held queue onto another account");
                     result
@@ -2580,10 +2594,13 @@ impl<'a> Attempt<'a> {
                 Err(error) => {
                     tracing::warn!(%chat, successor = %started.id, %error, "a moved conversation could not send its carried queue");
                     why = Some(error);
+                    // Unsent prompts were already restored to the archive and
+                    // closed handle; settle without retrying CONTINUE_ON_ACCOUNT
+                    // ahead of them.
                     let after = if self.lacks_settings(&started, given) {
                         After::Stays
                     } else {
-                        self.failed()
+                        After::Over
                     };
                     (after, false)
                 }
@@ -3200,14 +3217,7 @@ impl<'a> Attempt<'a> {
             Ok(true) => {}
             Ok(false) => {
                 carried.restore_all(self.host);
-                return Ok((
-                    if self.ended() || self.wrote() {
-                        After::Over
-                    } else {
-                        After::Look
-                    },
-                    false,
-                ));
+                return Ok((After::Over, false));
             }
             Err(error) => {
                 carried.restore_all(self.host);
@@ -3239,16 +3249,24 @@ impl<'a> Attempt<'a> {
                     handle.try_command(command)
                 });
                 if let Err(error) = submitted {
-                    messages.push_front(message);
-                    carried.restore_remaining(self.host, messages.into());
-                    if sent_any {
+                    let unacknowledged = matches!(error, runtime::Rejection::Unacknowledged(_));
+                    if !unacknowledged {
+                        // Refused before effects were possible: keep this
+                        // prompt ahead of any later carried prompts.
+                        messages.push_front(message);
+                    }
+                    let remaining: Vec<_> = messages.into();
+                    if !remaining.is_empty() {
+                        carried.restore_remaining(self.host, remaining);
+                    }
+                    if sent_any || unacknowledged {
                         tracing::warn!(
                             chat = %self.chat,
                             successor = %started.id,
                             error = %String::from(error),
-                            "could not queue all carried prompts after the first started; remaining prompts kept recoverable"
+                            "carried prompt delivery was uncertain or stopped mid-queue; only unsubmitted prompts were kept recoverable"
                         );
-                        return Ok((After::Over, true));
+                        return Ok((After::Over, sent_any));
                     }
                     return Err(String::from(error));
                 }
@@ -3318,19 +3336,45 @@ impl<'a> Attempt<'a> {
                 if !self.is_current()? {
                     return Ok(After::Look);
                 }
-                self.mode_given(started, kept);
-                self.continuations.asked(self.wait.lineage, refused_before);
-                super::submit_work(Some(self.host), started.id, &handle, || {
-                    handle.try_command(Command::SendQueuedNow)
-                })
-                .map_err(String::from)?;
-                if self.ended() {
-                    unfinished::stopping(self.host, Some(started.id), &handle, || {
-                        handle.try_command(Command::Interrupt)
-                    })
-                    .map_err(String::from)?;
+                // A daemon that ends from here on doesn't know whether it was
+                // asked, and one that doesn't get here knows it was not.
+                self.wait.phase = WaitPhase::Asking;
+                let unsaid = self.wait.unsaid.take();
+                if !self.save()? {
+                    return Ok(After::Look);
                 }
-                return Ok(After::Over);
+                let sent = super::submit_work(Some(self.host), started.id, &handle, || {
+                    handle.send_limit_held_queue_now()
+                });
+                match sent {
+                    Ok(()) => {
+                        self.mode_given(started, kept);
+                        self.continuations.asked(self.wait.lineage, refused_before);
+                        if self.ended() {
+                            unfinished::stopping(self.host, Some(started.id), &handle, || {
+                                handle.try_command(Command::Interrupt)
+                            })
+                            .map_err(String::from)?;
+                        }
+                        return Ok(After::Asked);
+                    }
+                    Err(runtime::Rejection::Refused(_)) if !handle.limit_held_queue() => {
+                        self.wait.phase = WaitPhase::Waiting;
+                        self.wait.unsaid = unsaid;
+                        let _ = self.save()?;
+                        return Ok(After::Look);
+                    }
+                    other => {
+                        if let Some(after) = ask_outcome(started.id, other, || {
+                            self.wait.phase = WaitPhase::Waiting;
+                            self.wait.unsaid = unsaid;
+                            self.save().map(drop)
+                        })? {
+                            return Ok(after);
+                        }
+                        return Ok(After::Asked);
+                    }
+                }
             }
             if let Some(run) = self.wait.run {
                 if !self.is_current()? {

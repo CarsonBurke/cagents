@@ -1203,7 +1203,9 @@ impl Actor {
                 continue;
             }
             if match &command {
-                ActorCommand::CourierPrompt { .. } => self.adapter.compaction_pending(),
+                ActorCommand::CourierPrompt { .. } | ActorCommand::SendLimitHeldQueueNow => {
+                    self.adapter.compaction_pending()
+                }
                 ActorCommand::IdleCompact(_) => {
                     self.adapter.first_model_pending()
                         || self.adapter.compaction_admission_pending()
@@ -1503,6 +1505,18 @@ impl Actor {
                         continue;
                     }
                     (None, Command::Compact)
+                }
+                ActorCommand::SendLimitHeldQueueNow => {
+                    let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                    let accepts = accepts_prompt(&state)
+                        && !self.adapter.stop_unconfirmed()
+                        && self.adapter.limit_held_queue();
+                    drop(state);
+                    if !accepts {
+                        let _ = refuse(LIMIT_HELD_QUEUE_GONE.into());
+                        continue;
+                    }
+                    (None, Command::SendQueuedNow)
                 }
                 ActorCommand::UpdateSource(update) => {
                     let SourceUpdate {
@@ -2007,7 +2021,7 @@ impl Actor {
         if let Some(detached) = request.mode.detached_work() {
             self.detached_work.decide(detached);
         }
-        if matches!(request.mode, IdleClose::AccountSwitch(_)) && self.adapter.limit_held_queue() {
+        if request.carry_limit_queue && self.adapter.limit_held_queue() {
             self.carried_limit_queue = true;
         }
         if matches!(request.mode, IdleClose::AccountSwitch(_))
