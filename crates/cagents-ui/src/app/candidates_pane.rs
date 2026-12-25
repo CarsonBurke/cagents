@@ -260,7 +260,8 @@ impl Cagents {
         )
     }
 
-    /// Hands the view the Work board as it is now, while the pane shows it.
+    /// Hands the view the Work board as it is now, while the pane shows it or
+    /// a branch opened from it is still open.
     pub(super) fn show_candidates_board(&mut self) {
         let read = |runtime: &CardRuntime| match runtime {
             CardRuntime::PullRequests(pane) => {
@@ -271,7 +272,8 @@ impl Cagents {
         if !self.cards.values().any(read) {
             self.candidates_ui.done_reading();
         }
-        if self.candidates_enabled() && self.work_ui.shows_candidates() {
+        let shown = self.work_ui.shows_candidates() || self.open_branches().next().is_some();
+        if self.candidates_enabled() && shown {
             self.candidates_ui.show_board(self.work_ui.board());
         }
     }
@@ -433,6 +435,22 @@ impl Cagents {
                 && card.existence.is_open()
                 && self.workspace.visibility(card.id) == Some(VisibilityClass::Visible)
         })
+    }
+
+    /// The panes that show what a branch changes.
+    fn open_branches(&self) -> impl Iterator<Item = CardId> {
+        self.cards.iter().filter_map(|(card, runtime)| {
+            let CardRuntime::PullRequests(pane) = runtime else {
+                return None;
+            };
+            pane.branch.is_some().then_some(*card)
+        })
+    }
+
+    /// Whether what a branch changes is on screen.
+    pub(super) fn branch_on_screen(&self) -> bool {
+        self.open_branches()
+            .any(|card| self.workspace.visibility(card) == Some(VisibilityClass::Visible))
     }
 
     /// Reads the list or the open page again when the sooner falls due,
@@ -1880,12 +1898,21 @@ mod tests {
             drop(app.update_work_ui(crate::work_ui::Action::Watched(generation, watch)));
         };
         show(&mut app, 1, &item);
-        drop(app.open_candidate(card));
+        drop(app.open_candidate(card.clone()));
         let pane = app.pull_requests_card(Path::new("/repo")).unwrap();
         let visit = app.branch_page(pane).expect("its branch is shown").visit();
 
+        // The board keeps coming while the Work pane shows something else.
+        drop(app.update_work_ui(crate::work_ui::Action::Layout(
+            crate::work_ui::Layout::Worktrees,
+        )));
+        app.workspace.resize_viewport(2_400.0);
+        app.workspace.native_scroll(0.0, 2_400.0);
+        app.refresh_ui.focused = true;
+        assert!(app.work_board_watched());
         item.pull_request = Some(list::pull_request(7, "Keep the zoom"));
         show(&mut app, 2, &item);
+        assert!(app.candidates_ui.open_branch(&card).is_none(), "it has one");
         assert!(app.branch_page(pane).is_some());
         drop(app.update(Message::BranchPage(visit, PageAction::OpenPullRequest)));
         assert!(app.branch_page(pane).is_none());

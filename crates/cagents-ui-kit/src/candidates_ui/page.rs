@@ -879,7 +879,8 @@ impl Page {
             PageTab::Commits => {
                 self.commits.ready()?;
                 let read_ms = self.tips_retry.read_ms.max(self.commits_retry.read_ms);
-                let reading = self.tips_reading || self.commits_reading;
+                // The tips wait for a comparison still being read.
+                let reading = self.tips_reading || self.commits_reading || self.comparison_reading;
                 Some((self.tips_retry.stale()?, read_ms, reading))
             }
             PageTab::Files => {
