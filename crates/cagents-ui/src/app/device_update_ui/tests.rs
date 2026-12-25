@@ -252,6 +252,11 @@ fn a_usable_device_on_an_older_release_is_offered_its_update_once() {
         app.status.as_ref().unwrap().message,
         cancelled_there("build-host")
     );
+    // One that can't be read again may be over, so it is no longer shown.
+    read(&mut app, Some(Some(found(WaitingForIdle, true))));
+    assert_eq!(cancelling(&app), Some(false));
+    read(&mut app, None);
+    assert!(app.device_update_ui.under_way.is_none());
     // Once it installs, there is nothing to wait for.
     read(&mut app, Some(Some(found(Installing, true))));
     assert_eq!(cancelling(&app), None);

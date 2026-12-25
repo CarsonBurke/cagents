@@ -83,7 +83,8 @@ pub enum DeviceCommand {
         /// Give an update that was just handed over a moment to begin.
         #[arg(long, hide = true, requires = "cancel", conflicts_with = "job")]
         starting: bool,
-        /// Only report the update under way there.
+        /// Only report the update under way there, through the connection the
+        /// windows share.
         #[arg(long, hide = true, conflicts_with_all = ["yes", "interrupt", "wait_for_idle", "check", "cancel"])]
         under_way: bool,
         /// Start nothing: find out how the update under way there ends.

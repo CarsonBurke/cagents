@@ -392,8 +392,11 @@ have to stop ends it at once.
 
 A window that opens on a device running another version, or reaches it again,
 while an update waits there for its chats says so, whoever started it, with
-**Cancel update**. It looks again every 2 minutes. In a terminal, `cagents
-device update NAME --cancel` cancels it too. The device's own cagents does the
+**Cancel update**. It looks again every 2 minutes, only through the SSH
+connection the windows share, so looking never logs in. Where no shared
+connection is open, as when your SSH configuration sets its own multiplexing,
+nothing is shown. In a terminal, `cagents device update NAME --cancel` cancels
+it too. The device's own cagents does the
 cancelling, so it has to be recent enough: a Linux device is asked through the
 build this computer sent it, a Mac through the one it runs. Otherwise, cancel
 the update in cagents on the device.

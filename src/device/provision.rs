@@ -20,7 +20,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::{
-    DEFAULT_EXECUTABLE, Device, FIND_REMOTE_CLI, control_path, quote, remote_executable, ssh,
+    DEFAULT_EXECUTABLE, Device, FIND_REMOTE_CLI, control_path, joined_ssh, quote,
+    remote_executable, shared_ssh, ssh,
 };
 use crate::{
     control::{ControlClient, ControlError},
@@ -694,9 +695,18 @@ pub fn follow(
 }
 
 /// The update `device` is going through now, whoever started it. Like
-/// [`update`], it must be the selected device.
+/// [`update`], it must be the selected device. It asks only through the
+/// connection the windows share, and fails where none is open: a login for
+/// each look could want a security key touched every time.
 pub fn under_way(device: &Device) -> io::Result<Option<UnderWay>> {
-    let (session, cli) = asked(device)?;
+    let shared_ssh::Route::Join(master) = shared_ssh::joining(&device.host) else {
+        return Err(io::Error::other(format!(
+            "No open connection to {} to ask through.",
+            device.name
+        )));
+    };
+    let session = Session::joined(device, master.control);
+    let cli = following_cli(&session, device)?;
     let Reply { look, cancels } = session.ask(&cli)?;
     Ok(match look {
         Look::Updating(update) => Some(UnderWay { update, cancels }),
@@ -708,7 +718,8 @@ pub fn under_way(device: &Device) -> io::Result<Option<UnderWay>> {
 /// through, or only `job` when one is given. It does until it installs it.
 /// One that is `starting` may take a moment to show on the device's record.
 pub fn cancel(device: &Device, job: Option<&str>, starting: bool) -> io::Result<CancelledThere> {
-    let (session, cli) = asked(device)?;
+    let session = Session::open(device, Arc::default())?;
+    let cli = following_cli(&session, device)?;
     let started = Instant::now();
     loop {
         let cancelled = session.cancel_there(&cli, job)?;
@@ -722,18 +733,17 @@ pub fn cancel(device: &Device, job: Option<&str>, starting: bool) -> io::Result<
     }
 }
 
-/// A session with `device`, and the CLI there that knows its update.
-fn asked(device: &Device) -> io::Result<(Session, String)> {
+/// The CLI on `device` that knows its update.
+fn following_cli(session: &Session, device: &Device) -> io::Result<String> {
     let local = Local::current()?;
-    let session = Session::open(device, Arc::default())?;
-    let remote = Remote::probe(&session, device, &local.version)?;
+    let remote = Remote::probe(session, device, &local.version)?;
     let (cli, _) = followed(&local.version, &remote).ok_or_else(|| {
         io::Error::other(format!(
             "{} has no cagents that says how its update is going.",
             device.name
         ))
     })?;
-    Ok((session, cli))
+    Ok(cli)
 }
 
 /// The CLI on the device that can say how its update ended, and the version
@@ -1647,8 +1657,9 @@ const REMOVE_WITHIN: Duration = Duration::from_secs(15);
 struct Session {
     host: String,
     name: String,
-    /// Holds the control socket; removed once the master has exited.
-    _directory: tempfile::TempDir,
+    /// Holds the control socket; removed once the master has exited. A session
+    /// without one only rides a master the windows share, and never ends it.
+    directory: Option<tempfile::TempDir>,
     control: Option<String>,
     update: Arc<Control>,
     /// A script that stands in for `ssh`.
@@ -1689,12 +1700,25 @@ impl Session {
         Ok(Self {
             host: device.host.clone(),
             name: device.name.clone(),
-            _directory: directory,
+            directory: Some(directory),
             control,
             update,
             #[cfg(test)]
             fake_ssh: None,
         })
+    }
+
+    /// A session through the shared master that listens at `control`.
+    fn joined(device: &Device, control: String) -> Self {
+        Self {
+            host: device.host.clone(),
+            name: device.name.clone(),
+            directory: None,
+            control: Some(control),
+            update: Arc::default(),
+            #[cfg(test)]
+            fake_ssh: None,
+        }
     }
 
     fn ssh(&self) -> Command {
@@ -1704,7 +1728,10 @@ impl Session {
             command.arg(fake);
             return command;
         }
-        ssh(self.control.as_deref())
+        match &self.control {
+            Some(control) if self.directory.is_none() => joined_ssh(control),
+            control => ssh(control.as_deref()),
+        }
     }
 
     /// `remote`, a command line the device's login shell parses.
@@ -2337,7 +2364,8 @@ fn ended(
 
 impl Drop for Session {
     fn drop(&mut self) {
-        if let Some(control) = &self.control
+        if self.directory.is_some()
+            && let Some(control) = &self.control
             && Path::new(control).exists()
         {
             let _ = ssh(Some(control))

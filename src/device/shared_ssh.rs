@@ -164,7 +164,6 @@ impl Route {
 
 /// How a connection beside the window's sessions reaches `host`: through the
 /// shared master where one listens, or on its own. It never starts one.
-#[cfg(feature = "ui")]
 pub(super) fn joining(host: &str) -> Route {
     Destination::of(host)
         .and_then(|destination| destination.listening())

@@ -577,8 +577,7 @@ impl Cagents {
         };
         state.release.older = None;
         state.release.blocked = None;
-        // One that already runs this version waits for no update to it, which
-        // saves connecting to it once more.
+        // One that already runs this version waits for no update to it.
         let under_way = self.read_under_way(Duration::ZERO, asks == Question::Release);
         let release = cosmic::iced::Task::future(async move {
             match asks {
@@ -865,7 +864,6 @@ impl Cagents {
                 if read != state.reads {
                     return Task::none();
                 }
-                // One that couldn't be read is taken to go on.
                 if let Some(found) = found {
                     let cancelling = state
                         .under_way
@@ -876,6 +874,16 @@ impl Cagents {
                         cancelling: cancelling.as_deref() == Some(update.id.as_str()),
                         update,
                     });
+                } else if state
+                    .under_way
+                    .as_ref()
+                    .is_some_and(|waits| waits.cancelling)
+                {
+                    // The device's answer settles it, or has it read again.
+                    return Task::none();
+                } else {
+                    // It may have ended since, so nothing more is said of it.
+                    state.under_way = None;
                 }
                 if state.under_way.is_some() {
                     self.read_under_way(UNDER_WAY_EVERY, false)
@@ -1369,8 +1377,8 @@ async fn check_update() -> Option<Checked> {
     checked(&output)
 }
 
-/// How often an update that waits on this window's device is read again. Each
-/// read connects to it anew.
+/// How often an update that waits on this window's device is read again,
+/// through the connection the windows share.
 const UNDER_WAY_EVERY: Duration = Duration::from_secs(2 * 60);
 
 /// The update this window's device is going through, when that can be read.

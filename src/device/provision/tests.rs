@@ -1228,7 +1228,7 @@ fn session(root: &Path, answer: &str) -> Session {
     Session {
         host: "build-host".into(),
         name: "build-host".into(),
-        _directory: tempfile::tempdir_in(root).unwrap(),
+        directory: Some(tempfile::tempdir_in(root).unwrap()),
         control: None,
         update: Arc::default(),
         fake_ssh: Some(fake),
@@ -1378,6 +1378,26 @@ fn a_device_is_asked_through_its_own_cagents() {
             .look("/opt/cagents")
             .is_err()
     );
+}
+
+/// A look at an update must not log in, also where the shared master went
+/// just before it.
+#[test]
+fn a_joined_session_never_connects_by_itself() {
+    let session = Session::joined(&device("cagents"), "/run/shared-0".into());
+    let command = session.command("sh -s");
+    let arguments: Vec<_> = command
+        .get_args()
+        .map(|argument| argument.to_str().unwrap())
+        .collect();
+    for option in [
+        "ControlMaster=no",
+        "ControlPath=/run/shared-0",
+        "ProxyCommand=false",
+    ] {
+        assert!(arguments.contains(&option), "{arguments:?}");
+    }
+    assert!(!arguments.contains(&"ControlMaster=auto"), "{arguments:?}");
 }
 
 /// An update that waits on the device is cancelled by its own cagents, and

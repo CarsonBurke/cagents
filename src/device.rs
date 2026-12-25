@@ -1835,6 +1835,21 @@ fn plain_ssh() -> Command {
     ssh_options(&mut command);
     command
 }
+/// SSH through the shared master that listens at `control`, and never by a
+/// connection of its own: one that has gone meanwhile makes it fail.
+fn joined_ssh(control: &str) -> Command {
+    let mut command = plain_ssh();
+    command.args([
+        "-o",
+        "ControlMaster=no",
+        "-o",
+        &format!("ControlPath={control}"),
+        // Only a new connection would run it.
+        "-o",
+        "ProxyCommand=false",
+    ]);
+    command
+}
 /// How long [`run_cli`] waits for a device, connecting included.
 const CLI_TIMEOUT: Duration = Duration::from_secs(40);
 const CLI_OUTPUT_LIMIT: usize = 64 * 1024;
