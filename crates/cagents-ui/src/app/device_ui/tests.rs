@@ -911,8 +911,12 @@ fn a_switch_asks_about_lost_changes_before_it_connects() {
         app.device_ui.asked_switch.as_deref(),
         Some("fixture-device")
     );
+    let (heading, asked) = app.device_switch_said();
+    assert_eq!(heading.as_deref(), Some("Switch to fixture-device?"));
+    assert_eq!(asked, app.changes_lost_by_switch(), "it is said as shown");
     drop(app.update(Message::Device(Action::StayOnDevice)));
     assert!(app.device_ui.asked_switch.is_none());
+    assert_eq!(app.device_switch_said(), (None, None));
     drop(app.update(Message::Device(Action::SwitchAnyway)));
     assert!(!app.device_ui.busy());
     assert!(
@@ -7881,4 +7885,21 @@ fn a_device_name_that_cannot_be_used_is_said_once_typing_pauses() {
         ["Use up to 16 letters, digits, - or _."]
     );
     assert_eq!(typed("build", 100), nothing);
+}
+
+/// Staying on this device takes the question away with its buttons, and the
+/// keyboard goes back to the pane.
+#[test]
+fn staying_on_a_device_returns_the_keyboard_to_the_pane() {
+    use super::super::tests::Keyboard;
+    let mut app = super::super::tests::context_inspector_test_app(false);
+    drop(app.update(Message::AccountUi(account_ui::Action::OpenPane)));
+    drop(app.workspace.resize_viewport(1600.0));
+    let pane = app.workspace.focused().expect("the pane is open");
+    let pane = app.card_keyboard_focus(pane);
+    app.device_ui.asked_switch = Some("fixture-device".into());
+    let mut keyboard = Keyboard::new(&mut app);
+    // Its button goes with the banner, and leaves the keyboard nowhere.
+    keyboard.update(Message::Device(Action::StayOnDevice));
+    assert_eq!(keyboard.focused(), Some(pane));
 }

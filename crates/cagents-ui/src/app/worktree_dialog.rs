@@ -1104,7 +1104,8 @@ impl Cagents {
             .and_then(|error| error.existing.as_ref());
         let branch_note = field_error(WorktreeField::Branch)
             .map(|message| {
-                let note = error_note(message);
+                // The dialog's own region says it.
+                let note = error_text(message).into();
                 match existing {
                     Some(path) => existing_worktree_row(note, path, editable),
                     None => note,
@@ -1196,7 +1197,7 @@ impl Cagents {
                     &dialog.draft.base,
                     Message::WorktreeBaseChanged,
                 ),
-                field_error(WorktreeField::Base).map(error_note),
+                field_error(WorktreeField::Base).map(|message| error_text(message).into()),
             ));
             rows.extend(dialog.suggestions(WorktreeField::Base, editable));
             rows.push(field(
@@ -1222,7 +1223,7 @@ impl Cagents {
                         ))
                         .into()
                     },
-                    error_note,
+                    |message| error_text(message).into(),
                 )),
             ));
         }

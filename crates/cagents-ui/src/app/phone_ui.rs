@@ -3233,6 +3233,68 @@ mod tests {
         app
     }
 
+    /// Paired again, a phone may still be let in on a device: the answers say
+    /// where, and what unticking does there.
+    #[test]
+    fn both_answers_say_where_a_phone_paired_again_is_let_in() {
+        let home = tempfile::tempdir().unwrap();
+        let key = pairing::PublicKey::ed25519(&[1; 32]);
+        let status = let_in_on(&key, [introduced(&key), "asked".into()]);
+        let app = asked_to_pair(&key, home.path(), status);
+        for name in ["Allow", "Don't allow"] {
+            let described = descriptions(&app, name).concat();
+            let ticks = format!(
+                " Also let it reach: laptop, allowed now, ticked; home-server, may still be \
+                 allowed, ticked. {UNTICK}"
+            );
+            assert!(described.ends_with(&ticks), "{name}: {described}");
+        }
+    }
+
+    /// To stop asking a device about a phone that is allowed again asks
+    /// nothing: the phone gets no more there than it had. The keyboard is
+    /// left where a press changes no phone, as it is by Allow beside it.
+    #[test]
+    fn no_longer_asking_about_a_phone_allowed_again_needs_no_answer() {
+        use crate::app::tests::Keyboard;
+        use keyboard::key::Named;
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        app.settings.show_status_bar = true;
+        // Nothing is read of this computer, nor asked of a device.
+        app.phone_ui.probing = true;
+        app.phone_ui.withdrawing = true;
+        let left = Left {
+            what: Unsettled::AllowedAgain,
+            ..left_on_laptop()
+        };
+        let mut status = one_left(Some(network()));
+        status.devices.left = vec![left.clone()];
+        app.phone_ui.status = Some(status);
+        drop(app.update_phone(Action::Menu(true)));
+
+        let key = pairing::PublicKey::ed25519(&[1; 32]);
+        let (id, device) = two_devices(&key).devices.known.remove(0);
+        let offer = Offer {
+            id,
+            device,
+            token: None,
+        };
+        // Not run, which would reach for the device: it does that, and moves
+        // the keyboard.
+        let allowed = app.update_phone(Action::AllowThere(left.clone(), offer));
+        let allowed = allowed.units();
+        let reaching = app.phone_ui.reaching.remove(0);
+        assert_eq!(allowed, app.reach_devices(reaching).units() + 1);
+        app.phone_ui.reaching.clear();
+
+        let mut keyboard = Keyboard::new(&mut app);
+        keyboard.focus(&forget_id(&left));
+        let (messages, _) = keyboard.deliver(Named::Enter);
+        // Not run either, which would write to this computer's list.
+        let forgets = |message: &Message| matches!(message, Message::Phone(Action::Forget(forgotten)) if *forgotten == left);
+        assert!(messages.iter().any(forgets), "it stops asking at once");
+    }
+
     #[test]
     fn a_phone_paired_again_is_asked_about_on_every_device() {
         let home = tempfile::tempdir().unwrap();
