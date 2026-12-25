@@ -2611,6 +2611,37 @@ fn a_window_has_its_time_only_once_usage_is_back() {
     chat.assert_goes_on_where_it_is();
 }
 
+/// A window can send nothing without a network, so that takes none of the time
+/// it has.
+#[test]
+fn a_window_has_its_time_again_once_the_network_is_back() {
+    if isolated(
+        "host::agent_execution::continuation::tests::a_window_has_its_time_again_once_the_network_is_back",
+    )
+    .is_some()
+    {
+        return;
+    }
+    let chat = Limited::waiting_behind_a_follow_up();
+    let offline = |offline| network::OFFLINE.store(offline, std::sync::atomic::Ordering::Relaxed);
+    let its_time_passes = || {
+        chat.continuations()
+            .continuations()
+            .gave_way_for(FOLLOW_UP_FIRST);
+    };
+    chat.account_is_back();
+    chat.assert_rests();
+    offline(true);
+    its_time_passes();
+    chat.assert_rests();
+
+    offline(false);
+    chat.assert_rests();
+    its_time_passes();
+    chat.look_now();
+    chat.assert_goes_on_where_it_is();
+}
+
 /// Where no window comes back, the old turn is finished all the same.
 #[test]
 fn a_message_in_a_window_that_stays_closed_holds_the_old_task_back_only_so_long() {
