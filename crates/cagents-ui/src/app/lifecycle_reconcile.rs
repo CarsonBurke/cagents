@@ -205,7 +205,7 @@ impl Cagents {
         // pane. Also revoke ownership when the terminal runtime is replaced.
         self.reconcile_terminal_review_owner();
         self.reconcile_terminal_context();
-        self.cancel_stale_pr_creations();
+        self.cancel_stale_pr_checkouts();
         // Focus is the only part of the viewport the workspace keeps; the
         // camera and what it exposes belong to this run.
         let focus_changed = self.durable.focused != focused;
