@@ -93,6 +93,7 @@ pub enum Capability {
     AgentStandings,
     WatchFiles,
     SearchFiles,
+    SendOnce,
     ChatTaskStop,
 }
 
@@ -178,6 +179,7 @@ impl Capability {
         Self::AgentStandings,
         Self::WatchFiles,
         Self::SearchFiles,
+        Self::SendOnce,
         Self::ChatTaskStop,
     ];
 
@@ -265,6 +267,7 @@ impl Capability {
             Self::AgentStandings => "agent.standing.v1",
             Self::WatchFiles => "device.files.watch.v1",
             Self::SearchFiles => "device.files.search.v1",
+            Self::SendOnce => "agent.send_once.v1",
             Self::ChatTaskStop => "chat.stop_task.v1",
         }
     }

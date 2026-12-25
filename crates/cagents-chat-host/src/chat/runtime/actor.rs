@@ -1461,6 +1461,13 @@ impl Actor {
                 &command,
                 Command::Prompt { .. } | Command::RunScheduled { .. }
             ) && !self.state.lock().unwrap_or_else(|p| p.into_inner()).busy;
+            let queues = matches!(
+                &command,
+                Command::Prompt {
+                    mode: super::super::PromptMode::Queue,
+                    ..
+                }
+            );
             // A scheduled run the provider refuses waits for the next idle
             // moment; the conversation has nothing to show for it.
             let scheduled_run = matches!(&command, Command::RunScheduled { .. });
@@ -1543,6 +1550,14 @@ impl Actor {
             };
             match prepared {
                 Ok(step) => {
+                    // Until the provider answers, a message only given to its
+                    // queue has started nothing that would end again.
+                    let starts_turn = starts_turn
+                        && !(queues
+                            && matches!(
+                                step.prompt_acknowledgement,
+                                Some(PromptAcknowledgement::Pending(_))
+                            ));
                     let prompt_request = match &step.prompt_acknowledgement {
                         Some(PromptAcknowledgement::Pending(request)) if interactive_prompt => {
                             Some(request.clone())
@@ -2403,14 +2418,18 @@ impl Actor {
         if let Some(mut append) = step.history_append {
             let lookup = recognize_prompts(self.messages.as_deref(), append.items.iter_mut());
             self.receipt_retries.observe_lookup(lookup, Instant::now());
-            let result = self
-                .store
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .append_history(append);
+            let result = {
+                let store = self.store.clone();
+                let mut store = store.lock().unwrap_or_else(|p| p.into_inner());
+                let result = store.append_history(append);
+                if result.is_ok() {
+                    // As in `store_event`.
+                    self.touch();
+                }
+                result
+            };
             match result {
                 Ok(warnings) => {
-                    self.touch();
                     step.events
                         .extend(warnings.into_iter().map(|message| Event::Error {
                             message,
@@ -2569,12 +2588,7 @@ impl Actor {
                     let lookup = recognize_event(self.messages.as_deref(), &mut event);
                     self.receipt_retries.observe_lookup(lookup, Instant::now());
                 }
-                match self
-                    .store
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .apply(event)
-                {
+                match self.store_event(event, suppress_current_notification) {
                     Ok(events) => Some(events),
                     Err(error) => {
                         frame_error = Some(error);
@@ -2583,9 +2597,6 @@ impl Actor {
                 }
             };
             if let Some(events) = events {
-                if events.is_empty() || suppress_current_notification {
-                    self.touch();
-                }
                 for event in events {
                     // Preserve history and independently identified children
                     // and requests. Old parent-turn scalar metadata cannot
@@ -2745,15 +2756,26 @@ impl Actor {
     /// to the transcript: kept in the store, as the provider's items are, so
     /// it outlives the resident window.
     pub(super) fn record_note(&mut self, item: super::super::Item) -> Result<(), String> {
-        let events = self
-            .store
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .apply(Event::Item(item))?;
-        for event in events {
+        for event in self.store_event(Event::Item(item), false)? {
             self.apply_with_attention(event, None, true);
         }
+        // The provider may say nothing for a while that would publish it.
+        self.publish_activity();
         Ok(())
+    }
+    /// Has the store take `event`, and returns what is left of it for the
+    /// resident state. A change the store alone keeps, or any if `touch`,
+    /// raises the generation before the store can be read again: one reader
+    /// would otherwise take the change as part of the old generation, and
+    /// another already there would never be sent it.
+    fn store_event(&mut self, event: Event, touch: bool) -> Result<Vec<Event>, String> {
+        let store = self.store.clone();
+        let mut store = store.lock().unwrap_or_else(|p| p.into_inner());
+        let events = store.apply(event)?;
+        if touch || events.is_empty() {
+            self.touch();
+        }
+        Ok(events)
     }
     pub(super) fn apply_with_attention(
         &mut self,
