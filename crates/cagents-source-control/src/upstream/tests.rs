@@ -880,3 +880,36 @@ fn a_commit_with_very_many_files_can_be_looked_through() {
     let written = replaced_folders::put_back_by_abort(&service, work, kind, &cancel).unwrap();
     assert_eq!(written.len(), files);
 }
+
+/// The user can tell Git to leave out what a first commit has.
+#[test]
+fn the_files_of_a_first_commit_count_whatever_the_settings() {
+    let fixture = Fixture::new();
+    let work = &fixture.work;
+    let service = service();
+    let cancel = CancellationToken::new();
+    git(work, &["config", "log.showRoot", "false"]);
+    git(work, &["checkout", "--quiet", "--orphan", "other"]);
+    commit(work, "lib", "a file\n");
+    let has_lib = |files: &[Written]| {
+        files
+            .iter()
+            .any(|file| file.path.as_path() == Path::new("lib"))
+    };
+    let rebased =
+        written_by_joining(&service, work, "origin/main", PullHow::Rebase, &cancel).unwrap();
+    assert!(has_lib(&rebased));
+
+    let head = String::from_utf8(git_output(work, &["rev-parse", "HEAD"])).unwrap();
+    let head = head.trim();
+    let sequencer = work.join(".git/sequencer");
+    std::fs::create_dir(&sequencer).unwrap();
+    std::fs::write(
+        sequencer.join("todo"),
+        format!("pick {head} stopped\npick {head} later\n"),
+    )
+    .unwrap();
+    let kind = OperationKind::CherryPick;
+    let picked = replaced_folders::written_by_later_steps(&service, work, kind, &cancel).unwrap();
+    assert!(has_lib(&picked));
+}

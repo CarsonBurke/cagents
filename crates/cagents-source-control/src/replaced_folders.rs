@@ -272,7 +272,7 @@ pub(crate) fn written_by_later_steps<E: ProcessExecutor>(
         return Ok(Vec::new());
     }
     let state = StateFolders::locate(repository, worktree, cancellation)?;
-    let mut arguments = vec!["log", NO_SIGNATURES, "--format="];
+    let mut arguments = vec!["log", NO_SIGNATURES, "--root", "--format="];
     arguments.extend(RAW_WRITTEN);
     let revisions = if operation == OperationKind::Rebase && !state.rebase_merge.is_dir() {
         // This backend lists its steps as patches, so all of the branch's

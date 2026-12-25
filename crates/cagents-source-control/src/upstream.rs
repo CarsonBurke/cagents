@@ -317,6 +317,7 @@ fn written_by_joining<E: ProcessExecutor>(
         let mut arguments = vec![
             "log",
             cagents::repository::git_read::NO_SIGNATURES,
+            "--root",
             "--format=",
         ];
         arguments.extend(RAW_WRITTEN);
