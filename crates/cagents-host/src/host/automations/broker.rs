@@ -1413,11 +1413,13 @@ impl Handle {
         if let Err((error, problem)) =
             service::target_to_start(host, &automation.definition, &identity)
         {
+            // As in `launch`, one answering prompts tries again later.
+            let pause = (!automation.definition.when.answers_prompts()).then_some(problem);
             self.0
                 .registry
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
-                .fail_automation_start(firing.id, error, now, Some(problem))?;
+                .fail_automation_start(firing.id, error, now, pause)?;
             return Ok(None);
         }
         let mut accepted = unsent.accepted;

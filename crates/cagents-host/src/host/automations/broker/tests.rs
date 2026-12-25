@@ -1106,6 +1106,108 @@ fn an_automation_answering_prompts_stays_on_when_it_cannot_start() {
     }
 }
 
+/// As when it is first started, a folder problem met as a run is tried again
+/// pauses an automation, unless that answers prompts.
+#[test]
+fn a_retry_without_its_folder_pauses_only_an_automation_that_answers_no_prompts() {
+    use crate::{
+        agent_execution::Destination,
+        automations::{Definition, PromptScope, Schedule, SchedulePattern, When},
+        host::agent_execution::{
+            self,
+            tests::{fixture, isolated},
+        },
+    };
+    if isolated("host::automations::broker::tests::a_retry_without_its_folder_pauses_only_an_automation_that_answers_no_prompts").is_some() {
+        return;
+    }
+    let (host, request, path) = fixture();
+    let Destination::New(spec) = request.destination else {
+        unreachable!()
+    };
+    let registry = agent_execution::registry(&host).unwrap();
+    let handle = idle_handle(&host, &registry, &path);
+    let project = spec.target.directory.clone();
+    let away = project.with_extension("away");
+    for answers in [true, false] {
+        let automation = service::create(
+            &host,
+            Definition {
+                name: "Refused retry fixture".into(),
+                prompt: "Never sent".into(),
+                agent: spec.clone(),
+                when: When::Schedule(Schedule {
+                    pattern: SchedulePattern::Hourly { minute: 0 },
+                    timezone: "UTC".into(),
+                }),
+                builtin: None,
+                visibility: None,
+                session_mode: SessionMode::Reuse,
+                reuse_minutes: None,
+                account_chosen: false,
+                precheck: None,
+            },
+        )
+        .unwrap();
+        let (firing, unsent) = {
+            let mut registry = registry.lock().unwrap();
+            let next = Some(crate::automations::Occurrence {
+                due_ms: 300,
+                local: "fixture".into(),
+            });
+            let enabled = registry
+                .set_automation_enabled(automation.id, automation.revision, next, true, 100)
+                .unwrap();
+            let claim = registry
+                .claim_automation(
+                    enabled.id,
+                    enabled.execution_revision,
+                    None,
+                    Trigger::Manual {
+                        request: Uuid::new_v4(),
+                    },
+                    None,
+                    true,
+                    None,
+                    200,
+                )
+                .unwrap();
+            if answers {
+                // The fixture's provider isn't one that may answer prompts, so
+                // the saved definition is made one that does.
+                let mut saved = registry.automation(automation.id).unwrap();
+                saved.definition.when = When::PermissionPrompt {
+                    scope: PromptScope::Everywhere,
+                };
+                registry
+                    .fixture_connection()
+                    .execute(
+                        "UPDATE automations SET record=?2 WHERE id=?1",
+                        [saved.id.to_string(), serde_json::to_string(&saved).unwrap()],
+                    )
+                    .unwrap();
+            }
+            let unsent = registry.unsent_automation_run(&claim.firing).unwrap();
+            (claim.firing, unsent.expect("the run is yet to be sent"))
+        };
+        let due = Unsent {
+            failures: 1,
+            retry: Instant::now(),
+            starting: false,
+        };
+        std::fs::rename(&project, &away).unwrap();
+        let retried = handle.retry_run(&host, &firing, unsent, Some(due), 300);
+        std::fs::rename(&away, &project).unwrap();
+        assert!(retried.unwrap().is_none());
+        let registry = registry.lock().unwrap();
+        let firing = registry.automation_firing(firing.id).unwrap();
+        assert_eq!(firing.state, FiringState::Failed, "{firing:?}");
+        let automation = registry.automation(automation.id).unwrap();
+        assert_eq!(automation.enabled, answers, "{automation:?}");
+        assert_eq!(automation.active_firing, None);
+    }
+}
+
 /// A provider that dies under a run pauses an automation until a person has
 /// looked, but one answering prompts only reads, and pausing it would leave
 /// every later prompt waiting. Its agent is closed and it stays on.
