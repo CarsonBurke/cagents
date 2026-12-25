@@ -127,6 +127,8 @@ pub struct UpdateFace {
     pub stands: String,
     /// The version to go on to.
     pub offer: Option<String>,
+    /// The label of the button that looks for one, where nothing else does.
+    pub check: Option<&'static str>,
     /// The version to go back to.
     pub back: Option<String>,
     /// The address of its release notes.
@@ -1001,6 +1003,12 @@ fn settings_category_controls<'a>(
                     .width(Length::Fill)
                     .into(),
             ];
+            let check_button = |label: &'static str| -> Element<'a, Action> {
+                ui_controls::button::secondary(label)
+                    .id(widget::Id::new("settings.updates.check"))
+                    .on_press_maybe(updates.can_check.then_some(Action::CheckForUpdates))
+                    .into()
+            };
             let installer = updates
                 .installer
                 .as_ref()
@@ -1015,6 +1023,7 @@ fn settings_category_controls<'a>(
                             .into(),
                     );
                 }
+                update_row.extend(face.check.map(check_button));
             } else if let Some((url, _)) = installer {
                 update_row.push(release_notes_button(url));
                 update_row.push(
@@ -1046,16 +1055,7 @@ fn settings_category_controls<'a>(
                             .into(),
                     );
                 }
-                if let Some(label) = updates.check_label {
-                    update_row.push(
-                        ui_controls::button::secondary(label)
-                            .id(widget::Id::new("settings.updates.check"))
-                            .on_press_maybe(
-                                updates.can_check.then_some(Action::CheckForUpdates),
-                            )
-                            .into(),
-                    );
-                }
+                update_row.extend(updates.check_label.map(check_button));
             }
             let version = design::body(version);
             let version: Element<'a, Action> = match updates.face.as_ref().and_then(|face| face.back.as_ref()) {
