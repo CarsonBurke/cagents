@@ -53,8 +53,9 @@ pub(super) enum Basis<'a> {
     Explicit(&'a Origin),
     /// An agent's next prompt. Without an explicit request it reopens in place
     /// when this daemon observed its provider exit, an earlier boot ran it, a
-    /// standalone agent without a pane has an exact recorded stop, or the
-    /// provider an earlier daemon ran itself is [gone](earlier_provider_ended).
+    /// standalone agent without a pane has an exact recorded stop, nothing is
+    /// left of the Codex server an earlier daemon had, or the provider that
+    /// one ran itself is [gone](earlier_provider_ended).
     Prompt,
     /// The daemon's own resume when this computer starts, which the person
     /// opted into. It reopens only what an earlier boot ran, whose processes
@@ -1419,7 +1420,14 @@ fn reopen_at(
         && bound
             .as_ref()
             .is_some_and(|agent| !agent.closed && agent.console.is_none());
-    if (stopped_without_pane || ended_with_boot)
+    // Nor did a daemon that was killed. A pane opens its chat again once
+    // nothing is left that could write it, and so does a prompt.
+    let ended_with_daemon = unhosted
+        && !earlier_boot
+        && original.is_none()
+        && pane_origin.is_none()
+        && super::super::chat::codex_reconnect::can_reopen_saved_chat(host, saved);
+    if (stopped_without_pane || ended_with_boot || ended_with_daemon)
         && saved.owns_codex_listener()
         && !saved.native_continuity.retains_provider()
         && saved.proof.as_ref() != Some(&proof)

@@ -1748,6 +1748,15 @@ fn resume(
     Ok(session)
 }
 
+/// What [`resume`] does for an agent's next prompt.
+#[cfg(test)]
+pub(in crate::host) fn reopen_for_prompt(
+    host: &SharedHost,
+    source: &chat::Session,
+) -> Result<chat::Session, String> {
+    resume::reopen(host, source, resume::Basis::Prompt).map(|reopened| reopened.session)
+}
+
 /// Restarts a parked provider for work addressed to its conversation, without
 /// submitting a managed run. The caller can retry when the exact attachment
 /// or the agent's start gate is already changing hands.
@@ -4586,8 +4595,9 @@ fn adopt_successor(
 /// provider work, and recording the stop revokes any authority issued to it.
 /// The process itself is not proven to have exited, as an earlier boot would
 /// prove: it may still finish a step it had begun. The restart that runs
-/// `successor` beside it already accepted that, which is why a prompt alone
-/// never reopens such a conversation (`resume::Basis::Prompt`).
+/// `successor` beside it already accepted that. A prompt alone doesn't, so it
+/// reopens such a conversation only where the start itself proves the exit
+/// (`resume::Basis::Prompt`).
 /// That holds only for a provider nothing else kept: a live native holder, a
 /// retained provider, or a paired terminal or console may outlive the daemon,
 /// and those keep their own recovery. A pending launch or a closed agent is
