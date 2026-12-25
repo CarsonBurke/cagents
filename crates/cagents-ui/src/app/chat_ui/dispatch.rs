@@ -283,6 +283,8 @@ impl Cagents {
             && runtime.model_picker.is_none()
         {
             runtime.picker_keyboard = false;
+            // The key that chose, pressed twice, sends no draft.
+            runtime.rest_composer_keys();
             return Task::batch([
                 task,
                 iced::widget::operation::focus(card_control_id(target.card, "chat-composer"))
@@ -3796,6 +3798,7 @@ impl Cagents {
             Action::OpenChangedFile(target, path) => {
                 return self.chat_open_changed_file(target, path);
             }
+            Action::OpenHeldEdit => return self.open_held_edit(),
             Action::ChangedFileResolved(target, id, reported, result) => {
                 return self.chat_changed_file_resolved(target, id, reported, result);
             }

@@ -41,6 +41,9 @@ pub(super) struct State {
     /// The pane whose commit box takes the keyboard once its changes are
     /// read, and since when; see [`Cagents::commit_box_due`].
     pub(super) commit_box: Option<(CardId, Instant)>,
+    /// The edited file opened once its worktree's changes are read; see
+    /// [`Cagents::held_edit_due`].
+    pub(super) held_edit: Option<chat_ui::HeldEdit>,
     /// The pane in front when the palette or a rename opened over the window;
     /// see [`Cagents::leave_window_overlay`].
     overlay_pane: Option<CardId>,

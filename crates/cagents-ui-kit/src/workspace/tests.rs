@@ -1381,8 +1381,10 @@ fn a_pane_the_camera_only_passes_is_told_apart_from_its_destination() {
     // The pane being left is still on screen without being where the
     // camera is going. One in between is not on screen yet.
     assert!(workspace.is_passing(ids[0]));
+    assert!(!workspace.stays_visible(ids[0]));
     assert!(!workspace.is_passing(ids[4]));
     assert!(!workspace.is_passing(ids[7]));
+    assert!(workspace.stays_visible(ids[7]));
     let mut crossed = false;
     for _ in 0..240 {
         workspace.tick(Duration::from_millis(16));

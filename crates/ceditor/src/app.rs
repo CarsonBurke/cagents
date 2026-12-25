@@ -326,12 +326,42 @@ impl<E: ProcessExecutor> OpenBatch<E> {
     }
 }
 
-/// Adds a line to the window's notices, keeping the ones not yet read.
+/// Adds a line to the window's notices, keeping the ones not yet read. One
+/// already waiting to be read isn't repeated.
 fn add_notice(notices: &mut Option<String>, added: String) {
     *notices = Some(match notices.take() {
+        Some(previous) if format!("\n{previous}\n").contains(&format!("\n{added}\n")) => previous,
         Some(previous) => format!("{previous}\n{added}"),
         None => added,
     });
+}
+
+/// What can say that its own notice no longer holds. Each has one notice at a
+/// time, which only it replaces or takes back.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum NoticeSource {
+    /// Reading the repository at this worktree.
+    Repository(PathBuf),
+    /// Git actions in this worktree.
+    Git(PathBuf),
+    /// The review alert being opened.
+    RequestedReview,
+    /// The connection review alerts arrive over.
+    ReviewWatch,
+    /// Passing on the review requests this window found.
+    ReviewReport,
+    /// The shortcut being typed in Settings.
+    Shortcut,
+    /// Copying an image: that it worked, or why not.
+    ImageCopy,
+    /// Showing a file in the file manager: that it worked, or why not.
+    FileReveal,
+}
+
+struct SourcedNotice {
+    text: String,
+    /// Kept once dismissed, so a condition that lasts isn't told again.
+    dismissed: bool,
 }
 
 /// A saved tab, reopened at startup.
@@ -1178,6 +1208,7 @@ pub struct Editor {
     /// Tells a palette's folder walk from an earlier palette's.
     quick_open_generation: u64,
     notice: Option<String>,
+    sourced_notices: BTreeMap<NoticeSource, SourcedNotice>,
     clipboard_read_failed: bool,
     /// The newest copy to the clipboard, so an image still being encoded
     /// doesn't replace what was copied after it.

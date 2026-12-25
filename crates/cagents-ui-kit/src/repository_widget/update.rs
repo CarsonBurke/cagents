@@ -243,7 +243,7 @@ impl RepositoryRuntime {
                 // A comparison that could not be named again last time, for
                 // a save or a choice in progress, gets another chance.
                 let rebase = self.refresh_head_basis(identity.card);
-                if self.search_failed() {
+                if self.search_due() {
                     return Task::batch([rebase, self.refresh_selected_status(identity.card)]);
                 }
                 rebase
@@ -301,7 +301,7 @@ impl RepositoryRuntime {
                     self.drop_mutable_diffs();
                 }
                 let refresh_selected =
-                    (self.mutation_refresh_pending || background_changed || self.search_failed())
+                    (self.mutation_refresh_pending || background_changed || self.search_due())
                         && result.is_ok();
                 self.files = result.map_or_else(FileListState::Failed, FileListState::Ready);
                 let rebase = self.refresh_head_basis(identity.card);
@@ -1229,7 +1229,15 @@ impl RepositoryRuntime {
                         // its buffer and scroll stay where the reader has them.
                         if self.source_surface == SourceSurface::Diff {
                             self.restore_native_viewport();
-                            return self.restore_visible_scroll();
+                            let scroll = self.restore_visible_scroll();
+                            if self.followed().is_some() {
+                                // Gone back to, a commit may have been
+                                // rewritten since. Its rows tell what to look
+                                // for.
+                                let recheck = self.refresh_head_basis(identity.card);
+                                return Task::batch([scroll, recheck]);
+                            }
+                            return scroll;
                         }
                     }
                 }
@@ -2087,15 +2095,7 @@ impl RepositoryRuntime {
                 {
                     return Task::none();
                 }
-                let task = self.open_file_entry(card, file);
-                self.set_source_surface(SourceSurface::Diff);
-                self.diff_basis = basis;
-                self.start_opened_comparison();
-                Task::batch([
-                    task,
-                    self.ensure_current_diff(card),
-                    self.trigger_diff_surface_working_diff(card),
-                ])
+                self.open_comparison(card, file, basis, None)
             }
             RepositoryAction::OpenCommittedFile {
                 card,
@@ -2185,7 +2185,9 @@ impl RepositoryRuntime {
                 previous,
                 result,
             } => {
-                if !previous.is_immutable() {
+                if !previous.is_immutable()
+                    || (self.departed.as_ref()).is_some_and(|departed| departed.basis == previous)
+                {
                     return self.settle_departed_change(&identity, &previous, result);
                 }
                 // A comparison that cannot be named for this `HEAD` is

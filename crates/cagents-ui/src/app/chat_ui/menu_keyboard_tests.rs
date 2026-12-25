@@ -181,6 +181,60 @@ fn searching_again_leaves_the_keyboard_in_the_find_field() {
     }
 }
 
+/// A choice in a footer picker gives the keyboard to the message, where the
+/// key that made it, pressed twice, sends nothing. A click makes the next key
+/// one of its own.
+#[test]
+fn a_key_that_chooses_in_a_footer_picker_twice_sends_no_draft() {
+    for clicked in [false, true] {
+        for picker in [
+            Action::AccountPicker as fn(Target, bool) -> Action,
+            Action::PermissionPicker,
+            Action::ModelPicker,
+        ] {
+            let (mut app, card) = draft(Provider::Codex);
+            let runtime = super::tests::chat_runtime_mut(&mut app, card);
+            runtime.replace_draft(text_editor::Content::with_text("Half a message"));
+            let target = runtime.target;
+            let composer = card_control_id(card, "chat-composer");
+            let mut window = Keyboard::new(&mut app);
+            if clicked {
+                window.click(&composer);
+            } else {
+                window.press(Named::Shift);
+            }
+            window.update(Message::ChatUi(picker(target, true)));
+            let runtime = chat_runtime(window.app, card);
+            let modes = &runtime.snapshot.capabilities.permission_modes;
+            let choice = if runtime.account_picker {
+                let account = crate::account::Account::system(Provider::Codex).id();
+                Action::ChooseAccount(target, account)
+            } else if runtime.permission_picker {
+                Action::PermissionMode(target, modes[0].clone())
+            } else {
+                assert!(runtime.model_picker.is_some());
+                Action::DraftModel(target, Provider::Codex, None)
+            };
+            // A picker the pointer opened gives back a keyboard it was given.
+            super::tests::chat_runtime_mut(window.app, card).picker_keyboard = true;
+            window.update(Message::ChatUi(choice));
+            assert_eq!(window.focused(), Some(composer));
+            assert_eq!(
+                chat_runtime(window.app, card).composer_keys_rest(),
+                !clicked
+            );
+            if clicked {
+                continue;
+            }
+
+            window.press(Named::Enter);
+            let runtime = chat_runtime(window.app, card);
+            assert_eq!(runtime.composer.text().trim_end(), "Half a message");
+            assert!(runtime.queued.is_none() && !window.app.chat_start_pending(card));
+        }
+    }
+}
+
 /// The list of projects takes the keyboard only from someone on it.
 #[test]
 fn a_project_list_opened_with_a_click_rings_no_choice() {

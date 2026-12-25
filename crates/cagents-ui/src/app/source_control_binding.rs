@@ -44,47 +44,46 @@ impl Cagents {
             let secondary = self.sync_inspector_sources();
             return Task::batch([history, self.load_deferred_files(), secondary]);
         }
+        // What the worktree left behind is still owed, if it stays on screen.
+        let owed = self.refresh_ui.source_cancel.is_some()
+            || self.refresh_ui.source_missed
+            || self.refresh_ui.source_reload.owes_bound();
         self.cancel_source_read();
         self.reset_device_source_poll();
         self.cancel_branch_changes();
         self.history_ui.cancel();
         self.history_ui.next_page_request();
-        let previous_primary = self.sidebar_model.source_control.take();
-        let Some(key) = self.sidebar_state.active_worktree().cloned() else {
-            if let Some(previous) = previous_primary {
-                self.inspector_sources
-                    .store_demoted(previous.key.clone(), previous);
+        let key = self.sidebar_state.active_worktree().cloned();
+        if let Some(previous) = self.sidebar_model.source_control.take()
+            && key.as_ref() != Some(&previous.key)
+        {
+            let left = previous.key.clone();
+            self.inspector_sources.store_demoted(left.clone(), previous);
+            if let Some(entry) = self.inspector_sources.entries.get_mut(&left) {
+                entry.dirty |= owed;
             }
+        }
+        let Some(key) = key else {
             return self.sync_inspector_sources();
         };
-        if let Some(previous) = previous_primary
-            && previous.key != key
-        {
-            self.inspector_sources
-                .store_demoted(previous.key.clone(), previous);
-        }
         let primary_task =
             if let Some((mut promoted, needs_reload)) = self.inspector_sources.take_model(&key) {
                 show_mutation_in(
                     self.source_control_mutations.get(&key.canonical_path),
                     &mut promoted,
                 );
+                let snapshot = promoted.source_snapshot().cloned();
                 self.sidebar_model.source_control = Some(promoted);
-                if needs_reload {
-                    self.source_control_snapshot_task(key)
-                } else {
-                    Task::batch([self.load_pending_history(), self.load_deferred_files()])
+                match snapshot {
+                    _ if needs_reload => self.source_control_snapshot_task(key),
+                    Some(snapshot) => {
+                        let settled = self.settle_bound_source(&key, &snapshot);
+                        Task::batch([settled, self.load_pending_history()])
+                    }
+                    None => Task::batch([self.load_pending_history(), self.load_deferred_files()]),
                 }
             } else {
-                let mut source = if self.folder_scope(&key) {
-                    SourceControlModel::loading_folder(key.clone())
-                } else {
-                    SourceControlModel::loading(key.clone())
-                };
-                show_mutation_in(
-                    self.source_control_mutations.get(&key.canonical_path),
-                    &mut source,
-                );
+                let source = self.unread_source(&key);
                 self.sidebar_model.source_control = Some(source);
                 self.source_control_snapshot_task(key)
             };
@@ -451,6 +450,7 @@ impl Cagents {
         self.cancel_source_read();
         // This read begins after every change the watcher has reported.
         self.refresh_ui.source_reload.read_started();
+        self.refresh_ui.source_missed = false;
         self.refresh_ui.device_source_watch.read_started();
         let request = self.refresh_ui.source_generation;
         let cancellation = CancellationToken::default();

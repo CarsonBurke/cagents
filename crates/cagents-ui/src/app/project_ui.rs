@@ -2251,7 +2251,7 @@ impl Cagents {
                             let closed = self.lsp_ui.manager.remove_captured_worktree(capture.lsp);
                             self.clear_removed_lsp_documents(&closed);
                             // What it was to commit went with it.
-                            self.sidebar_state.forget_unsent_commit(&target.path);
+                            self.sidebar_state.forget_worktree(&target.path);
                             self.device_ui.forget_saved_commits(&target.path);
                         }
                         if let Some(id) = target.worktree {
@@ -2306,6 +2306,7 @@ impl Cagents {
                         // tombstone is the catalog's last word on it.
                         if let Some(id) = target.worktree {
                             self.refresh_ui.git.forget_worktree(target.project, id);
+                            self.branch_ui.forget_worktree(id);
                         }
                         if let (Some(id), Some(session)) = (target.worktree, &self.session) {
                             session.save_worktrees([WorktreeState {
@@ -3683,9 +3684,12 @@ pub(super) fn runs_in_device_window(action: &Action) -> bool {
         | Action::DeleteBranchToo(..)
         | Action::Dismiss
         | Action::EditorsLoaded(_)
+        // An owner's picture is public, and comes from GitHub to this
+        // computer whichever computer the project is on.
+        | Action::AvatarLoaded { .. }
         | Action::Finished(_) => true,
         // Commands arrive through the sidebar.
-        Action::Command { .. } | Action::AvatarLoaded { .. } => false,
+        Action::Command { .. } => false,
     }
 }
 

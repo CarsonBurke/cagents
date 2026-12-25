@@ -131,6 +131,19 @@ struct DraftSave {
     text: Option<String>,
     /// How many comments had been cancelled by then.
     cancels: u64,
+    /// The version of the saved drafts that what it holds comes from.
+    basis: Option<String>,
+    /// What became of it, while one made before it has no answer yet.
+    answer: Option<DraftSaved>,
+}
+
+/// What became of a save of the drafts.
+#[derive(Clone, Copy)]
+pub(super) enum DraftSaved {
+    Kept,
+    /// It cleared them, but another window had saved over them, whose stay.
+    Overtaken,
+    Failed,
 }
 
 impl Cancelled {
@@ -260,6 +273,10 @@ fn moved_draft(destination: &Destination) -> (&'static str, &'static str) {
     }
 }
 
+/// How a refused submission starts while a rate limit keeps the pending
+/// comments from being read again.
+const UNREAD: &str =
+    "Nothing was submitted, because your pending comments can’t be read again yet.";
 /// Waits for a draft that couldn't be saved. Trying again doesn't always
 /// help, and the reason, which is beside the button, says what does.
 const UNSAVED: &str = "Your review draft couldn't be saved. The reason and Retry saving draft are at the top of the pull request's page.";
@@ -313,7 +330,7 @@ pub(super) struct DiscussionState {
     /// The write in flight, or the last one.
     write: Write,
     unknown: Option<String>,
-    loading: bool,
+    pub(super) loading: bool,
     /// A write may have changed the pending comments since they were read.
     rewritten: bool,
     drafts_saved: bool,
@@ -425,6 +442,63 @@ impl DiscussionState {
         (self.composer.as_ref()).map(|composer| composer.content.text())
     }
 
+    /// Settles the oldest save of the drafts not settled yet.
+    fn settle_save(&mut self, save: DraftSave, answer: DraftSaved) {
+        match answer {
+            // Nobody else has what never reached the disk. What is written
+            // here still comes from what it came from before.
+            DraftSaved::Failed => {
+                for later in &mut self.saving {
+                    if later.basis.as_ref() == Some(&save.version) {
+                        later.basis = save.basis.clone();
+                    }
+                }
+                for cancelled in &mut self.cancelled {
+                    if cancelled.basis.as_ref() == Some(&save.version) {
+                        cancelled.basis = None;
+                    }
+                }
+                if self.cache_version.as_ref() == Some(&save.version) {
+                    self.cache_version = save.basis;
+                }
+            }
+            // What was cancelled before then is in no saved draft from here
+            // any more, and is only here.
+            DraftSaved::Kept => {
+                for cancelled in &mut self.cancelled {
+                    if cancelled.number <= save.cancels {
+                        cancelled.basis = None;
+                    }
+                }
+                if save.drafted {
+                    self.cache_version = Some(save.version);
+                } else {
+                    for later in &mut self.saving {
+                        if later.basis == save.basis {
+                            later.basis = None;
+                        }
+                    }
+                    self.cache_version = None;
+                }
+                self.cache_text = save.text;
+            }
+            // Another window had saved over the drafts this cleared, and may
+            // have sent them. What was cancelled of them isn't offered back,
+            // and what was taken up again since can't be sent from here too.
+            DraftSaved::Overtaken => {
+                self.cancelled.retain(|cancelled| {
+                    cancelled.basis.is_none() || cancelled.number > save.cancels
+                });
+                let taken_up =
+                    (self.saving.iter()).any(|later| later.drafted && later.basis.is_some());
+                if !taken_up {
+                    self.cache_version = None;
+                    self.cache_text = None;
+                }
+            }
+        }
+    }
+
     /// The version of the saved drafts that holds `text`, which another
     /// window may have taken it from.
     fn saved_as(&self, text: &str) -> Option<String> {
@@ -458,53 +532,31 @@ impl State {
         })
     }
 
-    pub(super) fn drafts_saving(&mut self, version: String) {
+    /// Notes that the drafts are being saved at `version`, coming from `basis`.
+    pub(super) fn drafts_saving(&mut self, version: String, basis: Option<String>) {
         let discussion = &mut self.discussion;
         let save = DraftSave {
             version,
             drafted: discussion.has_draft(),
             text: discussion.composer_text(),
             cancels: discussion.cancels,
+            basis,
+            answer: None,
         };
         discussion.saving.push(save);
     }
 
-    /// The drafts at `version` never reached the disk, so nobody else has
-    /// them.
-    pub(super) fn drafts_not_saved(&mut self, version: &str) {
+    /// What became of the drafts saved at `version`. Answers are taken in the
+    /// order the saves were made, as what one means depends on those before it.
+    pub(super) fn draft_save_answered(&mut self, version: &str, answer: DraftSaved) {
         let discussion = &mut self.discussion;
-        discussion.saving.retain(|save| save.version != version);
-        for cancelled in &mut discussion.cancelled {
-            if cancelled.basis.as_deref() == Some(version) {
-                cancelled.basis = None;
-            }
-        }
-    }
-
-    /// The drafts at `version` were saved. What was cancelled before then is
-    /// in no saved draft from here any more, and is only here. If another
-    /// window had saved over it, though, it may have been sent from there, so
-    /// it isn't offered back.
-    pub(super) fn draft_version_saved(&mut self, version: &str, kept: bool) {
-        let discussion = &mut self.discussion;
-        // One saved before a later one that has been answered says nothing new.
-        let Some(at) = (discussion.saving.iter()).position(|save| save.version == version) else {
+        let Some(save) = (discussion.saving.iter_mut()).find(|save| save.version == version) else {
             return;
         };
-        let Some(save) = discussion.saving.drain(..=at).next_back() else {
-            return;
-        };
-        discussion.cache_version = save.drafted.then_some(save.version);
-        discussion.cache_text = save.text;
-        if kept {
-            for cancelled in &mut discussion.cancelled {
-                if cancelled.number <= save.cancels {
-                    cancelled.basis = None;
-                }
-            }
-        } else {
-            (discussion.cancelled)
-                .retain(|cancelled| cancelled.basis.is_none() || cancelled.number > save.cancels);
+        save.answer = Some(answer);
+        while let Some(answer) = discussion.saving.first().and_then(|save| save.answer) {
+            let save = discussion.saving.remove(0);
+            discussion.settle_save(save, answer);
         }
     }
 
@@ -967,6 +1019,11 @@ impl State {
                     Ok(conversation) => {
                         self.force_conversation = false;
                         self.discussion.rewritten = false;
+                        if let Some(error) = &mut self.discussion.submit_error
+                            && error.starts_with(UNREAD)
+                        {
+                            *error = "Nothing was submitted. Your pending comments have been read again: check them here, then submit again.".into();
+                        }
                         let truncated = conversation.threads_truncated
                             || conversation.threads.iter().any(|thread| thread.truncated);
                         self.discussion.threads.clear();
@@ -1609,8 +1666,7 @@ impl State {
                     return ActionTask::none();
                 }
                 if self.discussion.rewritten {
-                    self.discussion.submit_error = Some("Nothing was submitted, because your pending comments have to be read again first. Check them here, then submit again.".into());
-                    return self.reload_keeping_notice();
+                    return self.reread_pending("Nothing was submitted, because your pending comments have to be read again first. Check them here, then submit again.".into());
                 }
                 if self.discussion.event == ReviewEvent::Comment
                     && self.discussion.summary.text().trim().is_empty()
@@ -1640,8 +1696,7 @@ impl State {
                             | Outcome::Unsent(message)
                             | Outcome::Unknown(message),
                         ) => {
-                            self.discussion.submit_error = Some(message);
-                            return self.reload_keeping_notice();
+                            return self.reread_pending(message);
                         }
                         Err(Outcome::Applied) => unreachable!(),
                     };
@@ -1773,6 +1828,21 @@ impl State {
                         .and_then(|context| context.pending.as_ref()),
                 )
                 .is_err())
+    }
+
+    /// Reads the pending comments again after a press on Submit that sent
+    /// nothing, and says `why` there, or until when GitHub won't be asked.
+    fn reread_pending(&mut self, why: String) -> ActionTask {
+        let limit = (self.target.as_ref())
+            .and_then(|target| self.api.polling_rate_limit(&target.repository.authority()));
+        self.discussion.submit_error = Some(match limit {
+            Some(limit) => {
+                self.arm_review_catch_up(Instant::now());
+                format!("{UNREAD} {limit}")
+            }
+            None => why,
+        });
+        self.reload_keeping_notice()
     }
 
     pub(super) fn pending_count(&self) -> u64 {

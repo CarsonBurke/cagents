@@ -11,7 +11,7 @@
 
 use std::{
     borrow::Cow,
-    collections::{BTreeMap, BTreeSet, HashMap, HashSet, hash_map::Entry},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque, hash_map::Entry},
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -3813,6 +3813,7 @@ impl NavigationListState {
     /// checkout's. A folder's has one only where the Attention list names it.
     fn listed_under(&self, project: &SidebarProject) -> navigation::Listed {
         navigation::Listed {
+            search: self.has_search_query(),
             checkouts: self.shows_checkouts(project.id),
             panes: project.kind == ProjectKind::Git
                 || (self.filter == SidebarFilter::Attention
@@ -4211,6 +4212,34 @@ impl HeldDecisionBar {
     }
 }
 
+/// What the user opened, folded and picked in the panel for one worktree.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+struct WorktreeView {
+    /// Sections toggled away from their default. Storing the toggles rather
+    /// than the open set keeps `default()` meaningful: `Changes` starts open
+    /// and the rest start closed.
+    toggled_sections: BTreeSet<PanelSection>,
+    files_query: String,
+    files_filter_open: bool,
+    files_page: usize,
+    /// File-tree folders the user opened. Everything else renders collapsed,
+    /// so a fresh worktree shows its top level and loading a whole project
+    /// tree stays cheap.
+    expanded_directories: BTreeSet<RepoPath>,
+    /// Which view of the Git panel is showing.
+    changes_tab: ChangesTab,
+    /// Whether `changes_tab` is settled: chosen by the user, or picked once
+    /// from the first read. Until then the first read picks it; see
+    /// [`SidebarState::settle_changes_tab`].
+    changes_tab_settled: bool,
+    /// Whether the user chose `changes_tab`, which is the only pick kept.
+    changes_tab_chosen: bool,
+    /// Change review starts open; only folders the user folded are stored.
+    collapsed_change_directories: BTreeMap<ChangeTreeScope, BTreeSet<RepoPath>>,
+    change_pages: BTreeMap<ChangeTreeScope, usize>,
+    panel_selection: Option<PanelSelection>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct SidebarState {
     nav: SharedRevisioned<NavigationListState>,
@@ -4254,33 +4283,22 @@ pub struct SidebarState {
     /// focused pane's conversation, when the last projection gave it one.
     followed_card: Option<CardId>,
     active_worktree: Option<ActiveWorktreeKey>,
+    /// How the panel shows `active_worktree`.
+    worktree_view: WorktreeView,
+    /// How the worktrees shown before it were left, latest last, so going
+    /// back to one finds it the same.
+    parked_views: VecDeque<(PathBuf, WorktreeView)>,
     /// A worktree the panel shows in place of the one focus names, such as
     /// the one chosen in the context inspector.
     panel_pin: Option<PathBuf>,
-    /// Sections toggled away from their default. Storing the toggles rather
-    /// than the open set keeps `default()` meaningful: `Changes` starts open
-    /// and the rest start closed.
-    toggled_sections: BTreeSet<PanelSection>,
     /// Compact mode only: whether the source-control popover is showing.
     panel_open: bool,
-    files_query: String,
-    files_filter_open: bool,
     /// Whether a failed Git command's whole output is spelled out beneath it.
     git_output_shown: bool,
     /// The tree/flat arrangement the user chose for changed files; read
     /// through [`Self::change_list_mode`], which is flat until they choose.
     change_list_mode: FileListMode,
     change_list_mode_chosen: bool,
-    /// Which view of the Git panel is showing. Local to the surface, like
-    /// every other draft here, so a worktree switch resets it.
-    changes_tab: ChangesTab,
-    /// Whether `changes_tab` is settled for the bound worktree: chosen by
-    /// the user, or picked once from its first read. Until then the first
-    /// read picks it; see [`Self::settle_changes_tab`].
-    changes_tab_settled: bool,
-    /// Whether the user chose `changes_tab`, which is the only pick a saved
-    /// view keeps.
-    changes_tab_chosen: bool,
     attention_projection: Option<AttentionProjection>,
     #[cfg(any(test, feature = "test-support"))]
     attention_projection_rebuilds: usize,
@@ -4308,14 +4326,6 @@ pub struct SidebarState {
     /// Worktrees currently displayed in secondary open inspectors so git
     /// confirmations (conflict markers, abort) are accepted for them too.
     secondary_worktrees: HashSet<ActiveWorktreeKey>,
-    /// File-tree folders the user opened. Everything else renders collapsed,
-    /// so a fresh worktree shows its top level and loading a whole project
-    /// tree stays cheap.
-    expanded_directories: BTreeSet<RepoPath>,
-    /// Change review starts open; only folders the user folded are stored.
-    collapsed_change_directories: BTreeMap<ChangeTreeScope, BTreeSet<RepoPath>>,
-    change_pages: BTreeMap<ChangeTreeScope, usize>,
-    files_page: usize,
     publish: Option<PublishDraft>,
     /// The worktree whose panel asks how to pull.
     pull_choice: Option<ActiveWorktreeKey>,
@@ -4327,7 +4337,6 @@ pub struct SidebarState {
     /// without an entry offers no stashing: its device may not know how.
     stashes: HashMap<ActiveWorktreeKey, Vec<Stash>>,
     git_confirmation: Option<GitConfirmation>,
-    panel_selection: Option<PanelSelection>,
     /// The changed files picked for one command on them all; read through
     /// [`Self::picked_changes`].
     change_selection: Option<ChangeSelection>,

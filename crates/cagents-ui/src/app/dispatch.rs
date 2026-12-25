@@ -78,9 +78,7 @@ impl Cagents {
         }
         if crate::device::is_remote() {
             match &message {
-                Message::GitUi(_) | Message::ProjectUi(project_ui::Action::AvatarLoaded { .. }) => {
-                    return ControlFlow::Break(Task::none());
-                }
+                Message::GitUi(_) => return ControlFlow::Break(Task::none()),
                 Message::ProjectUi(action) if project_ui::runs_in_device_window(action) => {}
                 Message::OpenRepository => {
                     self.chat_ui.awaiting_folder = None;
@@ -3487,21 +3485,19 @@ impl Cagents {
                 let changed = match result {
                     Ok(None) => {
                         if let Some(source) = self.sidebar_model.source_control.as_mut() {
-                            source.set_reloading(false);
+                            source.read_unchanged(None);
                         }
-                        false
+                        Some(false)
                     }
                     Ok(Some(source)) => {
                         self.sidebar_model.source_control = Some(*source);
-                        true
+                        Some(true)
                     }
                     Err(error) => {
-                        let source = SourceControlModel::failed_folder(key, error);
-                        let changed = self.sidebar_model.source_control.as_ref() != Some(&source);
-                        if changed {
-                            self.sidebar_model.source_control = Some(source);
+                        if let Some(source) = self.sidebar_model.source_control.as_mut() {
+                            source.read_failed(error);
                         }
-                        changed
+                        None
                     }
                 };
                 self.device_folder_read(changed)
