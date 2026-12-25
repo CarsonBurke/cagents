@@ -67,6 +67,7 @@ fn service() -> RepositoryService<crate::process::SystemProcessExecutor> {
 }
 
 fn locate(
+    host: &SharedHost,
     repository: &Path,
     path: &Path,
     cancellation: &CancellationToken,
@@ -74,17 +75,39 @@ fn locate(
     if !repository.is_absolute() || !path.is_absolute() {
         return Err("The worktree path must be absolute".into());
     }
-    let records = service()
+    let mut records = service()
         .list_worktrees(repository, cancellation)
         .map_err(|error| error.to_string())?;
-    let index = records
+    let mut index = records
         .iter()
         .position(|record| record.path == path)
         .ok_or("Git no longer lists this worktree.")?;
-    let record = &records[index];
-    if index == 0 || record.bare {
+    if index == 0 || records[index].bare {
         return Err("The primary worktree can't be deleted.".into());
     }
+    if records[index].lock.locked
+        && records[index]
+            .lock
+            .reason
+            .as_deref()
+            .is_some_and(|reason| reason.starts_with("cagents:"))
+        && host
+            .services()
+            .worktree_creations()
+            .clear_stale_lock(repository, path, cancellation)
+    {
+        records = service()
+            .list_worktrees(repository, cancellation)
+            .map_err(|error| error.to_string())?;
+        index = records
+            .iter()
+            .position(|record| record.path == path)
+            .ok_or("Git no longer lists this worktree.")?;
+        if index == 0 || records[index].bare {
+            return Err("The primary worktree can't be deleted.".into());
+        }
+    }
+    let record = &records[index];
     let folder = match path.symlink_metadata() {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
         Err(error) => return Err(format!("Cannot open {}: {error}", path.display())),
@@ -224,7 +247,7 @@ pub(in crate::host) fn review(
     path: &Path,
 ) -> Result<Review, String> {
     let cancellation = &CancellationToken::new();
-    let Located { record, folder } = locate(repository, path, cancellation)?;
+    let Located { record, folder } = locate(host, repository, path, cancellation)?;
     let (content, merged_pull_request) = match &folder {
         Some(folder) => {
             let (request, merged) = judged_against(host, repository, folder, &record)?;
@@ -337,7 +360,7 @@ pub(in crate::host) fn delete(
 ) -> Result<Reply, String> {
     let cancellation = &CancellationToken::new();
     let repository = confirmed.repository.as_path();
-    let Located { record, folder } = locate(repository, &confirmed.path, cancellation)?;
+    let Located { record, folder } = locate(host, repository, &confirmed.path, cancellation)?;
     let Some(folder) = folder else {
         return delete_missing(host, client_id, confirmed, &record, cancellation);
     };
