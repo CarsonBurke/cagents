@@ -743,7 +743,7 @@ async fn edits_a_crash_left_behind_come_back_with_their_file() {
         assert!(runtime.configure_save_recovery(Default::default(), vec![root.path().to_owned()]));
         runtime.set_auto_save(true);
         assert_eq!(runtime.editor_text().as_deref(), Some("my text"), "{case}");
-        let left = || crate::editor::unsaved::find(&path).map(|found| found.text);
+        let left = || crate::editor::unsaved::find(&path, None).map(|found| found.text);
         if case == "already there" {
             assert!(!runtime.is_dirty() && !runtime.has_save_conflict());
             assert_eq!(left(), None);
@@ -859,7 +859,7 @@ async fn text_of_an_unconfirmed_save_is_kept() {
             })
             .unwrap();
     };
-    let left = || crate::editor::unsaved::find(&path).map(|found| found.text);
+    let left = || crate::editor::unsaved::find(&path, None).map(|found| found.text);
     for confirmed in [false, true] {
         write("text", -60);
         let (card, mut runtime) = opened(root.path(), "live.txt").await;
@@ -870,7 +870,10 @@ async fn text_of_an_unconfirmed_save_is_kept() {
         settle(&mut runtime, task).await;
         assert!(runtime.has_durability_warning() && !runtime.is_dirty());
         let task = runtime.auto_save_task(card);
+        // Only here: a native watch would time out at once.
+        tokio::time::pause();
         settle(&mut runtime, task).await;
+        tokio::time::resume();
         if confirmed {
             let task = runtime.request_save(card, false);
             settle(&mut runtime, task).await;
@@ -880,11 +883,12 @@ async fn text_of_an_unconfirmed_save_is_kept() {
         crate::editor::unsaved::end_for_test();
         assert_eq!(left().as_deref(), (!confirmed).then_some("mine"));
 
-        // Another program wrote the file, or removed it.
+        // Another program wrote the file.
         write("theirs", 60);
         let (_, runtime) = opened(root.path(), "live.txt").await;
         assert_eq!(runtime.editor_text().as_deref(), Some("theirs"));
         assert!(!runtime.is_dirty() && !runtime.has_save_conflict());
+        // It is gone, which a power cut can do as well.
         std::fs::remove_file(&path).unwrap();
         let read = crate::editor::read_file_at(
             root.path(),
@@ -893,7 +897,10 @@ async fn text_of_an_unconfirmed_save_is_kept() {
             None,
         )
         .unwrap();
-        assert!(read.unsaved.is_none());
+        assert_eq!(
+            read.unsaved.map(|unsaved| unsaved.text).as_deref(),
+            (!confirmed).then_some("mine")
+        );
 
         // The disk came back as it was before the save.
         write("text", -60);
