@@ -84,7 +84,8 @@ impl Store {
         }
         crate::secure_file::reject_symlink_components(path).map_err(storage_error)?;
         crate::secure_file::validate_owned_directory(path).map_err(storage_error)?;
-        let root = Root::open(path).map_err(storage_error)?;
+        let path = crate::secure_file::sealed_system_path(path);
+        let root = Root::open(&path).map_err(storage_error)?;
         let metadata = root.metadata().map_err(storage_error)?;
         if metadata.mode() & 0o077 != 0 {
             return Err("Image storage must be private to this account.".into());
@@ -282,7 +283,9 @@ impl Store {
             return Ok(());
         };
         let receipt = self.receipt(registry, reference)?;
-        if attachment.path != self.root.path().join(receipt.leaf()) {
+        if crate::secure_file::sealed_system_path(&attachment.path).as_ref()
+            != self.root.path().join(receipt.leaf()).as_path()
+        {
             return Err(format!(
                 "{} does not match its owned image. Attach the image again.",
                 reference.label()

@@ -15,6 +15,21 @@ impl Adapter for Claude {
         }
     }
 
+    fn delegation_restrictions(
+        &self,
+        process: &ProcessSpec,
+    ) -> Vec<crate::agent_execution::permission::Restriction> {
+        if self.history_only {
+            return Vec::new();
+        }
+        crate::agent_execution::permission::Ceiling::conversation_launch_sandbox(
+            Provider::Claude,
+            &spawned_launch(process),
+        )
+        .into_iter()
+        .collect()
+    }
+
     fn restrict(&mut self, limits: &serde_json::Map<String, Value>) {
         if let Some(prepared) = &self.prepared_identity {
             self.restore_settings = prepared.settings.restricted(limits).controls();

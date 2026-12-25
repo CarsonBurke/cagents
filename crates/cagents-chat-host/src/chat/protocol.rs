@@ -20,12 +20,14 @@ mod file_references;
 mod image_references;
 pub mod omp;
 mod protobuf;
+mod recorded_mode;
 mod saved;
 mod saved_plan;
 mod spill;
 mod terminal_output;
 
 pub use acp::AntigravityTranscriptHome;
+pub use recorded_mode::{RecordedMode, recorded_mode};
 
 #[derive(Default)]
 pub struct HostedTranscriptSessions {
@@ -1102,9 +1104,14 @@ pub trait Adapter: Send {
         false
     }
 
-    /// Enforced launch restrictions the provider's mode does not report
-    /// (for example Antigravity's sandbox, strict review, or permission rules).
-    fn delegation_restrictions(&self) -> Vec<crate::agent_execution::permission::Restriction> {
+    /// What restricts `process`, about to start, that the provider's mode does
+    /// not report, such as Antigravity's sandbox, strict review or permission
+    /// rules, or Claude Code's sandbox. Asked once for each process: the
+    /// settings this may read can be its agent's to edit once it runs.
+    fn delegation_restrictions(
+        &self,
+        _process: &ProcessSpec,
+    ) -> Vec<crate::agent_execution::permission::Restriction> {
         Vec::new()
     }
 
@@ -1166,6 +1173,11 @@ pub trait Adapter: Send {
     /// conversation's project nor one around it. Called before
     /// [`Self::initialize`].
     fn project_is_on(&mut self) {}
+    /// What [`Self::trust_project`] left the conversation, for the adapter that
+    /// takes it up from a server that outlives this one.
+    fn project_limits(&self) -> super::native_holder::ProjectLimits {
+        super::native_holder::ProjectLimits::Unrecorded
+    }
     /// Keeps the conversation to `limits`, those of its launch's settings that
     /// come from a project that is off, for a provider whose settings are
     /// replaced once it runs. Called before [`Self::initialize`].
@@ -1192,6 +1204,16 @@ pub trait Adapter: Send {
     /// the turn it is for.
     fn held_stop(&self) -> HeldStop {
         HeldStop::None
+    }
+    /// Whether the turn the last [`Command::Interrupt`] was for has ended. A
+    /// provider that begins turns by itself may be in another by then.
+    fn interrupted_turn_ended(&self) -> bool {
+        false
+    }
+    /// Whether the provider, idle now, is about to begin another turn by itself.
+    /// True only for a moment, so one that never does holds nothing up.
+    fn next_turn_due(&self) -> bool {
+        false
     }
     /// Whether a turn is under way that no interrupt was sent for. A provider
     /// that starts turns by itself can start one as the turn that closing

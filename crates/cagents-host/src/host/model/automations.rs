@@ -1858,7 +1858,7 @@ impl Registry {
             run.result.diagnostic = Some(diagnostic.into());
             tx.execute(
                 "UPDATE agent_runs SET state='cancelled',revision=?2,record=?3,
-                     request=CASE WHEN json_valid(request) THEN json_remove(request,'$.pre_launch_claim') ELSE request END
+                     request=CASE WHEN json_valid(request) THEN json_remove(request,'$.pre_launch_claim','$.retained_send_attempt') ELSE request END
                  WHERE id=?1",
                 params![run.id.to_string(), run.revision, run_over_stored(tx, &run)?],
             )
@@ -4479,7 +4479,7 @@ fn fail_unsent_run(
     run.result.diagnostic = Some(diagnostic.to_owned());
     tx.execute(
         "UPDATE agent_runs SET state='failed',revision=?2,record=?3,
-             request=CASE WHEN json_valid(request) THEN json_remove(request,'$.pre_launch_claim') ELSE request END
+             request=CASE WHEN json_valid(request) THEN json_remove(request,'$.pre_launch_claim','$.retained_send_attempt') ELSE request END
          WHERE id=?1",
         params![run_id.to_string(), run.revision, run_over_stored(tx, &run)?],
     )

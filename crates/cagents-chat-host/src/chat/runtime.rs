@@ -71,7 +71,7 @@ pub use handle::CompactionOwner;
 pub use handle::ReadFailure;
 #[cfg(any(test, feature = "test-support"))]
 pub use handle::RetainedInputOutcome;
-pub use handle::{Handle, InteractiveTurn, ProviderState};
+pub use handle::{Handle, InteractiveTurn, ProviderState, RetainedLiveState};
 /// Process evidence only, without the reader lease: no retirement authority.
 pub use retained_actor::execution_exit::abandoned as retained_actor_abandoned;
 pub use retained_actor::execution_exit::codex_abandoned as codex_execution_abandoned;
@@ -87,8 +87,9 @@ pub use retained_actor::transport::scripted_helper::{Script, ScriptedHelper};
 #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
 pub use retained_actor::transport::startup_observation;
 pub use retained_actor::transport::{
-    ActorIdentity, RetirementInspection, RetirementUnconfirmed, VerifiedRetirement,
-    requires_uuid_session_id, retained_continuity, supports_retained_json_lines,
+    ActorIdentity, ActorInspection, RetirementInspection, RetirementUnconfirmed,
+    VerifiedRetirement, requires_uuid_session_id, retained_continuity,
+    supports_retained_json_lines,
 };
 mod retained_actor;
 /// Synthetic retained-actor receipts for the daemon's collection tests.
@@ -260,7 +261,7 @@ pub fn await_history_release(directory: &std::path::Path) {
 
 /// The refusal of a decline-only answer whose action the provider doesn't
 /// read as turning the request down, or whose request is no longer pending.
-pub const NOT_A_DECLINE: &str = crate::chat::SETTLED_RUN_DECLINE_ONLY;
+pub const NOT_A_DECLINE: &str = "A settled run may only decline a current pending request";
 
 #[derive(Clone, Copy)]
 enum IdleClose {
@@ -1079,10 +1080,11 @@ pub(super) struct ProviderPolicy {
 }
 
 impl ProviderPolicy {
-    fn of(adapter: &dyn Adapter) -> Self {
+    /// Of the process `spec` is about to start.
+    fn of(adapter: &dyn Adapter, spec: &ProcessSpec) -> Self {
         let metadata = adapter.provider_metadata();
         Self {
-            delegation_restrictions: adapter.delegation_restrictions(),
+            delegation_restrictions: adapter.delegation_restrictions(spec),
             antigravity_startup: metadata.antigravity_startup_policy(),
             codex_idle: metadata.codex_idle_policy(),
         }

@@ -760,7 +760,7 @@ pub(crate) fn apply_subagent_cache(
 }
 
 pub(crate) fn apply_spawn_attribution(spec: &mut ProcessSpec, store: &Path) {
-    let recipe = spawn_attribution_recipe(spec);
+    let recipe = spawned_launch(spec);
     apply_spawn_attribution_with(
         &mut spec.arguments,
         &recipe,
@@ -769,18 +769,23 @@ pub(crate) fn apply_spawn_attribution(spec: &mut ProcessSpec, store: &Path) {
     );
 }
 
-fn spawn_attribution_recipe(spec: &ProcessSpec) -> crate::model::LaunchRecipe {
+/// The launch `spec` starts, for finding the settings its process goes by.
+fn spawned_launch(spec: &ProcessSpec) -> crate::model::LaunchRecipe {
     // The provider's spawn clears the inherited environment. A missing
     // key belongs to this exact execution, never the helper's own account.
     let mut unset_environment = spec.unset_environment.clone();
-    for name in ["HOME", "CLAUDE_CONFIG_DIR"] {
+    for name in [
+        "HOME",
+        "CLAUDE_CONFIG_DIR",
+        "CLAUDE_CODE_MANAGED_SETTINGS_PATH",
+    ] {
         if !spec.environment.contains_key(name) {
             unset_environment.insert(name.to_owned());
         }
     }
     crate::model::LaunchRecipe {
         program: spec.program.clone(),
-        arguments: Vec::new(),
+        arguments: spec.arguments.clone(),
         working_directory: spec.working_directory.clone(),
         environment: spec.environment.clone(),
         unset_environment,
@@ -1663,6 +1668,10 @@ struct Claude {
     /// Whether this turn has shown where it was stopped: Claude Code records
     /// a stop as a user message, which is drawn as the marker in its place.
     stop_marked: bool,
+    /// The marker this turn drew where Claude Code recorded a stop, and that
+    /// record's ID. The record is the same whether the person pressed Stop or
+    /// the turn made way for their Send now, which only the result settles.
+    stop_drawn: Option<(Item, String)>,
     /// The marker of a stop Claude Code recorded before it answered the
     /// person's Stop, while it held a courier message: its answer says
     /// whether the stopped turn took the message in, which then shows ahead

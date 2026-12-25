@@ -15,10 +15,13 @@ use crate::{
     agent_execution::{Agent, Origin},
     chat::{
         Item,
-        protocol::{Adapter, ProcessSpec, TransportSpec},
+        native_holder::ProjectLimits,
+        protocol::{Adapter, ProcessSpec, SetupError, TransportSpec},
     },
     host::model::Registry,
-    project_trust::{self, Asked, ClaudeOff, CodexFallback, Decision, Place},
+    project_trust::{
+        self, Asked, ClaudeOff, CodexFallback, CodexTrust, Decision, KeptLimits, Place,
+    },
     settings::AppSettings,
     workspace_model::ModelProject,
 };
@@ -109,6 +112,61 @@ fn mode_within(
     }
 }
 
+/// What holds the Codex conversation of `session` as this daemon takes it up
+/// from its server: what its project left it when that started, by `limits`, and
+/// the mode somebody picked for it since. The project's files say nothing here,
+/// as an agent can have changed them, unless what started the server kept no
+/// record. Then `registered` tells whether the project is off now. The caller
+/// holds neither the registry nor the host.
+pub(super) fn taken_up(
+    host: &SharedHost,
+    session: &Session,
+    limits: &ProjectLimits,
+    registered: impl FnOnce() -> Result<Registered, SetupError>,
+) -> Result<Option<CodexTrust>, SetupError> {
+    taken_up_with(host, session, limits, own_settings, registered)
+}
+
+fn taken_up_with(
+    host: &SharedHost,
+    session: &Session,
+    limits: &ProjectLimits,
+    settings: impl FnOnce() -> Option<AppSettings>,
+    registered: impl FnOnce() -> Result<Registered, SetupError>,
+) -> Result<Option<CodexTrust>, SetupError> {
+    let now;
+    let limits = match limits {
+        ProjectLimits::Nothing => return Ok(None),
+        ProjectLimits::Kept(limits) => limits.as_ref(),
+        ProjectLimits::Unrecorded => {
+            let recipe = &session.launch.recipe;
+            let (projects, asked) = registered()?;
+            let settings = settings();
+            let spec = ProcessSpec::from(recipe);
+            let Some(place) = place_off(&spec, projects.as_deref(), settings.as_ref()) else {
+                return Ok(None);
+            };
+            let unread = settings.is_none();
+            let (trust, _) = project_trust::start_codex_off(recipe, &place, asked, unread, None);
+            now = KeptLimits::of(&trust);
+            &now
+        }
+    };
+    let chats = host.services().unfinished();
+    let picked = chats.and_then(|chats| chats.picked_mode(session));
+    Ok(Some(limits.restored(picked.as_deref())))
+}
+
+/// The person's projects, `None` where they can't be read, and which modes a
+/// chat's launch names because somebody asked for them.
+type Registered = (Option<Vec<ModelProject>>, Asked);
+
+/// What `registry` has of that for the chat of `session`.
+pub(super) fn registered(registry: &Registry, session: &Session) -> Registered {
+    let asked = asked(registry, &agent_of(registry, session), false);
+    (registry.projects().ok(), asked)
+}
+
 /// Where a process of `spec` started now for `session` works if its project is
 /// off, and which modes its launch names because somebody asked for them.
 fn off_now(
@@ -117,18 +175,28 @@ fn off_now(
     spec: &ProcessSpec,
     settings: Option<&AppSettings>,
 ) -> Option<(Place, Asked)> {
-    let registry = super::super::agent_execution::registry(host).ok();
-    let kept = registry.is_some();
-    let (registered, asked) = registry.map_or((None, Asked::Both), |registry| {
-        let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
-        let asked = asked(&registry, &agent_of(&registry, session), false);
-        (registry.projects().ok(), asked)
-    });
+    let (projects, asked) = match super::super::agent_execution::registry(host) {
+        Ok(registry) => {
+            let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+            registered(&registry, session)
+        }
+        // A daemon that keeps no projects has none to speak of.
+        Err(_) => (Some(Vec::new()), Asked::Both),
+    };
+    Some((place_off(spec, projects.as_deref(), settings)?, asked))
+}
+
+/// Where a process of `spec` works if its project is off. `projects` are the
+/// person's, `None` where they can't be read.
+fn place_off(
+    spec: &ProcessSpec,
+    projects: Option<&[ModelProject]>,
+    settings: Option<&AppSettings>,
+) -> Option<Place> {
     let home = spec.environment.get("HOME").map(Path::new);
-    let projects = with_answered(registered.as_deref(), settings);
-    let unread = kept && registered.is_none();
-    let place = off_place(&spec.working_directory, &projects, home, settings, unread)?;
-    Some((place, asked))
+    let listed = with_answered(projects, settings);
+    let unread = projects.is_none();
+    off_place(&spec.working_directory, &listed, home, settings, unread)
 }
 
 /// What the chat of `session` would say it leaves out if it was started now, if
@@ -510,6 +578,12 @@ fn names(arguments: &[String], options: &[&str]) -> bool {
         .any(|name| options.contains(&name))
 }
 
+/// Whether `arguments` name settings of their own for Claude Code, or leave some
+/// out. Those can say otherwise than the person's.
+pub(in crate::host) fn names_settings(arguments: &[String]) -> bool {
+    names(arguments, &["--settings", "--setting-sources"])
+}
+
 /// Starts the Claude Code chat of `launch`, with `arguments`, without what
 /// `place` brings. `asked` says whether somebody asked for a mode they name.
 fn claude_off(
@@ -526,7 +600,7 @@ fn claude_off(
     let unasked = (!chosen).then(|| own_mode.as_deref().unwrap_or("default"));
     // One the launch names stands, and so does what its settings leave to
     // Claude Code.
-    let leaves_mode = named || names(arguments, &["--settings", "--setting-sources"]);
+    let leaves_mode = named || names_settings(arguments);
     project_trust::start_claude_off(
         arguments,
         &launch.recipe,

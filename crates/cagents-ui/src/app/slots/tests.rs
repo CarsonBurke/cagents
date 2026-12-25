@@ -2476,6 +2476,7 @@ fn opening_from_secondary_worktree_inspector_in_slots_reuses_and_files_in_its_ch
             generation: 1,
             cancel: None,
             dirty: false,
+            read_for: None,
         },
     );
 
@@ -2507,6 +2508,7 @@ fn opening_from_secondary_worktree_inspector_in_slots_reuses_and_files_in_its_ch
             generation: 2,
             cancel: None,
             dirty: false,
+            read_for: None,
         },
     );
     drop(app.update(Message::InspectorSidebar(

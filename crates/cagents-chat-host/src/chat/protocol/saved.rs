@@ -229,6 +229,17 @@ impl Scope {
     }
 
     fn read<T: Fact>(&mut self, name: &OsStr) -> io::Result<T> {
+        read_fact(name, self.open_record::<T>(name)?)
+    }
+
+    /// The fact with when it was saved.
+    fn read_dated<T: Fact>(&mut self, name: &OsStr) -> io::Result<(T, SystemTime)> {
+        let file = self.open_record::<T>(name)?;
+        let saved = file.metadata()?.modified()?;
+        Ok((read_fact(name, file)?, saved))
+    }
+
+    fn open_record<T: Fact>(&mut self, name: &OsStr) -> io::Result<File> {
         let (file, repaired) =
             open_fact_record::<T>(&self.directory, name, &mut self.abandoned_links, || {
                 let lock = self.lock.take().ok_or_else(unsafe_record)?;
@@ -244,7 +255,7 @@ impl Scope {
         if repaired {
             fs_safety::sync_directory(&self.directory)?;
         }
-        read_fact(name, file)
+        Ok(file)
     }
 }
 
@@ -636,16 +647,26 @@ pub(super) fn load<T: Fact>(root: &Path, session: &str) -> io::Result<Vec<T>> {
 }
 
 pub(super) fn find<T: Fact>(root: &Path, session: &str, identity: &str) -> io::Result<Option<T>> {
+    let found = find_dated(root, session, identity)?;
+    Ok(found.map(|(fact, _)| fact))
+}
+
+/// The fact with when it was saved.
+pub(super) fn find_dated<T: Fact>(
+    root: &Path,
+    session: &str,
+    identity: &str,
+) -> io::Result<Option<(T, SystemTime)>> {
     T::validate_scope(session).map_err(io::Error::other)?;
     let mut scope = match Scope::open(root, T::KIND, session, false, libc::LOCK_SH) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         result => result?,
     };
-    match scope.read(OsStr::new(&file_name(identity))) {
+    match scope.read_dated(OsStr::new(&file_name(identity))) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-        Ok(fact) => {
+        Ok(found) => {
             renew_loaded::<T>(&scope);
-            Ok(Some(fact))
+            Ok(Some(found))
         }
         Err(error) => Err(error),
     }

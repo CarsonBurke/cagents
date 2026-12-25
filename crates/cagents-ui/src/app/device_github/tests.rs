@@ -1298,9 +1298,9 @@ fn device_transport_loss_does_not_blame_gh_auth_preserves_badges_and_self_heals_
     // 3. A non-connection GitHub CLI or remote error (even if its text happens
     // to contain phrasing like "lost the connection to ") surfaces as an error
     // and is not retried when the remote daemon reconnects.
-    for message in [
-        "gh: Bad credentials (HTTP 401)",
-        "lost the connection to upstream",
+    for (message, access) in [
+        ("gh: Bad credentials (HTTP 401)", true),
+        ("lost the connection to upstream", false),
     ] {
         let mut failed = Device::new();
         drop(failed.app.update(Message::DeviceGitHubRead {
@@ -1312,9 +1312,20 @@ fn device_transport_loss_does_not_blame_gh_auth_preserves_badges_and_self_heals_
             })),
         }));
         assert!(!failed.reading(), "{message}");
+        let status = &failed.project().github_status;
         assert!(
-            failed.project().github_status.contains("gh auth status"),
-            "{message}"
+            !status.contains("Check your connection"),
+            "{message} -> {status}"
+        );
+        assert_eq!(
+            status.contains("gh auth status"),
+            access,
+            "{message} -> {status}"
+        );
+        assert_eq!(
+            status.contains("cagents will try again"),
+            !access,
+            "{message} -> {status}"
         );
         drop(failed.app.device_daemon_returned_pull_requests());
         assert!(
