@@ -601,6 +601,10 @@ impl Page {
                 widget::scrollable(widget::container(timeline).padding(
                     design::with_vertical_rail(Padding::from([space::M, space::L])),
                 ))
+                .id(widget::Id::new(format!(
+                    "candidates.timeline.{}",
+                    candidate.id
+                )))
                 .anchor_bottom()
                 .direction(iced::widget::scrollable::Direction::Vertical(
                     design::scrollbar(),
@@ -1284,6 +1288,10 @@ impl Page {
                     space::L,
                 ]))),
             )
+            .id(widget::Id::new(format!(
+                "candidates.commits.{}",
+                candidate.id
+            )))
             .direction(iced::widget::scrollable::Direction::Vertical(
                 design::scrollbar(),
             ))

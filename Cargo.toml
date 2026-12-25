@@ -328,7 +328,7 @@ debug = 0
 debug = 0
 
 # The HOST harness re-executes itself as a recovery daemon. Keep linked debug
-# sections from pushing it over the recovery executable's 512 MiB limit.
+# sections from pushing it over the recovery executable's 1 GiB limit.
 [profile.test.package.cagents-host]
 strip = "debuginfo"
 

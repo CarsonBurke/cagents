@@ -43,17 +43,23 @@ pub enum AgentCommand {
         /// or in your own shell to the default you set for new chats.
         #[arg(long, value_parser = parse_provider)]
         provider: Option<Provider>,
-        /// The open project to work in, by any directory inside it; defaults
-        /// to the one containing the agent's directory.
+        /// The open project to work in, by name or any directory inside it;
+        /// defaults to the one containing the agent's directory, or
+        /// --channel's project when --directory is omitted outside any open
+        /// project.
         #[arg(long, visible_alias = "project")]
         repository: Option<PathBuf>,
-        /// The agent's working directory; defaults to --channel's worktree if
-        /// it has one, else the --project path or the current directory.
+        /// The agent's working directory; defaults to --worktree or
+        /// --channel's bound worktree (unless --project names another project),
+        /// else the current directory when inside the chosen project, else the
+        /// --project path or the chosen project's main checkout.
         #[arg(long)]
         directory: Option<PathBuf>,
         /// Place the agent in this channel, by its title, its ID or at least
-        /// four characters of that; a channel bound to a worktree starts there
-        /// unless --directory names another. The default is below.
+        /// four characters of that. Without --directory, a channel bound to a
+        /// worktree starts there unless --project names another project;
+        /// without --project either, an unbound channel starts in its project's
+        /// main checkout from outside any open project. The default is below.
         #[arg(long)]
         channel: Option<Handle<ChannelId>>,
         /// Place the agent among the panes of the project's folder or of

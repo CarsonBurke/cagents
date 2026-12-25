@@ -6,7 +6,7 @@
 //! a part of its own. A damaged file is an empty one: all of it can be found
 //! out again.
 
-use crate::{At, Install, Lock, Result, Tree, layout::read_bounded};
+use crate::{At, Install, Lock, Result, Tree, layout::read_bounded, network::later};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Map, Value};
 use std::{
@@ -30,6 +30,10 @@ pub struct State {
     pub wanted: Option<Wanted>,
     /// The presses that were counted already.
     pub presses: Vec<String>,
+    /// What was pressed for on this computer, for the linked ones. It stays,
+    /// so that one which was off can still follow. An agent's press for a later
+    /// version doesn't replace a person's, as it may not reach every computer.
+    pub targets: Vec<Target>,
     /// Versions that did not work here, or that somebody went back from.
     pub failed: Vec<Failed>,
     /// Versions their publisher took back.
@@ -42,7 +46,7 @@ pub struct State {
     /// The last look at the feed.
     pub checked: Option<Checked>,
     /// What another version keeps here.
-    other: Map<String, Value>,
+    pub(crate) other: Map<String, Value>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -70,6 +74,26 @@ pub struct Wanted {
     /// several times.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub press: Option<String>,
+    /// Somebody named this very version here, so it is fetched also if it isn't
+    /// offered to everybody.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub named: bool,
+}
+
+/// The version that every linked computer is to have.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Target {
+    pub version: String,
+    /// The press that asked for it. Without one the others only get ready.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub press: Option<String>,
+    /// Whether an agent pressed, which counts only for computers that agents
+    /// here may use.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub agent: bool,
+    /// When that was, in seconds since 1970.
+    #[serde(default)]
+    pub at: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -157,12 +181,14 @@ impl State {
 
     /// `tree` is selected, also if it did not work here on another day.
     pub(crate) fn worked(&mut self, tree: &Tree) {
-        self.settled(tree.version());
+        // It may be a later one than somebody asked for.
+        self.wanted
+            .take_if(|wanted| !later(&wanted.version, tree.version()));
         self.failed.retain(|failed| failed.tree != tree.name());
     }
 
-    /// `version` is selected, or refused: nobody waits for it any more.
-    pub(crate) fn settled(&mut self, version: &str) {
+    /// `version` is refused: nobody waits for it any more.
+    fn settled(&mut self, version: &str) {
         self.wanted.take_if(|wanted| wanted.version == version);
     }
 
@@ -172,6 +198,7 @@ impl State {
             staged: take(&mut fields, "staged"),
             wanted: take(&mut fields, "wanted"),
             presses: take(&mut fields, "presses").unwrap_or_default(),
+            targets: take_each(&mut fields, "targets"),
             failed: take_each(&mut fields, "failed"),
             withdrawn: take_each(&mut fields, "withdrawn"),
             candidate: take(&mut fields, "candidate"),
@@ -193,6 +220,7 @@ impl State {
         put("wanted", json(&self.wanted));
         let old = self.presses.len().saturating_sub(MAX_PRESSES);
         put("presses", json(&self.presses[old..]));
+        put("targets", json(&self.targets));
         let old = self.failed.len().saturating_sub(MAX_FAILED);
         put("failed", json(&self.failed[old..]));
         put("withdrawn", json(&self.withdrawn));
@@ -318,6 +346,25 @@ mod tests {
     use std::{fs, os::unix::fs::PermissionsExt};
 
     #[test]
+    fn a_later_version_that_works_is_what_was_asked_for_too() {
+        let (fixture, trees) = Fixture::new(&["0.2.22"]);
+        let lock = fixture.lock();
+        let still_wants = |version: &str| {
+            let state = fixture.install.update_state(&lock, |state| {
+                state.wanted = Some(Wanted {
+                    version: version.into(),
+                    ..Wanted::default()
+                });
+                state.worked(&trees[0]);
+            });
+            state.unwrap().wanted.is_some()
+        };
+        assert!(!still_wants("0.2.21"));
+        assert!(!still_wants("0.2.22"));
+        assert!(still_wants("0.2.23"));
+    }
+
+    #[test]
     fn the_parts_another_version_wrote_are_kept() {
         let (fixture, _) = Fixture::new(&["0.2.20"]);
         let path = fixture.install.prefix().join(STATE);
@@ -373,8 +420,15 @@ mod tests {
                 version: "0.2.22".into(),
                 by: Some("a laptop".into()),
                 press: Some("a".into()),
+                named: true,
             }),
             presses: vec!["a".into()],
+            targets: vec![Target {
+                version: "0.2.22".into(),
+                press: Some("a".into()),
+                agent: true,
+                at: 5,
+            }],
             failed: vec![Failed {
                 tree: "0.2.21-0123456789ab".into(),
                 version: "0.2.21".into(),
@@ -474,8 +528,8 @@ mod tests {
             let state = install.update_state(&lock, |state| {
                 counted = state.want(Wanted {
                     version: "0.2.21".into(),
-                    by: None,
                     press: press.map(Into::into),
+                    ..Wanted::default()
                 });
             });
             let refused = state.unwrap().refuses(trees[1].name(), "0.2.21");

@@ -413,6 +413,14 @@ class CaptureGalleryContracts(unittest.TestCase):
         self.assertIn("narrow fallback width 900 also failed to fit 900x900", both_refused.stderr)
         self.assertEqual(start_log.read_text(encoding="utf-8").splitlines(), ["720", "900"])
 
+    def test_cleanup_local_trap_uses_global_task_under_set_u(self) -> None:
+        script_text = SCRIPT.read_text(encoding="utf-8")
+        # cleanup_local runs on EXIT after capture_local returns, so referencing
+        # capture_local's `local task` fails under `set -u`.
+        self.assertIn("CLEANUP_LOCAL_TASK=$task", script_text)
+        self.assertIn('"$native_evidence_bin" --task "$CLEANUP_LOCAL_TASK" stop', script_text)
+        self.assertNotIn("locate_text 'New channel|invoice|rounding drift'", script_text)
+
 
 if __name__ == "__main__":
     unittest.main()

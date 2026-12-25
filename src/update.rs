@@ -21,6 +21,8 @@ pub use cutover::{
 pub(crate) use cutover::{Original as ReadyCutoverOriginal, record as record_ready_cutover};
 #[cfg(target_os = "macos")]
 pub(crate) use cutover::{selected_listener_startup, selected_startup_allowance};
+pub mod direct;
+pub mod face;
 mod feed;
 pub use feed::{Source, source};
 mod floor;
@@ -145,6 +147,11 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 const REPOSITORY: &str = "CarsonBurke/cagents";
+
+/// Where the notes of a released version are.
+pub fn release_notes(version: &str) -> String {
+    format!("https://github.com/{REPOSITORY}/releases/tag/v{version}")
+}
 const METADATA_LIMIT: u64 = 4 * 1024 * 1024;
 const SMALL_ASSET_LIMIT: u64 = 1024 * 1024;
 /// Names the failed job whose report someone has put away.
@@ -153,7 +160,7 @@ const JOB_STATE_LIMIT: u64 = crate::terminal_ipc::MAX_FRAME_BYTES as u64;
 const ARCHIVE_LIMIT: u64 = 4 * 1024 * 1024 * 1024;
 const WORKER_LOCK_FD: i32 = 198;
 const UPDATE_GUARD_WAIT: Duration = Duration::from_secs(5);
-const NO_DAEMON_INSTALLED: &str = "The application files are installed. No daemon was serving before the update, and none is running now; the daemon will start at graphical login.";
+const NO_DAEMON_INSTALLED: &str = "The application files are installed. cagents wasn't running, and starts the next time you open it.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Handoff {
@@ -162,6 +169,11 @@ enum Handoff {
     #[cfg(target_os = "linux")]
     Replaced,
     NoDaemon,
+}
+
+/// What an update says once this version serves.
+fn updated(job: &UpdateJob) -> String {
+    format!("Updated to cagents {}", job.version)
 }
 
 struct Completion {
@@ -353,7 +365,7 @@ impl UpdatePhase {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpdateJob {
     pub id: String,
     pub version: String,
@@ -1105,17 +1117,24 @@ fn installed_terminal_candidate(
     caller: &InstallLayout,
     served: &Path,
 ) -> Result<PathBuf, UpdateError> {
-    if caller.version_root != served {
-        match fs::symlink_metadata(caller.version_root.join(installed::LOCAL_STAGE_MARKER)) {
-            Ok(_) => {
-                installed::Selection::capture(caller)?;
-                return Ok(caller.version_root.clone());
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => (),
-            Err(error) => return Err(error.into()),
-        }
+    if installed_beside(caller, served)? {
+        installed::Selection::capture(caller)?;
+        return Ok(caller.version_root.clone());
     }
     Ok(served.to_owned())
+}
+
+/// Whether `caller` was installed beside the `served` version for its own
+/// command to switch to.
+fn installed_beside(caller: &InstallLayout, served: &Path) -> Result<bool, UpdateError> {
+    if caller.version_root == served {
+        return Ok(false);
+    }
+    match fs::symlink_metadata(caller.version_root.join(installed::LOCAL_STAGE_MARKER)) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error.into()),
+    }
 }
 
 pub(crate) fn macos_device_release(version: &str) -> Result<(String, String), UpdateError> {
@@ -1273,7 +1292,11 @@ fn start_job(
     };
     let log = publish_worker_job(&state, &job, request)?;
     let executable = installation.root.join("bin/cagents");
-    match spawn_update_worker(&executable, &id, log, &lock) {
+    // The worker starts daemons and windows, which raise their own limits.
+    let mut worker = crate::descriptor_limit::companion(&executable);
+    // SAFETY: see `leave_process_tree`.
+    unsafe { worker.pre_exec(leave_process_tree) };
+    match spawn_update_worker(worker, &id, log, &lock) {
         Ok(mut child) => {
             // spawn confirmed exec; the worker now owns the inherited lease.
             // Close our copy without unlocking its shared description.
@@ -1332,14 +1355,36 @@ fn discard_unpublished_artifact(path: &Path) {
     }
 }
 
+/// Goes on as a process that isn't below the one that starts it. The background
+/// service takes what runs below it, and what that starts, for a session it
+/// hosts, and would refuse the worker's requests.
+///
+/// For `pre_exec`. The process in between ends at once, so the child that
+/// whoever starts this waits for says nothing about the program.
+fn leave_process_tree() -> io::Result<()> {
+    // SAFETY: async-signal-safe calls with scalar arguments. The process in
+    // between leaves without running anything of its parent's.
+    unsafe {
+        let between = libc::getpid();
+        match libc::fork() {
+            -1 => return Err(io::Error::last_os_error()),
+            0 => {
+                while libc::getppid() == between {
+                    libc::usleep(1000);
+                }
+            }
+            _ => libc::_exit(0),
+        }
+    }
+    Ok(())
+}
+
 fn spawn_update_worker(
-    executable: &Path,
+    mut command: Command,
     job: &str,
     log: File,
     lock: &crate::instance::OwnedLock,
 ) -> io::Result<std::process::Child> {
-    // The worker starts daemons and windows, which raise their own limits.
-    let mut command = crate::descriptor_limit::companion(executable);
     command
         .arg("update-worker")
         .arg(job)
