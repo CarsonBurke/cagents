@@ -1755,6 +1755,8 @@ enum QueueTiming {
     ForSlot,
     /// Another's, held until the agent's account or model takes work again.
     ForAccess,
+    /// Another's, held until the version of cagents that took it is back.
+    ForNewer,
     /// Another's, which lets what the reader has queued go first.
     AfterReader,
     /// Held here until the conversation's provider, which stopped, runs
@@ -1837,6 +1839,10 @@ impl QueueTiming {
                 Some(Icon::Pending),
                 "The agent can't take work now. Sent once it can",
             ),
+            Self::ForNewer => (
+                Some(Icon::Pending),
+                "It needs a newer version of cagents. Sent once you have updated",
+            ),
             Self::AfterReader => (
                 Some(Icon::Pending),
                 "Sent once the messages you queued have gone",
@@ -1879,6 +1885,7 @@ impl QueueTiming {
             Self::WithUsage => "Waiting for usage",
             Self::ForSlot => "Waiting for an agent slot",
             Self::ForAccess => "Waiting",
+            Self::ForNewer => "Waiting for a newer cagents",
             Self::AfterReader => "After your messages",
             Self::OnceRunning => "Once the agent runs again",
             Self::Held | Self::Check => "Waiting for you",
@@ -1906,6 +1913,7 @@ impl QueueTiming {
             | Self::WithUsage
             | Self::ForSlot
             | Self::ForAccess
+            | Self::ForNewer
             | Self::AfterReader
             | Self::OnceRunning
             | Self::Held

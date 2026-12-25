@@ -638,12 +638,13 @@ impl Registry {
                         substr(json_extract(r.request, '$.prompt'), 1, ?2),
                         coalesce(json_array_length(r.request, '$.attachments'), 0),
                         json_extract(r.record, '$.provider_key') IS NOT NULL,
-                        {slot}, {held}
+                        {slot}, {held}, {newer}
                  FROM agent_runs r
                  WHERE r.agent = ?1 AND r.state = 'accepted' AND NOT ({SCHEDULED})
                  ORDER BY r.rowid",
                 slot = awaits_slot(),
                 held = limits::HELD,
+                newer = holds::WAITS_FOR_NEWER,
             ))
             .map_err(|error| error.to_string())?;
         let rows = query
@@ -656,6 +657,7 @@ impl Registry {
                     row.get::<_, bool>(4)?,
                     row.get::<_, bool>(5)?,
                     row.get::<_, bool>(6)?,
+                    row.get::<_, bool>(7)?,
                 ))
             })
             .and_then(Iterator::collect::<rusqlite::Result<Vec<_>>>)
@@ -663,9 +665,11 @@ impl Registry {
         // What stopped the run that holds up those behind it.
         let mut stopped = None;
         let mut waiting = Vec::new();
-        for (id, key, prompt, files, given, slot, held) in rows {
+        for (id, key, prompt, files, given, slot, held, newer) in rows {
             let id: RunId = id.parse().map_err(|_| "Stored agent run ID is invalid")?;
-            if held {
+            if newer {
+                stopped = Some(For::Newer);
+            } else if held && stopped != Some(For::Newer) {
                 stopped = Some(if limits::stopped_by_usage(&self.db, id)? {
                     For::Usage
                 } else {

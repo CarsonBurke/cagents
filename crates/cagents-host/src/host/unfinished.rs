@@ -1166,7 +1166,7 @@ impl Handle {
             let registry = registry
                 .as_ref()
                 .map(|registry| registry.lock().unwrap_or_else(PoisonError::into_inner));
-            let going_on = registry
+            let mut going_on = registry
                 .as_ref()
                 .map_or_else(
                     || Ok(Vec::new()),
@@ -1176,6 +1176,7 @@ impl Handle {
                     tracing::warn!(%error, "cannot read which agents go on after they were cut off");
                     Vec::new()
                 });
+            going_on.retain(|cut| !cut.waits_for_newer);
             let all = sessions(&going_on);
             let waiting = sessions(going_on.iter().filter(|cut| cut.waits));
             let mut inner = self.lock();

@@ -1033,6 +1033,9 @@ pub(in crate::host) struct CutRun {
     /// Whether it still waits to go on, rather than being under way in the
     /// process that took the agent over.
     pub waits: bool,
+    /// Whether it waits for a later version of cagents to be back, so that
+    /// this one doesn't have it go on.
+    pub waits_for_newer: bool,
 }
 
 impl CutRun {
@@ -1287,16 +1290,19 @@ impl Registry {
         Ok(stopped(&self.db, run)?.is_some_and(|stopped| stopped.cut))
     }
 
-    /// The runs that were cut off and that the daemon has go on by themselves.
+    /// The runs that were cut off and that the daemon has go on by themselves,
+    /// this one or a later version once it is back.
     pub(in crate::host) fn cut_off_runs_going_on(&self) -> Result<Vec<CutRun>, String> {
         let rows = self
             .db
             .prepare_cached(&format!(
-                "SELECT a.record, l.session, r.id, r.state = 'accepted' FROM agent_run_limits l
+                "SELECT a.record, l.session, r.id, r.state = 'accepted',
+                        r.state = 'accepted' AND {newer} FROM agent_run_limits l
                  JOIN agent_runs r ON r.id = l.run JOIN live_agents a ON a.id = r.agent
                  WHERE l.cut IN ({CUT}, {CUT_COUNTED})
                    AND (r.state = 'accepted'
-                        OR r.state IN ('running', 'waiting') AND a.session_id IS NOT l.session)"
+                        OR r.state IN ('running', 'waiting') AND a.session_id IS NOT l.session)",
+                newer = holds::WAITS_FOR_NEWER,
             ))
             .map_err(|error| error.to_string())?
             .query_map([], |row| {
@@ -1305,12 +1311,13 @@ impl Registry {
                     row.get::<_, String>(1)?,
                     row.get::<_, String>(2)?,
                     row.get::<_, bool>(3)?,
+                    row.get::<_, bool>(4)?,
                 ))
             })
             .and_then(Iterator::collect::<rusqlite::Result<Vec<_>>>)
             .map_err(|error| error.to_string())?;
         let mut runs = Vec::new();
-        for (agent, session, run, waits) in rows {
+        for (agent, session, run, waits, waits_for_newer) in rows {
             let agent = decode(&agent)?;
             if may_go_on(&self.db, &agent)? {
                 runs.push(CutRun {
@@ -1318,18 +1325,23 @@ impl Registry {
                     agent,
                     session: session.parse().map_err(|_| "Invalid stored session ID")?,
                     waits,
+                    waits_for_newer,
                 });
             }
         }
         Ok(runs)
     }
 
-    /// The processes those runs were cut off in.
+    /// The processes those runs were cut off in that this version has go on.
     pub(in crate::host) fn cut_off_sessions_going_on(
         &self,
     ) -> Result<BTreeSet<TerminalId>, String> {
         let runs = self.cut_off_runs_going_on()?;
-        Ok(runs.into_iter().map(|cut| cut.session).collect())
+        Ok(runs
+            .into_iter()
+            .filter(|cut| !cut.waits_for_newer)
+            .map(|cut| cut.session)
+            .collect())
     }
 
     /// The run of `agent` that waits to go on after it was cut off, while its
