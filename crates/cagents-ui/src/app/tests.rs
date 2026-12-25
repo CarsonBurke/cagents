@@ -11617,6 +11617,49 @@ mod repository_clone_navigation {
         assert!(app.inspector_sources.entries[&key].cancel.is_some());
     }
 
+    /// A worktree shown beside the one the panel is bound to is on a Git view
+    /// of its own, and only what that view needs is read for it.
+    #[tokio::test]
+    async fn a_worktree_beside_the_panels_goes_to_its_own_history() {
+        let fixture = Fixture::new().await;
+        let (mut app, first) = fixture.app(false, false).await;
+        app.workspace.resize_viewport(2400.0);
+        std::fs::write(fixture.root.join("other.txt"), "changed\n").unwrap();
+        let key = bind_sidebar(&mut app, &fixture, first);
+        read_again(&mut app, &fixture, &key, first).await;
+        let task = open_change(&mut app, &key, "other.txt", ChangeArea::Unstaged);
+        settle(&mut app, task).await;
+        let elsewhere = PathBuf::from("/fixture/elsewhere");
+        app.sidebar_model.projects[0]
+            .worktrees
+            .push(SidebarWorktree::from_durable(
+                WorktreeId::new(),
+                elsewhere.clone(),
+                None,
+            ));
+        app.active_workspace = Some(elsewhere);
+        drop(app.rebind_source_control());
+        assert!(app.inspector_sources.entries.contains_key(&key));
+        let bound = app.sidebar_state.active_worktree().unwrap().clone();
+        assert_ne!(bound, key);
+
+        let tab = |key: &ActiveWorktreeKey| SidebarAction::SetChangesTab {
+            key: key.clone(),
+            tab: sidebar::ChangesTab::History,
+        };
+        let asked = |app: &Cagents| {
+            app.inspector_sources.entries[&key]
+                .model
+                .history_requested()
+        };
+        drop(app.update_sidebar(tab(&bound)));
+        drop(app.rebind_source_control());
+        assert!(!asked(&app));
+        drop(app.update_sidebar(tab(&key)));
+        drop(app.rebind_source_control());
+        assert!(asked(&app));
+    }
+
     /// A worktree read without its untracked files, as beside another whose
     /// section is folded, is read again once the panel shows it with that
     /// section open, and until then nothing takes those files along.

@@ -18624,6 +18624,117 @@ fn going_back_to_a_worktree_finds_its_panel_as_it_was_left() {
     assert_eq!(state.worktree_view, WorktreeView::default());
 }
 
+/// Two inspectors on two worktrees are each filtered, folded and paged by
+/// themselves, and neither takes the other's view when focus moves.
+#[test]
+fn an_inspector_beside_the_panel_keeps_a_view_of_its_own() {
+    let model = panel_model();
+    let mut state = panel_state(&model);
+    let mut clean = snapshot();
+    clean.status.entries.clear();
+    // The first read opened the panel on Branch.
+    state.settle_changes_tab(&SourceControlModel::ready(main_key(), &clean));
+    let bound = state.worktree_view.clone();
+    state.set_secondary_worktrees(HashSet::from([fix_key()]));
+    let scope = ChangeTreeScope::Area(ChangeArea::Unstaged);
+    for action in [
+        SidebarAction::SetChangesTab {
+            key: fix_key(),
+            tab: ChangesTab::History,
+        },
+        SidebarAction::FilesQueryChanged {
+            key: fix_key(),
+            query: "sidebar".into(),
+        },
+        SidebarAction::FilesPage {
+            key: fix_key(),
+            page: 2,
+        },
+        SidebarAction::ToggleSection {
+            key: fix_key(),
+            section: PanelSection::Unstaged,
+        },
+        SidebarAction::ToggleDirectory {
+            key: fix_key(),
+            path: repo_path("src"),
+        },
+        SidebarAction::ToggleChangeDirectory {
+            key: fix_key(),
+            scope,
+            path: repo_path("src"),
+            innermost: repo_path("src"),
+        },
+        SidebarAction::ChangePage {
+            key: fix_key(),
+            scope,
+            page: 1,
+        },
+        SidebarAction::OpenFile {
+            key: fix_key(),
+            path: repo_path("src/app.rs"),
+        },
+    ] {
+        state.apply(&action);
+        assert_eq!(state.worktree_view, bound, "{action:?}");
+    }
+    let beside = state.view_for(&fix_key()).clone();
+    assert_eq!(beside.changes_tab, ChangesTab::History);
+    assert_eq!(beside.files_query, "sidebar");
+    assert_eq!(beside.files_page, 2);
+    assert_eq!(beside.change_pages.get(&scope), Some(&1));
+    assert!(beside.panel_selection.is_some());
+
+    // Each is drawn as it was left, whichever is focused.
+    let sources = [main_key(), fix_key()].map(|key| SourceControlModel::ready(key, &snapshot()));
+    let filters = |state: &SidebarState| {
+        [0, 1].map(|index| {
+            let panel = files_inspector_panel_for(
+                &model,
+                state,
+                Some(&sources[index]),
+                PanelScope::Standalone,
+                false,
+            );
+            laid_out_texts(panel.body, Size::new(380.0, 4000.0))
+                .iter()
+                .any(|(text, _)| text == "README.md")
+        })
+    };
+    assert_eq!(filters(&state), [true, false]);
+    assert!(state.sync_active_worktree(&model, &focus_on(&fix_key())));
+    state.set_secondary_worktrees(HashSet::from([main_key()]));
+    assert_eq!(state.worktree_view, beside);
+    assert_eq!(state.view_for(&main_key()), &bound);
+    assert_eq!(filters(&state), [true, false]);
+
+    // Left off screen, only the tab the user didn't choose is forgotten.
+    state.set_secondary_worktrees(HashSet::new());
+    assert_eq!(state.changes_tab_for(&main_key()), ChangesTab::Changes);
+}
+
+/// Views of worktrees gone from the screen make room, not those on it.
+#[test]
+fn a_view_on_screen_is_not_the_one_dropped() {
+    let mut state = panel_state(&panel_model());
+    let filter = |key: ActiveWorktreeKey| SidebarAction::FilesQueryChanged {
+        key,
+        query: "kept".into(),
+    };
+    state.set_secondary_worktrees(HashSet::from([fix_key()]));
+    state.apply(&filter(fix_key()));
+    let visited = |index: usize| ActiveWorktreeKey {
+        worktree_id: WorktreeId::new(),
+        canonical_path: format!("/repo/visited-{index}").into(),
+        ..fix_key()
+    };
+    for index in 0..100 {
+        state.apply(&filter(visited(index)));
+    }
+    assert_eq!(state.files_query_for(&fix_key()), "kept");
+    assert_eq!(state.files_query_for(&visited(0)), "");
+    assert_eq!(state.files_query_for(&visited(99)), "kept");
+}
+
 #[test]
 fn submitted_commit_clears_only_its_revision_even_while_parked() {
     let model = panel_model();

@@ -790,10 +790,11 @@ impl Cagents {
         Task::batch(tasks)
     }
 
-    /// Whether the panel's read lists untracked files, and so whether their
+    /// Whether the read of `key` lists untracked files, and so whether their
     /// changes are worth watching for.
-    pub(super) fn source_control_reads_untracked(&self) -> bool {
-        self.sidebar_state.section_expanded(PanelSection::Untracked)
+    pub(super) fn source_control_reads_untracked(&self, key: &ActiveWorktreeKey) -> bool {
+        self.sidebar_state
+            .section_expanded_for(key, PanelSection::Untracked)
             || self.any_inspector_shows_files()
     }
 

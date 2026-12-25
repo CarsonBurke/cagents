@@ -96,7 +96,8 @@ impl Cagents {
     /// Whether `key`'s Untracked section is open over a read that left its
     /// files out, as one made beside another worktree with it folded does.
     pub(super) fn untracked_owed(&self, key: &ActiveWorktreeKey) -> bool {
-        self.sidebar_state.section_expanded(PanelSection::Untracked)
+        self.sidebar_state
+            .section_expanded_for(key, PanelSection::Untracked)
             && self
                 .source_control_model(key)
                 .is_some_and(SourceControlModel::untracked_unread)
@@ -107,12 +108,13 @@ impl Cagents {
     /// not worth one. Covers both the primary bound worktree and any open
     /// secondary inspector's Git worktree.
     pub(super) fn load_pending_history(&mut self) -> Task<Message> {
-        if self.sidebar_state.changes_tab() != sidebar::ChangesTab::History {
-            return Task::none();
-        }
+        let shown = |state: &SidebarState, key: &ActiveWorktreeKey| {
+            state.changes_tab_for(key) == sidebar::ChangesTab::History
+        };
         let mut tasks = Vec::new();
         if !self.active_folder_scope()
             && let Some(source) = self.sidebar_model.source_control.as_mut()
+            && shown(&self.sidebar_state, &source.key)
             && source.wants_history()
             && !source.history_requested()
         {
@@ -130,7 +132,8 @@ impl Cagents {
             .entries
             .iter()
             .filter(|(key, entry)| {
-                !self.folder_scope(key)
+                shown(&self.sidebar_state, key)
+                    && !self.folder_scope(key)
                     && entry.model.wants_history()
                     && !entry.model.history_requested()
             })
@@ -599,7 +602,7 @@ impl Cagents {
         if self.folder_scope(&key) {
             let expanded = self
                 .sidebar_state
-                .expanded_directory_paths()
+                .expanded_directory_paths_for(&key)
                 .map(|path| path.as_path().to_path_buf())
                 .collect::<Vec<_>>();
             let previous = self
@@ -607,10 +610,11 @@ impl Cagents {
                 .entries
                 .get(&key)
                 .and_then(|entry| entry.model.folder_listing().cloned());
+            let query = self.sidebar_state.files_query_for(&key).to_owned();
             return source_control_ui::folder_task(
                 key,
                 request,
-                self.sidebar_state.files_query().to_owned(),
+                query,
                 expanded,
                 remote,
                 previous,
@@ -630,7 +634,9 @@ impl Cagents {
             });
         }
         let worktree = key.canonical_path.clone();
-        let untracked_changes = self.sidebar_state.section_expanded(PanelSection::Untracked);
+        let untracked_changes = self
+            .sidebar_state
+            .section_expanded_for(&key, PanelSection::Untracked);
         let browse_files = self.worktree_shows_files(&key);
         let options = crate::repository::SnapshotOptions {
             untracked_changes,
@@ -652,7 +658,7 @@ impl Cagents {
         let (previous, previous_digest) = source_control_ui::kept_source(bound, tree);
         let expanded = self
             .sidebar_state
-            .expanded_directory_paths()
+            .expanded_directory_paths_for(&key)
             .cloned()
             .collect::<Vec<_>>();
         let key_for_read = key.clone();

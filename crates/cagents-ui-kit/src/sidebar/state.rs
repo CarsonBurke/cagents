@@ -3,6 +3,20 @@ use super::*;
 /// How many worktrees' views are kept for going back to.
 const PARKED_VIEWS: usize = 64;
 
+impl WorktreeView {
+    fn section_expanded(&self, section: PanelSection) -> bool {
+        self.toggled_sections.contains(&section) != section.expanded_by_default()
+    }
+
+    /// Has the next read pick the tab again, unless the user chose it.
+    fn forget_picked_tab(&mut self) {
+        if !self.changes_tab_chosen {
+            self.changes_tab = ChangesTab::default();
+            self.changes_tab_settled = false;
+        }
+    }
+}
+
 impl SidebarState {
     /// Clears the count of attention rebuilds, so two states compare by
     /// what they hold rather than by how often they were rebuilt.
@@ -391,6 +405,10 @@ impl SidebarState {
 
     pub fn files_filter_open(&self) -> bool {
         self.worktree_view.files_filter_open
+    }
+
+    pub fn files_filter_open_for(&self, key: &ActiveWorktreeKey) -> bool {
+        self.view_for(key).files_filter_open
     }
 
     /// Unfolds `project`, leaving the search and filter as they are.
@@ -1781,16 +1799,16 @@ impl SidebarState {
         }
     }
 
-    /// Marks what was just opened in `key`, unless the panel shows another
-    /// worktree, whose file of the same name it is not.
+    /// Marks what was just opened in `key`, if it is on screen, and not a file
+    /// of the same name in another worktree.
     fn select_opened(
         &mut self,
         key: &ActiveWorktreeKey,
         path: &RepoPath,
         basis: Option<DiffBasis>,
     ) {
-        if self.is_primary_worktree(key) {
-            self.worktree_view.panel_selection = Some(PanelSelection {
+        if self.is_primary_worktree(key) || self.is_active_worktree(key) {
+            self.view_mut_for(key).panel_selection = Some(PanelSelection {
                 path: path.clone(),
                 basis,
             });
@@ -1803,6 +1821,13 @@ impl SidebarState {
 
     pub fn expanded_directory_paths(&self) -> impl Iterator<Item = &RepoPath> {
         self.worktree_view.expanded_directories.iter()
+    }
+
+    pub fn expanded_directory_paths_for(
+        &self,
+        key: &ActiveWorktreeKey,
+    ) -> impl Iterator<Item = &RepoPath> {
+        self.view_for(key).expanded_directories.iter()
     }
 
     pub fn query(&self) -> &str {
@@ -1886,6 +1911,10 @@ impl SidebarState {
         &self.worktree_view.files_query
     }
 
+    pub fn files_query_for(&self, key: &ActiveWorktreeKey) -> &str {
+        &self.view_for(key).files_query
+    }
+
     pub fn commit_message(&self) -> &str {
         &self.commit_draft.message
     }
@@ -1898,6 +1927,55 @@ impl SidebarState {
     /// git confirmations (abort, conflict markers) apply to them too.
     pub fn set_secondary_worktrees(&mut self, keys: HashSet<ActiveWorktreeKey>) {
         self.secondary_worktrees = keys;
+        let on_screen = &self.secondary_worktrees;
+        self.parked_views.retain_mut(|(path, view)| {
+            if on_screen.iter().any(|key| key.canonical_path == *path) {
+                return true;
+            }
+            view.forget_picked_tab();
+            *view != WorktreeView::default()
+        });
+    }
+
+    /// How the panel or another inspector shows `key`.
+    pub(super) fn view_for(&self, key: &ActiveWorktreeKey) -> &WorktreeView {
+        if self.is_primary_worktree(key) {
+            return &self.worktree_view;
+        }
+        self.parked_views
+            .iter()
+            .find(|(path, _)| *path == key.canonical_path)
+            .map_or(&self.unopened_view, |(_, view)| view)
+    }
+
+    fn view_mut_for(&mut self, key: &ActiveWorktreeKey) -> &mut WorktreeView {
+        if self.is_primary_worktree(key) {
+            return &mut self.worktree_view;
+        }
+        let parked = self
+            .parked_views
+            .iter()
+            .position(|(path, _)| *path == key.canonical_path);
+        let index = parked.unwrap_or_else(|| {
+            self.park_view(key.canonical_path.clone(), WorktreeView::default());
+            self.parked_views.len() - 1
+        });
+        &mut self.parked_views[index].1
+    }
+
+    /// Keeps `view` as the latest, in place of the oldest not on screen.
+    fn park_view(&mut self, path: PathBuf, view: WorktreeView) {
+        if self.parked_views.len() >= PARKED_VIEWS
+            && let Some(oldest) = self.parked_views.iter().position(|(parked, _)| {
+                !self
+                    .secondary_worktrees
+                    .iter()
+                    .any(|key| key.canonical_path == *parked)
+            })
+        {
+            self.parked_views.remove(oldest);
+        }
+        self.parked_views.push_back((path, view));
     }
 
     pub(super) fn is_primary_worktree(&self, key: &ActiveWorktreeKey) -> bool {
@@ -2372,30 +2450,24 @@ impl SidebarState {
     }
 
     /// Parks how the panel shows the worktree it is leaving, and shows `next`
-    /// as it was left.
+    /// as it was left, or as another inspector shows it.
     fn switch_worktree_view(&mut self, next: Option<&ActiveWorktreeKey>) {
-        let mut left = std::mem::take(&mut self.worktree_view);
-        // A tab picked from a read is picked again from the next one.
-        if !left.changes_tab_chosen {
-            left.changes_tab = ChangesTab::default();
-            left.changes_tab_settled = false;
-        }
+        let left = std::mem::take(&mut self.worktree_view);
         if let Some(previous) = &self.active_worktree
             && left != WorktreeView::default()
         {
-            if self.parked_views.len() == PARKED_VIEWS {
-                self.parked_views.pop_front();
-            }
-            self.parked_views
-                .push_back((previous.canonical_path.clone(), left));
+            self.park_view(previous.canonical_path.clone(), left);
         }
         if let Some(next) = next
             && let Some(index) = self
                 .parked_views
                 .iter()
                 .position(|(path, _)| *path == next.canonical_path)
-            && let Some((_, view)) = self.parked_views.remove(index)
+            && let Some((_, mut view)) = self.parked_views.remove(index)
         {
+            if !self.secondary_worktrees.contains(next) {
+                view.forget_picked_tab();
+            }
             self.worktree_view = view;
         }
     }
@@ -2407,6 +2479,11 @@ impl SidebarState {
     /// [`ChangesTab::History`], and nothing else in the panel asks for one.
     pub fn changes_tab(&self) -> ChangesTab {
         self.worktree_view.changes_tab
+    }
+
+    /// Which Git view the inspector showing `key` is on.
+    pub fn changes_tab_for(&self, key: &ActiveWorktreeKey) -> ChangesTab {
+        self.view_for(key).changes_tab
     }
 
     /// Picks the Git view for a worktree the panel has just bound, once its
@@ -2437,9 +2514,10 @@ impl SidebarState {
     /// worktree. A view with rows, or one the user chose, stays. Call it
     /// once the branch comparison is known: a model just read has none yet.
     pub fn leave_empty_branch(&mut self, source: &SourceControlModel) {
-        if !self.worktree_view.changes_tab_chosen
-            && self.worktree_view.changes_tab == ChangesTab::Branch
-            && self.active_worktree.as_ref() == Some(&source.key)
+        let view = self.view_for(&source.key);
+        if !view.changes_tab_chosen
+            && view.changes_tab == ChangesTab::Branch
+            && self.is_active_worktree(&source.key)
             && source.has_uncommitted_changes()
             && match &source.branch_changes {
                 BranchChanges::Ready(branch) => branch.listed().next().is_none(),
@@ -2447,7 +2525,7 @@ impl SidebarState {
                 BranchChanges::Loading(_) | BranchChanges::Error { .. } => false,
             }
         {
-            self.worktree_view.changes_tab = ChangesTab::Changes;
+            self.view_mut_for(&source.key).changes_tab = ChangesTab::Changes;
         }
     }
 
@@ -2457,7 +2535,11 @@ impl SidebarState {
     /// group is not worth the untracked walk, so the application reloads when
     /// this changes.
     pub fn section_expanded(&self, section: PanelSection) -> bool {
-        self.worktree_view.toggled_sections.contains(&section) != section.expanded_by_default()
+        self.worktree_view.section_expanded(section)
+    }
+
+    pub fn section_expanded_for(&self, key: &ActiveWorktreeKey, section: PanelSection) -> bool {
+        self.view_for(key).section_expanded(section)
     }
 
     pub fn select_checkout_row(&mut self, row: SelectionRow) {
@@ -2569,50 +2651,51 @@ impl SidebarState {
                     self.nav.selection = selection;
                 }
             }
-            SidebarAction::ToggleSection { section, .. } => {
-                toggle_membership(&mut self.worktree_view.toggled_sections, *section);
+            SidebarAction::ToggleSection { key, section } => {
+                toggle_membership(&mut self.view_mut_for(key).toggled_sections, *section);
             }
             SidebarAction::ToggleSourceControlPanel { .. } => self.panel_open = !self.panel_open,
-            SidebarAction::FilesPage { page, .. } => self.worktree_view.files_page = *page,
-            SidebarAction::FilesQueryChanged { query, .. } => {
-                self.worktree_view.files_page = 0;
-                self.worktree_view.files_query.clone_from(query);
-                self.worktree_view.files_filter_open = true;
+            SidebarAction::FilesPage { key, page } => self.view_mut_for(key).files_page = *page,
+            SidebarAction::FilesQueryChanged { key, query } => {
+                let view = self.view_mut_for(key);
+                view.files_page = 0;
+                view.files_query.clone_from(query);
+                view.files_filter_open = true;
             }
-            SidebarAction::ToggleFilesFilter { .. } => {
-                self.worktree_view.files_page = 0;
-                self.worktree_view.files_filter_open = !self.worktree_view.files_filter_open;
-                if !self.worktree_view.files_filter_open {
-                    self.worktree_view.files_query.clear();
+            SidebarAction::ToggleFilesFilter { key } => {
+                let view = self.view_mut_for(key);
+                view.files_page = 0;
+                view.files_filter_open = !view.files_filter_open;
+                if !view.files_filter_open {
+                    view.files_query.clear();
                 }
             }
             SidebarAction::SetChangeListMode { mode, .. } => {
                 self.change_list_mode = *mode;
                 self.change_list_mode_chosen = true;
             }
-            SidebarAction::SetChangesTab { tab, .. } => {
-                self.worktree_view.changes_tab = *tab;
-                self.worktree_view.changes_tab_settled = true;
-                self.worktree_view.changes_tab_chosen = true;
+            SidebarAction::SetChangesTab { key, tab } => {
+                let view = self.view_mut_for(key);
+                view.changes_tab = *tab;
+                view.changes_tab_settled = true;
+                view.changes_tab_chosen = true;
             }
             SidebarAction::SetWorktreePanel { .. } => {}
-            SidebarAction::ToggleDirectory { path, .. } => {
-                if !self.worktree_view.expanded_directories.remove(path) {
-                    self.worktree_view.expanded_directories.insert(path.clone());
+            SidebarAction::ToggleDirectory { key, path } => {
+                let view = self.view_mut_for(key);
+                if !view.expanded_directories.remove(path) {
+                    view.expanded_directories.insert(path.clone());
                 }
             }
             SidebarAction::ToggleChangeDirectory {
+                key,
                 scope,
                 path,
                 innermost,
-                ..
             } => {
-                self.worktree_view.change_pages.remove(scope);
-                let collapsed = self
-                    .worktree_view
-                    .collapsed_change_directories
-                    .entry(*scope)
-                    .or_default();
+                let view = self.view_mut_for(key);
+                view.change_pages.remove(scope);
+                let collapsed = view.collapsed_change_directories.entry(*scope).or_default();
                 toggle_folded(collapsed, path, innermost);
             }
             SidebarAction::OpenFile { key, path } => self.select_opened(key, path, None),
@@ -2726,8 +2809,8 @@ impl SidebarState {
                     _ => {}
                 }
             }
-            SidebarAction::ChangePage { scope, page, .. } => {
-                self.worktree_view.change_pages.insert(*scope, *page);
+            SidebarAction::ChangePage { key, scope, page } => {
+                self.view_mut_for(key).change_pages.insert(*scope, *page);
             }
             SidebarAction::ClearPickedChanges { key } => {
                 self.change_selection
@@ -2779,8 +2862,8 @@ impl SidebarState {
                 }
             }
             // Its new row shows where the changes went.
-            SidebarAction::Stash { .. } => {
-                self.worktree_view
+            SidebarAction::Stash { key } => {
+                self.view_mut_for(key)
                     .toggled_sections
                     .insert(PanelSection::Stashes);
             }

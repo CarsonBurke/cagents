@@ -934,6 +934,7 @@ impl Cagents {
         };
         self.sidebar_state.retain_picked_changes(&entry.model);
         self.sidebar_state.adopt_operation_message(&entry.model);
+        self.sidebar_state.leave_empty_branch(&entry.model);
         if let Some(status) = status {
             self.apply_worktree_status(&key, &status);
         }

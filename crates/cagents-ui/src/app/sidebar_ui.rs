@@ -785,7 +785,7 @@ impl Cagents {
             }
             SidebarAction::ToggleFilesFilter { key } => {
                 let scope = self.inspector_panel_scope();
-                let followup = if self.sidebar_state.files_filter_open() {
+                let followup = if self.sidebar_state.files_filter_open_for(&key) {
                     widget::text_input::focus(sidebar::files_filter_focus_id_for(scope, &key))
                         .map(cosmic::Action::App)
                 } else if self.folder_scope(&key) {

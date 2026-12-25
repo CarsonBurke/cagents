@@ -4286,9 +4286,11 @@ pub struct SidebarState {
     active_worktree: Option<ActiveWorktreeKey>,
     /// How the panel shows `active_worktree`.
     worktree_view: WorktreeView,
-    /// How the worktrees shown before it were left, latest last, so going
-    /// back to one finds it the same.
+    /// How other inspectors show their worktrees, and how the worktrees shown
+    /// before were left, latest last, so going back to one finds it the same.
     parked_views: VecDeque<(PathBuf, WorktreeView)>,
+    /// How a worktree nothing was opened or folded in is shown.
+    unopened_view: WorktreeView,
     /// A worktree the panel shows in place of the one focus names, such as
     /// the one chosen in the context inspector.
     panel_pin: Option<PathBuf>,
