@@ -446,9 +446,16 @@ impl Deliveries {
     }
 }
 
+pub const FILE_NAME: &str = "chat-deliveries.sqlite3";
+
+/// Opens the copy of a ledger at `path` as a start does.
+pub fn try_out(path: &Path) -> Result<(), String> {
+    Ledger::at(path).map(drop)
+}
+
 fn ledger_path() -> Result<PathBuf, String> {
     let dirs = crate::instance::project_dirs().ok_or("the data directory is unavailable")?;
-    Ok(dirs.data_dir().join("chat-deliveries.sqlite3"))
+    Ok(dirs.data_dir().join(FILE_NAME))
 }
 
 fn initialize(db: &Connection) -> rusqlite::Result<()> {

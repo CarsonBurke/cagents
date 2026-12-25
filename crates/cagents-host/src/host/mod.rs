@@ -60,6 +60,7 @@ mod service;
 #[cfg(all(test, target_os = "linux"))]
 mod shutdown_tests;
 mod state;
+mod try_out;
 mod unfinished;
 mod update_recovery;
 #[cfg(all(test, target_os = "linux"))]
@@ -308,6 +309,8 @@ impl From<PlatformError> for HostError {
         Self::Platform(error.to_string())
     }
 }
+
+pub use try_out::{Outcome as TriedOut, try_out};
 
 /// Private retained-provider owner mode. Invoke before ordinary daemon setup;
 /// its captured account context and cleanup status belong to the launch owner.
@@ -1366,6 +1369,15 @@ fn open_workspace(
             "the agent concurrency limit cannot be configured; the default applies"
         ),
     }
+    prepare_workspace(registry, require_durable_workspace, managed_candidate)
+}
+
+/// Does a start's own work in `registry` and opens its writers.
+fn prepare_workspace(
+    mut registry: model::Registry,
+    require_durable_workspace: bool,
+    managed_candidate: bool,
+) -> io::Result<(state::WorkspaceConnections, bool)> {
     // A failed best-effort repair leaves the old strips readable. Only the
     // strict Darwin cutover requires this repair as part of its publication.
     let repaired = match registry.adopt_worktree_views() {

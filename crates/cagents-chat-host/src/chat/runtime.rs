@@ -39,7 +39,9 @@ pub mod courier_tests;
 mod delivery;
 mod login_probe;
 use crate::chat::DeliveryKey;
-pub use delivery::{Deliveries, Delivery, Unanswered};
+pub use delivery::{
+    Deliveries, Delivery, FILE_NAME as DELIVERIES_FILE_NAME, Unanswered, try_out as try_deliveries,
+};
 mod actor;
 mod execution;
 mod handle;
