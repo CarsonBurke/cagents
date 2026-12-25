@@ -35,8 +35,8 @@ use crate::model::TerminalExit;
 #[cfg(test)]
 use cagents_terminal_client::HostedTerminalHandle;
 use cagents_terminal_client::TerminalSurface;
+use cagents_ui_kit::command_text;
 use cagents_ui_terminal::TerminalWidget;
-use cagents_ui_transcript::command_text;
 mod computer_wake;
 mod context_sections;
 mod daemon_health_ui;
@@ -759,8 +759,13 @@ impl Cagents {
     fn focus_strip_card(&mut self, id: CardId) -> Task<Message> {
         match self.workspace.focus(id) {
             Ok(update) => {
-                let claim =
-                    self.open_automation_pane_for_input(id, || automation_pane::Interaction::Read);
+                // Nobody means to read or type in a pane they didn't ask for.
+                let claim = if self.shows_unasked().is_some() {
+                    None
+                } else {
+                    self.input_focus.arriving = None;
+                    self.open_automation_pane_for_input(id, || automation_pane::Interaction::Read)
+                };
                 // The toolbar holds the keyboard while an offscreen pane
                 // travels into view. Its eventual handoff can only take the
                 // keyboard from there, even if a model reply mounts the pane.
@@ -2184,6 +2189,17 @@ impl Application for Cagents {
                 .then_some(Message::NotificationUi(notification_ui::Action::Used))
             }));
         }
+        if self.has_landing() {
+            // Wherever it lands: what is typed next isn't for the lost pane.
+            subscriptions.push(event::listen_with(|event, _, _| {
+                matches!(
+                    event,
+                    iced::Event::Mouse(iced::mouse::Event::ButtonPressed(_))
+                        | iced::Event::Touch(iced::touch::Event::FingerPressed { .. })
+                )
+                .then_some(Message::Landing(keyboard_focus::LandingEvent::Pressed))
+            }));
+        }
         subscriptions.extend(self.device_health_subscription());
         subscriptions.extend(part!("device mirrors", self.device_mirror_subscription()));
         if let Some(session) = &self.session {
@@ -2489,8 +2505,12 @@ impl Application for Cagents {
         // Every press in the window, so that a popover dismissed by a press
         // its own surface never saw, such as on its toggle, still knows
         // whether the reader is on the keyboard: see `return_focus`.
+        let quick_chat_keys = self.quick_chat_keys();
+        let keys_without_a_pane = self.keys_without_a_pane();
         let surface = crate::interaction::window_input_reporting_steps(
-            crate::interaction::window_key(crate::ui_trace::root(surface), self.quick_chat_keys()),
+            crate::interaction::window_key(crate::ui_trace::root(surface), move |event| {
+                quick_chat_keys(event).or_else(|| keys_without_a_pane(event))
+            }),
             self.core.keyboard_nav() && !self.modal_is_open(),
             Message::FocusStepped,
         );
@@ -2631,6 +2651,7 @@ impl Application for Cagents {
             task
         };
         self.cancel_stale_terminal_transfers();
+        self.cancel_stale_device_opens();
         // An agent can come to wait, or be answered, without owing the
         // projection that names the window.
         let task = match self.sync_waiting_in_title() {
@@ -2651,6 +2672,7 @@ impl Application for Cagents {
         };
         self.sync_refresh_reconciliation_deadline();
         self.attention_scope_changed = enclosing_scope_changed;
+        self.note_shell();
         key_filter::publish(self.key_interest());
         if key_arrived {
             // After the publish, so the filter reads this key's effect.
