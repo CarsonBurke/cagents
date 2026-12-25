@@ -35,8 +35,11 @@ const NO_RECORDED_WORK: &str =
 pub(super) fn show(
     subject: &str,
     project: Option<PathBuf>,
+    limit: Option<usize>,
     context: &ServiceRequestContext,
 ) -> Result<CommandOutput, AppError> {
+    let program = format::program();
+    let show_all = show_all_command(&program, subject, project.as_deref());
     let shown = read(
         &mut Daemon::connect(context, false)?,
         Subject::parse(subject),
@@ -48,9 +51,40 @@ pub(super) fn show(
         "work.show",
         shown,
         human_output(),
-        |shown| show_human(&shown, &format::program(), budget::line_width(), now_ms),
+        |shown| {
+            show_human(
+                &shown,
+                &program,
+                &show_all,
+                budget::line_width(),
+                limit,
+                now_ms,
+            )
+        },
         |shown| show_json(&shown, now_ms),
     ))
+}
+
+/// The command that lists every session that worked on `subject`.
+fn show_all_command(program: &str, subject: &str, project: Option<&std::path::Path>) -> String {
+    let mut command = format!("{program} work show");
+    if let Some(project) = project {
+        let project = project.display().to_string();
+        let separator = if project.starts_with('-') { '=' } else { ' ' };
+        command.push_str(&format!(
+            " --project{separator}{}",
+            format::shell_word(&project)
+        ));
+    }
+    if subject.starts_with('-') {
+        command.push_str(" --limit 0 -- ");
+        command.push_str(&format::shell_word(subject));
+    } else {
+        command.push(' ');
+        command.push_str(&format::shell_word(subject));
+        command.push_str(" --limit 0");
+    }
+    command
 }
 
 /// What the daemon says of `subject`, in the project a command covers.
@@ -172,7 +206,14 @@ fn incomplete(shown: &Shown) -> bool {
 /// What was asked for and how it stands, a row for each session that worked
 /// on it, its holder first, and each that is in its worktree, and then what
 /// may be missing from that.
-fn show_human(shown: &Shown, program: &str, width: usize, now_ms: u64) -> String {
+fn show_human(
+    shown: &Shown,
+    program: &str,
+    show_all: &str,
+    width: usize,
+    limit: Option<usize>,
+    now_ms: u64,
+) -> String {
     let contributors: Vec<&Contributor> = shown.holder.iter().chain(&shown.others).collect();
     let ids: Vec<String> = contributors
         .iter()
@@ -221,7 +262,7 @@ fn show_human(shown: &Shown, program: &str, width: usize, now_ms: u64) -> String
             ]
         })
         .collect::<Vec<_>>();
-    let (rows, omitted) = budget::page(rows, None);
+    let (rows, omitted) = budget::page(rows, limit);
     let mut sessions = budget::fitted_table(
         ["SESSION", "PROVIDER", "STATE", "LAST DID", "CONTEXT"],
         rows,
@@ -282,9 +323,16 @@ fn show_human(shown: &Shown, program: &str, width: usize, now_ms: u64) -> String
         human.push_str("\n\n");
         human.push_str(&notes.join("\n"));
     }
-    if let Some((command, does)) = next_step(shown, program, length) {
+    let mut steps = Vec::new();
+    if omitted > 0 {
+        steps.push((show_all.to_owned(), "lists them all"));
+    }
+    if let Some(step) = next_step(shown, program, length) {
+        steps.push(step);
+    }
+    if !steps.is_empty() {
         human.push('\n');
-        human.push_str(&format::hint(&[(command, does)]));
+        human.push_str(&format::hint(&steps));
     }
     human
 }
@@ -398,9 +446,10 @@ fn titled(title: Option<&str>) -> Option<String> {
         .map(|title| format!("\"{}\"", format::plain(title)))
 }
 
-/// How to reach who holds it: by a message, or, once its agent has exited,
-/// through what its conversation says. A closed session's can't be read, and
-/// one that moved on has another conversation.
+/// How to reach who holds it: what it asks while it waits, its conversation
+/// once it failed, crashed, was cut off or exited (where that provider's
+/// chat can be read), and otherwise a message. A closed session's can't be
+/// read, and one that moved on has another conversation.
 fn next_step(shown: &Shown, program: &str, length: usize) -> Option<(String, &'static str)> {
     let holder = shown
         .holder
@@ -410,10 +459,19 @@ fn next_step(shown: &Shown, program: &str, length: usize) -> Option<(String, &'s
     let id = format::prefix(&id, length);
     match holder.state {
         Standing::Closed => None,
-        Standing::Exited => Some((
-            format!("{program} transcript {id}"),
-            "reads its holder's chat",
+        Standing::Waiting => Some((
+            format!("{program} agent requests {id}"),
+            "lists what its holder asks",
         )),
+        Standing::Exited | Standing::Failed | Standing::Crashed | Standing::CutOff => {
+            // Omp conversations cannot be read back yet.
+            (holder.provider != Some(Provider::Omp)).then(|| {
+                (
+                    format!("{program} transcript {id}"),
+                    "reads its holder's chat",
+                )
+            })
+        }
         _ => Some((
             format!("{program} send {id} MESSAGE"),
             "messages its holder",

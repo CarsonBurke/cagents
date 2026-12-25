@@ -103,11 +103,11 @@ where
         self.diagnostics
     }
 
-    fn admit(&self, _: &Device, no_start: bool, waiting_since: Option<SystemTime>) -> Admission {
+    fn admit(&self, _: &Device, unattended: bool, waiting_since: Option<SystemTime>) -> Admission {
         self.destination
             .as_ref()
             .map_or(Admission::Start(Plan::default()), |destination| {
-                destination.admission(no_start, waiting_since, || true, SystemTime::now())
+                destination.admission(unattended, waiting_since, || true, SystemTime::now())
             })
     }
 
@@ -1017,6 +1017,62 @@ fn a_device_known_down_fails_unattended_connections_without_dialling() {
     });
     round_trip(&mut explicit.connect(), b"anyone there");
     assert_eq!(explicit.sessions.load(Ordering::SeqCst), 1);
+}
+
+/// A silent session on an explicit (`no_start = false`) bridge with no new
+/// connections waiting still honors the shared down backoff rather than
+/// dialling on every retry, and replaces the session once the backoff expires.
+#[test]
+fn an_unattended_replacement_on_an_explicit_bridge_honors_down_backoff() {
+    let runtime = tempfile::tempdir().unwrap();
+    let destination = || Destination::in_directory(runtime.path(), "fixture").unwrap();
+    let held = Arc::new(AtomicBool::new(false));
+    let stalled = held.clone();
+    let bridge = Bridge::admitted_by(
+        CarrierDiagnostics::Ssh,
+        Some(destination()),
+        false,
+        move |session| {
+            let link = device(Arc::new(echo_daemon), false);
+            Ok(if session == 0 {
+                stalling(link, stalled.clone())
+            } else {
+                link
+            })
+        },
+    );
+    let mut open = bridge.connect();
+    round_trip(&mut open, b"before the stall");
+    assert_eq!(bridge.sessions.load(Ordering::SeqCst), 1);
+
+    // Backdate a slow failure so the 15 s backoff expires in 3 s: long enough
+    // to span WAKE_DEADLINE and REPLACE_RETRY with comfortable margin, short
+    // enough to observe recovery once it expires.
+    let at = SystemTime::now() - Duration::from_secs(12);
+    destination()
+        .record_down(
+            "connect to host fixture port 22: Connection timed out",
+            at - Duration::from_secs(15),
+            at,
+        )
+        .unwrap();
+    held.store(true, Ordering::SeqCst);
+    bridge.sleep();
+
+    thread::sleep(WAKE_DEADLINE + REPLACE_RETRY);
+    assert!(destination().down_reason(SystemTime::now()).is_some());
+    assert_eq!(
+        bridge.sessions.load(Ordering::SeqCst),
+        1,
+        "unattended replacement must not dial while the device is known down"
+    );
+
+    // Once the down record expires, the silent session is replaced and its
+    // open connection ends so its owner can reconnect.
+    assert_eq!(open.read(&mut [0; 1]).unwrap(), 0);
+    assert_eq!(bridge.sessions.load(Ordering::SeqCst), 2);
+    assert_eq!(destination().down_reason(SystemTime::now()), None);
+    held.store(false, Ordering::SeqCst);
 }
 
 /// A connection made while another process dials the device waits for that

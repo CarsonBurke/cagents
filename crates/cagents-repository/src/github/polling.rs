@@ -1230,6 +1230,145 @@ Retry-After: 120
         assert!(ready(&repository.host, false));
     }
 
+    #[test]
+    fn applied_mutations_clear_transient_backoff_without_clearing_rate_limits() {
+        struct Scripted(Mutex<VecDeque<ProcessOutput>>);
+        impl ProcessExecutor for Scripted {
+            fn execute(
+                &self,
+                _: &CommandSpec,
+                _: &CancellationToken,
+            ) -> Result<ProcessOutput, ProcessFailure> {
+                Ok(self
+                    .0
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .expect("scripted mutation output"))
+            }
+        }
+        let ok = |stdout: Vec<u8>| ProcessOutput {
+            success: true,
+            exit_code: Some(0),
+            signal: None,
+            stdout,
+            stderr: Vec::new(),
+        };
+        let host = "polling-mutation-recover.invalid";
+        let repository = GitHubRepoKey::new(host, None, "owner", "repo").unwrap();
+        let key = PullRequestKey::new(repository.clone(), 7).unwrap();
+        let reset = now() + 600;
+        let executor = Arc::new(Scripted(Mutex::new(VecDeque::from([
+            ok(br#"{"data":{"test":{"ok":true}}}"#.to_vec()),
+            ok(br#"{"data":{"test":{"ok":true}}}"#.to_vec()),
+            ok(format!(
+                "HTTP/2.0 200 OK\r\nX-RateLimit-Remaining: 0\r\nX-RateLimit-Resource: graphql\r\nX-RateLimit-Reset: {reset}\r\n\r\n{{\"data\":{{\"test\":{{\"ok\":true}}}}}}"
+            )
+            .into_bytes()),
+            ok(br#"{"id":42}"#.to_vec()),
+            ok(br#"{"data":{"f0":{"clientMutationId":null}}}"#.to_vec()),
+        ]))));
+        let service = GitHubService::new("gh", executor);
+        let cancellation = CancellationToken::new();
+        with_scope("mutation-recover-account", || {
+            // 1. A clean GraphQL mutation clears transient backoff.
+            failed(host, &GitHubError::Inspection("offline".into()));
+            assert!(!ready(host, false));
+            assert!(matches!(
+                service.mutate(
+                    &repository,
+                    "mutation{test}",
+                    vec![],
+                    "/test",
+                    &cancellation
+                ),
+                Ok(ReviewMutationOutcome::Applied(_))
+            ));
+            assert!(ready(host, false));
+
+            // 2. Clearing transient backoff preserves an unrelated core rate limit.
+            with_resource("core", || {
+                failed(
+                    host,
+                    &GitHubError::RateLimited {
+                        limit: RateLimit::primary("core", reset),
+                    },
+                );
+            });
+            failed(host, &GitHubError::Inspection("offline".into()));
+            assert!(!ready(host, false));
+            assert!(rate_limit_for(host, "core").is_some());
+            assert!(matches!(
+                service.mutate(
+                    &repository,
+                    "mutation{test}",
+                    vec![],
+                    "/test",
+                    &cancellation
+                ),
+                Ok(ReviewMutationOutcome::Applied(_))
+            ));
+            assert!(ready(host, false));
+            assert!(rate_limit_for(host, "core").is_some());
+            assert!(with_resource("core", || !ready(host, true)));
+            BUDGETS.lock().unwrap().remove(&budget_key(host));
+
+            // 3. A mutation whose response exhausts GraphQL quota keeps that limit.
+            assert!(matches!(
+                service.mutate(
+                    &repository,
+                    "mutation{test}",
+                    vec![],
+                    "/test",
+                    &cancellation
+                ),
+                Ok(ReviewMutationOutcome::Applied(_))
+            ));
+            assert_eq!(rate_limit(host).map(|limit| limit.retry_at), Some(reset));
+            assert!(!ready(host, true));
+
+            // 4. A clean REST single-comment mutation clears transient backoff
+            // while preserving the active GraphQL primary rate limit.
+            failed(host, &GitHubError::Inspection("offline".into()));
+            assert!(with_resource("core", || !ready(host, false)));
+            assert!(matches!(
+                service.post_single_review_comment(
+                    &key,
+                    &"a".repeat(40),
+                    &AddReviewThreadRequest {
+                        review_id: "unused".into(),
+                        path: "file.rs".into(),
+                        subject: ReviewThreadSubject::File,
+                        body: "A comment".into(),
+                    },
+                    &cancellation,
+                ),
+                Ok(ReviewMutationOutcome::Applied(()))
+            ));
+            assert!(with_resource("core", || ready(host, false)));
+            assert_eq!(rate_limit(host).map(|limit| limit.retry_at), Some(reset));
+            assert!(!ready(host, true));
+            BUDGETS.lock().unwrap().remove(&budget_key(host));
+
+            // 5. A clean batched viewed mutation also clears transient backoff.
+            failed(host, &GitHubError::Inspection("offline".into()));
+            assert!(!ready(host, false));
+            let results = service.viewed_batch(
+                &repository,
+                "PR_1",
+                &["file.rs".into()],
+                true,
+                &cancellation,
+            );
+            assert!(matches!(
+                results.as_slice(),
+                [(_, Ok(ReviewMutationOutcome::Applied(())))]
+            ));
+            assert!(ready(host, false));
+            BUDGETS.lock().unwrap().remove(&budget_key(host));
+        });
+    }
+
     /// What a pull request says of a rate limit isn't GitHub refusing a read:
     /// the error beside it is, and nobody else has to wait.
     #[test]
