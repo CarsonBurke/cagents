@@ -611,6 +611,23 @@ impl Handle {
             Owner::Remote(remote) => remote.deliver_mailbox(run, text, evidence),
         }
     }
+    /// As [`Self::deliver_mailbox`], deduplicating under `name` on a surviving
+    /// `takes_once` retained helper when `name` is provided.
+    pub fn deliver_mailbox_once(
+        &self,
+        run: crate::model::RunId,
+        text: String,
+        evidence: crate::agent_execution::mailbox::FrameEvidence,
+        name: Option<String>,
+    ) -> Result<(), Rejection> {
+        match (&self.0, name) {
+            (Owner::Remote(remote), Some(name)) => {
+                remote.deliver_mailbox_once(name, run, text, evidence)
+            }
+            (Owner::Remote(remote), None) => remote.deliver_mailbox(run, text, evidence),
+            (Owner::Local(local), _) => local.command_for_run(run, mailbox_command(text)),
+        }
+    }
 
     /// Compaction support once the provider has initialized. An older
     /// retained helper cannot accept the idle-checked command.
@@ -708,6 +725,20 @@ impl Handle {
         match &self.0 {
             Owner::Local(local) => local.command_for_run(run, command),
             Owner::Remote(remote) => remote.submit(Some(run), command),
+        }
+    }
+    /// As [`Self::command_for_run`], deduplicating under `name` on a surviving
+    /// `takes_once` retained helper when `name` is provided.
+    pub fn command_for_run_once(
+        &self,
+        run: crate::model::RunId,
+        command: Command,
+        name: Option<String>,
+    ) -> Result<(), Rejection> {
+        match (&self.0, name) {
+            (Owner::Remote(remote), Some(name)) => remote.submit_once(name, Some(run), command),
+            (Owner::Remote(remote), None) => remote.submit(Some(run), command),
+            (Owner::Local(local), _) => local.command_for_run(run, command),
         }
     }
     pub fn close_if_idle_for_resume(

@@ -4312,3 +4312,248 @@ fn surviving_retained_claims_settle_taken_directly_reset_untaken_and_defer_on_qu
         assert_eq!(stored_claim(flaky_msg.id), None);
     }
 }
+
+#[test]
+fn recover_claims_settles_deferred_sending_retained_runs() {
+    let name = "host::agent_execution::mailbox::tests::recover_claims_settles_deferred_sending_retained_runs";
+    if super::super::tests::isolated(name).is_some() {
+        return;
+    }
+    use crate::{
+        agent::Provider,
+        agent_execution::{
+            Destination, HostedSession, Spec, State as RunState, Submit, Surface, Target, Update,
+        },
+        host::model::RetainedSendAttempt,
+        model::{HostIncarnation, HostSessionProof, ProjectKind},
+        workspace_model::ModelEdit,
+    };
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("model.sqlite3");
+    let host = crate::host::service::test_host();
+    let current_proof = host.proof().clone();
+    let prior_proof = HostSessionProof {
+        host_incarnation: HostIncarnation::new("prior-incarnation"),
+        ..current_proof.clone()
+    };
+
+    let session = TerminalId::new();
+    let source = chat::Session {
+        id: session,
+        proof: Some(current_proof.clone()),
+        terminal: None,
+        native_continuity: chat::NativeContinuity::RetainedClaudeActor { protocol: 2 },
+        owned_codex_listener: None,
+        launch: chat::Launch {
+            provider: Provider::Claude,
+            recipe: crate::model::LaunchRecipe::shell(directory.path().into()).unwrap(),
+            session_id: Some(uuid::Uuid::new_v4().to_string()),
+            draft_model: None,
+        },
+    };
+    let (handle, helper) =
+        chat::runtime::Handle::fixture_scripted(&source, Err("fixture has no account".into()));
+    let actor_instance = handle.surviving_once_actor().unwrap();
+    {
+        let mut state = host.lock().unwrap();
+        let stream = crate::host::chat::presentation::ChatStream::shared(
+            handle,
+            actor_instance,
+            &source,
+            Default::default(),
+            Default::default(),
+        );
+        state.chats.insert(
+            session,
+            crate::host::chat::Record {
+                console_recipe: None,
+                paired_terminal: None,
+                source_process: None,
+                completion_observed: false,
+                stream,
+            },
+        );
+    }
+
+    let mut store = crate::host::model::Registry::at(&path).unwrap();
+    store
+        .apply(&ModelEdit::OpenProject {
+            repository: directory.path().into(),
+            name: "Deferred sending_retained fixture".into(),
+            kind: ProjectKind::Folder,
+        })
+        .unwrap();
+    let initial = store
+        .submit_agent(
+            &Origin::User,
+            &Submit {
+                name: None,
+                destination: Destination::New(Spec {
+                    provider: Provider::Claude,
+                    account: None,
+                    target: Target {
+                        repository: directory.path().into(),
+                        directory: directory.path().into(),
+                        placement: None,
+                    },
+                    surface: Surface::Chat,
+                    model: None,
+                    permission_mode: None,
+                    reasoning_effort: None,
+                }),
+                prompt: "Initial".into(),
+                idempotency_key: "deferred-init".into(),
+            },
+            1,
+        )
+        .unwrap();
+    store
+        .bind_agent(initial.agent.id, None, HostedSession::Chat(source.clone()))
+        .unwrap();
+    let started = store
+        .update_agent_run(
+            initial.run.id,
+            initial.run.revision,
+            Update::Started {
+                provider_key: "init-turn".into(),
+            },
+            2,
+        )
+        .unwrap();
+    store
+        .update_agent_run(
+            started.id,
+            started.revision,
+            Update::Finished {
+                state: RunState::Succeeded,
+                result: Default::default(),
+            },
+            3,
+        )
+        .unwrap();
+
+    let deferred = store
+        .submit_agent(
+            &Origin::User,
+            &Submit {
+                name: None,
+                destination: Destination::Existing(initial.agent.id),
+                prompt: "Deferred".into(),
+                idempotency_key: "deferred-pending-send".into(),
+            },
+            10,
+        )
+        .unwrap();
+    let mut claim = store
+        .claim_agent_dispatch_staged(&deferred, &prior_proof, 11)
+        .unwrap()
+        .unwrap();
+    let once_name =
+        crate::host::chat::retained_actor::run_claim_name(deferred.run.id, claim.claim_id);
+    assert_eq!(
+        store
+            .arm_retained_send(
+                deferred.run.id,
+                &mut claim,
+                actor_instance,
+                once_name.clone()
+            )
+            .unwrap(),
+        crate::host::model::ClaimCas::Applied
+    );
+
+    let seal = Arc::new(Seal::new(store.mailbox_key().unwrap()));
+    let frames = Arc::new(store.open_delivered_frames().unwrap());
+    let registry = Arc::new(Mutex::new(store));
+    let courier = Handle(Arc::new(Inner {
+        claim_epoch: uuid::Uuid::new_v4(),
+        update_runtime: None,
+        host: Arc::downgrade(&host),
+        registry: registry.clone(),
+        seal,
+        frames: Some(frames),
+        state: Mutex::default(),
+        wait: wait::Wait::new(),
+        devices: Default::default(),
+        limits: Mutex::default(),
+        replanned: Mutex::default(),
+        yielding: Mutex::default(),
+        readers: Mutex::default(),
+        started_ms: 0,
+        continuations: Default::default(),
+        scanned_generation: Mutex::new(None),
+        scanned: Condvar::new(),
+        answering: Default::default(),
+    }));
+
+    // 1. While pending on the helper, courier defers and keeps SendingRetained intact.
+    helper.script.lock().unwrap().pending_names = vec![once_name.clone()];
+    assert!(courier.recover_claims(&host).is_some());
+    assert!(
+        !registry
+            .lock()
+            .unwrap()
+            .agent_run_is_queued(deferred.run.id)
+            .unwrap()
+    );
+    assert_eq!(
+        registry
+            .lock()
+            .unwrap()
+            .pending_retained_sends(&current_proof)
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // 2. Once helper settles the input as refused/untaken (neither taken nor pending,
+    //    nor in retained_runs), courier retracts to UNSENT preserving $.retained_send_attempt.
+    helper.script.lock().unwrap().pending_names.clear();
+    assert_eq!(courier.recover_claims(&host), None);
+    {
+        let reg = registry.lock().unwrap();
+        assert!(reg.agent_run_is_queued(deferred.run.id).unwrap());
+        assert_eq!(
+            reg.retained_send_attempt(deferred.run.id).unwrap(),
+            Some(RetainedSendAttempt {
+                actor_instance,
+                once_name,
+            })
+        );
+    }
+
+    // 3. A deferred run whose helper disappeared fails closed to State::Interrupted.
+    let refreshed = Accepted {
+        agent: registry.lock().unwrap().agent(initial.agent.id).unwrap(),
+        run: registry.lock().unwrap().agent_run(deferred.run.id).unwrap(),
+        created: true,
+    };
+    let mut dead_claim = registry
+        .lock()
+        .unwrap()
+        .claim_agent_dispatch_staged(&refreshed, &prior_proof, 20)
+        .unwrap()
+        .unwrap();
+    let dead_once =
+        crate::host::chat::retained_actor::run_claim_name(deferred.run.id, dead_claim.claim_id);
+    assert_eq!(
+        registry
+            .lock()
+            .unwrap()
+            .arm_retained_send(deferred.run.id, &mut dead_claim, actor_instance, dead_once)
+            .unwrap(),
+        crate::host::model::ClaimCas::Applied
+    );
+    host.lock().unwrap().chats.remove(&session);
+    assert_eq!(courier.recover_claims(&host), None);
+    assert_eq!(
+        registry
+            .lock()
+            .unwrap()
+            .agent_run(deferred.run.id)
+            .unwrap()
+            .state,
+        RunState::Interrupted
+    );
+}

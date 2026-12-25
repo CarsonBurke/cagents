@@ -893,6 +893,32 @@ impl RemoteActor {
             .recv_timeout(ACKNOWLEDGEMENT_WAIT)
             .map_err(|_| Rejection::Unacknowledged(UNACKNOWLEDGED_INPUT.into()))?
     }
+    /// As [`Self::submit`], tagging the input with `name` via [`Self::once`]
+    /// so a `takes_once` helper refuses duplicate deliveries under the same
+    /// name as [`ALREADY_TAKEN`].
+    pub(in crate::chat::runtime) fn submit_once(
+        &self,
+        name: String,
+        run: Option<crate::model::RunId>,
+        command: Command,
+    ) -> Result<(), Rejection> {
+        if let Some(paged) = self.page_ended(&command) {
+            return paged.map_err(Rejection::Refused);
+        }
+        let payload = self
+            .input(run, command, false, false)
+            .map_err(Rejection::Refused)?;
+        let names = if name.is_empty() {
+            Vec::new()
+        } else {
+            vec![name]
+        };
+        let payload = self.once(names, payload);
+        let receiver = self.enqueue_payload(payload).map_err(Rejection::Refused)?;
+        receiver
+            .recv_timeout(ACKNOWLEDGEMENT_WAIT)
+            .map_err(|_| Rejection::Unacknowledged(UNACKNOWLEDGED_INPUT.into()))?
+    }
     /// Moves a closed conversation's window as its reader asks, among what its
     /// helper left here. `None` for any other command, and while there is a
     /// helper to ask.
@@ -1143,6 +1169,38 @@ impl RemoteActor {
                 },
                 ACKNOWLEDGEMENT_WAIT,
             )
+            .map_err(Rejection::Refused)?;
+        receiver
+            .recv_timeout(ACKNOWLEDGEMENT_WAIT)
+            .map_err(|_| Rejection::Unacknowledged(UNACKNOWLEDGED_INPUT.into()))?
+    }
+
+    /// As [`Self::deliver_mailbox`], tagging the input with `name` via
+    /// [`Self::once`] so a `takes_once` helper refuses duplicate deliveries
+    /// under the same name as [`ALREADY_TAKEN`].
+    pub(in crate::chat::runtime) fn deliver_mailbox_once(
+        &self,
+        name: String,
+        run: crate::model::RunId,
+        text: String,
+        evidence: crate::agent_execution::mailbox::FrameEvidence,
+    ) -> Result<(), Rejection> {
+        let names = if name.is_empty() {
+            Vec::new()
+        } else {
+            vec![name]
+        };
+        let payload = self.once(
+            names,
+            InputPayload::Mailbox {
+                run: Some(run),
+                text,
+                evidence,
+                steer: false,
+            },
+        );
+        let receiver = self
+            .enqueue_payload_within(payload, ACKNOWLEDGEMENT_WAIT)
             .map_err(Rejection::Refused)?;
         receiver
             .recv_timeout(ACKNOWLEDGEMENT_WAIT)
