@@ -851,7 +851,7 @@ fn popup_and_details_stay_clear_about_names_5h_labels_tags_and_bar_pinning() {
     assert_eq!(
         list_labels
             .iter()
-            .filter(|l| l.contains("New chats"))
+            .filter(|l| l.contains(", New chats"))
             .count(),
         1,
         "only the single account next chats use carries New chats: {list_labels:?}"
