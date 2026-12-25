@@ -3930,6 +3930,9 @@ pub const DENIAL_NOTE: &str = "denial_note";
 /// The action that refuses an approval, and sends its [`DENIAL_NOTE`].
 pub const DENY: &str = "deny";
 
+/// The label of Codex's decision that refuses an approval and ends the turn.
+pub const DENY_AND_STOP: &str = "Deny and stop the turn";
+
 /// The prefix of a [plan request](RequestKind::Plan)'s approving actions,
 /// which name the permission mode the agent carries the plan out in, as
 /// `approve:acceptEdits`.
