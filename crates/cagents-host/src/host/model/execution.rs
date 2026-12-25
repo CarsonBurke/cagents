@@ -756,6 +756,74 @@ pub(in crate::host) enum ClaimCas {
     Superseded,
 }
 
+/// Removes the launch that `claim` reserved for `agent` in an earlier daemon,
+/// given as its row's ID and source, where nothing of it exists: no helper on
+/// disk or on its way back, and no ownership of one. Returns whether it did;
+/// otherwise nothing has changed.
+fn forget_unstarted_launch(
+    tx: &Transaction<'_>,
+    agent: AgentId,
+    (launch_sid_raw, launch_source_raw): (&str, &str),
+    claim: &PreLaunchClaim,
+    retained: &Retained,
+) -> Result<bool, String> {
+    let launch_sid: TerminalId = launch_sid_raw
+        .parse()
+        .map_err(|_| "Invalid stored launch session ID".to_string())?;
+    if !retained.holder_scan_ok
+        || claim.session_id != Some(launch_sid)
+        || retained.occupied_sessions.contains(&launch_sid)
+        || retained.returning.contains(&launch_sid)
+    {
+        return Ok(false);
+    }
+    let launch_source: HostedSession = decode(launch_source_raw)?;
+    if launch_source.id() != launch_sid || launch_source.proof().as_ref() != Some(&claim.proof()) {
+        return Ok(false);
+    }
+    let has_ownership: bool = tx
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM native_actor_ownerships
+             WHERE allocation = ?1 OR allocation IS NULL)",
+            [launch_sid.to_string()],
+            |row| row.get(0),
+        )
+        .map_err(|error| error.to_string())?;
+    if has_ownership {
+        return Ok(false);
+    }
+    // Check authority BEFORE mutating: retire only an authority row carrying
+    // the dead daemon's exact prior proof (preserving `session_lineages`), and
+    // fail closed if a foreign authority occupies this ID.
+    let authority: Option<String> = tx
+        .query_row(
+            "SELECT source FROM agent_authorities WHERE session_id = ?1",
+            [launch_sid.to_string()],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|error| error.to_string())?;
+    if let Some(authority_raw) = &authority {
+        let authority_source: HostedSession = decode(authority_raw)?;
+        if authority_source.proof().as_ref() != Some(&claim.proof()) {
+            return Ok(false);
+        }
+    }
+    tx.execute(
+        "DELETE FROM agent_launches WHERE agent = ?1 AND session_id = ?2",
+        params![agent.to_string(), launch_sid.to_string()],
+    )
+    .map_err(|error| error.to_string())?;
+    if let Some(authority_raw) = authority {
+        tx.execute(
+            "DELETE FROM agent_authorities WHERE session_id = ?1 AND source = ?2",
+            params![launch_sid.to_string(), authority_raw],
+        )
+        .map_err(|error| error.to_string())?;
+    }
+    Ok(true)
+}
+
 /// Takes `run` back into its agent's queue under the same ID, in its place,
 /// either to carry on the turn an update stopped or, as an ordinary unsent
 /// run, to be sent as though no dispatcher had claimed it.
@@ -5411,62 +5479,15 @@ impl Registry {
                         tx.commit().map_err(|error| error.to_string())?;
                     }
                     Some((launch_sid_raw, launch_source_raw)) => {
-                        let launch_sid: TerminalId = launch_sid_raw
-                            .parse()
-                            .map_err(|_| "Invalid stored launch session ID".to_string())?;
-                        if !retained.holder_scan_ok
-                            || claim.session_id != Some(launch_sid)
-                            || retained.occupied_sessions.contains(&launch_sid)
-                            || retained.returning.contains(&launch_sid)
-                        {
+                        let launch = (launch_sid_raw.as_str(), launch_source_raw.as_str());
+                        if !forget_unstarted_launch(
+                            &tx,
+                            current_agent.id,
+                            launch,
+                            &claim,
+                            retained,
+                        )? {
                             return Ok(());
-                        }
-                        let launch_source: HostedSession = decode(&launch_source_raw)?;
-                        if launch_source.id() != launch_sid
-                            || launch_source.proof().as_ref() != Some(&claim.proof())
-                        {
-                            return Ok(());
-                        }
-                        let has_ownership: bool = tx
-                            .query_row(
-                                "SELECT EXISTS(SELECT 1 FROM native_actor_ownerships
-                                 WHERE allocation = ?1 OR allocation IS NULL)",
-                                [launch_sid.to_string()],
-                                |row| row.get(0),
-                            )
-                            .map_err(|error| error.to_string())?;
-                        if has_ownership {
-                            return Ok(());
-                        }
-                        // Check authority BEFORE mutating: retire only an
-                        // authority row carrying the dead daemon's exact prior
-                        // proof (preserving `session_lineages`), and fail
-                        // closed if a foreign authority occupies this ID.
-                        let authority: Option<String> = tx
-                            .query_row(
-                                "SELECT source FROM agent_authorities WHERE session_id = ?1",
-                                [launch_sid.to_string()],
-                                |row| row.get(0),
-                            )
-                            .optional()
-                            .map_err(|error| error.to_string())?;
-                        if let Some(authority_raw) = &authority {
-                            let authority_source: HostedSession = decode(authority_raw)?;
-                            if authority_source.proof().as_ref() != Some(&claim.proof()) {
-                                return Ok(());
-                            }
-                        }
-                        tx.execute(
-                            "DELETE FROM agent_launches WHERE agent = ?1 AND session_id = ?2",
-                            params![current_agent.id.to_string(), launch_sid.to_string()],
-                        )
-                        .map_err(|error| error.to_string())?;
-                        if let Some(authority_raw) = authority {
-                            tx.execute(
-                                "DELETE FROM agent_authorities WHERE session_id = ?1 AND source = ?2",
-                                params![launch_sid.to_string(), authority_raw],
-                            )
-                            .map_err(|error| error.to_string())?;
                         }
                         take_back_in(&tx, current_run, false)?;
                         tx.commit().map_err(|error| error.to_string())?;
@@ -5519,6 +5540,25 @@ impl Registry {
                     adopted.session.id() == launch_sid
                         && launch_source.same_process(&adopted.session)
                 }) else {
+                    // The daemon ended while it started the chat. The prompt
+                    // goes to a chat only once the agent is bound to it, so it
+                    // hasn't been sent, and where no helper is left either the
+                    // run starts anew. A Codex server records no ownership to
+                    // tell that from.
+                    let launch = (launch_sid_raw.as_str(), launch_source_raw.as_str());
+                    if matches!(
+                        &launch_source,
+                        HostedSession::Chat(chat) if chat.launch.provider != Provider::Codex
+                    ) && forget_unstarted_launch(
+                        &tx,
+                        current_agent.id,
+                        launch,
+                        &claim,
+                        retained,
+                    )? {
+                        take_back_in(&tx, current_run, false)?;
+                        tx.commit().map_err(|error| error.to_string())?;
+                    }
                     return Ok(());
                 };
                 let mut bound_session = adopted.session.clone();
