@@ -1167,3 +1167,52 @@ fn timed_out_mail_poll_retires_the_socket_instead_of_poisoning_show_run() {
     let _ = release_tx.send(());
     server.join().unwrap();
 }
+
+#[test]
+fn wait_for_run_surfaces_connection_loss_from_mail_poll_at_deadline() {
+    struct Stub<S, M> {
+        send: S,
+        mail: M,
+    }
+
+    impl<S, M> Transport for Stub<S, M>
+    where
+        S: FnMut(Request, Option<Instant>) -> Result<Response, AppError>,
+        M: FnMut(Instant) -> Result<Vec<Message>, AppError>,
+    {
+        fn send(
+            &mut self,
+            request: Request,
+            deadline: Option<Instant>,
+        ) -> Result<Response, AppError> {
+            (self.send)(request, deadline)
+        }
+
+        fn read_wait_mail(&mut self, deadline: Instant) -> Result<Vec<Message>, AppError> {
+            (self.mail)(deadline)
+        }
+    }
+
+    let running = accepted(Uuid::from_u128(9), State::Running);
+    let run_id = running.summary.id;
+    let deadline = Instant::now() + Duration::from_millis(20);
+    let mut transport = Stub {
+        send: |request, _| {
+            assert_eq!(request, Request::ShowRun { id: run_id });
+            Ok(Response::RunStatus(Box::new(running.clone())))
+        },
+        mail: |limit| {
+            let remaining = limit.saturating_duration_since(Instant::now());
+            thread::sleep(remaining + Duration::from_millis(5));
+            Err(AppError::new(
+                "connection",
+                "lost connection to the background service before the wait ended",
+            ))
+        },
+    };
+    let error = wait_for_run(run_id, deadline, &mut transport)
+        .err()
+        .expect("connection loss through deadline must not become a timeout");
+    assert_eq!(error.kind, "connection");
+    assert_eq!(error_exit_code(&error), ExitCode::FAILURE);
+}
