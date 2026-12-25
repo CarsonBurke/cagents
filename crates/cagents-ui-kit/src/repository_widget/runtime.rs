@@ -1492,11 +1492,7 @@ impl RepositoryRuntime {
         if shown.sides_match() {
             // It was read after the change had gone, so it can't tell a commit
             // of the change from one before it.
-            let emptied = self.emptied.as_ref().filter(|emptied| {
-                emptied.basis == self.diff_basis
-                    && self.selected_path() == Some(emptied.path.as_path())
-            })?;
-            shown = Arc::clone(&emptied.model);
+            shown = Arc::clone(self.emptied_model()?);
         }
         let path = self.selected_path()?.to_path_buf();
         let pathspec = self.diff_pathspec()?;
@@ -1627,8 +1623,20 @@ impl RepositoryRuntime {
         });
     }
 
+    /// What the comparison on screen was before it had no change left.
+    fn emptied_model(&self) -> Option<&Arc<DiffModel>> {
+        self.emptied
+            .as_ref()
+            .filter(|emptied| {
+                emptied.basis == self.diff_basis
+                    && self.selected_path() == Some(emptied.path.as_path())
+            })
+            .map(|emptied| &emptied.model)
+    }
+
     /// Whether the rows are of the open buffer and have no change left, since
-    /// it was reverted or undone there.
+    /// it was reverted or undone there. The text it was compared with is still
+    /// the same then, where a commit of the change puts the change in it.
     fn shows_change_taken_back(&self) -> bool {
         self.shows_diff()
             && self.editable_working_tree()
@@ -1636,6 +1644,10 @@ impl RepositoryRuntime {
                 model.before == model.after
                     && model.absent == [false; 2]
                     && model.executable[0] == model.executable[1]
+                    && self
+                        .emptied_model()
+                        .is_none_or(|emptied| emptied.before == model.before)
+                    && self.editor_text().is_some_and(|text| *text == *model.after)
             })
     }
 
