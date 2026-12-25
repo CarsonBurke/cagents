@@ -3495,7 +3495,7 @@ impl Cagents {
 
     /// What `card`'s pane shows it is in the middle of, including a change
     /// held until the shared workspace can record it.
-    pub(super) fn chat_pane_transition(&self, card: CardId) -> ViewTransition<'_> {
+    fn chat_pane_transition(&self, card: CardId) -> ViewTransition<'_> {
         if self.waiting_workspace_chat_transition(card) {
             ViewTransition::WaitingForWorkspace
         } else if self.first_send_held(card) {
