@@ -438,14 +438,22 @@ history, without starting replacement providers. Once startup finishes, new
 terminals and later reconnects use ordinary daemon startup behavior. Initial
 restores already in progress retain their attachment-only intent.
 
-## Older CLIs across an update
+## Older clients across an update
 
-A session carried across an update keeps running the `cagents` CLI it was
-launched with. The daemon still serves that CLI when its protocol is listed as
-an older client: currently protocol 128, the 0.1.3+local.c68275e94 line. Only
+An update replaces the daemon first. Windows, commands that wait, the tool
+servers of running chats and linked computers change over later. From
+`OLDEST_PROTOCOL` (`src/terminal/ipc.rs`) on, the daemon serves each of them in
+full, in the protocol it opened its connection with, including the optional
+requests both know by name. It refuses such a client only the requests that
+prepare it for an update, which belong to the version that installs it.
+
+A session carried across an update may also keep running a `cagents` CLI from
+before that. The daemon still serves it when its protocol is listed as
+an older client: currently protocols 128, the 0.1.3+local.c68275e94 line, and
+318, release 0.2.19. Only
 a peer running the `cagents` executable is served this way, and not one
-running `cagents daemon bridge`, which relays a remote device's window. An
-older window or daemon is still refused at its handshake, which is how a stale window learns
+running `cagents daemon bridge`, which relays a remote device's window. A
+window or daemon from before the range is still refused at its handshake, which is how a stale window learns
 that an update superseded it. The daemon answers that CLI in its protocol's
 version. It refuses requests to stop, update or hand off the daemon, and requests whose
 reply the CLI couldn't read, such as `automation history`, `automation run` and

@@ -644,6 +644,16 @@ pub const WORKSPACE_SEQUENCE_PROTOCOL: u16 = 279;
 /// Version 331 appends `returned_draft` to `chat::Snapshot`; see
 /// `RETURNED_DRAFTS`.
 pub const PROTOCOL_VERSION: u16 = 331;
+/// The oldest protocol whose clients this daemon serves in full, each in its
+/// own number, and whose daemons this build's clients speak to.
+///
+/// Raise it along with `PROTOCOL_VERSION` only as long as no release speaks
+/// it. Once one does, it stays until that release is no longer one people
+/// update from: windows, commands and linked computers that haven't changed
+/// over yet rely on it. From this protocol on a request, reply or
+/// notification is added by name (see `capabilities`), never as a variant,
+/// and an added field is left out for an older peer (see `peer_encoding`).
+pub const OLDEST_PROTOCOL: u16 = 331;
 const TERMINAL_COPY_ERRORS: u16 = 297;
 pub const FILE_DOWNLOAD_PROTOCOL: u16 = 281;
 /// Version 284 appends the `ListPage` device operation and its

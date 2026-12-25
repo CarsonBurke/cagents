@@ -23,8 +23,9 @@ use crate::{
     },
     model::TerminalId,
     terminal_ipc::{
-        ClientRequest, PROTOCOL_VERSION, ProtocolError, ProtocolErrorCode, SHUTDOWN_VERSION,
-        ServerResponse, ShutdownOperation, ShutdownOutcome, ShutdownState, StartupState,
+        ClientRequest, OLDEST_PROTOCOL, PROTOCOL_VERSION, ProtocolError, ProtocolErrorCode,
+        SHUTDOWN_VERSION, ServerResponse, ShutdownOperation, ShutdownOutcome, ShutdownState,
+        StartupState,
         any_version::{
             Accepted, Answer, Asked, HELLO, Hello, Refused, STATUS, STOP, Session, Status, WORK,
             Work, read_ask, write_any_version,
@@ -131,7 +132,7 @@ fn hello(host: &SharedHost) -> Hello {
     Hello {
         version: crate::version().into(),
         protocol: PROTOCOL_VERSION,
-        oldest_protocol: PROTOCOL_VERSION,
+        oldest_protocol: OLDEST_PROTOCOL,
         tree: tree(),
         pid: std::process::id(),
         serving: serving(host),

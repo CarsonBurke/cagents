@@ -3020,8 +3020,17 @@ negotiation. Give an incompatible revision its own name and recording.
 Additive features leave `PROTOCOL_VERSION`, the numeric snapshots,
 `proven_at` and the update-source lists alone.
 
-A breaking change to the baseline, or a release that deliberately establishes
-a new baseline, takes a fresh `PROTOCOL_VERSION`. Run
+A daemon serves every client from `OLDEST_PROTOCOL` on, and a client speaks to
+every daemon from there on, each in the older one's number. Between them a
+request, reply or notification is therefore only ever added by name, never as a
+variant of a baseline enum. A field added to a baseline type is left out for an
+older peer and read as absent from one (`OMITTED_FIELDS` and `DECODED_WITHOUT`
+in `src/terminal/ipc/wire_contract.rs`), and a variant added to a nested enum is
+sent to it as one it knows. `every_protocol_in_the_range_is_read_in_both_directions`
+checks this. A named operation's payload is the same in every protocol. Raise
+`OLDEST_PROTOCOL` along with `PROTOCOL_VERSION` only while no release speaks it.
+
+A change to the baseline takes a fresh `PROTOCOL_VERSION`. Run
 `scripts/check-protocol-contract --record`, record the numeric wire format,
 re-prove older clients, and qualify or retire the previous baseline. Preserve
 recordings required by the published and qualified update sources. When

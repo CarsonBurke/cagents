@@ -1,7 +1,7 @@
 use super::*;
 use crate::terminal_ipc::{
-    ClientEnvelope, ClientRequest, PROTOCOL_VERSION, ServerEnvelope, ServerMessage, ServerResponse,
-    decoding_from, encoding_for,
+    ClientEnvelope, ClientRequest, OLDEST_PROTOCOL, PROTOCOL_VERSION, ServerEnvelope,
+    ServerMessage, ServerResponse, decoding_from, encoding_for,
 };
 
 const RECORD: &str = "CAGENTS_RECORD_WIRE_FORMAT";
@@ -467,6 +467,92 @@ fn every_current_client_update_source_preserves_the_frozen_lifecycle_and_inspect
             changed.join("\n")
         );
     }
+}
+
+/// What this build and one of `protocol` would misread of each other, over the
+/// whole wire: a newer daemon serves older clients in their own number, and a
+/// newer client speaks an older daemon's.
+fn range_differences(older: &Shapes, current: &Shapes, protocol: u16) -> Vec<String> {
+    decoding_lifecycle_differences(
+        older,
+        current,
+        &restated_for(protocol),
+        &decoded_for(protocol),
+        &[],
+    )
+}
+
+#[test]
+fn every_protocol_in_the_range_is_read_in_both_directions() {
+    let current = traced();
+    let recordings = (OLDEST_PROTOCOL..=PROTOCOL_VERSION)
+        .filter(|&protocol| fixture(protocol).is_file())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        recordings.first(),
+        Some(&OLDEST_PROTOCOL),
+        "keep the recording of OLDEST_PROTOCOL: its clients are served in full"
+    );
+    for protocol in recordings {
+        let differences = range_differences(&recorded(protocol), &current, protocol);
+        assert!(
+            differences.is_empty(),
+            "protocol {protocol} is in the range this build serves and speaks (OLDEST_PROTOCOL), \
+             and would misread it. Add a request, reply or notification by name instead of as a \
+             variant, and leave an added field out for older peers, in both directions (see \
+             peer_encoding.rs). Only if no release speaks {OLDEST_PROTOCOL}, raise \
+             OLDEST_PROTOCOL:\n{}",
+            differences.join("\n")
+        );
+    }
+}
+
+/// The oldest protocol of the range is one a release speaks, or no release
+/// speaks the range yet.
+#[test]
+fn the_range_reaches_back_to_every_release_that_has_it() {
+    // 0.2.19 is the last release without a range.
+    const LAST_WITHOUT: u16 = 318;
+    let released = crate::update::source::RELEASED_SOURCES
+        .iter()
+        .map(|source| source.protocol)
+        .filter(|&protocol| protocol > LAST_WITHOUT)
+        .min();
+    assert!(
+        released.is_none_or(|released| OLDEST_PROTOCOL <= released),
+        "a release speaks protocol {released:?}, so OLDEST_PROTOCOL has to stay there"
+    );
+}
+
+#[test]
+fn the_range_admits_no_new_variant_and_no_unanswered_field() {
+    let baseline = recorded(PROTOCOL_VERSION);
+    let key = |name: &str| {
+        baseline
+            .containers
+            .keys()
+            .find(|key| short(key) == name)
+            .unwrap()
+            .clone()
+    };
+    for name in ["ClientRequest", "ServerMessage", "ServerResponse"] {
+        let mut next = baseline.clone();
+        let Container::Enum(variants) = next.containers.get_mut(&key(name)).unwrap() else {
+            panic!("{name} must be an enum");
+        };
+        variants.push(("Later".into(), Some(Fields::Unit)));
+        assert!(
+            !range_differences(&baseline, &next, PROTOCOL_VERSION).is_empty(),
+            "a variant added to {name}"
+        );
+    }
+    let mut next = baseline.clone();
+    let Container::Struct(fields) = next.containers.get_mut("cagents::chat::Snapshot").unwrap()
+    else {
+        panic!("a chat snapshot must be a struct");
+    };
+    fields.push(("later".into(), Shape::Bool));
+    assert!(!range_differences(&baseline, &next, PROTOCOL_VERSION).is_empty());
 }
 
 /// Only a field marked as read as absent may be missing from what an older
