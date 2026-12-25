@@ -2722,7 +2722,7 @@ fn turn_state_row<'a>(
         parts.push(
             widget::tooltip(
                 widget::container(elapsed.view()).padding(iced::Padding::ZERO.left(step::GAP_S)),
-                design::caption("Since your message"),
+                design::caption("Since the message this work began with"),
                 widget::tooltip::Position::Top,
             )
             .into(),

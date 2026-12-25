@@ -2418,7 +2418,7 @@ only be watched: you can't write to one, stop it or start it again from the chat
 Each running step and thought shows how long it has taken. Before the agent's first
 step, and while it only writes, the line at the end of the chat, such as
 **Responding**, counts from your message. It shows no time where the agent began by
-itself, or was already at work when you opened the chat.
+itself, is being stopped, or was already at work when you opened the chat.
 
 ### When a chat has finished
 

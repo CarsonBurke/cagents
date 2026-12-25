@@ -209,48 +209,36 @@ impl Runtime {
 
     /// Note when the turn `snapshot` is in was asked for. An agent can also
     /// begin one by itself, long after the newest message, and that message
-    /// may have been stopped before it had any answer. So one that was here
-    /// before the turn counts only where nothing ran since it was sent.
+    /// may have been stopped before it had any answer. So only one that is
+    /// seen to arrive counts, and no longer than the turn it arrived for.
     fn observe_turn_start(&mut self, snapshot: &Snapshot) {
         let before = &self.snapshot;
-        let begins = snapshot.turn_generation != before.turn_generation;
-        if !snapshot.busy || begins {
+        let ended =
+            before.busy && (!snapshot.busy || snapshot.turn_generation != before.turn_generation);
+        if ended {
             self.turn_began = None;
         }
-        if !snapshot.busy || snapshot.has_later {
+        if snapshot.has_later || before.has_later {
             return;
         }
-        let items = &snapshot.items;
         // Work done in the background is reported as the person's too, but
         // begins nothing they asked for.
-        let Some(at) = items
+        let items = &snapshot.items;
+        let newest = items
             .iter()
-            .rposition(|item| item.reader_message() && !item.steered())
-        else {
-            return;
-        };
+            .rposition(|item| item.reader_message() && !item.steered());
+        let Some(at) = newest else { return };
         let asked = &items[at];
-        let Some(asked_at) = asked.started_at.or(asked.at) else {
-            return;
-        };
-        let unanswered = at + 1 == items.len();
-        let known = before.items.iter().rposition(|item| item.id == asked.id);
-        let asks = if begins {
-            let nothing_ran_since = known.is_none()
-                || !before.busy && before.finished_at.is_none_or(|end| end < asked_at);
-            let answered_here = snapshot.turn_generation == before.turn_generation + 1
-                && !before.items.is_empty()
-                && !before.has_later
-                && known.is_none_or(|at| at + 1 == before.items.len());
-            nothing_ran_since && (unanswered || answered_here)
+        let arrived = if before.items.is_empty() {
+            // Nothing was here to compare with, unless the chat only begins.
+            at == 0 && snapshot.turn_generation <= 1
         } else {
-            // Codex says that a turn began before it gives its message, which
-            // then takes the place of an earlier one that had no answer.
-            let follows_unanswered = || at > 0 && items[at - 1].role == chat::Role::User;
-            unanswered && known.is_none() && (self.turn_began.is_none() || follows_unanswered())
+            let unanswered = at + 1 == items.len();
+            let next = snapshot.turn_generation <= before.turn_generation.saturating_add(1);
+            (unanswered || next) && before.items.iter().all(|item| item.id != asked.id)
         };
-        if asks {
-            self.turn_began = Some(asked_at);
+        if arrived {
+            self.turn_began = asked.started_at.or(asked.at);
         }
     }
 

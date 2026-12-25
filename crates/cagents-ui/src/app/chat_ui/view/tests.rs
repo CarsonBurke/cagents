@@ -3161,34 +3161,38 @@ fn a_turn_counts_neither_from_a_stopped_message_nor_from_a_notice() {
         };
         user(id, content, at)
     };
-    for finished_at in [Some(12_000), None] {
-        let (mut runtime, handle) = frame_cost::live_runtime(&[]);
-        publish_runtime(&mut runtime, &handle, |snapshot| {
-            snapshot.ready = true;
-            snapshot.busy = true;
-            snapshot.turn_generation = 1;
-            snapshot.items.push(asks("stopped", 10_000));
-        });
-        assert_eq!(runtime.turn_began, Some(10_000));
-        publish_runtime(&mut runtime, &handle, |snapshot| {
-            snapshot.busy = false;
-            snapshot.finished_at = finished_at;
-        });
+    let (mut runtime, handle) = frame_cost::live_runtime(&[]);
+    publish_runtime(&mut runtime, &handle, |snapshot| {
+        snapshot.ready = true;
+        snapshot.busy = true;
+        snapshot.turn_generation = 1;
+        snapshot.items.push(asks("stopped", 10_000));
+    });
+    assert_eq!(runtime.turn_began, Some(10_000));
+    publish_runtime(&mut runtime, &handle, |snapshot| snapshot.busy = false);
 
-        // The turn begins before its message is here.
-        publish_runtime(&mut runtime, &handle, |snapshot| {
-            snapshot.busy = true;
-            snapshot.finished_at = None;
-            snapshot.turn_generation = 2;
-        });
-        if finished_at.is_some() {
-            assert_eq!(runtime.turn_began, None);
-        }
-        publish_runtime(&mut runtime, &handle, |snapshot| {
-            snapshot.items.push(asks("again", 610_000));
-        });
-        assert_eq!(runtime.turn_began, Some(610_000));
-    }
+    // The turn begins before its message is here.
+    publish_runtime(&mut runtime, &handle, |snapshot| {
+        snapshot.busy = true;
+        snapshot.turn_generation = 2;
+    });
+    assert_eq!(runtime.turn_began, None);
+    publish_runtime(&mut runtime, &handle, |snapshot| {
+        snapshot.items.push(asks("again", 610_000));
+    });
+    assert_eq!(runtime.turn_began, Some(610_000));
+
+    // Taken from the queue once that was answered, in the same turn.
+    publish_runtime(&mut runtime, &handle, |snapshot| {
+        let mut answer = Arc::unwrap_or_clone(asks("answer", 620_000));
+        answer.role = chat::Role::Assistant;
+        snapshot.items.push(Arc::new(answer));
+    });
+    assert_eq!(runtime.turn_began, Some(610_000));
+    publish_runtime(&mut runtime, &handle, |snapshot| {
+        snapshot.items.push(asks("queued", 900_000));
+    });
+    assert_eq!(runtime.turn_began, Some(900_000));
 
     let (mut runtime, handle) = frame_cost::live_runtime(&[]);
     publish_runtime(&mut runtime, &handle, |snapshot| {
