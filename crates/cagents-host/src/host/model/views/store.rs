@@ -26,7 +26,7 @@ use crate::{
     workspace_model::views::{Pane, Scope, View},
 };
 
-use super::super::native_actor_retirement::read_error;
+use super::super::{SCOPE_RETIREMENTS_SCHEMA, native_actor_retirement::read_error};
 
 /// The only descriptor format so far: `CardKind` as serde JSON. It changes
 /// only when a field changes meaning; a reader refuses a format it does not
@@ -412,19 +412,31 @@ pub(in crate::host::model) fn is_retired(db: &Connection, id: CardId) -> Result<
         .map_err(sql)
 }
 
-/// Enumerate the closed identities in the same snapshot as the subscriber baseline.
-pub(in crate::host::model) fn closed_pane_ids(db: &Connection) -> Result<Vec<CardId>, String> {
-    db.prepare_cached(
+/// Every pane [`is_retired`] would refuse, read in the same snapshot as the
+/// subscriber baseline: a window that was away hears of the closes the others
+/// were sent, also of those whose channel or project has gone since.
+/// `version` is the layout being read, which a reopening daemon has not yet
+/// migrated.
+pub(in crate::host::model) fn closed_pane_ids(
+    db: &Connection,
+    version: u32,
+) -> Result<Vec<CardId>, String> {
+    let closed = if version >= SCOPE_RETIREMENTS_SCHEMA {
+        "SELECT pane FROM (SELECT pane FROM retired_panes
+                           UNION SELECT pane FROM scope_retired_panes)
+         WHERE pane NOT IN (SELECT id FROM panes) ORDER BY pane"
+    } else {
         "SELECT DISTINCT pane FROM retired_panes
-         WHERE pane NOT IN (SELECT id FROM panes) ORDER BY pane",
-    )
-    .map_err(sql)?
-    .query_map([], |row| row.get::<_, String>(0))
-    .and_then(Iterator::collect::<rusqlite::Result<Vec<_>>>)
-    .map_err(sql)?
-    .into_iter()
-    .map(|id| id.parse().map_err(|error: uuid::Error| error.to_string()))
-    .collect()
+         WHERE pane NOT IN (SELECT id FROM panes) ORDER BY pane"
+    };
+    db.prepare_cached(closed)
+        .map_err(sql)?
+        .query_map([], |row| row.get::<_, String>(0))
+        .and_then(Iterator::collect::<rusqlite::Result<Vec<_>>>)
+        .map_err(sql)?
+        .into_iter()
+        .map(|id| id.parse().map_err(|error: uuid::Error| error.to_string()))
+        .collect()
 }
 
 fn retired_of(db: &Connection, scope: i64) -> Result<Vec<CardId>, String> {

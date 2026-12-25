@@ -2560,6 +2560,57 @@ mod tests {
         assert!(!fixture.app.card_state(pane.id).unwrap().existence.is_open());
     }
 
+    /// A window that was away when its channel was deleted finds the channel
+    /// gone, its running terminal in no view it ever settled, and the daemon's
+    /// word that the terminal was closed with it. One the window already kept
+    /// for itself, because an older daemon never said so, stays.
+    #[test]
+    fn a_window_that_was_away_closes_a_running_terminal_with_its_deleted_channel() {
+        use crate::app::workspace_model_sync::{model_channel, test_server};
+        for (closed, kept_here) in [(true, false), (false, false), (true, true)] {
+            let mut fixture = fixture();
+            let linked = fixture.linked.path().to_path_buf();
+            let pane = running(strip_pane(&linked));
+            Arc::make_mut(&mut fixture.app.durable).cards = vec![pane.clone()].into();
+            let gone = fixture.channel(1, Some(&linked));
+            let durable = Arc::make_mut(&mut fixture.app.durable);
+            durable.channels[0].cards = vec![pane.id];
+            if kept_here {
+                durable.local_only_cards.insert(pane.id);
+            }
+            let (publisher, _requests) = model_channel();
+            fixture.app.workspace_model_tx = publisher;
+            let model = registry(&fixture);
+            Arc::make_mut(&mut fixture.app.durable).workspace_model_identity = Some(model.identity);
+
+            drop(
+                fixture
+                    .app
+                    .apply_workspace_model_update(test_server::connected_with_closed(
+                        model,
+                        if closed { vec![pane.id] } else { vec![] },
+                    )),
+            );
+
+            assert!(
+                fixture
+                    .app
+                    .durable
+                    .channels
+                    .iter()
+                    .all(|channel| channel.id != gone)
+            );
+            assert_eq!(
+                fixture
+                    .app
+                    .card_state(pane.id)
+                    .is_some_and(|card| card.existence.is_open()),
+                !closed || kept_here,
+                "closed: {closed}, kept here: {kept_here}"
+            );
+        }
+    }
+
     /// The channel that goes when two were made for the same panes takes none
     /// of them with it: they show in the one that stayed, on screen.
     #[test]

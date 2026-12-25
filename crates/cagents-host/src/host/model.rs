@@ -959,7 +959,7 @@ impl Registry {
         version: u32,
     ) -> Result<(WorkspaceModel, Vec<crate::model::CardId>), String> {
         let model = self.model_snapshot(version)?;
-        let closed = views::store::closed_pane_ids(&self.db)?;
+        let closed = views::store::closed_pane_ids(&self.db, version)?;
         Ok((model, closed))
     }
 
