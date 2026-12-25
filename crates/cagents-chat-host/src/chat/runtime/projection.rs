@@ -964,36 +964,57 @@ pub(super) fn trim_subagent(agent: &mut Subagent) {
             child_diagnostics::project(Arc::make_mut(item));
         }
         if item.content.byte_len() > MAX_SUBAGENT_HISTORY_BYTES {
-            child_excerpt::shorten(Arc::make_mut(item));
+            child_excerpt::shorten(Arc::make_mut(item), 1);
         }
     }
-    let size = |item: &Arc<Item>| item.content.byte_len();
-    let mut bytes = agent.items.iter().map(size).sum::<usize>();
-    // Together they can be too much with none too long alone. The longest give
-    // up their middles before any row goes.
-    if bytes > MAX_SUBAGENT_HISTORY_BYTES {
-        let mut longest = agent.items.iter_mut().collect::<Vec<_>>();
-        longest.sort_by_key(|item| std::cmp::Reverse(size(item)));
-        for item in longest {
-            // An error keeps its whole text apart from the row.
-            if bytes > MAX_SUBAGENT_HISTORY_BYTES && !child_diagnostics::marked(item) {
-                bytes -= size(item);
-                child_excerpt::shorten(Arc::make_mut(item));
-                bytes += size(item);
-            }
+    let size = |items: &[Arc<Item>]| {
+        let sizes = items.iter().map(|item| item.content.byte_len());
+        sizes.sum::<usize>()
+    };
+    // What still runs, and the newest, which may be being written.
+    let current = |items: &[Arc<Item>], at: usize| {
+        at + 1 == items.len() || items[at].content.status() == Some(ToolStatus::Running)
+    };
+    if size(&agent.items) > MAX_SUBAGENT_HISTORY_BYTES {
+        // Together they can be too much with none too long alone. The longest
+        // give up their middles before any row goes.
+        let all = (0..agent.items.len()).collect();
+        shorten_longest(&mut agent.items, all, 1);
+        // The current ones stay, so they give up more until they fit.
+        for share in [2, 4, 8, 16, 32, 64] {
+            let kept = (0..agent.items.len())
+                .filter(|&at| current(&agent.items, at))
+                .collect();
+            shorten_longest(&mut agent.items, kept, share);
         }
     }
-    while agent.items.len() > MAX_ITEMS || bytes > MAX_SUBAGENT_HISTORY_BYTES {
-        let items = &agent.items;
-        // What still runs, and the newest, which may be being written.
-        let current = |at: usize| {
-            at + 1 == items.len() || items[at].content.status() == Some(ToolStatus::Running)
-        };
-        let kept = (0..items.len()).filter(|&at| current(at));
-        // One of those goes only when they are too much without the rest.
-        let too_much = kept.map(|at| size(&items[at])).sum::<usize>() > MAX_SUBAGENT_HISTORY_BYTES;
-        let oldest = (0..items.len()).find(|&at| current(at) == too_much);
-        let removed = agent.items.remove(oldest.unwrap_or(0));
-        bytes = bytes.saturating_sub(size(&removed));
+    while agent.items.len() > MAX_ITEMS || size(&agent.items) > MAX_SUBAGENT_HISTORY_BYTES {
+        let oldest = (0..agent.items.len()).find(|&at| !current(&agent.items, at));
+        agent.items.remove(oldest.unwrap_or(0));
+    }
+}
+
+/// Cuts the longest of `rows` until those together are no more than the
+/// transcript holds.
+fn shorten_longest(items: &mut [Arc<Item>], mut rows: Vec<usize>, share: usize) {
+    let mut bytes = rows
+        .iter()
+        .map(|&at| items[at].content.byte_len())
+        .sum::<usize>();
+    rows.sort_by_key(|&at| std::cmp::Reverse(items[at].content.byte_len()));
+    for at in rows {
+        if bytes <= MAX_SUBAGENT_HISTORY_BYTES {
+            break;
+        }
+        bytes -= items[at].content.byte_len();
+        let item = Arc::make_mut(&mut items[at]);
+        // An error's whole text is kept apart from its row, which shows how
+        // it starts.
+        if child_diagnostics::marked(item) {
+            child_diagnostics::project(item);
+        } else {
+            child_excerpt::shorten(item, share);
+        }
+        bytes += item.content.byte_len();
     }
 }

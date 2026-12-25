@@ -1875,6 +1875,53 @@ fn a_finished_step_makes_way_for_one_that_still_runs() {
     assert_eq!(child_rows(&state), ["long", "after"]);
 }
 
+/// Alone they are too much, so each shows less of its middle.
+#[test]
+fn long_rows_a_subagent_still_needs_make_room_for_each_other() {
+    let output = "a line of the build\n".repeat(5 * 1024);
+    for second in [
+        // The newest, though it has ended.
+        vec![
+            child_step("second", ""),
+            child_settles("second", output.clone()),
+        ],
+        // It still runs.
+        vec![child_step("second", &output)],
+        // An answer, which has no status.
+        vec![Event::SubagentItem {
+            id: "child".into(),
+            item: text("second", &output),
+        }],
+    ] {
+        let mut state = Snapshot::default();
+        project_events_for_test(&mut state, vec![child_step("long", "")]);
+        long_step_prints(&mut state, 0..100);
+        project_events_for_test(&mut state, second);
+        assert_eq!(child_rows(&state), ["long", "second"]);
+        long_step_prints(&mut state, 100..200);
+        assert_eq!(child_rows(&state), ["long", "second"]);
+        let items = &state.subagents[0].items;
+        assert!(
+            items
+                .iter()
+                .map(|item| item.content.byte_len())
+                .sum::<usize>()
+                <= MAX_SUBAGENT_HISTORY_BYTES
+        );
+        assert!(matches!(
+            &items[0].content,
+            ItemContent::Tool { output, status: ToolStatus::Running, .. }
+                if super::super::is_excerpt(output) && output.contains("\n199 of the build")
+        ));
+        let (ItemContent::Tool { output, .. } | ItemContent::Text { text: output, .. }) =
+            &items[1].content
+        else {
+            panic!("{:?}", items[1]);
+        };
+        assert!(super::super::is_excerpt(output) && output.ends_with("a line of the build\n"));
+    }
+}
+
 /// The provider counts all of a step's output, of which its row keeps the two
 /// ends.
 #[test]
