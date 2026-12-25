@@ -627,25 +627,58 @@ mod tests {
     }
 
     /// Pressed from the keyboard, Stop goes and the keyboard is in the
-    /// composer, where the same key pressed twice sends nothing. A click
-    /// moves no focus.
+    /// composer, where the same key pressed twice sends no draft and stops no
+    /// other command. A click moves no focus.
     #[test]
     fn the_keyboard_goes_from_a_pressed_stop_to_the_composer() {
-        use crate::app::tests::Keyboard;
+        use crate::app::tests::{Keyboard, task_focuses};
+        use cosmic::iced::keyboard::key::Named;
 
-        let (mut app, card, target, _) = left_app(true);
-        let mut window = Keyboard::new(&mut app);
-        window.update(Message::ChatUi(Action::StopTask(target, "server".into())));
-        assert_eq!(
-            window.focused(),
-            Some(card_control_id(card, "chat-composer"))
-        );
-        assert!(chat_runtime(window.app, card).composer_keys_rest());
+        for clicked in [false, true] {
+            let (mut app, card, target, _) = left_app(true);
+            app.settings.chat_enter_sends = true;
+            drop(app.workspace.resize_viewport(1600.0));
+            app.chat_runtime_mut(target)
+                .unwrap()
+                .replace_draft(text_editor::Content::with_text("Half a message"));
+            let composer = card_control_id(card, "chat-composer");
+            let mut window = Keyboard::new(&mut app);
+            if clicked {
+                window.click(&composer);
+            } else {
+                window.press(Named::Shift);
+            }
+            // Its answer is not waited for: nobody gives one here.
+            let stop = window
+                .app
+                .handle_chat_ui(Action::StopTask(target, "server".into()));
+            assert_eq!(task_focuses(stop, &composer).0, !clicked);
+            assert_eq!(
+                chat_runtime(window.app, card).composer_keys_rest(),
+                !clicked
+            );
+            if clicked {
+                continue;
+            }
 
-        Keyboard::new(&mut app).click(&card_control_id(card, "chat-actions"));
-        let mut window = Keyboard::new(&mut app);
-        window.update(Message::ChatUi(Action::StopTask(target, "log".into())));
-        assert_eq!(window.focused(), None);
+            window.focus(&composer);
+            for key in [Named::Enter, Named::Space] {
+                window.press(key);
+                let runtime = chat_runtime(window.app, card);
+                assert_eq!(
+                    runtime.composer.text().trim_end(),
+                    "Half a message",
+                    "{key:?}"
+                );
+                assert!(runtime.queued.is_none(), "{key:?}");
+                assert!(runtime.commands.is_idle(), "{key:?}");
+                assert_eq!(
+                    said(window.app, card),
+                    lines(&[("Stopping npm run dev…", false), ("tail -f log", true)]),
+                    "{key:?}"
+                );
+            }
+        }
     }
 
     /// Where each Stop named in `names` is in `row`, laid out `width` wide.
