@@ -131,6 +131,12 @@ pub struct Status {
     /// Why it doesn't go on by itself, in one sentence.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub trouble: Option<String>,
+    /// The version folder that is about to take this one's place.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub updating: Option<PathBuf>,
+    /// The last one that was to and didn't, until another is asked for.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub update_failed: Option<UpdateFailed>,
     pub chats: u64,
     /// Every terminal that runs, also one that shows a chat counted above.
     pub terminals: u64,
@@ -139,6 +145,14 @@ pub struct Status {
     pub working: u64,
     pub waiting: u64,
     pub left_running: u64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UpdateFailed {
+    pub to: PathBuf,
+    /// One clause for a person, such as "it wasn't ready in time".
+    pub why: String,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

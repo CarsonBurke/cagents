@@ -2362,7 +2362,7 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
     } else {
         Vec::new()
     };
-    let line = Arc::new(supervisor::Line::default());
+    let line = host.services().supervisor();
     let replaces = supervision
         .successor()
         .filter(|successor| successor.on_trial())

@@ -182,14 +182,13 @@ struct Go {
     /// This one is on trial, and says whether it is healthy.
     trial: bool,
     /// This one comes back because another version didn't do.
-    back: Option<Back>,
+    back: Option<Unfit>,
 }
 
-/// Why the daemon from before is back.
+/// Another program that was to take a daemon's place, and doesn't.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
-pub struct Back {
-    /// The program that didn't do.
+pub struct Unfit {
     pub program: PathBuf,
     /// One clause for a person, such as "it ended (signal: 11)".
     pub reason: String,
@@ -421,7 +420,7 @@ enum Outcome {
     /// It ended unasked, so it is started again.
     Died(Option<ExitStatus>),
     /// It let go for another version, which didn't do.
-    Back(Back),
+    Back(Unfit),
 }
 
 /// What the daemons that ended say about starting another.
@@ -699,7 +698,7 @@ impl Service {
                     program.display()
                 );
                 new.kill()?;
-                Outcome::Back(Back {
+                Outcome::Back(Unfit {
                     program: program.to_owned(),
                     reason,
                 })
@@ -925,7 +924,10 @@ impl Supervision {
             Self::None => return None,
             Self::Wanted if SERVICE.leaving() => return None,
             Self::Wanted => None,
-            Self::After(successor) => Some(successor.channel),
+            Self::After(successor) => {
+                duties.line.follow(&successor.go);
+                Some(successor.channel)
+            }
         };
         let begun = (|| {
             let kept = Kept {
@@ -974,7 +976,7 @@ impl Successor {
     }
 
     /// Why this daemon is back in the place of another version.
-    pub(crate) fn back(&self) -> Option<&Back> {
+    pub(crate) fn back(&self) -> Option<&Unfit> {
         self.go.back.as_ref()
     }
 
@@ -985,7 +987,7 @@ impl Successor {
     ) -> Result<HostLease, daemon::PlatformError> {
         if self.go.replaces.is_some() {
             tracing::info!("the daemon before this one let go; this one takes its place");
-        } else if let Some(Back { program, reason }) = &self.go.back {
+        } else if let Some(Unfit { program, reason }) = &self.go.back {
             tracing::warn!(
                 program = %program.display(),
                 %reason,
@@ -1047,15 +1049,20 @@ struct LineState {
     /// The program that is to take this daemon's place, until the supervisor
     /// has answered. A supervisor that ends meanwhile leaves it to the next.
     wanted: Option<PathBuf>,
-    refused: Option<Refusal>,
+    /// The last program that was to take this one's place and didn't.
+    unfit: Option<Unfit>,
+    /// This daemon is on trial and hasn't said yet that it is healthy.
+    proving: bool,
 }
 
-/// Why another version doesn't take this daemon's place.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Refusal {
-    pub program: PathBuf,
-    /// One clause for a person, such as "it wasn't ready in time".
-    pub reason: String,
+/// Why another program can't be asked for just now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CantReplace {
+    /// This daemon has no supervisor.
+    Unsupervised,
+    /// Another program is starting to take its place, or it has only just
+    /// taken the one of another itself.
+    Underway,
 }
 
 impl Line {
@@ -1065,17 +1072,13 @@ impl Line {
 
     /// Has `program` take this daemon's place, which goes on serving until
     /// that one is ready.
-    ///
-    /// # Errors
-    ///
-    /// This daemon has no supervisor, or another program is already starting.
-    pub(crate) fn replace(&self, program: PathBuf) -> Result<(), &'static str> {
+    pub(crate) fn replace(&self, program: PathBuf) -> Result<(), CantReplace> {
         let mut state = self.lock();
-        if state.wanted.is_some() {
-            return Err("another version is starting");
+        if state.wanted.is_some() || state.proving {
+            return Err(CantReplace::Underway);
         }
         let Some(channel) = &state.channel else {
-            return Err("this service can't be replaced while it runs");
+            return Err(CantReplace::Unsupervised);
         };
         // One that can't hear it ends, and the next one is told.
         let _ = channel.say(&Word {
@@ -1084,23 +1087,32 @@ impl Line {
             }),
             ..Word::default()
         });
-        state.refused = None;
+        state.unfit = None;
         state.wanted = Some(program);
         Ok(())
     }
 
-    /// Whether another program is starting to take this daemon's place.
-    pub(crate) fn is_being_replaced(&self) -> bool {
-        self.lock().wanted.is_some()
+    /// The program that is starting to take this daemon's place.
+    pub(crate) fn wanted(&self) -> Option<PathBuf> {
+        self.lock().wanted.clone()
     }
 
-    /// Why the last program that was to take this daemon's place didn't.
-    pub(crate) fn refused(&self) -> Option<Refusal> {
-        self.lock().refused.clone()
+    /// The last program that was to take this daemon's place and didn't, until
+    /// another is asked for.
+    pub(crate) fn unfit(&self) -> Option<Unfit> {
+        self.lock().unfit.clone()
+    }
+
+    /// Goes on with what the start of this daemon says about others.
+    fn follow(&self, go: &Go) {
+        let mut state = self.lock();
+        state.unfit.clone_from(&go.back);
+        state.proving = go.trial;
     }
 
     /// Everything the daemon before this one had in hand goes on.
     pub(crate) fn healthy(&self) {
+        self.lock().proving = false;
         self.say(&Word {
             healthy: true,
             ..Word::default()
@@ -1146,7 +1158,7 @@ impl Line {
         let mut state = self.lock();
         if let Some(program) = state.wanted.take() {
             tracing::warn!(program = %program.display(), %reason, "another version doesn't take this daemon's place");
-            state.refused = Some(Refusal { program, reason });
+            state.unfit = Some(Unfit { program, reason });
         }
     }
 }
