@@ -345,6 +345,7 @@ impl Handle {
         revision: u64,
         request: Uuid,
         confirmed: bool,
+        shown_command: Option<u64>,
     ) -> Result<Firing, service::Error> {
         if !confirmed {
             return Err(
@@ -401,6 +402,7 @@ impl Handle {
             request,
             automation.next,
             confirmed,
+            shown_command,
             &routed.route,
             service::now()?,
         )?;
@@ -660,10 +662,12 @@ impl Handle {
         request: Uuid,
         next: Option<crate::automations::Occurrence>,
         confirmed: bool,
+        shown_command: Option<u64>,
         route: &AccountRoute,
         now: u64,
     ) -> Result<(Claimed, Option<PendingLaunch<'_>>), String> {
         self.claim_off_schedule(|registry| {
+            registry.require_shown_command(id, shown_command)?;
             registry.claim_automation_routed(
                 id,
                 revision,
