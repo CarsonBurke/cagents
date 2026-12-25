@@ -844,8 +844,8 @@ fn accept_with_acknowledgment(
             None => store.previous_agent_acceptance(&origin, &request)?,
         };
         if previous.is_none() {
-            // Report the interruption before examining the usage limit or
-            // handing pending messages to the provider.
+            // Report the interruption before handing pending messages to the
+            // provider.
             store.validate_agent_follow_up(&origin, agent, acknowledge_interrupted)?;
         }
         previous
@@ -1232,11 +1232,16 @@ fn start_with_interrupt(
     }
     let provider = provider(host, &registry, &agent, interrupt)?;
     // What carries on a stopped turn finds out for itself whether the limit
-    // holds. The courier looks again once it resets.
-    if matches!(provider, Some(Provider::Ready))
-        && goes_on_in.is_none()
-        && !resumes
-        && waits_for_reset(host, &registry, &agent)?
+    // holds, and goes before a prompt sent since. The courier looks again once
+    // the limit resets, and once that turn has gone on.
+    let new = goes_on_in.is_none() && !resumes && !cut_off;
+    if new
+        && matches!(provider, Some(Provider::Ready | Provider::Gone(_)))
+        && stopped_turn_goes_first(host, &registry, accepted, now())?.is_some()
+    {
+        return Ok((Start::Queued { behind: None }, None));
+    }
+    if new && matches!(provider, Some(Provider::Ready)) && waits_for_reset(host, &registry, &agent)?
     {
         return Ok((Start::Queued { behind: None }, None));
     }
@@ -1284,6 +1289,9 @@ fn start_with_interrupt(
                 if let Err(error) = continuation::owe_chosen_mode(host, &agent) {
                     return give_up(hosted_chat(&agent), error);
                 }
+            }
+            if new && let Some(chat) = hosted_chat(&agent) {
+                continuation::begins_anew(host, chat.id);
             }
             dispatch_accepted(host, current(agent))?;
             Ok((Start::Sent { resumed: false }, None))
@@ -1736,6 +1744,34 @@ pub(super) fn current_chat_limit(
         || account_info::Accounts::load(now).and_then(|accounts| accounts.of(provider, handle)),
         now,
     )
+}
+
+/// Until when at most `accepted`, a prompt sent to an agent, waits for a turn
+/// a usage limit stopped in its conversation to go on, such as one of a person
+/// who took it over: begun first, the prompt would come instead of that turn.
+/// `None` where nothing goes first, or it is `accepted` itself that goes on.
+pub(super) fn stopped_turn_goes_first(
+    host: &SharedHost,
+    registry: &SharedRegistry,
+    accepted: &Accepted,
+    now: u64,
+) -> Result<Option<u64>, String> {
+    let run = accepted.run.id;
+    let chat = {
+        let store = registry.lock().unwrap_or_else(|p| p.into_inner());
+        if store.agent_run_is_held(run)?
+            || store.held_run_goes_on_in(run)?.is_some()
+            || store.agent_run_resumes_after_update(run)?
+            || store.agent_run_was_cut_off(run)?
+        {
+            return Ok(None);
+        }
+        match store.agent(accepted.agent.id)?.session {
+            Some(HostedSession::Chat(session)) => session.id,
+            _ => return Ok(None),
+        }
+    };
+    continuation::goes_on_first(host, chat, now)
 }
 
 /// Whether a prompt for `agent`, whose provider is idle, stays unsent because

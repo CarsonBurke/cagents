@@ -2415,7 +2415,8 @@ impl Handle {
     }
 
     /// Starts the prompts agents hold behind work that has since ended,
-    /// except a message that would go before what the person wrote for its
+    /// except one that would go before a turn a usage limit stopped, and a
+    /// message that would go before what the person wrote for its
     /// conversation. Returns whether to try again soon, as when one failed to
     /// start, waits for an agent slot, or the queue could not be read, and when
     /// to look again for one that waits.
@@ -2423,7 +2424,15 @@ impl Handle {
         let now = super::now();
         let mut due: Option<u64> = None;
         let failed = super::start_queued(host, |accepted| {
-            match self.waits_for_person(host, accepted, now) {
+            let first = super::stopped_turn_goes_first(host, &self.0.registry, accepted, now)
+                .unwrap_or_else(|error| {
+                    tracing::warn!(%error, "cannot tell what goes before a queued agent prompt");
+                    None
+                });
+            match first
+                .map(Some)
+                .or_else(|| self.waits_for_person(host, accepted, now))
+            {
                 Some(until) => {
                     if let Some(until) = until {
                         due = Some(due.map_or(until, |due| due.min(until)));
