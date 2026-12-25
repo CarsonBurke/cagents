@@ -246,13 +246,20 @@ shared connection: it ends 3 minutes after its last session, or once its
 keepalives find the device gone. When a session through it stops answering,
 or does not reach the device within 8 seconds, new sessions start a fresh
 shared connection, and the old one ends by itself. If your SSH configuration
-sets `ControlMaster` or `ControlPath` for the device, as `ssh -G` resolves it,
-these sessions add no control options and use your own multiplexing instead.
+sets `ControlPath` for the device, as `ssh -G` resolves it, and your own shared
+connection is open there, new sessions go through that instead. They never
+start it, since closing a window would then end your own SSH sessions over it;
+while it is closed they use cagents' shared connection.
 The shared connection carries as many sessions as the device's sshd allows
 (`MaxSessions`, 10 by default); each window holds one or two and each command
 one while it runs. A session beyond that limit is refused by the connection
 and SSH connects it on its own, as before; raise `MaxSessions` on the device
 to share more.
+
+This covers the connection to the device itself. With `ProxyJump`, SSH
+connects to the jump host in a process of its own, by your configuration for
+that host, and cagents' options don't reach it: with `ControlMaster auto`
+there, that connection can still become your shared one to the jump host.
 
 When a dial finds a device unreachable over the network (the connection timed
 out or was refused, no route, or a name that does not resolve), every window
@@ -294,7 +301,8 @@ command exits, and one left behind by a crash ends a minute after its last
 stream. Each transport carries eight streams, below sshd's default
 `MaxSessions` of 10; a lower server limit still works, with the refused streams
 connecting separately. Where SSH cannot share a connection, each stream
-connects separately under your own configuration, as before.
+connects separately under your own configuration, and again never starts your
+shared connection.
 
 Closing the window doesn't stop the device's terminals and agents, but the
 device itself may. A Linux computer stops an account's programs, the background
