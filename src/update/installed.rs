@@ -418,6 +418,8 @@ pub(super) fn perform(
         },
         |observe, job, confirmed, drain| {
             let mut recovery = recovery::Context::default();
+            // Recorded again once the windows stand still; one that can't be
+            // recorded ends the update before it asks anything of them.
             recovery.capture(state, job)?;
             let mut guard = crate::instance::UiUpdateGuard::acquire_waiting(UPDATE_GUARD_WAIT)?;
             // The launch fence now holds new work, as the drain did until here.
@@ -448,7 +450,12 @@ pub(super) fn perform(
             confirmation::check_before_window_preparation(state, job, || {
                 confirmation::check_window_checkpoint(terminal, confirmed)
             })?;
-            let prepared_slots = prepare_windows(state, job, &mut guard)?;
+            let prepared_slots = prepare_windows(
+                state,
+                job,
+                |waits| guard.prepare_windows_waiting(WINDOW_WAIT, waits),
+                |state, job| recovery.capture(state, job),
+            )?;
             if verified_native_startup {
                 windows::remember_slots(
                     state,
