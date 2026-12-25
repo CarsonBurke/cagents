@@ -855,18 +855,17 @@ impl Cagents {
         })
     }
 
-    /// Asks the daemon afresh what deleting each worktree would lose.
+    /// Asks the daemon afresh what deleting each worktree of a selection would
+    /// lose.
     pub(super) fn check_worktree_deletions(
         &mut self,
         worktrees: impl IntoIterator<Item = (ProjectId, WorktreeId)>,
     ) -> Task<Message> {
-        let worktrees: Vec<_> = worktrees.into_iter().collect();
-        let alone = worktrees.len() == 1;
         let tasks = worktrees
             .into_iter()
             .filter_map(|(project, worktree)| {
                 let target = self.project_target(project, Some(worktree))?;
-                self.check_worktree_deletion(&target, alone)
+                self.check_worktree_deletion(&target, false)
             })
             .collect::<Vec<_>>();
         Task::batch(tasks)
