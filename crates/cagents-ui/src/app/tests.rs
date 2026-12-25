@@ -15196,6 +15196,74 @@ fn a_push_fetch_or_pull_that_works_clears_only_its_own_earlier_refusal() {
     }
 }
 
+/// The row or banner that asked is gone by then, which says nothing to
+/// someone who can't see it go.
+#[test]
+fn a_stash_or_an_operation_s_step_says_what_became_of_it() {
+    let mut app = context_inspector_test_app(false);
+    let key = install_panel(&mut app);
+    app.active_workspace = Some(key.canonical_path.clone());
+    for (kind, operation, said) in [
+        (
+            MutationKind::Stash,
+            MutationOperation::Stash,
+            "Stashed your changes",
+        ),
+        (
+            MutationKind::RestoreStash,
+            MutationOperation::RestoreStash,
+            "Restored the stash",
+        ),
+        (
+            MutationKind::DropStash,
+            MutationOperation::DropStash,
+            "Deleted the stash",
+        ),
+        (
+            MutationKind::Abort,
+            MutationOperation::Abort(None),
+            "Aborted, and your files are as they were before",
+        ),
+        (
+            MutationKind::Continue,
+            MutationOperation::Continue(None),
+            "Continued past that step",
+        ),
+        (
+            MutationKind::Skip,
+            MutationOperation::Skip,
+            "Skipped that step",
+        ),
+    ] {
+        let id = app.begin_mutation(&key, kind, None).unwrap();
+        let refusal = MutationReport::worker_failed(operation, "fixture refusal");
+        source_control_mutated(&mut app, &key, id, Some(refusal), false);
+        assert_ne!(notice(&app), Some(said), "it did not");
+        let id = app.begin_mutation(&key, kind, None).unwrap();
+        source_control_mutated(&mut app, &key, id, None, false);
+        assert_eq!(notice(&app), Some(said));
+    }
+}
+
+/// "Amend last commit" goes as the commit box comes, so the keyboard goes to
+/// the message. The box's own checkbox stays and keeps it.
+#[test]
+fn amending_the_last_commit_by_keyboard_goes_on_to_its_message() {
+    let mut app = context_inspector_test_app(false);
+    let key = install_panel(&mut app);
+    app.active_workspace = Some(key.canonical_path.clone());
+    let message = sidebar::commit_message_focus_id_for(app.inspector_panel_scope(), &key);
+    let amend = |app: &mut Cagents, amend| {
+        app.update(Message::Sidebar(SidebarAction::AmendChanged {
+            key: key.clone(),
+            amend,
+        }))
+    };
+    assert!(task_focuses_unheld(amend(&mut app, true), &message));
+    assert!(!task_focuses_unheld(amend(&mut app, false), &message));
+    assert_eq!(task_focuses(amend(&mut app, true), &message), (false, true));
+}
+
 /// Both write the worktree's files, and an undo changes the rows a click
 /// would be waiting for.
 #[test]
@@ -23351,6 +23419,20 @@ pub(in crate::app) fn task_focuses_from(
     control: &widget::Id,
     elsewhere: &widget::Id,
 ) -> (bool, bool) {
+    task_focuses_with(task, control, Some(elsewhere))
+}
+
+/// Whether `task` focuses `control` once nothing has the keyboard, as when
+/// the control that had it has gone.
+pub(in crate::app) fn task_focuses_unheld(task: Task<Message>, control: &widget::Id) -> bool {
+    task_focuses_with(task, control, None).0
+}
+
+fn task_focuses_with(
+    task: Task<Message>,
+    control: &widget::Id,
+    holder_id: Option<&widget::Id>,
+) -> (bool, bool) {
     use cosmic::iced::advanced::widget::operation::Focusable;
     use cosmic::iced::futures::StreamExt;
 
@@ -23368,7 +23450,7 @@ pub(in crate::app) fn task_focuses_from(
     }
 
     let mut asked = Control(false);
-    let mut holder = Control(true);
+    let mut holder = Control(holder_id.is_some());
     let runtime = current_thread_runtime();
     runtime.block_on(async {
         let Some(mut stream) = cosmic::iced::runtime::task::into_stream(task) else {
@@ -23384,7 +23466,9 @@ pub(in crate::app) fn task_focuses_from(
                 loop {
                     let bounds = cosmic::iced::Rectangle::default();
                     operation.focusable(Some(control), bounds, &mut asked);
-                    operation.focusable(Some(elsewhere), bounds, &mut holder);
+                    if holder_id.is_some() {
+                        operation.focusable(holder_id, bounds, &mut holder);
+                    }
                     match operation.finish() {
                         cosmic::iced::advanced::widget::operation::Outcome::Chain(next) => {
                             operation = next;

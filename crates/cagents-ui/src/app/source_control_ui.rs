@@ -486,6 +486,13 @@ impl Cagents {
             MutationKind::Fetch => Some("Fetched the remote’s commits"),
             MutationKind::Commit if committed => Some("Committed your changes"),
             MutationKind::Push => Some("Pushed your branch"),
+            MutationKind::Stash => Some("Stashed your changes"),
+            MutationKind::RestoreStash => Some("Restored the stash"),
+            MutationKind::DropStash => Some("Deleted the stash"),
+            MutationKind::Abort => Some("Aborted, and your files are as they were before"),
+            // Git may have stopped again at a later step.
+            MutationKind::Continue => Some("Continued past that step"),
+            MutationKind::Skip => Some("Skipped that step"),
             _ => None,
         };
         // Of several clicked in turn, the last.

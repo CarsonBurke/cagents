@@ -7786,6 +7786,132 @@ fn a_control_that_goes_once_used_leaves_the_keyboard_on_the_rows() {
 }
 
 #[test]
+fn a_stash_that_goes_leaves_the_keyboard_on_the_same_button_of_the_next() {
+    let stash = |seed: u8| Stash {
+        oid: oid_of(seed),
+        branch: Some("main".into()),
+        message: format!("stash {seed}"),
+        unix_seconds: 0,
+    };
+    let idle = changed_files(&[], &["a.rs"]);
+    let clean = changed_files(&[], &[]);
+    for (command, kind) in [
+        ("panel.stash.restore", MutationKind::RestoreStash),
+        ("panel.stash.delete", MutationKind::DropStash),
+    ] {
+        let button = |seed: u8| {
+            let suffix = format!("{}.{}", main_key().worktree_id, oid_of(seed).as_str());
+            PanelScope::Standalone.entity(command, suffix)
+        };
+        let list = |panel: &mut PanelKeys, seeds: &[u8]| {
+            panel.state.apply(&SidebarAction::StashesRead {
+                key: main_key(),
+                stashes: Some(seeds.iter().map(|seed| stash(*seed)).collect()),
+            });
+        };
+        let mut panel = PanelKeys::new();
+        list(&mut panel, &[1, 2, 3]);
+        panel.focus_control(&idle, &button(2));
+
+        // One made meanwhile takes the first place, and Git's work none.
+        list(&mut panel, &[4, 1, 2, 3]);
+        assert_eq!(panel.focused_id(&idle), Some(button(2)));
+        let mut source = idle.clone();
+        source.set_mutation(Some(kind));
+        assert_eq!(panel.focused_id(&source), Some(button(2)));
+
+        list(&mut panel, &[4, 1, 3]);
+        assert_eq!(panel.focused_id(&idle), Some(button(3)));
+        list(&mut panel, &[4, 1]);
+        assert_eq!(panel.focused_id(&idle), Some(button(1)));
+        list(&mut panel, &[]);
+        panel.assert_on(&idle, ChangeArea::Unstaged, "a.rs");
+
+        // With no file listed, the open view's tab stands in.
+        let mut panel = PanelKeys::new();
+        list(&mut panel, &[1]);
+        panel.focus_control(&clean, &button(1));
+        list(&mut panel, &[]);
+        assert_eq!(
+            panel.focused_id(&clean).as_ref(),
+            Some(clean.chrome.changes_tab_id(ChangesTab::Changes)),
+            "{command}"
+        );
+    }
+}
+
+/// Continue takes Skip's place in the banner, where the same key pressed
+/// again would go on with the rest unasked.
+#[test]
+fn a_step_that_is_done_leaves_the_keyboard_on_the_files() {
+    let stopped = |pending_commit: bool| {
+        let mut snapshot = snapshot();
+        snapshot.status.entries = vec![changed(
+            repo_path("a.rs"),
+            ChangeArea::Unstaged,
+            ChangeKind::Modified,
+            None,
+        )];
+        snapshot.operation = Some(crate::repository::InProgressOperation {
+            pending_commit,
+            ..picking(OperationKind::CherryPick)
+        });
+        SourceControlModel::ready(main_key(), &snapshot)
+    };
+    let button = |command| PanelScope::Standalone.entity(command, main_key().worktree_id);
+    let (skips, continues) = (stopped(true), stopped(false));
+    let over = changed_files(&[], &["a.rs"]);
+    for (from, command, kind, to) in [
+        (
+            &skips,
+            "panel.operation.skip",
+            MutationKind::Skip,
+            &continues,
+        ),
+        (&skips, "panel.operation.abort", MutationKind::Abort, &over),
+        (
+            &continues,
+            "panel.operation.continue",
+            MutationKind::Continue,
+            &over,
+        ),
+    ] {
+        let mut panel = PanelKeys::new();
+        panel.focus_control(from, &button(command));
+        let mut running = from.clone();
+        running.set_mutation(Some(kind));
+        assert_eq!(panel.focused_id(&running), Some(button(command)));
+        panel.assert_on(to, ChangeArea::Unstaged, "a.rs");
+    }
+
+    // Abort, which the next step still offers, keeps it.
+    let mut panel = PanelKeys::new();
+    let abort = button("panel.operation.abort");
+    panel.focus_control(&skips, &abort);
+    assert_eq!(panel.focused_id(&continues), Some(abort));
+}
+
+#[test]
+fn unticking_amend_with_nothing_to_commit_leaves_the_keyboard_in_the_panel() {
+    let clean = changed_files(&[], &[]);
+    let amend = |amend| SidebarAction::AmendChanged {
+        key: main_key(),
+        amend,
+    };
+    let mut panel = PanelKeys::new();
+    panel.state.apply(&amend(true));
+    panel.focus_control(
+        &clean,
+        &PanelScope::Standalone.entity("panel.commit.amend", main_key().worktree_id),
+    );
+    panel.state.apply(&amend(false));
+    assert_eq!(
+        panel.focused_id(&clean).as_ref(),
+        Some(clean.chrome.changes_tab_id(ChangesTab::Changes))
+    );
+}
+
+#[test]
 fn a_cancelled_command_hands_the_keyboard_back_to_the_rows_as_it_ends() {
     let cancel = PanelScope::Standalone.entity("panel.mutation.cancel", main_key().worktree_id);
     let idle = changed_files(&["s.rs"], &["a.rs", "c.rs"]);

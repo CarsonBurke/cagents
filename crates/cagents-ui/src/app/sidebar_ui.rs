@@ -1174,9 +1174,18 @@ impl Cagents {
             SidebarAction::CommitMessageChanged { .. }
             | SidebarAction::CommitSubjectEditorAction { .. }
             | SidebarAction::CommitEditorAction { .. } => self.save_unsent_text_soon(),
-            SidebarAction::AmendChanged { key, .. } => {
+            SidebarAction::AmendChanged { key, amend } => {
                 let read = self.load_amended_message(&key);
-                Task::batch([read, self.save_unsent_text_soon()])
+                // "Amend last commit" goes as the commit box comes. The box's
+                // own checkbox stays, and keeps the keyboard.
+                let focus = if amend && !crate::interaction::pointer_pressed_last() {
+                    let scope = self.inspector_panel_scope();
+                    let message = sidebar::commit_message_focus_id_for(scope, &key);
+                    workspace_widget::focus_if_unheld(message).map(cosmic::Action::App)
+                } else {
+                    Task::none()
+                };
+                Task::batch([read, self.save_unsent_text_soon(), focus])
             }
             SidebarAction::CancelMutation { key } => {
                 self.cancel_mutation(&key);

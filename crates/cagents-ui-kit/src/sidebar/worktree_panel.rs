@@ -2,7 +2,9 @@ use super::{
     context_menus::{ChangeEntry, ChangeKey, change_context_controls, file_commands},
     *,
 };
-use crate::interaction::{Passing, RowKind, RowMark, focus_row, mark_hash, passing_control};
+use crate::interaction::{
+    Passing, RowKind, RowMark, focus_row, mark_hash, marked_control, passing_control,
+};
 
 /// The selected worktree's Git surface, independent of the focused card kind.
 ///
@@ -2478,6 +2480,7 @@ fn operation_banner<'a>(
     source: &'a SourceControlModel,
     operation: &'a InProgressOperation,
     modal_open: bool,
+    scope: PanelScope,
 ) -> Element<'a, SidebarAction> {
     let key = &source.key;
     // A rebase of a detached HEAD has no branch to name.
@@ -2525,8 +2528,10 @@ fn operation_banner<'a>(
         format!("Continue to apply the rest of the {noun}.")
     };
     let gate = modal_open || source.busy();
+    let id = |kind| scope.entity(kind, key.worktree_id);
     let abort = crate::ui_controls::button::secondary("Abort")
         .name(format!("Abort the {noun}"))
+        .id(id("panel.operation.abort"))
         .on_press_maybe(gated(
             SidebarAction::RequestAbortOperation {
                 key: key.clone(),
@@ -2538,10 +2543,11 @@ fn operation_banner<'a>(
         .spacing(space::S)
         .align_y(Alignment::Center)
         .push(widget::Space::new().width(Length::Fill))
-        .push(abort);
+        .push(passing_step(key, "abort", abort));
     if skips {
         let skip = crate::ui_controls::button::secondary("Skip")
             .name(format!("Skip this {noun} step"))
+            .id(id("panel.operation.skip"))
             .on_press_maybe(gated(
                 SidebarAction::SkipOperation {
                     key: key.clone(),
@@ -2549,20 +2555,20 @@ fn operation_banner<'a>(
                 },
                 gate,
             ));
-        actions = actions.push(skip);
+        actions = actions.push(passing_step(key, "skip", skip));
     }
     if continues {
-        actions = actions.push(
-            crate::ui_controls::button::primary("Continue")
-                .name(format!("Continue the {noun}"))
-                .on_press_maybe(gated(
-                    SidebarAction::ContinueOperation {
-                        key: key.clone(),
-                        kind: operation.kind,
-                    },
-                    gate || conflicts > 0,
-                )),
-        );
+        let proceed = crate::ui_controls::button::primary("Continue")
+            .name(format!("Continue the {noun}"))
+            .id(id("panel.operation.continue"))
+            .on_press_maybe(gated(
+                SidebarAction::ContinueOperation {
+                    key: key.clone(),
+                    kind: operation.kind,
+                },
+                gate || conflicts > 0,
+            ));
+        actions = actions.push(passing_step(key, "continue", proceed));
     }
     widget::container(
         widget::column::with_children(vec![
@@ -2612,7 +2618,7 @@ fn changes_section<'a>(
         .spacing(space::XS)
         // A slot, so the banner coming and going moves no row's state.
         .push(slot(source.operation.as_ref().map(|operation| {
-            operation_banner(source, operation, modal_open)
+            operation_banner(source, operation, modal_open, scope)
         })));
     if source.groups().iter().all(ChangeGroup::is_empty) {
         column = column.push(design::caption(
@@ -2748,10 +2754,17 @@ fn stashes_view<'a>(
     let (ours, others): (Vec<_>, Vec<_>) = stashes
         .iter()
         .partition(|stash| here.is_some() && stash.branch.as_deref() == here);
-    let rows = ours
+    let listed: Vec<_> = ours.into_iter().chain(others).collect();
+    let marks: Vec<_> = listed
+        .iter()
+        .map(|stash| stash_mark(&source.key, stash))
+        .collect();
+    let rows = listed
         .into_iter()
-        .chain(others)
-        .map(|stash| -> Element<'a, SidebarAction> {
+        .enumerate()
+        .map(|(at, stash)| -> Element<'a, SidebarAction> {
+            let command =
+                |control, button| passing_to_stashes(&source.key, &marks, at, control, button);
             let when = jiff::Timestamp::from_second(stash.unix_seconds)
                 .map(|at| calendar.recent(at).text)
                 .unwrap_or_default();
@@ -2771,29 +2784,35 @@ fn stashes_view<'a>(
                 ])
                 .width(Length::Fill)
                 .into(),
-                panel_icon_action(
-                    Icon::Undo,
-                    format!("Restore {}", stash.message),
-                    gated(
-                        SidebarAction::RestoreStash {
-                            key: source.key.clone(),
-                            stash: stash.oid.clone(),
-                        },
-                        modal_open || !source.can_stash(),
+                command(
+                    0,
+                    panel_icon_action(
+                        Icon::Undo,
+                        format!("Restore {}", stash.message),
+                        gated(
+                            SidebarAction::RestoreStash {
+                                key: source.key.clone(),
+                                stash: stash.oid.clone(),
+                            },
+                            modal_open || !source.can_stash(),
+                        ),
+                        scope.entity("panel.stash.restore", &suffix),
                     ),
-                    scope.entity("panel.stash.restore", &suffix),
                 ),
-                panel_icon_action(
-                    Icon::Delete,
-                    format!("Delete {}…", stash.message),
-                    gated(
-                        SidebarAction::RequestDropStash {
-                            key: source.key.clone(),
-                            stash: stash.clone(),
-                        },
-                        modal_open || source.busy(),
+                command(
+                    1,
+                    panel_icon_action(
+                        Icon::Delete,
+                        format!("Delete {}…", stash.message),
+                        gated(
+                            SidebarAction::RequestDropStash {
+                                key: source.key.clone(),
+                                stash: stash.clone(),
+                            },
+                            modal_open || source.busy(),
+                        ),
+                        scope.entity("panel.stash.delete", &suffix),
                     ),
-                    scope.entity("panel.stash.delete", &suffix),
                 ),
             ])
             .spacing(space::XS)
@@ -3445,6 +3464,68 @@ fn passing_to_rows<'a>(
             about: mark_hash(key),
             scope: mark_hash(key),
             wanted: Vec::new(),
+        },
+    )
+}
+
+/// [`passing_to_rows`] for a button of the operation's banner. The next step
+/// may offer another in its place, which the same key pressed again must not
+/// press.
+fn passing_step<'a>(
+    key: &ActiveWorktreeKey,
+    step: &str,
+    control: impl Into<Element<'a, SidebarAction>>,
+) -> Element<'a, SidebarAction> {
+    passing_control(
+        control,
+        Passing {
+            about: mark_hash((key, step)),
+            scope: mark_hash(key),
+            wanted: Vec::new(),
+        },
+    )
+}
+
+/// Names a stash's Restore, the first control of its row. The scope is the
+/// stashes' own, so that no file's row hands the keyboard to one.
+fn stash_mark(key: &ActiveWorktreeKey, stash: &Stash) -> RowMark {
+    let list = PanelSection::Stashes as u8;
+    RowMark {
+        scope: mark_hash((key, list)),
+        list,
+        group: list,
+        kind: RowKind::Item,
+        key: mark_hash(stash.oid.as_str()),
+        control: 0,
+    }
+}
+
+/// Marks `button`, control `control` of the stash `at` in `stashes`, so that
+/// the keyboard stays with that stash as others come and go. Once it has gone,
+/// the keyboard goes on to the same button of the next one, or the one before
+/// it, and from the last to the files.
+fn passing_to_stashes<'a>(
+    key: &ActiveWorktreeKey,
+    stashes: &[RowMark],
+    at: usize,
+    control: u8,
+    button: Element<'a, SidebarAction>,
+) -> Element<'a, SidebarAction> {
+    let own = stashes[at].control(control);
+    let next = stashes.get(at + 1);
+    let before = at.checked_sub(1).map(|before| &stashes[before]);
+    passing_control(
+        marked_control(button, own),
+        Passing {
+            about: mark_hash((own.key, control)),
+            scope: mark_hash(key),
+            wanted: std::iter::once(own)
+                .chain(
+                    next.into_iter()
+                        .chain(before)
+                        .map(|mark| mark.control(control)),
+                )
+                .collect(),
         },
     )
 }
@@ -4715,6 +4796,7 @@ fn changes_footer<'a>(
         crate::ui_controls::field::checkbox(draft.amend)
             .label("Amend")
             .caption()
+            .id(scope.entity("panel.commit.amend", key.worktree_id))
             .on_toggle_maybe((!modal_open && !source.busy()).then(|| {
                 let key = key.clone();
                 move |amend| SidebarAction::AmendChanged {
@@ -4729,9 +4811,10 @@ fn changes_footer<'a>(
         .push(passing_to_rows(key, commit));
     let mut buttons = buttons.push(widget::Space::new().width(Length::Fill));
     if let Some(amend) = amend {
-        buttons = buttons.push(crate::interaction::tooltip(
-            amend,
-            "Replace the last commit instead of adding one",
+        // With nothing to commit, unticking it takes the commit box away.
+        buttons = buttons.push(passing_to_rows(
+            key,
+            crate::interaction::tooltip(amend, "Replace the last commit instead of adding one"),
         ));
     }
     column = column.push(buttons);
