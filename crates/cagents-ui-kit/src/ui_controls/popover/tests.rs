@@ -93,6 +93,111 @@ fn a_menu_row_fills_where_the_keyboard_is_and_never_rings_it() {
     }
 }
 
+/// An item that can't be pressed is still a stop for the arrows and Tab, says
+/// why, shows that it has the keyboard, and does nothing for Enter.
+#[test]
+fn an_unavailable_menu_item_takes_the_keyboard_and_says_why() {
+    use crate::interaction::{keyboard_list, keyboard_list_row};
+    use iced::{
+        Event, Rectangle, Size,
+        advanced::{Layout, Shell, clipboard, layout, widget::Tree},
+        keyboard, mouse,
+    };
+    let (first, waits, last) = (
+        widget::Id::from("menu.first"),
+        widget::Id::from("menu.waits"),
+        widget::Id::from("menu.last"),
+    );
+    let icon = || crate::ui_controls::Icon::Folder.handle();
+    let mut menu: Element<'_, u8> = keyboard_list(
+        widget::column::with_children(vec![
+            keyboard_list_row(popover_item(icon(), "First", "", 1).id(first.clone())),
+            keyboard_list_row(
+                popover_item_unavailable(icon(), "Waits", "Not yet").id(waits.clone()),
+            ),
+            keyboard_list_row(popover_item(icon(), "Last", "", 3).id(last.clone())),
+        ]),
+        true,
+    );
+    let renderer = headless_renderer();
+    let mut tree = Tree::new(menu.as_widget());
+    let bounds = Rectangle::with_size(Size::new(300.0, 300.0));
+    let node = menu.as_widget_mut().layout(
+        &mut tree,
+        &renderer,
+        &layout::Limits::new(Size::ZERO, bounds.size()),
+    );
+    let nodes = menu
+        .as_widget()
+        .a11y_nodes(Layout::new(&node), &tree, mouse::Cursor::Unavailable);
+    let said = nodes
+        .root()
+        .iter()
+        .chain(nodes.children())
+        .map(|node| node.node())
+        .find(|node| node.label() == Some("Waits") && node.description().is_some())
+        .expect("the waiting item, with its reason");
+    assert_eq!(said.description(), Some("Not yet"));
+    assert!(said.is_disabled());
+
+    menu.as_widget_mut().operate(
+        &mut tree,
+        Layout::new(&node),
+        &renderer,
+        &mut operation::focusable::focus::<()>(first.clone()),
+    );
+    let mut pressed = Vec::new();
+    use keyboard::key::Named;
+    for (key, on) in [
+        (Named::ArrowDown, &waits),
+        (Named::Enter, &waits),
+        (Named::ArrowDown, &last),
+        (Named::Home, &first),
+        (Named::End, &last),
+        (Named::ArrowUp, &waits),
+    ] {
+        let event = Event::Keyboard(keyboard::Event::KeyPressed {
+            key: keyboard::Key::Named(key),
+            modified_key: keyboard::Key::Named(key),
+            physical_key: keyboard::key::Physical::Unidentified(
+                keyboard::key::NativeCode::Unidentified,
+            ),
+            location: keyboard::Location::Standard,
+            modifiers: keyboard::Modifiers::empty(),
+            text: None,
+            repeat: false,
+        });
+        menu.as_widget_mut().update(
+            &mut tree,
+            &event,
+            Layout::new(&node),
+            mouse::Cursor::Unavailable,
+            &renderer,
+            &mut clipboard::Null,
+            &mut Shell::new(&mut pressed),
+            &bounds,
+        );
+        let mut find = operation::focusable::find_focused();
+        menu.as_widget_mut().operate(
+            &mut tree,
+            Layout::new(&node),
+            &renderer,
+            &mut operation::black_box(&mut find),
+        );
+        let operation::Outcome::Some(focused) = find.finish() else {
+            panic!("{key:?} dropped the keyboard");
+        };
+        assert_eq!(&focused, on, "{key:?}");
+    }
+    assert!(pressed.is_empty(), "{pressed:?}");
+
+    let cosmic::theme::Button::Custom { active, .. } = crate::sidebar::sidebar_button_style(false)
+    else {
+        panic!("a custom style");
+    };
+    assert!(active(true, &cosmic::Theme::dark()).outline_width > 0.0);
+}
+
 /// The menus COSMIC draws, a context menu's rows, a popover menu's and
 /// a dropdown's, take the accent over their own hover state for the row
 /// the pointer or keyboard is on, as the application's own menu rows

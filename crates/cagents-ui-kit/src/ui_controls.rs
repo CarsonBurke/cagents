@@ -103,8 +103,8 @@ pub use popover::{
     Close, FocusStep, InWindow, MenuItem, SCROLLING_FRAME, Steer, choice_mark, dialog_in_window,
     enter_popover, escape_dismisses, focus_and_reveal, focus_from, focus_within, focused_control,
     keep_keyboard, menu_anchor, menu_choice, menu_divider, menu_frame, menu_frame_size, menu_item,
-    menu_rows, overlay_surface, popover, popover_choice, popover_item, popover_menu,
-    popover_scroll, popover_surface, return_focus, reveal_at_top, reveal_near_top,
+    menu_rows, overlay_surface, popover, popover_choice, popover_item, popover_item_unavailable,
+    popover_menu, popover_scroll, popover_surface, return_focus, reveal_at_top, reveal_near_top,
     scrolling_popover, scrolling_popover_surface, scrolling_width, surface_overlay_anchor,
     surface_popover, take_left,
 };

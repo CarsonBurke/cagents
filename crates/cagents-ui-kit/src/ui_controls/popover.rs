@@ -2223,6 +2223,25 @@ pub fn popover_item<'a, Message: Clone + 'a>(
         .on_press(on_press)
 }
 
+/// A [`popover_item`] that can't be pressed now, with the `reason` in place of
+/// its description. The keyboard still stops on it, so a reader who steps
+/// through the menu hears what it holds and why this one waits. It takes the
+/// focus ring there: a menu's fill marks the row Enter takes.
+pub fn popover_item_unavailable<'a, Message: 'a>(
+    icon: impl Into<widget::icon::Handle>,
+    title: impl Into<Cow<'a, str>>,
+    reason: impl Into<Cow<'a, str>>,
+) -> widget::button::Button<'a, Message> {
+    let (title, reason) = (title.into(), reason.into());
+    widget::button::custom(item_body(icon.into(), title.clone(), reason.clone()))
+        .name(title)
+        .description(reason)
+        .class(crate::sidebar::sidebar_button_style(false))
+        .padding([space::XS + space::XXS, space::S])
+        .width(Length::Fill)
+        .focus_stop(true)
+}
+
 /// A [`popover_item`]'s icon, title and description.
 fn item_body<'a, Message: 'a>(
     icon: widget::icon::Handle,

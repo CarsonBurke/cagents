@@ -339,12 +339,14 @@ pub fn popover_choices<'a, Message: Clone + 'static>(
     choices: Vec<Choice>,
     message: impl Fn(Command) -> Message,
 ) -> Element<'a, Message> {
-    pointer_moves_focus(
+    pointer_moves_focus(crate::interaction::keyboard_list(
         widget::column::with_children(popover_rows(choices, message)).width(MENU_WIDTH),
-    )
+        true,
+    ))
 }
 
-/// The choices as rows of a popover that may hold others.
+/// The choices as rows of a popover that may hold others, in one keyboard
+/// list with them.
 pub(crate) fn popover_rows<'a, Message: Clone + 'static>(
     choices: Vec<Choice>,
     message: impl Fn(Command) -> Message,
@@ -357,12 +359,12 @@ pub(crate) fn popover_rows<'a, Message: Clone + 'static>(
         items.push(match choice.command {
             Some(command) => owned(
                 choice.label,
-                popover_item(
+                crate::interaction::keyboard_list_row(popover_item(
                     choice.icon.handle(),
                     choice.label,
                     choice.detail,
                     message(command),
-                ),
+                )),
             ),
             None => design::caption(choice.detail)
                 .class(cosmic::theme::Text::Custom(design::muted_text))

@@ -3,8 +3,9 @@
 
 use super::*;
 use crate::{
+    interaction::{keyboard_list, keyboard_list_row},
     steward_ui,
-    ui_controls::{Close, pointer_moves_focus, popover, popover_item},
+    ui_controls::{Close, pointer_moves_focus, popover, popover_item, popover_item_unavailable},
 };
 
 impl State {
@@ -68,43 +69,49 @@ impl State {
         let mut choices: Vec<Element<'_, Action>> = Vec::with_capacity(4);
         if with_sections && let Some(open) = self.sections_open() {
             let (icon, label) = description::sections_label(open);
-            choices.push(
-                popover_item(
-                    icon.handle(),
-                    label,
-                    "In this and every description",
-                    Action::SetDescriptionsOpen(!open),
-                )
-                .into(),
-            );
+            choices.push(keyboard_list_row(popover_item(
+                icon.handle(),
+                label,
+                "In this and every description",
+                Action::SetDescriptionsOpen(!open),
+            )));
         }
-        let ready = !preparing_checkout
-            && !self.is_reading()
-            && !self.existing_checkout.busy()
-            && self.context.is_some()
-            && self.range.is_some();
-        let checkout = self.fenced(Action::Checkout);
-        choices.push(
-            popover_item(
-                Icon::Branch.handle(),
-                "Check out pull request",
-                // The menu may open before the pull request is read, so the
-                // item says why it can't be pressed yet.
-                if self.is_reading() {
-                    CHECKOUT_WAITS
-                } else {
-                    "Work on its branch in a worktree"
-                },
-                checkout.clone(),
-            )
-            .on_press_maybe(ready.then_some(checkout))
-            .into(),
-        );
+        let (icon, title) = (Icon::Branch.handle(), "Check out pull request");
+        choices.push(keyboard_list_row(
+            match self.checkout_waits(preparing_checkout) {
+                Some(reason) => popover_item_unavailable(icon, title, reason),
+                None => popover_item(
+                    icon,
+                    title,
+                    "Work on its branch in a worktree",
+                    self.fenced(Action::Checkout),
+                ),
+            },
+        ));
         if let Some(steward) = self.steward_choices() {
             choices.push(design::horizontal_rule());
             choices.extend(steward);
         }
-        pointer_moves_focus(widget::column::with_children(choices).width(steward_ui::MENU_WIDTH))
+        pointer_moves_focus(keyboard_list(
+            widget::column::with_children(choices).width(steward_ui::MENU_WIDTH),
+            true,
+        ))
+    }
+
+    /// Why the pull request can't be checked out now. The menu may open
+    /// before it is read, or while another checkout of it is under way.
+    fn checkout_waits(&self, preparing_checkout: bool) -> Option<&'static str> {
+        if self.is_reading() {
+            Some(CHECKOUT_WAITS)
+        } else if preparing_checkout {
+            Some("Its checkout is being prepared.")
+        } else if self.existing_checkout.busy() {
+            Some("Its existing checkout is being updated.")
+        } else if self.context.is_none() || self.range.is_none() {
+            Some("The pull request couldn’t be read.")
+        } else {
+            None
+        }
     }
 }
 
@@ -148,6 +155,25 @@ mod tests {
         assert!(!waits(&state));
         state.refreshing = true;
         assert!(waits(&state));
+    }
+
+    /// Nothing leaves Check out dimmed without its reason beside it.
+    #[test]
+    fn checking_out_says_why_whatever_holds_it() {
+        let mut state = reviewing();
+        assert_eq!(state.checkout_waits(false), None);
+        let preparing = state.checkout_waits(true).expect("being prepared");
+        assert!(
+            element_texts(state.more_choices(false, true))
+                .iter()
+                .any(|text| text == preparing)
+        );
+        state.fixture_existing_checkout_pending();
+        let updating = state.checkout_waits(false).expect("being updated");
+        state.existing_checkout.reset();
+        state.range = None;
+        let unread = state.checkout_waits(false).expect("never read");
+        assert!(preparing != updating && updating != unread);
     }
 
     #[test]
