@@ -293,6 +293,13 @@ fn supervise() -> io::Result<()> {
             Ended::Leaving | Ended::Unheard => return Ok(()),
             Ended::Died(status) => status,
         };
+        if status.and_then(|status| status.code()) == Some(daemon::NEWER_STORE_EXIT.into()) {
+            // Starting it again wouldn't help. Whoever starts the next one is
+            // told that it takes a newer version.
+            return Err(io::Error::other(
+                "only a newer version can use what is saved here",
+            ));
+        }
         let mut lived = service.started.elapsed();
         let mut served = service.served;
         service = loop {
