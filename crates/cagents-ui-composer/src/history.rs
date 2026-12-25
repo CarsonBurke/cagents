@@ -228,7 +228,7 @@ impl<Editor> History<Editor> {
             newest.prompt == prompt
                 || newest.key.is_some()
                     && same_words(&newest.prompt.text, &prompt.text)
-                    && newest.prompt.attachments.len() == prompt.attachments.len()
+                    && same_files(&newest.prompt.attachments, &prompt.attachments)
         }) {
             if let Some(browse) = &mut self.browse
                 && browse.index >= self.entries.len()
@@ -600,10 +600,13 @@ impl<Editor> History<Editor> {
         }
         if ends {
             // One sent from here has no name until the page shows it, which it
-            // does after the messages before it.
+            // does after the messages before it. Named anew, the messages are
+            // all there up to the last: one that lacks a later message is
+            // another that reads the same.
+            let mut anew = apart;
             for index in (0..old.len()).rev() {
-                let nameless = apart || old[index].key.is_none();
-                if places[index].is_some() || !nameless {
+                let named = old[index].key.is_some();
+                if places[index].is_some() || named && !anew {
                     continue;
                 }
                 let from = places[..index].iter().flatten().next_back();
@@ -614,6 +617,7 @@ impl<Editor> History<Editor> {
                     .iter()
                     .rposition(|message| same_words(&message.text, &old[index].prompt.text))
                     .map(|place| from + place);
+                anew &= !named || places[index].is_some();
             }
         }
 
@@ -661,6 +665,14 @@ impl<Editor> History<Editor> {
 /// Whether two prompts say the same, however their words are spaced.
 fn same_words(one: &str, other: &str) -> bool {
     one.split_whitespace().eq(other.split_whitespace())
+}
+
+/// Whether two prompts carry the same files, in whatever order.
+fn same_files(one: &[Attachment], other: &[Attachment]) -> bool {
+    one.len() == other.len()
+        && one
+            .iter()
+            .all(|file| other.iter().any(|with| with.is_same(file)))
 }
 
 /// The item a row shows, which is one of several when its text is long.

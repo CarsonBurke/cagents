@@ -3879,14 +3879,7 @@ fn combine_followups<'a>(
             text.push_str(followup.text.trim_end());
         }
         for attachment in &followup.attachments {
-            if !attachments
-                .iter()
-                .any(|old| match (&old.reference, &attachment.reference) {
-                    (Some(a), Some(b)) => a.id == b.id && a.device == b.device,
-                    (None, None) => old.path == attachment.path,
-                    _ => false,
-                })
-            {
+            if !attachments.iter().any(|old| old.is_same(attachment)) {
                 attachments.push(attachment.clone());
             }
         }

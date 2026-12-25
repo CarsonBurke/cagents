@@ -147,15 +147,7 @@ impl Runtime {
     ) {
         let before = self.attachments.len();
         for attachment in attachments {
-            if !self
-                .attachments
-                .iter()
-                .any(|old| match (&old.reference, &attachment.reference) {
-                    (Some(a), Some(b)) => a.id == b.id && a.device == b.device,
-                    (None, None) => old.path == attachment.path,
-                    _ => false,
-                })
-            {
+            if !self.attachments.iter().any(|old| old.is_same(&attachment)) {
                 self.attachments.push(attachment);
             }
         }
@@ -1609,15 +1601,7 @@ impl Runtime {
         // The same image or file already in the draft stays where it is.
         let fresh: Vec<Attachment> = attachments
             .into_iter()
-            .filter(|attachment| {
-                !files
-                    .iter()
-                    .any(|old| match (&old.reference, &attachment.reference) {
-                        (Some(a), Some(b)) => a.id == b.id && a.device == b.device,
-                        (None, None) => old.path == attachment.path,
-                        _ => false,
-                    })
-            })
+            .filter(|attachment| !files.iter().any(|old| old.is_same(attachment)))
             .collect();
         let added = fresh.len();
         files.splice(file_offset..file_offset, fresh);

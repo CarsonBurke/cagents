@@ -17022,6 +17022,82 @@ fn up_recalls_what_the_conversation_still_has_in_its_order() {
 }
 
 #[test]
+fn up_keeps_a_message_that_another_like_an_earlier_one_followed() {
+    let (mut app, _, target, handle) = history_app();
+    publish(&mut app, target, &handle, |snapshot| {
+        snapshot.items = vec![codex_message("one", "Go on"), codex_message("two", "Fix")];
+    });
+    // One sent elsewhere is all the page shows, then its answer.
+    let mut items = long_work();
+    items.push(codex_message("three", "Go on"));
+    for step in ["done", "tested"] {
+        publish(&mut app, target, &handle, |snapshot| {
+            snapshot.items = items.clone();
+        });
+        assert_eq!(
+            recalled_words(&mut app, target),
+            ["Go on", "Fix", "Go on"],
+            "before {step}"
+        );
+        items.push(presentation_text(step, "Done"));
+    }
+}
+
+#[test]
+fn up_recalls_the_message_that_started_the_chat() {
+    let (mut app, card, _) = starting_app();
+    attach_start(&mut app, card, Some(KNOWN_THREAD));
+    settle(&mut app, card, Ok(()));
+    let target = chat_runtime(&app, card).target;
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    runtime.show(true);
+    let handle = runtime.handle().unwrap().clone();
+    assert_eq!(recalled_words(&mut app, target), ["hello"]);
+
+    publish(&mut app, target, &handle, |snapshot| {
+        snapshot.items = vec![codex_message("first", "hello")];
+    });
+    assert_eq!(recalled_words(&mut app, target), ["hello"]);
+    publish(&mut app, target, &handle, |snapshot| {
+        snapshot.has_earlier = true;
+        snapshot.items = long_work();
+    });
+    assert_eq!(recalled_words(&mut app, target), ["hello"]);
+}
+
+#[test]
+fn up_recalls_an_unconfirmed_message_like_the_last_but_for_its_file() {
+    let (mut app, card, target, handle) = history_app();
+    publish(&mut app, target, &handle, |snapshot| {
+        snapshot.items = vec![
+            codex_message("first", "Read this"),
+            item(
+                "first/input/1",
+                chat::Role::User,
+                ItemContent::Image {
+                    path: "/fixture/a.txt".into(),
+                    description: String::new(),
+                    reference: None,
+                    steered: false,
+                },
+            ),
+        ];
+    });
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    runtime.attach([PathBuf::from("/fixture/b.txt")]);
+    write(&mut app, card, "Read this");
+    submit(&mut app, card);
+    let unconfirmed = chat::failure::delivery::UNACKNOWLEDGED_INPUT;
+    settle(&mut app, card, Err(unconfirmed.into()));
+    assert_eq!(chat_runtime(&app, card).commands.unconfirmed().len(), 1);
+    let read = |path: &str| ("Read this".to_owned(), vec![Attachment::file(path)]);
+    assert_eq!(
+        recalled(&mut app, target),
+        [read("/fixture/b.txt"), read("/fixture/a.txt")]
+    );
+}
+
+#[test]
 fn up_recalls_only_messages_of_the_thread_shown() {
     let (mut app, _, target, handle) = history_app();
     publish(&mut app, target, &handle, |snapshot| {
