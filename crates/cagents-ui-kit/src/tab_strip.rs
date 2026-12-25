@@ -156,28 +156,6 @@ pub fn horizontal<'a, Message: 'a>(
     strip(id, tab_row, row_height, header_height, None, None)
 }
 
-/// [`horizontal`], plus the scroll offset reported back on every change.
-///
-/// A caller that reveals a tab needs the offset it is revealing from: the
-/// native scrollable only accepts absolute offsets, so without this a "reveal"
-/// snaps an already-visible tab to the viewport edge.
-pub fn horizontal_with_scroll<'a, Message: 'a>(
-    id: widget::Id,
-    tab_row: Vec<Element<'a, Message>>,
-    row_height: f32,
-    header_height: f32,
-    on_scroll: impl Fn(scrollable::Viewport) -> Message + 'a,
-) -> Element<'a, Message> {
-    strip(
-        id,
-        tab_row,
-        row_height,
-        header_height,
-        Some(Box::new(on_scroll)),
-        None,
-    )
-}
-
 type OnScroll<'a, Message> = Box<dyn Fn(scrollable::Viewport) -> Message + 'a>;
 
 /// The width the tabs `shown`, which share one width, are drawn at in a
@@ -501,33 +479,14 @@ mod tests {
             horizontal(
                 widget::Id::new("fixture-native-tabs"),
                 vec![
-                    crate::ui_controls::quiet_tab(
-                        crate::ui_controls::QuietTab {
-                            label: "Main".into(),
-                            limit: None,
-                            suffix: None,
-                            description: "Main chat".into(),
-                            selected: true,
-                            id: None,
-                            on_press: Some(0),
-                        },
-                        None,
-                    ),
-                    crate::ui_controls::quiet_tab(
-                        crate::ui_controls::QuietTab {
-                            label: "Native · Reviewer".into(),
-                            limit: Some(24),
-                            suffix: None,
-                            description: "Native child".into(),
-                            selected: false,
-                            id: None,
-                            on_press: Some(1),
-                        },
-                        Some(crate::ui_controls::passive_icon(
-                            crate::ui_controls::Icon::AgentWaiting,
-                            design::COMPACT_ICON_SIZE,
-                        )),
-                    ),
+                    widget::button::custom(widget::text("Main"))
+                        .name("Main chat")
+                        .on_press(0)
+                        .into(),
+                    widget::button::custom(widget::text("Reviewer"))
+                        .name("Native child")
+                        .on_press(1)
+                        .into(),
                 ],
                 crate::ui_controls::view_tab_height(true),
                 crate::ui_controls::view_tab_height(true) + design::BORDER_WIDTH,

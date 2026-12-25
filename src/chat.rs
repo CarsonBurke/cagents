@@ -2057,6 +2057,38 @@ impl Snapshot {
         self.busy && self.detail == WAITING_ON_BACKGROUND_WORK
     }
 
+    /// Whether the plan is pinned over the conversation, and if so whether
+    /// the agent is at work on its step in hand. The plan last changed in
+    /// `plan_turn`, or in `fallback_plan_turn` where the daemon didn't say.
+    ///
+    /// It is pinned through the turn that last changed it. Only that turn is
+    /// at work on its step in hand: a later one may be about anything else
+    /// until it changes the plan again. A finished plan is put away once a
+    /// later turn starts; an unfinished one stays while the next turn runs,
+    /// which may take it up again, and is put away once a turn has ended
+    /// without touching it.
+    pub fn pinned_plan(&self, fallback_plan_turn: u64) -> Option<bool> {
+        if self.plan.is_empty() {
+            return None;
+        }
+        let plan_turn = self.plan_turn.unwrap_or(fallback_plan_turn);
+        let current = plan_turn == self.turn_generation;
+        let finished = self.plan.iter().all(|step| step.status == PlanState::Done);
+        let resumable = !finished
+            && self.turn_accepted()
+            && self.turn_generation.checked_sub(plan_turn) == Some(1);
+        (current || resumable).then(|| current && self.works_on_plan())
+    }
+
+    /// Whether the agent is at work on its plan's step in hand. A turn that
+    /// ended, or one waiting on the reader, leaves the step pointed at
+    /// instead: a spinner there would say work goes on that doesn't.
+    /// A turn kept open only by background commands is not at work on it
+    /// either.
+    pub fn works_on_plan(&self) -> bool {
+        self.busy && !self.waiting && self.requests.is_empty() && !self.waits_on_background_work()
+    }
+
     /// What goes on for an agent that does nothing itself, in the states
     /// that say so: [`ActivityState::Background`],
     /// [`ActivityState::LeftRunning`] and [`ActivityState::Scheduled`].
@@ -2317,9 +2349,9 @@ impl Command {
 
     /// Whether the message this carries is answered by the provider's own
     /// reply to it, rather than once it is written: one Oh My Pi is sent, or
-    /// one Codex is given for its running turn or its queue. Without that
-    /// reply the provider may have the message all the same, so its outcome
-    /// is unknown and not a refusal.
+    /// one Codex is given for its running turn, its queue or its goal. Without
+    /// that reply the provider may have the message all the same, so its
+    /// outcome is unknown and not a refusal.
     pub fn awaits_prompt_receipt(&self, provider: crate::agent::Provider) -> bool {
         use crate::agent::Provider;
         matches!(
@@ -2335,7 +2367,7 @@ impl Command {
                 Self::Prompt {
                     mode: PromptMode::Steer | PromptMode::Queue,
                     ..
-                }
+                } | Self::Slash { .. }
             )
         )
     }

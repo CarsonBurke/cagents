@@ -83,7 +83,7 @@ class ZigDiscovery(unittest.TestCase):
         self.runner = checkout / "scripts/run-development"
         shutil.copy2(SOURCE, self.runner)
         shutil.copy2(GATE, checkout / "scripts/cargo-gate")
-        for helper in ("cargo-gate-command.py", "build-host", "cargo-lane", "cargo_warnings.py",
+        for helper in ("cargo-gate-command.py", "build-host", "cargo-lane", "cargo_tests.py", "cargo_warnings.py",
                        "cargo_build_layout.py"):
             shutil.copy2(GATE.with_name(helper), checkout / "scripts" / helper)
         (checkout / "mise.toml").write_text('[tools]\nzig = "0.15.2"\n')

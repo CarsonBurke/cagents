@@ -76,7 +76,8 @@ pub(super) struct Details {
     worktree: Option<crate::model::WorktreeId>,
     exit: Option<crate::model::TerminalExit>,
     consequence: Cow<'static, str>,
-    /// Why the last Retry started nothing, in place of what Retry would do.
+    /// Why the last start, by Retry or by the window itself, started nothing,
+    /// in place of what Retry would do.
     retry_refusal: Option<String>,
 }
 /// The daemon answered and does not host this terminal, as after a restart.
@@ -1070,6 +1071,11 @@ impl Cagents {
             details.code = LOGIN_BUSY;
             details.message = self.browser_sign_in_busy(card);
         }
+        // Recovery's own sentence is written for the reader and can name the
+        // process in the way, whether they pressed Retry or the window started
+        // the terminal by itself. Any other error stays out of the pane.
+        details.retry_refusal =
+            super::daemon_recovery::is_retry_refusal(&generic).then_some(generic);
         details.incident = Some(uuid::Uuid::new_v4());
         Failure::Terminal(Box::new(details))
     }
@@ -1745,10 +1751,6 @@ impl Cagents {
                 else {
                     return task;
                 };
-                // Recovery's own sentence is written for the reader and can name
-                // the process in the way. Any other error stays out of the pane.
-                let readable =
-                    super::daemon_recovery::is_retry_refusal(&refusal).then(|| refusal.clone());
                 // When the pane explains what this press found, such as a
                 // daemon still restoring, that is what it now says, whatever it
                 // said before. Otherwise a missing terminal it explained before
@@ -1765,8 +1767,9 @@ impl Cagents {
                     }
                     let (code, message) = (details.code, details.message);
                     let consequence = details.consequence.clone();
-                    details.retry_refusal =
-                        Some(readable.unwrap_or_else(|| refused_text(code, &consequence)));
+                    details
+                        .retry_refusal
+                        .get_or_insert_with(|| refused_text(code, &consequence));
                     self.status = Some(
                         TransientNotice::error(
                             Raised::Asked,
@@ -1778,12 +1781,9 @@ impl Cagents {
                         .with_details(refusal)
                         .with_key(NoticeKey::TerminalStart(card)),
                     );
-                } else {
-                    if details.consequence == RECONNECT {
-                        // Having just failed to reattach, it must not suggest doing so.
-                        details.consequence = RETRY_REFUSED.into();
-                    }
-                    details.retry_refusal = readable;
+                } else if details.consequence == RECONNECT {
+                    // Having just failed to reattach, it must not suggest doing so.
+                    details.consequence = RETRY_REFUSED.into();
                 }
                 task
             }

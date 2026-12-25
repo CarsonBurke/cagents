@@ -269,7 +269,7 @@ fn status_code(head: &[u8]) -> Option<u16> {
         .ok()
 }
 
-fn response_header(head: &[u8], name: &str) -> Option<String> {
+pub(super) fn response_header(head: &[u8], name: &str) -> Option<String> {
     String::from_utf8_lossy(head).lines().find_map(|line| {
         let (key, value) = line.split_once(':')?;
         key.trim()

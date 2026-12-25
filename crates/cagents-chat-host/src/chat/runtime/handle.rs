@@ -1479,6 +1479,15 @@ impl Handle {
     pub fn is_out_of_reach(&self) -> bool {
         matches!(&self.0, Owner::Remote(remote) if remote.state().attachment_lost)
     }
+    /// The scripted helper can be told what cagents itself sends. Only before
+    /// this handle is cloned.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn fixture_opens_frames(&mut self) {
+        match &mut self.0 {
+            Owner::Remote(remote) => remote.fixture_opens_frames(),
+            Owner::Local(_) => panic!("only a retained actor has a helper"),
+        }
+    }
     /// Model the death of the helper process, which a fixture shares with
     /// the test.
     #[cfg(any(test, feature = "test-support"))]

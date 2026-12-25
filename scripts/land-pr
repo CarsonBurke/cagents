@@ -2,7 +2,16 @@
 """Squash-merge a reviewed pull request.
 
   scripts/land-pr PR [-R OWNER/REPO] [--expect-head SHA | --update] [--dry-run] [--allow-restore]
-                  [--allow-red-main]
+                  [--allow-red-main] [--during-hold NAME]
+
+While landings are held, it refuses and says why. A hold is a setting of this
+repository, which all its worktrees share:
+
+  git config --local cagents.landingHold "ui-build: main's UI doesn't compile; only its repair lands"
+  git config --local --unset-all cagents.landingHold
+
+Its name is what stands before the first colon. --during-hold ui-build lands a
+PR the reason lets through; a later hold needs its own name.
 
 No CI runs on pull requests, and nothing here waits for any: main is what CI
 builds and tests, several landings at once when they come quickly. What this
@@ -13,7 +22,12 @@ the current main must also pass scripts/check-older-clients and, when it changes
 what they cover, scripts/check-protocol-contract against that main: main's own
 runs skip commits, so they could miss a protocol number that two PRs both took.
 Nor may it add a link that scripts/check-docs-links finds broken, which would
-stop the website deploying.
+stop the website deploying. Nor may it add a problem that scripts/script-contracts
+verify, the fixture home inventory or scripts/check-credential-guard reports and
+main doesn't have. These three run from the merged tree, so this executes the
+branch's version of them, with --dry-run too: without this shell's tokens or
+home directory in their environment, but as this user. Read a branch before
+landing it. One that can't be run, or takes over a minute, stops no landing.
 Its message is built from the PR's commit messages with AI attribution removed;
 the landing is refused if attribution remains. The branch is brought up to date with main only when
 GitHub reports a conflict that Git merges cleanly, or with --update: by a merge
@@ -23,7 +37,9 @@ branch untouched. A PR that would put back whole files or individual hunks from 
 history, or delete a file main recently added, is refused unless
 --allow-restore says the revert is intended. While main's test sentinel
 reports a lane failing, on fw16 or in GitHub's own runs, a PR that changes what
-that lane builds is refused unless it says it repairs that issue ("Repairs #N") or
+that lane builds is refused unless it says it repairs that issue ("Repairs #N"),
+reverts a commit the issue names as Likely ("This reverts commit SHA" or
+"Reverts OWNER/REPO#N"), or
 --allow-red-main says it cannot make that lane worse. Only the sentinel's own
 pass closes a main sentinel's issue: "Fixes #N" for one becomes "Repairs #N" in
 the squash message and the PR's description. A PR that closes an issue with a
@@ -51,7 +67,10 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
+import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -91,9 +110,24 @@ LINK_SETTLE = 5
 # How far back in main's history a PR's content counts as a restore.
 RESTORE_WINDOW = 300
 CONFLICT, HEAD_MOVED, REFUSED = 3, 4, 5
+# The setting that holds every landing from this repository: "NAME: why".
+HOLD = "cagents.landingHold"
 # Variables that would point git at another repository than the one asked for.
 GIT_LOCATION = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY",
                 "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE", "GIT_PREFIX")
+# Checks of the whole merged tree, which runs of main kept failing though a
+# checkout tells in seconds: each script, its arguments and what mends it.
+TREE_CHECKS = (
+    ("scripts/script-contracts", ("verify",), "correct the suites' entries in scripts/script-contracts"),
+    ("tests/fixture_home_guard.py", ("Inventory",), "classify each new fixture in tests/fixture_home_guard.py"),
+    ("scripts/check-credential-guard", (), "leave credentials and provider services to the providers' own clients"),
+)
+# How long those checks, which run at once, or unpacking the tree may take.
+TREE_SECONDS = 60
+# On disk, since the tree is large and /tmp is often memory.
+TREE_DIRECTORY = "/var/tmp"
+# A tree this old was left by a landing that was killed.
+TREE_LEFT_SECONDS = 24 * 60 * 60
 
 # The lines removed from commit messages, which the app's own merges leave out
 # too. The first names the AIs that {ai} stands for in the rest.
@@ -132,8 +166,12 @@ def sleep(seconds):
     time.sleep(seconds)
 
 
+def git_environment():
+    return {name: value for name, value in os.environ.items() if name not in GIT_LOCATION}
+
+
 def git(root, *args, check=True, text=True, input=None, timeout=None):
-    env = {name: value for name, value in os.environ.items() if name not in GIT_LOCATION}
+    env = git_environment()
     result = subprocess.run(["git", "-C", str(root), *args], capture_output=True, text=text, env=env,
                             input=input, timeout=timeout)
     if check and result.returncode:
@@ -161,6 +199,21 @@ def origin_repository(root):
     url = git(root, "remote", "get-url", "origin", check=False).stdout.strip()
     match = re.search(r"github\.com[:/]([\w.-]+)/([\w.-]+?)(\.git)?/?$", url)
     return f"{match[1]}/{match[2]}" if match else None
+
+
+def check_hold(root, during=None):
+    """Refuse while landings are held, unless DURING names that hold."""
+    # The repository's own configuration, which linked worktrees read too.
+    read = git(root, "config", "--local", "--get", HOLD, check=False)
+    if read.returncode not in (0, 1):  # 1: not set.
+        raise Stop(1, f"cannot read {HOLD}: {read.stderr.strip()}")
+    why = " ".join(read.stdout.split())
+    name = why.partition(":")[0].strip()
+    if not why or during == name:
+        return
+    other = f", not {during}" if during is not None else ""
+    raise Stop(REFUSED, f"landings are held{other}: {why}\n"
+               f"Land when the hold is gone. If its reason lets this PR through, pass --during-hold {shlex.quote(name)}")
 
 
 # ---- Commit message -------------------------------------------------------
@@ -360,7 +413,7 @@ def lacks_change(root, base, head, path, history):
     with tempfile.TemporaryDirectory(prefix="land-pr-") as directory:
         trees = {}
         # Each copy is a plain directory: apply checks it, not some repository above it.
-        outside = {name: value for name, value in os.environ.items() if name not in GIT_LOCATION}
+        outside = git_environment()
         outside["GIT_CEILING_DIRECTORIES"] = directory
         for name, revision in (("head", head), ("base", base)):
             copy = Path(directory, name, path)
@@ -837,14 +890,36 @@ def read_sentinel(root, repository):
     return report
 
 
-def landed_fixes(root, repository, issue, failing, base, lanes):
-    """Of LANES, those a commit on main since the failing one, up to BASE,
-    says it repairs and touches: awaiting the retest."""
-    log = git(root, "log", "--format=%H%x00%B%x01", f"{failing}..{base}", check=False)
-    fixed = set()
+def suspected(root, likely, failing):
+    """Those of the LIKELY commits that main had at FAILING, in full, each with its subject."""
+    found = []
+    for commit in likely if failing else []:
+        shown = git(root, "log", "-1", "--format=%H%x00%s", commit, "--", check=False)
+        if not shown.returncode and not git(root, "merge-base", "--is-ancestor", commit, failing, check=False).returncode:
+            found.append(tuple(shown.stdout.strip().split("\0")))
+    return found
+
+
+def says_it_repairs(text, repository, issues, suspects):
+    """Whether TEXT says it repairs one of ISSUES, or reverts one of the SUSPECTS."""
+    undone = landing_checks.reverted(text, repository)
+    return (any(landing_checks.links_fix(text, repository, issue) for issue in issues)
+            or any(landing_checks.is_reverted(*suspect, undone) for suspect in suspects))
+
+
+def landed_fixes(root, repository, issues, failing, suspects, lanes):
+    """Of LANES, those a commit on main since the FAILING one says it repairs, and
+    touches: awaiting the retest. Landing merges into all of main, so the fix need
+    not be in the PR."""
+    log = git(root, "log", "--topo-order", "--format=%H%x00%B%x01", f"{failing}..refs/remotes/origin/{BASE}", check=False)
+    fixed, undone = set(), ()
     for entry in log.stdout.split("\1") if not log.returncode else []:
         commit, _, message = entry.strip("\n").partition("\0")
-        if commit and landing_checks.links_fix(message, repository, issue):
+        # Newest first, so what a later commit took back is known by now.
+        if not commit or landing_checks.is_reverted(commit, message.partition("\n")[0], undone):
+            continue
+        undone += landing_checks.reverted(message, repository)
+        if says_it_repairs(message, repository, issues, suspects):
             parent = git(root, "rev-parse", "--verify", "--quiet", f"{commit}^", check=False)
             if not parent.returncode:
                 fixed |= lanes & touched_lanes(root, parent.stdout.strip(), commit)
@@ -853,6 +928,10 @@ def landed_fixes(root, repository, issue, failing, base, lanes):
 
 def lane_list(lanes):
     return lanes[0] if len(lanes) == 1 else f"{', '.join(lanes[:-1])} and {lanes[-1]}"
+
+
+def lanes_named(lanes):
+    return f"{lane_list(sorted(lanes))} lane{'s' if len(lanes) > 1 else ''}"
 
 
 def check_test_sentinel(root, repository, number, description, head):
@@ -870,55 +949,79 @@ def check_test_sentinel(root, repository, number, description, head):
     if not lanes:
         return []
     report = read_sentinel(root, repository)
-    found = [check_red_lanes(root, repository, number, description, head, base, lanes, *source)
+    ran, compiled = report.get("github") or {}, report.get("github_compile") or {}
+    messages = git(root, "log", "--format=%B", f"refs/remotes/origin/{BASE}..{head}").stdout
+    found = [check_red_lanes(root, repository, number, messages, description or "", lanes, *source)
              for source in ((report, "main's test sentinel", "main's tests fail"),
-                            (report.get("github") or {}, "main's Rust run on GitHub", "main's Rust run on GitHub fails"),
-                            (report.get("github_compile") or {}, "main's Rust compile run on GitHub", "main does not compile on GitHub"))]
-    return [issue for issue in found if issue is not None]
+                            (ran, "main's Rust run on GitHub", "main's Rust run on GitHub fails", compiled.get("issue")),
+                            (compiled, "main's Rust compile run on GitHub", "main does not compile on GitHub"))]
+    # All at once: an author told of one would meet the next on the next try.
+    if refused := [entry for entry in found if entry[2]]:
+        many = len(set().union(*(red for _, _, red, *_ in refused))) > 1
+        repairs = lane_list([f'"Repairs #{issue}"' for issue, *_ in refused])
+        named = list(dict.fromkeys(commit[:12] for *_, suspects in refused for commit in suspects))
+        revert = f" (a revert of {', '.join(named)}, named there as Likely, counts too)" if named else ""
+        raise Stop(REFUSED, f"{lane_list([says for _, says, *_ in refused])}, and #{number} changes what "
+                   f"{'they build' if many else 'it builds'}. Land the fix first{revert}; if this PR is "
+                   f"the fix, add {repairs} to its description; if it cannot make those "
+                   "failures worse, pass --allow-red-main")
+    return list(dict.fromkeys(issue for *_, linked, _ in found for issue in linked))
 
 
-def check_red_lanes(root, repository, number, description, head, base, lanes, report, source, fails):
-    """`check_test_sentinel` for one issue's REPORT, on SOURCE. Returns the issue
-    when only the description says the PR repairs it."""
+def check_red_lanes(root, repository, number, messages, description, lanes, report, source, fails, compiled=None):
+    """`check_test_sentinel` for one issue's REPORT, on SOURCE. What repairs the
+    issue COMPILED also repairs a lane that only did not compile here.
+
+    Returns the issue, what it says fails, the lanes that hold the PR, the
+    issues that only the description says it repairs, and the commits whose revert would do."""
     snapshot, issue = report.get("snapshot"), report.get("issue")
+    green = issue, "", [], [], []
     if not snapshot:
         if issue is not None or report.get("error"):
             say(f"{source} could not be read ({report.get('error') or 'no report yet'}); "
                 "landing without that check")
-        return None
+        return green
     age = time.time() - (report.get("fetched_at") or 0)
     if age > SENTINEL_MAX_AGE:
         say(f"{source} was last read {age / 3600:.0f} h ago ({report.get('error')}); "
             "landing without that check")
-        return None
+        return green
     if report.get("error"):
         say(f"{source} as last read, {age / 60:.0f} min ago ({report['error']})")
     # The issue's lanes, not its state, which anyone can change. The sentinel
     # clears them on recovery.
     red = lanes & set(snapshot.get("red_lanes", []))
     if not red:
-        return None
+        return green
     failing = snapshot.get("sha") or ""
-    if failing and (awaiting := landed_fixes(root, repository, issue, failing, base, red)):
-        say(f"a fix for the {lane_list(sorted(awaiting))} lane{'s' if len(awaiting) > 1 else ''} "
-            f"(#{issue}) is on main, awaiting the sentinel's retest")
+    # Lanes one fix can serve: a lane the newest run has yet to judge failed
+    # earlier, and may be fixed since.
+    alike = collections.defaultdict(set)
+    for lane in red:
+        issues = (issue, compiled) if compiled and lane in snapshot.get("unbuilt", []) else (issue,)
+        alike[(snapshot.get("failed_at") or {}).get(lane, failing), issues].add(lane)
+    suspects = {commit: suspected(root, snapshot.get("likely", []), commit) for commit, _ in alike}
+    if awaiting := set().union(*(landed_fixes(root, repository, issues, commit, suspects[commit], group)
+                                 for (commit, issues), group in alike.items() if commit)):
+        say(f"a fix for the {lanes_named(awaiting)} (#{issue}) is on main, awaiting the sentinel's retest")
         red -= awaiting
-        if not red:
-            return None
-    red = sorted(red)
-    plural = "s" if len(red) > 1 else ""
-    messages = git(root, "log", "--format=%B", f"refs/remotes/origin/{BASE}..{head}").stdout
-    if landing_checks.links_fix(messages, repository, issue):
-        say(f"{fails} in the {lane_list(red)} lane{plural} (#{issue}), which #{number} says it repairs")
-        return None
-    if landing_checks.links_fix(description or "", repository, issue):
-        say(f"{fails} in the {lane_list(red)} lane{plural} (#{issue}), which #{number} says it repairs")
-        return issue
-    raise Stop(REFUSED, f"{fails} in the {lane_list(red)} lane{plural}"
-               f"{f' at {failing[:12]}' if failing else ''} (#{issue}), and #{number} changes what "
-               f"{'they build' if plural else 'it builds'}. Land the fix first; if this PR is "
-               f"the fix, add \"Repairs #{issue}\" to its description; if it cannot make those "
-               "failures worse, pass --allow-red-main")
+    linked = set()
+    for text in (messages, description):
+        for (commit, issues), group in alike.items():
+            if (mended := red & group) and says_it_repairs(text, repository, issues, suspects[commit]):
+                say(f"{fails} in the {lanes_named(mended)} (#{issue}), which #{number} says it repairs")
+                red -= mended
+                if text is description:
+                    # A revert named only there is a repair of this issue.
+                    linked.add(next((said for said in issues if landing_checks.links_fix(text, repository, said)), issue))
+    held = collections.defaultdict(set)
+    for (commit, _), group in alike.items():
+        if red & group:
+            held[commit] |= red & group
+    where = lane_list([f"in the {lanes_named(group)}" + (f" at {commit[:12]}" if commit else "")
+                       for commit, group in sorted(held.items(), key=lambda entry: sorted(entry[1]))] or [""])
+    return (issue, f"{fails} {where} (#{issue})", sorted(red), sorted(linked),
+            list(dict.fromkeys(suspect for commit in held for suspect, _ in suspects[commit])))
 
 
 # ---- Issues the PR closes ----------------------------------------------------
@@ -991,10 +1094,10 @@ def reword_description(repository, number, kept):
 
 # ---- Bringing the branch up to date -----------------------------------------
 
-def merged_tree(root, head):
-    """The tree of main merged into HEAD, or raise with the conflicting paths."""
+def merged_tree(root, head, base=f"refs/remotes/origin/{BASE}"):
+    """The tree of BASE merged into HEAD, or None with the conflicting paths."""
     result = git(root, "merge-tree", "--write-tree", "--name-only", "--no-messages",
-                 f"refs/remotes/origin/{BASE}", head, check=False)
+                 base, head, check=False)
     if result.returncode == 1:
         return None, result.stdout.splitlines()[1:]
     if result.returncode:
@@ -1003,15 +1106,17 @@ def merged_tree(root, head):
 
 
 def fetch_main(root):
+    """Main's newest commit. Other landings here move the ref meanwhile, so one
+    check must use this commit throughout."""
     git(root, "fetch", "--quiet", "--no-tags", "origin", f"+refs/heads/{BASE}:refs/remotes/origin/{BASE}")
+    return git(root, "rev-parse", f"refs/remotes/origin/{BASE}").stdout.strip()
 
 
-def contract_problem(root, tree):
-    """What scripts/check-protocol-contract says against TREE as main's next
-    commit, or None when it passes or main has the same contract files."""
+def contract_problem(root, tree, base):
+    """What scripts/check-protocol-contract says against TREE as the commit
+    after main's BASE, or None when it passes or main has the same contract files."""
     paths = (*protocol_contract.SELECTION, protocol_contract.CAPABILITY_WIRE_SOURCE,
              protocol_contract.FIXTURES, protocol_contract.CAPABILITY_FIXTURES)
-    base = git(root, "rev-parse", f"refs/remotes/origin/{BASE}").stdout.strip()
     if not git(root, "diff-tree", "-r", "--name-only", base, tree, "--", *paths).stdout:
         return None
     present = git(root, "ls-tree", "--name-only", tree, "--", *paths).stdout.splitlines()
@@ -1025,10 +1130,9 @@ def contract_problem(root, tree):
     return (result.stderr.strip() or f"exit {result.returncode}") if result.returncode else None
 
 
-def docs_problems(root, tree):
+def docs_problems(root, tree, base):
     """What scripts/check-docs-links says against TREE that it doesn't say
-    against main, whose own broken links are not this PR's."""
-    base = git(root, "rev-parse", f"refs/remotes/origin/{BASE}").stdout.strip()
+    against main's BASE, whose own broken links are not this PR's."""
     if not git(root, "diff-tree", "-r", "--name-only", base, tree, "--", *docs_links.PATHS).stdout:
         return []
     found = docs_links.problems_in_tree(root, tree)
@@ -1036,9 +1140,157 @@ def docs_problems(root, tree):
     return [problem for problem in found if problem not in known]
 
 
+def sweep_trees():
+    """Remove this user's trees that a killed landing couldn't."""
+    for left in Path(TREE_DIRECTORY).glob("land-pr-tree-*"):
+        with contextlib.suppress(OSError):  # Another landing may be removing it.
+            found = left.lstat()
+            if (stat.S_ISDIR(found.st_mode) and found.st_uid == os.getuid()
+                    and time.time() - found.st_mtime > TREE_LEFT_SECONDS):
+                shutil.rmtree(left)
+
+
+@contextlib.contextmanager
+def unpacked(root, revision):
+    """A private directory with the whole of REVISION in its `tree`.
+
+    Whole or an error: a check of part of a tree would report the rest missing."""
+    with tempfile.TemporaryDirectory(prefix="land-pr-tree-", dir=TREE_DIRECTORY) as directory:
+        private = Path(directory)
+        for name in ("tree", "home", "tmp"):
+            (private / name).mkdir()
+        with subprocess.Popen(["git", "-C", str(root), "archive", "--format=tar", revision], env=git_environment(),
+                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as archive:
+            subprocess.run(["tar", "-x", "-C", str(private / "tree")], stdin=archive.stdout, capture_output=True,
+                           check=True, timeout=TREE_SECONDS)
+        if archive.returncode:
+            raise subprocess.CalledProcessError(archive.returncode, "git archive")
+        yield private
+
+
+def run_tree_checks(private, checks):
+    """{check: (exit status, output)} of CHECKS, run at once on the tree in
+    PRIVATE; None in place of one that took too long. One the tree lacks finds
+    nothing."""
+    environment = {"PATH": os.environ.get("PATH", os.defpath), "LANG": os.environ.get("LANG", "C.UTF-8"),
+                   "HOME": str(private / "home"), "TMPDIR": str(private / "tmp")}
+    running, results = [], {}
+    try:
+        for check in checks:
+            script, arguments, _ = check
+            if not (private / "tree" / script).is_file():
+                results[check] = 0, ""
+                continue
+            log = tempfile.TemporaryFile(dir=private)
+            # Its own process group, so one cut short takes what it started with it.
+            running.append((check, log, subprocess.Popen(
+                [sys.executable, "-I", "-B", script, *arguments], cwd=private / "tree", env=environment,
+                stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)))
+        deadline = time.monotonic() + TREE_SECONDS
+        for check, log, process in running:
+            try:
+                status = process.wait(max(0, deadline - time.monotonic()))
+            except subprocess.TimeoutExpired:
+                results[check] = None
+                continue
+            log.seek(0)
+            results[check] = status, log.read().decode(errors="replace").replace(f"{private / 'tree'}/", "")
+    finally:
+        for _, log, process in running:
+            if process.poll() is None:
+                os.killpg(process.pid, signal.SIGKILL)
+                process.wait()
+            log.close()
+    return results
+
+
+# What unittest prints around the failures: rules, progress, counts and timings.
+UNITTEST_FRAME = re.compile(r"={70}|-{70}|[.FEsxu]+|Ran \d+ tests? in .*|(OK|FAILED)( \(.*\))?"
+                            r"|Traceback \(most recent call last\):")
+
+
+def complaints(output):
+    """The lines of a check's OUTPUT that say what is wrong, without a
+    traceback's frames, whose line numbers and source move with any edit."""
+    found, in_frame = [], False
+    for line in output.splitlines():
+        in_frame = line.startswith('  File "') or in_frame and line.startswith("    ")
+        if line.strip() and not in_frame and not UNITTEST_FRAME.fullmatch(line):
+            found.append(line)
+    return found
+
+
+def new_complaints(output, known):
+    """The complaints in OUTPUT that KNOWN, main's output, doesn't have.
+
+    unittest puts "AssertionError: " before the first line of a list of
+    differences and " : " with the assertion's message after the last, whichever
+    those are, so both are compared apart from the lines they are on."""
+    def parts(line):
+        return line.removeprefix("AssertionError: ").split(" : ")
+
+    had = {part for line in complaints(known) for part in parts(line)}
+    return [line for line in complaints(output) if not had.issuperset(parts(line))]
+
+
+def shown_lines(lines, limit=20, width=300):
+    """LINES indented below a heading, without the bulk of a long report."""
+    shown = [line if len(line) <= width else line[:width] + "…" for line in lines[:limit]]
+    return "\n".join(f"  {line}" for line in
+                     (*shown, *([f"and {len(lines) - limit} lines more"] if len(lines) > limit else [])))
+
+
+def check_whole_tree(root, number, tree, base):
+    """Refuse when one of TREE_CHECKS finds something in TREE that it doesn't
+    find in main's BASE, whose own problems must not stop the PR that mends them.
+
+    Runs TREE's own version of each check, since the lists they compare with are
+    in files that PRs edit. One that TREE lacks is skipped."""
+    present = git(root, "ls-tree", "--name-only", tree, "--",
+                  *(script for script, _, _ in TREE_CHECKS)).stdout.splitlines()
+    checks = [check for check in TREE_CHECKS if check[0] in present]
+    if not checks:
+        return
+    sweep_trees()
+
+    def results(revision, checks, where):
+        try:
+            with unpacked(root, revision) as private:
+                found = run_tree_checks(private, checks)
+        except (OSError, subprocess.SubprocessError) as error:
+            say(f"could not check {where} whole ({error}); landing without that")
+            return {}
+        for (script, _, _), result in found.items():
+            if result is None:
+                say(f"{script} took over {TREE_SECONDS} s on {where}; landing without that check")
+        return {check: result for check, result in found.items() if result is not None}
+
+    failed = {check: result for check, result in results(tree, checks, f"#{number} merged with {BASE}").items()
+              if result[0]}
+    refusals = []
+    on_main = results(base, list(failed), BASE) if failed else {}
+    for check, (status, output) in failed.items():
+        script, arguments, remedy = check
+        name, found = " ".join((script, *arguments)), complaints(output) or [f"exit status {status}"]
+        if check not in on_main:
+            say(f"`{name}` fails on #{number} merged with {BASE}, and nothing says whether {BASE} fails it too; "
+                f"landing anyway:\n{shown_lines(found)}")
+            continue
+        red, known = on_main[check]
+        new = new_complaints(output, known) if red else found
+        if new:
+            refusals.append(f"`{name}` fails{f' beyond what {BASE} already does' if red else ''}; {remedy}:\n"
+                            + shown_lines(new))
+        else:
+            say(f"`{name}` already fails on {BASE}, and #{number} adds nothing to that")
+    if refusals:
+        raise Stop(REFUSED, f"#{number} merged with the current {BASE} would fail its script contracts. Merge {BASE} "
+                   "in, mend this and push:\n" + "\n".join(refusals))
+
+
 def check_merged_tree(root, number, target):
-    fetch_main(root)
-    tree, _ = merged_tree(root, target)
+    base = fetch_main(root)
+    tree, _ = merged_tree(root, target, base)
     if tree is None:
         return "conflict"
     problems = older_clients.problems_in_tree(root, tree)
@@ -1046,14 +1298,15 @@ def check_merged_tree(root, number, target):
         raise Stop(REFUSED, f"#{number} merged with the current {BASE} fails the older-client check: "
                    f"{'; '.join(problems)}. Merge {BASE} in with --update, "
                    "re-prove the older clients and push")
-    problem = contract_problem(root, tree)
+    problem = contract_problem(root, tree, base)
     if problem:
         raise Stop(REFUSED, f"#{number} merged with the current {BASE} fails the protocol contract: {problem}")
-    problems = docs_problems(root, tree)
+    problems = docs_problems(root, tree, base)
     if problems:
         raise Stop(REFUSED, f"#{number} merged with the current {BASE} breaks a link or section of the guides, "
                    "which stops the website deploying: "
                    f"{'; '.join(problems)}")
+    check_whole_tree(root, number, tree, base)
     return None
 
 
@@ -1185,7 +1438,7 @@ def merge(repository, number, head, title, body):
     return json.loads(result.stdout).get("sha", "")
 
 
-def merge_after_base_moved(root, repository, number, head, title, body, error):
+def merge_after_base_moved(root, repository, number, head, title, body, error, during_hold=None):
     """Merge once more after main moved during the merge, still pinned to HEAD.
 
     None when the PR now conflicts with main, for the conflict path to handle.
@@ -1203,6 +1456,7 @@ def merge_after_base_moved(root, repository, number, head, title, body, error):
     if check_merged_tree(root, number, head) == "conflict":
         say(f"#{number} now conflicts with {BASE}")
         return None
+    check_hold(root, during_hold)
     try:
         return merge(repository, number, head, title, body)
     except BaseMoved as again:
@@ -1216,7 +1470,8 @@ def merge_after_base_moved(root, repository, number, head, title, body, error):
 
 
 def land(root, repository, number, update=False, dry_run=False, allow_restore=False,
-         expect_head=None, allow_red_main=False):
+         expect_head=None, allow_red_main=False, during_hold=None):
+    check_hold(root, during_hold)
     superseded = set()
     fixes = []
     with landing_lock(root, repository, number):
@@ -1239,6 +1494,7 @@ def land(root, repository, number, update=False, dry_run=False, allow_restore=Fa
                 check_accounts(number, pr.get("body") or "", {
                     issue: read for issue, read in closing.items() if issue not in kept})
             dirty = pr.get("mergeable_state") == "dirty"
+            check_hold(root, during_hold)  # Before anything is pushed.
             target = sync(root, branch, head, expect_head is None and (update or dirty), dry_run)
             if dirty and expect_head is not None:
                 raise Stop(CONFLICT, f"GitHub reports #{number} at {head[:12]} conflicting with {BASE}, though Git "
@@ -1257,11 +1513,13 @@ def land(root, repository, number, update=False, dry_run=False, allow_restore=Fa
                 say(f"dry run: would merge {target[:12]} as:")
                 print(f"\n{title}\n\n{body}\n", flush=True)
                 return 0
+            check_hold(root, during_hold)  # The checks take a while.
             reword_description(repository, number, kept)
             try:
                 merged = merge(repository, number, target, title, body)
             except BaseMoved as error:
-                merged = merge_after_base_moved(root, repository, number, target, title, body, error)
+                merged = merge_after_base_moved(root, repository, number, target, title, body, error,
+                                                during_hold)
             if merged is None:
                 continue  # Conflicts with the new main: bring it in next round.
             git(root, "fetch", "--quiet", "--no-tags", "origin",
@@ -1289,6 +1547,8 @@ def main(argv=None, root=ROOT):
                         help="land even though it puts back content main replaced or deletes what main added")
     parser.add_argument("--allow-red-main", action="store_true",
                         help="land even though main's tests fail in a lane this PR changes")
+    parser.add_argument("--during-hold", metavar="NAME",
+                        help="land though landings are held under this name, for a PR the hold's reason lets through")
     args = parser.parse_args(argv)
     if args.number < 1:
         parser.error("PR must be positive")
@@ -1304,7 +1564,8 @@ def main(argv=None, root=ROOT):
         if origin and origin.lower() != repository.lower():
             raise Stop(REFUSED, f"origin is {origin}, not {repository}; run from a checkout of {repository}")
         return land(root, repository, args.number, args.update, args.dry_run,
-                    args.allow_restore, expect_head=args.expect_head, allow_red_main=args.allow_red_main)
+                    args.allow_restore, expect_head=args.expect_head, allow_red_main=args.allow_red_main,
+                    during_hold=args.during_hold)
     except Stop as stop:
         print(f"land-pr: {stop}", file=sys.stderr, flush=True)
         return stop.status
@@ -1313,9 +1574,12 @@ def main(argv=None, root=ROOT):
         return 1
 
 
+def terminated(number, _frame):
+    """End as an error does, so that every temporary directory goes."""
+    raise SystemExit(128 + number)
+
+
 if __name__ == "__main__":
-    def terminated(number, _frame):
-        raise SystemExit(128 + number)
     signal.signal(signal.SIGTERM, terminated)
     signal.signal(signal.SIGHUP, terminated)
     try:
