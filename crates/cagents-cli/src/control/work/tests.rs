@@ -1320,7 +1320,7 @@ fn work_setup_run_enforces_trust_executes_recipe_and_preserves_worktree_on_failu
     // A failing command returns work_setup_failed and preserves the worktree and copies.
     std::fs::write(
         primary.join(".cagents/worktree.toml"),
-        "copy = [\".env\"]\nsetup = \"echo boom >&2; exit 7\"\n",
+        "copy = [\".env\"]\nsetup = \"seq 1 30; echo boom >&2; exit 7\"\n",
     )
     .unwrap();
     execute_with_context(
@@ -1347,7 +1347,16 @@ fn work_setup_run_enforces_trust_executes_recipe_and_preserves_worktree_on_failu
         Ok(_) => panic!("failing setup command must return error"),
     };
     assert_eq!(failed.kind, "work_setup_failed");
-    assert!(failed.message.contains("boom"));
+    assert!(failed.message.ends_with("\n29\n30\nstderr:\nboom"));
+    assert!(
+        failed
+            .message
+            .contains("\nstdout, its last 20 lines:\n11\n")
+    );
+    let details = failed.details.as_ref().unwrap();
+    assert_eq!(details["exit_code"], 7);
+    assert_eq!(details["stderr"], "boom\n");
+    assert!(details["stdout"].as_str().unwrap().starts_with("1\n2\n"));
     assert!(linked.join(".env").exists());
 
     // Untrust revokes recorded trust, is idempotent, and blocks subsequent runs.

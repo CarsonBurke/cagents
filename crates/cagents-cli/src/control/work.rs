@@ -561,21 +561,26 @@ fn setup(
             let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
             let exit_code = output.status.code();
             if !output.status.success() {
-                let detail = stderr.trim();
-                let message = if detail.is_empty() {
-                    format!(
-                        "Worktree setup command failed in {} (status: {}); worktree and completed copies were kept",
-                        worktree.display(),
-                        output.status
-                    )
-                } else {
-                    format!(
-                        "Worktree setup command failed in {} (status: {}): {detail}",
-                        worktree.display(),
-                        output.status
-                    )
-                };
-                return Err(AppError::new("work_setup_failed", message));
+                let mut message = format!(
+                    "Worktree setup command failed in {} ({}); worktree and completed copies were kept",
+                    worktree.display(),
+                    output.status
+                );
+                // Many tools report what went wrong on standard output.
+                for (stream, said) in [("stdout", &stdout), ("stderr", &stderr)] {
+                    if let Some(said) = last_lines(stream, said) {
+                        message.push_str(&said);
+                    }
+                }
+                return Err(AppError {
+                    kind: "work_setup_failed",
+                    message,
+                    details: Some(json!({
+                        "exit_code": exit_code,
+                        "stdout": stdout,
+                        "stderr": stderr,
+                    })),
+                });
             }
             let mut lines = vec![format!(
                 "Completed worktree setup in {} ({} copied, {} skipped, {} missing)",
@@ -604,6 +609,26 @@ fn setup(
             })
         }
     }
+}
+
+/// How many lines of each stream a failed setup command's message repeats.
+const SETUP_FAILURE_LINES: usize = 20;
+
+/// The end of what a setup command `said` on `stream`, under a heading.
+fn last_lines(stream: &str, said: &str) -> Option<String> {
+    let said = said.trim_end();
+    if said.is_empty() {
+        return None;
+    }
+    Some(
+        match said.rmatch_indices('\n').nth(SETUP_FAILURE_LINES - 1) {
+            Some((at, _)) => format!(
+                "\n{stream}, its last {SETUP_FAILURE_LINES} lines:\n{}",
+                &said[at + 1..]
+            ),
+            None => format!("\n{stream}:\n{said}"),
+        },
+    )
 }
 
 fn remove(
