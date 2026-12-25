@@ -13,6 +13,8 @@
 pub mod agent;
 #[cfg(feature = "engine")]
 pub mod blitter_state;
+#[cfg(all(feature = "engine", target_os = "linux"))]
+pub mod clients;
 #[cfg(feature = "engine")]
 pub mod clipboard;
 pub mod cookies;
