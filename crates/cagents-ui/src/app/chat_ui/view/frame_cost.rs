@@ -432,6 +432,102 @@ fn selection_catalog_replies_cannot_install_for_a_rewrite_or_a_retarget() {
     );
 }
 
+/// Runs `task` as the shell does, and gives what it puts on the clipboard.
+fn copied_selection(pane: &Pane, task: Task<Message>) -> Option<String> {
+    use iced::futures::StreamExt;
+    let executor = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    executor.block_on(async {
+        let mut tasks = vec![task];
+        while let Some(task) = tasks.pop() {
+            let Some(mut stream) = iced::runtime::task::into_stream(task) else {
+                continue;
+            };
+            while let Some(effect) = stream.next().await {
+                match effect {
+                    iced::runtime::Action::Output(cosmic::Action::App(Message::ChatUi(
+                        Action::SelectionPrepared(_, ready),
+                    ))) => tasks.extend(pane.runtime.accept_selection_catalog(ready)),
+                    effect => {
+                        if let Some(text) = super::super::tests::clipboard_text(effect) {
+                            return Some(text);
+                        }
+                    }
+                }
+            }
+        }
+        None
+    })
+}
+
+/// The answer's one paragraph is selected, and Ctrl+C is overtaken by what
+/// arrives in the same pass of the event loop.
+#[test]
+fn a_copy_overtaken_by_a_chunk_copies_only_the_text_it_was_made_for() {
+    let _context = text_copy::isolated_context();
+    let selected = || {
+        let pane = switching_pane("The words that were selected.".into());
+        let (catalog, bookmark) = pane.runtime.selection_document();
+        let (anchor, end) = catalog.endpoints().unwrap();
+        *bookmark.borrow_mut() = selection::Bookmark {
+            anchor: Some(anchor),
+            end: Some(end),
+            anchor_prefix: catalog.fingerprint(anchor),
+            end_prefix: catalog.fingerprint(end),
+            document: Some(pane.runtime.find_navigation.document_epoch()),
+            pending: None,
+        };
+        let expected = catalog.copy(anchor, end).unwrap();
+        assert!(expected.ends_with("The words that were selected."));
+        (pane, expected)
+    };
+    let request = |pane: &Pane| {
+        selection::CopyRequest::of(
+            *pane.runtime.selection_bookmark().borrow(),
+            None,
+            pane.runtime.find_navigation.document_epoch(),
+            selection::Purpose::Copy,
+        )
+        .expect("something is selected")
+    };
+
+    let (mut pane, expected) = selected();
+    let copy = request(&pane);
+    pane.tail().push_str("\n\nAnd more of the answer.");
+    pane.publish();
+    pane.prepare_publication();
+    let task = pane.runtime.request_selection_copy(copy);
+    assert_eq!(copied_selection(&pane, task), Some(expected));
+
+    let (mut pane, _) = selected();
+    let copy = request(&pane);
+    *pane.tail() = "Other words, which stand there instead.".into();
+    pane.publish();
+    pane.prepare_publication();
+    let task = pane.runtime.request_selection_copy(copy);
+    assert_eq!(copied_selection(&pane, task), None);
+
+    // Another transcript is shown by then: neither what was selected here nor
+    // all of that one, or what was last selected in it, is meant.
+    for pending in [None, Some(selection::PendingSelection::All)] {
+        let (mut pane, _) = selected();
+        pane.runtime.selection_bookmark().borrow_mut().pending = pending;
+        let copy = request(&pane);
+        pane.select(Some("scout".into()));
+        let (catalog, bookmark) = pane.runtime.selection_document();
+        let (anchor, end) = catalog.endpoints().unwrap();
+        *bookmark.borrow_mut() = selection::Bookmark {
+            anchor: Some(anchor),
+            end: Some(end),
+            ..selection::Bookmark::default()
+        };
+        let task = pane.runtime.request_selection_copy(copy);
+        assert_eq!(copied_selection(&pane, task), None);
+    }
+}
+
 /// Messages shaped as agents write them: prose under a heading, code, a list
 /// and a table.
 fn streamed_reply(index: usize) -> String {

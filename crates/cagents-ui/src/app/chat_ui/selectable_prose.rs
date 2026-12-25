@@ -1985,6 +1985,13 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Selectable {
                 state.link = None;
             }
         }
+        if state.spans.is_some() && !same_logical {
+            // Nor is what was selected in it, even where the texts begin
+            // alike. The transcript's selection highlights this one's own.
+            state.anchor = 0;
+            state.end = 0;
+            state.dragging = false;
+        }
         if !same_flow {
             let previous_ready = state.flow_ready.take();
             state.flow_waiting = None;

@@ -635,6 +635,380 @@ fn a_saved_selection_over_changed_text_is_forgotten_at_layout() {
     assert!(forgotten.anchor_prefix.is_none() && forgotten.end_prefix.is_none());
 }
 
+/// A transcript whose answer is still arriving, shown one version at a time:
+/// the rows mounted, and the catalog where one is ready for them.
+struct Streaming {
+    renderer: cosmic::Renderer,
+    target: Target,
+    documents: find_navigation::State,
+    bookmark: Rc<RefCell<Bookmark>>,
+    element: Element<'static, Message>,
+    tree: Tree,
+    node: layout::Node,
+}
+
+impl Streaming {
+    const VIEW: Size = Size::new(400.0, 400.0);
+
+    fn point(item: &str, byte: usize) -> Endpoint {
+        Endpoint {
+            identity: logical_identity(item, &[0]),
+            byte,
+        }
+    }
+
+    fn catalog(rows: &[(&str, &str)]) -> Arc<Catalog> {
+        let mut catalog = Catalog::builder();
+        for (item, text) in rows {
+            catalog.plain(item, &[0], Arc::from(*text));
+        }
+        catalog.finish()
+    }
+
+    fn view(
+        target: Target,
+        document: find_navigation::DocumentEpoch,
+        bookmark: Rc<RefCell<Bookmark>>,
+        rows: &[(&str, &str)],
+        catalog: Option<Arc<Catalog>>,
+    ) -> Element<'static, Message> {
+        let rows = rows.iter().map(|(item, text)| {
+            selectable_prose::logical_text(
+                vec![iced::widget::text::Span::new((*text).to_owned())].into(),
+                14.0.into(),
+                iced::Font::MONOSPACE,
+                target,
+                None,
+                selectable_prose::Logical::new(logical_identity(item, &[0]), 0),
+            )
+        });
+        transcript_virtualized(
+            widget::column::with_children(rows.collect::<Vec<_>>()),
+            target,
+            None,
+            catalog,
+            Some(RequestContext {
+                document,
+                building: false,
+            }),
+            bookmark,
+        )
+    }
+
+    /// Shows `rows` with `anchor` to `end` selected in them.
+    fn selected(
+        rows: &[(&str, &str)],
+        catalog: Option<Arc<Catalog>>,
+        anchor: Endpoint,
+        end: Endpoint,
+    ) -> Self {
+        let target = Target {
+            card: CardId::new(),
+            generation: 0,
+        };
+        let documents = find_navigation::State::default();
+        let bookmark = Rc::new(RefCell::new(Bookmark {
+            anchor: Some(anchor),
+            end: Some(end),
+            ..Bookmark::default()
+        }));
+        let element = Self::view(
+            target,
+            documents.document_epoch(),
+            bookmark.clone(),
+            rows,
+            catalog,
+        );
+        let tree = Tree::new(&element);
+        let mut shown = Self {
+            renderer: crate::app::tests::headless_renderer(),
+            target,
+            documents,
+            bookmark,
+            element,
+            tree,
+            node: layout::Node::default(),
+        };
+        shown.lay_out();
+        shown
+    }
+
+    fn lay_out(&mut self) {
+        self.node = self.element.as_widget_mut().layout(
+            &mut self.tree,
+            &self.renderer,
+            &layout::Limits::new(Size::ZERO, Self::VIEW),
+        );
+    }
+
+    /// A chunk arrives and is drawn.
+    fn chunk(&mut self, rows: &[(&str, &str)], catalog: Option<Arc<Catalog>>) {
+        self.documents.changed_document();
+        self.element = Self::view(
+            self.target,
+            self.documents.document_epoch(),
+            self.bookmark.clone(),
+            rows,
+            catalog,
+        );
+        self.tree.diff(self.element.as_widget_mut());
+        self.lay_out();
+    }
+
+    fn send(&mut self, event: &Event, pointer: Point) -> Vec<Message> {
+        let mut messages = Vec::new();
+        self.element.as_widget_mut().update(
+            &mut self.tree,
+            event,
+            Layout::new(&self.node),
+            mouse::Cursor::Available(pointer),
+            &self.renderer,
+            &mut ClipboardText::default(),
+            &mut Shell::new(&mut messages),
+            &Rectangle::with_size(Self::VIEW),
+        );
+        messages
+    }
+
+    /// Presses Ctrl+C, and gives the copy it asks for.
+    fn copy(&mut self) -> Option<CopyRequest> {
+        let state = self.state();
+        state.focused = true;
+        keyboard_owner::claim(state.identity);
+        self.send(&command("c"), Point::new(4.0, 8.0))
+            .into_iter()
+            .find_map(|message| match message {
+                Message::ChatUi(Action::SelectionRequested(_, copy)) => copy,
+                _ => None,
+            })
+    }
+
+    fn state(&mut self) -> &mut State {
+        self.tree.state.downcast_mut::<State>()
+    }
+
+    /// What each mounted row highlights.
+    fn painted(&self) -> Vec<(usize, usize)> {
+        fn collect(tree: &Tree, painted: &mut Vec<(usize, usize)>) {
+            if tree.tag == tree::Tag::of::<Prose>() {
+                let prose = tree.state.downcast_ref::<Prose>();
+                painted.push((prose.anchor, prose.end));
+            }
+            for child in &tree.children {
+                collect(child, painted);
+            }
+        }
+        let mut painted = Vec::new();
+        collect(&self.tree, &mut painted);
+        painted
+    }
+}
+
+/// What `request` puts on the clipboard, read from `catalog`.
+fn copied(request: CopyRequest, target: Target, catalog: Arc<Catalog>) -> Option<String> {
+    use iced::futures::StreamExt;
+    let mut effects = iced::runtime::task::into_stream(request.copy(target, move || catalog))?;
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            while let Some(effect) = effects.next().await {
+                if let Some(text) = super::super::tests::clipboard_text(effect) {
+                    return Some(text);
+                }
+            }
+            None
+        })
+}
+
+/// The start of the selection is out of view, so nothing mounted can check it
+/// until the catalog catches up with the chunk.
+#[test]
+fn a_highlight_stays_through_a_chunk_that_leaves_an_end_unchecked() {
+    let _context = text_copy::isolated_context();
+    let above = ("above", "a paragraph out of view");
+    let before = ("answer", "the words selected");
+    let after = ("answer", "the words selected, and more");
+    let (anchor, end) = (Streaming::point("above", 2), Streaming::point("answer", 9));
+    let mut shown = Streaming::selected(
+        &[before],
+        Some(Streaming::catalog(&[above, before])),
+        anchor,
+        end,
+    );
+    assert_eq!(shown.painted(), [(0, 9)]);
+
+    shown.chunk(&[after], None);
+    assert_eq!(shown.painted(), [(0, 9)], "layout");
+    let request = shown.copy().expect("the selection is still there to copy");
+    assert_eq!(shown.painted(), [(0, 9)], "Ctrl+C");
+    let current = Streaming::catalog(&[above, after]);
+    assert_eq!(
+        copied(request, shown.target, current.clone()).as_deref(),
+        Some("paragraph out of view\n\nthe words")
+    );
+
+    // A drag goes on through it, with its first end out of view.
+    shown.state().dragging = true;
+    let at = Point::new(60.0, 8.0);
+    for event in [
+        Event::Mouse(mouse::Event::CursorMoved { position: at }),
+        Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+    ] {
+        shown.send(&event, at);
+        assert_eq!(shown.painted(), [(0, 9)], "{event:?}");
+    }
+    let state = shown.state();
+    assert_eq!(state.anchor, Some(anchor));
+    let end = state.end.unwrap();
+    assert!(end.byte > 0 && end != Streaming::point("answer", 9));
+
+    // The catalog places the end the drag was let go at.
+    shown.chunk(&[after], Some(current));
+    assert_eq!(shown.painted(), [(0, end.byte)]);
+}
+
+#[test]
+fn a_highlight_goes_once_the_text_under_it_is_known_to_have_changed() {
+    let above = ("above", "a paragraph out of view");
+    let before = ("answer", "the words selected");
+    let selected = || {
+        Streaming::selected(
+            &[before],
+            Some(Streaming::catalog(&[above, before])),
+            Streaming::point("above", 2),
+            Streaming::point("answer", 9),
+        )
+    };
+    // The mounted end reads otherwise.
+    let mut shown = selected();
+    shown.chunk(&[("answer", "other words now stand here")], None);
+    assert_eq!(shown.painted(), [(0, 0)]);
+    assert!(shown.state().anchor.is_none());
+    assert!(shown.bookmark.borrow().range().is_none());
+    assert!(shown.copy().is_none());
+
+    // The end out of view does, which the catalog finds.
+    let mut shown = selected();
+    shown.chunk(&[before], None);
+    assert_eq!(shown.painted(), [(0, 9)]);
+    let rewritten = Streaming::catalog(&[("above", "something else there"), before]);
+    shown.chunk(&[before], Some(rewritten));
+    assert_eq!(shown.painted(), [(0, 0)]);
+    assert!(shown.state().anchor.is_none());
+
+    // A press elsewhere takes it away without waiting for the catalog.
+    let mut shown = selected();
+    shown.chunk(&[before], None);
+    shown.send(
+        &Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+        Point::new(4.0, 390.0),
+    );
+    assert_eq!(shown.painted(), [(0, 0)]);
+}
+
+/// The row now draws another paragraph, which begins as the last one did.
+#[test]
+fn a_row_reused_for_other_text_keeps_no_highlight() {
+    let above = ("above", "a paragraph out of view");
+    let before = ("answer", "the words selected");
+    let mut shown = Streaming::selected(
+        &[before],
+        Some(Streaming::catalog(&[above, before])),
+        Streaming::point("above", 2),
+        Streaming::point("answer", 9),
+    );
+    shown.chunk(&[("another", "the words selected elsewhere")], None);
+    assert_eq!(shown.painted(), [(0, 0)]);
+    assert!(
+        shown.state().anchor.is_some(),
+        "the selection itself waits for the catalog"
+    );
+}
+
+/// Selected before the first catalog, past what a layout reads of a block.
+#[test]
+fn a_selection_far_into_a_block_outlives_the_chunks_before_its_first_catalog() {
+    let text = "0123456789 ".repeat(500);
+    let grown = format!("{text}and more");
+    let (anchor, end) = (
+        Streaming::point("output", 4200),
+        Streaming::point("output", 4300),
+    );
+    let mut shown = Streaming::selected(&[("output", &text)], None, anchor, end);
+    assert_eq!(shown.painted(), [(4200, 4300)]);
+    let catalog = Streaming::catalog(&[("output", &text)]);
+    let saved = *shown.bookmark.borrow();
+    assert_eq!(saved.anchor_prefix, catalog.fingerprint(anchor));
+    assert_eq!(saved.end_prefix, catalog.fingerprint(end));
+
+    shown.chunk(&[("output", &grown)], None);
+    assert_eq!(shown.painted(), [(4200, 4300)]);
+    assert_eq!(shown.state().anchor, Some(anchor));
+}
+
+/// Chunks overtake a copy. Its ends read as they did each time.
+#[test]
+fn an_overtaken_copy_refuses_a_paragraph_rewritten_between_its_ends() {
+    let _context = text_copy::isolated_context();
+    let rows = [("first", "one"), ("middle", "two"), ("last", "three")];
+    let mut shown = Streaming::selected(
+        &rows,
+        None,
+        Streaming::point("first", 0),
+        Streaming::point("last", 5),
+    );
+    let request = shown.copy().unwrap();
+    shown.documents.changed_document();
+    let request = request
+        .still_for(None, shown.documents.document_epoch())
+        .expect("a chunk alone refuses no copy");
+    let grown = [
+        rows[0],
+        rows[1],
+        ("last", "three, and more"),
+        ("next", "four"),
+    ];
+    assert_eq!(
+        copied(request.clone(), shown.target, Streaming::catalog(&grown)).as_deref(),
+        Some("one\n\ntwo\n\nthree")
+    );
+    let rewritten = [rows[0], ("middle", "changed"), rows[2]];
+    assert_eq!(
+        copied(request, shown.target, Streaming::catalog(&rewritten)),
+        None
+    );
+}
+
+/// A long block mounts only a window onto its text, while its selected range
+/// is told in the whole block. A copy remembers what of it was in the window.
+#[test]
+fn a_copy_remembers_only_the_mounted_part_of_a_long_block() {
+    let window = |start, plain: &str| Block {
+        start,
+        block: None,
+        identity: 1,
+        lists: Vec::new(),
+        cell: None,
+        plain: Arc::from(plain),
+        copies: None,
+        bounds: Rectangle::default(),
+        visible: Some(Rectangle::default()),
+        hit: 0,
+        painted: 0..0,
+        link: None,
+    };
+    let block = window(4, "two\n");
+    let whole = Highlighted::of(&block, &(0..13)).unwrap();
+    assert_eq!(whole.range, 4..8);
+    assert_eq!(Highlighted::of(&block, &(5..13)).unwrap().range, 5..8);
+    assert_eq!(Highlighted::of(&block, &(0..6)).unwrap().range, 4..6);
+    assert!(Highlighted::of(&block, &(0..4)).is_none());
+    assert!(Highlighted::of(&block, &(8..13)).is_none());
+    assert!(Highlighted::of(&block, &(0..0)).is_none());
+}
+
 #[test]
 fn native_scrolled_terminal_drag_uses_layout_frame_and_preserves_outer_clip_intent() {
     let renderer = crate::app::tests::headless_renderer();
@@ -1664,6 +2038,7 @@ fn read() -> Read {
             bounds: Rectangle::default(),
             visible: Some(Rectangle::default()),
             hit: 0,
+            painted: 0..0,
             link: None,
         })
         .collect();

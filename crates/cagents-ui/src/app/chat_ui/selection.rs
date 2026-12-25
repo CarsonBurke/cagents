@@ -56,10 +56,48 @@ pub struct Prepared {
 
 #[derive(Clone)]
 pub struct CopyRequest {
-    pub(super) document: find_navigation::DocumentEpoch,
+    /// The transcript it was made in: a subagent's, or else the chat's own.
+    scope: Option<String>,
+    document: find_navigation::DocumentEpoch,
     pub(super) intent: text_copy::Intent,
     range: CopyRange,
+    highlighted: Vec<Highlighted>,
     purpose: Purpose,
+}
+
+/// Mounted text a copy was asked for, as it read then. A selection's saved
+/// prefixes say nothing of the text between its first and last blocks.
+#[derive(Clone)]
+struct Highlighted {
+    identity: u64,
+    /// Where in its block `plain` starts.
+    start: usize,
+    plain: Arc<str>,
+    /// What of the block is selected.
+    range: Range<usize>,
+}
+
+impl Highlighted {
+    /// What of `range` is in the mounted part of its block, which may be a
+    /// window onto a long one.
+    fn of(block: &Block, range: &Range<usize>) -> Option<Self> {
+        let range = range.start.max(block.start)..range.end.min(block.start + block.plain.len());
+        (!range.is_empty()).then(|| Self {
+            identity: block.identity,
+            start: block.start,
+            plain: block.plain.clone(),
+            range,
+        })
+    }
+
+    fn changed(&self, catalog: &Catalog) -> bool {
+        catalog.text(self.identity).is_some_and(|text| {
+            let then = self
+                .plain
+                .get(self.range.start - self.start..self.range.end - self.start);
+            text.get(self.range.clone()) != then
+        })
+    }
 }
 
 /// What selected text is wanted for.
@@ -78,18 +116,45 @@ enum CopyRange {
 }
 
 impl CopyRequest {
-    /// The text `bookmark` has selected in `document`, for `purpose`.
+    /// The text `bookmark` has selected in the `document` of `scope`, for
+    /// `purpose`.
     pub(super) fn of(
         bookmark: Bookmark,
+        scope: Option<String>,
         document: find_navigation::DocumentEpoch,
         purpose: Purpose,
     ) -> Option<Self> {
+        let range = bookmark.range()?;
         Some(Self {
+            scope,
             document,
             intent: text_copy::Intent::begin(),
-            range: bookmark.range()?,
+            range,
+            highlighted: Vec::new(),
             purpose,
         })
+    }
+
+    /// This request as it stands in the `document` now shown of `scope`,
+    /// which may have changed since. None where the text it is for can't be
+    /// told there, or another transcript is shown.
+    pub(super) fn still_for(
+        mut self,
+        scope: Option<&str>,
+        document: find_navigation::DocumentEpoch,
+    ) -> Option<Self> {
+        if self.scope.as_deref() != scope {
+            return None;
+        }
+        if let CopyRange::Between(bookmark) | CopyRange::FromStart(bookmark) = &self.range
+            && bookmark.unverified_in(document)
+        {
+            return None;
+        }
+        if self.document == document {
+            self.highlighted.clear();
+        }
+        Some(self)
     }
 
     pub(super) fn copy(
@@ -109,6 +174,9 @@ impl CopyRequest {
                     return None;
                 }
                 let catalog = catalog();
+                if self.highlighted.iter().any(|text| text.changed(&catalog)) {
+                    return None;
+                }
                 let (anchor, end) = match self.range {
                     CopyRange::All => catalog.endpoints()?,
                     CopyRange::Between(bookmark) if !bookmark.changed(&catalog) => {
@@ -225,7 +293,97 @@ struct Selection<'a> {
 }
 
 impl Selection<'_> {
-    fn save_bookmark(&self, state: &State, read: &Read) {
+    /// Whether what is selected is still the text it was selected in, as far
+    /// as the mounted text tells. `within` bounds how much of a block is read.
+    fn standing(&self, state: &State, read: &Read, within: usize) -> Standing {
+        // A catalog has settled it before this, at layout.
+        let (Some(bookmark), Some(request), None) = (&self.bookmark, self.request, &self.catalog)
+        else {
+            return Standing::Holds;
+        };
+        let saved = *bookmark.borrow();
+        if saved
+            .document
+            .is_none_or(|document| document == request.document)
+        {
+            return Standing::Holds;
+        }
+        let mut standing = Standing::Holds;
+        for (point, previous, prefix) in [
+            (state.anchor, saved.anchor, saved.anchor_prefix),
+            (state.end, saved.end, saved.end_prefix),
+        ] {
+            // An end placed just now is in the text now shown.
+            let Some(point) = point.filter(|_| point == previous) else {
+                continue;
+            };
+            match prefix.zip(read.mounted_fingerprint(point, within)) {
+                Some((then, now)) if then != now => return Standing::Changed,
+                Some(_) => {}
+                None => standing = Standing::Unchecked,
+            }
+        }
+        standing
+    }
+
+    /// Highlights what is selected, and saves it. This is the one place that
+    /// decides when a highlight goes: once nothing is selected, or the text
+    /// under it is known to have changed. While that can't be told, as when an
+    /// end is out of view and the catalog is behind a streaming answer, the
+    /// rows keep what they highlight. Returns the ranges highlighted, where
+    /// they are known, and whether any row changed.
+    fn show_selection(
+        &mut self,
+        state: &mut State,
+        read: &Read,
+        within: usize,
+        content: &mut Tree,
+        layout: Layout<'_>,
+        renderer: &cosmic::Renderer,
+    ) -> (Option<Ranges>, bool) {
+        let reset = std::mem::take(&mut state.reset);
+        let standing = self.standing(state, read, within);
+        let ranges = matches!(standing, Standing::Holds)
+            .then(|| state.ranges(read))
+            .flatten();
+        // A mounted read may be missing the offscreen end of a selection.
+        // Only a complete, nonempty catalog can invalidate such an endpoint.
+        let complete = read
+            .catalog
+            .as_ref()
+            .map_or(!read.mounted_logical, |catalog| !catalog.is_empty());
+        if matches!(standing, Standing::Changed) || !state.selects() || ranges.is_none() && complete
+        {
+            state.forget();
+        }
+        self.save_bookmark(state, read, !matches!(standing, Standing::Unchecked));
+        if ranges.is_none() && state.selects() && self.catalog.is_none() && !reset {
+            return (None, false);
+        }
+        let mut apply = Apply {
+            ranges: ranges.as_deref().unwrap_or(&[]),
+            index: 0,
+            changed: 0,
+        };
+        self.content
+            .as_widget_mut()
+            .operate(content, layout, renderer, &mut apply);
+        let changed = apply.changed > 0;
+        (ranges, changed)
+    }
+
+    /// Makes way for a selection that takes over nothing from the last one:
+    /// not its fingerprints, nor what rows highlight for it.
+    fn start_over(&self, state: &mut State) {
+        if let Some(bookmark) = &self.bookmark {
+            *bookmark.borrow_mut() = Bookmark::default();
+        }
+        state.reset = true;
+    }
+
+    /// Saves what is selected. The ends not `checked` in the text now shown
+    /// stay saved as of the document they were last known in.
+    fn save_bookmark(&self, state: &State, read: &Read, checked: bool) {
         let Some(bookmark) = &self.bookmark else {
             return;
         };
@@ -238,14 +396,18 @@ impl Selection<'_> {
             self.catalog
                 .as_ref()
                 .and_then(|catalog| catalog.fingerprint(point))
-                .or_else(|| read.mounted_fingerprint(point))
+                .or_else(|| read.mounted_fingerprint(point, usize::MAX))
         };
         *bookmark = Bookmark {
             anchor: state.anchor,
             end: state.end,
             anchor_prefix: fingerprint(state.anchor, bookmark.anchor, bookmark.anchor_prefix),
             end_prefix: fingerprint(state.end, bookmark.end, bookmark.end_prefix),
-            document: self.request.map(|request| request.document),
+            document: if checked {
+                self.request.map(|request| request.document)
+            } else {
+                bookmark.document
+            },
             pending: state.pending,
         };
     }
@@ -271,16 +433,11 @@ impl Selection<'_> {
         self.content
             .as_widget_mut()
             .operate(&mut tree.children[0], layout, renderer, &mut read);
-        let ranges = tree.state.downcast_ref::<State>().ranges(&read)?;
         read.blocks
             .iter()
-            .zip(ranges.iter())
             .rev()
-            .filter(|(block, range)| {
-                range.start < range.end.min(block.start + block.plain.len())
-                    && block.start < range.end
-            })
-            .find_map(|(block, _)| block.visible)
+            .filter(|block| !block.painted.is_empty())
+            .find_map(|block| block.visible)
             .map(|visible| visible.center())
     }
 
@@ -312,20 +469,27 @@ impl Selection<'_> {
         let identity = block.identity;
         // The far half of the last letter selected, and the space after it,
         // hit its end. A line break's end is the start of the next line.
-        let inside = state.ranges(&read).is_some_and(|ranges| {
-            read.blocks.iter().zip(ranges.iter()).any(|(other, range)| {
-                std::ptr::eq(other, block)
-                    && !range.is_empty()
-                    && (range.contains(&hit)
-                        || range.end == hit && !block.plain[..block.hit].ends_with('\n'))
-            })
-        });
+        let holds = |range: &Range<usize>| {
+            !range.is_empty()
+                && (range.contains(&hit)
+                    || range.end == hit && !block.plain[..block.hit].ends_with('\n'))
+        };
+        let inside = match state.ranges(&read) {
+            Some(ranges) => read
+                .blocks
+                .iter()
+                .zip(ranges.iter())
+                .any(|(other, range)| std::ptr::eq(other, block) && holds(range)),
+            // What is selected can't be placed yet, but it is highlighted.
+            None => holds(&block.painted),
+        };
         let range = block.paragraph();
         if inside || range.is_empty() {
             return;
         }
         let at = |byte| Endpoint { identity, byte };
         let (start, end) = (at(range.start), at(range.end));
+        self.start_over(state);
         state.anchor = Some(start);
         state.end = Some(end);
         state.initial = Some((start, end));
@@ -334,17 +498,15 @@ impl Selection<'_> {
         state.focused = true;
         keyboard_owner::claim(state.identity);
         self.request_catalog(shell);
-        let ranges = state.ranges(&read);
-        self.save_bookmark(state, &read);
-        let mut apply = Apply {
-            ranges: ranges.as_deref().unwrap_or(&[]),
-            index: 0,
-            changed: 0,
-        };
-        self.content
-            .as_widget_mut()
-            .operate(&mut tree.children[0], layout, renderer, &mut apply);
-        if apply.changed > 0 {
+        let (_, changed) = self.show_selection(
+            state,
+            &read,
+            usize::MAX,
+            &mut tree.children[0],
+            layout,
+            renderer,
+        );
+        if changed {
             shell.request_redraw();
         }
     }
@@ -369,9 +531,19 @@ pub(super) struct Endpoint {
     byte: usize,
 }
 
+/// What is known of a selection in the text now shown.
+#[derive(Clone, Copy)]
+enum Standing {
+    Holds,
+    /// An end is in text that isn't mounted, or too long to read here.
+    Unchecked,
+    Changed,
+}
+
 struct State {
     identity: u64,
     context: Option<(Target, Option<String>)>,
+    /// What rows highlight is not of what is selected now.
     reset: bool,
     anchor: Option<Endpoint>,
     end: Option<Endpoint>,
@@ -433,6 +605,20 @@ impl Unit {
 }
 
 impl State {
+    fn selects(&self) -> bool {
+        self.pending.is_some() || self.anchor.is_some()
+    }
+
+    /// Leaves nothing selected, and no gesture under way.
+    fn forget(&mut self) {
+        self.anchor = None;
+        self.end = None;
+        self.initial = None;
+        self.pending = None;
+        self.dragging = false;
+        self.link = None;
+    }
+
     fn use_catalog_endpoints(&mut self, catalog: &Catalog) {
         let endpoints = catalog.endpoints();
         self.anchor = endpoints.map(|(anchor, _)| anchor);
@@ -593,6 +779,8 @@ struct Block {
     bounds: Rectangle,
     visible: Option<Rectangle>,
     hit: usize,
+    /// What its row highlights now.
+    painted: Range<usize>,
     link: Option<(Target, markdown::Uri)>,
     lists: Vec<ListMarker>,
     cell: Option<Cell>,
@@ -829,7 +1017,12 @@ impl Read {
             .min_by(|a, b| distance(a.visible.unwrap()).total_cmp(&distance(b.visible.unwrap())))
     }
 
-    fn mounted_fingerprint(&self, point: Endpoint) -> Option<[u8; 32]> {
+    /// The fingerprint at `point`, where its block is mounted and `point` is
+    /// among its first `within` bytes.
+    fn mounted_fingerprint(&self, point: Endpoint, within: usize) -> Option<[u8; 32]> {
+        if point.byte >= within {
+            return None;
+        }
         self.blocks
             .iter()
             .filter(|block| block.identity == point.identity)
@@ -1190,7 +1383,7 @@ impl Operation for Read {
             y: bounds.y - self.translation.y,
             ..bounds
         };
-        let (identity, start, plain, block, copies, hit, link, mounted, empty_caret) =
+        let (identity, start, plain, block, copies, hit, painted, link, mounted, empty_caret) =
             if let Some(prose) = state.downcast_mut::<Prose>() {
                 prose.managed = true;
                 prose.logical_active =
@@ -1228,6 +1421,7 @@ impl Operation for Read {
                             + base
                             - start
                     }),
+                    base + prose.anchor.min(prose.end)..base + prose.anchor.max(prose.end),
                     position
                         .filter(|_| self.pointer.is_some_and(|point| bounds.contains(point)))
                         .and_then(|point| prose.target.zip(prose.link(point))),
@@ -1242,6 +1436,7 @@ impl Operation for Read {
                     None,
                     logical.copies.clone(),
                     0,
+                    0..0,
                     None,
                     false,
                     false,
@@ -1310,6 +1505,7 @@ impl Operation for Read {
                 })
                 .flatten(),
             hit,
+            painted,
             link,
         });
     }
@@ -1524,25 +1720,19 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Selection<'_> {
             .as_widget_mut()
             .layout(&mut tree.children[0], renderer, limits);
         let state = tree.state.downcast_mut::<State>();
-        let mut saved = self.bookmark.as_ref().map(|bookmark| *bookmark.borrow());
-        if let Some(bookmark) = saved
-            && (self
+        if let Some(bookmark) = &self.bookmark {
+            let saved = *bookmark.borrow();
+            if self
                 .request
-                .is_some_and(|request| bookmark.unverified_in(request.document))
+                .is_some_and(|request| saved.unverified_in(request.document))
                 || self
                     .catalog
                     .as_ref()
-                    .is_some_and(|catalog| bookmark.changed(catalog)))
-        {
-            state.anchor = None;
-            state.end = None;
-            state.initial = None;
-            state.pending = None;
-            state.dragging = false;
-            state.link = None;
-            state.reset = true;
-            *self.bookmark.as_ref().unwrap().borrow_mut() = Bookmark::default();
-            saved = None;
+                    .is_some_and(|catalog| saved.changed(catalog))
+            {
+                state.forget();
+                self.start_over(state);
+            }
         }
         if let Some(pending) = state.pending
             && let Some(catalog) = self.catalog.as_ref()
@@ -1555,8 +1745,8 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Selection<'_> {
                 }
             }
         }
-        let selecting = state.pending.is_some() || state.anchor.is_some();
-        if selecting || std::mem::take(&mut state.reset) {
+        let selecting = state.selects();
+        if selecting || state.reset {
             // A reset with nothing selected, as on opening a chat or showing
             // a subagent whose tree was not kept, only clears what the
             // mounted rows highlight and marks them managed. It needs no
@@ -1568,56 +1758,17 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Selection<'_> {
                 renderer,
                 &mut read,
             );
-            // The catalog may still be catching up with a publication. Only
-            // paint its mounted replacements if they prove the old endpoints.
-            let needs_proof = self.catalog.is_none()
-                && saved.is_some_and(|bookmark| {
-                    bookmark
-                        .document
-                        .zip(self.request)
-                        .is_some_and(|(document, request)| {
-                            document != request.document
-                                && [
-                                    bookmark.anchor.zip(bookmark.anchor_prefix),
-                                    bookmark.end.zip(bookmark.end_prefix),
-                                ]
-                                .into_iter()
-                                .flatten()
-                                .any(|(point, hash)| read.mounted_fingerprint(point) != Some(hash))
-                        })
-                });
-            let ranges = if needs_proof {
-                None
-            } else {
-                state.ranges(&read)
-            };
-            if ranges.is_none()
-                && (!selecting
-                    || read
-                        .catalog
-                        .as_ref()
-                        .map_or(!read.mounted_logical, |catalog| !catalog.is_empty()))
-            {
-                state.anchor = None;
-                state.end = None;
-                state.dragging = false;
-                state.link = None;
-            }
-            if !needs_proof {
-                self.save_bookmark(state, &read);
-            }
-            let mut apply = Apply {
-                ranges: ranges.as_deref().unwrap_or(&[]),
-                index: 0,
-                changed: 0,
-            };
-            self.content.as_widget_mut().operate(
+            // This runs for every chunk of an answer, so it reads no more of
+            // a long block than the catalog's first checkpoint.
+            let (_, changed) = self.show_selection(
+                state,
+                &read,
+                document::PREFIX_STRIDE,
                 &mut tree.children[0],
                 Layout::new(&node),
                 renderer,
-                &mut apply,
             );
-            if apply.changed > 0 {
+            if changed {
                 return self.content.as_widget_mut().layout(
                     &mut tree.children[0],
                     renderer,
@@ -1804,6 +1955,7 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Selection<'_> {
                         });
                         state.link = None;
                     } else {
+                        self.start_over(state);
                         state.unit = match click.kind() {
                             mouse::click::Kind::Single => Unit::Character,
                             mouse::click::Kind::Double => Unit::Word,
@@ -1883,22 +2035,14 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Selection<'_> {
                 }
                 captured = state.pending.is_some() || state.anchor.is_some();
             }
-            let ranges = state.ranges(&read);
-            // A mounted read may be missing the offscreen end of a selection.
-            // Only a complete, nonempty catalog can invalidate such an endpoint.
-            if ranges.is_none()
-                && (read
-                    .catalog
-                    .as_ref()
-                    .is_some_and(|catalog| !catalog.is_empty())
-                    || !read.mounted_logical && read.catalog.is_none())
-            {
-                state.anchor = None;
-                state.end = None;
-                state.dragging = false;
-                state.link = None;
-            }
-            self.save_bookmark(state, &read);
+            let (ranges, changed) = self.show_selection(
+                state,
+                &read,
+                usize::MAX,
+                &mut tree.children[0],
+                layout,
+                renderer,
+            );
             if command == Some('c') {
                 if let Some(request) = self.request {
                     let range = self
@@ -1906,14 +2050,24 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Selection<'_> {
                         .as_ref()
                         .and_then(|bookmark| bookmark.borrow().range());
                     if let Some(range) = range
-                        && let Some((target, _)) = &self.context
+                        && let Some((target, scope)) = &self.context
                     {
+                        // All of a conversation still being read is whatever
+                        // it holds by the time it has been.
+                        let highlighted = ranges
+                            .iter()
+                            .filter(|_| state.pending.is_none())
+                            .flat_map(|ranges| read.blocks.iter().zip(ranges.iter()))
+                            .filter_map(|(block, range)| Highlighted::of(block, range))
+                            .collect();
                         shell.publish(action(Action::SelectionRequested(
                             *target,
                             Some(CopyRequest {
+                                scope: scope.as_deref().map(str::to_owned),
                                 document: request.document,
                                 intent: text_copy::Intent::begin(),
                                 range,
+                                highlighted,
                                 purpose: Purpose::Copy,
                             }),
                         )));
@@ -1928,18 +2082,7 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Selection<'_> {
                     }
                 }
             }
-            let mut apply = Apply {
-                ranges: ranges.as_deref().unwrap_or(&[]),
-                index: 0,
-                changed: 0,
-            };
-            self.content.as_widget_mut().operate(
-                &mut tree.children[0],
-                layout,
-                renderer,
-                &mut apply,
-            );
-            if apply.changed > 0 {
+            if changed {
                 shell.request_redraw();
             }
         }
@@ -2019,20 +2162,15 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Selection<'_> {
                 state.extend(&read, block);
                 state.moved = true;
             }
-            let ranges = state.ranges(&read);
-            self.save_bookmark(state, &read);
-            let mut apply = Apply {
-                ranges: ranges.as_deref().unwrap_or(&[]),
-                index: 0,
-                changed: 0,
-            };
-            self.content.as_widget_mut().operate(
+            let (_, changed) = self.show_selection(
+                state,
+                &read,
+                usize::MAX,
                 &mut tree.children[0],
                 layout,
                 renderer,
-                &mut apply,
             );
-            if apply.changed > 0 {
+            if changed {
                 shell.invalidate_layout();
                 shell.request_redraw();
             }
