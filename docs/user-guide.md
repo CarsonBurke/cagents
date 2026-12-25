@@ -693,12 +693,11 @@ holds a merge back here holds it back there too. `--head COMMIT` merges only if
 the pull request is still at that commit, and `--title` and `--body` change what
 the merge's commit says.
 
-An agent with **Full approvals** on this computer can merge with that command, by
-the same rules, and the background service's log says which agent merged what,
-and what came of it. cagents
-refuses other agents, and every agent on a linked computer. That covers merging
-from cagents only. An agent that may run `gh` can still merge with it, as one can
-for work you marked
+An agent with **Full approvals** on this computer can merge with that command,
+by the same rules, and the background service's log says which agent merged
+what, and what came of it. cagents refuses other agents, and every agent on a
+linked computer. That covers merging from cagents only. An agent that may run
+`gh` can still merge with it, as one can for work you marked
 [**Steward and merge**](#automations-that-work-through-the-steward-queue).
 
 From your phone, open the pull request under **Work** and press **Merge…**. It
