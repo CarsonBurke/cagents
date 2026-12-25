@@ -1391,7 +1391,7 @@ impl Cagents {
     /// Whether the changes of `key` or its branch's are being read, and if so,
     /// whether for the first time.
     fn reads_changes(&self, key: &ActiveWorktreeKey) -> Option<bool> {
-        if self.branch_ui.is_comparing(key) {
+        if self.branch_ui.is_pending(key) {
             return Some(true);
         }
         let reading = if self.source_control_is_bound(key) {

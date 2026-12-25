@@ -675,8 +675,19 @@ fn observe_wait_turn(
         return Ok(());
     }
     if summary_cache.is_none() {
+        if Instant::now() >= deadline {
+            return Err(cagents::terminal::ipc::FrameError::Io(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "agent wait deadline elapsed",
+            ))
+            .into());
+        }
         let reply = patiently(client, Some(deadline), |client| {
-            client.agent_before(authority.clone(), Operation::List, Some(deadline))
+            client.agent_before(
+                authority.clone(),
+                Operation::List,
+                Some(super::patience::poll_deadline(deadline)),
+            )
         })?;
         let Reply::Listed(summaries) = reply else {
             return Err(ControlError::UnexpectedResponse {
@@ -706,7 +717,7 @@ fn read_wait_run(
         client.agent_before(
             authority.clone(),
             Operation::Run(target.run()),
-            Some(deadline),
+            Some(super::patience::poll_deadline(deadline)),
         )
     })
 }
@@ -722,12 +733,34 @@ pub(super) fn read_wait_mail(
         replies_to: None,
     });
     let read = patiently(client, Some(deadline), |client| {
-        client.agent_before(authority.clone(), inbox.clone(), Some(deadline))
+        client.agent_before(
+            authority.clone(),
+            inbox.clone(),
+            Some(super::patience::poll_deadline(deadline)),
+        )
     })?;
     match read {
         Reply::Inbox(messages) => Ok(messages),
         _ => Ok(Vec::new()),
     }
+}
+
+fn wait_error(error: ControlError, statuses: &[ObservedStatus]) -> AppError {
+    let mut app = protocol_error(error);
+    if app.kind == "connection" && !statuses.is_empty() {
+        let summary = match statuses {
+            [only] => format!("last known state: {}", state_label(only.state)),
+            many => format!(
+                "last known states: {}",
+                many.iter()
+                    .map(|status| state_label(status.state))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        };
+        app.message.push_str(&format!(" ({summary})"));
+    }
+    app
 }
 
 trait WaitAgents {
@@ -771,7 +804,7 @@ impl WaitAgents for ControlClient {
                 Err(error) if is_timeout_error(&error) => {
                     return waited(statuses, true, Vec::new());
                 }
-                Err(error) => return Err(protocol_error(error)),
+                Err(error) => return Err(wait_error(error, &statuses)),
             };
             match observe_wait_turn(
                 self,
@@ -786,7 +819,7 @@ impl WaitAgents for ControlClient {
                     // Activity could not be confirmed, so this target is unresolved.
                     return waited(statuses, true, Vec::new());
                 }
-                Err(error) => return Err(protocol_error(error)),
+                Err(error) => return Err(wait_error(error, &statuses)),
             }
             let done = any && status.state.wait_ready();
             statuses.push(status);
@@ -804,6 +837,9 @@ impl WaitAgents for ControlClient {
             if done {
                 return waited(statuses, false, Vec::new());
             }
+            if Instant::now() >= deadline {
+                return waited(statuses, true, Vec::new());
+            }
             if messages {
                 match read_wait_mail(self, &authority, deadline) {
                     Ok(new) if !new.is_empty() => {
@@ -812,6 +848,9 @@ impl WaitAgents for ControlClient {
                     Ok(_) => {}
                     Err(error) if is_timeout_error(&error) => {
                         return waited(statuses, true, Vec::new());
+                    }
+                    Err(error) if error.is_daemon_changing() && Instant::now() >= deadline => {
+                        return Err(wait_error(error, &statuses));
                     }
                     // Messages are a courtesy here; the runs are the wait.
                     Err(error) => {
@@ -838,6 +877,9 @@ impl WaitAgents for ControlClient {
             }
             let mut summaries = None;
             for (&target, status) in targets.iter().zip(statuses.iter_mut()) {
+                if Instant::now() >= deadline {
+                    return waited(statuses, true, Vec::new());
+                }
                 let mut next = None;
                 if !status.run.state.is_terminal() {
                     match read_wait_run(self, &authority, target, deadline) {
@@ -845,7 +887,7 @@ impl WaitAgents for ControlClient {
                         Err(error) if is_timeout_error(&error) => {
                             return waited(statuses, true, Vec::new());
                         }
-                        Err(error) => return Err(protocol_error(error)),
+                        Err(error) => return Err(wait_error(error, &statuses)),
                     }
                 }
                 let sampled = next.as_mut().unwrap_or(&mut *status);
@@ -857,7 +899,7 @@ impl WaitAgents for ControlClient {
                         // Keep the previous sample until its live read succeeds.
                         return waited(statuses, true, Vec::new());
                     }
-                    Err(error) => return Err(protocol_error(error)),
+                    Err(error) => return Err(wait_error(error, &statuses)),
                 }
                 if let Some(next) = next {
                     *status = next;
@@ -1396,7 +1438,7 @@ impl Session {
         timeout: f64,
     ) -> Result<Waited, AppError> {
         let authority = self.context.authority.clone();
-        let messages = authority.token().is_some();
+        let messages = self.context.hosted_agent();
         self.client()?.wait_agents(
             authority,
             targets,
@@ -2298,109 +2340,7 @@ pub(super) fn execute_with_context(
             any,
             timeout,
             show,
-        } => {
-            let targets = if handles.is_empty() {
-                unfinished(session.summaries()?)
-            } else {
-                let mut members = None;
-                handles
-                    .iter()
-                    .map(|handle| session.wait_target(handle, &mut members))
-                    .collect::<Result<Vec<_>, _>>()?
-            };
-            if targets.is_empty() {
-                let mut data = wait_data(&[], false, false, "runs");
-                data["unresolved_runs"] = json!([]);
-                return Ok(CommandOutput {
-                    command: "agent.wait",
-                    data,
-                    human: "None of your agents is working or waiting for input".into(),
-                });
-            }
-            let waited = session.wait(&targets, any, timeout)?;
-            let ended_by = waited.ended_by();
-            let Waited {
-                statuses,
-                timed_out,
-                messages,
-            } = waited;
-            let members = session.members(
-                &statuses
-                    .iter()
-                    .map(|status| status.agent.id)
-                    .collect::<Vec<_>>(),
-            );
-            let names = session.handles(
-                &statuses
-                    .iter()
-                    .flat_map(|status| [status.agent.id.to_string(), status.run.id.to_string()])
-                    .collect::<Vec<_>>(),
-            );
-            let program = super::format::program();
-            // One run's hint goes with its status. Several runs share one
-            // hint, after them all, so a wait prints one however many.
-            let single = statuses.len() == 1;
-            let now = super::sessions::now_ms();
-            let mut named = Vec::new();
-            let mut human = statuses
-                .iter()
-                .map(|status| {
-                    with_standing_once(
-                        status.lines(timed_out && !status.state.wait_ready(), show, names, single),
-                        member_of(&members, status.agent.id),
-                        now,
-                        &mut named,
-                    )
-                })
-                .collect::<Vec<_>>()
-                .join("\n\n");
-            if statuses.is_empty() && timed_out {
-                human = "Wait timed out before any run status was available".into();
-            }
-            let mut steps = if single {
-                Vec::new()
-            } else {
-                runs_steps(&program, &statuses, names)
-            };
-            if !messages.is_empty() {
-                // Waiting again on them all covers waiting on any one.
-                let wait = format!("{program} agent wait");
-                steps.retain(|(command, _)| !command.starts_with(&wait));
-            }
-            steps.extend(arrived_steps(
-                &program,
-                &messages,
-                handles
-                    .iter()
-                    .map(|handle| super::format::shell_word(handle))
-                    .chain(any.then(|| "--any".to_owned()))
-                    .fold(format!("{program} agent wait"), |command, word| {
-                        format!("{command} {word}")
-                    }),
-            ));
-            human.push_str(&arrived_lines(&messages));
-            if !steps.is_empty() {
-                human.push_str("\n\n");
-                human.push_str(&super::format::hint(&steps));
-            }
-            let mut data = wait_data(&statuses, any, timed_out, ended_by);
-            results_background(&mut data, &statuses, &members, now);
-            data["unresolved_runs"] = json!(
-                targets
-                    .iter()
-                    .skip(statuses.len())
-                    .map(|target| target.run())
-                    .collect::<Vec<_>>()
-            );
-            if !messages.is_empty() {
-                data["messages"] = json!(messages);
-            }
-            Ok(CommandOutput {
-                command: "agent.wait",
-                data,
-                human,
-            })
-        }
+        } => wait_command(&mut session, &handles, any, timeout, show),
         AgentCommand::Requests { agent: None, all } => all_requests(&mut session, all),
         AgentCommand::Requests {
             agent: Some(agent), ..
@@ -2418,50 +2358,7 @@ pub(super) fn execute_with_context(
             request,
             action,
             fields,
-        } => {
-            let agent = session.any_agent(&agent)?.id();
-            let answers = answers(&fields)?;
-            // The ID alone wouldn't say what was answered.
-            let title = if super::human_output() {
-                session
-                    .call(Operation::Requests(agent))
-                    .and_then(requests_reply)
-                    .ok()
-                    .and_then(|asked| asked.into_iter().find(|asked| asked.id == request))
-                    .map(|asked| asked.title)
-            } else {
-                None
-            };
-            let answered = session.call(Operation::Control {
-                agent,
-                command: Control::Answer {
-                    request_id: request.clone(),
-                    action: action.clone(),
-                    answers,
-                },
-            });
-            let requests = match answered {
-                Ok(reply) => requests_reply(reply)?,
-                Err(error) => {
-                    let handles = session.handles_about(agent, None);
-                    return Err(unanswered(error, &handles.name(agent)));
-                }
-            };
-            let mut human = answered_line(title.as_deref(), &request, &action);
-            if !requests.is_empty() {
-                human.push_str("\n\n");
-                human.push_str(&requests_lines(
-                    agent,
-                    &requests,
-                    session.handles_about(agent, None),
-                ));
-            }
-            Ok(CommandOutput {
-                command: "agent.answer",
-                data: json!({"agent": agent, "requests": requests}),
-                human,
-            })
-        }
+        } => answer_command(&mut session, &agent, request, action, &fields),
         AgentCommand::Interrupt {
             agent,
             including_subagents,
@@ -2500,6 +2397,192 @@ pub(super) fn execute_with_context(
         } => close_interrupted(&mut session),
         AgentCommand::Close { agents, .. } => close(&mut session, &agents),
     }
+}
+
+/// Runs whose initial status could not be read before the wait timed out.
+/// An `--any` wait that settles early stops before polling later targets,
+/// which are not unresolved.
+fn unresolved_runs(
+    targets: &[WaitTarget],
+    statuses: &[ObservedStatus],
+    timed_out: bool,
+) -> Vec<RunId> {
+    if timed_out {
+        targets
+            .iter()
+            .skip(statuses.len())
+            .map(|target| target.run())
+            .collect()
+    } else {
+        Vec::new()
+    }
+}
+
+fn wait_command(
+    session: &mut Session,
+    handles: &[String],
+    any: bool,
+    timeout: f64,
+    show: ShowArgs,
+) -> Result<CommandOutput, AppError> {
+    let targets = if handles.is_empty() {
+        unfinished(session.summaries()?)
+    } else {
+        let mut members = None;
+        handles
+            .iter()
+            .map(|handle| session.wait_target(handle, &mut members))
+            .collect::<Result<Vec<_>, _>>()?
+    };
+    if targets.is_empty() {
+        let mut data = wait_data(&[], false, false, "runs");
+        data["unresolved_runs"] = json!([]);
+        return Ok(CommandOutput {
+            command: "agent.wait",
+            data,
+            human: "None of your agents is working or waiting for input".into(),
+        });
+    }
+    let waited = session.wait(&targets, any, timeout)?;
+    let ended_by = waited.ended_by();
+    let Waited {
+        statuses,
+        timed_out,
+        messages,
+    } = waited;
+    let members = session.members(
+        &statuses
+            .iter()
+            .map(|status| status.agent.id)
+            .collect::<Vec<_>>(),
+    );
+    let names = session.handles(
+        &statuses
+            .iter()
+            .flat_map(|status| [status.agent.id.to_string(), status.run.id.to_string()])
+            .collect::<Vec<_>>(),
+    );
+    let program = super::format::program();
+    // One run's hint goes with its status. Several runs share one
+    // hint, after them all, so a wait prints one however many.
+    let single = statuses.len() == 1;
+    let now = super::sessions::now_ms();
+    let mut named = Vec::new();
+    let mut human = statuses
+        .iter()
+        .map(|status| {
+            with_standing_once(
+                status.lines(timed_out && !status.state.wait_ready(), show, names, single),
+                member_of(&members, status.agent.id),
+                now,
+                &mut named,
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    if statuses.is_empty() && timed_out {
+        human = "Wait timed out before any run status was available".into();
+    }
+    let mut steps = if single {
+        Vec::new()
+    } else {
+        runs_steps(&program, &statuses, names)
+    };
+    if !messages.is_empty() {
+        // Waiting again on them all covers waiting on any one.
+        let wait = format!("{program} agent wait");
+        steps.retain(|(command, _)| !command.starts_with(&wait));
+    }
+    steps.extend(arrived_steps(
+        &program,
+        &messages,
+        handles
+            .iter()
+            .map(|handle| super::format::shell_word(handle))
+            .chain(any.then(|| "--any".to_owned()))
+            .fold(format!("{program} agent wait"), |command, word| {
+                format!("{command} {word}")
+            }),
+    ));
+    human.push_str(&arrived_lines(&messages));
+    if !steps.is_empty() {
+        human.push_str("\n\n");
+        human.push_str(&super::format::hint(&steps));
+    }
+    let mut data = wait_data(&statuses, any, timed_out, ended_by);
+    results_background(&mut data, &statuses, &members, now);
+    data["unresolved_runs"] = json!(unresolved_runs(&targets, &statuses, timed_out));
+    if !messages.is_empty() {
+        data["messages"] = json!(messages);
+    }
+    Ok(CommandOutput {
+        command: "agent.wait",
+        data,
+        human,
+    })
+}
+
+fn answer_command(
+    session: &mut Session,
+    agent: &str,
+    request: String,
+    action: String,
+    fields: &[String],
+) -> Result<CommandOutput, AppError> {
+    let agent = session.any_agent(agent)?.id();
+    if let Some(field) = fields.iter().find(|field| !field.contains('=')) {
+        return Err(AppError::new(
+            "agent.answer",
+            format!("{field} is not FIELD=VALUE"),
+        ));
+    }
+    // The ID alone wouldn't say what was answered, and known field IDs (such
+    // as Claude questions containing `=`) disambiguate `--field` when an
+    // argument contains more than one `=`.
+    let needs_field_lookup = fields.iter().any(|field| field.matches('=').count() > 1);
+    let pending = if super::human_output() || needs_field_lookup {
+        session
+            .call(Operation::Requests(agent))
+            .and_then(requests_reply)
+            .ok()
+            .and_then(|asked| asked.into_iter().find(|asked| asked.id == request))
+    } else {
+        None
+    };
+    let known = pending
+        .as_ref()
+        .map_or(&[][..], |asked| asked.fields.as_slice());
+    let answers = answers_against_fields(fields, known)?;
+    let title = pending.map(|asked| asked.title);
+    let answered = session.call(Operation::Control {
+        agent,
+        command: Control::Answer {
+            request_id: request.clone(),
+            action: action.clone(),
+            answers,
+        },
+    });
+    let requests = match answered {
+        Ok(reply) => requests_reply(reply)?,
+        Err(error) => {
+            let handles = session.handles_about(agent, None);
+            return Err(unanswered(error, &handles.name(agent)));
+        }
+    };
+    let mut human = answered_line(title.as_deref(), &request, &action);
+    if !requests.is_empty() {
+        human.push_str("\n\n");
+        human.push_str(&requests_lines(
+            agent,
+            &requests,
+            session.handles_about(agent, None),
+        ));
+    }
+    Ok(CommandOutput {
+        command: "agent.answer",
+        data: json!({"agent": agent, "requests": requests}),
+        human,
+    })
 }
 
 /// The status of each of the named agents, once each, in the order given.
@@ -3228,7 +3311,7 @@ fn acceptance(
     let mut steps = run_steps(
         &program,
         &handles.name(accepted.agent.id),
-        accepted.agent.spec.provider,
+        &accepted.agent,
         accepted.run.state,
     );
     if matches!(
@@ -3395,13 +3478,15 @@ fn with_standing_once(
             "\nStopped by a usage limit: {}",
             super::sessions::limit_phrase(limit, now)
         ));
-        // Its daemon holds such a run rather than end it.
-        if member
-            .session
-            .delegation
-            .as_ref()
-            .and_then(|delegation| delegation.run_state)
-            .is_some_and(|state| !state.wait_ready())
+        // Its daemon holds such a run rather than end it, and says so of one
+        // that usage alone doesn't bring back.
+        if !lines.contains(cagents::agent_execution::WAITS_FOR_NEWER)
+            && member
+                .session
+                .delegation
+                .as_ref()
+                .and_then(|delegation| delegation.run_state)
+                .is_some_and(|state| !state.wait_ready())
         {
             standing.push_str("\nThe run goes on by itself once there is usage again");
         }
@@ -3609,12 +3694,17 @@ struct ObservedStatus {
 }
 
 impl ObservedStatus {
+    /// Takes the state of the agent's live turn, if that isn't this run's own:
+    /// this run is over, or waits behind it. The listing names the newest run,
+    /// which can have been queued since.
     fn observe_turn(&mut self, summary: Option<&Summary>) {
         self.state = self.run.state;
         if !self.agent.closed
             && self.run.state != State::Interrupted
             && let Some(summary) = summary
-            && (summary.run == self.run.id || self.run.state.is_terminal())
+            && (summary.run == self.run.id
+                || self.run.state == State::Accepted
+                || self.run.state.is_terminal())
             && matches!(summary.state, State::Running | State::Waiting)
         {
             self.state = summary.state;
@@ -3715,12 +3805,7 @@ impl ObservedStatus {
             lines.push_str(diagnostic);
         }
         if hint {
-            let steps = run_steps(
-                &super::format::program(),
-                &agent_name,
-                agent.spec.provider,
-                *state,
-            );
+            let steps = run_steps(&super::format::program(), &agent_name, agent, *state);
             if !steps.is_empty() {
                 lines.push('\n');
                 lines.push_str(&super::format::hint(&steps));
@@ -3744,21 +3829,22 @@ impl ObservedStatus {
 /// loops, so they print nothing for those.
 fn run_steps(
     program: &str,
-    agent: &str,
-    provider: cagents::agent::Provider,
+    name: &str,
+    agent: &Agent,
     state: cagents::agent_execution::State,
 ) -> Vec<(String, &'static str)> {
     use cagents::agent_execution::State;
     match state {
         State::Waiting => vec![(
-            format!("{program} agent requests {agent}"),
+            format!("{program} agent requests {name}"),
             "lists what it asks",
         )],
-        // Omp conversations cannot be read back yet.
+        // Omp conversations cannot be read back yet, and an agent that never
+        // started a session has no conversation to read.
         State::Failed | State::Cancelled | State::Interrupted
-            if provider != cagents::agent::Provider::Omp =>
+            if agent.session.is_some() && agent.spec.provider != cagents::agent::Provider::Omp =>
         {
-            vec![(format!("{program} transcript {agent}"), "reads its chat")]
+            vec![(format!("{program} transcript {name}"), "reads its chat")]
         }
         _ => Vec::new(),
     }
@@ -3776,7 +3862,7 @@ fn runs_steps(
     let mut steps: Vec<(String, &'static str, Vec<String>)> = Vec::new();
     for ObservedStatus { agent, state, .. } in statuses {
         let name = handles.name(agent.id);
-        for (template, does) in run_steps(program, MARK, agent.spec.provider, *state) {
+        for (template, does) in run_steps(program, MARK, agent, *state) {
             match steps.iter_mut().find(|(known, _, _)| *known == template) {
                 Some((_, _, agents)) if !agents.contains(&name) => agents.push(name.clone()),
                 Some(_) => {}
@@ -3814,39 +3900,16 @@ fn requests_lines(agent: AgentId, requests: &[cagents::chat::Request], handles: 
         lines.push("  actions:".into());
         for action in &request.actions {
             // What each does, where it says more than its ID.
-            let said = [action.label.trim(), action.description.trim()]
-                .into_iter()
-                .filter(|text| !text.is_empty() && !text.eq_ignore_ascii_case(&action.id))
-                .collect::<Vec<_>>();
-            let mut line = format!("    {}", action.id);
-            if !said.is_empty() {
-                line.push_str(&format!("  {}", said.join(": ")));
-            }
-            lines.push(line);
+            lines.push(choice_line(action));
         }
-        for (index, field) in request.fields.iter().enumerate() {
-            let (key, used_label) = displayed_field_key(&request.fields, index, field);
+        for (field, key, used_label) in request.displayed_field_keys() {
             // A key beginning with '-' needs '=' so clap does not see another flag.
             let flag_separator = if key.starts_with('-') { '=' } else { ' ' };
             let mut line = format!("  --field{flag_separator}{}", field_flag_value(key));
-            let details: [&str; 2] = if used_label {
-                let description = field.description.trim();
-                if description.is_empty() {
-                    [field.id.trim(), ""]
-                } else {
-                    [description, ""]
-                }
-            } else {
-                [field.label.trim(), field.description.trim()]
-            };
-            let shown = key.trim();
-            let mut separator = "  ";
-            for text in details {
-                if !text.is_empty() && text != shown {
-                    line.push_str(separator);
-                    line.push_str(text);
-                    separator = " ";
-                }
+            let detail = field_detail(field, key, used_label);
+            if !detail.is_empty() {
+                line.push_str("  ");
+                line.push_str(&detail);
             }
             if !field.choices.is_empty() {
                 let choices: Vec<_> = field.choices.iter().map(|c| c.id.as_str()).collect();
@@ -3860,6 +3923,15 @@ fn requests_lines(agent: AgentId, requests: &[cagents::chat::Request], handles: 
                 line.push_str(" (secret, and this command shows what you type)");
             }
             lines.push(line);
+            if field
+                .choices
+                .iter()
+                .any(|choice| !choice_said(choice).is_empty())
+            {
+                for choice in &field.choices {
+                    lines.push(choice_line(choice));
+                }
+            }
         }
     }
     let request = match requests {
@@ -3882,51 +3954,74 @@ fn requests_lines(agent: AgentId, requests: &[cagents::chat::Request], handles: 
     printable_lines(&lines.join("\n"))
 }
 
-/// The key `requests` shows for `field`, and whether it came from `field.label`
-/// rather than `field.id`. Prefers a shorter, unambiguous `label` when `id`
-/// needs shell quoting (such as Claude's full-sentence question keys) or
-/// contains `=` (which `--field KEY=VALUE` cannot pass by ID), so the user can
-/// pass `--field Style=…` instead of quoting the whole question.
-fn displayed_field_key<'a>(
-    fields: &[cagents::chat::Field],
-    index: usize,
-    field: &'a cagents::chat::Field,
-) -> (&'a str, bool) {
-    let label = field.label.trim();
-    let prefer_label = field.id.contains('=')
-        || (super::format::shell_word(&field.id) != field.id && label.len() < field.id.len());
-    if prefer_label
-        && !label.is_empty()
-        && !label.contains('=')
-        && !label.chars().any(char::is_control)
-        && label_is_unique_alias(fields, index, label)
-    {
-        (label, true)
-    } else {
-        (&field.id, false)
-    }
-}
-
-fn label_is_unique_alias(fields: &[cagents::chat::Field], index: usize, label: &str) -> bool {
-    let mut matches = 0usize;
-    for (other_index, other) in fields.iter().enumerate() {
-        if other_index != index && other.id.eq_ignore_ascii_case(label) {
-            return false;
-        }
-        if other.label.trim().eq_ignore_ascii_case(label) {
-            matches += 1;
-        }
-    }
-    matches == 1
-}
-
 /// `--field` argument placeholder for `key`, shell-quoted when `key` contains
 /// spaces or shell metacharacters so pasting it into a shell keeps it one word.
 fn field_flag_value(key: &str) -> String {
-    if super::format::shell_word(key) == key {
+    if cagents::process::shell_quote(key) == key {
         format!("{key}=…")
     } else {
-        super::format::shell_word(&format!("{key}=…"))
+        cagents::process::shell_quote(&format!("{key}=…"))
+    }
+}
+
+/// A field's label and description, omitting duplicates of the shown key or
+/// label and separating an unpunctuated label from its description with `: `.
+fn field_detail(field: &cagents::chat::Field, shown: &str, used_label: bool) -> String {
+    let details: [&str; 2] = if used_label {
+        let description = field.description.trim();
+        if description.is_empty() {
+            [field.id.trim(), ""]
+        } else {
+            [description, ""]
+        }
+    } else {
+        [field.label.trim(), field.description.trim()]
+    };
+    let shown = shown.trim();
+    let mut out = String::new();
+    let mut prev: Option<&str> = None;
+    for text in details {
+        if text.is_empty()
+            || text == shown
+            || prev.is_some_and(|seen| text.eq_ignore_ascii_case(seen))
+        {
+            continue;
+        }
+        if let Some(seen) = prev {
+            if seen.ends_with(['.', '?', '!', ':']) {
+                out.push(' ');
+            } else {
+                out.push_str(": ");
+            }
+        }
+        out.push_str(text);
+        prev = Some(text);
+    }
+    out
+}
+
+/// What a choice's label and description add beyond its ID.
+fn choice_said(choice: &cagents::chat::Choice) -> Vec<&str> {
+    let mut said: Vec<&str> = Vec::new();
+    for text in [choice.label.trim(), choice.description.trim()] {
+        if !text.is_empty()
+            && !text.eq_ignore_ascii_case(&choice.id)
+            && !said.iter().any(|&seen| text.eq_ignore_ascii_case(seen))
+        {
+            said.push(text);
+        }
+    }
+    said
+}
+
+/// One indented action or field choice, with any label or description beyond
+/// its ID.
+fn choice_line(choice: &cagents::chat::Choice) -> String {
+    let said = choice_said(choice);
+    if said.is_empty() {
+        format!("    {}", choice.id)
+    } else {
+        format!("    {}  {}", choice.id, said.join(": "))
     }
 }
 
@@ -3966,11 +4061,21 @@ fn printable_lines(text: &str) -> String {
 }
 
 /// `--field` values grouped by field, each in the order given.
+#[cfg(test)]
 fn answers(fields: &[String]) -> Result<Vec<cagents::chat::Answer>, AppError> {
+    answers_against_fields(fields, &[])
+}
+
+/// `--field` values grouped by field, matching known field IDs before
+/// splitting on the first `=`, so a field ID that contains `=` (such as a
+/// Claude question) is kept whole.
+fn answers_against_fields(
+    fields: &[String],
+    known: &[cagents::chat::Field],
+) -> Result<Vec<cagents::chat::Answer>, AppError> {
     let mut answers: Vec<cagents::chat::Answer> = Vec::new();
     for field in fields {
-        let (id, value) = field
-            .split_once('=')
+        let (id, value) = split_field(field, known)
             .ok_or_else(|| AppError::new("agent.answer", format!("{field} is not FIELD=VALUE")))?;
         match answers.iter_mut().find(|answer| answer.field == id) {
             Some(answer) => answer.values.push(value.into()),
@@ -3981,6 +4086,18 @@ fn answers(fields: &[String]) -> Result<Vec<cagents::chat::Answer>, AppError> {
         }
     }
     Ok(answers)
+}
+
+fn split_field<'a>(field: &'a str, known: &[cagents::chat::Field]) -> Option<(&'a str, &'a str)> {
+    known
+        .iter()
+        .filter_map(|known| {
+            let value = field.strip_prefix(known.id.as_str())?.strip_prefix('=')?;
+            Some((known.id.len(), (&field[..known.id.len()], value)))
+        })
+        .max_by_key(|(len, _)| *len)
+        .map(|(_, pair)| pair)
+        .or_else(|| field.split_once('='))
 }
 
 #[cfg(test)]

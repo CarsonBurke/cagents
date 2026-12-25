@@ -1,0 +1,42 @@
+{
+  "client": {
+    "Container": "cagents::work::Restore"
+  },
+  "server": {
+    "Container": "cagents::work::Restored"
+  },
+  "containers": {
+    "cagents::work::Restore": {
+      "Struct": [
+        [
+          "project",
+          "Str"
+        ],
+        [
+          "snapshot",
+          "Str"
+        ]
+      ]
+    },
+    "cagents::work::Restored": {
+      "Struct": [
+        [
+          "path",
+          "Str"
+        ],
+        [
+          "branch",
+          {
+            "Option": "Str"
+          }
+        ],
+        [
+          "note",
+          {
+            "Option": "Str"
+          }
+        ]
+      ]
+    }
+  }
+}

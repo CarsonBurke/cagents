@@ -4,7 +4,9 @@ import gzip
 import hashlib
 import io
 import json
+import os
 import random
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -21,7 +23,6 @@ release_files = script_loader.load_script("release_files", SCRIPT)
 
 LINUX = "x86_64-unknown-linux-gnu"
 VERSION = "0.2.21"
-COMMIT = "a" * 40
 EXECUTABLE = ("bin/", "Cagents.app/Contents/MacOS/")
 
 
@@ -77,6 +78,36 @@ NEW = {
 
 
 class ReleaseFiles(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        """A checkout whose source has a protocol, and the script in it."""
+        directory = tempfile.TemporaryDirectory(prefix="release-files-checkout-")
+        cls.addClassCleanup(directory.cleanup)
+        cls.checkout = Path(directory.name)
+        (cls.checkout / "scripts").mkdir()
+        for name in ("release-files", "release-metadata", "script_loader.py"):
+            shutil.copy2(ROOT / "scripts" / name, cls.checkout / "scripts" / name)
+        cls.git("init", "-q")
+        cls.commit = cls.commit_protocols("pub const OLDEST_PROTOCOL: u16 = 331;")
+
+    @classmethod
+    def git(cls, *arguments: str) -> str:
+        identity = {f"GIT_{role}_{field}": f"t{sign}" for role in ("AUTHOR", "COMMITTER")
+                    for field, sign in (("NAME", ""), ("EMAIL", "@example.invalid"))}
+        return subprocess.run(["git", "-C", str(cls.checkout), *arguments], check=True, text=True, capture_output=True,
+                              env={"PATH": os.environ["PATH"], "HOME": str(cls.checkout), "GIT_CONFIG_NOSYSTEM": "1",
+                                   "GIT_CONFIG_GLOBAL": os.devnull, **identity}).stdout.strip()
+
+    @classmethod
+    def commit_protocols(cls, oldest: str) -> str:
+        """A commit of protocol 332 that has the line OLDEST beside it."""
+        source = cls.checkout / "src/terminal/ipc.rs"
+        source.parent.mkdir(parents=True, exist_ok=True)
+        source.write_text(f"pub const PROTOCOL_VERSION: u16 = 332;\n{oldest}\n")
+        cls.git("add", "src")
+        cls.git("commit", "-q", "--allow-empty", "-m", "protocols")
+        return cls.git("rev-parse", "HEAD")
+
     def setUp(self):
         directory = tempfile.TemporaryDirectory(prefix="release-files-")
         self.addCleanup(directory.cleanup)
@@ -88,7 +119,8 @@ class ReleaseFiles(unittest.TestCase):
         self.archive = write_archive(self.root, VERSION, NEW)
 
     def run_tool(self, command: str, *arguments: object) -> subprocess.CompletedProcess:
-        return subprocess.run([sys.executable, "-I", "-B", str(SCRIPT), command, "--source-commit", COMMIT,
+        script = self.checkout / "scripts/release-files"
+        return subprocess.run([sys.executable, "-I", "-B", str(script), command, "--source-commit", self.commit,
                                "--protocol", "332", *map(str, arguments)], text=True, capture_output=True,
                               env={"PATH": "/usr/bin:/bin", "TMPDIR": str(self.root)}, timeout=120)
 
@@ -148,9 +180,9 @@ class ReleaseFiles(unittest.TestCase):
         self.make_with_patches()
         document, pieces = self.listed(), self.pieces_path.read_bytes()
         self.assertEqual({key: value for key, value in document.items() if key != "files"}, {
-            "schema": 1, "product": "cagents", "version": VERSION, "target": LINUX, "source_commit": COMMIT,
-            "protocol": 332, "pieces": {"name": self.pieces_path.name, "size": len(pieces),
-                                        "sha256": hashlib.sha256(pieces).hexdigest()}})
+            "schema": 1, "product": "cagents", "version": VERSION, "target": LINUX, "source_commit": self.commit,
+            "protocol": 332, "oldest_protocol": 331, "pieces": {
+                "name": self.pieces_path.name, "size": len(pieces), "sha256": hashlib.sha256(pieces).hexdigest()}})
         files = {entry["path"]: entry for entry in document["files"]}
         olds = {hashlib.sha256(data).hexdigest(): data for old in (OLDEST, OLDER) for data in old.values()}
         self.assertEqual(list(files), sorted(NEW))
@@ -309,6 +341,7 @@ class ReleaseFiles(unittest.TestCase):
             ("another part", lambda document: document["files"][1].update(part="base"), "does not describe"),
             ("another commit", lambda document: document.update(source_commit="b" * 40), "does not describe"),
             ("another protocol", lambda document: document.update(protocol=331), "does not describe"),
+            ("another oldest protocol", lambda document: document.update(oldest_protocol=330), "does not describe"),
             ("a boolean for a number", lambda document: document.update(schema=True), "does not describe"),
             ("a piece out of place", lambda document: last(document)["piece"].update(
                 offset=last(document)["piece"]["offset"] + 1), "has a gap, an overlap or an empty piece"),
@@ -325,6 +358,23 @@ class ReleaseFiles(unittest.TestCase):
                 self.assertRefused(reason)
         self.list_path.unlink()
         self.assertRefused(f"there is no regular {self.list_path.name}")
+
+    def test_a_list_names_the_oldest_protocol_only_as_its_source_does(self):
+        def made(commit: str) -> subprocess.CompletedProcess:
+            self.commit = commit
+            self.output = Path(tempfile.mkdtemp(dir=self.root))
+            return self.run_tool("make", "--output", self.output, self.archive)
+
+        for line, named in (("", {}), ("pub const OLDEST_PROTOCOL: u16 = 332;", {"oldest_protocol": 332})):
+            with self.subTest(line):
+                result = made(self.commit_protocols(line))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual({key: value for key, value in self.listed().items() if "protocol" in key},
+                                 {"protocol": 332} | named)
+        for line in ("pub const OLDEST_PROTOCOL: u16 = 333;", "pub const OLDEST_PROTOCOL: u16 = FIRST;"):
+            with self.subTest(line):
+                self.assertRefused("cannot read the oldest protocol", made(self.commit_protocols(line)))
+        self.assertRefused("cannot read src/terminal/ipc.rs", made("a" * 40))
 
     def test_a_frame_states_its_size_and_a_window_updates_can_read(self):
         frame = self.root / "frame"

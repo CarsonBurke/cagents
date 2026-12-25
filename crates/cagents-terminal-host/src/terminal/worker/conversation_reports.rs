@@ -6,7 +6,10 @@ use std::{
     fmt, fs, io,
     os::{
         fd::{AsFd, BorrowedFd, OwnedFd},
-        unix::{fs::MetadataExt, net::UnixDatagram},
+        unix::{
+            fs::{FileTypeExt, MetadataExt},
+            net::UnixDatagram,
+        },
     },
     path::{Path, PathBuf},
     sync::{
@@ -19,6 +22,67 @@ use uuid::Uuid;
 
 const MAX_PROCESSES: usize = 16;
 const RECEIVE_BATCH: usize = 32;
+
+fn is_report_socket_name(name: &std::ffi::OsStr) -> bool {
+    let Some(name) = name.to_str() else {
+        return false;
+    };
+    let Some(hex) = name.strip_prefix("report-") else {
+        return false;
+    };
+    hex.len() == 32 && hex.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+/// Removes orphaned `report-<32-hex-uuid>` Unix datagram sockets in `directory`
+/// whose holder died without unlinking them. Live sockets are probed with a
+/// zero-byte `connect` and left untouched without waking their receivers.
+pub fn sweep_stale_in(directory: &Path) -> io::Result<usize> {
+    match fs::symlink_metadata(directory) {
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(0),
+        Err(error) => return Err(error),
+    }
+    crate::secure_file::reject_symlink_components(directory)?;
+    crate::secure_file::validate_owned_directory(directory)?;
+    if fs::metadata(directory)?.mode() & 0o077 != 0 {
+        return Err(io::Error::other(
+            "terminal report socket directory is not private",
+        ));
+    }
+    let mut removed = 0;
+    for entry in fs::read_dir(directory)? {
+        let entry = entry?;
+        if !is_report_socket_name(&entry.file_name()) {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(metadata) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !metadata.file_type().is_socket() {
+            continue;
+        }
+        let (device, inode) = (metadata.dev(), metadata.ino());
+        let probe = UnixDatagram::unbound()?;
+        let refused = match crate::descriptor::with_socket_address(&path, move |address| {
+            probe.connect(address)
+        }) {
+            Ok(()) => false,
+            Err(error) if error.kind() == io::ErrorKind::ConnectionRefused => true,
+            Err(_) => false,
+        };
+        if !refused {
+            continue;
+        }
+        if fs::symlink_metadata(&path).is_ok_and(|current| {
+            current.file_type().is_socket() && current.dev() == device && current.ino() == inode
+        }) && fs::remove_file(&path).is_ok()
+        {
+            removed += 1;
+        }
+    }
+    Ok(removed)
+}
 
 /// The holder keeps the address and the bound socket until the terminal ends.
 pub(super) struct Endpoint {
@@ -361,5 +425,96 @@ mod tests {
         fs::write(&path, b"replacement").unwrap();
         drop(endpoint);
         assert_eq!(fs::read(&path).unwrap(), b"replacement");
+    }
+
+    #[test]
+    fn sweep_removes_only_dead_report_sockets_without_waking_live_receivers() {
+        let temp = tempfile::tempdir().unwrap();
+        crate::secure_file::prepare_private_directory(temp.path()).unwrap();
+
+        // Live report socket attached to an active Reports task.
+        let (wake, woken) = crossbeam_channel::bounded(1);
+        let mut live_command = CommandBuilder::new("/bin/sh");
+        let live_endpoint = Endpoint::bind_in(temp.path(), &mut live_command).unwrap();
+        let live_path = live_endpoint.path.clone();
+        let (token, descriptor) = live_endpoint.offer();
+        let mut reports =
+            Reports::new(token, descriptor.try_clone_to_owned().unwrap(), wake).unwrap();
+        reports.resume();
+
+        // Dead report socket: bound, disarmed, then dropped without unlinking.
+        let mut dead_command = CommandBuilder::new("/bin/sh");
+        let mut dead_endpoint = Endpoint::bind_in(temp.path(), &mut dead_command).unwrap();
+        let dead_path = dead_endpoint.path.clone();
+        dead_endpoint.disarm_retirement();
+        drop(dead_endpoint);
+        assert!(dead_path.exists());
+
+        // Non-socket file with matching name, symlink with matching name, and
+        // unrelated socket must all be ignored.
+        let regular_path = temp
+            .path()
+            .join(format!("report-{}", Uuid::new_v4().simple()));
+        fs::write(&regular_path, b"not a socket").unwrap();
+        let symlink_path = temp
+            .path()
+            .join(format!("report-{}", Uuid::new_v4().simple()));
+        std::os::unix::fs::symlink(&regular_path, &symlink_path).unwrap();
+        let unrelated_socket_path = temp.path().join("other-socket");
+        let unrelated_socket = UnixDatagram::bind(&unrelated_socket_path).unwrap();
+        drop(unrelated_socket);
+        let short_name_socket_path = temp.path().join("report-short");
+        let short_socket = UnixDatagram::bind(&short_name_socket_path).unwrap();
+        drop(short_socket);
+
+        assert_eq!(sweep_stale_in(temp.path()).unwrap(), 1);
+        assert!(!dead_path.exists(), "dead report socket must be swept");
+        assert!(live_path.exists(), "live report socket must remain");
+        assert!(regular_path.exists(), "regular file must remain");
+        assert!(
+            fs::symlink_metadata(&symlink_path).is_ok(),
+            "symlink must remain"
+        );
+        assert!(
+            unrelated_socket_path.exists(),
+            "unrelated socket must remain"
+        );
+        assert!(
+            short_name_socket_path.exists(),
+            "non-uuid report socket must remain"
+        );
+        assert!(
+            woken.recv_timeout(Duration::from_millis(100)).is_err(),
+            "probing a live report socket must not wake Reports"
+        );
+        assert!(!reports.pending());
+
+        drop(reports);
+        drop(live_endpoint);
+    }
+
+    #[test]
+    fn sweep_handles_report_socket_paths_longer_than_sun_path() {
+        let temp = tempfile::tempdir().unwrap();
+        crate::secure_file::prepare_private_directory(temp.path()).unwrap();
+        let mut deep = temp.path().to_path_buf();
+        for segment in 0..4 {
+            deep.push(format!("long-directory-segment-{segment:02}-padding"));
+            fs::create_dir(&deep).unwrap();
+            crate::secure_file::prepare_private_directory(&deep).unwrap();
+        }
+        assert!(
+            deep.as_os_str().len() > 110,
+            "directory path should exceed sun_path limit"
+        );
+        let mut command = CommandBuilder::new("/bin/sh");
+        let mut dead_endpoint = Endpoint::bind_in(&deep, &mut command).unwrap();
+        let dead_path = dead_endpoint.path.clone();
+        dead_endpoint.disarm_retirement();
+        drop(dead_endpoint);
+        assert!(dead_path.exists());
+
+        assert_eq!(sweep_stale_in(&deep).unwrap(), 1);
+        assert!(!dead_path.exists());
     }
 }

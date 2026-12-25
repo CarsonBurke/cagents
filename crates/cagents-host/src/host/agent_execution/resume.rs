@@ -15,6 +15,7 @@ use super::{
     EXECUTION_CLIENT, SharedHost, caller, consoles, directory, mailbox, registry, start_gate,
 };
 use crate::{
+    agent::Provider,
     agent_execution::{
         Accepted, Agent, Authority, Destination, HostedSession, Lineage, Origin, Placement, State,
         Submit,
@@ -29,7 +30,7 @@ use crate::{
 };
 use std::{
     collections::BTreeSet,
-    sync::Mutex,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
@@ -37,8 +38,11 @@ use std::{
 /// answering that it is still starting. A provider that fails to start,
 /// such as one whose sign-in needs attention, usually says so well before.
 /// The request holds the daemon's shared control admission meanwhile, so
-/// this stays short: an update asked for then waits for no more than this.
+/// this stays short: an update asked for then waits for it, and for the
+/// [name](NAMED) of a conversation that owes its agent a first prompt.
 const SETTLE: Duration = Duration::from_secs(5);
+/// How long a conversation that is ready may take to have its name known here.
+const NAMED: Duration = Duration::from_secs(2);
 
 /// Who asks for a conversation to reopen, which decides what proves its
 /// earlier process can no longer write it.
@@ -48,8 +52,9 @@ pub(super) enum Basis<'a> {
     /// Resume does. Starting it in place is the pane's own restore.
     Explicit(&'a Origin),
     /// An agent's next prompt. Without an explicit request it reopens in place
-    /// when this daemon observed its provider exit, an earlier boot ran it, or
-    /// a standalone agent without a pane has an exact recorded stop.
+    /// when this daemon observed its provider exit, an earlier boot ran it, a
+    /// standalone agent without a pane has an exact recorded stop, or the
+    /// provider an earlier daemon ran itself is [gone](earlier_provider_ended).
     Prompt,
     /// The daemon's own resume when this computer starts, which the person
     /// opted into. It reopens only what an earlier boot ran, whose processes
@@ -475,8 +480,9 @@ pub(super) fn successors(
     Ok(latest.into_iter().chain([lineage.0]).collect())
 }
 
-/// Reopens the stopped conversation `handle` names, a session, lineage or
-/// agent ID or a prefix of one, and says what runs it now.
+/// Reopens the stopped conversation `handle` names, an open agent's `--name`
+/// handle or a session, lineage or agent ID (whole or a prefix), and says what
+/// runs it now.
 pub(super) fn resume(
     host: &SharedHost,
     authority: &Authority,
@@ -501,14 +507,26 @@ pub(super) fn resume(
         }
         resumed
     };
-    let agents = registry
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .agents(None)?;
+    let agents = {
+        let store = registry.lock().unwrap_or_else(|p| p.into_inner());
+        let mut agents = store.agents(None)?;
+        let normalized = handle.trim().to_ascii_lowercase();
+        if !normalized.is_empty()
+            && !(normalized.len() == 36 && uuid::Uuid::parse_str(&normalized).is_ok())
+        {
+            for named in store.agents_named(&normalized)? {
+                if !agents.iter().any(|agent| agent.id == named.id) {
+                    agents.push(named);
+                }
+            }
+        }
+        agents
+    };
     let find = |handle: &str| {
         resolve(
             listing.members(),
             &agents,
+            &origin,
             handle,
             |lineage| {
                 registry
@@ -575,7 +593,15 @@ pub(super) fn resume(
         Resolved::Stopped(id, title) => (id, title),
     };
     let (id, title) = named;
-    let agent = open_agent(&agents, id).cloned();
+    // The list leaves out an agent that can't be read, whose conversation must
+    // not reopen as one without an agent.
+    let agent = match open_agent(&agents, id) {
+        Some(agent) => Some(agent.clone()),
+        None => registry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .agent_for_session(id)?,
+    };
     if !may_resume(&origin, agent.as_ref()) {
         return Err(format!(
             "Session {id} is not yours to resume: a session may resume only the agents it started"
@@ -648,9 +674,34 @@ pub(super) fn retry_refused_initial_prompt(
     origin: &Origin,
     chat_id: TerminalId,
 ) -> Result<(), String> {
-    let Some(session) = super::super::chat::reopened_unnamed_login(host, chat_id) else {
-        return Ok(());
+    let waits = || -> Result<bool, String> {
+        let store = registry.lock().unwrap_or_else(|p| p.into_inner());
+        Ok(store
+            .agent_for_session(chat_id)?
+            .filter(|agent| !agent.closed && &agent.origin == origin)
+            .map(|agent| refused_initial_prompt(&store, &agent))
+            .transpose()?
+            .flatten()
+            .is_some())
     };
+    let session = match super::super::chat::reopened_unnamed_login(host, chat_id) {
+        Some(session) => session,
+        None if !waits()? => return Ok(()),
+        None => reopened_once_named(host, chat_id).ok_or(CANT_TAKE_FIRST_PROMPT)?,
+    };
+    send_refused_initial_prompt(host, registry, authority, origin, session)
+}
+
+const CANT_TAKE_FIRST_PROMPT: &str = "The reopened conversation can't take its original prompt";
+
+/// The caller holds the shared control admission.
+fn send_refused_initial_prompt(
+    host: &SharedHost,
+    registry: &super::SharedRegistry,
+    authority: &Authority,
+    origin: &Origin,
+    session: Session,
+) -> Result<(), String> {
     let retry = {
         let store = registry.lock().unwrap_or_else(|p| p.into_inner());
         let Some(agent) = bound_agent(&store, &session, origin)? else {
@@ -682,6 +733,135 @@ pub(super) fn retry_refused_initial_prompt(
         let _ = decision.map_err(|failure| super::unstarted(host, &accepted, failure))?;
     }
     Ok(())
+}
+
+/// A conversation counts as ready a moment before the name its provider gave
+/// it is known here, and only a named one can take its first prompt.
+fn reopened_once_named(host: &SharedHost, chat_id: TerminalId) -> Option<Session> {
+    let until = Instant::now() + NAMED;
+    loop {
+        if let Some(session) = super::super::chat::reopened_unnamed_login(host, chat_id) {
+            return Some(session);
+        }
+        if !super::super::chat::may_be_named(host, chat_id) || Instant::now() >= until {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Whether the person's agent in `session` still waits for its first prompt.
+fn owes_first_prompt(registry: &super::SharedRegistry, session: &Session) -> bool {
+    let store = registry.lock().unwrap_or_else(|p| p.into_inner());
+    bound_agent(&store, session, &Origin::User)
+        .ok()
+        .flatten()
+        .is_some_and(|agent| matches!(refused_initial_prompt(&store, &agent), Ok(Some(_))))
+}
+
+/// Sends the person's first prompt to their agent once `started`, which a
+/// window opened again after the provider refused it for its sign-in, is ready.
+/// The window has its answer by then, and shows itself why one that never gets
+/// ready stopped.
+pub(in crate::host) fn send_refused_prompt_once_signed_in(host: &SharedHost, started: Session) {
+    /// Longer than a provider takes to start on a busy computer.
+    const SIGNED_IN: Duration = Duration::from_secs(120);
+    /// How soon to ask again while an update has the daemon take no work.
+    const HELD: Duration = Duration::from_secs(1);
+    let Ok(registry) = registry(host) else {
+        return;
+    };
+    if !owes_first_prompt(&registry, &started) {
+        return;
+    }
+    let id = started.id;
+    let host = Arc::clone(host);
+    let spawned = std::thread::Builder::new()
+        .name("sign-in-retry".into())
+        .spawn(move || {
+            let until = Instant::now() + SIGNED_IN;
+            loop {
+                match settle(&host, &started) {
+                    Ok(false) => break,
+                    Ok(true) if Instant::now() < until => {}
+                    Ok(true) | Err(_) => return,
+                }
+            }
+            let sent = loop {
+                let Some(session) = reopened_once_named(&host, id) else {
+                    // What the person sent since can have taken its place.
+                    break match owes_first_prompt(&registry, &started) {
+                        true => Err(CANT_TAKE_FIRST_PROMPT.to_owned()),
+                        false => Ok(()),
+                    };
+                };
+                let sent = mailbox::with_control(&host, || {
+                    send_refused_initial_prompt(
+                        &host,
+                        &registry,
+                        &Authority::default(),
+                        &Origin::User,
+                        session,
+                    )
+                });
+                match sent {
+                    Some(sent) => break sent,
+                    None if Instant::now() < until => std::thread::sleep(HELD),
+                    None => break Err("an update held it back".into()),
+                }
+            };
+            if let Err(error) = sent {
+                tracing::warn!(chat = %id, %error, "could not send an agent's first prompt after its sign-in");
+            }
+        });
+    if let Err(error) = spawned {
+        tracing::warn!(chat = %id, %error, "could not wait for an agent's sign-in");
+    }
+}
+
+/// Whether the provider that an earlier daemon ran `source` in itself, without
+/// a helper, has ended. It ends by itself soon after a daemon that was killed,
+/// which held the other end of its pipes. False where nothing tells.
+pub(super) fn earlier_provider_ended(
+    registry: &super::SharedRegistry,
+    source: &Session,
+) -> Result<bool, String> {
+    const ENDS: Duration = Duration::from_secs(2);
+    // A helper keeps what the others run in, and says itself how it ended.
+    if !matches!(
+        source.launch.provider,
+        Provider::Antigravity | Provider::Muse | Provider::Omp
+    ) || super::super::chat::has_native_owner(source).map_err(|error| error.message)?
+    {
+        return Ok(false);
+    }
+    let registry = || registry.lock().unwrap_or_else(|p| p.into_inner());
+    let given = {
+        let registry = registry();
+        if registry.has_provider_ended(source) {
+            return Ok(true);
+        }
+        registry.authority_given_to(source)?
+    };
+    let Some(given) = given.as_ref().and_then(Authority::token) else {
+        return Ok(false);
+    };
+    let until = Instant::now() + ENDS;
+    loop {
+        let runs = crate::daemon::lost_processes::provider_given(source.launch.provider, given);
+        match runs {
+            Ok(false) => {
+                registry().provider_ended(source);
+                return Ok(true);
+            }
+            _ if Instant::now() < until => std::thread::sleep(Duration::from_millis(50)),
+            Ok(true) => return Ok(false),
+            Err(error) => {
+                tracing::warn!(chat = %source.id, %error, "cannot tell whether a provider from before still runs");
+                return Ok(false);
+            }
+        }
+    }
 }
 
 /// The caller holds the registry and checked the stopped actor under the
@@ -772,7 +952,12 @@ fn bound_agent(
     Ok(store.agent_for_session(session.id)?.filter(|agent| {
         !agent.closed
             && &agent.origin == origin
-            && matches!(&agent.session, Some(HostedSession::Chat(bound)) if bound == session)
+            && matches!(&agent.session, Some(HostedSession::Chat(bound))
+                // The name of a conversation in a helper is saved a moment
+                // after the provider gives it.
+                if bound == session
+                    || bound.launch.session_id.is_none()
+                        && crate::agent_execution::same_chat_process(bound, session))
     }))
 }
 
@@ -1182,6 +1367,7 @@ fn reopen_at(
             && !earlier_boot
             && !(stopped_without_pane
                 && !super::super::chat::has_native_owner(source).map_err(|error| error.message)?)
+            && !earlier_provider_ended(&registry, source)?
         {
             return Err(format!(
                 "The daemon restarted since its provider last ran, so it cannot tell whether that process still writes the conversation. Once it has ended, resume it with `cagents resume {}`",
@@ -1642,38 +1828,142 @@ pub(super) enum Resolved<'a> {
     Stopped(TerminalId, Option<String>),
 }
 
+/// The open agent whose exact `--name` handle is `handle`, matching
+/// `cagents send`: a unique open match resolves for any caller, a duplicate
+/// resolves to the caller's own agent when `origin` owns exactly one of them,
+/// and any remaining duplicate fails with an ambiguity error listing every
+/// matching agent ID. Whole UUIDs never match by name.
+pub(super) fn named_agent<'a>(
+    agents: &'a [Agent],
+    origin: Option<&Origin>,
+    handle: &str,
+) -> Result<Option<&'a Agent>, String> {
+    if handle.is_empty() || (handle.len() == 36 && uuid::Uuid::parse_str(handle).is_ok()) {
+        return Ok(None);
+    }
+    let mut matching: Vec<&Agent> = agents
+        .iter()
+        .filter(|agent| !agent.closed && agent.name.as_deref() == Some(handle))
+        .collect();
+    matching.sort_by_key(|agent| agent.id);
+    match matching.as_slice() {
+        [] => Ok(None),
+        [only] => Ok(Some(*only)),
+        many => {
+            let mut owned = origin.into_iter().flat_map(|origin| {
+                many.iter()
+                    .copied()
+                    .filter(move |agent| agent.origin == *origin)
+            });
+            match (owned.next(), owned.next()) {
+                (Some(only), None) => Ok(Some(only)),
+                _ => {
+                    let ids = many
+                        .iter()
+                        .map(|agent| agent.id.to_string())
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    Err(format!(
+                        "Agent name {handle:?} is ambiguous. Use an agent ID from {ids}"
+                    ))
+                }
+            }
+        }
+    }
+}
+
 /// The one conversation `handle` names among the listed provider sessions
-/// and open agents, by session, lineage or agent ID, whole or a prefix, as
-/// `cagents send` names its recipient. A lineage with a running session
-/// resolves to that session; `latest_first` reads a lineage's sessions,
-/// latest first, and `mine` says whether the caller may resume a session.
+/// and open agents, by an open agent's `--name` handle or by session, lineage
+/// or agent ID (whole or a prefix), as `cagents send` names its recipient. A
+/// lineage with a running session resolves to that session; `latest_first`
+/// reads a lineage's sessions, latest first, and `mine` says whether the
+/// caller may resume a session.
 pub(super) fn resolve<'a>(
     members: impl Iterator<Item = &'a Member>,
     agents: &[Agent],
+    origin: &Origin,
     handle: &str,
     latest_first: impl FnOnce(Lineage) -> Result<Vec<TerminalId>, String>,
     mine: impl Fn(TerminalId) -> bool,
 ) -> Result<Resolved<'a>, String> {
     let handle = handle.trim().to_ascii_lowercase();
-    if handle.len() < MIN_ID_PREFIX {
+    let named_agent = named_agent(agents, Some(origin), &handle)?;
+    if named_agent.is_none() && handle.len() < MIN_ID_PREFIX {
         return Err(format!(
             "Name the session by at least {MIN_ID_PREFIX} characters of its ID"
         ));
     }
-    let matches = |id: &dyn std::fmt::Display| id.to_string().starts_with(&handle);
+    let matches = |id: &dyn std::fmt::Display| {
+        handle.len() >= MIN_ID_PREFIX && id.to_string().starts_with(&handle)
+    };
     let members: Vec<&Member> = members
         .filter(|member| member.session.provider.is_some())
         .collect();
     let agent_of = |id: TerminalId| open_agent(agents, id);
-    let named: Vec<&Member> = members
-        .iter()
-        .copied()
-        .filter(|member| {
-            matches(&member.session.id)
-                || matches(&member.session.lineage)
-                || agent_of(member.session.id).is_some_and(|agent| matches(&agent.id))
-        })
-        .collect();
+    let named: Vec<&Member> = if let Some(agent) = named_agent {
+        let own_session = agent.session.as_ref().map(HostedSession::id);
+        let own: Vec<&Member> = members
+            .iter()
+            .copied()
+            .filter(|member| {
+                own_session == Some(member.session.id)
+                    || agent_of(member.session.id).is_some_and(|bound| bound.id == agent.id)
+            })
+            .collect();
+        let own_lineages: BTreeSet<Lineage> =
+            own.iter().map(|member| member.session.lineage).collect();
+        if let Some(other) = members.iter().copied().find(|member| {
+            !own_lineages.contains(&member.session.lineage)
+                && own_session != Some(member.session.id)
+                && agent_of(member.session.id).is_none_or(|bound| bound.id != agent.id)
+                && (matches(&member.session.id)
+                    || matches(&member.session.lineage)
+                    || agent_of(member.session.id).is_some_and(|bound| matches(&bound.id)))
+        }) {
+            return Err(format!(
+                "{handle:?} matches agent {} by name and session {} by ID; use a full ID",
+                agent.id, other.session.id
+            ));
+        }
+        if let Some(other) = agents.iter().find(|other| {
+            !other.closed
+                && other.id != agent.id
+                && other.session.as_ref().is_some_and(|session| {
+                    matches!(session, HostedSession::Chat(_))
+                        && (matches(&other.id) || matches(&session.id()))
+                })
+        }) {
+            return Err(format!(
+                "{handle:?} matches agent {} by name and agent {} by ID; use a full ID",
+                agent.id, other.id
+            ));
+        }
+        if own.is_empty() {
+            return match &agent.session {
+                Some(HostedSession::Chat(session)) => {
+                    Ok(Resolved::Stopped(session.id, agent.name.clone()))
+                }
+                Some(HostedSession::Terminal(_)) => Err(format!(
+                    "{handle} names no stopped conversation; a terminal session reopens from its pane in the app"
+                )),
+                None => Err(format!(
+                    "Agent {handle:?} ({}) has no saved conversation to resume",
+                    agent.id
+                )),
+            };
+        }
+        own
+    } else {
+        members
+            .iter()
+            .copied()
+            .filter(|member| {
+                matches(&member.session.id)
+                    || matches(&member.session.lineage)
+                    || agent_of(member.session.id).is_some_and(|agent| matches(&agent.id))
+            })
+            .collect()
+    };
     let lineages: BTreeSet<_> = named.iter().map(|member| member.session.lineage).collect();
     if lineages.len() > 1 {
         return Err(format!(
@@ -1729,33 +2019,46 @@ pub(super) fn resolve<'a>(
         .collect();
     stopped.sort_by_key(|member| rank.get(&member.session.id).copied().unwrap_or(usize::MAX));
     // A session named by its own ID is that one, and an agent named by its
-    // ID is its own session. Otherwise the handle names the lineage, which
-    // reopens the conversation a listing offers for it: the latest one the
-    // caller may resume. The root's session ID is the lineage's ID, so the
+    // name or ID is its own session. Otherwise the handle names the lineage,
+    // which reopens the conversation a listing offers for it: the latest one
+    // the caller may resume. The root's session ID is the lineage's ID, so the
     // root named whole or by a prefix is the lineage too: reopening the root
     // past a later conversation would continue a stale one.
     let only = |chosen: Vec<&'a Member>| match chosen.as_slice() {
         [one] => Some(*one),
         _ => None,
     };
-    let chosen = only(
-        stopped
-            .iter()
-            .copied()
-            .filter(|member| member.session.id != lineage_id.0 && matches(&member.session.id))
-            .collect(),
-    )
-    .or_else(|| {
+    let chosen = if let Some(agent) = named_agent {
         only(
             stopped
                 .iter()
                 .copied()
                 .filter(|member| {
-                    agent_of(member.session.id).is_some_and(|agent| matches(&agent.id))
+                    agent.session.as_ref().map(HostedSession::id) == Some(member.session.id)
+                        || agent_of(member.session.id).is_some_and(|bound| bound.id == agent.id)
                 })
                 .collect(),
         )
-    })
+    } else {
+        only(
+            stopped
+                .iter()
+                .copied()
+                .filter(|member| member.session.id != lineage_id.0 && matches(&member.session.id))
+                .collect(),
+        )
+        .or_else(|| {
+            only(
+                stopped
+                    .iter()
+                    .copied()
+                    .filter(|member| {
+                        agent_of(member.session.id).is_some_and(|agent| matches(&agent.id))
+                    })
+                    .collect(),
+            )
+        })
+    }
     .or_else(|| {
         stopped
             .iter()
@@ -2871,5 +3174,306 @@ mod tests {
         let mut other = successor;
         other.launch.session_id = Some("another conversation".into());
         assert!(start_prepared(&asked, other).is_err());
+    }
+
+    #[test]
+    fn resolve_accepts_unique_agent_name_handles_and_reports_ambiguity() {
+        use crate::{
+            agent::{ActivityState, Provider},
+            agent_execution::{
+                Spec, Target,
+                directory::{Delegation, Entry, Owner, Relation},
+            },
+        };
+
+        let make_member = |id: TerminalId,
+                           lineage: Lineage,
+                           title: Option<&str>,
+                           agent: Option<AgentId>,
+                           exited: bool| Member {
+            session: Entry {
+                id,
+                surface: Surface::Chat,
+                provider: Some(Provider::Claude),
+                title: title.map(str::to_owned),
+                channel: None,
+                view_scope: None,
+                channel_repository: None,
+                lineage_channel: None,
+                state: ActivityState::Idle,
+                directory: None,
+                worktree: None,
+                project: None,
+                project_name: None,
+                delegation: agent.map(|agent| Delegation {
+                    agent,
+                    owner: Owner::User,
+                    run: None,
+                    run_state: None,
+                }),
+                relation: Relation::Peer,
+                lineage,
+            },
+            exited,
+            failure: None,
+            active_at: None,
+            limit: None,
+            account: None,
+            cache: None,
+            context: None,
+            request: None,
+            background: None,
+            standing: None,
+        };
+        let make_agent =
+            |id: AgentId, name: Option<&str>, origin: Origin, session_id: TerminalId| {
+                let placement = Placement::Channel(ChannelId::new());
+                let mut chat = conversation(Some("conv"));
+                chat.id = session_id;
+                chat.launch.provider = Provider::Claude;
+                Agent {
+                    name: name.map(str::to_owned),
+                    id,
+                    origin,
+                    spec: Spec {
+                        provider: Provider::Claude,
+                        account: None,
+                        target: Target {
+                            repository: "/repo".into(),
+                            directory: "/repo".into(),
+                            placement: Some(placement.clone()),
+                        },
+                        surface: crate::agent_execution::Surface::Chat,
+                        model: None,
+                        permission_mode: None,
+                        reasoning_effort: None,
+                    },
+                    placement,
+                    session: Some(HostedSession::Chat(chat)),
+                    console: None,
+                    created_ms: 0,
+                    closed: false,
+                }
+            };
+
+        let first_session: TerminalId = "11111111-0000-4000-8000-000000000001".parse().unwrap();
+        let second_session: TerminalId = "22222222-0000-4000-8000-000000000002".parse().unwrap();
+        let third_session: TerminalId = "33333333-0000-4000-8000-000000000003".parse().unwrap();
+        let first_agent: AgentId = "aaaa1111-0000-4000-8000-000000000001".parse().unwrap();
+        let second_agent: AgentId = "bbbb2222-0000-4000-8000-000000000002".parse().unwrap();
+
+        let members = [
+            make_member(
+                first_session,
+                Lineage(first_session),
+                Some("reviewer2"),
+                Some(first_agent),
+                true,
+            ),
+            make_member(
+                third_session,
+                Lineage(third_session),
+                Some("just-a-title"),
+                None,
+                true,
+            ),
+        ];
+
+        // Listed stopped chat resolves by its agent's `--name` handle
+        // (case-insensitive and trimmed), while a pane title alone does not.
+        let reviewer = make_agent(first_agent, Some("reviewer2"), Origin::User, first_session);
+        let unshown = make_agent(second_agent, Some("qa"), Origin::User, second_session);
+        let agents = [reviewer.clone(), unshown];
+        let resolved = resolve(
+            members.iter(),
+            &agents,
+            &Origin::User,
+            " Reviewer2 ",
+            |lineage| Ok(vec![lineage.0]),
+            |_| true,
+        )
+        .unwrap();
+        assert!(
+            matches!(resolved, Resolved::Stopped(id, Some(title)) if id == first_session && title == "reviewer2")
+        );
+
+        // Unshown stopped chat resolves by a short (< 4 char) agent name too.
+        let resolved_unshown = resolve(
+            members.iter(),
+            &agents,
+            &Origin::User,
+            "qa",
+            |lineage| Ok(vec![lineage.0]),
+            |_| true,
+        )
+        .unwrap();
+        assert!(
+            matches!(resolved_unshown, Resolved::Stopped(id, Some(title)) if id == second_session && title == "qa")
+        );
+
+        // A pane title with no matching agent `--name` is still refused.
+        let refused = resolve(
+            members.iter(),
+            &agents,
+            &Origin::User,
+            "just-a-title",
+            |lineage| Ok(vec![lineage.0]),
+            |_| true,
+        );
+        let Err(refused) = refused else {
+            panic!("pane title alone must not match");
+        };
+        assert!(refused.starts_with(NO_MATCH), "{refused}");
+
+        // Closed agents with the same name are ignored.
+        let mut closed_dup = make_agent(
+            AgentId::new(),
+            Some("reviewer2"),
+            Origin::Child {
+                parent: Lineage(third_session),
+            },
+            TerminalId::new(),
+        );
+        closed_dup.closed = true;
+        let with_closed = [reviewer, closed_dup];
+        assert!(matches!(
+            resolve(
+                members.iter(),
+                &with_closed,
+                &Origin::User,
+                "reviewer2",
+                |lineage| Ok(vec![lineage.0]),
+                |_| true,
+            )
+            .unwrap(),
+            Resolved::Stopped(id, _) if id == first_session
+        ));
+
+        // Two open agents sharing the same name: ambiguous for a caller that
+        // owns neither (listing both agent IDs), disambiguated for an owner.
+        let parent_a = Origin::Child {
+            parent: Lineage(first_session),
+        };
+        let parent_b = Origin::Child {
+            parent: Lineage(second_session),
+        };
+        let dup_agents = [
+            make_agent(
+                first_agent,
+                Some("reviewer2"),
+                parent_a.clone(),
+                first_session,
+            ),
+            make_agent(second_agent, Some("reviewer2"), parent_b, second_session),
+        ];
+        let Err(ambiguous) = resolve(
+            members.iter(),
+            &dup_agents,
+            &Origin::User,
+            "reviewer2",
+            |lineage| Ok(vec![lineage.0]),
+            |_| true,
+        ) else {
+            panic!("duplicate agent name must be ambiguous");
+        };
+        assert!(ambiguous.contains("ambiguous"), "{ambiguous}");
+        assert!(ambiguous.contains(&first_agent.to_string()), "{ambiguous}");
+        assert!(ambiguous.contains(&second_agent.to_string()), "{ambiguous}");
+        assert!(matches!(
+            resolve(
+                members.iter(),
+                &dup_agents,
+                &parent_a,
+                "reviewer2",
+                |lineage| Ok(vec![lineage.0]),
+                |id| id == first_session,
+            )
+            .unwrap(),
+            Resolved::Stopped(id, _) if id == first_session
+        ));
+
+        // A running agent resolved by `--name` returns `Resolved::Running`.
+        let running_members = [make_member(
+            first_session,
+            Lineage(first_session),
+            Some("reviewer2"),
+            Some(first_agent),
+            false,
+        )];
+        assert!(matches!(
+            resolve(
+                running_members.iter(),
+                &agents,
+                &Origin::User,
+                "reviewer2",
+                |lineage| Ok(vec![lineage.0]),
+                |_| true,
+            )
+            .unwrap(),
+            Resolved::Running(member) if member.session.id == first_session
+        ));
+
+        // An agent name matching another session's ID prefix is refused.
+        let colliding = [make_agent(
+            first_agent,
+            Some("33333333"),
+            Origin::User,
+            first_session,
+        )];
+        let Err(conflict) = resolve(
+            members.iter(),
+            &colliding,
+            &Origin::User,
+            "33333333",
+            |lineage| Ok(vec![lineage.0]),
+            |_| true,
+        ) else {
+            panic!("name colliding with another session's ID prefix must fail");
+        };
+        assert!(
+            conflict.contains("by name") && conflict.contains("by ID"),
+            "{conflict}"
+        );
+        assert!(conflict.contains(&first_agent.to_string()), "{conflict}");
+        assert!(conflict.contains(&third_session.to_string()), "{conflict}");
+
+        // Within the same lineage, a stopped sibling session whose ID starts
+        // with the agent's hex-looking `--name` must not override the agent's
+        // own session.
+        let sibling_session: TerminalId = "cafe0000-0000-4000-8000-000000000004".parse().unwrap();
+        let same_lineage_members = [
+            make_member(
+                first_session,
+                Lineage(first_session),
+                Some("cafe"),
+                Some(first_agent),
+                true,
+            ),
+            make_member(
+                sibling_session,
+                Lineage(first_session),
+                Some("older-sibling"),
+                None,
+                true,
+            ),
+        ];
+        let cafe_agents = [make_agent(
+            first_agent,
+            Some("cafe"),
+            Origin::User,
+            first_session,
+        )];
+        assert!(matches!(
+            resolve(
+                same_lineage_members.iter(),
+                &cafe_agents,
+                &Origin::User,
+                "cafe",
+                |_| Ok(vec![sibling_session, first_session]),
+                |_| true,
+            )
+            .unwrap(),
+            Resolved::Stopped(id, _) if id == first_session
+        ));
     }
 }

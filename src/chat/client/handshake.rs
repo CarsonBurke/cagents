@@ -92,7 +92,7 @@ pub(super) fn send_upgrade_chat(
             ));
         }
         let request = NamedEnvelope::new(
-            PROTOCOL_VERSION,
+            codec.protocol(),
             request_id,
             proof.clone(),
             ResolveExistingChat::CAPABILITY,
@@ -104,7 +104,7 @@ pub(super) fn send_upgrade_chat(
         codec.write(
             stream,
             &ClientEnvelope {
-                version: PROTOCOL_VERSION,
+                version: codec.protocol(),
                 request_id,
                 proof: Some(proof.clone()),
                 request: ClientRequest::ResolveUpgradeChat { source },
@@ -351,13 +351,14 @@ pub(super) fn switch_withdrawn() -> StartFailure {
 }
 
 /// Opens a native chat connection with its `Connect` handshake, and returns
-/// the daemon's proof and what it answered it understands. No request has been written yet when this fails.
+/// which daemon answered and what it understands. No request has been written
+/// yet when this fails.
 pub(super) fn connect_handshake(
     stream: &mut UnixStream,
     codec: &mut FrameCodec,
     expected: Option<&HostSessionProof>,
     timeout: Duration,
-) -> Result<(HostSessionProof, Capabilities), HandshakeError> {
+) -> Result<(DaemonRun, Capabilities), HandshakeError> {
     use ipc::capabilities::{Capability, Hello};
     use ipc::named::{ChatFind, ChatStop, ResolveExistingChat};
 
@@ -382,37 +383,58 @@ pub(super) fn connect_handshake(
     if remote.is_some() || local.is_some() {
         capabilities = capabilities.with(Capability::DeviceIdentity);
     }
-    let connect = ClientEnvelope {
-        version: PROTOCOL_VERSION,
-        request_id: 1,
-        proof: None,
-        request: ClientRequest::Connect {
-            expected_host: expected.cloned(),
-            resume: Vec::new(),
-        },
-    };
     let expected_id = remote.as_ref().and_then(|remote| remote.expected_id());
-    codec
-        .write(
-            &mut DeadlineWriter::new(stream, Instant::now() + CHAT_IO_TIMEOUT),
-            &capabilities.with_device_id(connect, expected_id),
-        )
-        .map_err(|e| e.to_string())?;
     let mut answered = Capabilities::default();
-    let mut device_id = None;
-    let response = receive_handshake_decoding(stream, codec, 1, expected, timeout, |bytes| {
-        let hello = Hello::<ServerEnvelope>::decode(bytes)?;
-        if remote.is_some()
-            && let Err(error) = hello.capabilities
-        {
-            return Err(error.into());
+    let (mut device_id, mut turn) = (None, None);
+    let response = loop {
+        let connect = ClientEnvelope {
+            version: codec.protocol(),
+            request_id: 1,
+            proof: None,
+            request: ClientRequest::Connect {
+                expected_host: expected.cloned(),
+                resume: Vec::new(),
+            },
+        };
+        codec
+            .write(
+                &mut DeadlineWriter::new(stream, Instant::now() + CHAT_IO_TIMEOUT),
+                &capabilities.with_device_id(connect, expected_id),
+            )
+            .map_err(|e| e.to_string())?;
+        #[cfg(feature = "ui")]
+        let health_request = crate::daemon_health::begin();
+        let answer = read_answer(stream, codec, timeout, |bytes| {
+            let hello = Hello::decode_answer(bytes)?;
+            if remote.is_some()
+                && let Err(error) = hello.capabilities
+            {
+                return Err(error.into());
+            }
+            answered = hello.capabilities.ok().flatten().unwrap_or_default();
+            turn = hello.turn;
+            device_id = hello
+                .device_id
+                .filter(|_| answered.contains(Capability::DeviceIdentity));
+            Ok(hello.envelope)
+        })?;
+        match Greeting::of(&answer, codec.protocol(), 1) {
+            Greeting::Answered(protocol) => codec.speak(protocol),
+            Greeting::Again(protocol) => {
+                codec.speak(protocol);
+                continue;
+            }
         }
-        answered = hello.capabilities.ok().flatten().unwrap_or_default();
-        device_id = hello
-            .device_id
-            .filter(|_| answered.contains(Capability::DeviceIdentity));
-        Ok(hello.envelope)
-    })?;
+        break accept_answer(
+            stream,
+            answer,
+            codec.protocol(),
+            1,
+            expected,
+            #[cfg(feature = "ui")]
+            health_request,
+        )?;
+    };
     match response {
         ServerResponse::Connected { proof, .. } => {
             if let Some(remote) = remote {
@@ -426,20 +448,20 @@ pub(super) fn connect_handshake(
             } else if let Some(local) = local {
                 local.record(device_id);
             }
-            Ok((proof, answered))
+            Ok((DaemonRun { proof, turn }, answered))
         }
         _ => Err("Daemon did not complete native chat handshake".into()),
     }
 }
 /// Opens a native chat on `stream`, handshaking only a bare connection, and
-/// returns the stream with the daemon's proof and what both understand. A proven connection meets
-/// `expected` as the daemon would have answered its `Connect`.
+/// returns the stream with its daemon and what both understand. A proven
+/// connection meets `expected` as the daemon would have answered its `Connect`.
 pub(super) fn chat_handshake(
     stream: ChatStream,
     codec: &mut FrameCodec,
     expected: Option<&HostSessionProof>,
     intent: Intent,
-) -> Result<(UnixStream, HostSessionProof, Capabilities), HandshakeError> {
+) -> Result<(UnixStream, DaemonRun, Capabilities), HandshakeError> {
     let stream = match stream {
         ChatStream::Bare(stream) if intent == Intent::OpenHistory => {
             crate::control::ControlClient::from_stream_with_deadline(
@@ -451,17 +473,19 @@ pub(super) fn chat_handshake(
         }
         stream => stream,
     };
-    let (stream, proof, capabilities) = match stream {
+    let (stream, run, capabilities) = match stream {
         ChatStream::Bare(mut stream) => {
-            let (proof, capabilities) =
+            let (run, capabilities) =
                 connect_handshake(&mut stream, codec, expected, CHAT_ATTACH_TIMEOUT)?;
-            (stream, proof, capabilities)
+            (stream, run, capabilities)
         }
         ChatStream::Proven {
             stream,
-            proof,
+            protocol,
+            run,
             capabilities,
         } => {
+            codec.speak(protocol);
             if intent == Intent::OpenHistory
                 && !capabilities.contains(ipc::named::ChatOpenHistory::CAPABILITY)
             {
@@ -470,14 +494,14 @@ pub(super) fn chat_handshake(
                 );
             }
             if let Some(expected) = expected {
-                ipc::validate_proof(Some(expected), &proof)
+                ipc::validate_proof(Some(expected), &run.proof)
                     .map_err(|error| HandshakeError::ProofChanged(Some(error)))?;
             }
-            (stream, proof, capabilities)
+            (stream, run, capabilities)
         }
     };
     set_chat_timeouts(&stream)?;
-    Ok((stream, proof, capabilities))
+    Ok((stream, run, capabilities))
 }
 
 pub(super) fn read_history_attachment(
@@ -505,7 +529,9 @@ pub(super) fn read_named_chat_reply<R: ipc::named::Operation>(
         Frame::Named(reply)
             if reply.capability() == Some(R::CAPABILITY) && reply.request_id == request_id =>
         {
-            let response = response(reply.decode_payload()?);
+            // A payload reads the same whatever protocol the connection speaks.
+            let payload = ipc::decoding_from(PROTOCOL_VERSION, || reply.decode_payload())?;
+            let response = response(payload);
             Ok(ServerEnvelope {
                 version: reply.version,
                 request_id: Some(reply.request_id),
@@ -553,6 +579,26 @@ pub(super) fn receive_handshake_decoding(
 ) -> Result<ServerResponse, HandshakeError> {
     #[cfg(feature = "ui")]
     let health_request = crate::daemon_health::begin();
+    let answer = read_answer(stream, codec, timeout, decode)?;
+    accept_answer(
+        stream,
+        answer,
+        codec.protocol(),
+        request_id,
+        proof,
+        #[cfg(feature = "ui")]
+        health_request,
+    )
+}
+
+fn read_answer(
+    stream: &mut UnixStream,
+    codec: &mut FrameCodec,
+    timeout: Duration,
+    decode: impl FnOnce(&[u8]) -> Result<ServerEnvelope, ipc::FrameError>,
+) -> Result<ServerEnvelope, HandshakeError> {
+    #[cfg(feature = "ui")]
+    let health_request = crate::daemon_health::begin();
     let frame = codec.read_decoding(
         &mut DeadlineReader::new(stream, Instant::now() + timeout),
         decode,
@@ -568,7 +614,7 @@ pub(super) fn receive_handshake_decoding(
         Ok(None) => crate::daemon_health::disconnected(stream, health_request),
         _ => {}
     }
-    let envelope: ServerEnvelope = frame
+    frame
         .map_err(|error| {
             let unanswered = frame_timed_out(&error);
             let message = frame_read_error(error, timeout);
@@ -578,14 +624,24 @@ pub(super) fn receive_handshake_decoding(
                 HandshakeError::Transport(message)
             }
         })?
-        .ok_or("Daemon disconnected")?;
-    match validate_reply(&envelope, PROTOCOL_VERSION, request_id) {
+        .ok_or_else(|| "Daemon disconnected".into())
+}
+
+fn accept_answer(
+    stream: &UnixStream,
+    envelope: ServerEnvelope,
+    protocol: u16,
+    request_id: u64,
+    proof: Option<&HostSessionProof>,
+    #[cfg(feature = "ui")] health_request: crate::daemon_health::Request,
+) -> Result<ServerResponse, HandshakeError> {
+    match validate_reply(&envelope, protocol, request_id) {
         Ok(()) => {}
         Err(ReplyError::UnsupportedVersion { actual }) => {
             #[cfg(feature = "ui")]
             crate::daemon_health::incompatible_stream(stream, actual, health_request);
             #[cfg(not(feature = "ui"))]
-            let _ = actual;
+            let _ = (stream, actual);
             return Err("Daemon version mismatch; use matched cagents executables".into());
         }
         Err(ReplyError::RequestIdMismatch { .. }) => {
@@ -767,7 +823,7 @@ pub(super) fn restore(
                             inventory_deadline.min(Instant::now() + CHAT_IO_TIMEOUT),
                         ),
                         &ClientEnvelope {
-                            version: PROTOCOL_VERSION,
+                            version: codec.protocol(),
                             request_id,
                             proof: Some(proof.clone()),
                             request,
@@ -803,7 +859,9 @@ pub(super) fn restore(
                 *upgrade_recovery = Some((session, hosted.clone()));
                 return Ok(ClientRequest::ChatAttach { session: hosted });
             }
-            if retry_explicit_start && session.launch.provider == crate::agent::Provider::Claude {
+            if retry_explicit_start
+                && crate::chat::supports_retained_json_lines(session.launch.provider)
+            {
                 // A lost successful reply attaches the existing owner. A
                 // genuinely failed named initialization may instead retain an
                 // exact unfinished Close; only normal authenticated resume
@@ -814,7 +872,7 @@ pub(super) fn restore(
                     .write(
                         stream,
                         &ClientEnvelope {
-                            version: PROTOCOL_VERSION,
+                            version: codec.protocol(),
                             request_id,
                             proof: Some(proof.clone()),
                             request: prepare_resume_request(hosted.clone(), resume_origin, false),
@@ -940,10 +998,8 @@ pub(super) fn restore(
             "The daemon isn't running this conversation any more, so there was nothing to rejoin, and nothing was started. Its saved conversation is kept; Reconnect continues it.",
         )));
     }
-    if session.native_continuity.is_retained_actor()
-        && session.launch.provider == crate::agent::Provider::Claude
-    {
-        return resume_retained_claude(
+    if session.native_continuity.is_retained_actor() {
+        return resume_retained(
             stream,
             codec,
             attach_request,
@@ -1010,7 +1066,7 @@ pub(super) fn startup_request(
         .write(
             stream,
             &ClientEnvelope {
-                version: PROTOCOL_VERSION,
+                version: codec.protocol(),
                 request_id,
                 proof: Some(proof.clone()),
                 request,
@@ -1167,7 +1223,7 @@ pub(super) fn prepare_resume_request(
 /// never reuses the predecessor's census or resubmits its work. When the card
 /// never learned its conversation ID, the daemon uses the confirmed history
 /// or starts a conversation in place if the actor confirmed none.
-pub(super) fn resume_retained_claude(
+pub(super) fn resume_retained(
     stream: &mut UnixStream,
     codec: &mut FrameCodec,
     attach_request: &mut u64,
@@ -1180,8 +1236,8 @@ pub(super) fn resume_retained_claude(
     capabilities: Capabilities,
 ) -> Result<ClientRequest, StartFailure> {
     // An unnamed card also goes to the daemon: only its retirement evidence
-    // proves which conversation, if any, the ended actor confirmed. Claude can
-    // write a transcript before it reports the conversation ID, so the card
+    // proves which conversation, if any, the ended actor confirmed. A provider
+    // can write a transcript before it reports the conversation ID, so the card
     // never infers a draft from the missing ID itself.
     let mut request = |request| startup_request(stream, codec, attach_request, proof, request);
     let prepared = match request(prepare_resume_request(session.clone(), origin, true)) {

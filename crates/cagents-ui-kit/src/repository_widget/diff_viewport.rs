@@ -505,6 +505,7 @@ impl RepositoryRuntime {
         self.preview_scroll_seen.set(None);
         self.preview_user_scrolled.set(false);
         self.pending_preview_scroll = None;
+        self.pending_conflict_open = None;
         self.selected = Some(RepositoryFile {
             path: path.clone(),
             ..RepositoryFile::default()
@@ -698,6 +699,7 @@ impl RepositoryRuntime {
         self.trail.opening_preview = None;
         self.pending_editor_navigation = place;
         self.pending_line = None;
+        self.pending_conflict_open = None;
         self.pending_match = None;
         self.pending_editor_focus = None;
         self.pending_start = None;
@@ -848,6 +850,7 @@ impl RepositoryRuntime {
         self.pending_fragment = None;
         self.pending_editor_navigation = None;
         self.pending_line = None;
+        self.pending_conflict_open = None;
         self.pending_match = None;
         self.pending_editor_focus = None;
         self.restored_navigation = None;

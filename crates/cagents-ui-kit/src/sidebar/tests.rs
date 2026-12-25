@@ -8910,6 +8910,36 @@ fn a_message_read_to_amend_never_reaches_another_commit() {
 }
 
 #[test]
+fn parked_amend_draft_receives_read_when_no_worktree_is_active() {
+    let key = main_key();
+    let model = panel_model();
+    let mut source = SourceControlModel::ready(key.clone(), &snapshot());
+    let head = "1111111111111111111111111111111111111111";
+    source.head_oid = Some(head.into());
+
+    let mut state = panel_state(&model);
+    state.apply(&SidebarAction::AmendChanged {
+        key: key.clone(),
+        amend: true,
+    });
+    assert_eq!(state.wants_amended_message(&source).as_deref(), Some(head));
+
+    // Unbind the active worktree (parking main's amend draft) before the
+    // commit message read completes.
+    assert!(state.sync_active_worktree(&model, &SidebarFocus::Removed));
+    assert_eq!(state.active_worktree(), None);
+
+    state.apply(&SidebarAction::AmendedMessageRead {
+        key: key.clone(),
+        head: head.into(),
+        message: Some("Parked amend message".into()),
+    });
+
+    assert!(state.sync_active_worktree(&model, &focus_on(&key)));
+    assert_eq!(state.commit_message(), "Parked amend message");
+}
+
+#[test]
 fn a_group_command_leaves_out_the_rows_already_clicked() {
     let mut snapshot = snapshot();
     snapshot.status.entries = ["a.rs", "b.rs"]
@@ -9453,6 +9483,7 @@ fn device_window_menus_offer_github_actions_when_the_device_is_ready() {
                 primary: false,
                 known_pull_request: false,
                 unborn: false,
+                default_remote: None,
                 steward: false,
             },
             Some(1),
@@ -9656,12 +9687,16 @@ fn a_refused_pull_request_entry_says_why_and_sends_nothing() {
 }
 
 /// An unborn branch has no commits to start a worktree from, so that entry is
-/// greyed with what makes it usable while Copy branch stays enabled. A normal
-/// branch whose status has not arrived yet is never treated as unborn.
+/// greyed with what makes it usable while Copy branch stays enabled. When a
+/// remote is configured the reason also suggests fetching from it, matching the
+/// repository service's error. A normal branch whose status has not arrived yet
+/// is never treated as unborn.
 #[test]
 fn an_unborn_branch_disables_new_worktree_from_this_branch_with_a_reason() {
     const NEW_WORKTREE: &str = "New worktree from this branch…";
-    const REASON: &str = "Commit something first";
+    const NO_REMOTE_REASON: &str = "Commit something first";
+    const ORIGIN_REASON: &str = "Fetch from origin or commit something first";
+    const UPSTREAM_REASON: &str = "Fetch from upstream or commit something first";
     let record = WorktreeRecord {
         id: WorktreeId::from_uuid(Uuid::from_u128(19)),
         path: PathBuf::from("/repo"),
@@ -9703,8 +9738,18 @@ fn an_unborn_branch_disables_new_worktree_from_this_branch_with_a_reason() {
     row.apply_status(&committed_status);
     assert!(!row.unborn);
 
+    let mut without_remote = project();
+    let mut with_remote = without_remote.clone();
+    with_remote.default_remote = Some("origin".into());
+    assert!(
+        !without_remote.draws_as(&with_remote, true),
+        "changing configured remotes must invalidate cached sidebar menus"
+    );
+    without_remote.default_remote = Some("origin".into());
+    assert!(without_remote.draws_as(&with_remote, true));
+
     let project = project_id(17);
-    let checkout = |has_branch, unborn| {
+    let checkout = |has_branch, unborn, default_remote| {
         context_controls(
             widget::Space::new().width(900).height(900),
             project,
@@ -9715,37 +9760,70 @@ fn an_unborn_branch_disables_new_worktree_from_this_branch_with_a_reason() {
             GitHubOffer::Absent,
             ProjectMenus {
                 unborn,
+                default_remote,
                 ..ProjectMenus::default()
             },
             Some(1),
             RowOffers::default(),
         )
     };
-    for text in [NEW_WORKTREE, REASON] {
+    for text in [NEW_WORKTREE, NO_REMOTE_REASON] {
         assert_eq!(
-            chosen_in_menu(checkout(true, true), text),
+            chosen_in_menu(checkout(true, true, None), text),
             Some(Vec::new()),
             "{text}"
         );
     }
     assert_eq!(
-        chosen_in_menu(checkout(true, true), "Copy branch"),
+        chosen_in_menu(checkout(true, true, None), ORIGIN_REASON),
+        None
+    );
+    for (remote, reason) in [("origin", ORIGIN_REASON), ("upstream", UPSTREAM_REASON)] {
+        for text in [NEW_WORKTREE, reason] {
+            assert_eq!(
+                chosen_in_menu(checkout(true, true, Some(remote)), text),
+                Some(Vec::new()),
+                "{remote}: {text}"
+            );
+        }
+        assert_eq!(
+            chosen_in_menu(checkout(true, true, Some(remote)), NO_REMOTE_REASON),
+            None,
+            "{remote}: must not show the no-remote reason"
+        );
+    }
+    assert_eq!(
+        chosen_in_menu(checkout(true, true, Some("origin")), "Copy branch"),
         Some(vec![SidebarAction::ProjectCommand {
             project_id: project,
             worktree_id: Some(record.id),
             command: ProjectCommand::CopyBranch,
         }])
     );
-    assert_eq!(chosen_in_menu(checkout(true, false), REASON), None);
     assert_eq!(
-        chosen_in_menu(checkout(true, false), NEW_WORKTREE),
+        chosen_in_menu(checkout(true, false, None), NO_REMOTE_REASON),
+        None
+    );
+    assert_eq!(
+        chosen_in_menu(checkout(true, false, Some("origin")), ORIGIN_REASON),
+        None
+    );
+    assert_eq!(
+        chosen_in_menu(checkout(true, false, Some("origin")), NEW_WORKTREE),
         Some(vec![SidebarAction::ProjectCommand {
             project_id: project,
             worktree_id: Some(record.id),
             command: ProjectCommand::NewWorktreeFromBranch,
         }])
     );
-    assert_eq!(chosen_in_menu(checkout(false, true), REASON), None);
+    assert_eq!(
+        chosen_in_menu(checkout(false, true, None), NO_REMOTE_REASON),
+        None
+    );
+    assert_eq!(
+        chosen_in_menu(checkout(false, true, Some("origin")), ORIGIN_REASON),
+        None
+    );
 }
 
 #[test]
@@ -22363,11 +22441,8 @@ fn files_filter_toggle_uses_filter_icon_and_keeps_labels() {
     let renderer = headless_renderer();
     let model = panel_model();
     let mut state = panel_state(&model);
-    let closed = files_inspector_panel(&model, &state, false);
-    let closed_names = accessible_names(
-        &renderer,
-        widget::row::with_children(closed.controls).into(),
-    );
+    let closed = files_inspector_panel(&model, &state, false).controls;
+    let closed_names = accessible_names(&renderer, widget::row::with_children(closed).into());
     assert!(
         closed_names.iter().any(|name| name == "Filter files"),
         "{closed_names:?}"
@@ -23702,6 +23777,8 @@ fn change_branch_and_commit_rows_show_full_path_tooltips_without_repeating_descr
     use std::time::{Duration, Instant};
 
     let deep_dir = "some/deeply/nested/dir";
+    // Its row shows only what `some` above it leaves out, and is named in full.
+    let deep_folder = format!("Folder {deep_dir}");
     let deep_file = "some/deeply/nested/dir/very_long_distinguishing_name.rs";
     let sibling_file = "some/sibling.rs";
     let rename_old = "old/deep/before.rs";
@@ -23871,7 +23948,7 @@ fn change_branch_and_commit_rows_show_full_path_tooltips_without_repeating_descr
 
     // Changes tab — tree mode (nested compact folder + all four groups + rename).
     for (button_name, expected) in [
-        ("Folder deeply/nested/dir".to_owned(), deep_dir.to_owned()),
+        (deep_folder.clone(), deep_dir.to_owned()),
         (format!("M {deep_file}"), deep_file.to_owned()),
         (format!("R {rename_label}"), rename_label.clone()),
         (
@@ -23904,7 +23981,7 @@ fn change_branch_and_commit_rows_show_full_path_tooltips_without_repeating_descr
             .map(|(_, description)| description.as_str())
             .unwrap_or_else(|| panic!("missing a11y node {name:?}"))
     };
-    assert_eq!(description_of("Folder deeply/nested/dir"), "");
+    assert_eq!(description_of(&deep_folder), "");
     assert_eq!(
         description_of(&format!("M {deep_file}")),
         "Space stages it, Delete discards its changes"
@@ -23929,7 +24006,7 @@ fn change_branch_and_commit_rows_show_full_path_tooltips_without_repeating_descr
     });
     state.worktree_view.changes_tab = ChangesTab::Branch;
     for (button_name, expected) in [
-        ("Folder deeply/nested/dir".to_owned(), deep_dir.to_owned()),
+        (deep_folder.clone(), deep_dir.to_owned()),
         (deep_file.to_owned(), deep_file.to_owned()),
         (rename_label.clone(), rename_label.clone()),
     ] {
@@ -23939,7 +24016,7 @@ fn change_branch_and_commit_rows_show_full_path_tooltips_without_repeating_descr
     }
     let branch_descriptions =
         accessible_descriptions(&renderer, git_panel(&model, &state, 380.0, false));
-    for name in ["Folder deeply/nested/dir".to_owned(), deep_file.to_owned()] {
+    for name in [deep_folder, deep_file.to_owned()] {
         let (_, desc) = branch_descriptions
             .iter()
             .find(|(label, _)| label == &name)
@@ -24080,4 +24157,147 @@ fn a_change_row_shows_only_one_tooltip_between_its_path_and_hover_actions() {
         "on Discard action"
     );
     assert_eq!(rest(on_row), (Some(path.to_owned()), 1), "back on the row");
+}
+
+#[test]
+fn escape_clears_files_filter_when_non_empty_and_propagates_when_empty() {
+    use cosmic::iced::advanced::{
+        clipboard,
+        widget::{Operation, operation},
+    };
+    use cosmic::iced::runtime::{UserInterface, user_interface::Cache};
+    use cosmic::iced::{Event, Rectangle, Size, keyboard, mouse};
+
+    #[derive(Debug, Clone)]
+    enum Out {
+        Sidebar(SidebarAction),
+        Outer,
+    }
+
+    #[derive(Default)]
+    struct Focused(Option<widget::Id>);
+    impl Operation for Focused {
+        fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
+            visit(self);
+        }
+        fn focusable(
+            &mut self,
+            id: Option<&widget::Id>,
+            _: Rectangle,
+            state: &mut dyn operation::Focusable,
+        ) {
+            if state.is_focused() {
+                self.0 = id.cloned();
+            }
+        }
+    }
+
+    let escape = Event::Keyboard(keyboard::Event::KeyPressed {
+        key: keyboard::Key::Named(keyboard::key::Named::Escape),
+        modified_key: keyboard::Key::Named(keyboard::key::Named::Escape),
+        physical_key: keyboard::key::Physical::Unidentified(
+            keyboard::key::NativeCode::Unidentified,
+        ),
+        location: keyboard::Location::Standard,
+        modifiers: keyboard::Modifiers::empty(),
+        text: None,
+        repeat: false,
+    });
+    let previous = RepoPath::parse(Path::new("other.txt")).unwrap();
+    let source = SourceControlModel::directory(main_key(), &[previous]);
+    let model = panel_model().with_source_control(Some(source));
+    let mut state = panel_state(&model);
+    state.files_filter_open = true;
+    state.files_query = "note".into();
+    let id = files_filter_focus_id(&main_key());
+    fn wrap<'a>(
+        model: &'a SidebarModel,
+        state: &'a SidebarState,
+        modal_open: bool,
+    ) -> Element<'a, Out> {
+        crate::interaction::focused_unclaimed_key(
+            worktree_sidebar(model, state, 380.0, modal_open, WorktreePanel::Files, false)
+                .map(Out::Sidebar),
+            |event| crate::ui_controls::is_escape(event).then_some(Out::Outer),
+        )
+    }
+    let size = Size::new(380.0, 600.0);
+    let mut renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+
+    let cache = {
+        let mut ui = UserInterface::build(
+            wrap(&model, &state, false),
+            size,
+            Cache::new(),
+            &mut renderer,
+        );
+        ui.operate(
+            &renderer,
+            &mut operation::focusable::focus::<()>(id.clone()),
+        );
+        let mut messages = Vec::new();
+        let _ = ui.update(
+            std::slice::from_ref(&escape),
+            mouse::Cursor::Unavailable,
+            &mut renderer,
+            &mut clipboard::Null,
+            &mut messages,
+        );
+        assert!(
+            matches!(
+                messages.as_slice(),
+                [Out::Sidebar(SidebarAction::FilesQueryChanged { key, query })]
+                    if *key == main_key() && query.is_empty()
+            ),
+            "{messages:?}"
+        );
+        let mut focused = Focused::default();
+        ui.operate(&renderer, &mut focused);
+        assert_eq!(focused.0, Some(id.clone()));
+        ui.into_cache()
+    };
+
+    state.apply(&SidebarAction::FilesQueryChanged {
+        key: main_key(),
+        query: String::new(),
+    });
+    {
+        let mut ui = UserInterface::build(wrap(&model, &state, false), size, cache, &mut renderer);
+        let mut messages = Vec::new();
+        let _ = ui.update(
+            std::slice::from_ref(&escape),
+            mouse::Cursor::Unavailable,
+            &mut renderer,
+            &mut clipboard::Null,
+            &mut messages,
+        );
+        assert!(
+            matches!(messages.as_slice(), [Out::Outer]),
+            "empty Escape should propagate: {messages:?}"
+        );
+    }
+
+    // While a modal is open, Escape must not clear the filter beneath it.
+    state.files_query = "note".into();
+    {
+        let mut ui = UserInterface::build(
+            wrap(&model, &state, true),
+            size,
+            Cache::new(),
+            &mut renderer,
+        );
+        ui.operate(&renderer, &mut operation::focusable::focus::<()>(id));
+        let mut messages = Vec::new();
+        let _ = ui.update(
+            std::slice::from_ref(&escape),
+            mouse::Cursor::Unavailable,
+            &mut renderer,
+            &mut clipboard::Null,
+            &mut messages,
+        );
+        assert!(
+            matches!(messages.as_slice(), [Out::Outer]),
+            "modal_open Escape should propagate: {messages:?}"
+        );
+    }
 }

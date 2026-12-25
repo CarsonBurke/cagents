@@ -1,0 +1,44 @@
+{
+  "client": {
+    "Container": "cagents::terminal::ipc::named::CheckoutChannel"
+  },
+  "server": {
+    "Container": "cagents::terminal::ipc::named::CheckoutChannelReply"
+  },
+  "containers": {
+    "cagents::terminal::ipc::named::CheckoutChannel": {
+      "Struct": [
+        [
+          "id",
+          "Bytes"
+        ],
+        [
+          "repository",
+          "Str"
+        ],
+        [
+          "checkout",
+          {
+            "Option": "Str"
+          }
+        ],
+        [
+          "title",
+          "Str"
+        ]
+      ]
+    },
+    "cagents::terminal::ipc::named::CheckoutChannelReply": {
+      "Struct": [
+        [
+          "channel",
+          "Bytes"
+        ],
+        [
+          "created",
+          "Bool"
+        ]
+      ]
+    }
+  }
+}

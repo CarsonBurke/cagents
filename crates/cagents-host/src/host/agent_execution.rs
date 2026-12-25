@@ -11,7 +11,7 @@ use super::{
 use crate::{
     agent_execution::{
         AcceptanceError, Accepted, Agent, Authority, Destination, HostedSession, Interrupted,
-        Lineage, Origin, Run, Spec, Start, State, Submit, Surface, Update,
+        Lineage, Origin, Run, Spec, Start, State, Submit, Surface, Update, WAITS_FOR_NEWER,
     },
     chat::{self, Command, PromptMode, runtime::Rejection},
     model::{AgentId, RunId, TerminalId},
@@ -36,7 +36,12 @@ mod consoles;
 pub(super) mod continuation;
 pub(super) use commands::{command_recipient_mode, submit_command};
 mod directory;
-pub(super) use directory::{Live, live_session, live_sessions, named, standings_of, tally};
+#[cfg(test)]
+pub(super) use directory::fixture_chat;
+pub(super) use directory::{
+    Live, everything_live, live_session, live_sessions, named, standings_of, tally,
+};
+pub(super) mod holds;
 pub(super) mod mailbox;
 pub(super) mod observations;
 pub(super) mod owed_modes;
@@ -49,7 +54,9 @@ pub(super) mod sandbox;
 mod saved_conversation;
 pub(in crate::host) mod settings;
 mod starting;
-pub(super) use resume::{reopen_ended, resume_after_boot, stage_stopped_login_prompt};
+pub(super) use resume::{
+    reopen_ended, resume_after_boot, send_refused_prompt_once_signed_in, stage_stopped_login_prompt,
+};
 pub(super) use starting::Unnamed;
 pub(super) mod terminals;
 mod transcript;
@@ -3212,8 +3219,8 @@ fn framed_or_bare(linked: bool, framed: Option<String>) -> Result<Option<String>
 /// not keep the provider, or an abandoned update, would otherwise leave the
 /// agent and its pane pointing at no conversation. `hosted` is the actor this
 /// daemon is running, so the bound descriptor is authenticated by being the
-/// same process; only the ID and its native continuity change. Retained Claude
-/// helpers save theirs through the outcome broker under their census instead.
+/// same process; only the ID and its native continuity change. Retained helpers
+/// save theirs through the outcome broker under their census instead.
 fn save_confirmed_identity(
     host: &SharedHost,
     registry: &SharedRegistry,
@@ -3256,12 +3263,14 @@ pub(super) fn persist_confirmed_identity(
     let Some(confirmed) = confirmed else {
         return Ok(false);
     };
-    if !matches!(
-        hosted.launch.provider,
-        crate::agent::Provider::Codex
-            | crate::agent::Provider::Antigravity
-            | crate::agent::Provider::Muse
-    ) {
+    if continuity.is_retained_actor()
+        || !matches!(
+            hosted.launch.provider,
+            crate::agent::Provider::Codex
+                | crate::agent::Provider::Antigravity
+                | crate::agent::Provider::Muse
+        )
+    {
         return Ok(false);
     }
     let Some(agent) = store.agent_for_session(hosted.id)? else {
@@ -3541,10 +3550,17 @@ fn note_takeover(registry: &Registry, run: &mut Run) -> Result<(), String> {
 }
 
 /// Tells whoever reads an unfinished `run` that it was cut off and cagents has
-/// it go on by itself. One that ended says so in its result.
+/// it go on by itself, or that it waits for a newer version of cagents. One
+/// that ended says in its result that it was cut off.
 fn note_cut(registry: &Registry, run: &mut Run) -> Result<(), String> {
-    if let Some(cut) = registry.agent_run_cut(run.id)? {
-        let said = cut.said(&crate::moment::Calendar::now());
+    let said = if run.state == State::Accepted && registry.agent_run_waits_for_newer(run.id)? {
+        Some(WAITS_FOR_NEWER.into())
+    } else {
+        registry
+            .agent_run_cut(run.id)?
+            .map(|cut| cut.said(&crate::moment::Calendar::now()))
+    };
+    if let Some(said) = said {
         run.result.diagnostic = Some(match run.result.diagnostic.take() {
             Some(other) => format!("{other}\n{said}"),
             None => said,
@@ -4872,9 +4888,11 @@ pub(super) fn process(
                 registry
                     .agents(Some(&origin))?
                     .into_iter()
-                    .map(|agent| {
-                        let (run, state) = registry.standing_agent_run_state(agent.id)?;
-                        Ok(Summary { agent, run, state })
+                    .filter_map(|agent| {
+                        // One that is over in a state this version has no word
+                        // for is left out, as the reply can't say so.
+                        let standing = registry.standing_agent_run_state(agent.id).transpose()?;
+                        Some(standing.map(|(run, state)| Summary { agent, run, state }))
                     })
                     .collect::<Result<Vec<_>, String>>()?
             };
@@ -5182,7 +5200,7 @@ fn resolve_answer_field<'a>(
 fn ambiguous_field_error(request: &chat::Request, name: &str, matches: &[&chat::Field]) -> String {
     let keys: Vec<String> = matches
         .iter()
-        .map(|field| format!("{:?}", field.id))
+        .map(|field| crate::process::shell_quote(&field.id))
         .collect();
     format!(
         "Request {} has multiple fields labeled {name}; use the full field key: {}",
@@ -5199,10 +5217,8 @@ fn unknown_field_error(request: &chat::Request, name: &str) -> String {
         );
     }
     let accepted: Vec<String> = request
-        .fields
-        .iter()
-        .enumerate()
-        .map(|(index, field)| accepted_field_name(&request.fields, index, field))
+        .displayed_field_keys()
+        .map(|(_, key, _)| crate::process::shell_quote(key))
         .collect();
     let noun = if accepted.len() == 1 {
         "field"
@@ -5214,43 +5230,6 @@ fn unknown_field_error(request: &chat::Request, name: &str) -> String {
         request.id,
         accepted.join(", ")
     )
-}
-
-fn accepted_field_name(fields: &[chat::Field], index: usize, field: &chat::Field) -> String {
-    let is_simple = |text: &str| {
-        !text.is_empty()
-            && text
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || "-_./~:@%+=,".contains(c))
-    };
-    let label = field.label.trim();
-    let prefer_label =
-        field.id.contains('=') || (!is_simple(&field.id) && label.len() < field.id.len());
-    let unique_label =
-        !label.is_empty() && !label.contains('=') && !label.chars().any(char::is_control) && {
-            let mut matches = 0usize;
-            let mut collides = false;
-            for (other_index, other) in fields.iter().enumerate() {
-                if other_index != index && other.id.eq_ignore_ascii_case(label) {
-                    collides = true;
-                    break;
-                }
-                if other.label.trim().eq_ignore_ascii_case(label) {
-                    matches += 1;
-                }
-            }
-            !collides && matches == 1
-        };
-    let chosen = if prefer_label && unique_label {
-        label
-    } else {
-        field.id.as_str()
-    };
-    if is_simple(chosen) {
-        chosen.to_owned()
-    } else {
-        format!("{chosen:?}")
-    }
 }
 
 /// Whether answering `request` with `choice` lasts past that request, which
@@ -5687,9 +5666,9 @@ fn control(
                 .find(|request| request.id == request_id)
                 .ok_or(chat::PROMPT_GONE)?;
             let choice = offered(request, &action)?;
-            let answers = resolve_answer_fields(request, answers)?;
             let provider = target.provider();
             let caller = caller_ceiling(host, authority)?;
+            let answers = resolve_answer_fields(request, answers)?;
             // An agent that runs with nothing asking gives any answer the
             // request offers: it may do what each of them allows by itself.
             // What the child's provider marks for a person, no agent allows.
@@ -5893,11 +5872,11 @@ pub(in crate::host) fn losses(
         let Some(why) = unfinished.lost(session) else {
             continue;
         };
-        let (_, state) = registry
+        let standing = registry
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .standing_agent_run_state(agent.id)?;
-        if state.is_terminal() {
+        if standing.is_some_and(|(_, state)| state.is_terminal()) {
             losses.push(crate::terminal_ipc::named::AgentLost {
                 agent: agent.id,
                 why,
@@ -5909,8 +5888,8 @@ pub(in crate::host) fn losses(
 }
 
 /// Why an agent may only refuse `request` rather than give it `choice`, and
-/// what to do instead: its provider marks it for a person, or the agent is
-/// `limited` to its own mode, in which it is asked itself.
+/// what to do instead: its provider marks it for a person, this version of
+/// cagents can't read all of it, or the agent is `limited` to its own mode, in which it is asked itself.
 fn withheld_from_agent(
     request: &chat::Request,
     choice: &chat::Choice,
@@ -5920,10 +5899,14 @@ fn withheld_from_agent(
 ) -> Option<String> {
     const INSTEAD: &str = "Refuse it, or ask the person to answer it in the child's pane in cagents; the child stays yours.";
     if request.is_marked_for_a_person() {
+        let why = if request.is_unread() {
+            "cagents can't read everything it says".to_owned()
+        } else {
+            format!("{} marks it for a person", provider.label())
+        };
         return Some(format!(
-            "{} other than to refuse it, as {} marks it for a person. {INSTEAD}",
-            chat::PERSON_ONLY,
-            provider.label()
+            "{} other than to refuse it, as {why}. {INSTEAD}",
+            chat::PERSON_ONLY
         ));
     }
     if !limited {
@@ -6001,10 +5984,7 @@ fn create_console(
             .ok_or("The provider changed before opening its console")?;
         record.console_recipe = Some(recipe.clone());
     }
-    let mut retained_before = session.clone();
-    retained_before.launch.session_id = handle.confirmed_session_id();
-    chat::protocol::align_resume_identity(&mut retained_before.launch)?;
-    retained_before.native_continuity = handle.native_continuity();
+    let retained_before = handle.confirmed_source(session)?;
     let terminal = crate::model::TerminalSession {
         id: session.id,
         launch: recipe.clone(),

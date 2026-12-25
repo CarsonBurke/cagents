@@ -889,6 +889,7 @@ pub enum ProviderMetadata {
         transcript_home: Option<AntigravityTranscriptHome>,
         startup_policy: Option<acp::antigravity::StartupPermissionPolicy>,
         login_version: Option<String>,
+        prepared: Option<acp::Prepared>,
     },
 }
 
@@ -923,6 +924,13 @@ impl ProviderMetadata {
         }
     }
 
+    fn into_prepared_acp(self) -> Option<acp::Prepared> {
+        match self {
+            Self::Antigravity { prepared, .. } => prepared,
+            _ => None,
+        }
+    }
+
     pub fn antigravity_login_version(&self) -> Option<&str> {
         match self {
             Self::Antigravity { login_version, .. } => login_version.as_deref(),
@@ -935,6 +943,73 @@ impl ProviderMetadata {
             Self::Antigravity { login_version, .. } => login_version,
             _ => None,
         }
+    }
+}
+
+/// A conversation's launch as its process gets it, and what its adapter
+/// decided while it was prepared. The helper that keeps the conversation
+/// makes the same adapter from this with [`create_prepared`].
+#[derive(Clone)]
+pub struct Prepared {
+    pub(crate) launch: Launch,
+    pub(crate) claude: Option<claude::PreparedIdentity>,
+    pub(crate) acp: Option<acp::Prepared>,
+}
+
+impl Prepared {
+    /// What `adapter`, made for `launch`, decided. It fails where a helper
+    /// could not make that adapter again.
+    pub fn of(launch: &Launch, adapter: &dyn Adapter) -> Result<Self, String> {
+        use crate::agent::Provider;
+        let metadata = adapter.provider_metadata();
+        let claude = metadata.prepared_claude_identity();
+        let acp = metadata.into_prepared_acp();
+        let complete = match launch.provider {
+            Provider::Claude => claude.is_some(),
+            Provider::Antigravity | Provider::Muse => acp.is_some(),
+            Provider::Omp => true,
+            Provider::Codex => false,
+        };
+        if !complete {
+            return Err(format!(
+                "{} was not prepared to run in a helper",
+                launch.provider.label()
+            ));
+        }
+        Ok(Self {
+            launch: launch.clone(),
+            claude,
+            acp,
+        })
+    }
+}
+
+/// Makes the adapter that was [`Prepared`] elsewhere, for a process started
+/// here.
+pub(crate) fn create_prepared(
+    prepared: Prepared,
+) -> Result<(ProcessSpec, Box<dyn Adapter>), String> {
+    use crate::agent::Provider;
+    let Prepared {
+        launch,
+        claude,
+        acp,
+    } = prepared;
+    match launch.provider {
+        Provider::Claude => claude::create_prepared(
+            &launch,
+            claude.ok_or("Retained Claude actor launch lacks prepared identity")?,
+        ),
+        Provider::Antigravity | Provider::Muse => acp::create_prepared(
+            &launch,
+            acp.ok_or("Retained ACP actor launch lacks what was prepared for it")?,
+        ),
+        // Its command line says all that was decided.
+        Provider::Omp => omp::create(&launch),
+        Provider::Codex => Err(
+            "Codex uses the Unix WebSocket native holder rather than the JsonLines retained actor"
+                .into(),
+        ),
     }
 }
 
@@ -975,6 +1050,15 @@ pub trait Adapter: Send {
     /// (for example Antigravity's sandbox, strict review, or permission rules).
     fn delegation_restrictions(&self) -> Vec<crate::agent_execution::permission::Restriction> {
         Vec::new()
+    }
+
+    /// Writes out what the provider's process reads for as long as it runs,
+    /// such as Antigravity's private settings, which hold what it must ask
+    /// for, and names it in that process's `arguments`. The files last as
+    /// long as this adapter, so only the actor that keeps both calls this,
+    /// once and right before the process starts. An error refuses the start.
+    fn place_private_files(&mut self, _arguments: &mut Vec<String>) -> Result<(), String> {
+        Ok(())
     }
 
     /// Provider-specific launch and live-session metadata needed by the runtime
@@ -1162,6 +1246,11 @@ pub trait Adapter: Send {
     /// A compaction request can be in flight before the provider reports
     /// itself busy. The actor must not admit courier work in that gap.
     fn compaction_pending(&self) -> bool {
+        false
+    }
+    /// A queue operation or listing still awaits the provider's reply, so the
+    /// conversation's queue state is not yet settled for readiness checks.
+    fn queue_pending(&self) -> bool {
         false
     }
     /// The provider has yet to answer a stop that can still reach a turn it

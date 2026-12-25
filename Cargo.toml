@@ -1,5 +1,5 @@
 [workspace]
-members = [".", "crates/cagents-cli", "crates/cagents-chat-host", "crates/cagents-host", "crates/cagents-terminal-host", "crates/cagents-terminal-client", "crates/cagents-work-client", "crates/cagents-fixture-workspace", "crates/cagents-os", "crates/cagents-ids", "crates/cagents-install", "crates/cagents-repository", "crates/cagents-git-watch", "crates/cagents-source-control", "crates/cagents-conversation-history", "crates/cagents-window-store", "crates/cagents-ui", "crates/cagents-ui-accounts", "crates/cagents-ui-composer", "crates/cagents-ui-kit", "crates/cagents-ui-settings", "crates/cagents-ui-transcript", "crates/cagents-ui-terminal", "crates/cagents-dictate", "crates/cagents-browser", "crates/ceditor", "crates/browser-import", "crates/iced-contracts", "crates/cosmic-text-contracts", "crates/mobile-api", "crates/ghostty-vt-sys", "crates/ghostty-vt", "vendor/iced-wgpu"]
+members = [".", "crates/cagents-cli", "crates/cagents-chat-host", "crates/cagents-host", "crates/cagents-terminal-host", "crates/cagents-terminal-client", "crates/cagents-work-client", "crates/cagents-fixture-workspace", "crates/cagents-os", "crates/cagents-ids", "crates/cagents-install", "crates/cagents-repository", "crates/cagents-git-watch", "crates/cagents-source-control", "crates/cagents-stage", "crates/cagents-conversation-history", "crates/cagents-window-store", "crates/cagents-window-keeper", "crates/cagents-ui", "crates/cagents-ui-accounts", "crates/cagents-ui-composer", "crates/cagents-ui-kit", "crates/cagents-ui-settings", "crates/cagents-ui-transcript", "crates/cagents-ui-terminal", "crates/cagents-dictate", "crates/cagents-browser", "crates/ceditor", "crates/browser-import", "crates/iced-contracts", "crates/cosmic-text-contracts", "crates/mobile-api", "crates/ghostty-vt-sys", "crates/ghostty-vt", "vendor/iced-wgpu"]
 # A plain Cargo invocation selects the shared library and the CLI.
 default-members = [".", "crates/cagents-cli"]
 resolver = "3"
@@ -127,7 +127,6 @@ host = [
     "cagents-repository/host",
     "dep:blake3",
     "dep:yaml-rust",
-    "dep:croner",
     "dep:jiff",
     "dep:hmac",
     "dep:ignore",
@@ -157,7 +156,6 @@ ui = [
     "cagents-repository/ui",
     "dep:async-channel",
     "dep:blake3",
-    "dep:croner",
     "dep:ignore",
     "dep:jiff",
     "dep:rusqlite",
@@ -226,7 +224,7 @@ postcard = { workspace = true, features = ["use-std"] }
 # Shared bounded notification excerpts use the same CommonMark parser as the UI.
 pulldown-cmark.workspace = true
 rusqlite = { workspace = true, optional = true }
-croner = { workspace = true, features = ["jiff"], optional = true }
+croner = { workspace = true, features = ["jiff"] }
 jiff = { workspace = true, optional = true }
 # Named by `host` and `ui` for their features alone, as those say.
 num-traits = { version = "0.2", features = ["i128"], optional = true }

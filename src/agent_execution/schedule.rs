@@ -11,22 +11,31 @@
 //! can stop anything at once without a word to the agent.
 //!
 //! The server never starts a daemon. Whatever fails, the tool call says so to
-//! the agent and the server carries on.
+//! the agent and the server carries on. It lives as long as its chat, which can
+//! be longer than the daemon it began under: a call that the serving daemon
+//! wouldn't understand is answered by that version's own server, started for
+//! this one call.
 
 use crate::{
     agent_execution::{AUTHORITY_ENV, Authority},
     chat::{Schedule, ScheduledJob, Wakeup, local_time},
     control::{ControlClient, ControlError},
+    process::{CommandSpec, SystemProcessExecutor},
+    serving_version,
     terminal_ipc::named::{AgentSchedule, Operation as _},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     io::{self, BufRead, Write},
+    path::Path,
     time::{Duration, Instant},
 };
 
-/// The argument that runs [`entry`].
+/// The argument that runs [`entry`]. It stays valid for good, and so does what
+/// another version's server relies on: a `tools/call` is answered in one line
+/// though nothing came before it, and the server ends with its input. See
+/// [`crate::serving_version`].
 pub const TOOLS_ARG: &str = "--cagents-schedule-tools";
 /// The MCP server's name, which prefixes the tools' names as the agent sees
 /// them: `mcp__cagents__CronCreate`.
@@ -53,6 +62,9 @@ pub const RECURRING_LIFETIME_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 
 /// How long one call waits for the daemon, connecting included.
 const CALL_WAIT: Duration = Duration::from_secs(15);
+/// How long another version's server has for a call in all, a little more than
+/// it waits itself.
+const HANDED_ON_WAIT: Duration = Duration::from_secs(18);
 /// The longest line the server reads from Claude Code.
 const MAX_LINE_BYTES: u64 = 1024 * 1024;
 
@@ -478,8 +490,12 @@ fn tool_call(params: &Value) -> Value {
         let now = crate::chat::now_ms().unwrap_or_default();
         outcome.text(now)
     });
-    // Text only: Claude Code shows the model a structured result in place
-    // of the text.
+    tool_result(result)
+}
+
+/// Text only: Claude Code shows the model a structured result in place of the
+/// text.
+fn tool_result(result: Result<String, String>) -> Value {
     let (text, failed) = match result {
         Ok(text) => (text, false),
         Err(text) => (text, true),
@@ -488,6 +504,23 @@ fn tool_call(params: &Value) -> Value {
         "content": [{ "type": "text", "text": text }],
         "isError": failed,
     })
+}
+
+/// The answer that the tool server of `cli`, another version's, has for
+/// `message`.
+fn handed_on(cli: &Path, message: &Value) -> Result<Value, String> {
+    let output = SystemProcessExecutor
+        .execute_here(
+            &CommandSpec::new(cli)
+                .arg(TOOLS_ARG)
+                .stdin(format!("{message}\n"))
+                .timeout(HANDED_ON_WAIT),
+        )
+        .map_err(|failure| format!("cagents could not be reached: {}", failure.message))?;
+    serde_json::from_slice::<Value>(&output.stdout)
+        .ok()
+        .filter(|reply| reply["id"] == message["id"])
+        .ok_or_else(|| "cagents gave no answer to this call.".into())
 }
 
 /// The answer to one JSON-RPC message, if it wants one.
@@ -504,7 +537,13 @@ fn answer(message: &Value) -> Option<Value> {
         }),
         "ping" => json!({}),
         "tools/list" => json!({ "tools": tools() }),
-        "tools/call" => tool_call(&message["params"]),
+        "tools/call" => match serving_version::cli(serving_version::WAIT) {
+            Some(cli) => match handed_on(&cli, message) {
+                Ok(reply) => return Some(reply),
+                Err(error) => tool_result(Err(error)),
+            },
+            None => tool_call(&message["params"]),
+        },
         _ => {
             return Some(json!({
                 "jsonrpc": "2.0",
@@ -633,6 +672,17 @@ mod tests {
         }
         assert_eq!(replies[2]["result"], json!({}));
         assert_eq!(replies[3]["error"]["code"], -32601);
+    }
+
+    /// What another version's server hands on, and reads back.
+    #[test]
+    fn a_call_that_nothing_came_before_is_answered_in_one_line() {
+        let replies = exchange(&[
+            json!({"jsonrpc":"2.0","id":"a","method":"tools/call","params":{"name":"Unknown"}}),
+        ]);
+        assert_eq!(replies.len(), 1);
+        assert_eq!(replies[0]["id"], "a");
+        assert_eq!(replies[0]["result"]["isError"], true);
     }
 
     #[test]

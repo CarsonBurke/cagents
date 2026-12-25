@@ -2100,7 +2100,8 @@ mod tests {
         };
         let mut model = SourceControlModel::loading(other.clone());
         model.data_state = sidebar::SidebarDataState::Ready;
-        app.inspector_sources.store_demoted(other.clone(), model);
+        app.inspector_sources
+            .store_demoted(other.clone(), model, false);
         assert!(!app.inspector_sources.entries[&other].dirty);
         app.apply_git_changes([(other.project_id, change(other.worktree_id))]);
         let due = app.refresh_ui.source_reload.due().unwrap();
@@ -2382,8 +2383,8 @@ mod tests {
             canonical_path: "/repo/elsewhere".into(),
             ..key.clone()
         };
-        (app.inspector_sources)
-            .store_demoted(other.clone(), SourceControlModel::loading(other.clone()));
+        let unread = SourceControlModel::loading(other.clone());
+        (app.inspector_sources).store_demoted(other.clone(), unread, false);
         app.inspector_sources.entries.get_mut(&other).unwrap().dirty = false;
         drop(app.update_refresh(Action::SourceReload(after_reopen)));
         assert!(app.inspector_sources.entries[&other].cancel.is_some());
@@ -2938,6 +2939,7 @@ mod tests {
                 github: availability(),
                 review_binding: None,
                 head_repositories: HashMap::new(),
+                default_remote: None,
             })),
         }));
         assert_eq!(app.refresh_ui.schedule.failures.get(&project), Some(&2));
