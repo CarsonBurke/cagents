@@ -1756,6 +1756,56 @@ impl Session {
         Ok(listing.caller.into_iter().chain(listing.sessions).collect())
     }
 
+    /// What every session visible here asked to save or schedule that waits for
+    /// the person, keyed by its agent ID (or chat session ID for a plain chat).
+    /// Best effort, as [`Self::members`] is.
+    fn saved_requests(&mut self) -> std::collections::HashMap<AgentId, String> {
+        let authority = self.context.authority.clone();
+        let Ok(mut agents) = self
+            .client()
+            .ok()
+            .and_then(|c| c.agents_doing(authority).ok())
+            .ok_or(())
+        else {
+            // Its reply may still come, and is no answer to what is asked next.
+            self.connection = None;
+            return std::collections::HashMap::new();
+        };
+        agents.retain(|agent| agent.saved_request.is_some());
+        if agents.is_empty() {
+            return std::collections::HashMap::new();
+        }
+        let by_session: std::collections::HashMap<cagents::model::TerminalId, AgentId> =
+            match self.call(Operation::Sessions(Scope::All)) {
+                Ok(Reply::Sessions(listing)) => listing
+                    .caller
+                    .iter()
+                    .chain(&listing.sessions)
+                    .map(|member| {
+                        let agent = member.session.delegation.as_ref().map_or_else(
+                            || AgentId::from_uuid(member.session.id.as_uuid()),
+                            |delegation| delegation.agent,
+                        );
+                        (member.session.id, agent)
+                    })
+                    .collect(),
+                _ => return std::collections::HashMap::new(),
+            };
+        agents
+            .into_iter()
+            .filter_map(|asking| {
+                let agent = by_session.get(&asking.session).copied()?;
+                Some((agent, asking.saved_request?))
+            })
+            .collect()
+    }
+
+    /// What `agent` asked to save or schedule that waits for the person, which
+    /// its provider knows nothing of. Best effort, as [`Self::members`] is.
+    fn saved_request(&mut self, agent: AgentId) -> Option<String> {
+        self.saved_requests().remove(&agent)
+    }
+
     /// The daemon's Accounts, which says what new agents start with there.
     fn accounts(&mut self) -> Result<serde_json::Value, AppError> {
         use cagents::device_service::{Operation, Reply};
@@ -2557,11 +2607,24 @@ fn wait_command(
 
 fn requests_command(session: &mut Session, agent: &str) -> Result<CommandOutput, AppError> {
     let agent = session.any_agent(agent)?.id();
-    let requests = requests_reply(session.call(Operation::Requests(agent))?)?;
+    let requests = session
+        .call(Operation::Requests(agent))
+        .and_then(requests_reply);
+    let saved = session.saved_request(agent);
+    // A provider that is gone asks nothing, and the agent still waits.
+    let requests = match requests {
+        Err(_) if saved.is_some() => Vec::new(),
+        requests => requests?,
+    };
+    let handles = session.handles_about(agent, None);
+    let mut data = json!({"agent": agent, "requests": requests});
+    if let Some(saved) = &saved {
+        data["saved_request"] = json!(saved);
+    }
     Ok(CommandOutput {
         command: "agent.requests",
-        human: requests_lines(agent, &requests, session.handles_about(agent, None)),
-        data: json!({"agent": agent, "requests": requests}),
+        human: asks_lines(agent, &requests, saved.as_deref(), handles),
+        data,
     })
 }
 
@@ -2726,13 +2789,22 @@ fn status(
 fn chat_status(session: &mut Session, member: &Member) -> Result<CommandOutput, AppError> {
     let chat = member.session.id;
     let agent = AgentId::from_uuid(chat.as_uuid());
-    let requests = requests_reply(session.call(Operation::Requests(agent))?)?;
+    let requests = session
+        .call(Operation::Requests(agent))
+        .and_then(requests_reply);
+    let saved = session.saved_request(agent);
+    // A provider that is gone asks nothing, and the chat still waits.
+    let requests = match requests {
+        Err(_) if saved.is_some() => Vec::new(),
+        requests => requests?,
+    };
     let mut human = super::sessions::format_member_line(member);
-    if !requests.is_empty() {
+    if !requests.is_empty() || saved.is_some() {
         human.push_str("\n\n");
-        human.push_str(&requests_lines(
+        human.push_str(&asks_lines(
             agent,
             &requests,
+            saved.as_deref(),
             session.handles(&[chat.to_string()]),
         ));
     }
@@ -2740,12 +2812,16 @@ fn chat_status(session: &mut Session, member: &Member) -> Result<CommandOutput, 
         "\nRead its conversation with `{} transcript {chat}`",
         super::format::program()
     ));
+    let mut data = json!({
+        "session": super::sessions::session_json(member, super::sessions::now_ms()),
+        "requests": requests,
+    });
+    if let Some(saved) = &saved {
+        data["saved_request"] = json!(saved);
+    }
     Ok(CommandOutput {
         command: "agent.status",
-        data: json!({
-            "session": super::sessions::session_json(member, super::sessions::now_ms()),
-            "requests": requests,
-        }),
+        data,
         human,
     })
 }
@@ -2824,12 +2900,13 @@ fn settings_line(name: &str, applied: &cagents::agent_execution::AppliedSettings
 /// every session's agent and chat. One whose requests can't be read here,
 /// such as a terminal's, says why and hides none of the others.
 fn all_requests(session: &mut Session, all: bool) -> Result<CommandOutput, AppError> {
+    let saved_requests = session.saved_requests();
     let waiting: Vec<(AgentId, String)> = if all {
         session
             .listing()?
             .iter()
             .filter(|member| member.session.relation != Relation::Myself && !member.exited)
-            .filter(|member| member.request.is_some() || member.session.state.waits_on_user())
+            .filter(|member| member.request.is_some() || member.waits_on_user())
             .map(|member| {
                 let agent = member.session.delegation.as_ref().map_or_else(
                     || AgentId::from_uuid(member.session.id.as_uuid()),
@@ -2842,7 +2919,9 @@ fn all_requests(session: &mut Session, all: bool) -> Result<CommandOutput, AppEr
         let waiting: Vec<_> = session
             .summaries()?
             .iter()
-            .filter(|summary| summary.state == State::Waiting)
+            .filter(|summary| {
+                summary.state == State::Waiting || saved_requests.contains_key(&summary.agent.id)
+            })
             .map(|summary| (summary.agent.id, summary.agent.name.clone()))
             .collect();
         let handles = session.handles(&[]);
@@ -2857,19 +2936,32 @@ fn all_requests(session: &mut Session, all: bool) -> Result<CommandOutput, AppEr
     let mut asked = Vec::with_capacity(waiting.len());
     let mut blocks = Vec::with_capacity(waiting.len());
     for (agent, line) in waiting {
+        let saved = saved_requests.get(&agent).map(String::as_str);
         let read = session
             .call(Operation::Requests(agent))
             .and_then(requests_reply);
         match read {
             // Answered since the listing.
-            Ok(requests) if requests.is_empty() => {}
+            Ok(requests) if requests.is_empty() && saved.is_none() => {}
             Ok(requests) => {
                 let handles = session.handles_about(agent, None);
                 blocks.push(format!(
                     "{line}\n{}",
-                    requests_lines(agent, &requests, handles)
+                    asks_lines(agent, &requests, saved, handles)
                 ));
-                asked.push(json!({"agent": agent, "requests": requests}));
+                let mut entry = json!({"agent": agent, "requests": requests});
+                if let Some(saved) = saved {
+                    entry["saved_request"] = json!(saved);
+                }
+                asked.push(entry);
+            }
+            Err(_) if saved.is_some() => {
+                let handles = session.handles_about(agent, None);
+                blocks.push(format!(
+                    "{line}\n{}",
+                    asks_lines(agent, &[], saved, handles)
+                ));
+                asked.push(json!({"agent": agent, "requests": [], "saved_request": saved}));
             }
             Err(error) => {
                 blocks.push(format!("{line}\nCan't be answered here: {}", error.message));
@@ -3568,6 +3660,15 @@ fn provider_line(member: &Member) -> Option<&'static str> {
     if member.standing == Some(Standing::NotConnected) && !member.exited {
         return Some("The provider can't be reached. It may still be working.");
     }
+    // Its provider knows nothing of what it asked to save or schedule.
+    if member.standing == Some(Standing::Approval)
+        && !member.session.state.waits_on_user()
+        && !member.exited
+    {
+        return Some(
+            "It asked to save or schedule something, which waits for the person's approval in the cagents window.",
+        );
+    }
     let run_failed = member
         .session
         .delegation
@@ -3923,6 +4024,27 @@ fn runs_steps(
             (template.replace(MARK, agent), does)
         })
         .collect()
+}
+
+/// Everything the agent waits for: its provider's `requests`, and the one it
+/// `saved`, which only the window can decide.
+fn asks_lines(
+    agent: AgentId,
+    requests: &[cagents::chat::Request],
+    saved: Option<&str>,
+    handles: Handles,
+) -> String {
+    let Some(saved) = saved else {
+        return requests_lines(agent, requests, handles);
+    };
+    let saved = printable_lines(&format!(
+        "waits for the person's approval: {saved}\n  They decide it with Review request in its chat, in the cagents window on its computer"
+    ));
+    if requests.is_empty() {
+        saved
+    } else {
+        format!("{saved}\n{}", requests_lines(agent, requests, handles))
+    }
 }
 
 fn requests_lines(agent: AgentId, requests: &[cagents::chat::Request], handles: Handles) -> String {
