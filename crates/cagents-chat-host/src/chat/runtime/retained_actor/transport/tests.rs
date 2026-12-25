@@ -577,6 +577,37 @@ fn an_ordinary_close_leaves_what_the_provider_leaves() {
     assert!(!children::exists(work.detached) && !children::exists(work.left));
 }
 
+/// An agent's `cagents` command starts the daemon when none runs.
+#[cfg(target_os = "linux")] // Beneath a private subreaper, which only Linux has.
+#[test]
+fn stopping_everything_spares_the_daemon_and_the_sessions_it_hosts() {
+    if crate::retained_fixture::run_isolated() {
+        return;
+    }
+    use crate::daemon::owned_children::test_support as children;
+    assert_eq!(unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1) }, 0);
+    let root = tempfile::tempdir_in("/var/tmp").unwrap();
+    // SAFETY: this isolated process runs only this test.
+    unsafe { std::env::set_var("XDG_RUNTIME_DIR", root.path()) };
+    let hosted = crate::daemon::hosted_work::test_support::daemon_and_holder();
+    let mut provider = children::provider_with_detached_work(root.path())
+        .spawn()
+        .unwrap();
+    let work = children::detached_work(root.path());
+    unsafe { libc::kill(-(provider.id() as i32), libc::SIGKILL) };
+    provider.wait().unwrap();
+    reap_orphans(DetachedWork::Stop, false).unwrap();
+    assert!(!children::exists(work.detached) && !children::exists(work.left));
+    for mut process in hosted {
+        assert!(
+            children::alive(process.id() as i32),
+            "a hosted process was killed"
+        );
+        process.kill().unwrap();
+        process.wait().unwrap();
+    }
+}
+
 thread_local! {
     static INSPECT_SOURCES_CAPTURED: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
 }
@@ -1794,6 +1825,7 @@ fn public_identity_responses_commit_aliases_before_returning_and_skip_unchanged_
         "inspect",
         "state",
         "snapshot",
+        "newest",
         "presentation",
         "resolve_source",
     ] {
@@ -1817,7 +1849,7 @@ fn public_identity_responses_commit_aliases_before_returning_and_skip_unchanged_
         fault.execute_batch("CREATE TRIGGER refuse_publication BEFORE INSERT ON metadata WHEN NEW.key='published_sources' BEGIN SELECT RAISE(ABORT,'fixture publication refusal'); END;").unwrap();
         let invoke = |server: &mut Server| {
             let args = match method {
-                "inspect" => json!([]),
+                "inspect" | "newest" => json!([]),
                 "state" => json!([0]),
                 "snapshot" => json!([null]),
                 "presentation" => json!([source.id, null]),
@@ -2675,6 +2707,21 @@ fn conditional_idle_close_keeps_provider_owned_queued_input() {
         .unwrap_err();
     assert!(refused.contains("queued messages"), "{refused}");
     assert!(!actor.is_completed());
+}
+
+/// The caller learns at once that nobody answered, and whoever keeps the chat
+/// reserved lets input in only once the helper can't act on the request.
+#[test]
+fn an_unanswered_retirement_returns_before_its_request_expires() {
+    let actor = RemoteActor::fixture();
+    let mut unconfirmed = actor
+        .try_retire_idle_provider(0, DetachedWork::Spare)
+        .unwrap_err();
+    assert!(!actor.retirement_unconfirmed());
+    let (_, expires) = unconfirmed.pending.as_mut().unwrap();
+    *expires = Instant::now();
+    unconfirmed.wait();
+    assert!(actor.retirement_unconfirmed());
 }
 
 #[test]
@@ -3905,6 +3952,8 @@ struct ServedHelper {
     actor: RemoteActor,
     fixture: Arc<Mutex<Fixture>>,
     requests: Arc<Mutex<Vec<(String, Value)>>>,
+    /// A method the helper predates.
+    lacks: Arc<Mutex<Option<&'static str>>>,
     stop: Arc<AtomicBool>,
     helper: Option<thread::JoinHandle<()>>,
 }
@@ -3918,9 +3967,11 @@ impl ServedHelper {
         let socket = fixture.server.socket.clone();
         let fixture = Arc::new(Mutex::new(fixture));
         let requests = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
+        let lacks = Arc::new(Mutex::new(None));
         let stop = Arc::new(AtomicBool::new(false));
         let helper = {
             let (fixture, requests, stop) = (fixture.clone(), requests.clone(), stop.clone());
+            let lacks = lacks.clone();
             thread::spawn(move || {
                 while !stop.load(Ordering::Acquire) {
                     let mut fixture = fixture.lock().unwrap();
@@ -3940,7 +3991,9 @@ impl ServedHelper {
                         .unwrap()
                         .push((request.method.clone(), request.args.clone()));
                     // This deliberately models a pre-readiness protocol-2 helper.
-                    let response = if request.method == "watch" {
+                    let response = if request.method == "watch"
+                        || *lacks.lock().unwrap() == Some(request.method.as_str())
+                    {
                         Err(UNKNOWN_METHOD.into())
                     } else {
                         fixture.server.invoke(request)
@@ -3954,6 +4007,7 @@ impl ServedHelper {
             actor,
             fixture,
             requests,
+            lacks,
             stop,
             helper: Some(helper),
         }
@@ -3989,6 +4043,90 @@ impl Drop for ServedHelper {
             let _ = helper.join();
         }
     }
+}
+/// The daemon is told what the provider has yet to record beside the
+/// conversation. One that predates it says nothing and one that joined a turn
+/// under way says it can't tell, neither of which is the same as none.
+#[test]
+fn the_newest_messages_come_with_what_the_provider_has_yet_to_record() {
+    use chat::UnreadPrompts::{Known, Lost, Unsaid};
+    let read = |unread: chat::UnreadPrompts| {
+        let answer = newest_answer(Snapshot {
+            unread_prompts: unread,
+            ..Snapshot::default()
+        })
+        .unwrap();
+        (
+            answer.get("unread_prompts").cloned(),
+            read_newest(answer).unwrap().unread_prompts,
+        )
+    };
+    assert_eq!(read(Unsaid), (None, Unsaid));
+    assert_eq!(read(Lost), (Some(json!(null)), Lost));
+    assert_eq!(
+        read(Known(Vec::new())),
+        (Some(json!([])), Known(Vec::new()))
+    );
+    let steer = chat::QueuedMessage::new("steer".into(), "don't push".into());
+    assert_eq!(read(Known(vec![steer.clone()])).1, Known(vec![steer]));
+    let mut other = newest_answer(Snapshot::default()).unwrap();
+    other["unread_prompts"] = json!("reworded");
+    assert_eq!(read_newest(other).unwrap().unread_prompts, Lost);
+}
+#[test]
+fn the_newest_messages_are_read_from_a_helper_whose_window_is_elsewhere() {
+    let served = ServedHelper::new(|server| {
+        let mut store = server.actor.0.store.lock().unwrap();
+        for n in 0..300 {
+            store
+                .apply(chat::Event::Item(chat::Item {
+                    id: format!("message-{n}"),
+                    role: chat::Role::Assistant,
+                    content: chat::ItemContent::Text {
+                        text: format!("Message {n}"),
+                        thinking: false,
+                        phase: Default::default(),
+                    },
+                    started_at: None,
+                    at: None,
+                }))
+                .unwrap();
+        }
+        store.seek(50).unwrap();
+    });
+    let shown = || {
+        let window = served.actor.snapshot(None).unwrap();
+        assert!(window.has_later);
+        window
+            .items
+            .iter()
+            .map(|item| item.id.clone())
+            .collect::<Vec<_>>()
+    };
+    let held = shown();
+    let newest = served.actor.newest().unwrap();
+    assert_eq!(newest.items.last().unwrap().id, "message-299");
+    assert!(!newest.has_later);
+    assert_eq!(shown(), held, "the readers' window stays where it is");
+
+    // A helper that predates the read can give only the window its readers
+    // share. That is the newest messages once they are back at the end.
+    *served.lacks.lock().unwrap() = Some("newest");
+    let failure = served.actor.newest().unwrap_err();
+    assert!(!failure.transient, "{failure:?}");
+    served
+        .fixture
+        .lock()
+        .unwrap()
+        .server
+        .actor
+        .0
+        .store
+        .lock()
+        .unwrap()
+        .latest();
+    let newest = served.actor.newest().unwrap();
+    assert_eq!(newest.items.last().unwrap().id, "message-299");
 }
 #[test]
 fn replacement_proxy_reclaims_an_orphaned_unknown_receipt() {
@@ -4358,6 +4496,7 @@ done"#;
                     run: None,
                     command: Command::Refresh,
                     decline_only: false,
+                    by_agent: false,
                 })
                 .unwrap(),
             )
@@ -4368,6 +4507,7 @@ done"#;
         run: None,
         command: Command::Refresh,
         decline_only: false,
+        by_agent: false,
     })
     .unwrap();
     let _: InputReceipt = actor.call("input", json!([identity, payload])).unwrap();
@@ -4628,6 +4768,20 @@ fn connection_loss_requires_death_or_positive_authority_loss_evidence() {
         true
     ));
     assert!(!terminal_endpoint_error("timed out", true));
+    // A helper that can't read the lease for want of descriptors or memory
+    // refuses the request, and has not lost its daemon. One that finds the
+    // lease or its process gone has.
+    let lease =
+        |code| lease_result::<()>(Err(std::io::Error::from_raw_os_error(code).into())).unwrap_err();
+    for shortage in [libc::EMFILE, libc::ENFILE, libc::ENOMEM, libc::ENOBUFS] {
+        assert!(!terminal_endpoint_error(&lease(shortage), true));
+    }
+    for gone in [libc::ENOENT, libc::ESRCH, libc::EACCES] {
+        assert!(terminal_endpoint_error(&lease(gone), true));
+    }
+    let not_held = std::io::Error::other("daemon ownership is not held");
+    let error = lease_result::<()>(Err(not_held.into())).unwrap_err();
+    assert!(terminal_endpoint_error(&error, true));
 }
 
 #[test]
@@ -4653,6 +4807,26 @@ fn a_helper_from_before_courier_steers_reads_every_courier_input_it_is_sent() {
     })
     .unwrap();
     assert!(mailbox["Mailbox"].get("steer").is_none(), "{mailbox}");
+    // Who answers goes to the helper only when it is an agent, and a daemon
+    // from before the mark sends none.
+    let answered = |by_agent| {
+        serde_json::to_value(InputPayload::Command {
+            run: None,
+            command: Command::Refresh,
+            decline_only: false,
+            by_agent,
+        })
+        .unwrap()
+    };
+    assert!(answered(false)["Command"].get("by_agent").is_none());
+    assert_eq!(answered(true)["Command"]["by_agent"], true);
+    assert!(matches!(
+        serde_json::from_value(answered(false)).unwrap(),
+        InputPayload::Command {
+            by_agent: false,
+            ..
+        }
+    ));
     let steered = serde_json::to_value(InputPayload::IdlePrompt {
         text: "from a peer".into(),
         steer: true,
@@ -4725,6 +4899,211 @@ fn a_helpers_reading_of_its_requests_reaches_the_daemon() {
     old.as_object_mut().unwrap().remove("request_readings");
     let received: Resident = serde_json::from_value(old).unwrap();
     assert!(received.request_readings.is_empty());
+}
+
+/// A helper that shows its provider's own ids has them replaced before anyone
+/// reads its requests, in its state and its transcript alike, and is told
+/// its own id for an answer to the prompt that was read.
+#[test]
+fn an_answer_through_a_helper_that_shows_its_providers_ids_reaches_only_the_prompt_read() {
+    let choice = |id: &str| chat::Choice {
+        id: id.into(),
+        label: id.into(),
+        description: String::new(),
+    };
+    let asks = |description: &str| chat::Request {
+        kind: chat::RequestKind::Approval,
+        id: "0".into(),
+        title: "Command approval".into(),
+        description: description.into(),
+        fields: Vec::new(),
+        actions: vec![choice("accept"), choice("acceptForSession")],
+        subject: None,
+    };
+    let readings = BTreeMap::from([(
+        "0".to_owned(),
+        chat::RequestReading {
+            line: None,
+            answers: BTreeMap::from([("accept".to_owned(), chat::PlainAnswer::Allow)]),
+        },
+    )]);
+    let source = fixture_source();
+    let (actor, helper) = scripted_helper::ScriptedHelper::start(
+        &source,
+        Err("the fixture has no account".into()),
+        Arc::new(|_| {}),
+    );
+    let ask = |description: &str| {
+        helper.script.lock().unwrap().unbound_requests =
+            Some((vec![asks(description)], readings.clone()));
+    };
+    let answer = |request: &str, action: &str| Command::Answer {
+        request_id: request.into(),
+        action: action.into(),
+        answers: Vec::new(),
+    };
+    let refusal = |command| actor.input(None, command, false, false).err();
+
+    ask("ls");
+    actor.refresh_state().unwrap();
+    let state = actor.state();
+    let [read] = state.requests.as_slice() else {
+        panic!("{:?}", state.requests)
+    };
+    assert_ne!(read.id, "0");
+    assert_eq!(read.description, "ls");
+    assert!(state.request_readings.contains_key(&read.id));
+
+    // Its transcript shows the prompt under the same id.
+    let pending = helper.hold_next_presentation();
+    let shown = thread::scope(|scope| {
+        let reading = scope.spawn(|| actor.presentation_wire(source.id, None));
+        pending
+            .recv_timeout(crate::test_timing::EVENTUALLY)
+            .unwrap()
+            .send(crate::terminal_ipc::ServerResponse::ChatSnapshot {
+                chat_id: source.id,
+                snapshot: Some(Snapshot {
+                    generation: 7,
+                    requests: vec![asks("ls")],
+                    ..Default::default()
+                }),
+            })
+            .unwrap();
+        let Ok(response) = reading.join().unwrap() else {
+            panic!("the transcript was not read")
+        };
+        response.decode().unwrap()
+    });
+    let crate::terminal_ipc::ServerResponse::ChatSnapshot {
+        snapshot: Some(shown),
+        ..
+    } = shown
+    else {
+        panic!("{shown:?}")
+    };
+    assert_eq!(shown.requests, state.requests);
+
+    // The provider's own id answers nothing.
+    assert_eq!(
+        refusal(answer("0", "accept")).as_deref(),
+        Some(chat::PROMPT_GONE)
+    );
+    // An answer the helper can compare with the prompt goes with all of it.
+    let Ok(InputPayload::Pending(sent)) =
+        actor.input(None, answer(&read.id, "accept"), false, false)
+    else {
+        panic!("a plain answer goes with the prompt it was read from")
+    };
+    assert_eq!(sent.expected, asks("ls"));
+    assert_eq!(sent.answer, answer("0", "accept"));
+    let Ok(InputPayload::Command {
+        command,
+        decline_only: false,
+        ..
+    }) = actor.input(None, answer(&read.id, "acceptForSession"), false, false)
+    else {
+        panic!("a lasting answer goes as a command")
+    };
+    assert_eq!(command, answer("0", "acceptForSession"));
+
+    // An agent's answer goes to the same prompt, and one that lasts past it
+    // goes nowhere.
+    let Ok(InputPayload::Pending(sent)) =
+        actor.input(None, answer(&read.id, "accept"), false, true)
+    else {
+        panic!("an agent's plain answer goes with the prompt it was read from")
+    };
+    assert_eq!(sent.expected, asks("ls"));
+    assert_eq!(sent.answer, answer("0", "accept"));
+    assert_eq!(
+        actor
+            .input(None, answer(&read.id, "acceptForSession"), false, true)
+            .err()
+            .as_deref(),
+        Some(chat::REVIEW_LASTING)
+    );
+    assert!(matches!(
+        actor.answer_by_agent(answer("0", "accept")),
+        Err(Rejection::Refused(reason)) if reason == chat::PROMPT_GONE
+    ));
+
+    // Another prompt under the provider's id is not the one that was read.
+    ask("rm -r build");
+    for action in ["accept", "acceptForSession"] {
+        assert_eq!(
+            refusal(answer(&read.id, action)).as_deref(),
+            Some(chat::PROMPT_GONE)
+        );
+    }
+    assert!(matches!(
+        actor.answer_pending(chat::PendingAnswer {
+            answer: answer(&read.id, "accept"),
+            expected: read.clone(),
+            expires_at_ms: chat::now_ms().unwrap() + 60_000,
+        }),
+        Err(Rejection::Refused(reason)) if reason == chat::REVIEW_SUPERSEDED
+    ));
+    let now = actor.state();
+    assert_eq!(now.requests[0].description, "rm -r build");
+    assert_ne!(now.requests[0].id, read.id);
+
+    // No agent answers one that can't be allowed for it alone.
+    let mut lasts = asks("make");
+    lasts.actions.remove(0);
+    helper.script.lock().unwrap().unbound_requests = Some((vec![lasts], BTreeMap::new()));
+    actor.refresh_state().unwrap();
+    let shown = actor.state().requests[0].id.clone();
+    let command = answer(&shown, "acceptForSession");
+    assert_eq!(
+        actor
+            .input(None, command.clone(), false, true)
+            .err()
+            .as_deref(),
+        Some(chat::REVIEW_LASTING)
+    );
+    // It may turn the request down, which the helper checks that this does.
+    assert!(matches!(
+        actor.input(None, command.clone(), true, false),
+        Ok(InputPayload::Command {
+            decline_only: true,
+            by_agent: false,
+            ..
+        })
+    ));
+    assert_eq!(refusal(command), None);
+
+    // Nor one that its provider marks for a person, even for it alone.
+    let mut marked = asks("make install");
+    marked.subject = Some(Box::new(chat::Subject {
+        notes: vec![chat::subject::PERSON_DECIDES.into()],
+        ..Default::default()
+    }));
+    helper.script.lock().unwrap().unbound_requests = Some((vec![marked], BTreeMap::new()));
+    actor.refresh_state().unwrap();
+    let shown = actor.state().requests[0].id.clone();
+    assert_eq!(
+        actor
+            .input(None, answer(&shown, "accept"), false, true)
+            .err()
+            .as_deref(),
+        Some(chat::PERSON_ONLY)
+    );
+}
+
+/// A helper says that it makes its requests' ids only when it does, so what
+/// one that predates that sends reads as the provider's own.
+#[test]
+fn a_helper_that_does_not_say_it_makes_its_request_ids_does_not() {
+    let mut resident = RemoteActor::fixture().state().as_ref().clone();
+    let mut sent = serde_json::to_value(&resident).unwrap();
+    assert_eq!(sent["binds_requests"], json!(true));
+    sent.as_object_mut().unwrap().remove("binds_requests");
+    let received: Resident = serde_json::from_value(sent).unwrap();
+    assert!(!received.binds_requests);
+    resident.binds_requests = false;
+    let sent = serde_json::to_value(&resident).unwrap();
+    assert!(sent.get("binds_requests").is_none());
 }
 
 /// The daemon keeps an exited conversation's schedule, which a retained

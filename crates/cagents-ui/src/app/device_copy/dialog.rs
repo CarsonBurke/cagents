@@ -747,19 +747,19 @@ mod tests {
             app.device_dialog_dismissal(),
             Some(Message::DeviceCopy(Event::CloseComparison))
         ));
-        drop(app.cancel_form_dialog());
+        drop(app.dismiss_top_modal());
         assert!(app.device_ui.comparison.is_none());
         assert!(app.device_ui.open, "back to the tools");
         assert!(matches!(
             app.device_dialog_dismissal(),
             Some(Message::Device(device_ui::Action::Close))
         ));
-        drop(app.cancel_form_dialog());
+        drop(app.dismiss_top_modal());
         assert!(!app.device_ui.open);
 
         round(&mut app, Message::DeviceCopy(Event::Compare(id))).await;
         assert!(app.device_ui.open);
-        drop(app.cancel_form_dialog());
+        drop(app.dismiss_top_modal());
         assert!(app.device_ui.comparison.is_none());
         assert!(!app.device_ui.open, "closed, as it was");
     }

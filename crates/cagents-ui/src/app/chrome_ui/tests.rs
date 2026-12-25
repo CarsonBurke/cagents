@@ -3117,6 +3117,73 @@ fn the_tabs_chat_switch_says_why_it_is_unavailable() {
     assert_eq!(switch(&app, card), (true, None));
 }
 
+/// A tab's name says its title, caption and marks, so its description holds
+/// only what its tooltip adds: its status, and the news waiting in it.
+#[test]
+fn a_tabs_description_repeats_nothing_its_name_says() {
+    use cosmic::iced::Size;
+    use cosmic::iced::advanced::{Layout, layout, mouse, widget::Tree};
+
+    fn tab(app: &Cagents, card: CardId) -> (String, String) {
+        let renderer = super::super::tests::headless_renderer();
+        let mut header = app.column_header(card, true, 320.0);
+        let mut tree = Tree::new(header.as_widget());
+        let node = header.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, Size::new(320.0, 40.0)),
+        );
+        let nodes =
+            header
+                .as_widget()
+                .a11y_nodes(Layout::new(&node), &tree, mouse::Cursor::Unavailable);
+        let named = &app.card_chrome[&card].focused_name;
+        nodes
+            .root()
+            .iter()
+            .chain(nodes.children())
+            .map(|entry| entry.node())
+            .find_map(|node| {
+                let name = node
+                    .label()
+                    .filter(|name| name.starts_with(named.as_str()))?;
+                Some((
+                    name.to_owned(),
+                    node.description().unwrap_or_default().to_owned(),
+                ))
+            })
+            .expect("the tab's title control")
+    }
+
+    let mut app = super::super::tests::context_inspector_test_app(true);
+    let card = app.workspace.focused().unwrap();
+    app.chrome_ui.user_titles.insert(card, "Fix login".into());
+    drop(app.sync_chrome());
+    app.cards.insert(card, CardRuntime::Completed);
+    let (name, description) = tab(&app, card);
+    assert!(name.contains(" pane Fix login, "), "{name}");
+    assert_eq!(description, "");
+
+    app.cards.insert(card, CardRuntime::Loading);
+    let status = app
+        .tab_status(card, "Starting terminal\u{2026}")
+        .expect("a loading pane has a status");
+    assert_eq!(tab(&app, card).1, status.label);
+
+    app.cards.insert(card, CardRuntime::Completed);
+    app.sidebar_state.set_card_activity(
+        card,
+        crate::agent::Activity::new(
+            crate::agent::Provider::Claude,
+            crate::agent::ActivityState::Question,
+        ),
+    );
+    let marked = app.tab_attention(card).description();
+    let (name, description) = tab(&app, card);
+    assert!(name.ends_with(&marked), "{name}");
+    assert_eq!(description, "");
+}
+
 /// A chat's tab says that it is out of usage only where neither its
 /// channel's row in the sidebar nor the line above its composer does.
 #[test]

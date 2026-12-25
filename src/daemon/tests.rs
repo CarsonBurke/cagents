@@ -60,6 +60,17 @@ fn socket_peer_identity_uses_the_kernel_effective_uid() {
 }
 
 #[cfg(all(feature = "host", target_os = "linux"))]
+#[test]
+fn a_socket_peer_is_named_as_a_holder_records_its_process() {
+    let (_client, server) = UnixStream::pair().unwrap();
+    let peer = peer_credentials(&server).unwrap();
+    assert_eq!(
+        peer_process(&server, peer).unwrap(),
+        holder_registry::Process::read(std::process::id() as i32).unwrap()
+    );
+}
+
+#[cfg(all(feature = "host", target_os = "linux"))]
 struct FixturePredecessor(std::process::Child);
 
 #[cfg(all(feature = "host", target_os = "linux"))]

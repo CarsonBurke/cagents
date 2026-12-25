@@ -74,6 +74,8 @@ each prompt instead plays that file's "items", completed app-server items such
 as commandExecution and fileChange, then answers with its "answer" text, with
 no child or other rows, so a capture can show an ordinary Codex turn.
 An optional "threadId" UUID gives that conversation the same ID across captures.
+A thread that CODEX_HOME/session_index.jsonl names, as Codex keeps the names
+given to its threads, has that name instead, with or without fixture-turn.json.
 An optional "running" object keeps the turn working instead: its items are
 reported completed at once, then its "plan" steps ({"step", "status"}), if
 any, and its own "items" as started, and the turn holds for its "seconds"
@@ -116,6 +118,8 @@ thread/goal/set, get and clear, as Codex does; without it those calls are
 unknown, as to an older Codex. A thread idle with an active goal starts its
 next turn by itself, after an interrupt too, and GOAL_TURNS finished turns
 complete the goal. Resuming the thread reports the goal, or that there is none.
+A thread/settings/update of the model and effort alone is taken for the turns
+after the running one, and reported when it changes them; null keeps what is set.
 """
 
 import sys
@@ -330,6 +334,22 @@ def rollout(codex_home, thread):
     if path is not None:
         require_fixture_home("CODEX_HOME", path)
     return path
+
+
+def saved_name(codex_home, thread):
+    """The name `thread` was last given in this home's session index, if any."""
+    path = Path(codex_home) / "session_index.jsonl"
+    if not path.is_file():
+        return None
+    name = None
+    for line in require_fixture_home("CODEX_HOME", path).read_text().splitlines():
+        try:
+            entry = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(entry, dict) and entry.get("id") == thread:
+            name = entry.get("thread_name") or name
+    return name
 
 
 def write_rollout(codex_home, thread, cwd):
@@ -629,7 +649,8 @@ class Scenario:
         child = thread == self.child
         latest = self.child_latest if child else self.latest
         active = latest and latest["status"] == "inProgress"
-        return {"id": thread, "name": "Child review" if child else self.name,
+        name = "Child review" if child else self.home and saved_name(self.home, thread) or self.name
+        return {"id": thread, "name": name,
                 "parentThreadId": self.thread if child else None,
                 "agentNickname": "Quinn" if child else None,
                 "status": {"type": "active" if active
@@ -1105,8 +1126,14 @@ class Scenario:
                 and (Path(codex_home) / "fixture-goals").is_file():
             return self._goal(identifier, method, params)
         elif method == "thread/settings/update" and params.keys() == {"threadId", "model", "effort"}:
-            self.model, self.reasoning = params["model"], params["effort"]
+            before = self.model, self.reasoning
+            self.model = params["model"] or self.model
+            self.reasoning = params["effort"] or self.reasoning
             result = {}
+            if (self.model, self.reasoning) != before:
+                after = [{"method": "thread/settings/updated", "params": {
+                    "threadId": self.thread,
+                    "threadSettings": {"model": self.model, "effort": self.reasoning}}}]
         elif method == "thread/settings/update" \
                 and params.keys() == {"threadId", "approvalPolicy", "sandboxPolicy"}:
             self.permissions = {"approvalPolicy": params["approvalPolicy"],

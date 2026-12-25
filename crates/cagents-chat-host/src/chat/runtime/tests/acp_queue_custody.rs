@@ -454,7 +454,7 @@ fn assert_successor(successor: Successor) {
         assert_eq!(blocks.len(), 3);
         assert_eq!(blocks[0]["text"], expected[0].text);
         assert_eq!(blocks[1]["type"], "resource_link");
-        assert_eq!(blocks[2]["text"], SECOND_DRAFT);
+        assert_eq!(blocks[2]["text"], format!("\n\n{SECOND_DRAFT}"));
         assert!(recovered.is_empty());
     } else {
         assert_eq!(
@@ -710,6 +710,9 @@ fn assert_manual_send(send: ManualSend, lost: Lost) {
         // The agent has them: only what was not sent is left to send.
         assert_eq!(recovered.as_ref(), left.as_slice(), "{send:?}");
         assert_eq!(shown[2..], sent_texts, "{send:?}");
+        for text in &mut sent_texts[1..] {
+            text.insert_str(0, "\n\n");
+        }
         assert_eq!(turn.prompts(), [vec![PROMPT.to_owned()], sent_texts]);
         return;
     }

@@ -14,6 +14,7 @@ pub mod commands;
 pub mod compact;
 pub mod devices;
 pub mod gh;
+mod handle;
 pub mod linear;
 pub mod messages;
 pub mod mobile_notify;
@@ -33,6 +34,7 @@ pub use candidates::CandidateCommand;
 pub use chat::ChatCommand;
 pub use commands::CommandCommand;
 pub use gh::GhCommand;
+pub use handle::{Handle, starts_an_id};
 pub use linear::LinearCommand;
 pub use messages::{AskArgs, InboxArgs, ReplyArgs, SendArgs};
 pub use providers::ProviderCommand;
@@ -315,11 +317,13 @@ pub enum TopCommand {
         caller_reports_startup_failure: bool,
     },
     /// Manage the projects every window shares.
+    #[command(alias = "projects")]
     Project {
         #[command(subcommand)]
         command: ProjectCommand,
     },
     /// Manage the channels every window shares.
+    #[command(alias = "channels")]
     Channel {
         #[command(subcommand)]
         command: ChannelCommand,
@@ -328,6 +332,7 @@ pub enum TopCommand {
     /// channel's with --channel.
     #[command(
         visible_alias = "ls",
+        aliases = ["session", "ps"],
         after_help = "Shows at most 20, one line each: those that need attention first, then the most recently active, and counts the rest. --limit 0 shows them all. Use --fields id,context to see context tokens, the compaction budget and the fraction used."
     )]
     Sessions(SessionsArgs),
@@ -347,6 +352,7 @@ pub enum TopCommand {
     },
     /// Message another agent.
     #[command(
+        aliases = ["message", "tell"],
         after_help = "A chat whose agent can take messages while it works gets the message during its turn. Other chats get it once they are idle. An agent in a terminal may have to read it with `cagents inbox`."
     )]
     Send(SendArgs),
@@ -394,6 +400,7 @@ pub enum TopCommand {
         command: CommandCommand,
     },
     /// Manage terminals the background service runs.
+    #[command(alias = "terminals")]
     Terminal {
         #[command(subcommand)]
         command: TerminalCommand,
@@ -423,6 +430,7 @@ pub enum TopCommand {
         command: ArtifactCommand,
     },
     /// See each account’s plan and remaining usage, and the calling agent’s context.
+    #[command(alias = "accounts")]
     Account {
         #[command(subcommand)]
         command: AccountCommand,
@@ -774,6 +782,10 @@ pub enum DaemonCommand {
     /// Print this executable's wire protocol version.
     #[command(after_help = "Contacts no background service.")]
     ProtocolVersion,
+    /// Print this installation's latest update and how it is going, for the
+    /// computer that started it.
+    #[command(hide = true)]
+    LatestUpdate,
     /// Print the schema of the shared-model store on disk.
     #[command(
         after_help = "Prints nothing if there is no store. Refuses while a background service runs."
@@ -814,10 +826,11 @@ pub enum TerminalCommand {
     },
     /// Read one terminal's full descriptor, including launch and recovery details.
     Show {
-        /// The terminal ID.
-        terminal_id: TerminalId,
+        /// The terminal's ID, or at least four characters of it.
+        terminal_id: Handle<TerminalId>,
     },
     /// Spawn a terminal with an optional argv-based command.
+    #[command(aliases = ["start", "create", "new"])]
     Spawn {
         /// Working directory for the terminal (defaults to the current directory).
         #[arg(long)]
@@ -826,27 +839,39 @@ pub enum TerminalCommand {
         #[arg(last = true, num_args = 1.., value_name = "COMMAND")]
         argv: Vec<String>,
     },
-    /// Write UTF-8 text to a terminal.
+    /// Type text into a terminal. Only --enter, or a line break in the text,
+    /// submits it.
     Write {
-        #[arg(help = "The terminal ID.")]
-        terminal_id: TerminalId,
-        #[arg(help = "UTF-8 text to write.")]
-        text: String,
+        #[arg(help = "The terminal's ID, or at least four characters of it.")]
+        terminal_id: Handle<TerminalId>,
+        #[arg(
+            allow_hyphen_values = true,
+            required_unless_present_any = ["file", "enter"],
+            help = "The text, which may begin with `-`; a lone `-` reads standard input."
+        )]
+        text: Option<String>,
+        /// Read the text from this file, or from standard input for `-`.
+        #[arg(long, value_name = "FILE", conflicts_with = "text")]
+        file: Option<PathBuf>,
+        /// Press Enter after the text, or alone without any.
+        #[arg(long)]
+        enter: bool,
     },
     /// Explicitly terminate a terminal.
     Close {
-        /// The terminal ID.
-        terminal_id: TerminalId,
+        /// The terminal's ID, or at least four characters of it.
+        terminal_id: Handle<TerminalId>,
     },
     /// Read a current immutable terminal snapshot.
+    #[command(alias = "read")]
     Snapshot {
-        /// The terminal ID.
-        terminal_id: TerminalId,
+        /// The terminal's ID, or at least four characters of it.
+        terminal_id: Handle<TerminalId>,
     },
     /// Wait until a current terminal snapshot contains text.
     Wait {
-        #[arg(help = "The terminal ID.")]
-        terminal_id: TerminalId,
+        #[arg(help = "The terminal's ID, or at least four characters of it.")]
+        terminal_id: Handle<TerminalId>,
         #[arg(long)]
         #[arg(help = "Text that must appear in the terminal snapshot.")]
         text: String,
@@ -913,13 +938,13 @@ pub enum ChannelCommand {
     /// pane.
     #[command(group(clap::ArgGroup::new("destination").required(true).args(["to", "new"])))]
     Move {
-        /// Full pane/session ID, agent ID or unique prefix, or unique agent
+        /// Full pane ID, session or agent ID or unique prefix, or unique agent
         /// name. A cagents terminal leaves it out to move its own pane.
         target: Option<String>,
-        /// Destination channel, in any open project (`channel list` shows
-        /// them).
+        /// Destination channel, in any open project: its title, its ID or at
+        /// least four characters of that (`channel list` shows them).
         #[arg(long)]
-        to: Option<ChannelId>,
+        to: Option<Handle<ChannelId>>,
         /// Make a channel with this title and move the pane into it: in the
         /// project the pane is shown in, or the one `--project` names.
         #[arg(long, value_name = "TITLE")]
@@ -929,6 +954,7 @@ pub enum ChannelCommand {
         project: Option<PathBuf>,
     },
     /// Create a channel in a project, with or without a window running.
+    #[command(aliases = ["create", "new"])]
     Spawn {
         /// Folder or Git repository the channel belongs to (defaults to the
         /// current directory).
@@ -956,8 +982,8 @@ pub enum ChannelCommand {
     /// Delete a channel in every window. Its chats and terminals keep running,
     /// so close them first.
     Close {
-        /// The shared channel ID.
-        channel_id: ChannelId,
+        /// The channel's title, its ID or at least four characters of that.
+        channel_id: Handle<ChannelId>,
     },
     /// Move a channel within its project's list in every window's sidebar:
     /// before or after another channel of the project, or to the top or
@@ -966,16 +992,17 @@ pub enum ChannelCommand {
     /// replaces it.
     #[command(group(clap::ArgGroup::new("place").required(true).args(["before", "after", "first", "last"])))]
     Order {
-        /// The shared channel ID (`channel list` shows them). A cagents
-        /// terminal leaves it out to move the channel showing its own pane.
+        /// The channel's title, its ID or at least four characters of that
+        /// (`channel list` shows them). A cagents terminal leaves it out to
+        /// move the channel showing its own pane.
         #[arg(long)]
-        channel: Option<ChannelId>,
-        /// Put it just above this channel.
+        channel: Option<Handle<ChannelId>>,
+        /// Put it just above this channel, named the same ways.
         #[arg(long, value_name = "CHANNEL")]
-        before: Option<ChannelId>,
-        /// Put it just below this channel.
+        before: Option<Handle<ChannelId>>,
+        /// Put it just below this channel, named the same ways.
         #[arg(long, value_name = "CHANNEL")]
-        after: Option<ChannelId>,
+        after: Option<Handle<ChannelId>>,
         /// Put it at the top of the project's list.
         #[arg(long)]
         first: bool,
@@ -995,9 +1022,10 @@ pub enum ChannelCommand {
             value_parser = parse_given_name
         )]
         name: Option<String>,
-        /// The shared channel ID (`channel list` shows them).
+        /// The channel's title, its ID or at least four characters of that
+        /// (`channel list` shows them).
         #[arg(long)]
-        channel: Option<ChannelId>,
+        channel: Option<Handle<ChannelId>>,
         /// Remove the name you gave. The channel then shows any other name
         /// it was given, or else its automatic title.
         #[arg(long)]
@@ -1022,7 +1050,7 @@ pub enum PaneCommand {
             value_parser = parse_given_name
         )]
         name: Option<String>,
-        /// Full pane/session ID, agent ID or unique prefix, or unique agent
+        /// Full pane ID, session or agent ID or unique prefix, or unique agent
         /// name. A cagents terminal leaves it out to name its own pane.
         #[arg(long)]
         pane: Option<String>,
@@ -1041,7 +1069,7 @@ pub enum PaneCommand {
     /// person's later drag replaces it.
     #[command(group(clap::ArgGroup::new("place").required(true).args(["before", "after", "first", "last"])))]
     Order {
-        /// Full pane/session ID, agent ID or unique prefix, or unique agent
+        /// Full pane ID, session or agent ID or unique prefix, or unique agent
         /// name. A cagents terminal leaves it out to move its own pane.
         #[arg(long)]
         pane: Option<String>,
@@ -1066,7 +1094,7 @@ pub enum PaneCommand {
         /// The share of the strip: `0.5`, `50%` or `1/2`.
         #[arg(value_parser = crate::workspace_model::arrange::parse_width)]
         width: f32,
-        /// Full pane/session ID, agent ID or unique prefix, or unique agent
+        /// Full pane ID, session or agent ID or unique prefix, or unique agent
         /// name. A cagents terminal leaves it out to size its own pane.
         #[arg(long)]
         pane: Option<String>,
@@ -1083,9 +1111,10 @@ pub enum PaneCommand {
         /// whose column is ignored.
         #[arg(value_parser = parse_file_target)]
         target: FileTarget,
-        /// Open it in this channel rather than the one showing your pane.
+        /// Open it in this channel, by title or ID, rather than the one
+        /// showing your pane.
         #[arg(long)]
-        channel: Option<ChannelId>,
+        channel: Option<Handle<ChannelId>>,
     },
 }
 

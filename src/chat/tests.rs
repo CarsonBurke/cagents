@@ -149,11 +149,16 @@ fn a_move_to_another_account_reads_as_the_line_it_opens_with() {
             assert_eq!(summary, notice);
             assert!(body.starts_with(why));
             assert_eq!(super::OpeningTitle::from_text(&sent), None);
+            // With more after it, somebody else wrote some of it.
+            let more = format!("{sent}\n\nNow the tests.");
+            assert_eq!(internal_prompt(&item(&more)), None);
+            assert_eq!(super::OpeningTitle::from_text(&more), None);
         }
     }
     for other in [
         format!("Two\nlines\n\n{CONTINUE_ON_ACCOUNT}"),
         format!("What does this mean?\n\n> {CONTINUE_ON_ACCOUNT}"),
+        format!("What does this mean?\n\n{CONTINUE_ON_ACCOUNT}"),
         CONTINUE_ON_ACCOUNT.to_owned(),
     ] {
         assert_eq!(internal_prompt(&item(&other)), None, "{other:?}");
@@ -201,6 +206,8 @@ fn going_on_after_a_cut_says_that_nobody_asked_for_it() {
         let text = continue_after_cut("15:03 on 24 December", &cut);
         assert!(text.contains(CARRY_ON));
         assert_eq!(text.contains("went down"), went_down);
+        let more = format!("{text}\n\nNow the tests.");
+        assert_eq!(super::prompt_end(&more), Some(text.len()));
         let asked = Item {
             id: "prompt".into(),
             role: Role::User,
@@ -1391,12 +1398,24 @@ fn claude_settings_sandbox_reads_all_four_layers_and_fails_closed() {
     )
     .unwrap();
     assert_eq!(check(&recipe, &[]), ClaudeSandbox::Enabled);
-    // `--setting-sources ""` and `--bare` skip user/project/local layers.
+    // `--setting-sources ""` skips the user/project/local layers, also beside
+    // `--bare` or `--safe-mode`, which skip none themselves.
     assert_eq!(
         check(&recipe, &["--setting-sources", ""]),
         ClaudeSandbox::Disabled
     );
-    assert_eq!(check(&recipe, &["--bare"]), ClaudeSandbox::Disabled);
+    for switch in ["--bare", "--safe-mode"] {
+        assert_eq!(
+            check(&recipe, &[switch]),
+            ClaudeSandbox::Enabled,
+            "{switch}"
+        );
+        assert_eq!(
+            check(&recipe, &[switch, "--setting-sources", ""]),
+            ClaudeSandbox::Disabled,
+            "{switch}"
+        );
+    }
 
     // 2. Project layer (ancestor and cwd `.claude/settings.json`).
     std::fs::create_dir_all(parent.join(".claude")).unwrap();
@@ -1406,6 +1425,12 @@ fn claude_settings_sandbox_reads_all_four_layers_and_fails_closed() {
     )
     .unwrap();
     assert_eq!(check(&recipe, &[]), ClaudeSandbox::Disabled);
+    // Beside `--bare`, the project layer counts unless the sources leave it out.
+    assert_eq!(check(&recipe, &["--bare"]), ClaudeSandbox::Disabled);
+    assert_eq!(
+        check(&recipe, &["--bare", "--setting-sources", "user"]),
+        ClaudeSandbox::Enabled
+    );
     std::fs::create_dir_all(project.join(".claude")).unwrap();
     std::fs::write(
         project.join(".claude/settings.json"),
@@ -1426,6 +1451,7 @@ fn claude_settings_sandbox_reads_all_four_layers_and_fails_closed() {
     )
     .unwrap();
     assert_eq!(check(&recipe, &[]), ClaudeSandbox::Disabled);
+    assert_eq!(check(&recipe, &["--bare"]), ClaudeSandbox::Disabled);
     std::fs::write(
         user_config.join("settings.local.json"),
         r#"{"sandbox":{"enabled":true}}"#,
@@ -1440,12 +1466,41 @@ fn claude_settings_sandbox_reads_all_four_layers_and_fails_closed() {
     )
     .unwrap();
     assert_eq!(
-        check(&recipe_at(child_of_home), &[]),
+        check(&recipe_at(child_of_home.clone()), &[]),
         ClaudeSandbox::Disabled
     );
     // Running directly in HOME does read HOME/.claude/settings.local.json.
     assert_eq!(check(&recipe_at(home.clone()), &[]), ClaudeSandbox::Enabled);
     std::fs::remove_file(user_config.join("settings.local.json")).unwrap();
+    // With a settings directory of its own, a session running directly in HOME
+    // reads HOME/.claude/settings.json as its project's; a descendant doesn't.
+    let with_own_settings = |cwd: std::path::PathBuf| {
+        let mut recipe = recipe_at(cwd);
+        recipe.unset_environment.remove("CLAUDE_CONFIG_DIR");
+        recipe.environment.insert(
+            "CLAUDE_CONFIG_DIR".into(),
+            directory.path().join("account").display().to_string(),
+        );
+        recipe
+    };
+    std::fs::write(
+        user_config.join("settings.json"),
+        r#"{"sandbox":{"enabled":true}}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        check(&with_own_settings(home.clone()), &[]),
+        ClaudeSandbox::Enabled
+    );
+    assert_eq!(
+        check(&with_own_settings(child_of_home), &[]),
+        ClaudeSandbox::Disabled
+    );
+    std::fs::write(
+        user_config.join("settings.json"),
+        r#"{"sandbox":{"enabled":false}}"#,
+    )
+    .unwrap();
 
     // 4. CLI `--settings`: inline attribution JSON does not false-positive,
     // inline sandbox JSON enables, file path works, missing file fails closed.

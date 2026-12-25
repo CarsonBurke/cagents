@@ -1,6 +1,7 @@
 //! Starting terminals, and one terminal's input and presentation.
 
 use super::*;
+use crate::host::agent_execution::console_operator::{Ends, typing};
 
 pub(super) fn agent_activity(
     host: &SharedHost,
@@ -127,7 +128,8 @@ pub(super) fn input(
         ));
     }
     let handle = host.presentation().surface_handle(client_id, terminal_id)?;
-    handle.input(bytes).map_err(send_error)?;
+    let ends = Ends::bytes(&bytes);
+    typing(host, client_id, terminal_id, ends, || handle.input(bytes)).map_err(send_error)?;
     Ok((ServerResponse::Accepted, Vec::new(), false))
 }
 
@@ -146,8 +148,12 @@ pub(super) fn paste(
         ));
     }
     let handle = host.presentation().surface_handle(client_id, terminal_id)?;
+    let ends = Ends::paste(&text);
     let pasted = !text.is_empty();
-    handle.paste(text, origin).map_err(send_error)?;
+    typing(host, client_id, terminal_id, ends, || {
+        handle.paste(text, origin)
+    })
+    .map_err(send_error)?;
     if pasted {
         // The worker moves only its own view, which a scrolled client left.
         host.presentation().return_to_bottom(client_id, terminal_id);
@@ -173,7 +179,8 @@ pub(super) fn key(
         ));
     }
     let handle = host.presentation().surface_handle(client_id, terminal_id)?;
-    handle.key(input).map_err(send_error)?;
+    let ends = Ends::key(&input);
+    typing(host, client_id, terminal_id, ends, || handle.key(input)).map_err(send_error)?;
     Ok((ServerResponse::Accepted, Vec::new(), false))
 }
 

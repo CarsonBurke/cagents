@@ -1,9 +1,11 @@
 //! Explicit user management of daemon-owned schedules. Revision and request
 //! identities make confirmations and retries independent of CLI process life.
 use super::*;
+use cagents::agent_execution::Surface;
 use cagents::automations::{
-    Automation, Definition, HistoryCursor, Request, Response, StartProblem, Visibility,
+    Automation, Definition, HistoryCursor, Request, Response, SessionMode, StartProblem, Visibility,
 };
+use uuid::Uuid;
 
 pub(super) fn execute(command: AutomationCommand) -> Result<CommandOutput, AppError> {
     execute_with_context(command, &ServiceRequestContext::capture())
@@ -42,6 +44,19 @@ pub(super) fn execute_with_context(
         _ => None,
     };
     let (name, request) = request(command)?;
+    let proposed = match &request {
+        Request::Propose { request, .. } => Some(*request),
+        _ => None,
+    };
+    // The request may have arrived, and its ID have been made up here.
+    let retryable = |error| match proposed {
+        Some(key) => super::commands::retry_error(
+            error,
+            &format!("Retry the same request from this folder with --request-id {key}"),
+            json!({"request_id": key}),
+        ),
+        None => error,
+    };
     if (unchanged.is_some() || !request.allowed_from_hosted_conversation())
         && context.hosted_agent()
     {
@@ -63,7 +78,7 @@ pub(super) fn execute_with_context(
                 error.message.push('\n');
                 error.message.push_str(&confirm_folder_hint(&automation));
             }
-            return Err(error);
+            return Err(retryable(error));
         }
     };
     if let Some(revision) = unchanged {
@@ -109,7 +124,9 @@ pub(super) fn execute_with_context(
                         until,
                     )
                 })
-            })? {
+            })
+            .map_err(retryable)?
+            {
                 Some(current) => reply = current,
                 None => break,
             }
@@ -432,18 +449,19 @@ fn history_human(history: &cagents::automations::HistoryPage, again: &str, now_m
                     .filter(|_| !run.awaited_answer())
                     .map_or("", |skip| skip.why().trim_end_matches('.'))
                     .to_owned();
-                if let Some(diagnostic) = &run.diagnostic {
+                if let Some(note) = run.note() {
                     if !detail.is_empty() {
                         detail.push_str(": ");
                     }
-                    detail.push_str(diagnostic);
+                    detail.push_str(note);
                 }
                 if detail.is_empty()
                     && let Some(said) = &run.said
                 {
                     detail.push_str(said);
                 }
-                if run.release_pending {
+                // One whose subagents are at work says so.
+                if run.release_pending && !run.awaits_subagents() {
                     if !detail.is_empty() {
                         detail.push_str("; ");
                     }
@@ -493,13 +511,14 @@ fn detail_human(
     // One skipped for a run that asked something says so in its diagnostic.
     let skip = firing.skip.as_ref().filter(|_| !firing.awaited_answer());
     lines.extend(skip.map(|skip| skip.why().to_owned()));
-    lines.extend(firing.diagnostic.clone());
+    lines.extend(firing.note().map(str::to_owned));
     if let Some(result) = result {
-        if !result.text.is_empty() {
+        // Until its subagents are done, its diagnostic says so instead.
+        if !result.text.is_empty() && !firing.awaits_subagents() {
             lines.push(result.text.clone());
         }
         if let Some(diagnostic) = &result.diagnostic
-            && firing.diagnostic.as_ref() != Some(diagnostic)
+            && firing.note() != Some(diagnostic.as_str())
         {
             lines.push(diagnostic.clone());
         }
@@ -601,15 +620,15 @@ fn request(command: AutomationCommand) -> Result<(&'static str, Request), AppErr
         } => (
             "automation.propose",
             Request::Propose {
-                request: request_id,
-                definition: read_definition(&definition)?,
+                request: request_id.unwrap_or_else(Uuid::new_v4),
+                definition: read_new_definition(&definition)?,
             },
         ),
         AutomationCommand::Proposal { id, .. } => ("automation.proposal", Request::Proposal { id }),
         AutomationCommand::Create { definition } => (
             "automation.create",
             Request::Create {
-                definition: read_definition(&definition)?,
+                definition: read_new_definition(&definition)?,
             },
         ),
         AutomationCommand::List { after, limit } => (
@@ -630,7 +649,8 @@ fn request(command: AutomationCommand) -> Result<(&'static str, Request), AppErr
                 Some(definition) => Request::Edit {
                     id,
                     revision,
-                    definition: read_definition(&definition)?,
+                    // Filled in, a field left out would change what is saved.
+                    definition: read_definition(&definition, |_| {})?,
                 },
                 // The definition to save again; see `execute_with_context`.
                 None => Request::Show { id },
@@ -724,18 +744,83 @@ fn request(command: AutomationCommand) -> Result<(&'static str, Request), AppErr
     })
 }
 
-fn read_definition(path: &Path) -> Result<Definition, AppError> {
+/// The definition of an automation to add, which may leave out where and how
+/// its agent works.
+fn read_new_definition(path: &Path) -> Result<Definition, AppError> {
+    // Another device has no such folder.
+    let here = if cagents::device::is_remote() {
+        None
+    } else {
+        std::env::current_dir().ok()
+    };
+    read_definition(path, |definition| {
+        fill_in(definition, here.as_deref().and_then(Path::to_str));
+    })
+}
+
+/// Has the agent of a new `definition` work in `here`, in a chat, and each run
+/// in a new one, as far as it says nothing else.
+fn fill_in(definition: &mut Value, here: Option<&str>) {
+    let Some(fields) = definition.as_object_mut() else {
+        return;
+    };
+    fields
+        .entry("session_mode")
+        .or_insert_with(|| json!(SessionMode::Fresh));
+    let Some(agent) = fields.get_mut("agent").and_then(Value::as_object_mut) else {
+        return;
+    };
+    agent
+        .entry("surface")
+        .or_insert_with(|| json!(Surface::Chat));
+    let Some(target) = agent
+        .entry("target")
+        .or_insert_with(|| json!({}))
+        .as_object_mut()
+    else {
+        return;
+    };
+    // Naming one of the two names the other.
+    let folder = target
+        .get("directory")
+        .or_else(|| target.get("repository"))
+        .cloned()
+        .or_else(|| here.map(Value::from));
+    if let Some(folder) = folder {
+        for field in ["repository", "directory"] {
+            target.entry(field).or_insert_with(|| folder.clone());
+        }
+    }
+}
+
+/// The automation definition in the file at `path`, with what `complete` fills
+/// in, refusing a field automations don't have: a misspelled `precheck` would
+/// otherwise be dropped and every occurrence would run without one.
+fn read_definition(path: &Path, complete: impl FnOnce(&mut Value)) -> Result<Definition, AppError> {
     #[derive(serde::Deserialize)]
     struct DefinitionInput {
         visibility: Option<Visibility>,
         #[serde(flatten)]
         definition: Definition,
     }
+    let invalid =
+        |error: serde_json::Error| invalid_definition("automation_definition", "automation", error);
+    let bytes = definition_bytes(path, "automation_definition", "automation")?;
     let DefinitionInput {
         visibility,
         mut definition,
-    } = read_json_definition(path, "automation_definition", "automation")?;
+    } = parse_definition(&bytes, complete).map_err(invalid)?;
     definition.visibility = visibility;
+    let mut known = serde_json::to_value(&definition).map_err(invalid)?;
+    // Left out where they say nothing, and `channel` is `placement` by its
+    // earlier name.
+    for field in ["reuse_minutes", "account_chosen", "visibility", "builtin"] {
+        if known.get(field).is_none() {
+            known[field] = Value::Null;
+        }
+    }
+    known["agent"]["target"]["channel"] = Value::Null;
+    refuse_unknown_fields(&bytes, &known, "automation_definition")?;
     definition
         .validate()
         .map_err(|e| AppError::new("automation_definition", e))?;
@@ -745,7 +830,7 @@ fn read_definition(path: &Path) -> Result<Definition, AppError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use uuid::Uuid;
+    use crate::control::tests::definition_in_help;
 
     #[test]
     fn readable_automation_lists_have_headers_empty_states_and_plain_values() {
@@ -1038,7 +1123,7 @@ mod tests {
             serde_json::to_value(&page).unwrap()["firings"][0]["created_ms"],
             60_000
         );
-        assert_eq!(FiringState::Interrupted.label(), "Outcome uncertain");
+        assert_eq!(FiringState::Interrupted.label(), "Outcome unknown");
         assert_eq!(FiringState::Waiting.label(), "Waiting for input");
 
         // Old stored JSON has no aggregation field and keeps the old output.
@@ -1060,6 +1145,28 @@ mod tests {
             ),
             human,
         );
+        let mut at_work = page.firings[0].clone();
+        at_work.state = FiringState::Succeeded;
+        at_work.skip = None;
+        at_work.said = Some("Started two agents.".into());
+        at_work.diagnostic = Some(cagents::automations::SUBAGENTS_AT_WORK.into());
+        let history = |firing: &Firing| {
+            let firings = vec![firing.clone()];
+            let page = HistoryPage {
+                firings,
+                next: None,
+            };
+            history_human(&page, "cagents automation history", 120_000)
+        };
+        let human = history(&at_work);
+        assert!(
+            human.trim_end().ends_with("may have more to say."),
+            "{human}"
+        );
+        // Let go of by a release that doesn't know the sentence.
+        at_work.release_pending = false;
+        let human = history(&at_work);
+        assert!(human.trim_end().ends_with("Started two agents."), "{human}");
         for (count, last, now, expected) in [
             (
                 1,
@@ -1397,16 +1504,186 @@ mod tests {
         let path = directory.path().join("definition.json");
         std::fs::write(&path, vec![b' '; MAX_DEFINITION_BYTES as usize + 1]).unwrap();
         assert!(
-            read_definition(&path)
+            read_new_definition(&path)
                 .unwrap_err()
                 .message
                 .contains("exceeds 2 MiB")
         );
     }
 
+    /// Read without a word, `pre_check` left every run without its check.
     #[test]
-    fn automation_proposals_require_a_stable_retry_identity_and_bound_waits() {
-        assert!(parse(&["cagents", "automation", "propose", "--definition", "-"]).is_err());
+    fn a_misspelled_automation_field_is_refused_where_it_was_written() {
+        let read = |definition: &Value| {
+            let file = tempfile::NamedTempFile::new().unwrap();
+            serde_json::to_writer(&file, definition).unwrap();
+            read_definition(file.path(), |_| {})
+        };
+        // The user guide's.
+        let guide = json!({
+            "name": "Daily review",
+            "prompt": "Review the changes and summarize risks.",
+            "agent": {
+                "provider": "Claude",
+                "account": null,
+                "target": {
+                    "repository": "/absolute/project",
+                    "directory": "/absolute/project",
+                    "channel": null
+                },
+                "surface": "Chat",
+                "model": null,
+                "permission_mode": null,
+                "reasoning_effort": null
+            },
+            "schedule": {
+                "pattern": { "daily": { "hour": 9, "minute": 0 } },
+                "timezone": "America/Vancouver"
+            },
+            "session_mode": "fresh",
+            "precheck": null
+        });
+        let accepted = read(&guide).unwrap();
+        // As `automation show` prints it, and with what it leaves out.
+        let shown = serde_json::to_value(&accepted).unwrap();
+        assert!(read(&shown).is_ok());
+        let mut full = guide.clone();
+        full["agent"]["target"]["channel"] = json!(Uuid::from_u128(7));
+        full["precheck"] = json!({"command": "true", "timeout_seconds": 5});
+        full["session_mode"] = json!("reuse");
+        full["reuse_minutes"] = json!(30);
+        full["account_chosen"] = json!(false);
+        full["visibility"] = json!("headless");
+        full["builtin"] = Value::Null;
+        assert!(read(&full).is_ok());
+
+        let refusal = |definition: &Value| read(definition).err().map(|error| error.message);
+        let mut misspelled = guide.clone();
+        misspelled["pre_check"] = json!({"command": "true", "timeout_seconds": 5});
+        assert!(
+            refusal(&misspelled)
+                .unwrap()
+                .starts_with("Unknown field \"pre_check\". It takes "),
+        );
+        let mut misspelled = guide;
+        misspelled["agent"]["permission-mode"] = json!("plan");
+        assert_eq!(
+            refusal(&misspelled).unwrap(),
+            "Unknown field \"permission-mode\" in agent. It takes account, model, \
+             permission_mode, provider, reasoning_effort, surface, target"
+        );
+    }
+
+    #[test]
+    fn a_new_definition_works_here_in_new_chats_unless_it_says_otherwise() {
+        let mut written: Value =
+            serde_json::from_str(&definition_in_help(&["automation", "propose"])).unwrap();
+        let read = |written: &Value| -> Definition {
+            let mut definition = written.clone();
+            fill_in(&mut definition, Some("/here"));
+            let definition: Definition =
+                parse_definition(&serde_json::to_vec(&definition).unwrap(), |_| {}).unwrap();
+            definition.validate().unwrap();
+            definition
+        };
+        let folders = |definition: &Definition| {
+            let target = &definition.agent.target;
+            (target.repository.clone(), target.directory.clone())
+        };
+        let definition = read(&written);
+        assert_eq!(folders(&definition), ("/here".into(), "/here".into()));
+        assert_eq!(definition.agent.surface, Surface::Chat);
+        assert_eq!(definition.session_mode, SessionMode::Fresh);
+
+        written["agent"]["surface"] = json!("Terminal");
+        written["agent"]["target"] = json!({"repository": "/there"});
+        written["session_mode"] = json!("reuse");
+        let definition = read(&written);
+        assert_eq!(folders(&definition), ("/there".into(), "/there".into()));
+        assert_eq!(definition.agent.surface, Surface::Terminal);
+        assert_eq!(definition.session_mode, SessionMode::Reuse);
+
+        written["agent"]["target"] = json!({"repository": "/there", "directory": "/there/tree"});
+        assert_eq!(
+            folders(&read(&written)),
+            ("/there".into(), "/there/tree".into())
+        );
+    }
+
+    #[test]
+    fn a_misspelled_or_misplaced_field_is_refused_rather_than_filled_in() {
+        let written: Value =
+            serde_json::from_str(&definition_in_help(&["automation", "create"])).unwrap();
+        let read = |written: &Value| {
+            let file = tempfile::NamedTempFile::new().unwrap();
+            serde_json::to_writer(&file, written).unwrap();
+            read_new_definition(file.path())
+        };
+        let mut session = written.clone();
+        session["session-mode"] = json!("reuse");
+        let mut folder = written.clone();
+        folder["agent"]["directory"] = json!("/there");
+        let mut target = written.clone();
+        target["agent"]["target"] = json!({"repo": "/there"});
+        for (definition, refusal) in [
+            (session, "Unknown field \"session-mode\". It takes "),
+            (folder, "Unknown field \"directory\" in agent. It takes "),
+            (target, "Unknown field \"repo\" in agent.target. It takes "),
+        ] {
+            let error = read(&definition).unwrap_err();
+            assert!(error.message.starts_with(refusal), "{}", error.message);
+        }
+
+        let mut whole = written;
+        whole["agent"]["target"] =
+            json!({"repository": "/there", "directory": "/there", "channel": null});
+        whole["agent"]["account"] = Value::Null;
+        whole["session_mode"] = json!("reuse");
+        whole["reuse_minutes"] = json!(30);
+        whole["account_chosen"] = json!(false);
+        whole["visibility"] = json!("headless");
+        whole["builtin"] = Value::Null;
+        whole["precheck"] = Value::Null;
+        let read = read(&whole).unwrap();
+        assert_eq!(read.reuse_minutes, Some(30));
+        assert_eq!(read.visibility, Some(Visibility::Headless));
+    }
+
+    #[test]
+    fn an_edit_must_name_every_field() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), definition_in_help(&["automation", "create"])).unwrap();
+        assert!(read_new_definition(file.path()).is_ok());
+        let error = read_definition(file.path(), |_| {}).unwrap_err();
+        assert!(error.message.contains("missing field"), "{}", error.message);
+        assert!(
+            error
+                .message
+                .ends_with("automation create --help` shows a definition"),
+            "{}",
+            error.message
+        );
+    }
+
+    #[test]
+    fn automation_proposals_take_a_retry_identity_and_bound_waits() {
+        assert!(matches!(
+            parse(&[
+                "cagents",
+                "automation",
+                "propose",
+                "--definition",
+                "-",
+                "--timeout",
+                "5"
+            ])
+            .unwrap(),
+            AutomationCommand::Propose {
+                request_id: None,
+                wait_seconds: 5,
+                ..
+            }
+        ));
         let id = Uuid::new_v4().to_string();
         let parsed = parse(&[
             "cagents",
@@ -1423,7 +1700,7 @@ mod tests {
         .unwrap();
         assert!(
             matches!(parsed,AutomationCommand::Propose {request_id,wait:true,wait_seconds:30,..}
-            if request_id.to_string()==id)
+            if request_id.is_some_and(|key| key.to_string() == id))
         );
         assert!(
             parse(&[

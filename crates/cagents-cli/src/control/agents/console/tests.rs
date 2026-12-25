@@ -1,5 +1,35 @@
 use super::*;
 
+/// A terminal drops what a line holds past its limit and says nothing, so half
+/// a prompt would be sent as if it were all of it.
+#[test]
+fn a_line_the_terminal_may_have_cut_is_not_sent() {
+    let mut cut = vec![b'a'; TERMINAL_LINE_BYTES];
+    cut.extend_from_slice(b"\nnext\n");
+    let mut reader = cut.as_slice();
+    assert_eq!(read_line(&mut reader, true), Line::Cut);
+    assert_eq!(read_line(&mut reader, true), Line::Text("next".into()));
+    assert_eq!(read_line(&mut reader, true), Line::Ended(None));
+
+    // Cut inside a character, it closed the console.
+    let mut split = vec![b'a'; TERMINAL_LINE_BYTES - 1];
+    split.extend_from_slice(&"é".as_bytes()[..1]);
+    split.push(b'\n');
+    assert_eq!(read_line(&mut split.as_slice(), true), Line::Cut);
+    assert_eq!(read_line(&mut split.as_slice(), false), Line::NotText);
+
+    // A shorter line is whole, and so is any that didn't come by a terminal.
+    let whole = |length| format!("{}\r\n", "a".repeat(length));
+    assert_eq!(
+        read_line(&mut whole(TERMINAL_LINE_BYTES - 2).as_bytes(), true),
+        Line::Text("a".repeat(TERMINAL_LINE_BYTES - 2))
+    );
+    assert_eq!(
+        read_line(&mut whole(TERMINAL_LINE_BYTES).as_bytes(), false),
+        Line::Text("a".repeat(TERMINAL_LINE_BYTES))
+    );
+}
+
 /// Feeds the transcript through `frames` and returns what each one prints.
 fn console_output(frames: &[&str]) -> Vec<String> {
     let mut transcript = ConsoleTranscript::default();

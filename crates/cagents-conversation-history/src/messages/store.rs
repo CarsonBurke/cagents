@@ -256,6 +256,23 @@ impl Store {
         self.wipe_rest()
     }
 
+    /// Keeps the number that the file system of each transcript has now, by
+    /// which [`Known::deleted`] goes.
+    pub(super) fn renumber(&mut self, transcripts: &[(PathBuf, u64)]) -> Result<(), Trouble> {
+        if transcripts.is_empty() {
+            return Ok(());
+        }
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        for (path, device) in transcripts {
+            tx.prepare_cached("UPDATE transcripts SET device = ?2 WHERE path = ?1")?
+                .execute(params![bytes(path), device.cast_signed()])?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Has what was deleted overwritten in the file now, rather than when it
     /// is next tidied. While a search reads the file, that is left for the
     /// next call.

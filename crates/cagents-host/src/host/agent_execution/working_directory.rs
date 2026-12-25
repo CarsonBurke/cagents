@@ -41,6 +41,15 @@ pub(in crate::host) fn open(path: &Path) -> Result<Arc<File>, String> {
         .ok_or_else(|| format!("Cannot hold the directory {} open", path.display()))
 }
 
+/// Whether `path`, which did not open, names nothing any more. One that can't
+/// be looked at, or that a link stands in the way of, may well be there.
+pub(in crate::host) fn is_gone(path: &Path) -> bool {
+    link_in(path).is_none()
+        && path
+            .symlink_metadata()
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+}
+
 /// The outermost link in `path`, to say why it did not open. The refusal does
 /// not depend on it: the open decides, and this only names what it met.
 fn link_in(path: &Path) -> Option<PathBuf> {
@@ -98,7 +107,12 @@ pub(in crate::host) fn ensure_in_project(
         .iter()
         .any(|project| project.repository == repository)
     {
-        return Err("The target project is not open".into());
+        return Err(format!(
+            "The target project is not open. `cagents project open {}` opens it",
+            crate::process::shell_quote(
+                &crate::workspace_model::primary_checkout(repository).to_string_lossy()
+            )
+        ));
     }
     let containing = crate::project_location::place_among(directory, projects).project;
     if containing.as_deref() != Some(repository) {
@@ -489,9 +503,13 @@ mod tests {
             Ok(())
         );
 
+        let closed = root.join("closed");
         assert_eq!(
-            ensure_in_project(&checkout, &root.join("closed"), &as_git).unwrap_err(),
-            "The target project is not open"
+            ensure_in_project(&checkout, &closed, &as_git).unwrap_err(),
+            format!(
+                "The target project is not open. `cagents project open {}` opens it",
+                closed.display()
+            )
         );
     }
 }

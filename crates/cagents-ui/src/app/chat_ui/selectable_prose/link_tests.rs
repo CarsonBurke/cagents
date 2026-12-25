@@ -332,8 +332,14 @@ fn space_moves_to_a_pull_requests_card_and_escape_returns() {
     let mut page = two_paragraphs();
     let links = page.links().len();
     page.tab();
-    for opens in [space(), key(Named::ContextMenu, Code::ContextMenu)] {
-        let (messages, captured) = page.sends(opens);
+    let (messages, captured) = page.sends(key(Named::ContextMenu, Code::ContextMenu));
+    assert!(
+        messages.is_empty() && !captured,
+        "it is left to the text's menu"
+    );
+    assert_eq!(page.focused(), Some(0));
+    for _ in 0..2 {
+        let (messages, captured) = page.sends(space());
         assert!(messages.is_empty() && captured);
         page.draws_a_frame();
         assert!(page.stops().len() > links, "the card's controls are stops");
