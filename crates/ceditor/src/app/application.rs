@@ -2773,13 +2773,20 @@ impl Application for Editor {
                 .into();
             // Let the shared toolbar own its height: its Find/replace strip
             // is a complete row below the file and shell action groups.
-            if let Some(toolbar) = repository_widget::selected_file_toolbar_mapped_with(
+            if let Some(toolbar) = repository_widget::selected_file_chrome_mapped_with(
                 tab.id,
                 &tab.runtime,
                 Some(trailing),
                 &self.shortcuts.chords(),
                 self.shortcuts.tab_focus(self.tab_moves_focus),
-                [false, true].map(|forward| tab.review.goes_past_changes(&tab.runtime, forward)),
+                tab.runtime
+                    .shows_diff()
+                    .then(|| repository_widget::DiffReview {
+                        stepper: None,
+                        action: None,
+                        files: [false, true]
+                            .map(|forward| tab.review.goes_past_changes(&tab.runtime, forward)),
+                    }),
                 Message::Repository,
             ) {
                 editor.push(toolbar);
