@@ -633,17 +633,103 @@ fn a_crashed_codex_chats_receipt_is_found_once_it_runs_again() {
         restarted.prior_execution(&resumed, &resumed, Uuid::new_v4()),
         Some(execution)
     );
+    // Under another account, or closed and reopened, the chat has a new ID.
+    let mut successor = resumed.clone();
+    successor.id = TerminalId::new();
+    assert_eq!(
+        restarted.prior_execution(&successor, &successor, Uuid::new_v4()),
+        Some(execution)
+    );
+    assert_eq!(
+        restarted.read(&successor, Some(execution)).unwrap(),
+        ReceiptLookup::Found(b"held".to_vec())
+    );
     let mut other = resumed.clone();
     other.launch.session_id = Some("another thread".into());
     assert_eq!(
         restarted.prior_execution(&other, &other, Uuid::new_v4()),
         None
     );
-    restarted.commit(&resumed, None, [1; 32]).unwrap();
+    restarted.commit(&successor, None, [1; 32]).unwrap();
     assert_eq!(
         restarted.read(&resumed, Some(execution)).unwrap(),
         ReceiptLookup::MissingSource
     );
+}
+
+/// Codex can crash again before any window has taken what it left the first
+/// time. One receipt then holds all of it, each message once.
+#[test]
+fn a_second_crash_keeps_its_queue_behind_the_first() {
+    let root = tempfile::tempdir_in("/var/tmp").unwrap();
+    let mut first = archived_source();
+    first.launch.provider = crate::agent::Provider::Codex;
+    first.launch.session_id = Some("thread".into());
+    let mut second = first.clone();
+    second.id = TerminalId::new();
+    let message = |id: &str| QueuedMessage::new(id.into(), format!("text of {id}"));
+    let queue = |ids: &[&str]| ExitedQueue {
+        messages: ids.iter().map(|id| message(id)).collect(),
+        account_scope: None,
+        confirmed_session: None,
+    };
+    let archive = Archive::new(root.path(), "b".into());
+    let keep = |chat: &Session, execution, queue| {
+        archive.retain_after_earlier(chat.clone(), chat.clone(), execution, queue)
+    };
+    let kept = |archive: &Archive, execution| {
+        let ReceiptLookup::Found(bytes) = archive.read(&second, Some(execution)).unwrap() else {
+            panic!("the queue was not kept");
+        };
+        let queue: ExitedQueue = postcard::from_bytes(&bytes).unwrap();
+        queue
+            .messages
+            .into_iter()
+            .map(|message| message.id)
+            .collect::<Vec<_>>()
+    };
+    let [one, two, three] = [Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4()];
+    keep(&first, one, queue(&["a", "b"])).unwrap();
+    // An attempt that did not start is made again.
+    for _ in 0..2 {
+        keep(&second, two, queue(&["b", "c"])).unwrap();
+        assert_eq!(kept(&archive, two), ["a", "b", "c"]);
+    }
+    assert_eq!(archive.state.lock().unwrap().entries.len(), 1);
+    assert_eq!(archive.prior_execution(&second, &second, three), Some(two));
+
+    // Too many together: nothing changes.
+    let many: Vec<String> = (0..QueuedMessage::LIMIT)
+        .map(|index| format!("m{index}"))
+        .collect();
+    let many: Vec<&str> = many.iter().map(String::as_str).collect();
+    let refused = keep(&second, three, queue(&many)).unwrap_err();
+    assert!(!refused.retryable, "{refused:?}");
+    let restarted = Archive::new(root.path(), "b".into());
+    assert_eq!(kept(&restarted, two), ["a", "b", "c"]);
+    assert_eq!(restarted.state.lock().unwrap().entries.len(), 1);
+
+    // The daemon ended before it removed the earlier receipt.
+    let bytes = encode(&queue(&["a", "b", "c", "d"])).unwrap();
+    let storage = restarted.writable().unwrap();
+    restarted
+        .retain_beside(
+            storage,
+            second.clone(),
+            second.clone(),
+            three,
+            [3; 32],
+            &bytes,
+            &[two],
+        )
+        .unwrap();
+    assert_eq!(restarted.state.lock().unwrap().entries.len(), 2);
+    assert_eq!(
+        restarted.prior_execution(&second, &second, Uuid::new_v4()),
+        Some(three)
+    );
+    assert_eq!(kept(&restarted, three), ["a", "b", "c", "d"]);
+    assert_eq!(kept(&restarted, two), ["a", "b", "c"]);
 }
 
 #[test]

@@ -1078,14 +1078,18 @@ fn reopen_at(
     let crashed = (basis != Basis::Boot)
         .then(|| super::super::chat::crash_resume(host, source))
         .flatten();
+    let agent = bound
+        .as_ref()
+        .filter(|agent| !agent.closed)
+        .map(|agent| agent.id);
+    let or_close = |reason: String| match agent {
+        Some(agent) => format!(
+            "{reason}. Whoever started this agent can instead run `cagents agent close {agent}`, then start another"
+        ),
+        None => reason,
+    };
     if let Some(super::super::chat::CrashResume::Refused(reason)) = &crashed {
-        return Err(match bound.as_ref().filter(|agent| !agent.closed) {
-            Some(agent) => format!(
-                "{reason}. Whoever started this agent can instead run `cagents agent close {}`, then start another",
-                agent.id
-            ),
-            None => reason.clone(),
-        });
+        return Err(or_close(reason.clone()));
     }
     let queued = match crashed {
         Some(super::super::chat::CrashResume::Queued(queued)) => Some(queued),
@@ -1093,7 +1097,7 @@ fn reopen_at(
     };
     if queued.is_some() && !matches!(basis, Basis::Explicit(_)) {
         return Err(format!(
-            "{} stopped with messages still queued, so it was not started again. Resuming puts them back in the chat's draft, unsent. Run `cagents resume {}`, then send the message again",
+            "{} stopped with messages still queued, so it was not started again. Resuming keeps them for the chat's draft, unsent. Run `cagents resume {}`, then send the message again",
             source.launch.provider.label(),
             source.id
         ));
@@ -1123,7 +1127,13 @@ fn reopen_at(
             },
             pane_origin,
         )
-        .map_err(|error| error.message)?;
+        .map_err(|error| {
+            if queued.is_some() && !error.retryable {
+                or_close(error.message)
+            } else {
+                error.message
+            }
+        })?;
         let ServerResponse::ChatAttached { session, .. } = response else {
             return Err("The daemon did not attach the reopened conversation".into());
         };
@@ -1131,9 +1141,9 @@ fn reopen_at(
         return Ok(Reopened {
             session,
             note: queued.map(|queued| match queued {
-                1 => "The message still queued went back to the chat's draft, unsent.".to_owned(),
+                1 => "The message still queued is kept for the chat's draft, unsent.".to_owned(),
                 _ => format!(
-                    "The {queued} messages still queued went back to the chat's draft, unsent."
+                    "The {queued} messages still queued are kept for the chat's draft, unsent."
                 ),
             }),
             starting: Some(false),

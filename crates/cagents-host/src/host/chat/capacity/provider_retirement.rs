@@ -1186,7 +1186,7 @@ exec /usr/bin/python3 -I "{}" "$@" 2>>"$CAGENTS_TOOL_ROWS_FIXTURE_ROOT/codex.std
         let refused = settled(&host, prompt.run.id);
         assert_eq!(refused.state, State::Failed, "{refused:?}");
         let way_on = format!(
-            "Resuming puts them back in the chat's draft, unsent. Run `cagents resume {}`, then send the message again",
+            "Resuming keeps them for the chat's draft, unsent. Run `cagents resume {}`, then send the message again",
             source.id
         );
         assert!(format!("{refused:?}").contains(&way_on), "{refused:?}");
@@ -1196,6 +1196,7 @@ exec /usr/bin/python3 -I "{}" "$@" 2>>"$CAGENTS_TOOL_ROWS_FIXTURE_ROOT/codex.std
                 .contains("Then update the docs")
         );
 
+        keep_receipts(&host, &root.join("receipts"));
         let ServerResponse::ChatAttached { snapshot, .. } = crate::host::chat::process(
             &host,
             17,
@@ -1211,9 +1212,57 @@ exec /usr/bin/python3 -I "{}" "$@" 2>>"$CAGENTS_TOOL_ROWS_FIXTURE_ROOT/codex.std
         assert!(snapshot.queued_messages.is_empty());
         assert_eq!(std::fs::read_to_string(&queue).unwrap(), "[]");
         assert!(!home.join("fixture-queue-ran.json").exists());
+        // The window may end before it has saved its draft.
+        assert_eq!(kept_messages(&host, source.id), ["Then update the docs"]);
         crate::host::finish_chat_shutdown(&host).unwrap();
         drop(broker);
         drop(host_lease);
+    }
+
+    /// Gives the host somewhere to keep queued messages, or a new reader of
+    /// what is there, as a daemon that has just started has.
+    #[cfg(target_os = "linux")]
+    fn keep_receipts(host: &SharedHost, runtime: &std::path::Path) {
+        std::fs::create_dir_all(runtime).unwrap();
+        let state = host.lock().unwrap();
+        let boot = state.proof().boot_id.clone();
+        state.exited_queue_archive.replace(Arc::new(
+            crate::host::chat::queue_transfer::Archive::new(runtime, boot),
+        ));
+    }
+
+    /// What the next window to show chat `id`, which runs, is told was kept.
+    #[cfg(target_os = "linux")]
+    fn kept_messages(host: &SharedHost, id: TerminalId) -> Vec<String> {
+        let (current, resident) = {
+            let state = host.lock().unwrap();
+            let record = &state.chats[&id];
+            assert!(!record.handle().is_completed());
+            (record.current_session(), record.execution_instance())
+        };
+        let ended = host
+            .exited_queue_archive()
+            .prior_execution(&current, &current, resident)
+            .expect("nothing says that messages were kept");
+        let ServerResponse::ChatExitedQueue {
+            queued: Some(page), ..
+        } = crate::host::chat::process(
+            host,
+            17,
+            ClientRequest::ChatReadExitedQueue {
+                source: current,
+                execution: Some(ended),
+            },
+        )
+        .unwrap()
+        else {
+            panic!("the queued messages were not kept");
+        };
+        let kept: chat::ExitedQueue = postcard::from_bytes(&page.bytes).unwrap();
+        kept.messages
+            .into_iter()
+            .map(|message| message.text)
+            .collect()
     }
 
     /// `cagents resume` shows nobody the queued messages, so they are saved for
@@ -1222,7 +1271,7 @@ exec /usr/bin/python3 -I "{}" "$@" 2>>"$CAGENTS_TOOL_ROWS_FIXTURE_ROOT/codex.std
     #[test]
     fn an_agent_resumes_a_crashed_codex_and_its_queued_messages_go_to_the_draft() {
         use crate::agent_execution::{Operation, Reply};
-        use crate::host::chat::{CrashResume, queue_transfer::Archive};
+        use crate::host::chat::CrashResume;
 
         if agent_execution::tests::isolated("host::chat::capacity::provider_retirement::tests::an_agent_resumes_a_crashed_codex_and_its_queued_messages_go_to_the_draft").is_some() {
             return;
@@ -1275,61 +1324,43 @@ exec /usr/bin/python3 -I "{}" "$@" 2>>"$CAGENTS_TOOL_ROWS_FIXTURE_ROOT/codex.std
         );
 
         let runtime = root.join("receipts");
-        std::fs::create_dir(&runtime).unwrap();
-        let install = |runtime: &std::path::Path| {
-            let state = host.lock().unwrap();
-            let boot = state.proof().boot_id.clone();
-            state
-                .exited_queue_archive
-                .replace(Arc::new(Archive::new(runtime, boot)));
-        };
-        install(&runtime);
+        keep_receipts(&host, &runtime);
         let resumed = resume().unwrap();
         assert!(!resumed.already_running);
         assert_eq!(
             resumed.note.as_deref(),
-            Some("The 2 messages still queued went back to the chat's draft, unsent.")
+            Some("The 2 messages still queued are kept for the chat's draft, unsent.")
         );
         assert_eq!(std::fs::read_to_string(&queue).unwrap(), "[]");
         assert!(!home.join("fixture-queue-ran.json").exists());
 
         // The next window to show the chat hears of them, also from a daemon
         // that has started since.
-        let (current, resident) = {
-            let state = host.lock().unwrap();
-            let record = &state.chats[&source.id];
-            assert!(!record.handle().is_completed());
-            (record.current_session(), record.execution_instance())
-        };
         for _ in 0..2 {
-            let ended = host
-                .exited_queue_archive()
-                .prior_execution(&current, &current, resident)
-                .expect("nothing says that messages were kept");
-            let ServerResponse::ChatExitedQueue {
-                queued: Some(page), ..
-            } = crate::host::chat::process(
-                &host,
-                17,
-                ClientRequest::ChatReadExitedQueue {
-                    source: current.clone(),
-                    execution: Some(ended),
-                },
-            )
-            .unwrap()
-            else {
-                panic!("the queued messages were not kept");
-            };
-            let kept: chat::ExitedQueue = postcard::from_bytes(&page.bytes).unwrap();
-            assert_eq!(
-                kept.messages
-                    .iter()
-                    .map(|message| message.text.as_str())
-                    .collect::<Vec<_>>(),
-                texts
-            );
-            install(&runtime);
+            assert_eq!(kept_messages(&host, source.id), texts);
+            keep_receipts(&host, &runtime);
         }
+
+        // No window has shown it when it crashes again with others queued.
+        let handle = host.lock().unwrap().chats[&source.id].handle();
+        let later = ["Then update the changelog"];
+        queue_messages(&handle, root, &later);
+        crash_codex(&host, &source, &handle, &CrashResume::Queued(1));
+        let resumed = resume().unwrap();
+        assert_eq!(
+            resumed.note.as_deref(),
+            Some("The message still queued is kept for the chat's draft, unsent.")
+        );
+        assert_eq!(std::fs::read_to_string(&queue).unwrap(), "[]");
+        assert!(!home.join("fixture-queue-ran.json").exists());
+        let all = [texts[0], texts[1], later[0]];
+        assert_eq!(kept_messages(&host, source.id), all);
+        assert_eq!(
+            std::fs::read_dir(runtime.join("chat-exited-queues-v1"))
+                .unwrap()
+                .count(),
+            1
+        );
         crate::host::finish_chat_shutdown(&host).unwrap();
         drop(broker);
         drop(host_lease);

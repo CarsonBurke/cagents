@@ -379,7 +379,7 @@ fn daemon_hint_start(message: &str) -> Option<usize> {
         ", then send the message again" => {
             reason.ends_with("so it was not started once more. Run ")
                 || reason.ends_with(
-                    "so it was not started again. Resuming puts them back in the chat's draft, unsent. Run ",
+                    "so it was not started again. Resuming keeps them for the chat's draft, unsent. Run ",
                 )
         }
         " again to restore the paired terminal" => reason.ends_with(". Run "),
@@ -529,7 +529,7 @@ mod tests {
                 "Codex stopped again before it finished a turn, so it was not started once more. Run `cagents resume {session}`, then send the message again"
             ),
             format!(
-                "Codex stopped with messages still queued, so it was not started again. Resuming puts them back in the chat's draft, unsent. Run `cagents resume {session}`, then send the message again"
+                "Codex stopped with messages still queued, so it was not started again. Resuming keeps them for the chat's draft, unsent. Run `cagents resume {session}`, then send the message again"
             ),
         ] {
             assert_eq!(

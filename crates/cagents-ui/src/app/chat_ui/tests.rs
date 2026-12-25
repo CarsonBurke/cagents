@@ -24418,6 +24418,88 @@ fn an_open_conversation_reconnecting_gets_back_what_its_lost_provider_held() {
     }
 }
 
+/// The daemon keeps what a crashed Codex had queued until a window has saved
+/// it, and also tells the window that has it in its draft already.
+#[test]
+fn what_a_crashed_codex_had_queued_returns_to_the_draft_once() {
+    let (mut app, card, target, handle) = history_app_for(Provider::Codex);
+    republish(&handle, |snapshot| {
+        snapshot.queued_messages = saved_queue();
+        snapshot.exited = true;
+    });
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    assert!(runtime.session.owned_codex_listener.is_some());
+    runtime.replace_draft(text_editor::Content::with_text("typed after"));
+    runtime.refresh();
+    let source = runtime.session.clone();
+    drop(app.start_chat(card, source, chat::Intent::Resume, None, false));
+    let target = chat_runtime_attempt(&app, card);
+    let session = app.chat_ui.attempt(card).unwrap().session.clone();
+    let resumed = Snapshot {
+        ready: true,
+        session_id: Some(KNOWN_THREAD.into()),
+        ..Snapshot::default()
+    };
+    answer_start(
+        &mut app,
+        target,
+        Ok(Arc::new(ClientHandle::fixture(session, resumed))),
+    );
+    let expected = "Then run the tests\nAnd summarize\ntyped after";
+    let runtime = chat_runtime(&app, card);
+    assert_eq!(runtime.composer.text().trim(), expected);
+    let source = runtime.session.clone();
+
+    drop(app.handle_chat_ui(Action::Wake(
+        target,
+        Wake::CompletedQueue {
+            source: Box::new(source),
+            messages: saved_queue(),
+            current: false,
+        },
+    )));
+    let runtime = chat_runtime(&app, card);
+    assert_eq!(runtime.composer.text().trim(), expected);
+    assert_eq!(
+        runtime.attachments,
+        [Attachment::file("/project/notes.txt")]
+    );
+}
+
+/// A copy was saved, but Codex kept its queue. It is offered once Codex no
+/// longer has the messages.
+#[test]
+fn a_kept_queue_that_codex_still_has_stays_out_of_the_draft() {
+    let (mut app, card, target, handle) = history_app_for(Provider::Codex);
+    publish(&mut app, target, &handle, |snapshot| {
+        snapshot.queued_messages = saved_queue();
+    });
+    let source = chat_runtime(&app, card).session.clone();
+    let offer = |app: &mut Cagents| {
+        drop(app.handle_chat_ui(Action::Wake(
+            target,
+            Wake::CompletedQueue {
+                source: Box::new(source.clone()),
+                messages: saved_queue(),
+                current: false,
+            },
+        )));
+    };
+    offer(&mut app);
+    let runtime = chat_runtime(&app, card);
+    assert_eq!(runtime.composer.text().trim(), "");
+    assert!(!runtime.queue_taken_back("queued-1"));
+
+    publish(&mut app, target, &handle, |snapshot| {
+        snapshot.queued_messages.clear();
+    });
+    offer(&mut app);
+    assert_eq!(
+        chat_runtime(&app, card).composer.text().trim(),
+        "Then run the tests\nAnd summarize"
+    );
+}
+
 /// Every state a stopped or disconnected card can be in names its action
 /// on a labeled button, and none offers one that would only attach the
 /// same stopped actor again.

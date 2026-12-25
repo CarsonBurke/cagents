@@ -1018,10 +1018,9 @@ pub(super) fn start_publishing(
             original.require_current(host)?;
             require_same_account_for_direct_resume(original, &spec, session.launch.provider)?;
         }
-        // A window that resumes the chat already has them.
+        // Also for a window, which may end before it has saved its draft.
         if let Some((original, _, _)) = crashed_resume
             && session.launch.provider == Provider::Codex
-            && client == super::super::agent_execution::EXECUTION_CLIENT
         {
             archive_crashed_queue(host, original, session.clone())?;
         }

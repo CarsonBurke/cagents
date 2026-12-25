@@ -839,23 +839,14 @@ pub(super) fn archive_crashed_queue(
     if queue.messages.is_empty() {
         return Ok(());
     }
-    let identity =
-        chat::exited_queue_fingerprint(queue.messages.iter().map(|message| message.id.as_str()));
-    queue_transfer::encode(&queue)
-        .and_then(|bytes| {
-            host.exited_queue_archive().retain(
-                stopped.source.clone(),
-                current,
-                stopped.instance,
-                identity,
-                &bytes,
-            )
-        })
-        .map_err(|failure| {
-            retryable_unavailable(format!(
+    host.exited_queue_archive()
+        .retain_after_earlier(stopped.source.clone(), current, stopped.instance, queue)
+        .map_err(|mut failure| {
+            failure.message = format!(
                 "The queued messages could not be saved, so nothing was started and they stay queued: {}",
                 failure.message
-            ))
+            );
+            failure
         })
 }
 

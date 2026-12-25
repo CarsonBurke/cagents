@@ -391,10 +391,16 @@ impl Cagents {
                 handle.take_observed();
                 let visible =
                     self.workspace.visibility(target.card) == Some(VisibilityClass::Visible);
+                // The daemon also keeps what a Codex that ended had queued,
+                // and can offer it once more.
+                let mut offered_again = false;
                 if let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&target.card) {
                     // A provider that ended took its queue with it,
                     // whichever daemon starts the next one.
                     let previous = runtime.latest_snapshot();
+                    offered_again = previous.exited
+                        && runtime.session.id == session.id
+                        && runtime.session.owned_codex_listener.is_some();
                     if previous.exited
                         || runtime.resume_failed
                         || other_daemon
@@ -553,7 +559,7 @@ impl Cagents {
                 let mut draft_echo_settled = false;
                 if let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&target.card) {
                     draft_echo_settled = std::mem::take(&mut runtime.draft_echo_settled);
-                    if stopped_in_place {
+                    if stopped_in_place || offered_again {
                         restored_waiting |= runtime.restore_confirmed_queue(
                             &snapshot,
                             &waiting,
