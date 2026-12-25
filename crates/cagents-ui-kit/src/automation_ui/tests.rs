@@ -8223,7 +8223,7 @@ fn a_placeholder_goes_after_a_saved_prompt() {
     let (mut state, _) = editing(None, None);
     let before = state.draft.as_ref().unwrap().prompt.text();
     // Reading down the prompt with the wheel puts no cursor in it.
-    state.update(Action::Prompt(text_editor::Action::Scroll { lines: 2 }));
+    state.update(Action::Prompt(text_editor::Action::Scroll { lines: 2.0 }));
     state.update(Action::Placeholder(1));
     assert_eq!(
         state.draft.as_ref().unwrap().prompt.text().trim_end(),

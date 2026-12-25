@@ -375,12 +375,12 @@ fn large_paste_keeps_scroll_before_and_after_layout() {
             layout_content(&mut content, 500.0, 240.0);
             layout_content(&mut reference, 500.0, 240.0);
         }
-        content.perform(Action::Scroll { lines: -50 });
+        content.perform(Action::Scroll { lines: -50.0 });
         reference
             .0
             .get_mut()
             .editor
-            .perform(Action::Scroll { lines: -50 });
+            .perform(Action::Scroll { lines: -50.0 });
         layout_content(&mut content, 500.0, 240.0);
         layout_content(&mut reference, 500.0, 240.0);
         assert_eq!(
@@ -401,14 +401,14 @@ fn rebuilt_buffer_explicit_restore_wins_over_queued_scroll() {
     layout_content(&mut content, 500.0, 240.0);
     content.0.get_mut().layout = None;
     replay_separate_line_endings(&mut content, 100, 400);
-    content.perform(Action::Scroll { lines: 50 });
+    content.perform(Action::Scroll { lines: 50.0 });
     let restored = ScrollPosition {
         line: 20,
         vertical: 0.0,
         horizontal: 0.0,
     };
     content.restore_scroll_position(restored);
-    assert_eq!(content.0.borrow().pending_edit_scroll_lines, 0);
+    assert_eq!(content.0.borrow().pending_edit_scroll_lines, 0.0);
     // Production applies an explicit restore after ordinary caret reveal.
     layout_content(&mut content, 500.0, 240.0);
     let target = content.0.get_mut().pending_scroll.take().unwrap();
@@ -990,7 +990,7 @@ fn native_overscan_draws_text_past_the_viewport_and_reports_how_far() {
     assert_eq!(lines(editor.buffer().layout_runs()), [0, 1, 2, 3, 4]);
     assert_eq!(lines(editor.buffer().draw_runs()), [0, 1, 2, 3, 4, 5]);
 
-    editor.perform(Action::Scroll { lines: 10 });
+    editor.perform(Action::Scroll { lines: 10.0 });
     lay_out(&mut editor);
     assert_eq!(editor.overflow(), (20.0, 20.0));
     assert_eq!(lines(editor.buffer().layout_runs()), [10, 11, 12, 13, 14]);
@@ -1018,7 +1018,7 @@ fn native_overscan_draws_text_past_the_viewport_and_reports_how_far() {
     let mut editor = NativeEditor::with_text(&text);
     editor.set_overscan(8.0, 8.0);
     lay_out(&mut editor);
-    editor.perform(Action::Scroll { lines: 10 });
+    editor.perform(Action::Scroll { lines: 10.0 });
     lay_out(&mut editor);
     editor.perform(Action::Click(Point::new(5.0, 104.0)));
     assert_eq!(editor.cursor().position.line, 15);
@@ -1063,12 +1063,12 @@ fn native_overscan_draws_text_past_the_viewport_and_reports_how_far() {
     let caret = editor.caret().expect("a caret on line 2");
     assert_eq!((caret.y, caret.height), (40.0, 20.0));
     // Scrolled to the line above the viewport, it is in the band.
-    editor.perform(Action::Scroll { lines: 3 });
+    editor.perform(Action::Scroll { lines: 3.0 });
     lay_out(&mut editor);
     assert_eq!(editor.caret().map(|caret| caret.y), Some(-20.0));
     // Scrolled further, and after a new width discards every layout, it
     // is not drawn and so not reported.
-    editor.perform(Action::Scroll { lines: 7 });
+    editor.perform(Action::Scroll { lines: 7.0 });
     lay_out_at(&mut editor, 600.0);
     assert_eq!(editor.caret(), None);
     editor.perform(Action::SelectAll);
@@ -1121,13 +1121,13 @@ fn native_overscan_leaves_scrolling_and_measurement_alone() {
     lay_out(&mut overscanned);
     assert_eq!(observe(&plain), observe(&overscanned));
     for action in [
-        Action::Scroll { lines: 9 },
+        Action::Scroll { lines: 9.0 },
         Action::Move(Motion::PageDown),
         Action::Move(Motion::Down),
         Action::Move(Motion::PageDown),
         Action::Click(Point::new(5.0, 50.0)),
         Action::Move(Motion::PageUp),
-        Action::Scroll { lines: -3 },
+        Action::Scroll { lines: -3.0 },
         Action::Move(Motion::DocumentEnd),
         Action::Move(Motion::PageUp),
         Action::Move(Motion::DocumentStart),
@@ -1874,7 +1874,7 @@ fn scrollbar_follows_native_scroll_without_changing_selection_or_text() {
         let editor: TextEditor<'_, highlighter::PlainText, ()> = TextEditor::new(&content);
         editor.scroll_geometry(bounds)
     };
-    content.perform(Action::Scroll { lines: 80 });
+    content.perform(Action::Scroll { lines: 80.0 });
     layout_content(&mut content, 500.0, 200.0);
     let editor: TextEditor<'_, highlighter::PlainText, ()> = TextEditor::new(&content);
     let scrolled = editor.scroll_geometry(bounds);
@@ -2004,6 +2004,13 @@ fn logical_scroll_anchors_restore_wrapped_rows_without_moving_selection() {
     );
     seek_content(&mut content, ScrollTarget::Position(anchor), 180.0, 200.0);
     assert_eq!(content.scroll_position(), anchor);
+    // A touchpad leaves the text partway through a row.
+    let between = ScrollPosition {
+        vertical: 47.5,
+        ..anchor
+    };
+    seek_content(&mut content, ScrollTarget::Position(between), 180.0, 200.0);
+    assert_eq!(content.scroll_position(), between);
     assert_eq!(content.cursor(), cursor);
     assert_eq!(content.selection(), selection);
     assert_eq!(content.text(), source);
@@ -2802,6 +2809,41 @@ fn wheel_editor_tree(content: &Content) -> widget::Tree {
     widget::Tree::new(&editor as &dyn Widget<Action, cosmic::Theme, cosmic::Renderer>)
 }
 
+/// How far down its document `content` is scrolled, in rows of `row` px.
+fn pixels_down(content: &Content, row: f32) -> f32 {
+    let position = content.scroll_position();
+    position.line as f32 * row + position.vertical
+}
+
+#[test]
+fn a_touchpad_moves_a_file_as_far_as_the_fingers_and_a_wheel_by_lines() {
+    let renderer = headless_renderer();
+    let mut content = Content::with_text(&"line\n".repeat(200));
+    let mut tree = wheel_editor_tree(&content);
+    let mut scroll = |delta| {
+        let event = Event::Mouse(mouse::Event::WheelScrolled { delta });
+        perform_event(&mut content, &mut tree, &renderer, 40.0, event);
+        // The next frame lays out what the scroll brought into view.
+        perform_event(
+            &mut content,
+            &mut tree,
+            &renderer,
+            40.0,
+            Event::Window(window::Event::Focused),
+        );
+        let row = content.0.borrow().editor.buffer().metrics().line_height;
+        (pixels_down(&content, row), row)
+    };
+    let fingers = |y| mouse::ScrollDelta::Pixels { x: 0.0, y };
+
+    for (y, expected) in [(-3.0, 3.0), (-97.0, 100.0), (60.0, 40.0)] {
+        let (down, _) = scroll(fingers(y));
+        assert!((down - expected).abs() < 0.1, "{y} px: at {down}");
+    }
+    let (down, row) = scroll(mouse::ScrollDelta::Lines { x: 0.0, y: -1.0 });
+    assert!((down - 40.0 - 4.0 * row).abs() < 0.1, "a notch: at {down}");
+}
+
 #[test]
 fn shift_and_a_click_extend_the_selection() {
     use cosmic::iced::keyboard::Modifiers;
@@ -3315,7 +3357,7 @@ fn shift_wheel_pans_the_unwrapped_canvas_to_both_bounds() {
         wheel(mouse::ScrollDelta::Lines { x: 0.0, y: -1.0 }),
     );
     assert_eq!(content.scroll_position().horizontal, 60.0);
-    assert_eq!(vertical(&published), 0);
+    assert_eq!(vertical(&published), 0.0);
 
     feed(
         &mut widget,
@@ -3410,7 +3452,7 @@ fn shift_wheel_pans_the_unwrapped_canvas_to_both_bounds() {
         wheel(mouse::ScrollDelta::Lines { x: 0.0, y: -1.0 }),
     );
     assert_eq!(content.scroll_position().horizontal, 0.0);
-    assert!(vertical(&published) > 0);
+    assert!(vertical(&published) > 0.0);
     feed(
         &mut widget,
         &mut tree,
@@ -3418,7 +3460,7 @@ fn shift_wheel_pans_the_unwrapped_canvas_to_both_bounds() {
         wheel(mouse::ScrollDelta::Lines { x: -1.0, y: 0.0 }),
     );
     assert_eq!(content.scroll_position().horizontal, 60.0);
-    assert_eq!(vertical(&published), 0);
+    assert_eq!(vertical(&published), 0.0);
 }
 
 /// A pane that narrows (a sidebar opening, a split, the window settling
@@ -3544,8 +3586,8 @@ fn wrapped_documents_gain_no_horizontal_range_from_the_wheel() {
                 Action::Scroll { lines } => Some(*lines),
                 _ => None,
             })
-            .sum::<i32>(),
-        0,
+            .sum::<f32>(),
+        0.0,
         "Shift+wheel must never scroll vertically, even with nothing to pan"
     );
 }

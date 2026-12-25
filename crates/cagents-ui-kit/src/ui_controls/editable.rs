@@ -1017,6 +1017,28 @@ mod tests {
     }
 
     #[test]
+    fn a_touchpad_scrolls_a_text_editor_as_far_as_the_fingers_moved() {
+        use cosmic::iced::widget::text_editor::{self, Action};
+
+        let content = text_editor::Content::with_text("one line");
+        let mut editor = cosmic::iced::widget::text_editor(&content)
+            .size(10.0)
+            .line_height(cosmic::iced::Pixels(20.0))
+            .on_action(|action| action);
+        let mut tree = Tree::new(&editor as &dyn Widget<Action, Theme, Renderer>);
+        for (y, expected) in [(-30.0, 1.5), (5.0, -0.25)] {
+            let event = Event::Mouse(mouse::Event::WheelScrolled {
+                delta: mouse::ScrollDelta::Pixels { x: 0.0, y },
+            });
+            let actions = point(&mut editor, &mut tree, &mut clipboard::Null, 1.0, event);
+            assert!(
+                matches!(actions[..], [Action::Scroll { lines }] if lines == expected),
+                "{y} px over 20 px lines: {actions:?}"
+            );
+        }
+    }
+
+    #[test]
     fn a_text_editor_shares_its_selection_and_pastes_on_a_middle_click() {
         use cosmic::iced::widget::text_editor::{self, Action, Edit};
 

@@ -266,3 +266,10 @@ A press with Shift held moves the selection's end there, from the caret when
 nothing is selected, and goes on as a drag, as in other text fields. Upstream it
 dropped the selection. Coverage: `ui_controls::editable::tests` in
 `crates/cagents-ui-kit`. Remove this when upstream's `TextEditor` extends it.
+
+## A touchpad over `TextEditor`
+
+The text moves as far as the fingers do, as in a scrollable. Upstream takes four
+pixels for a line, and moves by whole lines. Coverage:
+`ui_controls::editable::tests` in `crates/cagents-ui-kit`. Remove this when
+upstream scrolls its `TextEditor` by the pixel.

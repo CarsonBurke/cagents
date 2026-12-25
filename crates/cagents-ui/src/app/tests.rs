@@ -5084,7 +5084,7 @@ fn editor_input_projects_only_when_it_changes_what_the_projection_reads() {
     for message in [
         edit(Editor::Move(Motion::Right)),
         edit(Editor::Select(Motion::Down)),
-        edit(Editor::Scroll { lines: 3 }),
+        edit(Editor::Scroll { lines: 3.0 }),
         edit(Editor::Edit(Edit::Insert('a'))),
         edit(Editor::Edit(Edit::Insert('b'))),
         Message::Repository(RepositoryAction::DiffViewport {
@@ -14328,7 +14328,7 @@ fn scroll_preserves_pending_and_shown_completion_and_inspector_activation() {
     let scroll = || {
         Message::Repository(RepositoryAction::EditorAction {
             card,
-            action: widget::text_editor::Action::Scroll { lines: 2 },
+            action: widget::text_editor::Action::Scroll { lines: 2.0 },
         })
     };
     drop(app.update(scroll()));

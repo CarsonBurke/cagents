@@ -686,7 +686,6 @@ pub struct State<Highlighter: text::Highlighter> {
     last_click: Option<mouse::Click>,
     drag_click: Option<mouse::click::Kind>,
     modifiers: keyboard::Modifiers,
-    partial_scroll: f32,
     last_theme: RefCell<Option<String>>,
     highlighter: RefCell<Highlighter>,
     highlighter_settings: Highlighter::Settings,
@@ -772,7 +771,6 @@ where
             last_click: None,
             drag_click: None,
             modifiers: keyboard::Modifiers::default(),
-            partial_scroll: 0.0,
             last_theme: RefCell::default(),
             highlighter: RefCell::new(Highlighter::new(
                 &self.highlighter_settings,
@@ -995,12 +993,17 @@ where
             Event::Keyboard(key) if !state.held.admits(key, state.focus.is_some())
         );
 
+        let line_height = f32::from(self.line_height.to_absolute(
+            self.text_size.unwrap_or_else(|| renderer.default_size()),
+        ));
+
         if let Some(update) = Update::from_event(
             event,
             state,
             layout.bounds(),
             self.padding,
             cursor,
+            line_height,
             self.key_binding.as_deref(),
         ) {
             // Taken but not acted on; a key the editor leaves alone, such
@@ -1065,12 +1068,7 @@ where
                         return;
                     }
 
-                    let lines = lines + state.partial_scroll;
-                    state.partial_scroll = lines.fract();
-
-                    shell.publish(on_edit(Action::Scroll {
-                        lines: lines as i32,
-                    }));
+                    shell.publish(on_edit(Action::Scroll { lines }));
                     shell.capture_event();
                 }
                 Update::InputMethod(update) => match update {
@@ -1611,6 +1609,7 @@ impl<Message> Update<Message> {
         bounds: Rectangle,
         padding: Padding,
         cursor: mouse::Cursor,
+        line_height: f32,
         key_binding: Option<&dyn Fn(KeyPress) -> Option<Binding<Message>>>,
     ) -> Option<Self> {
         let binding = |binding| Some(Update::Binding(binding));
@@ -1665,7 +1664,11 @@ impl<Message> Update<Message> {
                                 0.0
                             }
                         }
-                        mouse::ScrollDelta::Pixels { y, .. } => -y / 4.0,
+                        // cagents: as far as the pointer's own pixels go,
+                        // as in a scrollable.
+                        mouse::ScrollDelta::Pixels { y, .. } => {
+                            -y / line_height
+                        }
                     }))
                 }
                 _ => None,

@@ -158,7 +158,10 @@ pub enum Action {
     /// Scroll the [`Editor`] a certain amount of lines.
     Scroll {
         /// The amount of lines to scroll.
-        lines: i32,
+        ///
+        /// cagents: it may end in part of a line, so that a touchpad moves
+        /// the text as far as the fingers moved.
+        lines: f32,
     },
 }
 

@@ -3747,7 +3747,7 @@ fn standalone_find_round_trip_refuses_old_completion_and_preserves_fresh_scroll_
     drop(
         app.update(Message::Repository(RepositoryAction::EditorAction {
             card,
-            action: EditorAction::Scroll { lines: 2 },
+            action: EditorAction::Scroll { lines: 2.0 },
         })),
     );
     assert_eq!(
@@ -3759,7 +3759,7 @@ fn standalone_find_round_trip_refuses_old_completion_and_preserves_fresh_scroll_
     drop(
         app.update(Message::Repository(RepositoryAction::EditorAction {
             card,
-            action: EditorAction::Scroll { lines: 2 },
+            action: EditorAction::Scroll { lines: 2.0 },
         })),
     );
     assert_eq!(
