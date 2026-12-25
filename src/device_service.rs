@@ -1300,15 +1300,8 @@ fn recreate_worktree_command(
     // folder that has appeared there since.
     if replaces_missing {
         let kept = keep_missing(service, &root, repository, path)?;
-        let mut remove = command.clone().args(["worktree", "remove", "--"]).arg(path);
-        remove.stdout_limit = MAX_TEXT_BYTES as usize;
-        let output = SystemProcessExecutor
-            .execute(&remove, &CancellationToken::new())
-            .map_err(|error| kept.after_failure(error.to_string()))?;
-        if !output.success {
-            let error = lines_without_credentials(String::from_utf8_lossy(&output.stderr).trim());
-            return Err(kept.after_failure(error));
-        }
+        crate::worktree_cleanup::forget_missing(repository, path)
+            .map_err(|error| kept.after_failure(error))?;
         kept.after_removal(path);
     }
     Ok(command
@@ -1477,7 +1470,7 @@ fn managed_worktree_path(root: &std::path::Path, name: &str) -> Result<PathBuf, 
 /// Why the worktree at `path` stays while it is locked for `reason`.
 #[cfg(feature = "host")]
 fn locked_worktree(root: &std::path::Path, path: &std::path::Path, reason: Option<&str>) -> String {
-    use crate::worktree_cleanup::{Progress, underway};
+    use crate::worktree_cleanup::{Progress, cut_short_advice, underway};
     match reason.and_then(|reason| underway(root, path, reason)) {
         // Unlocked by hand, it could no longer be finished.
         Some(
@@ -1490,7 +1483,8 @@ fn locked_worktree(root: &std::path::Path, path: &std::path::Path, reason: Optio
              moment.",
             path.display()
         ),
-        Some(Progress::Abandoned) | None => crate::repository::worktree_locked(root, path, reason),
+        Some(Progress::Abandoned(files)) => cut_short_advice(root, path, files.as_deref()),
+        None => crate::repository::worktree_locked(root, path, reason),
     }
 }
 
@@ -1506,7 +1500,10 @@ fn check_removable_worktree(
     root: &std::path::Path,
     destination: &std::path::Path,
 ) -> Result<RemovableWorktree, String> {
-    use crate::process::CancellationToken;
+    use crate::{
+        process::CancellationToken,
+        worktree_content::{merge_autostash, unfinished_operation},
+    };
     crate::secure_file::reject_symlink_components(destination)
         .map_err(|error| error.to_string())?;
     let service = crate::repository::RepositoryService::system("git");
@@ -1539,6 +1536,20 @@ fn check_removable_worktree(
     // Git refuses a dirty worktree itself, but not one whose detached HEAD is
     // the only thing holding its commits.
     service.refuse_losing_detached_commits(root, record, &cancellation)?;
+    // Nor one in the middle of a rebase or merge, whose folder can look clean
+    // while the changes set aside for it are named only in what goes.
+    let git = crate::project_location::git_directories(destination).ok_or(WORKTREE_CHANGED)?;
+    if let Some(operation) = unfinished_operation(&git.private) {
+        return Err(format!(
+            "a {operation} is in progress in it. Finish or abort it on the device first."
+        ));
+    }
+    if merge_autostash(&git.private)
+        .map_err(|error| error.to_string())?
+        .is_some()
+    {
+        return Err(worktree_snapshot::ContentError::SetAside.to_string());
+    }
     // Git refuses a worktree with a checked-out submodule, one whose
     // directory holds a `.git`; a submodule never checked out there is
     // removed like any directory. Only a gitlink can hold one: every other
@@ -1582,7 +1593,6 @@ fn check_removable_worktree(
              on the device."
         ));
     }
-    let git = crate::project_location::git_directories(destination).ok_or(WORKTREE_CHANGED)?;
     // No removal here takes the branch along.
     let abandoned =
         worktree_snapshot::abandoned(root, &git.common, &git.private, true, &cancellation)

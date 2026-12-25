@@ -87,6 +87,9 @@ pub struct Review {
 pub struct Judgement {
     /// Changes wait in the stash for this worktree, or that can't be told.
     pub stash: Option<String>,
+    /// Files discarded there whose copies for Undo are in Git's directory for
+    /// the worktree and go with it, or that this can't be told.
+    pub discarded: Option<String>,
     /// Why landed work isn't known to be in the project's default branch.
     pub elsewhere: Option<String>,
     /// An open pull request that merges into the worktree's branch.
@@ -120,6 +123,11 @@ impl Judgement {
     /// [`Self::stash`] as a sentence.
     pub fn stashed(&self) -> Option<String> {
         self.stash.as_deref().map(sentence)
+    }
+
+    /// [`Self::discarded`] as a sentence. It says nothing about the branch.
+    pub fn undo_lost(&self) -> Option<String> {
+        self.discarded.as_deref().map(sentence)
     }
 }
 

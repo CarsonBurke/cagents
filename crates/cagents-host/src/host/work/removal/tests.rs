@@ -233,6 +233,41 @@ fn isolated(name: &str) -> Option<PathBuf> {
     None
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn a_worktree_whose_folder_is_gone_names_a_way_on() {
+    let Some(root) = isolated("a_worktree_whose_folder_is_gone_names_a_way_on") else {
+        return;
+    };
+    let fixture = Fixture::new(&root);
+    fixture.plan("feature");
+    std::fs::remove_dir_all(fixture.repository.join(".worktrees/feature")).unwrap();
+    let refused = || {
+        fixture
+            .process(Request::RemovalPlan {
+                scope: Scope::All,
+                item: "feature".into(),
+                fetch: false,
+            })
+            .unwrap_err()
+    };
+    // Whether or not the board has seen it go.
+    for seen in [false, true] {
+        if seen {
+            fixture.refresh();
+        }
+        let error = refused();
+        assert!(error.contains("is gone"), "{error}");
+        assert!(error.contains("worktree remove -- "), "{error}");
+    }
+    // The command isn't given for what it would lose.
+    let admin = fixture.repository.join(".git/worktrees/feature");
+    std::fs::write(admin.join("MERGE_HEAD"), "").unwrap();
+    let error = refused();
+    assert!(error.contains("Git still keeps an unfinished"), "{error}");
+    assert!(!error.contains("which drops only"), "{error}");
+}
+
 #[cfg(target_os = "linux")] // Success requires the live checkout-process census.
 #[test]
 fn a_clearing_plan_leaves_what_a_person_might_miss() {
@@ -379,6 +414,39 @@ fn one_judgement_covers_a_plan_and_a_clearing() {
     assert!(judgement.stash.is_some());
     assert_eq!(judgement.stash, stays());
     git(&landed, &["stash", "drop", "-q"]);
+
+    // As a discard leaves it where nothing above the checkout can keep it.
+    {
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+        // SAFETY: geteuid has no preconditions.
+        let user = unsafe { libc::geteuid() };
+        let admin = repository.join(".git/worktrees/landed");
+        let store = admin.join(format!(".cagents-discard-{user}"));
+        let batch = store.join("discard-0123abcd");
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&batch)
+            .unwrap();
+        let checkout = landed.metadata().unwrap();
+        let paths = format!(
+            "cagents-discard-v1 {} {}\0{}\0draft\0",
+            checkout.dev(),
+            checkout.ino(),
+            landed.display()
+        );
+        std::fs::write(batch.join("original-paths"), paths).unwrap();
+        std::fs::write(batch.join("pending"), "").unwrap();
+        std::fs::write(batch.join("0"), "unsaved").unwrap();
+        let (_, judgement) = judged();
+        assert_eq!(
+            judgement.discarded.as_deref(),
+            Some("1 discarded file kept for Undo is lost with it")
+        );
+        assert_eq!(judgement.discarded, stays());
+        assert_eq!(judgement.reasons(), Vec::<String>::new());
+        std::fs::remove_dir_all(&store).unwrap();
+    }
 
     // It merged into part-1, which main doesn't have yet, and another pull
     // request merges into it.

@@ -711,6 +711,7 @@ pub(super) fn nothing_to_show(answer: &Answer) -> bool {
         judgement:
             Some(Judgement {
                 stash: None,
+                discarded: None,
                 // These are about a branch that could go.
                 elsewhere: _,
                 base_of: _,
@@ -925,6 +926,8 @@ pub(super) fn consequences(review: &Review, telling: Telling) -> Consequences {
     if let Some(ignored) = notable_ignored(inspection, disposable(review)) {
         said.lost.push(ignored);
     }
+    said.lost
+        .extend(review.judgement.as_ref().and_then(Judgement::undo_lost));
     said
 }
 
@@ -987,7 +990,7 @@ fn short_ref(name: &str) -> &str {
 /// group's list says it of each.
 pub(super) fn group_consequences<'a>(reviews: impl Iterator<Item = &'a Review>) -> Consequences {
     let (mut saved, mut unpushed, mut ignored, mut missing) = (0, 0, 0, 0);
-    let mut stashed = 0;
+    let (mut stashed, mut discarded) = (0, 0);
     for review in reviews {
         let Some(inspection) = review.inspection() else {
             missing += 1;
@@ -1001,12 +1004,10 @@ pub(super) fn group_consequences<'a>(reviews: impl Iterator<Item = &'a Review>) 
                 && review.unpushed.is_some_and(|commits| commits > 0),
         );
         ignored += usize::from(notable_ignored(inspection, disposable(review)).is_some());
-        stashed += usize::from(
-            review
-                .judgement
-                .as_ref()
-                .is_some_and(|judgement| judgement.stash.is_some()),
-        );
+        if let Some(judgement) = &review.judgement {
+            stashed += usize::from(judgement.stash.is_some());
+            discarded += usize::from(judgement.discarded.is_some());
+        }
     }
     let has = |n: usize, what: &str| {
         format!(
@@ -1029,6 +1030,12 @@ pub(super) fn group_consequences<'a>(reviews: impl Iterator<Item = &'a Review>) 
         said.lost.push(format!(
             "{} that will be lost, named above.",
             has(ignored, "ignored files")
+        ));
+    }
+    if discarded > 0 {
+        said.lost.push(format!(
+            "{} that can't be undone afterwards, named above.",
+            has(discarded, "discarded files")
         ));
     }
     if unpushed > 0 {

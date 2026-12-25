@@ -5,6 +5,7 @@
 use super::*;
 use crate::{
     process::shell_quote,
+    worktree_cleanup::{Progress, cut_short_advice, underway},
     worktree_content::{Operation, merge_autostash, unfinished_operation},
     worktree_snapshot::{KeptCommits, abandoned},
 };
@@ -283,12 +284,13 @@ impl MissingWorktree {
         })?;
         // Until its deletion or restore ends, its files are only set aside, and
         // the lock is what leads them back.
-        if record
-            .lock
-            .reason
-            .as_deref()
-            .is_some_and(locked_for_removal)
+        if let Some(reason) = record.lock.reason.as_deref()
+            && locked_for_removal(reason)
         {
+            if let Some(Progress::Abandoned(files)) = underway(repository, path, reason) {
+                let advice = cut_short_advice(repository, path, files.as_deref());
+                return Err(format!("{advice} {elsewhere}"));
+            }
             return Err(format!(
                 "cagents is still deleting or restoring the worktree at {place}. Try again in a \
                  moment. If it still says so after a few minutes and the app still lists that \
@@ -316,7 +318,7 @@ impl MissingWorktree {
         let unreadable = |reason: &dyn fmt::Display| {
             format!(
                 "{gone}, and what Git still keeps of it can't be read: {reason}\n\n\
-                 {elsewhere}\n\nTo discard it, {discard}"
+                 {elsewhere}\n\nTo discard it and any commits only it holds, {discard}"
             )
         };
         if let Some((short, count)) = service.unkept_commits(repository, record, cancellation)? {
@@ -352,15 +354,7 @@ impl MissingWorktree {
             let bring_back = service
                 .bring_back_advice(&admin, path, cancellation)
                 .map_err(|error| unreadable(&error))?;
-            // What discards the work takes these along.
-            let commits = match abandoned(repository, common, &admin, true, cancellation) {
-                Ok(commits) if commits.is_empty() => String::new(),
-                Ok(commits) => format!(
-                    "\n\nCommits it moved away from would go too. {}",
-                    keep_commits(&commits)
-                ),
-                Err(error) => format!("\n\nAlso, {error}."),
-            };
+            let commits = commits_beside(repository, common, &admin, cancellation);
             let keep = work
                 .keeping_command(&admin)
                 .map(|command| {
@@ -373,7 +367,7 @@ impl MissingWorktree {
             return Err(format!(
                 "Git still keeps {work} of the worktree that was at {place}, which would go with \
                  Git's record of it. {elsewhere}\n\n{bring_back}{commits}\n\n\
-                 {keep}To do without {work}, {discard}"
+                 {keep}To do without {work} and anything else only that record holds, {discard}"
             ));
         }
         let abandoned =
@@ -500,6 +494,25 @@ fn holds_submodules(admin: &Path) -> io::Result<bool> {
         Ok(mut modules) => Ok(modules.next().is_some()),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
         Err(error) => Err(error),
+    }
+}
+
+/// A paragraph on the commits that only the log of the missing worktree
+/// recorded at `admin` still reaches, which go along with whatever else its
+/// record holds. Empty without any.
+pub fn commits_beside(
+    repository: &Path,
+    common: &Path,
+    admin: &Path,
+    cancellation: &CancellationToken,
+) -> String {
+    match abandoned(repository, common, admin, true, cancellation) {
+        Ok(commits) if commits.is_empty() => String::new(),
+        Ok(commits) => format!(
+            "\n\nCommits it moved away from would go too. {}",
+            keep_commits(&commits)
+        ),
+        Err(error) => format!("\n\nAlso, {error}."),
     }
 }
 

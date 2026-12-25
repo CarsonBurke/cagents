@@ -14,7 +14,7 @@ use crate::{
         MissingWorktree, ON_ANOTHER_DEVICE, RepositoryService, WorktreeRecord, worktree_locked,
     },
     work::{Restore, Restored},
-    worktree_cleanup::{Progress, underway},
+    worktree_cleanup::{Progress, cut_short_advice, underway},
     worktree_content::{Blocker, FINISHED_REFS, Inspection, SNAPSHOT_REFS, Verdict},
 };
 
@@ -198,12 +198,11 @@ fn right_now(path: &Path) -> String {
 }
 
 /// What to say of a worktree that isn't there while whatever locked it is at
-/// `progress`. `None` if nothing will ever end that. None of its files have
-/// gone yet: Git's lock goes before them.
-pub(super) fn unfinished(repository: &Path, path: &Path, progress: &Progress) -> Option<String> {
+/// `progress`. None of its files have gone yet: Git's lock goes before them.
+fn unfinished(repository: &Path, path: &Path, progress: &Progress) -> String {
     let (what, folder) = match progress {
-        Progress::Running => return Some(right_now(path)),
-        Progress::Abandoned => return None,
+        Progress::Running => return right_now(path),
+        Progress::Abandoned(files) => return cut_short_advice(repository, path, files.as_deref()),
         Progress::Unfinished(folder) | Progress::Decided(folder) => ("deletion", folder),
         Progress::Unmade(folder) => ("restore", folder),
     };
@@ -217,7 +216,7 @@ pub(super) fn unfinished(repository: &Path, path: &Path, progress: &Progress) ->
     }
     let place = folder.display();
     let unlock = format!("`git -C {project} worktree unlock -- {word}`");
-    Some(match folder.symlink_metadata() {
+    match folder.symlink_metadata() {
         Ok(_) => {
             let back = format!("run `mv -- {} {word}`, then {unlock}", shell_word(folder));
             let writable = format!(
@@ -243,7 +242,7 @@ pub(super) fn unfinished(repository: &Path, path: &Path, progress: &Progress) ->
         Err(error) => format!(
             "{what}. Its folder should be {place}, which can't be looked at: {error}. Try again once it can"
         ),
-    })
+    }
 }
 
 /// What to say of a worktree that is there while an earlier removal or restore
@@ -251,15 +250,6 @@ pub(super) fn unfinished(repository: &Path, path: &Path, progress: &Progress) ->
 fn unended(repository: &Path, path: &Path) -> String {
     format!(
         "cagents still has to finish an earlier restore or deletion of this worktree. Nothing was lost, but it stays locked until then. If it still is when you try again, check that you can write in the project's repository and run `git -C {} worktree unlock -- {}`. {ON_ANOTHER_DEVICE}",
-        shell_word(repository),
-        shell_word(path)
-    )
-}
-
-fn cut_short(repository: &Path, path: &Path) -> String {
-    format!(
-        "The worktree at {} is still locked by a restore or deletion that was cut short. Run `git -C {} worktree unlock -- {}` and try again. {ON_ANOTHER_DEVICE}",
-        path.display(),
         shell_word(repository),
         shell_word(path)
     )
@@ -277,10 +267,8 @@ pub(super) fn locked(
     Ok(match progress(repository, path, reason, cancellation)? {
         None => worktree_locked(repository, path, reason),
         Some(Progress::Running) => right_now(path),
-        Some(Progress::Abandoned) => cut_short(repository, path),
-        Some(progress) if !there => {
-            unfinished(repository, path, &progress).unwrap_or_else(|| cut_short(repository, path))
-        }
+        Some(Progress::Abandoned(files)) => cut_short_advice(repository, path, files.as_deref()),
+        Some(progress) if !there => unfinished(repository, path, &progress),
         Some(_) => unended(repository, path),
     })
 }
@@ -343,6 +331,41 @@ pub(super) fn progress(
     Ok(progress)
 }
 
+/// What to say of the worktree `meant` where Git still has a record of it and
+/// its folder is gone. `None` if there is no such record.
+pub(super) fn gone(
+    repository: &Path,
+    meant: impl Fn(&WorktreeRecord) -> bool,
+    cancellation: &CancellationToken,
+) -> Result<Option<String>, String> {
+    let records = RepositoryService::system("git")
+        .list_worktrees(repository, cancellation)
+        .map_err(|error| error.to_string())?;
+    let Some(record) = records
+        .iter()
+        .skip(1) // The first record is the primary worktree.
+        .filter(|record| !record.bare && meant(record))
+        .find(|record| {
+            matches!(record.path.symlink_metadata(), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
+        })
+    else {
+        return Ok(None);
+    };
+    let refused = refuse_losing(
+        repository,
+        record,
+        "This removes only a worktree whose folder is there.",
+        cancellation,
+    );
+    Ok(Some(refused.err().unwrap_or_else(|| {
+        format!(
+            "The folder of the worktree at {} is gone. If it was moved, run `git worktree repair` in it. If it is on a disk that isn't connected, connect the disk first. If it is gone for good, run {}, which drops only Git's record of it. {ON_ANOTHER_DEVICE}",
+            record.path.display(),
+            remove_command(repository, &record.path)
+        )
+    })))
+}
+
 /// Refuses while Git's record of a later worktree in the same place, whose
 /// folder is gone, holds work: the snapshot is of the earlier one.
 fn refuse_losing_later(
@@ -354,20 +377,36 @@ fn refuse_losing_later(
     let Some(later) = later else {
         return Ok(());
     };
+    refuse_losing(
+        repository,
+        later,
+        &format!(
+            "To leave it as it is, run git stash apply --index {snapshot} in another worktree of the project instead."
+        ),
+        cancellation,
+    )
+}
+
+/// Refuses while the `record` of a worktree whose folder is gone holds work.
+/// `elsewhere` is as for [`MissingWorktree::check`].
+fn refuse_losing(
+    repository: &Path,
+    record: &WorktreeRecord,
+    elsewhere: &str,
+    cancellation: &CancellationToken,
+) -> Result<(), String> {
     let common = crate::project_location::common_directory(repository).ok_or_else(|| {
         format!(
             "Git still has a record of a worktree at {}, whose folder is gone, but the project's repository can't be read. Try again once it can",
-            later.path.display()
+            record.path.display()
         )
     })?;
     MissingWorktree::check_unsaved(
         &RepositoryService::system("git"),
         repository,
         &common,
-        later,
-        &format!(
-            "To leave it as it is, run git stash apply --index {snapshot} in another worktree of the project instead."
-        ),
+        record,
+        elsewhere,
         cancellation,
     )
 }
@@ -437,12 +476,11 @@ fn ensure_free(
             "{shown} exists already. Move it away and try again"
         )),
         (false, true) => Err(match progress {
-            Some(progress) => unfinished(repository, path, &progress)
-                .unwrap_or_else(|| cut_short(repository, path)),
+            Some(progress) => unfinished(repository, path, &progress),
             None => {
                 refuse_losing_later(repository, registered.as_ref(), snapshot, cancellation)?;
                 format!(
-                    "Git still has a record of a worktree at {shown}, whose folder is gone. Run {} and try again",
+                    "Git still has a record of a worktree at {shown}, whose folder is gone. If it is on a disk that isn't connected, connect the disk first. If it is gone for good, run {} and try again",
                     remove_command(repository, path)
                 )
             }

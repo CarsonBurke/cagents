@@ -19,12 +19,12 @@ use crate::{
         worktree_removal::{Reservation, ensure_left},
     },
     repository::{
-        CREATION_LOCK, ON_ANOTHER_DEVICE, RepositoryService, WorktreeRecord, may_be_disconnected,
-        refuse_nested_worktrees,
+        CREATION_LOCK, ON_ANOTHER_DEVICE, RepositoryService, WorktreeRecord, commits_beside,
+        may_be_disconnected, refuse_nested_worktrees,
     },
     worktree_cleanup::{
-        FencedTarget, WORKTREE_CHANGED, WRITTEN_MEANWHILE, recover_now, remove_confirmed,
-        running_windows, survey, underway,
+        FencedTarget, WORKTREE_CHANGED, WRITTEN_MEANWHILE, forget_missing, recover_now,
+        remove_confirmed, running_windows, survey, underway,
     },
     worktree_content::{self, Verdict},
     worktree_deletion::{Confirmed, Content, Deleted, Reply, Review, Session},
@@ -60,19 +60,20 @@ fn unkept_missing(
     error: &ContentError,
     cancellation: &CancellationToken,
 ) -> String {
-    let ways_out = ways_out(repository, path, common, admin, "them", cancellation);
+    let ways_out = ways_out(repository, path, common, admin, "them", "", cancellation);
     format!("{error}. {ways_out}")
 }
 
 /// How to keep or discard `what` only Git's record of the missing worktree at
 /// `path` holds. `common` is the repository's Git directory, `admin` the
-/// worktree's.
+/// worktree's. `beside` is said before how to discard it.
 fn ways_out(
     repository: &Path,
     path: &Path,
     common: &Path,
     admin: &Path,
     what: &str,
+    beside: &str,
     cancellation: &CancellationToken,
 ) -> String {
     // Made again where a disk is mounted, it would hide the one on the disk.
@@ -94,7 +95,7 @@ fn ways_out(
         });
     let remove = restore::remove_command(repository, path);
     format!(
-        "{first}{ON_ANOTHER_DEVICE}\n\n{bring_back}\n\n\
+        "{first}{ON_ANOTHER_DEVICE}\n\n{bring_back}{beside}\n\n\
          To discard {what} and anything else only that record holds, run {remove}."
     )
 }
@@ -261,6 +262,7 @@ fn refuse_losing_record(
                 common,
                 &admin,
                 &work.to_string(),
+                &commits_beside(repository, common, &admin, cancellation),
                 cancellation,
             );
             Err(format!(
@@ -630,7 +632,6 @@ fn delete_missing(
     record: &WorktreeRecord,
     cancellation: &CancellationToken,
 ) -> Result<Reply, String> {
-    use crate::process::ProcessExecutor;
     let (repository, path) = (confirmed.repository.as_path(), confirmed.path.as_path());
     if missing_token(record) != confirmed.token {
         return Ok(changed(CONTENT_CHANGED));
@@ -667,32 +668,18 @@ fn delete_missing(
     }
     let snapshot = keep_abandoned(repository, &common, &admin, record, cancellation)
         .map_err(|error| unkept_missing(repository, path, &common, &admin, &error, cancellation))?;
-    // Without `--force`, Git keeps a folder that comes back with changes
-    // or untracked files.
-    let command = branch::git_command(repository)
-        .args(["worktree", "remove", "--"])
-        .arg(path.as_os_str())
-        .output_limits(64 * 1024, 64 * 1024);
-    let result = crate::process::SystemProcessExecutor
-        .execute(&command, cancellation)
-        .and_then(|output| output.require_success(&command.program));
-    if let Err(error) = result {
-        let records = service()
-            .list_worktrees(repository, cancellation)
-            .map_err(|_| error.reported_detail())?;
-        if records.iter().any(|record| record.path == path) {
-            let error = error.reported_detail();
-            let snapshot = snapshot
-                .filter(|snapshot| !analysis::forget(repository, &admin, snapshot, cancellation));
-            return Err(match snapshot {
-                Some(snapshot) => format!(
-                    "{}. Commits it had moved away from are also saved in {}",
-                    error.trim_end_matches('.'),
-                    snapshot.refname
-                ),
-                None => error,
-            });
-        }
+    if let Err(error) = forget_missing(&common, path) {
+        let snapshot = snapshot
+            .filter(|snapshot| !analysis::forget(repository, &admin, snapshot, cancellation));
+        return match snapshot {
+            Some(snapshot) => Err(format!(
+                "{}. Commits it had moved away from are also saved in {}",
+                error.trim_end_matches('.'),
+                snapshot.refname
+            )),
+            None if !still_missing() => Ok(changed(WORKTREE_CHANGED)),
+            None => Err(error),
+        };
     }
     settle(host, repository, path);
     Ok(Reply::Deleted(Box::new(Deleted {

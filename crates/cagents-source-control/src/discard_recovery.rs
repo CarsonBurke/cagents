@@ -77,7 +77,11 @@ impl Store {
     /// nowhere to save above it: one mounted by itself, as in a container, in
     /// a folder the person can't write, or inside another repository, which
     /// would list the store as a change.
-    fn in_repository(checkout: &Root, admin: &Root, create: bool) -> io::Result<Option<Self>> {
+    pub(super) fn in_repository(
+        checkout: &Root,
+        admin: &Root,
+        create: bool,
+    ) -> io::Result<Option<Self>> {
         if admin.metadata()?.dev() != checkout.metadata()?.dev() {
             return Ok(None);
         }

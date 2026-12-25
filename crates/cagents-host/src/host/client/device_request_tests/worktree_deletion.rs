@@ -700,6 +700,19 @@ fn a_missing_worktree_cagents_can_still_put_back_is_not_to_be_unlocked() {
         let error = refusal();
         assert!(error.contains("cut short"), "{error}");
         assert!(error.contains("worktree unlock -- "), "{error}");
+        assert!(!error.contains(".cagents-deleted-"), "{error}");
+        // Unlocked and removed, nothing would lead back to its files.
+        let hidden = format!(".cagents-deleted-{}", id.replace('-', ""));
+        let aside = fixture.worktree.with_file_name(hidden);
+        std::fs::create_dir(&aside).unwrap();
+        let error = refusal();
+        let quoted = |path: &Path| crate::process::shell_quote(path.to_str().unwrap());
+        let back = format!("`mv -- {} {}`", quoted(&aside), quoted(&fixture.worktree));
+        let unlock = error.find("worktree unlock -- ");
+        assert!(
+            error.find(&back).is_some_and(|at| Some(at) < unlock),
+            "{error}"
+        );
         assert!(fixture.registered());
     });
 }
@@ -819,6 +832,30 @@ fn staged_work_outlives_a_missing_folder() {
         assert!(!keep.contains("a disk that isn't connected"), "{refused}");
         assert_eq!(discard, format!("{remove}."));
         assert!(fixture.registered());
+    });
+}
+
+/// Discarding the staged changes would take these along.
+#[test]
+fn commits_moved_away_from_are_told_beside_staged_work() {
+    isolated(|fixture| {
+        git(&fixture.worktree, &["checkout", "-q", "--detach"]);
+        let left = commit(&fixture, "left behind");
+        git(&fixture.worktree, &["checkout", "-q", "feature"]);
+        std::fs::write(fixture.worktree.join("staged"), "only here\n").unwrap();
+        git(&fixture.worktree, &["add", "staged"]);
+        std::fs::remove_dir_all(&fixture.worktree).unwrap();
+        let refused = || review(&fixture.host, USER, &fixture.root, &fixture.worktree).unwrap_err();
+        let error = refused();
+        let (keep, _) = error.split_once("To discard staged changes").unwrap();
+        assert!(keep.contains(&format!("git branch NAME {left}")), "{error}");
+
+        // What can't be told isn't passed over.
+        let log = fixture.root.join(".git/worktrees/feature/logs/HEAD");
+        std::fs::write(log, "damaged\n").unwrap();
+        let error = refused();
+        assert!(error.contains("staged changes"), "{error}");
+        assert!(error.contains("can't be kept"), "{error}");
     });
 }
 

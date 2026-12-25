@@ -1228,7 +1228,9 @@ cagents work setup prepare .worktrees/fix-login   # copy approved files and prin
 
 Copy-only configurations need no trust; setup commands require explicit user
 approval tied to the file's SHA-256 fingerprint and are never executed
-implicitly. If a worktree's setup never began, for example because the app closed
+implicitly. If the file can't be used when a worktree is created, the worktree is
+made without its setup, and Notices names the fault and the command to run once
+you have fixed it. If a worktree's setup never began, for example because the app closed
 first, Notices says at the next start that it may not have been set up and offers
 **Run setup**. See [Worktree setup](worktree-setup.md) for the full configuration
 format and safety guarantees.
@@ -1258,6 +1260,11 @@ in a branch other than the default one, and when an open pull request merges int
 the branch or pull requests haven't been read. None of these stops the removal of a
 worktree you name; [`--landed`](#remove-every-landed-worktree) keeps the worktree
 for the first two.
+
+Files you discarded in the app are usually kept for **Undo** in a folder above the
+worktree. Where none is suitable, they are in Git's directory for the worktree and
+are lost with it, and no snapshot holds them. The plan and the app's **Delete
+worktree…** then say how many there are, and `--landed` keeps the worktree.
 
 Ignored files, such as `node_modules` and `.env`, are always deleted with the
 worktree; the plan lists them. It leaves out unchanged copies: files that are
@@ -1334,6 +1341,7 @@ It never discards unsaved work. A worktree stays if:
   but you would no longer have the worktree to restore it in. A stash whose
   branch no worktree has checked out, or that names none, counts too if the
   worktree was once at the commit it was made at
+- discarded files kept for **Undo** would be lost with it
 - it was worked in within the last 3 hours, since an agent may still be using
   it from another directory. Such an agent shows only through its last commit
   and its uncommitted files, not through what it reads
@@ -1424,6 +1432,10 @@ had begun, and what a snapshot keeps was already safely on the disk, the daemon
 deletes the rest. Either happens by itself the next time the daemon looks at the
 project. A finished worktree that was put back this way can still be deleted by
 itself later, and the snapshot taken of it stays.
+
+If cagents' own record of the deletion is lost, it can do neither. The next time
+you delete or restore that worktree, the message names the hidden folder and the
+commands that put it back.
 
 ### Restore what a removal kept
 

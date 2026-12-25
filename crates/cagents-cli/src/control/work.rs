@@ -815,6 +815,7 @@ fn plan_human(plan: &RemovalPlan, judgement: Option<&Judgement>) -> String {
         Some(reasons) => lines.extend(reasons.iter().map(|reason| super::format::plain(reason))),
         None => lines.push(UNJUDGED.into()),
     }
+    lines.extend(judgement.and_then(Judgement::undo_lost));
     if let Some(number) = plan.merged_pull_request {
         lines.push(format!("Pull request #{number} merged at this commit."));
     }
@@ -911,6 +912,7 @@ fn removed_human(removed: &Removed, verdict: &Verdict, judgement: Option<&Judgem
                 judgement.stashed().into_iter().collect()
             };
             lines.extend(said.iter().map(|reason| super::format::plain(reason)));
+            lines.extend(judgement.undo_lost());
         }
         None if deleted => lines.push(UNJUDGED.into()),
         None => {}

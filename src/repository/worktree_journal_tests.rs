@@ -822,14 +822,14 @@ fn a_branch_held_by_a_missing_worktree_is_freed_after_its_commits_are_kept() {
 #[test]
 fn a_worktree_being_deleted_is_not_to_be_unlocked_for_its_branch() {
     let mut fixture = Fixture::new();
-    let (missing, _) = missing_worktree(&mut fixture, |_, _| {});
-    fixture.git(&[
-        "worktree",
-        "lock",
-        "--reason",
-        "cagents is deleting this worktree (6f1c1f0e-3a53-4d0c-9d5e-0d6c3f1b2a47)",
-        missing.to_str().unwrap(),
-    ]);
+    let (missing, admin) = missing_worktree(&mut fixture, |_, _| {});
+    let id = "6f1c1f0e-3a53-4d0c-9d5e-0d6c3f1b2a47";
+    let reason = format!("cagents is deleting this worktree ({id})");
+    let place = missing.to_str().unwrap();
+    fixture.git(&["worktree", "lock", "--reason", &reason, place]);
+    let records = admin.ancestors().nth(2).unwrap().join("cagents/removals");
+    fs::create_dir_all(&records).unwrap();
+    fs::write(records.join(id), "damaged").unwrap();
     let refusal = fixture.refusal("foo", &missing.with_file_name("elsewhere"));
     assert!(
         refusal.contains("hasn't finished deleting or restoring"),
@@ -840,6 +840,20 @@ fn a_worktree_being_deleted_is_not_to_be_unlocked_for_its_branch() {
     let refusal = fixture.refusal("bar", &missing);
     assert!(!refusal.contains("git worktree"), "{refusal}");
     assert!(refusal.contains("choose Delete worktree…"), "{refusal}");
+
+    // Without its record nothing will end it, and only its name leads to them.
+    fs::remove_file(records.join(id)).unwrap();
+    let aside = missing.with_file_name(format!(".cagents-deleted-{}", id.replace('-', "")));
+    fs::create_dir(&aside).unwrap();
+    let refusal = fixture.refusal("bar", &missing);
+    let back = format!(
+        "`mv -- {} {}`",
+        crate::process::shell_quote(aside.to_str().unwrap()),
+        crate::process::shell_quote(place)
+    );
+    assert!(refusal.contains(&back), "{refusal}");
+    assert!(refusal.contains("worktree unlock -- "), "{refusal}");
+    assert!(!refusal.contains("choose Delete worktree…"), "{refusal}");
 }
 
 /// Nothing ever ends a lock that somebody gave a reason like cagents' own.
