@@ -423,6 +423,21 @@ pub struct SavedNote {
     waits: u8,
 }
 
+impl SavedNote {
+    /// Brings the file up to `text`, unless something else has written it
+    /// since the note was saved there.
+    fn write_since(&self, text: &str) -> Result<(), String> {
+        let on_disk = std::fs::read(&self.path).map_err(|error| error.to_string())?;
+        if on_disk != self.text.as_bytes() {
+            return Err(
+                "The file changed after the note was saved there. What you typed since is still in the note."
+                    .into(),
+            );
+        }
+        std::fs::write(&self.path, text).map_err(|error| error.to_string())
+    }
+}
+
 #[derive(Clone, Copy)]
 enum OpenOrigin {
     /// A tab's first file, opened where the reader left it when known.
