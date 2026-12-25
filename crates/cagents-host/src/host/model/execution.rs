@@ -2385,8 +2385,9 @@ impl Registry {
     }
 
     /// Durable pre-spawn fence committed immediately before creating the
-    /// provider process. Once this commits, restart will never retract the run
-    /// without an adopted helper proving the launch succeeded without taking input.
+    /// provider process. Once this commits, a restart takes the run back only
+    /// with an adopted helper that proves the launch took no input, or where
+    /// neither the disk nor the registry knows of a helper.
     pub(in crate::host) fn mark_agent_launch_spawning(
         &mut self,
         agent: AgentId,
@@ -5542,9 +5543,11 @@ impl Registry {
                 }) else {
                     // The daemon ended while it started the chat. The prompt
                     // goes to a chat only once the agent is bound to it, so it
-                    // hasn't been sent, and where no helper is left either the
-                    // run starts anew. A Codex server records no ownership to
-                    // tell that from.
+                    // hasn't been sent, and where no helper is known either the
+                    // run starts anew. One that hadn't registered yet can still
+                    // be there: it was never installed, takes no prompt, and
+                    // ends as it finds its daemon gone. A Codex server records
+                    // no ownership to tell that from.
                     let launch = (launch_sid_raw.as_str(), launch_source_raw.as_str());
                     if matches!(
                         &launch_source,
