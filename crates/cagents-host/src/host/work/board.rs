@@ -292,20 +292,40 @@ fn project_items(
         }
     }
 
-    // The user's open pull requests whose branch exists only on the forge.
+    // The user's open pull requests no card shows yet: their branch exists
+    // only on the forge, or the local one of that name belongs to another.
     if let Some(snapshot) = project.snapshot {
-        let local_names = project.local.map(|local| &local.branch_names);
-        for pull_request in &snapshot.pull_requests {
+        let shown = items
+            .iter()
+            .filter_map(|item| Some(item.pull_request.as_ref()?.number))
+            .collect::<BTreeSet<_>>();
+        let mut unshown = snapshot
+            .pull_requests
+            .iter()
+            .filter(|listed| listed.state.0 == "OPEN" && !shown.contains(&listed.number))
+            .collect::<Vec<_>>();
+        // The listing's order moves with every change; which of two goes by
+        // the branch's name alone doesn't.
+        unshown.sort_by_key(|listed| listed.number);
+        for pull_request in unshown {
             let name = &pull_request.head_ref_name;
-            if pull_request.state.0 != "OPEN"
-                || carded.contains(name)
-                || local_names.is_some_and(|names| names.contains(name))
-            {
-                continue;
-            }
-            carded.insert(name.clone());
+            // One from a fork isn't the local branch's, which may yet have a
+            // card of its own.
+            let taken = carded.contains(name)
+                || project
+                    .local
+                    .is_some_and(|local| local.branch_names.contains(name))
+                    && !snapshot
+                        .of_branch(name)
+                        .any(|own| own.number == pull_request.number);
+            let key = if taken {
+                format!("{name}:{}", pull_request.number)
+            } else {
+                carded.insert(name.clone());
+                name.clone()
+            };
             let mut item = new_item(
-                ItemKey::Branch(name.clone()),
+                ItemKey::Branch(key),
                 Some(crate::work::branch_display(&crate::work::branch_name(name))),
             );
             item.pull_request = Some(board_pull_request(project, snapshot, pull_request, false));
@@ -680,6 +700,73 @@ mod tests {
             "no worktree and no pull request"
         );
         assert_eq!(board.projects[0].name, "repo");
+    }
+
+    /// The cards of open pull requests: number, key and whether it has a
+    /// worktree.
+    fn open(board: &Board) -> BTreeSet<(u64, String, bool)> {
+        board
+            .items
+            .iter()
+            .filter_map(|item| {
+                let shown = item.pull_request.as_ref()?;
+                (shown.state == PullRequestState::Open).then(|| {
+                    (
+                        shown.number,
+                        item.key.storage_key(),
+                        item.worktree.is_some(),
+                    )
+                })
+            })
+            .collect()
+    }
+
+    #[test]
+    fn an_open_pull_request_has_a_card_though_its_branch_name_has_another() {
+        let mut fixture = fixture();
+        let numbered = |number, branch: &str, oid: &str| {
+            let mut opened = pull_request(branch, oid, "OPEN", false);
+            opened.number = number;
+            opened
+        };
+        let from_fork = |number, branch: &str| {
+            let mut opened = serde_json::to_value(numbered(number, branch, "fork")).unwrap();
+            opened["headRepositoryOwner"]["login"] = "fork".into();
+            serde_json::from_value::<crate::github::PullRequest>(opened).unwrap()
+        };
+        fixture.snapshot.pull_requests.extend([
+            // The next one of a branch whose last merged at the local commit:
+            // one without a worktree and one with.
+            numbered(20, "merged-plain", "newer"),
+            numbered(21, "landed", "newer"),
+            // One of a fork that no remote here names.
+            from_fork(22, "main"),
+            // Two of one branch that is only on GitHub.
+            numbered(24, "into-two", "t"),
+            numbered(23, "into-two", "t"),
+        ]);
+        let board = fixture.board();
+        let card = |number, key: &str, worktree| (number, format!("branch:{key}"), worktree);
+        assert_eq!(
+            open(&board),
+            BTreeSet::from([
+                card(7, "feature", true),
+                card(10, "remote-only", false),
+                card(20, "merged-plain", false),
+                card(21, "landed:21", false),
+                card(22, "main:22", false),
+                card(23, "into-two", false),
+                card(24, "into-two:24", false),
+            ])
+        );
+        assert_eq!(column(&board, "landed"), Some(Column::Landed));
+        let named = board
+            .items
+            .iter()
+            .find(|item| item.label() == "landed:21")
+            .unwrap();
+        assert_eq!(named.branch.as_deref(), Some("landed"));
+        assert!(named.head.is_none() && named.comparison.is_none());
     }
 
     #[test]

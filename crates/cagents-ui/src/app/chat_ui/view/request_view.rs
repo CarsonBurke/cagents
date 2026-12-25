@@ -12,6 +12,7 @@ use super::*;
 use crate::app::chat_ui::request_card::{Card, Drawn, FileEvent, FileView, refusal};
 use crate::app::chat_ui::request_keys::CardFocus;
 use crate::chat::subject::{says_more, spelled_out};
+use crate::text_selection::document::CLEARS_SELECTION;
 
 /// The column that holds the names of a request's details, so that their
 /// values line up beside them.
@@ -33,7 +34,7 @@ pub(in crate::app::chat_ui) enum CardKeys<'a> {
     None,
     /// Shift+Tab in the composer moves the keyboard to this card.
     FromComposer,
-    /// The keyboard is on this of its answers.
+    /// The keyboard is on this of its controls.
     On(&'a CardFocus),
 }
 
@@ -68,6 +69,14 @@ pub(in crate::app::chat_ui) struct RequestCard<'a> {
 
 /// What Shift+Tab does, from where a message is written.
 const KEYS_FROM_COMPOSER: &str = "in the message box to answer with keys";
+
+/// What Enter does on a control that isn't an answer, which it must not seem
+/// to give, and on a link.
+const PRESSES: &str = "press";
+const OPENS_LINK: &str = "open the link";
+
+/// What Escape does while a note is written.
+const CLOSES_NOTE: &str = "close the note";
 
 /// What Escape does on a question.
 const LEAVES_QUESTION: &str = "back to the message box";
@@ -169,12 +178,19 @@ impl<'a> RequestCard<'a> {
         let Some(kept) = self.card_with_keys() else {
             return card;
         };
+        let card = self.reports_keyboard(kept, card);
         if !self.available || refusal(self.request).is_none() {
             return card;
         }
         // Escape with the keyboard on one of the card's controls refuses,
         // once that control has no use for the key. Text selected in the card
-        // is no control.
+        // is no control. The hints under the answers say so, which a screen
+        // reader on a control doesn't come to.
+        let card = crate::interaction::describe_controls(
+            card,
+            self.escape_does(&CardFocus::Control)
+                .map(|does| format!("Escape: {does}")),
+        );
         let (target, serial) = (self.target, kept.serial);
         crate::interaction::control_unclaimed_key(card, move |event| {
             escape(event, || Action::RefuseRequest(target, serial))
@@ -322,7 +338,7 @@ impl<'a> RequestCard<'a> {
                         ))
                         .width(DETAIL_LABEL)
                         .into(),
-                    body(detail.value.as_str()),
+                    copied_body(detail.value.as_str()),
                 ])
                 .spacing(step::GAP_S)
                 .into()
@@ -334,7 +350,9 @@ impl<'a> RequestCard<'a> {
                 widget::scrollable(
                     widget::column::with_children(rows)
                         .spacing(step::GAP_M)
-                        .padding(design::with_vertical_rail(iced::Padding::ZERO))
+                        .padding(design::with_vertical_rail(iced::Padding::new(
+                            FOCUS_RING_ROOM,
+                        )))
                         .width(Length::Fill),
                 )
                 .direction(iced::widget::scrollable::Direction::Vertical(
@@ -660,9 +678,7 @@ impl<'a> RequestCard<'a> {
         let typed = self
             .answers
             .get(&(request.id.clone(), field.id.clone()))
-            .and_then(|values| values.first())
-            .map(String::as_str)
-            .unwrap_or("");
+            .map_or("", |note| note.typed.as_str());
         let (request_id, field_id) = (request.id.clone(), field.id.clone());
         let refuse = noted_refusal(request)
             .filter(|_| self.answerable() && denial_noted(request, self.answers))
@@ -768,15 +784,23 @@ impl<'a> RequestCard<'a> {
             );
         }
         let with_keys = self.card_with_keys();
+        let submit = submit_answer(request).map(|choice| choice.id.as_str());
+        let requires_answers = requires_all_answers(request);
+        let submittable = question_submittable(request, self.answers);
         let mut controls: Vec<Element<'a, Message>> = ordered
             .into_iter()
             .map(|choice| {
-                let control = if main == Some(&choice.id) {
+                let is_submit = submit == Some(choice.id.as_str());
+                let incomplete = is_submit && !submittable;
+                let mut control = if main == Some(&choice.id) {
                     crate::ui_controls::button::primary(choice.label.as_str())
                 } else {
                     crate::ui_controls::button::secondary(choice.label.as_str())
                 }
-                .on_press_maybe(self.answerable().then(|| self.answer(choice)));
+                .on_press_maybe((self.answerable() && !incomplete).then(|| self.answer(choice)));
+                if is_submit && requires_answers && self.answerable() {
+                    control = control.disabled_reason(incomplete_answer_reason(request));
+                }
                 // Custom IDs retain state globally in iced. The transcript
                 // and popup render the same answers simultaneously, so each
                 // names its own.
@@ -831,7 +855,11 @@ impl<'a> RequestCard<'a> {
             .wrap()
             .into();
         let mut rows = vec![match with_keys {
-            Some(card) => self.pressed_with_keys(card, answers),
+            // Only a plain Enter presses one: a key held down may have been
+            // held since before the reader saw what it would answer. Nor does
+            // one that isn't all in view: see
+            // [`Runtime::shown_before_answered`].
+            Some(_) => crate::interaction::focused_key(answers, ignored_enter),
             None => answers,
         }];
         if !terms.is_empty() {
@@ -859,47 +887,81 @@ impl<'a> RequestCard<'a> {
             .into()
     }
 
-    /// `answers`, which say which of them has the keyboard. Only a plain
-    /// Enter presses one: a key held down may have been held since before the
-    /// reader saw what it would answer. Nor does one that isn't all in view:
-    /// see [`Runtime::shown_before_answered`].
-    fn pressed_with_keys(
-        &self,
-        card: &Card,
-        answers: Element<'a, Message>,
-    ) -> Element<'a, Message> {
+    /// `content`, all of `card`, which says what on it has the keyboard. Only
+    /// one part of a card can: each would take back what another said.
+    fn reports_keyboard(&self, card: &Card, content: Element<'a, Message>) -> Element<'a, Message> {
         let (target, serial) = (self.target, card.serial);
         let known = match self.keys {
             CardKeys::On(focus) => Some(focus),
             CardKeys::None | CardKeys::FromComposer => None,
         };
         let request = self.request;
-        let reported = crate::interaction::focus_reported(answers, move |focused| {
-            let focus = focused.map(|focused| {
-                request
+        let note = denial_note_id(target, &request.id);
+        crate::interaction::focus_reported(content, move |focused| {
+            let focus = focused.filter(|focused| !focused.is_text()).map(|focused| {
+                if focused.is_link() {
+                    return CardFocus::Link;
+                }
+                if focused.is(&note) {
+                    return CardFocus::Note;
+                }
+                let answer = request
                     .actions
                     .iter()
-                    .find(|choice| focused.is(&card_answer_id(target, serial, &choice.id)))
-                    .map_or(CardFocus::Control, |choice| {
-                        CardFocus::Answer(choice.id.clone())
-                    })
+                    .find(|choice| focused.is(&card_answer_id(target, serial, &choice.id)));
+                match answer {
+                    Some(choice) => CardFocus::Answer(choice.id.clone()),
+                    None if focused.is_stop() => CardFocus::Control,
+                    None if focused.has_selection() => CardFocus::Selection,
+                    None => CardFocus::Unpressable,
+                }
             });
             (focus.as_ref() != known)
                 .then(|| action(Action::RequestKeyboard(target, serial, focus)))
-        });
-        crate::interaction::focused_key(reported, ignored_enter)
+        })
+    }
+
+    /// What the card calls the answer `id`.
+    fn answer_label(&self, id: &str) -> Option<&'a str> {
+        self.card
+            .and_then(|card| card.answer(id))
+            .or_else(|| self.request.actions.iter().find(|choice| choice.id == id))
+            .map(|choice| choice.label.as_str())
+    }
+
+    /// What Enter does with the keyboard on `focus`, which may not be the
+    /// highlighted answer: that can change by itself, and the keyboard never
+    /// follows it. Nothing in a note while there is none to send.
+    fn enter_does(&self, focus: &CardFocus) -> Option<&'a str> {
+        match focus {
+            CardFocus::Answer(id) => Some(self.answer_label(id).unwrap_or(PRESSES)),
+            CardFocus::Link => Some(OPENS_LINK),
+            CardFocus::Note => noted_refusal(self.request)
+                .filter(|_| denial_noted(self.request, self.answers))
+                .and_then(|choice| self.answer_label(&choice.id)),
+            CardFocus::Control => Some(PRESSES),
+            CardFocus::Unpressable | CardFocus::Selection => None,
+        }
+    }
+
+    /// What Escape does with the keyboard on `focus`: the same from every
+    /// control of a card that keys answer. Nothing while a note put away
+    /// would be left out of the refusal.
+    fn escape_does(&self, focus: &CardFocus) -> Option<&'a str> {
+        if *focus == CardFocus::Selection {
+            return Some(CLEARS_SELECTION);
+        }
+        if self.noting {
+            return Some(CLOSES_NOTE);
+        }
+        refusal(self.request)
+            .filter(|_| !denial_noted(self.request, self.answers))
+            .and_then(|choice| self.answer_label(&choice.id))
     }
 
     /// Room for the most [`Self::key_hints`] says, wherever the keyboard is: a
     /// line, or more in a card too narrow for it.
     fn key_hints_height(&self) -> f32 {
-        let label = |choice: &'a chat::Choice| {
-            self.card
-                .and_then(|card| card.answer(&choice.id))
-                .unwrap_or(choice)
-                .label
-                .as_str()
-        };
         let width = self.width - 2.0 * (step::GAP_M + design::BORDER_WIDTH);
         let height = |hints: &[(&str, &str)]| crate::interaction::key_hints_height(hints, width);
         let from_composer =
@@ -910,30 +972,26 @@ impl<'a> RequestCard<'a> {
                 .max(from_composer)
                 .max(design::LINE_CAPTION);
         }
-        let refuses = refusal(self.request).map(label);
+        let label = |choice: &chat::Choice| self.answer_label(&choice.id);
+        let refuses = refusal(self.request).and_then(label);
         self.request
             .actions
             .iter()
-            .map(label)
-            .chain(["choose"])
+            .filter_map(label)
+            .chain([PRESSES, OPENS_LINK])
             .flat_map(|enter| {
-                [Some("close the note"), refuses]
+                [Some(CLOSES_NOTE), refuses]
                     .into_iter()
                     .flatten()
                     .map(move |escape| [("Enter", enter), ("Escape", escape)])
             })
             .map(|hints| height(&hints))
+            .chain([height(&[("Escape", CLEARS_SELECTION)])])
             .fold(from_composer.max(design::LINE_CAPTION), f32::max)
     }
 
     /// The keys that answer this card from where the keyboard is.
     fn key_hints(&self) -> Option<Element<'a, Message>> {
-        let label = |id: &str| {
-            self.card
-                .and_then(|card| card.answer(id))
-                .or_else(|| self.request.actions.iter().find(|choice| choice.id == id))
-                .map(|choice| choice.label.as_str())
-        };
         match self.keys {
             _ if !self.available => None,
             CardKeys::None => None,
@@ -949,28 +1007,14 @@ impl<'a> RequestCard<'a> {
                 &["Escape"][..],
                 LEAVES_QUESTION,
             )])),
-            // Enter is named by what it does where the keyboard is, which may
-            // not be the highlighted answer: that can change by itself, and
-            // the keyboard never follows it.
             CardKeys::On(focus) => {
-                let does = match focus {
-                    CardFocus::Answer(id) => label(id),
-                    CardFocus::Control => None,
+                let hint = |key: &'static [&'static str], does: Option<&'a str>| {
+                    does.map(|does| (key, does))
                 };
-                let enter: (&[&str], &'a str) = (&["Enter"], does.unwrap_or("choose"));
-                let does = if self.noting {
-                    Some("close the note")
-                } else {
-                    refusal(self.request)
-                        .filter(|_| !denial_noted(self.request, self.answers))
-                        .and_then(|choice| label(&choice.id))
-                };
-                let refuse = does.map(|does| {
-                    let refuse: (&[&str], &'a str) = (&["Escape"], does);
-                    refuse
-                });
+                let enter = hint(&["Enter"], self.enter_does(focus));
+                let escape = hint(&["Escape"], self.escape_does(focus));
                 Some(crate::interaction::key_hints(
-                    std::iter::once(enter).chain(refuse),
+                    enter.into_iter().chain(escape),
                 ))
             }
         }
@@ -1149,8 +1193,9 @@ impl Runtime {
     }
 }
 
+/// A sentence of an approval, which is copied by key as its values are.
 fn prose(text: &str) -> Element<'_, Message> {
-    widget::container(body(text))
+    widget::container(copied_body(text))
         .max_width(design::READABLE_MEASURE)
         .into()
 }
@@ -1247,7 +1292,7 @@ mod tests {
     use super::*;
     use crate::app::chat_ui::request_card::Cards;
     use crate::app::chat_ui::test_support::{
-        TextsAndProse, a11y_nodes, button_bounds, centre, click, laid_out, operated,
+        TextsAndProse, a11y_nodes, button_bounds, centre, click, laid_out, operated, text_rings,
     };
     use crate::settings::SyntaxTheme;
     use iced::advanced::{Layout, layout, mouse, widget::Tree};
@@ -1417,6 +1462,27 @@ mod tests {
         assert_eq!(buttons, ["Allow once", "Deny"], "nowhere else shows it");
     }
 
+    /// An approval's reason, notes and values are copied by key, and the ring
+    /// that shows which one has the keyboard is whole: the scroll area around
+    /// them cuts off what is drawn outside its content.
+    #[test]
+    fn an_approvals_words_are_copied_by_key_inside_a_whole_ring() {
+        let mut request = asks(Vec::new());
+        let subject = request.subject.as_mut().unwrap();
+        subject.reason = "The build needs a package.".into();
+        subject.notes = vec!["This replaces the whole file.".into()];
+        subject.details = vec![chat::Detail {
+            label: "Folder".into(),
+            value: "/project".into(),
+        }];
+        let (cards, answers) = (cards(&request), Answers::new());
+        let rings = text_rings(&mut on(&cards, &answers).view(), PANE);
+        assert_eq!(rings.len(), 3, "{rings:?}");
+        for (ring, content) in rings {
+            assert!(ring.is_within(&content), "{ring:?} in {content:?}");
+        }
+    }
+
     /// What the card tells the app when a frame shows `request` in a window
     /// of `size`.
     fn told(request: &chat::Request, size: iced::Size) -> Vec<Message> {
@@ -1548,6 +1614,34 @@ mod tests {
                 "Always allow “npm install … --save-dev”: Allows every command that starts with \
               npm install left-pad --save-dev."
             ],
+            "{said:?}"
+        );
+    }
+
+    #[test]
+    fn a_change_that_comes_with_a_folder_says_how_long_accepting_it_lasts() {
+        let answers = Answers::new();
+        let mut request = asks(vec![edit("a.rs", 3)]);
+        request.subject.as_mut().unwrap().allows = None;
+        request.actions = vec![
+            choice(
+                "accept",
+                "Allow this folder in this chat",
+                chat::subject::ACCEPTS_FOLDER,
+            ),
+            choice("no", "Deny", ""),
+        ];
+        let cards = cards(&request);
+        assert!(on(&cards, &answers).main_answer().is_none());
+        let (said, buttons) = read(on(&cards, &answers));
+        assert!(buttons.contains(&"Allow this folder in this chat".into()));
+        assert!(!buttons.contains(&"Allow once".into()), "{buttons:?}");
+        assert!(
+            said.contains(
+                &"Allow this folder in this chat: Codex may keep writing in that folder until \
+                  this chat closes."
+                    .into()
+            ),
             "{said:?}"
         );
     }
@@ -1772,7 +1866,11 @@ mod tests {
             CardKeys::FromComposer,
             CardKeys::On(&allows),
             CardKeys::On(&refuses),
+            CardKeys::On(&CardFocus::Link),
+            CardKeys::On(&CardFocus::Note),
             CardKeys::On(&CardFocus::Control),
+            CardKeys::On(&CardFocus::Unpressable),
+            CardKeys::On(&CardFocus::Selection),
         ] {
             assert_eq!(deny(keys), deny(CardKeys::None), "{keys:?}");
         }
@@ -1782,6 +1880,332 @@ mod tests {
         // Both keys refuse from the answer that does.
         assert_eq!(named(CardKeys::On(&refuses), "Allow once"), 0);
         assert_eq!(named(CardKeys::On(&refuses), "Deny"), 2);
-        assert_eq!(named(CardKeys::On(&CardFocus::Control), "choose"), 1);
+        // Another control is pressed, which gives no answer.
+        assert_eq!(named(CardKeys::On(&CardFocus::Control), "press"), 1);
+        // A link is opened, not pressed, and Escape still refuses from it.
+        let link = CardKeys::On(&CardFocus::Link);
+        assert_eq!(named(link, "open the link"), 1);
+        assert_eq!(named(link, "press"), 0);
+        assert_eq!(named(link, "Deny"), 1);
+        // Enter does nothing on a diff, and Escape still refuses from it.
+        let diff = CardKeys::On(&CardFocus::Unpressable);
+        assert_eq!(named(diff, "press"), 0);
+        assert_eq!(named(diff, "Deny"), 1);
+        // With some of it selected, the first Escape only clears that.
+        let selected = CardKeys::On(&CardFocus::Selection);
+        assert_eq!(named(selected, "clear the selection"), 1);
+        assert_eq!(named(selected, "press"), 0);
+        assert_eq!(named(selected, "Deny"), 0);
+    }
+
+    /// An edit whose refusal can carry a note.
+    fn noted_edit() -> chat::Request {
+        let mut request = asks(vec![edit("a.rs", 3)]);
+        request.actions[1].id = chat::DENY.into();
+        request.subject.as_mut().unwrap().refuses = Some(chat::DENY.into());
+        request.fields = vec![chat::Field {
+            id: chat::DENIAL_NOTE.into(),
+            label: "Note to Codex".into(),
+            description: String::new(),
+            choices: Vec::new(),
+            multiple: false,
+            secret: false,
+            initial: String::new(),
+            choices_only: false,
+        }];
+        request
+    }
+
+    /// Enter in a note's box sends the refusal it goes with, once there is a
+    /// note to send, and Escape puts the note away.
+    #[test]
+    fn the_keys_named_in_a_note_are_those_that_work_there() {
+        let request = noted_edit();
+        let cards = cards(&request);
+        let mut written = Answers::new();
+        written.insert(
+            (request.id.clone(), chat::DENIAL_NOTE.into()),
+            FieldValue {
+                chosen: Vec::new(),
+                typed: "Use the staging copy".into(),
+            },
+        );
+        for (answers, refuses) in [(&Answers::new(), 0), (&written, 1)] {
+            let says = |keys, text: &str| {
+                let said = read(RequestCard {
+                    noting: true,
+                    keys,
+                    ..on(&cards, answers)
+                })
+                .0;
+                said.iter().filter(|said| *said == text).count()
+            };
+            let named =
+                |text| says(CardKeys::On(&CardFocus::Note), text) - says(CardKeys::None, text);
+            assert_eq!(named("Deny"), refuses);
+            assert_eq!(named("press"), 0);
+            assert_eq!(named("close the note"), 1);
+        }
+    }
+
+    /// What the tooltip says may come first in the description, but doesn't
+    /// take the place of what Escape does.
+    #[test]
+    fn a_control_with_a_tooltip_says_what_escape_does_too() {
+        let mut request = plan(1);
+        request.actions[1] = choice(
+            "approve:default",
+            "Allow once",
+            chat::ACP_ALLOW_ONCE_DESCRIPTION,
+        );
+        assert!(!lists_terms(&request, &request.actions[1]), "it is a tip");
+        let cards = cards(&request);
+        let answers = Answers::new();
+        let renderer = crate::app::tests::headless_renderer();
+        let mut element = on(&cards, &answers).view();
+        let (tree, node) = laid_out(&mut element, &renderer, PANE);
+        let nodes =
+            element
+                .as_widget()
+                .a11y_nodes(Layout::new(&node), &tree, mouse::Cursor::Unavailable);
+        let allow = a11y_nodes(&nodes)
+            .find(|node| node.node().label() == Some("Allow once"))
+            .expect("the answer is there");
+        let said = allow.node().description().unwrap_or_default();
+        assert_eq!(said.lines().last(), Some("Escape: Keep planning"));
+    }
+
+    /// The hints are read under the answers, so a control says for itself what
+    /// Escape does from it.
+    #[test]
+    fn a_screen_reader_hears_on_a_cards_controls_what_escape_does() {
+        use iced_accessibility::accesskit::Role;
+        let mut request = plan(1);
+        request.description = "Follow [the notes](https://notes.example) first.".into();
+        let cards = cards(&request);
+        let answers = Answers::new();
+        let described = |available| {
+            let renderer = crate::app::tests::headless_renderer();
+            let mut element = RequestCard {
+                available,
+                ..on(&cards, &answers)
+            }
+            .view();
+            let (tree, node) = laid_out(&mut element, &renderer, PANE);
+            let nodes = element.as_widget().a11y_nodes(
+                Layout::new(&node),
+                &tree,
+                mouse::Cursor::Unavailable,
+            );
+            [Role::Link, Role::Button].map(|role| {
+                a11y_nodes(&nodes)
+                    .filter(|node| node.node().role() == role)
+                    .map(|node| node.node().description().map(str::to_owned))
+                    .collect::<Vec<_>>()
+            })
+        };
+        let refuses = Some("Escape: Keep planning".to_owned());
+        assert_eq!(
+            described(true),
+            [vec![refuses.clone()], vec![refuses; 3]],
+            "the link and the three answers"
+        );
+        let [links, answers] = described(false);
+        assert_eq!(links, [None], "no key answers it now");
+        assert!(answers.iter().all(Option::is_none), "{answers:?}");
+    }
+
+    /// Nothing is pressed in a note's box or in a diff, and Escape works from
+    /// both.
+    #[test]
+    fn a_screen_reader_hears_what_escape_does_in_a_note_and_a_diff() {
+        use iced_accessibility::accesskit::Role;
+        let request = noted_edit();
+        let cards = cards(&request);
+        let answers = Answers::new();
+        let described = |noting| {
+            let renderer = crate::app::tests::headless_renderer();
+            let mut element = RequestCard {
+                noting,
+                ..on(&cards, &answers)
+            }
+            .view();
+            let (tree, node) = laid_out(&mut element, &renderer, PANE);
+            let nodes = element.as_widget().a11y_nodes(
+                Layout::new(&node),
+                &tree,
+                mouse::Cursor::Unavailable,
+            );
+            [Role::Document, Role::TextInput].map(|role| {
+                a11y_nodes(&nodes)
+                    .filter(|node| node.node().role() == role)
+                    .map(|node| node.node().description().unwrap_or_default().to_owned())
+                    .collect::<Vec<_>>()
+            })
+        };
+        let refuses = "Escape: Deny".to_owned();
+        assert_eq!(described(false), [vec![refuses], vec![]]);
+        let closes = "Escape: close the note".to_owned();
+        assert_eq!(described(true), [vec![closes.clone()], vec![closes]]);
+    }
+
+    #[test]
+    fn a_claude_question_disables_submit_until_every_field_is_answered() {
+        use iced_accessibility::accesskit::Role;
+
+        let button_state = |request: &chat::Request, answers: &Answers, label: &str| {
+            let cards = cards(request);
+            let renderer = crate::app::tests::headless_renderer();
+            let mut element = on(&cards, answers).view();
+            let (tree, node) = laid_out(&mut element, &renderer, PANE);
+            let nodes = element.as_widget().a11y_nodes(
+                Layout::new(&node),
+                &tree,
+                mouse::Cursor::Unavailable,
+            );
+            let button = a11y_nodes(&nodes)
+                .find(|node| {
+                    node.node().role() == Role::Button && node.node().label() == Some(label)
+                })
+                .unwrap_or_else(|| panic!("missing button {label}"));
+            (
+                button.node().is_disabled(),
+                button.node().description().map(str::to_owned),
+            )
+        };
+
+        let question_field = |text: &str, header: &str, choices_only: bool| chat::Field {
+            id: text.into(),
+            label: header.into(),
+            description: text.into(),
+            choices: vec![
+                choice("Token bucket", "Token bucket", "Allows bursts"),
+                choice("Sliding window", "Sliding window", "Smooth cap"),
+            ],
+            multiple: false,
+            secret: false,
+            initial: String::new(),
+            choices_only,
+        };
+
+        let single = chat::Request {
+            kind: chat::RequestKind::Question,
+            id: "ask".into(),
+            title: "Claude question".into(),
+            description: chat::CLAUDE_SINGLE_QUESTION_WAITING.into(),
+            fields: vec![question_field("Which algorithm?", "Algorithm", false)],
+            actions: vec![
+                choice("allow", "Submit answer", ""),
+                choice("deny", "Skip question", ""),
+            ],
+            subject: None,
+        };
+
+        // Nothing selected or typed: Submit is disabled with an explanation,
+        // while Skip stays enabled.
+        let empty = Answers::new();
+        assert_eq!(
+            button_state(&single, &empty, "Submit answer"),
+            (true, Some("Choose or type an answer first".to_owned()))
+        );
+        assert_eq!(
+            button_state(&single, &empty, "Skip question"),
+            (false, None)
+        );
+
+        // Whitespace-only text still does not enable Submit.
+        let mut blank_typed = Answers::new();
+        blank_typed.insert(
+            ("ask".into(), "Which algorithm?".into()),
+            FieldValue {
+                chosen: Vec::new(),
+                typed: "   ".into(),
+            },
+        );
+        assert_eq!(
+            button_state(&single, &blank_typed, "Submit answer"),
+            (true, Some("Choose or type an answer first".to_owned()))
+        );
+
+        // Selecting an option enables Submit and clears the disabled reason.
+        let mut chosen = Answers::new();
+        chosen.insert(
+            ("ask".into(), "Which algorithm?".into()),
+            FieldValue {
+                chosen: vec!["Token bucket".into()],
+                typed: String::new(),
+            },
+        );
+        assert_eq!(
+            button_state(&single, &chosen, "Submit answer"),
+            (false, None)
+        );
+
+        // Typing a non-blank answer also enables Submit.
+        let mut typed = Answers::new();
+        typed.insert(
+            ("ask".into(), "Which algorithm?".into()),
+            FieldValue {
+                chosen: Vec::new(),
+                typed: "Leaky bucket".into(),
+            },
+        );
+        assert_eq!(
+            button_state(&single, &typed, "Submit answer"),
+            (false, None)
+        );
+
+        // Choices-only single question uses the choice-only reason.
+        let choices_only = chat::Request {
+            fields: vec![question_field("Which algorithm?", "Algorithm", true)],
+            ..single.clone()
+        };
+        assert_eq!(
+            button_state(&choices_only, &empty, "Submit answer"),
+            (true, Some("Choose an answer first".to_owned()))
+        );
+
+        // Multi-question prompt requires every field to be answered.
+        let many = chat::Request {
+            title: "Claude questions".into(),
+            description: chat::CLAUDE_QUESTION_WAITING.into(),
+            fields: vec![
+                question_field("Which algorithm?", "Algorithm", false),
+                question_field("Which store?", "Store", false),
+            ],
+            actions: vec![
+                choice("allow", "Submit answers", ""),
+                choice("deny", "Skip questions", ""),
+            ],
+            ..single.clone()
+        };
+        assert_eq!(
+            button_state(&many, &chosen, "Submit answers"),
+            (true, Some("Answer every question first".to_owned()))
+        );
+        assert_eq!(
+            button_state(&many, &chosen, "Skip questions"),
+            (false, None)
+        );
+        let mut both = chosen;
+        both.insert(
+            ("ask".into(), "Which store?".into()),
+            FieldValue {
+                chosen: Vec::new(),
+                typed: "Redis".into(),
+            },
+        );
+        assert_eq!(button_state(&many, &both, "Submit answers"), (false, None));
+
+        // Non-QUESTION_WAITING forms (such as optional ACP elicitations) stay
+        // submittable even when fields are left blank.
+        let optional_form = chat::Request {
+            description: "Optional deployment notes.".into(),
+            ..single
+        };
+        assert_eq!(
+            button_state(&optional_form, &empty, "Submit answer"),
+            (false, None)
+        );
     }
 }

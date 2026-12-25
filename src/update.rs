@@ -78,15 +78,19 @@ pub use recovery::TargetRecoveryRequired;
 pub mod source;
 #[cfg(feature = "host")]
 pub mod stopped_turns;
+mod stuck;
 pub use confirmation::{
-    Choice as UpdateChoice, Confirmation as UpdateConfirmation, cancel, decide,
+    Choice as UpdateChoice, Confirmation as UpdateConfirmation, REVIEW_READY, cancel, decide,
 };
+pub use stuck::settle_for_installer;
+#[cfg(test)]
+pub(crate) use stuck::settle_for_installer_with;
+pub(crate) use stuck::{Locks, explain as explain_interrupted_update};
 pub mod impact;
 mod review;
 pub mod source_inspection;
 pub use review::{Recovery, render_review};
 mod file_io;
-mod signature;
 mod terminal_review;
 mod windows;
 mod worker;
@@ -241,6 +245,9 @@ pub enum UpdateError {
     Refused(Box<impact::Refusal>),
     #[error("{0} timed out")]
     Timeout(&'static str),
+    /// The release server couldn't be reached, or the connection broke off.
+    #[error("{0}")]
+    Disconnected(String),
     /// A bounded subprocess exited unsuccessfully. Callers that know the
     /// program, like the release feed's curl, turn its status into words.
     #[error("{operation} failed ({status})")]
@@ -376,6 +383,18 @@ impl UpdateError {
         }
     }
 
+    /// Why a window said it isn't ready for the update, when that is what
+    /// stopped it.
+    fn window_refusal(&self) -> Option<&str> {
+        let Self::Io(error) = self else {
+            return None;
+        };
+        error
+            .get_ref()?
+            .downcast_ref::<crate::instance::WindowRefusal>()
+            .map(|refusal| refusal.reason.as_str())
+    }
+
     /// The job's message for this failure. A refusal keeps every reason on
     /// one line there, the form readers of other versions parse.
     fn record_message(&self) -> String {
@@ -403,6 +422,13 @@ impl UpdateJob {
         )
         .then_some(self.confirmation.as_ref())
         .flatten()
+    }
+
+    /// Why a review the person already answered is asked again.
+    #[cfg(feature = "ui")]
+    pub fn review_notice(&self) -> Option<&str> {
+        (self.phase == UpdatePhase::AwaitingConfirmation && self.message != REVIEW_READY)
+            .then_some(self.message.as_str())
     }
 }
 
@@ -593,6 +619,16 @@ pub(crate) fn exclude_update_jobs(
     Ok(lock)
 }
 
+/// Whether an update job runs for the installation that holds `executable`,
+/// whichever runtime directory it updates. Its worker keeps the lease while
+/// daemons change, and a crash or a reboot releases it. A worker refuses a
+/// lock file that is unsafe to observe, so nobody holds that one.
+pub(crate) fn job_runs(executable: &Path) -> bool {
+    locate(executable).is_ok_and(|layout| {
+        crate::instance::private_lock_is_held(&layout.prefix.join(".update/lock")).unwrap_or(false)
+    })
+}
+
 /// Left by `install.sh` in a version tree whose readiness it could not
 /// verify; a later install of that release revalidates the tree.
 const RETAINED_CANDIDATE_MARKER: &str = ".cagents-retained-candidate-v1.json";
@@ -626,6 +662,11 @@ fn holds_installed_tree(prefix: &Path, version: &str) -> bool {
 
 fn invalid(message: impl Into<String>) -> UpdateError {
     UpdateError::Invalid(message.into())
+}
+impl From<crate::install::Error> for UpdateError {
+    fn from(error: crate::install::Error) -> Self {
+        invalid(error.to_string())
+    }
 }
 /// Manual package changes on macOS use the installer from a system terminal.
 fn installer_updates(version: Option<&str>) -> String {
@@ -1003,7 +1044,11 @@ fn installed_candidate_version(
         && (source_protocol != crate::terminal_ipc::PROTOCOL_VERSION
             || daemon.is_some_and(|owner| owner.version_root != served));
     if !replaces_daemon && served == window.version_root {
-        return Err(invalid("the installed application is already running"));
+        return Err(invalid(if source_proof.is_some() {
+            "the installed application is already running"
+        } else {
+            "This version is already installed, but its background service isn't running. Your chats are kept. Open Cagents to start it, or close Cagents first if it is open."
+        }));
     }
     served
         .file_name()

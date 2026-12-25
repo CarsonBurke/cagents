@@ -39,15 +39,7 @@ impl Cagents {
         } else if let Some(recreate_reader) = attach_history_resume {
             history_resume::attach(endpoint, session, recreate_reader, wake)
         } else {
-            ClientHandle::connect(
-                endpoint,
-                session,
-                intent,
-                source,
-                terminate_source,
-                None,
-                wake,
-            )
+            ClientHandle::connect(endpoint, session, intent, source, terminate_source, wake)
         }
     }
 
@@ -746,6 +738,81 @@ impl Cagents {
                 clear_draft_permission_override(recipe, provider);
                 verify_local = Some((shown, requested, account));
             }
+        } else if automatic_account
+            && runtime.chosen_permission_mode().is_none()
+            && match provider {
+                Provider::Claude => {
+                    backend.is_some()
+                        && matches!(
+                            recipe_permission_mode(recipe, provider),
+                            PermissionPreview::ReadConfig
+                        )
+                }
+                Provider::Codex => {
+                    crate::chat::compose::names_skill(
+                        &runtime.composer.text(),
+                        &runtime.snapshot.skills,
+                    ) || backend.is_some()
+                        && runtime.draft_permission.pending.is_some()
+                        && matches!(
+                            recipe_permission_mode(recipe, provider),
+                            PermissionPreview::ReadConfig
+                        )
+                }
+                _ => false,
+            }
+        {
+            // The other account can have a different default, so the mode it
+            // starts with is checked against this one's, which isn't known.
+            // Codex may have none to say; only a draft that names a skill
+            // is kept for that.
+            let pending = runtime.draft_permission.pending.is_some();
+            let (reason, note) = match (backend.is_some(), pending) {
+                (true, true) => (
+                    SendRefusal::DevicePermissionUnconfirmed,
+                    "Checking permission settings on the device. Your message is still in the composer.",
+                ),
+                (true, false) => (
+                    SendRefusal::DevicePermissionUnconfirmed,
+                    "The device couldn't confirm this draft's permissions. Choose a mode before switching accounts.",
+                ),
+                (false, true) => (
+                    SendRefusal::PermissionModeChanged,
+                    "Checking permission settings before switching accounts. Your message wasn’t sent.",
+                ),
+                (false, false) => (
+                    SendRefusal::PermissionModeChanged,
+                    "Couldn't confirm this draft's permissions. Choose a mode before switching accounts.",
+                ),
+            };
+            let check = self.read_draft_permission(target, true);
+            let kept = self.decline_send(target, reason, note);
+            return Task::batch([check, kept]);
+        } else if automatic_account
+            && matches!(provider, Provider::Claude | Provider::Codex)
+            && matches!(
+                recipe_permission_mode(recipe, provider),
+                PermissionPreview::ReadConfig
+            )
+            && self.draft_can_stay(target)
+            && let Some(shown) = runtime.chosen_permission_mode().map(str::to_owned)
+        {
+            if runtime.draft_permission.checking_start.is_some() {
+                return Task::none();
+            }
+            // Checked before the start, not after: a draft the other account
+            // can't keep as it is can still start on its own. A mode drafts
+            // don't offer can't be asked of the other account at all.
+            if !draft_permission_modes(provider).contains(&shown) {
+                return self.start_chat_draft_with(target, None, backend, id);
+            }
+            clear_draft_permission_override(recipe, provider);
+            if backend.is_some() {
+                expected_permission = Some(shown.clone());
+                verify_route = account.map(|account| (shown, account));
+            } else {
+                verify_local = Some((Some(shown.clone()), shown, account));
+            }
         } else if backend.is_none()
             && automatic_account
             && provider == Provider::Claude
@@ -828,7 +895,8 @@ impl Cagents {
             );
         }
         let text = runtime.composer.text();
-        let skills = Self::draft_start_skills(runtime, automatic_account, backend.is_some());
+        // A draft that goes to another account names the same skills there.
+        let skills = &runtime.snapshot.skills;
         let resolved_text =
             completion::invocations(completion::from_leading_skill(&text, skills), skills)
                 .into_owned();
@@ -1006,23 +1074,25 @@ impl Cagents {
         }
         // A fresher reading on another account cannot replace the one whose
         // permission mode was checked. Only this candidate must remain valid.
-        let can_route = self
-            .automatic_device_draft_source(target, PromptMode::Send)
-            .is_some_and(|(source, runtime)| source.id() != account.id() && runtime.is_draft())
-            && self.routing_account_available(&account);
-        if !can_route {
+        if !self.can_start_routed_draft_on(target, &account) {
             return self.decline_send(target, SendRefusal::AccountUnavailable, "The available account changed during the device's permission check. Send again to retry.");
         }
+        let provider = checkpoint.candidate.launch.provider;
         let resolution = match resolution {
             Ok(resolution) => resolution,
             Err(error) => {
                 tracing::warn!(%error, "could not check the Device account's draft permissions");
+                if self.draft_can_stay(target) {
+                    return self.start_routed_draft(target, None, checkpoint.candidate.id);
+                }
                 return self.decline_send(target, SendRefusal::DevicePermissionUnconfirmed, "The device couldn't check the available account's permissions. Your message wasn't sent.");
             }
         };
-        let provider = checkpoint.candidate.launch.provider;
         let effective = resolution.mode.as_deref();
         if !draft_permission_preserves_authority(provider, Some(&shown), effective) {
+            if self.draft_can_stay(target) {
+                return self.start_routed_draft(target, None, checkpoint.candidate.id);
+            }
             return self.decline_send(target, SendRefusal::PermissionModeChanged, "The available account couldn't keep this draft's permissions. Your message wasn't sent.");
         }
         if let Some(mode) = effective
@@ -1123,6 +1193,9 @@ impl Cagents {
         let effective = resolution.mode.as_deref();
         if let Some(shown_mode) = shown.as_deref() {
             if !draft_permission_preserves_authority(provider, Some(shown_mode), effective) {
+                if account.is_some() && self.draft_can_stay(target) {
+                    return self.start_routed_draft(target, None, checkpoint.candidate.id);
+                }
                 let note = if account.is_some() {
                     "The available account couldn't keep this draft's permissions. Your message wasn’t sent."
                 } else {
@@ -1195,7 +1268,7 @@ impl Cagents {
                     .unwrap_or_else(|| (SendRefusal::Starting, STARTING_REFUSAL.into())),
             );
         }
-        if self.modal_is_open() {
+        if self.modal_holds_sends() {
             return Some((SendRefusal::DialogOpen, DIALOG_OPEN_REFUSAL.into()));
         }
         self.workspace_holds_chat_start(target.card)
@@ -1403,6 +1476,7 @@ impl Cagents {
         };
         if !self.refresh_ui.focused
             || !self.card_holds_keyboard(target.card)
+            || self.landed_on(target.card)
             || runtime.target != target
             || runtime.session != *source
             || !runtime.choosing()
@@ -1443,27 +1517,6 @@ impl Cagents {
             })
     }
 
-    pub(super) fn draft_start_skills(
-        runtime: &Runtime,
-        switching_account: bool,
-        on_device: bool,
-    ) -> &[chat::Skill] {
-        if switching_account
-            && !(on_device
-                && runtime
-                    .session
-                    .launch
-                    .recipe
-                    .environment
-                    .contains_key(REMEMBERED_DRAFT_PERMISSION))
-        {
-            // The local draft's skills were read from the previous account.
-            &[]
-        } else {
-            &runtime.snapshot.skills
-        }
-    }
-
     pub(super) fn draft_start_message_matches(&self, pending: &DraftStartCheckpoint) -> bool {
         let target = pending.target;
         self.cards.get(&target.card).is_some_and(|card| match card {
@@ -1472,11 +1525,7 @@ impl Cagents {
                     && runtime.choosing()
                     && runtime.session == pending.source =>
             {
-                let skills = Self::draft_start_skills(
-                    runtime,
-                    pending.automatic_account,
-                    pending.backend.is_some(),
-                );
+                let skills = &runtime.snapshot.skills;
                 let resolved = completion::invocations(
                     completion::from_leading_skill(&runtime.composer.text(), skills),
                     skills,
@@ -1554,7 +1603,7 @@ impl Cagents {
         }
         if self.shared_views.reopening.is_some()
             || !message_matches
-            || self.modal_is_open()
+            || self.modal_holds_sends()
             || (pending.automatic_account && self.window_exit.update_prepared)
         {
             self.release_draft_start_capture(target.card);
@@ -1625,8 +1674,7 @@ impl Cagents {
         runtime.replace_edited_draft(text_editor::Content::new());
         runtime.error = None;
         runtime.view_refused = None;
-        runtime.model_picker = None;
-        runtime.close_account_picker();
+        runtime.close_start_pickers();
         runtime.set_session(pending.candidate.clone());
         // The checkpoint saves the candidate here. Only the host's reservation
         // publishes it to the shared pane, together with its draft lineage.
@@ -1942,6 +1990,14 @@ impl Cagents {
         if latest.ready
             && !latest.busy
             && !latest.exited
+            && !runtime.followups.is_empty()
+            && let Some(wait) = runtime.commands.wait_for_command_turn(target, &latest)
+        {
+            return wait;
+        }
+        if latest.ready
+            && !latest.busy
+            && !latest.exited
             && runtime.commands.outgoing().next().is_none()
         {
             match runtime.settle_restored_prompts(target, &latest) {
@@ -2050,7 +2106,9 @@ impl Cagents {
                     return Task::none();
                 }
             }
-            let (text, attachments) = combine_followups(runtime.going_followups());
+            let next = runtime.next_followups(&latest);
+            let ids = next.iter().map(|followup| followup.id).collect();
+            let (text, attachments) = combine_followups(next.into_iter());
             if !attachments.is_empty()
                 && let Some(device) = elsewhere
             {
@@ -2058,8 +2116,8 @@ impl Cagents {
                 hold_followups_with_note(runtime, &error);
                 return Task::none();
             }
-            // A queued message remains a prompt. Resolving it as an idle
-            // slash command could discard everything combined after /compact.
+            // A queued message remains a prompt, which the provider's own
+            // commands run from too.
             let command = match submission(&text, &latest, &attachments, PromptMode::Queue) {
                 Ok(Command::Prompt {
                     text, attachments, ..
@@ -2076,16 +2134,12 @@ impl Cagents {
                     return Task::none();
                 }
             };
-            let ids = runtime
-                .going_followups()
-                .map(|followup| followup.id)
-                .collect();
             let message =
                 commands::Outgoing::new(text, attachments, PromptMode::Send, &runtime.snapshot);
             return self.chat_send_step(
                 target,
                 command,
-                Carrying::Followups(ids, message),
+                Carrying::Followups(ids, Box::new(message)),
                 None,
                 LatestReader::Follow,
             );
@@ -2302,8 +2356,7 @@ impl Cagents {
             }
             (QueuedStep::Prompt, Ok(())) => Some(None),
             (QueuedStep::Prompt, Err(error))
-                if provider == Provider::Omp
-                    && error.starts_with(chat::failure::OMP_PROMPT_REFUSED) =>
+                if provider == Provider::Omp && chat::failure::omp_prompt_returned(&error) =>
             {
                 let queued = runtime.queued.take().expect("first prompt still pending");
                 runtime.restore_refused_omp_prompt(queued.prompt, pending.prompt_source.take());
@@ -2662,6 +2715,18 @@ impl Cagents {
         }) {
             runtime.sought = None;
         }
+        runtime
+            .scroll_memory
+            .window_came(history.before, runtime.window_on_its_way());
+        if runtime.awaits_own_place() {
+            let task = self.go_on_to_own_message(target);
+            if !(self.chat_runtime(target)).is_some_and(Runtime::awaits_own_place) {
+                return task;
+            }
+        }
+        let Some(runtime) = self.chat_runtime_mut(target) else {
+            return Task::none();
+        };
         if !runtime.commands.is_idle()
             || runtime.queued.is_some()
             || !runtime.can_page()
@@ -2669,7 +2734,8 @@ impl Cagents {
         {
             return Task::none();
         }
-        if runtime.goes_to_own_message() {
+        // One whose place isn't known waits for what goes on below.
+        if runtime.goes_to_own_message() && !runtime.awaits_own_place() {
             return self.go_on_to_own_message(target);
         }
         let Some(runtime) = self.chat_runtime_mut(target) else {
@@ -2740,8 +2806,11 @@ impl Cagents {
             // as space to scroll into. A reader whose view is mostly the
             // space for earlier history, beside a window of a few short rows,
             // is going there instead.
+            // One on the way back to their place is at that end only until
+            // the rows below it are prepared.
             None if runtime.window_held
                 && runtime.sought.is_none()
+                && runtime.scroll_memory.bound_for().is_none()
                 && scroll.is_some_and(|scroll| {
                     scroll.at_bottom()
                         && matches!(
@@ -2833,7 +2902,7 @@ impl Cagents {
             // page that arrives is followed by the next until it reaches the
             // reader, who waits in the space standing for it.
             view::Sought::Unfetched => {
-                if !runtime.snapshot.has_earlier || runtime.earlier_page_failed {
+                if !runtime.snapshot.has_earlier || runtime.earlier_page_failed.is_some() {
                     return Task::none();
                 }
                 runtime.scroll_memory.release(scroll::Edge::Latest);
@@ -2930,8 +2999,9 @@ impl Cagents {
     ) -> Task<Message> {
         // A draft says itself why it wasn't sent, and a first message's step
         // is not the person's press.
-        let pressed =
-            (step.is_none() && matches!(carrying, Carrying::Nothing)).then(|| command.clone());
+        let pressed = (step.is_none()
+            && matches!(carrying, Carrying::Nothing | Carrying::Again(_)))
+        .then(|| command.clone());
         let sent = self.enqueue_chat_command(target, command, carrying, step, latest_reader);
         if sent.is_none()
             && let Some(command) = pressed
@@ -2989,6 +3059,7 @@ impl Cagents {
             let attempted = attempt.target;
             if let Some(runtime) = self.chat_runtime_mut(target) {
                 runtime.idle_resume = Some((attempted, pending));
+                let _ = runtime.present();
             }
         } else {
             self.say_wake_refused(target, &pending);
@@ -3014,10 +3085,13 @@ impl Cagents {
                     // box, or it was edited: what it holds now is not what
                     // was sent.
                     None => {
-                        if let Some(runtime) = self.chat_runtime_mut(target)
-                            && runtime.composer_has_draft()
+                        if self
+                            .chat_runtime(target)
+                            .is_some_and(Runtime::composer_has_draft)
                         {
-                            runtime.note_attempt(
+                            return self.decline_send(
+                                target,
+                                SendRefusal::StaleComposer,
                                 "This chat is back, but the message box changed meanwhile. Check it, then send.",
                             );
                         }
@@ -3202,6 +3276,13 @@ impl Cagents {
         let id = runtime.next_command;
         let mut pending = commands::PendingCommand::new(id, &command);
         pending.queued = step;
+        if let Some(answered) = &pending.request {
+            let mut requests = runtime.snapshot.requests.iter();
+            if let Some(request) = requests.find(|request| &request.id == answered) {
+                pending.asked = unsent_answers::AskedField::all_of(request);
+                pending.answered = Some(Box::new(request.clone()));
+            }
+        }
         if command == Command::Interrupt {
             pending.saw = runtime.name_seen_turn();
         }
@@ -3250,7 +3331,7 @@ impl Cagents {
             runtime.page_request = Some((page, runtime.snapshot.generation));
             match page {
                 view::Page::Earlier => {
-                    runtime.earlier_page_failed = false;
+                    runtime.earlier_page_failed = None;
                     runtime.earlier_asked = Some(runtime.parent_scroll().content())
                 }
                 view::Page::Newer | view::Page::Latest => {
@@ -3260,9 +3341,12 @@ impl Cagents {
         }
         match carrying {
             Carrying::Nothing => {}
-            Carrying::Followups(ids, message) => pending.carry_followups(ids, message),
-            Carrying::Again(outgoing) => {
-                pending.outgoing = Some(outgoing);
+            Carrying::Followups(ids, message) => pending.carry_followups(ids, *message),
+            Carrying::Again(key) => {
+                pending.outgoing = runtime
+                    .commands
+                    .take_unconfirmed(key)
+                    .map(|(outgoing, _)| outgoing);
                 runtime.prepare_local_prompt();
             }
             Carrying::Draft => {
@@ -3326,6 +3410,29 @@ impl Cagents {
         let Some(runtime) = self.chat_runtime_mut(target) else {
             return Task::none();
         };
+        // What the daemon last said is open, which may not be shown yet.
+        let open = runtime
+            .handle()
+            .map_or_else(|| runtime.snapshot.clone(), |handle| handle.snapshot());
+        let misdirected = runtime.commands.withdraw_misdirected(&open.requests);
+        if !misdirected.is_empty() {
+            for mut pending in misdirected {
+                runtime.answer_failed(&pending.asked, false);
+                // Changes to a plan are not about the one that waits now.
+                if let Some(changes) = pending.take_unsent() {
+                    runtime.restore_outgoing(vec![changes]);
+                    runtime.draft_plan = None;
+                    runtime.prepare_local_prompt();
+                }
+            }
+            runtime.note_attempt(unsent_answers::ANSWER_NOT_SENT);
+            self.persist();
+            return self.dispatch_next_chat_command(
+                target,
+                provided_handle,
+                forget_evicted_position,
+            );
+        }
         let snapshot = runtime.snapshot.clone();
         if let Some(device) = elsewhere
             && runtime.commands.next_carries_attachments(&snapshot)
@@ -3380,8 +3487,8 @@ impl Cagents {
         if forget_evicted_position && (runtime.presentation_evicted || handle.is_none()) {
             runtime.commands.forget_draft_position(dispatch.id);
         }
-        if let Some(service) = handle.as_ref().and_then(|handle| handle.proof()) {
-            runtime.commands.goes_to(dispatch.id, service);
+        if let Some(handle) = &handle {
+            runtime.commands.goes_to(dispatch.id, handle.run());
         }
         let carries_held = runtime
             .commands
@@ -3479,7 +3586,9 @@ pub(super) const NOT_CONNECTED_NOT_SENT: &str =
 
 /// Keeps held follow-ups in the queue with a standing composer note explaining
 /// why they cannot be sent until taken back and changed.
-fn hold_followups_with_note(runtime: &mut Runtime, error: &str) {
+pub(super) fn hold_followups_with_note(runtime: &mut Runtime, error: &str) {
+    // A provider's own words may end without one.
+    let error = format!("{}.", error.trim_end_matches('.'));
     let ids: Vec<u64> = runtime.followups.iter().map(|f| f.id).collect();
     let note = if ids.len() == 1 {
         format!("Your waiting message can't be sent. {error} Take it back to change it.")
@@ -3605,7 +3714,7 @@ impl Cagents {
             let Some(key) = receipt.key else {
                 continue;
             };
-            let ids = receipt
+            let ids: Vec<_> = receipt
                 .messages
                 .iter()
                 .map(|message| message.id.clone())
@@ -3634,7 +3743,11 @@ impl Cagents {
             self.restore_saved_exit_queue(card, source, &messages, delivery);
         }
         if complete_current {
-            self.chat_ui.waiting.remove(&card);
+            self.chat_ui.settle_waiting(card, |id| {
+                releases
+                    .iter()
+                    .any(|(_, _, ids)| ids.iter().any(|named| named == id))
+            });
         }
         self.persist();
         Task::batch(releases.into_iter().map(|(source, key, ids)| {
@@ -3712,7 +3825,8 @@ impl Cagents {
             self.restore_saved_exit_queue(card, source, messages, delivery);
         }
         if complete || returned {
-            self.chat_ui.waiting.remove(&card);
+            self.chat_ui
+                .settle_waiting(card, |id| messages.iter().any(|message| message.id == id));
         }
         if !returned && let Some(key) = key {
             self.checkpoint_returned_chat_queue(card, key, card);

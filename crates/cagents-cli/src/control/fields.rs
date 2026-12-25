@@ -12,6 +12,7 @@
 //! and the value even where it repeats the listing's.
 use serde::Serialize;
 use serde_json::{Map, Value};
+use std::collections::HashSet;
 
 /// How much a row states.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -129,25 +130,29 @@ pub(super) fn seconds(milliseconds: u64) -> u64 {
     milliseconds / 1000
 }
 
-/// A fraction in 0..=1 as the whole percentage a listing shows, rounded
-/// down, so the `0.74` a provider reports, which reads `0.7400000095367432`
-/// once widened, is `74`.
-pub(super) fn percent(fraction: f32) -> u32 {
-    (fraction.clamp(0.0, 1.0) * 100.0).floor() as u32
+fn unique_fields(fields: &[String]) -> Vec<&str> {
+    let mut seen = HashSet::with_capacity(fields.len());
+    fields
+        .iter()
+        .map(String::as_str)
+        .filter(|field| seen.insert(*field))
+        .collect()
 }
 
-/// Complete `rows` with only the `fields` named, each stated: a field a
+/// Complete `rows` with only the `fields` named, each stated once: a field a
 /// row's kind does not carry reads `null`.
 pub(super) fn select(rows: Vec<Value>, fields: &[String]) -> Vec<Value> {
+    let unique = unique_fields(fields);
     rows.into_iter()
         .map(|row| {
             let Value::Object(mut row) = row else {
                 return row;
             };
             Value::Object(
-                fields
+                unique
                     .iter()
-                    .map(|field| (field.clone(), row.remove(field).unwrap_or(Value::Null)))
+                    .copied()
+                    .map(|field| (field.to_owned(), row.remove(field).unwrap_or(Value::Null)))
                     .collect(),
             )
         })
@@ -197,7 +202,7 @@ mod tests {
     }
 
     #[test]
-    fn words_are_snake_case_times_seconds_and_fractions_whole_percentages() {
+    fn words_are_snake_case_and_times_seconds() {
         #[derive(Serialize)]
         enum Example {
             InProgress,
@@ -210,11 +215,6 @@ mod tests {
         assert_eq!(word(Example::Ok), json!("ok"));
         assert_eq!(word(Example::Project("/r")), json!({"project": "/r"}));
         assert_eq!(seconds(1_794_865_909_660), 1_794_865_909);
-        assert_eq!(percent(0.74), 74);
-        assert_eq!(percent(0.26), 26);
-        assert_eq!(percent(0.299), 29);
-        assert_eq!(percent(1.5), 100);
-        assert_eq!(percent(-0.1), 0);
     }
 
     #[test]
@@ -230,5 +230,70 @@ mod tests {
                 json!({"state": null, "id": "b"})
             ]
         );
+    }
+
+    #[test]
+    fn duplicate_selected_fields_keep_their_values() {
+        let rows = vec![
+            json!({
+                "id": "a",
+                "state": "idle",
+                "pinned": false,
+                "count": 0,
+                "title": null,
+                "extra": "ignored",
+            }),
+            json!({"id": "b", "title": "y"}),
+        ];
+        assert_eq!(
+            select(rows.clone(), &["id".into(), "id".into()]),
+            vec![json!({"id": "a"}), json!({"id": "b"})]
+        );
+        assert_eq!(
+            select(
+                rows,
+                &[
+                    "id".into(),
+                    "state".into(),
+                    "id".into(),
+                    "pinned".into(),
+                    "pinned".into(),
+                    "count".into(),
+                    "count".into(),
+                    "title".into(),
+                    "title".into(),
+                    "missing".into(),
+                    "missing".into(),
+                ],
+            ),
+            vec![
+                json!({
+                    "id": "a",
+                    "state": "idle",
+                    "pinned": false,
+                    "count": 0,
+                    "title": null,
+                    "missing": null,
+                }),
+                json!({
+                    "id": "b",
+                    "state": null,
+                    "pinned": null,
+                    "count": null,
+                    "title": "y",
+                    "missing": null,
+                }),
+            ]
+        );
+    }
+
+    #[test]
+    fn unique_fields_keeps_first_seen_order() {
+        let fields: Vec<String> = ["state", "id", "state", "title", "id"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(unique_fields(&fields), ["state", "id", "title"]);
+        assert!(unique_fields(&[]).is_empty());
     }
 }

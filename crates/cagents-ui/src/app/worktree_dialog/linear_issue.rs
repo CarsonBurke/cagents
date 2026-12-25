@@ -110,7 +110,7 @@ impl WorktreeDraft {
         }
     }
 
-    fn settle(&mut self, answer: IssueAnswer) {
+    pub(super) fn settle(&mut self, answer: IssueAnswer) {
         self.issue = Some(IssueLookup {
             typed: self.branch.trim().to_owned(),
             answer,
@@ -199,11 +199,18 @@ impl WorktreeDialog {
     /// Whether Create has to wait to know what the text names: Linear may
     /// still answer, or a branch may turn out to have that name.
     pub(super) fn waits(&self) -> bool {
-        match self.draft.answer() {
-            Some(IssueAnswer::Asking) => true,
-            Some(IssueAnswer::Found(_) | IssueAnswer::Unknown(_)) => !self.refs_settled,
-            Some(IssueAnswer::Declined) | None => false,
-        }
+        let needs_refs_for_prefix = !self.refs_settled
+            && self
+                .active_branch_prefix()
+                .is_some_and(|prefix| !self.draft.branch.trim().starts_with(prefix))
+            && self.draft.found_issue().is_none()
+            && !self.draft.branch.trim().is_empty();
+        needs_refs_for_prefix
+            || match self.draft.answer() {
+                Some(IssueAnswer::Asking) => true,
+                Some(IssueAnswer::Found(_) | IssueAnswer::Unknown(_)) => !self.refs_settled,
+                Some(IssueAnswer::Declined) | None => false,
+            }
     }
 
     /// Whether a Create that waited goes ahead now.
@@ -244,6 +251,30 @@ impl WorktreeDialog {
         WorktreeField::Branch.focus()
     }
 
+    /// Why there is no issue, and the branch the text makes without one.
+    fn without_issue(&self, named: &Named, reason: &str) -> String {
+        let branch = self
+            .resolved_branch_input()
+            .unwrap_or_else(|_| named.key.clone());
+        format!("{reason} Branch: {branch}")
+    }
+
+    /// What a screen reader hears about the issue once Linear has answered.
+    /// That it was asked is not worth a word: that changes with each key.
+    pub(super) fn issue_words(&self) -> Option<String> {
+        let named = self.named_issue()?;
+        match self.draft.answer()? {
+            IssueAnswer::Found(issue) => Some(format!(
+                "{}: {} ({}). Branch: {}.",
+                issue.identifier, issue.title, issue.state, issue.branch_name
+            )),
+            IssueAnswer::Unknown(reason) if named.certain => {
+                Some(format!("{}.", self.without_issue(&named, reason)))
+            }
+            IssueAnswer::Unknown(_) | IssueAnswer::Asking | IssueAnswer::Declined => None,
+        }
+    }
+
     /// What the line under the Branch field says about the issue.
     pub(super) fn issue_note(&self, editable: bool) -> Option<Element<'_, Message>> {
         let named = self.named_issue()?;
@@ -270,22 +301,28 @@ impl WorktreeDialog {
                     )
                     // A link is no branch name, so there is nothing to keep.
                     .push_maybe((!self.draft.branch.contains("://")).then(|| {
-                        crate::ui_controls::button::quiet(format!(
-                            "Name it {}",
-                            self.draft.branch.trim()
-                        ))
-                        .id(widget::Id::new("dialog.worktree.decline-issue"))
-                        .on_press_maybe(editable.then_some(Message::DeclineWorktreeIssue))
+                        let typed = self.draft.branch.trim();
+                        let declined = self
+                            .active_branch_prefix()
+                            .filter(|prefix| {
+                                !typed.starts_with(prefix)
+                                    && !self
+                                        .refs
+                                        .as_ref()
+                                        .is_some_and(|refs| refs.matches_existing(typed))
+                            })
+                            .map_or_else(|| typed.to_owned(), |prefix| format!("{prefix}{typed}"));
+                        crate::ui_controls::button::quiet(format!("Name it {declined}"))
+                            .id(widget::Id::new("dialog.worktree.decline-issue"))
+                            .on_press_maybe(editable.then_some(Message::DeclineWorktreeIssue))
                     }))
                     .spacing(space::S)
                     .align_y(Alignment::Center)
                     .into(),
             ),
             IssueAnswer::Unknown(reason) => named.certain.then(|| {
-                let branch = crate::repository::worktree_branch_input(&self.draft.branch)
-                    .unwrap_or_else(|_| named.key.clone());
                 widget::row::with_capacity(2)
-                    .push(caption(format!("{reason} Branch: {branch}")))
+                    .push(caption(self.without_issue(&named, reason)))
                     .push(
                         crate::ui_controls::button::quiet("Look up again")
                             .id(widget::Id::new("dialog.worktree.retry-issue"))

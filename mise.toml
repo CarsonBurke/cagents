@@ -19,9 +19,9 @@ zig = "0.17.1"
 # and a test lane, the one whose graph links it; see
 # docs/development.md#feature-boundaries.
 [vars]
-cli = "--locked --no-default-features --package cagents --package cagents-os --package cagents-ids --package cagents-repository --package cagents-cli --package cagents-terminal-client --package cagents-work-client --package cagents-mobile-api"
-host = "--locked --no-default-features --package cagents --package cagents-os --package cagents-ids --package cagents-repository --package cagents-chat-host --package cagents-terminal-host --package cagents-git-watch --package cagents-source-control --package cagents-conversation-history --package cagents-fixture-workspace --package cagents-window-store --package cagents-host --package ghostty-vt --package ghostty-vt-sys --features cagents/host"
-ui = "--locked --no-default-features --package cagents --package cagents-os --package cagents-ids --package cagents-repository --package cagents-ui --package cagents-ui-accounts --package cagents-ui-composer --package cagents-ui-kit --package cagents-terminal-client --package cagents-work-client --package cagents-ui-terminal --package cagents-ui-settings --package cagents-ui-transcript --package cagents-git-watch --package cagents-source-control --package cagents-conversation-history --package cagents-fixture-workspace --package cagents-window-store --package cagents-browser-import --package cagents-iced-contracts --package cagents-cosmic-text-contracts --features cagents/ui"
+cli = "--locked --no-default-features --package cagents --package cagents-os --package cagents-ids --package cagents-install --package cagents-repository --package cagents-cli --package cagents-terminal-client --package cagents-work-client --package cagents-mobile-api"
+host = "--locked --no-default-features --package cagents --package cagents-os --package cagents-ids --package cagents-install --package cagents-repository --package cagents-chat-host --package cagents-terminal-host --package cagents-git-watch --package cagents-source-control --package cagents-conversation-history --package cagents-fixture-workspace --package cagents-window-store --package cagents-host --package ghostty-vt --package ghostty-vt-sys --features cagents/host"
+ui = "--locked --no-default-features --package cagents --package cagents-os --package cagents-ids --package cagents-install --package cagents-repository --package cagents-ui --package cagents-ui-accounts --package cagents-ui-composer --package cagents-ui-kit --package cagents-terminal-client --package cagents-work-client --package cagents-ui-terminal --package cagents-ui-settings --package cagents-ui-transcript --package cagents-git-watch --package cagents-source-control --package cagents-conversation-history --package cagents-fixture-workspace --package cagents-window-store --package cagents-browser-import --package cagents-iced-contracts --package cagents-cosmic-text-contracts --package iced_wgpu --features cagents/ui"
 # The browser's profile import with the desktop keyring it ships with, which
 # the Linux UI links.
 browser_import = "--locked --no-default-features --package cagents-browser-import --features desktop-keyring"
@@ -266,7 +266,7 @@ run = [
 [tasks."test:contracts"]
 description = "Test the focused vendored-crate contract packages alone, which test:ui also runs"
 usage = 'arg "[cargo_args]..." var=#true double_dash="required" help="Additional Cargo arguments, after --"'
-run = 'eval "set -- $usage_cargo_args"; exec scripts/cargo-lane test --locked -p cagents-iced-contracts -p cagents-cosmic-text-contracts "$@"'
+run = 'eval "set -- $usage_cargo_args"; exec scripts/cargo-lane test --locked -p cagents-iced-contracts -p cagents-cosmic-text-contracts -p iced_wgpu --features iced_wgpu/geometry,iced_wgpu/image,iced_wgpu/svg "$@"'
 
 [tasks.test]
 description = "Test every target of the CLI, host and UI lanes, one lane after another"

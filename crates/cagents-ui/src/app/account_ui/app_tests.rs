@@ -588,6 +588,7 @@ fn a_sign_in_off_the_strip_is_settled_on_the_daemons_word() {
         home,
         phase: LoginPhase::Waiting,
         attempts: 0,
+        asked_of: None,
         next_check: 0,
         started_at: now_ms(),
         recovered: false,
@@ -716,6 +717,7 @@ fn offstrip_close_fixture() -> (Cagents, CardId, TerminalSession) {
         home,
         phase: LoginPhase::Waiting,
         attempts: 0,
+        asked_of: None,
         next_check: 0,
         started_at: now_ms(),
         recovered: false,
@@ -832,7 +834,11 @@ fn offstrip_close_requires_original_source_but_allows_its_legitimate_exit() {
                 };
                 current.launch.arguments.push("changed-command".into());
             }
-            "kind" => state.kind = CardKind::Settings,
+            "kind" => {
+                state.kind = CardKind::Settings;
+                // Open settings read the projects' trust once.
+                drop(app.refresh_project_trust_answers());
+            }
             "closed" => {
                 state.existence = Existence::Closed {
                     tombstone: crate::model::Tombstone {
@@ -976,6 +982,7 @@ fn cancelling_a_sign_in_off_the_strip_that_never_started_retires_it() {
         home,
         phase: LoginPhase::Waiting,
         attempts: 0,
+        asked_of: None,
         next_check: 0,
         started_at: now_ms(),
         recovered: false,
@@ -1181,6 +1188,26 @@ fn the_bar_toggles_its_popover_and_escape_closes_it_first() {
     assert!(app.account_key_event(&escape()).is_none());
 }
 
+/// Pressed again, the bar's control closes its popover and keeps the
+/// keyboard (#9081).
+#[test]
+fn closing_the_accounts_popover_by_its_control_keeps_the_keyboard_there() {
+    use crate::app::tests::Keyboard;
+    use cosmic::iced::keyboard::key::Named;
+    let mut app = context_inspector_test_app(false);
+    app.settings.show_status_bar = true;
+    let id = signed_out(&mut app);
+    // Opening it asks the provider for its usage: nothing here does.
+    drop(app.update(Message::AccountUi(Action::Popover(Some(id)))));
+    let mut keyboard = Keyboard::new(&mut app);
+    let control = widget::Id::new(BAR_CONTROL_ID);
+    assert!(keyboard.app.accounts_popup_is_open());
+    keyboard.focus(&control);
+    keyboard.press(Named::Enter);
+    assert!(!keyboard.app.accounts_popup_is_open());
+    assert_eq!(keyboard.focused(), Some(control));
+}
+
 /// The accounts popup is a chrome popup: the one popup open at a time,
 /// which a press beyond it or another popup closes, and which closes
 /// once no account is left to show.
@@ -1357,6 +1384,8 @@ fn stale_account_home_replies_cannot_update_or_open_a_replacement() {
     app.account_ui.preparing_logins.insert(owner);
     let now = app.account_ui.now_ms;
     let cards = app.durable.cards.len();
+    app.status = None;
+    app.notices.clear();
     let _ = app.update(stale_probe);
     assert_eq!(app.account_ui.now_ms, now);
     assert!(
@@ -1374,7 +1403,7 @@ fn stale_account_home_replies_cannot_update_or_open_a_replacement() {
         device: false,
         program: Err("stale failure".into()),
     }));
-    assert!(app.status.is_none());
+    assert_eq!(crate::app::tests::last_notice(&app), None);
     assert_eq!(app.durable.cards.len(), cards);
     assert!(app.account_sign_in_running(&original));
     assert!(app.account_ui.preparing_logins.contains(&owner));
@@ -1385,7 +1414,7 @@ fn stale_account_home_replies_cannot_update_or_open_a_replacement() {
         old_owner,
         Err("stale remote failure".into()),
     )));
-    assert!(app.status.is_none());
+    assert_eq!(crate::app::tests::last_notice(&app), None);
     assert_eq!(app.durable.cards.len(), cards);
 }
 
@@ -2152,6 +2181,72 @@ async fn an_account_added_from_a_terminal_joins_the_accounts_on_show() {
         drop(app.update(loaded));
         assert!(added(&app));
     }
+}
+
+/// The same for a device, whose list no tick reads: coming back to the pane
+/// from the terminal reads it, though every figure is fresh.
+#[test]
+fn a_devices_accounts_are_read_again_as_their_pane_comes_into_view() {
+    const CHILD: &str = "CAGENTS_TEST_DEVICE_ACCOUNTS_SHOWN";
+    if std::env::var_os(CHILD).is_none() {
+        let directory = tempfile::tempdir().unwrap();
+        let (_, module) = module_path!().split_once("::").unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                &format!(
+                    "{module}::a_devices_accounts_are_read_again_as_their_pane_comes_into_view"
+                ),
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("HOME", directory.path())
+            .env("XDG_CONFIG_HOME", directory.path().join("config"))
+            .env("XDG_DATA_HOME", directory.path().join("data"))
+            .env("XDG_STATE_HOME", directory.path().join("state"))
+            .env("XDG_CACHE_HOME", directory.path().join("cache"))
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+    let mut app = context_inspector_test_app(false);
+    // Nothing is due for a check of its own.
+    app.account_ui.accounts.clear();
+    app.account_ui.registry_ready = false;
+    let read = app.account_ui.discovery_generation;
+    drop(app.accounts_pane_shown_again());
+    assert_eq!(app.account_ui.discovery_generation, read);
+
+    let configuration = crate::device::configuration_path().unwrap();
+    std::fs::create_dir_all(configuration.parent().unwrap()).unwrap();
+    std::fs::write(
+        configuration,
+        br#"{"devices":[{"name":"fixture","host":"fixture.invalid"}]}"#,
+    )
+    .unwrap();
+    // Selection is configuration-only, and the read itself is dropped: no SSH
+    // is started.
+    crate::device::select(Some("fixture")).unwrap();
+    drop(app.accounts_pane_shown_again());
+    assert_ne!(app.account_ui.discovery_generation, read);
+    // Coming back while the accounts are being looked for replaces that read,
+    // so it must ask for no less: only this one looks for the agents anew.
+    let refresh = Some(crate::device_service::Operation::AccountsRefresh);
+    drop(app.locate_accounts());
+    assert_eq!(app.account_ui.device_read, refresh);
+    let read = app.account_ui.discovery_generation;
+    drop(app.accounts_pane_shown_again());
+    assert_ne!(app.account_ui.discovery_generation, read);
+    assert_eq!(app.account_ui.device_read, refresh);
+    let read = app.account_ui.discovery_generation;
+    drop(app.update(Message::AccountUi(Action::Tick)));
+    assert_eq!(app.account_ui.discovery_generation, read);
 }
 
 #[test]
@@ -5417,6 +5512,66 @@ fn a_busy_refusal_of_a_removal_keeps_the_account() {
     );
 }
 
+/// The actions of an account go as its removal begins, and hand the keyboard
+/// to the row beside it, which has it still once the account is gone.
+#[test]
+fn a_removal_hands_the_keyboard_to_the_account_beside_it() {
+    use crate::app::tests::Keyboard;
+    let mut app = context_inspector_test_app(false);
+    for key in [25, 26, 27] {
+        app.account_ui.add_managed_fixture(Provider::Codex, key);
+    }
+    let rows = table::row_ids_for_test(&app.account_ui, Provider::Codex);
+    let [first, second, third] = &rows[..] else {
+        panic!("the accounts added are listed");
+    };
+    drop(app.update(Message::AccountUi(Action::OpenPane)));
+    drop(app.workspace.resize_viewport(1600.0));
+    let mut keyboard = Keyboard::new(&mut app);
+    for (removed, beside) in [(second, third), (third, first)] {
+        keyboard.focus(&table::menu_id(removed));
+        drop(
+            keyboard
+                .app
+                .remove_account_via(removed.clone(), |_| unreachable!("the task isn't run")),
+        );
+        assert_eq!(keyboard.focused(), Some(table::menu_id(beside)));
+    }
+    let mut remaining = keyboard.app.account_ui.registry.clone();
+    let key = keyboard
+        .app
+        .account_ui
+        .account(third)
+        .and_then(|state| state.account.registry_key())
+        .expect("a managed account");
+    remaining.unregister(key).unwrap();
+    drop(keyboard.app.update(Message::AccountUi(Action::Removed {
+        id: third.clone(),
+        result: Ok(Box::new((remaining, None))),
+    })));
+    assert_eq!(keyboard.focused(), Some(table::menu_id(first)));
+}
+
+/// A row that goes, as the last account is removed, hands the keyboard to Add
+/// account rather than leaving it nowhere.
+#[test]
+fn a_removed_account_hands_the_keyboard_to_add_account() {
+    use crate::app::tests::Keyboard;
+    let mut app = context_inspector_test_app(false);
+    let account = app.account_ui.add_managed_fixture(Provider::Codex, 24);
+    let mut remaining = app.account_ui.registry.clone();
+    remaining.unregister(uuid::Uuid::from_u128(24)).unwrap();
+    drop(app.update(Message::AccountUi(Action::OpenPane)));
+    drop(app.workspace.resize_viewport(1600.0));
+    let mut keyboard = Keyboard::new(&mut app);
+    keyboard.focus(&table::menu_id(&account));
+    drop(keyboard.app.update(Message::AccountUi(Action::Removed {
+        id: account,
+        result: Ok(Box::new((remaining, None))),
+    })));
+    assert_eq!(keyboard.focused(), Some(table::add_id()));
+}
+
 #[test]
 fn removing_an_account_counts_the_cards_open_on_it() {
     let mut app = context_inspector_test_app(false);
@@ -5464,6 +5619,7 @@ fn pending_login(app: &mut Cagents, key: u128) -> uuid::Uuid {
         home: PathBuf::from("/cagents-fixture/accounts/claude").join(key.to_string()),
         phase: LoginPhase::Waiting,
         attempts: 0,
+        asked_of: None,
         next_check: 0,
         started_at: now_ms(),
         recovered: false,
@@ -5931,8 +6087,9 @@ fn a_cached_identity_with_expired_credentials_keeps_its_home_pending() {
             assert_eq!(app.account_ui.logins[0].phase, LoginPhase::Waiting);
         }
     }
-    assert!(
-        app.account_ui.logins.is_empty(),
+    assert_eq!(
+        app.account_ui.logins[0].phase,
+        LoginPhase::Unconfirmed,
         "stop retrying without discarding the pending home"
     );
 }
@@ -5978,7 +6135,7 @@ fn a_signed_in_home_settles_a_sign_in_the_daemon_cannot_be_asked_about() {
 }
 
 #[test]
-fn a_sign_in_that_cannot_be_confirmed_is_retried_then_left_pending() {
+fn a_sign_in_that_cannot_be_confirmed_is_retried_then_offers_to_try_again() {
     let mut app = context_inspector_test_app(false);
     let key = pending_login(&mut app, 14);
     for attempt in 1..=LOGIN_ATTEMPTS {
@@ -5997,14 +6154,342 @@ fn a_sign_in_that_cannot_be_confirmed_is_retried_then_left_pending() {
         }
     }
     // Never discarded: its home may hold a login that simply could not
-    // be confirmed, and the next start asks again.
+    // be confirmed. Nothing asks by itself any more, so its row and the
+    // notice both offer to.
+    assert_eq!(app.account_ui.logins[0].phase, LoginPhase::Unconfirmed);
+    let _ = app.update(Message::AccountUi(Action::LoginTick));
+    assert_eq!(app.account_ui.logins[0].phase, LoginPhase::Unconfirmed);
+    let told = app.notices.recent().next().cloned().unwrap();
+    assert_eq!(
+        told.notice.message,
+        "Claude Code could not say which account signed in. Choose Try again to check once more."
+    );
+    assert_eq!(told.notice.details.as_deref(), Some("not now"));
+    let [again] = &app.logged_actions(&told)[..] else {
+        panic!("one way on");
+    };
+    assert_eq!(again.label, "Try again");
+    let _ = app.update(again.message.clone());
+    assert_eq!(app.account_ui.logins[0].phase, LoginPhase::Verifying);
+    assert_eq!(app.account_ui.logins[0].attempts, 1);
+    assert_eq!(
+        notice_messages(&app),
+        ["Checking which account signed in…"],
+        "the report gives way to the check"
+    );
+    let _ = app.update(Message::AccountUi(Action::LoginVerified {
+        key,
+        outcome: answered(Some("new@example.com"), UsageStatus::Ok),
+    }));
+    assert_eq!(app.account_ui.logins[0].phase, LoginPhase::Settling);
+}
+
+/// Opens the terminal of a Claude account being added, returning its card.
+fn open_added_sign_in(app: &mut Cagents, key: uuid::Uuid) -> CardId {
+    let home = PathBuf::from("/cagents-fixture/accounts/claude").join(key.to_string());
+    let _ = app.open_account_login(
+        Provider::Claude,
+        false,
+        None,
+        Ok((key, home.clone(), "/opt/bin/claude".into(), None)),
+    );
+    app.sign_in_card(Provider::Claude, &home)
+        .expect("the sign-in opens a terminal")
+}
+
+/// Ends `card`'s program with `code` and has its home say that nobody is
+/// signed in.
+fn end_signed_out(app: &mut Cagents, key: uuid::Uuid, card: CardId, code: u32) {
+    app.retire_ended_terminal(card, code, None, false);
+    let _ = app.update(Message::AccountUi(Action::LoginTick));
+    assert_eq!(app.account_ui.logins[0].phase, LoginPhase::Verifying);
+    let _ = app.update(Message::AccountUi(Action::LoginVerified {
+        key,
+        outcome: answered(None, UsageStatus::NeedsLogin),
+    }));
+}
+
+#[test]
+fn a_new_accounts_failed_sign_in_can_be_tried_again_from_its_tab() {
+    let mut app = app_in_repo();
+    let key = uuid::Uuid::from_u128(701);
+    let card = open_added_sign_in(&mut app, key);
+    end_signed_out(&mut app, key, card, 1);
+    assert_eq!(app.account_ui.logins[0].phase, LoginPhase::Unfinished);
+    assert!(
+        app.card_state(card)
+            .is_some_and(|state| state.existence.is_open()),
+        "the tab stays to say what happened"
+    );
+    // It waits for the reader, however long that takes.
+    let _ = app.update(Message::AccountUi(Action::LoginTick));
+    assert_eq!(app.account_ui.logins[0].phase, LoginPhase::Unfinished);
+
+    let _ = app.retry_card(card);
+    assert_eq!(
+        app.sync_sign_ins().units(),
+        1,
+        "starting it over is noticed without a clock running for it"
+    );
+    let _ = app.update(Message::AccountUi(Action::LoginTick));
+    let login = &app.account_ui.logins[0];
+    assert_eq!((login.phase, login.attempts), (LoginPhase::Waiting, 0));
+
+    app.retire_ended_terminal(card, 0, None, false);
+    let _ = app.update(Message::AccountUi(Action::LoginTick));
+    let _ = app.update(Message::AccountUi(Action::LoginVerified {
+        key,
+        outcome: answered(Some("new@example.com"), UsageStatus::Ok),
+    }));
+    assert_eq!(
+        app.account_ui.logins[0].phase,
+        LoginPhase::Settling,
+        "the second try has its pending entry to save"
+    );
+}
+
+#[test]
+fn a_sign_in_started_over_while_its_home_is_asked_is_not_discarded() {
+    for outcome in [
+        answered(None, UsageStatus::NeedsLogin),
+        Outcome::Failed("not now".into()),
+    ] {
+        let mut app = app_in_repo();
+        let key = uuid::Uuid::from_u128(702);
+        let card = open_added_sign_in(&mut app, key);
+        app.retire_ended_terminal(card, 1, None, false);
+        let _ = app.update(Message::AccountUi(Action::LoginTick));
+        assert_eq!(app.account_ui.logins[0].phase, LoginPhase::Verifying);
+        app.account_ui.logins[0].attempts = LOGIN_ATTEMPTS;
+        let _ = app.retry_card(card);
+        let _ = app.update(Message::AccountUi(Action::LoginVerified { key, outcome }));
+        let login = &app.account_ui.logins[0];
+        assert_eq!((login.phase, login.attempts), (LoginPhase::Waiting, 0));
+    }
+}
+
+#[test]
+fn closing_a_failed_sign_ins_tab_gives_up_the_account() {
+    let mut app = app_in_repo();
+    let key = uuid::Uuid::from_u128(703);
+    let card = open_added_sign_in(&mut app, key);
+    end_signed_out(&mut app, key, card, 1);
+    let _ = app.select_worktree("/elsewhere".into(), false);
+    let _ = app.update(Message::AccountUi(Action::CancelLogin(key)));
+    assert!(
+        app.card_state(card)
+            .is_none_or(|state| !state.existence.is_open())
+    );
+    // Its home is asked once more, in case it signed in after all.
+    assert_eq!(app.account_ui.logins[0].phase, LoginPhase::Verifying);
+    let _ = app.update(Message::AccountUi(Action::LoginVerified {
+        key,
+        outcome: answered(None, UsageStatus::NeedsLogin),
+    }));
+    assert_eq!(app.account_ui.logins[0].phase, LoginPhase::Discarding);
+    let _ = app.update(Message::AccountUi(Action::LoginSettled {
+        key,
+        result: Ok(Box::new(Settled::Abandoned(None))),
+    }));
     assert!(app.account_ui.logins.is_empty());
     assert!(
-        app.notices
-            .entries
+        notice_messages(&app)
             .iter()
-            .any(|entry| entry.notice.message.contains("check again"))
+            .all(|message| !message.contains("no account was added")),
+        "the reader closed it"
     );
+}
+
+#[test]
+fn a_failed_sign_in_restored_with_its_tab_can_still_be_tried_again() {
+    let mut app = app_in_repo();
+    app.account_ui.homes = Some(Homes::at("/cagents-fixture/accounts"));
+    let key = uuid::Uuid::from_u128(704);
+    let card = open_added_sign_in(&mut app, key);
+    let mut registry = app.account_ui.registry.clone();
+    registry.begin(Provider::Claude, key, now_ms() - 60_000);
+    app.account_ui.set_registry(registry);
+    // What a new window has: the pending entry and the tab, but no row.
+    app.account_ui.logins.clear();
+    let _ = app.recover_logins();
+    assert_eq!(app.account_ui.logins.len(), 1);
+    end_signed_out(&mut app, key, card, 1);
+    assert_eq!(app.account_ui.logins[0].phase, LoginPhase::Unfinished);
+    let _ = app.retry_card(card);
+    let _ = app.update(Message::AccountUi(Action::LoginTick));
+    assert_eq!(app.account_ui.logins[0].phase, LoginPhase::Waiting);
+}
+
+/// Its program says that it worked, so its tab offers nothing to try again
+/// and closes; without a word the account would be missing for no reason.
+#[test]
+fn a_sign_in_that_ends_well_but_signs_nobody_in_says_so() {
+    let mut app = app_in_repo();
+    let key = uuid::Uuid::from_u128(705);
+    let card = open_added_sign_in(&mut app, key);
+    end_signed_out(&mut app, key, card, 0);
+    assert_eq!(app.account_ui.logins[0].phase, LoginPhase::Discarding);
+    let _ = app.update(Message::AccountUi(Action::LoginSettled {
+        key,
+        result: Ok(Box::new(Settled::Abandoned(None))),
+    }));
+    assert!(app.account_ui.logins.is_empty());
+    assert_eq!(
+        notice_messages(&app),
+        [
+            "Signing in to Claude didn't finish, so no account was added. Choose Add account to try again."
+        ]
+    );
+}
+
+#[test]
+fn an_account_that_cannot_be_saved_keeps_its_row_to_try_again() {
+    let mut app = context_inspector_test_app(false);
+    let key = pending_login(&mut app, 706);
+    app.account_ui.logins[0].phase = LoginPhase::Settling;
+    app.account_ui.logins[0].attempts = LOGIN_ATTEMPTS;
+    let _ = app.update(Message::AccountUi(Action::LoginSettled {
+        key,
+        result: Err(RequestError::Failed("disk full".into())),
+    }));
+    assert_eq!(app.account_ui.logins[0].phase, LoginPhase::SaveFailed);
+    assert_eq!(
+        notice_messages(&app),
+        ["The new Claude Code account could not be saved. Choose Try again to save it."]
+    );
+    let _ = app.update(Message::AccountUi(Action::CheckLogin(key)));
+    assert_eq!(app.account_ui.logins[0].phase, LoginPhase::Verifying);
+    assert_eq!(app.account_ui.logins[0].attempts, 1);
+    // A second press while it is checked changes nothing.
+    let _ = app.update(Message::AccountUi(Action::CheckLogin(key)));
+    assert_eq!(app.account_ui.logins[0].attempts, 1);
+}
+
+#[test]
+fn an_unsettled_sign_in_can_be_left_for_the_next_start() {
+    let mut app = context_inspector_test_app(false);
+    let key = pending_login(&mut app, 708);
+    app.account_ui
+        .registry
+        .begin(Provider::Claude, key, now_ms());
+    app.account_ui.logins[0].phase = LoginPhase::Verifying;
+    app.account_ui.logins[0].attempts = LOGIN_ATTEMPTS;
+    let _ = app.update(Message::AccountUi(Action::LoginVerified {
+        key,
+        outcome: Outcome::Failed("not now".into()),
+    }));
+    assert_eq!(app.account_ui.logins[0].phase, LoginPhase::Unconfirmed);
+    let _ = app.update(Message::AccountUi(Action::CancelLogin(key)));
+    assert!(app.account_ui.logins.is_empty());
+    assert!(notice_messages(&app).is_empty());
+    assert!(
+        app.account_ui
+            .registry
+            .pending()
+            .iter()
+            .any(|pending| pending.key == key),
+        "someone may have signed in there"
+    );
+}
+
+/// A tab off the strip has yet to say how its program ended when its home
+/// says that nobody signed in.
+#[test]
+fn an_unfinished_sign_in_whose_tab_turns_out_done_is_settled() {
+    let mut app = app_in_repo();
+    let key = uuid::Uuid::from_u128(709);
+    let card = open_added_sign_in(&mut app, key);
+    app.account_ui.logins[0].asked_of = sign_in_terminal(app.card_state(card));
+    app.account_ui.logins[0].phase = LoginPhase::Verifying;
+    let _ = app.update(Message::AccountUi(Action::LoginVerified {
+        key,
+        outcome: answered(None, UsageStatus::NeedsLogin),
+    }));
+    assert_eq!(app.account_ui.logins[0].phase, LoginPhase::Unfinished);
+    end_signed_out(&mut app, key, card, 0);
+    assert_eq!(app.account_ui.logins[0].phase, LoginPhase::Discarding);
+}
+
+#[test]
+fn signing_in_again_uses_a_code_while_the_browser_sign_in_is_busy() {
+    let directory = tempfile::tempdir().unwrap();
+    let said = "Codex's browser sign-in is busy, so this sign-in uses a code. Follow the steps in its terminal.";
+    // Known to be busy at once, or only once the host was asked.
+    for known in [true, false] {
+        let mut app = context_inspector_test_app(false);
+        let directory = directory.path().join(known.to_string());
+        std::fs::create_dir(&directory).unwrap();
+        let (_, id) = linked_logins(&mut app, &directory, &["work@example.com"])
+            .pop()
+            .unwrap();
+        let owner = app.account_ui.probe_owner(&id).unwrap();
+        app.account_ui.browser_preparing = known;
+        let _ = app.update(Message::AccountUi(Action::SignIn(id.clone())));
+        assert!(app.account_ui.preparing_logins.contains(&owner));
+        assert_eq!(app.account_ui.preparing_browser_login.is_none(), known);
+        assert_eq!(notice_messages(&app).contains(&said.to_owned()), known);
+        let _ = app.update(Message::AccountUi(Action::LoginReady {
+            owner,
+            id: id.clone(),
+            provider: Provider::Codex,
+            device: true,
+            program: Ok(("/tools/codex".into(), None)),
+        }));
+        assert_eq!(notice_messages(&app), [said]);
+        assert!(app.durable.cards.iter().any(|card| {
+            matches!(&card.kind, CardKind::Terminal(session)
+                if session.launch.arguments == ["login", "--device-auth"])
+        }));
+    }
+}
+
+#[test]
+fn a_busy_browser_sign_in_names_the_code_control_of_its_own_account() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = context_inspector_test_app(false);
+    let (_, id) = linked_logins(&mut app, directory.path(), &["work@example.com"])
+        .pop()
+        .unwrap();
+    let owner = app.account_ui.probe_owner(&id).unwrap();
+    app.account_ui.preparing_logins.insert(owner);
+    let _ = app.update(Message::AccountUi(Action::LoginReady {
+        owner,
+        id,
+        provider: Provider::Codex,
+        device: false,
+        program: Ok(("/tools/codex".into(), None)),
+    }));
+    let listed = app
+        .durable
+        .cards
+        .iter()
+        .find(|card| {
+            matches!(&card.kind, CardKind::Terminal(session)
+                if account::login::is_codex_browser(&session.launch))
+        })
+        .expect("the sign-in opened a terminal")
+        .id;
+    let key = uuid::Uuid::from_u128(707);
+    let home = PathBuf::from("/cagents-fixture/accounts/codex").join(key.to_string());
+    let _ = app.open_account_login(
+        Provider::Codex,
+        false,
+        None,
+        Ok((key, home.clone(), "/tools/codex".into(), None)),
+    );
+    let added = app.sign_in_card(Provider::Codex, &home).unwrap();
+    for (card, said) in [
+        (listed, account::login::PORT_BUSY_AGAIN),
+        (added, account::login::PORT_BUSY),
+    ] {
+        app.fail_terminal_creation(card, account::login::BUSY, true);
+        let notice = app.status.take().expect("the failure is reported");
+        assert_eq!(notice.details.as_deref(), Some(said));
+        assert!(
+            matches!(app.cards.get(&card), Some(CardRuntime::Failed(error))
+                if account::login::callback_failed(error))
+        );
+    }
 }
 
 #[test]
@@ -6473,7 +6958,8 @@ fn a_recovered_sign_in_given_up_replaces_its_retry_warning() {
             key,
             outcome: Outcome::Failed("not now".into()),
         }));
-        assert!(app.account_ui.logins.is_empty());
+        // One that was reported on stays, with a way to ask again.
+        assert_eq!(app.account_ui.logins.len(), usize::from(reported));
         let notices = app
             .notices
             .recent()
@@ -6567,19 +7053,33 @@ fn a_duplicate_sign_in_is_reported_and_not_listed() {
     let _ = app.update(Message::AccountUi(Action::LoginSettled {
         key,
         result: Ok(Box::new(Settled::Duplicate {
-            existing: system,
+            existing: system.clone(),
             registry: None,
         })),
     }));
     assert!(app.account_ui.logins.is_empty());
     assert!(app.account_ui.registry.registered().is_empty());
+    // The new sign-in went to a home of its own, so the account it
+    // duplicates is as signed out as it was.
+    let told = app.notices.recent().next().cloned().unwrap();
     assert!(
-        app.notices
-            .entries
-            .iter()
-            .any(|entry| entry.notice.message.contains("already added")),
-        "the reader is told which account it duplicates"
+        told.notice
+            .message
+            .ends_with(" is already in cagents, but signed out. Choose Sign in again to use it."),
+        "{}",
+        told.notice.message
     );
+    let [again] = &app.logged_actions(&told)[..] else {
+        panic!("one way on");
+    };
+    assert_eq!(again.label, "Sign in again");
+    assert!(matches!(
+        &again.message,
+        Message::AccountUi(Action::SignIn(id)) if *id == system
+    ));
+    let owner = app.account_ui.probe_owner(&system).unwrap();
+    app.account_ui.preparing_logins.insert(owner);
+    assert!(app.logged_actions(&told).is_empty(), "it is being opened");
 }
 
 /// What Omp would have recorded for one login's five-hour window.
@@ -8659,6 +9159,7 @@ async fn pending_abandon_keeps_original_key_home_and_unrelated_parked_history() 
         home: home.clone(),
         phase: LoginPhase::Settling,
         attempts: 1,
+        asked_of: None,
         next_check: 0,
         started_at: 1,
         recovered: false,
@@ -10026,6 +10527,70 @@ fn cancelling_an_existing_home_returns_the_keyboard_to_add_account() {
     assert_eq!(keyboard.focused(), Some(table::link_id()));
     keyboard.update(Message::AccountUi(Action::LinkCancel));
     assert!(keyboard.app.account_ui.table.link.is_none());
+    assert_eq!(keyboard.focused(), Some(table::add_id()));
+}
+
+/// Escape in the pane's rename or link form returns the keyboard to the
+/// control that opened it, as Cancel does, and closes a menu before a rename.
+/// A pane typed in beside it keeps the keyboard.
+#[test]
+fn escape_in_an_account_form_returns_the_keyboard() {
+    use crate::app::tests::{Keyboard, task_focuses};
+    use cosmic::iced::keyboard::key::Named;
+    let mut app = context_inspector_test_app(false);
+    let account = app.account_ui.add_managed_fixture(Provider::Codex, 23);
+    drop(app.update(Message::AccountUi(Action::OpenPane)));
+    drop(app.workspace.resize_viewport(1600.0));
+
+    app.account_ui.table.menu = Some(account.clone());
+    app.account_ui.table.rename = Some((account.clone(), "Work".into()));
+    drop(app.account_key_event(&escape()));
+    assert_eq!(app.account_ui.table.menu, None);
+    assert!(app.account_ui.table.rename.is_some());
+    let task = app
+        .account_key_event(&escape())
+        .expect("a rename answers Escape");
+    assert_eq!(app.account_ui.table.rename, None);
+    assert_eq!(
+        task_focuses(task, &table::menu_id(&account)),
+        (false, true),
+        "the pane typed in keeps the keyboard"
+    );
+
+    let mut keyboard = Keyboard::new(&mut app);
+    keyboard.update(Message::AccountUi(Action::Rename(account.clone())));
+    assert_eq!(keyboard.focused(), Some(table::rename_id()));
+    keyboard.press(Named::Escape);
+    assert_eq!(keyboard.app.account_ui.table.rename, None);
+    assert_eq!(keyboard.focused(), Some(table::menu_id(&account)));
+
+    keyboard.update(Message::AccountUi(Action::LinkStart(Provider::Codex)));
+    assert_eq!(keyboard.focused(), Some(table::link_id()));
+    keyboard.press(Named::Escape);
+    assert!(keyboard.app.account_ui.table.link.is_none());
+    assert_eq!(keyboard.focused(), Some(table::add_id()));
+}
+
+/// While a home is being added its form takes no other: one chosen meanwhile
+/// leaves the form as it is, and the keyboard at Add account.
+#[test]
+fn choosing_another_home_keeps_the_form_of_the_one_being_added() {
+    use crate::app::tests::Keyboard;
+    use cosmic::iced::keyboard::key::Named;
+    let mut app = context_inspector_test_app(false);
+    drop(app.update(Message::AccountUi(Action::OpenPane)));
+    drop(app.workspace.resize_viewport(1600.0));
+    let mut keyboard = Keyboard::new(&mut app);
+    keyboard.focus(&table::add_id());
+    keyboard.press(Named::Enter);
+    assert!(keyboard.app.account_ui.table.add_menu);
+
+    let link = Some((Provider::Claude, "/cagents-fixture/claude".to_owned()));
+    keyboard.app.account_ui.table.link = link.clone();
+    keyboard.app.account_ui.table.linking = true;
+    keyboard.update(Message::AccountUi(Action::LinkStart(Provider::Codex)));
+    assert_eq!(keyboard.app.account_ui.table.link, link);
+    assert!(!keyboard.app.account_ui.table.add_menu);
     assert_eq!(keyboard.focused(), Some(table::add_id()));
 }
 

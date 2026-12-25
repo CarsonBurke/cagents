@@ -1,6 +1,7 @@
 //! Utility cards, window-view persistence, theme appearance, and settings drafts for [`Cagents`].
 
 use super::*;
+use crate::new_agents::Defaults;
 use cosmic::app::Task;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -379,25 +380,31 @@ impl Cagents {
         view
     }
 
-    pub(super) fn next_window_view_save(&self) -> WindowViewSave {
-        WindowViewSave {
+    /// The window's view as it is now, to be written off the event loop.
+    /// `None` when the window has no store to keep it in.
+    pub(super) fn capture_window_view_save(&self) -> Option<WindowViewSave> {
+        let view = self.capture_window_view();
+        Some(WindowViewSave {
+            store: self.session.as_ref()?.operation_store(),
+            view,
             revision: crate::revision::next_revision(),
             committed: Arc::clone(&self.settings_persistence.window_view_save_lane),
-        }
+        })
     }
 
     pub(super) fn checkpoint_window_view(&mut self) -> Task<Message> {
         if !self.settings_persistence.take_window_view_save_pending() {
             return Task::none();
         }
-        let Some(session) = &self.session else {
+        self.save_window_view_task()
+    }
+
+    pub(super) fn save_window_view_task(&self) -> Task<Message> {
+        let Some(save) = self.capture_window_view_save() else {
             return Task::none();
         };
-        let store = session.operation_store();
-        let view = self.capture_window_view();
-        let save = self.next_window_view_save();
         cosmic::task::future(async move {
-            let result = tokio::task::spawn_blocking(move || save.write(&store, &view))
+            let result = tokio::task::spawn_blocking(move || save.write())
                 .await
                 .map_err(|error| error.to_string())
                 .and_then(|result| result);
@@ -405,18 +412,10 @@ impl Cagents {
         })
     }
 
-    pub(super) fn save_window_view_now(&self) -> Result<(), String> {
-        let Some(session) = &self.session else {
-            return Ok(());
-        };
-        let view = self.capture_window_view();
-        self.next_window_view_save()
-            .write(&session.operation_store(), &view)
-    }
-
     pub(super) fn capture_settings_save(&mut self) -> Result<SettingsSave, String> {
         #[cfg(test)]
         terminal_output_tests::record_settings_capture();
+        self.prune_pane_title_overrides();
         if self.settings_write_blocked {
             return Err(
                 "settings were not loaded successfully; use Reset all settings to replace them"
@@ -427,9 +426,6 @@ impl Cagents {
             Some(path) => path,
             None => settings::default_path().map_err(|error| error.to_string())?,
         };
-        self.prune_pane_title_overrides();
-        let view = self.capture_window_view();
-        let view_save = self.next_window_view_save();
         let generation = self.settings_persistence.advance_save_generation();
         // A save must not write the defaults of a reset that failed, nor
         // reset the file after all, before the window hears of the failure.
@@ -450,15 +446,13 @@ impl Cagents {
             path,
             base: Arc::clone(&self.settings_persistence.base),
             desired: undone.unwrap_or_else(|| self.settings.clone()),
-            view,
-            view_save,
-            store: self.session.as_ref().map(SessionRuntime::operation_store),
             lane: Arc::clone(&self.settings_persistence.save_lane),
             failed: Arc::clone(&self.settings_persistence.failed_generation),
             made_reset: Arc::clone(&self.settings_persistence.made_reset),
             chat_preferences: self.settings_persistence.pending_chat_preferences.clone(),
             reset_generation,
             kept_copy: self.settings_persistence.kept_copy.clone(),
+            keeps_trust: self.settings_ui.device_trust.is_some(),
         })
     }
 
@@ -471,6 +465,53 @@ impl Cagents {
         }
         if let Some(path) = self.settings_persistence.acknowledge_save(saved) {
             self.settings_path = Some(path);
+        }
+    }
+
+    /// Why an update would lose a setting the person changed in this window,
+    /// which starts again from settings.toml. Those are what Settings shows
+    /// and what "Make default" made one, so changing it back ends the wait. A
+    /// choice made anywhere else, such as a filter or what was used last,
+    /// isn't worth going without updates.
+    pub(super) fn unsaved_setting(&self) -> Option<&'static str> {
+        let saved: &AppSettings = &self.settings_persistence.base;
+        let shown = SettingsDraft::from_settings(&AppSettings {
+            // The window's layout keeps this one too.
+            inspector_width: saved.inspector_width,
+            ..self.settings.clone()
+        });
+        // Settings lists these beside its draft, as trusted or not.
+        let trusts = |settings: &AppSettings, project: &str| {
+            settings.trusts_project(Path::new(project)) == Some(true)
+        };
+        let changed = shown != SettingsDraft::from_settings(saved)
+            || self
+                .settings
+                .project_trust
+                .keys()
+                .chain(saved.project_trust.keys())
+                .any(|project| trusts(&self.settings, project) != trusts(saved, project))
+            || Defaults::of(&self.settings).set_choices() != Defaults::of(saved).set_choices();
+        let refused = self.settings_write_blocked
+            || self
+                .settings_persistence
+                .file_problem
+                .as_ref()
+                .is_some_and(settings::FileProblem::refuses_file);
+        changed.then_some(if refused {
+            "A setting you changed isn't saved, because settings.toml can't be read. Fix the file, or change the setting back, then update."
+        } else {
+            "A setting you changed couldn't be saved. Try the update again, or change the setting back first."
+        })
+    }
+
+    /// Takes in how a save of the settings beside the workspace's ended. The
+    /// workspace doesn't depend on it, and one that failed was told of by the
+    /// change it was for.
+    pub(super) fn settle_settings_save(&mut self, saved: Result<SettingsSaved, String>) {
+        match saved {
+            Ok(saved) => self.acknowledge_settings_save(saved),
+            Err(error) => tracing::warn!(%error, "saved the workspace without the settings"),
         }
     }
 
@@ -500,20 +541,15 @@ impl Cagents {
     }
 
     pub(super) fn save_settings_now(&mut self) -> Result<(), String> {
-        let mut settings = self.capture_settings_save();
+        let save = self.capture_settings_save();
         // The final SQLite view does not need a writable settings file or
-        // the settings writer's lock. Reuse the capture when both can save.
-        let view = match &mut settings {
-            Ok(save) => save
-                .store
-                .take()
-                .map_or(Ok(()), |store| save.view_save.write(&store, &save.view)),
-            Err(_) => self.save_window_view_now(),
-        };
-        if let Err(error) = view {
+        // the settings writer's lock.
+        if let Some(view) = self.capture_window_view_save()
+            && let Err(error) = view.write()
+        {
             tracing::error!(%error, "failed to persist the final window view");
         }
-        let saved = settings?.run()?;
+        let saved = save?.run()?;
         self.acknowledge_settings_save(saved);
         Ok(())
     }
@@ -524,13 +560,16 @@ impl Cagents {
         }
         let save = self.capture_settings_save();
         let generation = self.settings_persistence.save_generation;
-        cosmic::task::future(async move {
+        // Each is written, and reported, whatever becomes of the other.
+        let view = self.save_window_view_task();
+        let settings = cosmic::task::future(async move {
             let result = tokio::task::spawn_blocking(move || save?.run())
                 .await
                 .map_err(|error| error.to_string())
                 .and_then(|result| result);
             Message::SettingsSaved { generation, result }
-        })
+        });
+        Task::batch([view, settings])
     }
 
     pub(super) fn capture_workspace_save(&mut self) -> Result<WorkspaceSave, String> {
@@ -541,7 +580,8 @@ impl Cagents {
             .ok_or_else(|| "this window has nowhere to save".to_owned())?
             .request_flush()?;
         Ok(WorkspaceSave {
-            settings: self.capture_settings_save()?,
+            settings: self.capture_settings_save(),
+            view: self.capture_window_view_save(),
             flush,
         })
     }
@@ -749,10 +789,15 @@ impl Cagents {
     }
 
     /// Commits the pane's drafts when focus leaves it, so an edit is never
-    /// left pending behind a pane the user has moved on from.
+    /// left pending behind a pane the user has moved on from. A change
+    /// reported as saved is old news on leaving the pane or coming back.
     pub(super) fn flush_settings_on_blur(&mut self) -> Task<Message> {
         let focused = self.settings_card_focused();
-        let blurred = std::mem::replace(&mut self.settings_ui.pane_focused, focused) && !focused;
+        let was_focused = std::mem::replace(&mut self.settings_ui.pane_focused, focused);
+        if was_focused != focused {
+            self.settings_ui.dismiss_saved();
+        }
+        let blurred = was_focused && !focused;
         if blurred {
             self.flush_settings_drafts()
         } else {
@@ -867,6 +912,11 @@ impl Cagents {
         field: SettingsField,
         value: String,
     ) -> Task<Message> {
+        if field == SettingsField::TrustProjectsInChats
+            && let Some(change) = self.trust_projects_on_device(value == "true")
+        {
+            return change;
+        }
         self.settings_ui.pending.remove(&field);
         self.settings_ui.draft.set(field, value.clone());
         match settings_update(&self.settings, field, &value) {
@@ -1281,15 +1331,23 @@ impl Cagents {
         if let Some(restore) = self.settings_ui.reset_keyboard_nav.take() {
             self.core.set_keyboard_nav(restore);
         }
-        let target = if self.settings_card_focused() {
-            widget::Id::new("settings.reset")
-        } else {
-            self.workspace.focused().map_or_else(
-                || widget::Id::new(TOOLBAR_FOCUS_ID),
-                |card| self.card_keyboard_focus(card),
-            )
-        };
-        iced::widget::operation::focus(target).map(cosmic::Action::App)
+        if self.settings_card_focused() && !self.modal_is_open() {
+            return iced::widget::operation::focus(widget::Id::new("settings.reset"))
+                .map(cosmic::Action::App);
+        }
+        self.focus_after_dialog()
+    }
+
+    /// Takes over Tab again from a popup that closed under the reset
+    /// confirmation and recorded its suppressed traversal: `restore` is the
+    /// reader's choice.
+    pub(super) fn adopt_settings_reset_keyboard_nav(&mut self, restore: bool) -> bool {
+        if !self.settings_ui.reset_confirm {
+            return false;
+        }
+        self.settings_ui.reset_keyboard_nav = Some(restore);
+        self.core.set_keyboard_nav(false);
+        true
     }
 
     /// Resets every setting once the file they are in has a copy beside it.
@@ -1372,14 +1430,26 @@ impl Cagents {
         self.settings_persistence.kept_copy = None;
         let (_, write_blocked) = self.settings_persistence.before_reset.take()?;
         self.settings_write_blocked = write_blocked;
+        let new_chats = self.new_chat_defaults();
         let previous = std::mem::replace(&mut self.settings, settings?);
         self.refresh_settings_draft();
-        Some(self.synchronize_settings(&previous))
+        let effects = self.synchronize_settings(&previous);
+        let chats = self.new_chat_defaults_changed(&new_chats);
+        Some(Task::batch([effects, chats]))
     }
 
     pub(super) fn reset_settings_keeping(&mut self, kept: Option<PathBuf>) -> Task<Message> {
         self.settings_persistence.kept_copy = kept;
+        let new_chats = self.new_chat_defaults();
         let previous = std::mem::take(&mut self.settings);
+        // This computer's trusted projects aren't shown in a device's window,
+        // so nothing there may change them.
+        if self.settings_ui.device_trust.is_some() {
+            self.settings.trust_projects_in_chats = previous.trust_projects_in_chats;
+            self.settings
+                .project_trust
+                .clone_from(&previous.project_trust);
+        }
         // A second reset asked for while the first is still being saved goes
         // back to what was there before either.
         self.settings_persistence
@@ -1392,7 +1462,8 @@ impl Cagents {
         let save = self.save_settings_task(true);
         self.refresh_settings_feedback();
         let effects = self.synchronize_settings(&previous);
-        Task::batch([save, effects])
+        let chats = self.new_chat_defaults_changed(&new_chats);
+        Task::batch([save, effects, chats])
     }
 }
 

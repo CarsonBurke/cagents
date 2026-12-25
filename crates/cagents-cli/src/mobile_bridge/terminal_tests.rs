@@ -102,11 +102,7 @@ fn screen_keeps_grid_spacing_and_masks_invisible_cells() {
 }
 
 pub(in crate::mobile_bridge) fn next_line(lines: &Lines) -> api::ServerLine {
-    match lines
-        .outgoing
-        .recv_timeout(WAIT)
-        .expect("a line for the phone")
-    {
+    match lines.next(WAIT).expect("a line for the phone") {
         Outgoing::Line(line) => *line,
         Outgoing::TerminalScreen(pending) => api::ServerLine::Event(api::Event::TerminalScreen(
             pending.lock().unwrap().take().unwrap(),

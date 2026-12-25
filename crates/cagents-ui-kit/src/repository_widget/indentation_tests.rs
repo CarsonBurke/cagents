@@ -876,19 +876,19 @@ fn file_editor_is_named_and_says_how_to_leave_it() {
                 moves: false,
                 toggle: Some("Ctrl+Shift+M"),
             },
-            "Tab indents. To leave the editor, press Escape, then Tab or Shift+Tab. \
-             Press Ctrl+Shift+M to make Tab move focus instead.",
+            "Tab indents. To leave the editor, press Escape, then Tab or Shift Tab. \
+             Press Control Shift M to make Tab move focus instead.",
         ),
         (
             TabFocus::default(),
-            "Tab indents. To leave the editor, press Escape, then Tab or Shift+Tab.",
+            "Tab indents. To leave the editor, press Escape, then Tab or Shift Tab.",
         ),
         (
             TabFocus {
                 moves: true,
                 toggle: Some("Ctrl+Shift+M"),
             },
-            "Tab moves focus instead of indenting. Press Ctrl+Shift+M to indent with Tab again.",
+            "Tab moves focus instead of indenting. Press Control Shift M to indent with Tab again.",
         ),
     ] {
         let mut element = editable_document_view(card, &runtime, document, tab);

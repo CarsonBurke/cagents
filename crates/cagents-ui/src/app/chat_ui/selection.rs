@@ -35,6 +35,7 @@ pub(super) fn transcript<'a>(
         request: None,
         requested: std::cell::Cell::new(false),
         bookmark: None,
+        menu_link: None,
         content: content.into(),
         context: Some((target, subagent.map(Cow::Borrowed))),
         click_clock: iced::time::Instant::now,
@@ -56,16 +57,59 @@ pub struct Prepared {
 
 #[derive(Clone)]
 pub struct CopyRequest {
-    pub(super) document: find_navigation::DocumentEpoch,
+    /// The transcript it was made in: a subagent's, or else the chat's own.
+    scope: Option<String>,
+    document: find_navigation::DocumentEpoch,
     pub(super) intent: text_copy::Intent,
     range: CopyRange,
-    purpose: Purpose,
+    highlighted: Vec<Highlighted>,
+    pub(super) purpose: Purpose,
+}
+
+/// Mounted text a copy was asked for, as it read then. A selection's saved
+/// prefixes say nothing of the text between its first and last blocks.
+#[derive(Clone)]
+struct Highlighted {
+    identity: u64,
+    /// Where in its block `plain` starts.
+    start: usize,
+    plain: Arc<str>,
+    /// What of the block is selected.
+    range: Range<usize>,
+}
+
+impl Highlighted {
+    /// What of `range` is in the mounted part of its block, which may be a
+    /// window onto a long one. Text no catalog lists is never copied, so
+    /// there is nothing of it to remember.
+    fn of(block: &Block, range: &Range<usize>) -> Option<Self> {
+        let range = range.start.max(block.start)..range.end.min(block.start + block.plain.len());
+        (block.logical && !range.is_empty()).then(|| Self {
+            identity: block.identity,
+            start: block.start,
+            plain: block.plain.clone(),
+            range,
+        })
+    }
+
+    /// Whether it reads otherwise in `catalog`, or is gone from it, as when
+    /// its row was folded away.
+    fn changed(&self, catalog: &Catalog) -> bool {
+        catalog.text(self.identity).is_none_or(|text| {
+            let then = self
+                .plain
+                .get(self.range.start - self.start..self.range.end - self.start);
+            text.get(self.range.clone()) != then
+        })
+    }
 }
 
 /// What selected text is wanted for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Purpose {
     Copy,
+    /// To offer to a middle click, as text selected elsewhere is on Linux.
+    Primary,
     /// To write about, in the chat's own message.
     Quote,
 }
@@ -78,18 +122,48 @@ enum CopyRange {
 }
 
 impl CopyRequest {
-    /// The text `bookmark` has selected in `document`, for `purpose`.
+    /// The text `bookmark` has selected in the `document` of `scope`, for
+    /// `purpose`.
     pub(super) fn of(
         bookmark: Bookmark,
+        scope: Option<String>,
         document: find_navigation::DocumentEpoch,
         purpose: Purpose,
     ) -> Option<Self> {
+        let range = bookmark.range()?;
         Some(Self {
+            scope,
             document,
-            intent: text_copy::Intent::begin(),
-            range: bookmark.range()?,
+            intent: match purpose {
+                Purpose::Copy | Purpose::Quote => text_copy::Intent::begin(),
+                Purpose::Primary => text_copy::Intent::begin_primary(),
+            },
+            range,
+            highlighted: Vec::new(),
             purpose,
         })
+    }
+
+    /// This request as it stands in the `document` now shown of `scope`,
+    /// which may have changed since. None where the text it is for can't be
+    /// told there, or another transcript is shown.
+    pub(super) fn still_for(
+        mut self,
+        scope: Option<&str>,
+        document: find_navigation::DocumentEpoch,
+    ) -> Option<Self> {
+        if self.scope.as_deref() != scope {
+            return None;
+        }
+        if let CopyRange::Between(bookmark) | CopyRange::FromStart(bookmark) = &self.range
+            && bookmark.unverified_in(document)
+        {
+            return None;
+        }
+        if self.document == document {
+            self.highlighted.clear();
+        }
+        Some(self)
     }
 
     pub(super) fn copy(
@@ -109,6 +183,9 @@ impl CopyRequest {
                     return None;
                 }
                 let catalog = catalog();
+                if self.highlighted.iter().any(|text| text.changed(&catalog)) {
+                    return None;
+                }
                 let (anchor, end) = match self.range {
                     CopyRange::All => catalog.endpoints()?,
                     CopyRange::Between(bookmark) if !bookmark.changed(&catalog) => {
@@ -128,6 +205,7 @@ impl CopyRequest {
         })
         .then(move |ready| match (ready, purpose) {
             (Some((intent, text)), Purpose::Copy) => intent.write_literal(text),
+            (Some((intent, text)), Purpose::Primary) => intent.write_primary(text),
             (Some((_, text)), Purpose::Quote) => {
                 cosmic::task::message(action(Action::QuoteWords(target, text)))
             }
@@ -136,41 +214,74 @@ impl CopyRequest {
     }
 }
 
+/// The link the menu over a conversation's text was opened on, if any.
+pub(super) type MenuLink = Rc<RefCell<Option<OfferedLink>>>;
+
+/// A link that a menu is for.
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct OfferedLink {
+    target: Target,
+    address: markdown::Uri,
+    /// Whether the menu is for what is selected too.
+    with_selection: bool,
+}
+
 /// An entry of the menu over a conversation's text.
 #[derive(Clone, Copy, PartialEq, Eq)]
-struct MenuEntry(Target, Purpose);
+enum MenuEntry<'a> {
+    Open(&'a OfferedLink),
+    CopyLink(&'a OfferedLink),
+    Take(Target, Purpose),
+}
 
-impl widget::menu::Action for MenuEntry {
+impl widget::menu::Action for MenuEntry<'_> {
     type Message = Message;
 
     fn message(&self) -> Message {
-        action(Action::TakeSelection(self.0, self.1))
+        action(match *self {
+            // What a click on the link sends, so it is checked and opened alike.
+            Self::Open(link) => Action::OpenSharedDocument(link.target, link.address.clone()),
+            Self::CopyLink(link) => Action::CopyLink(link.target, link.address.clone()),
+            Self::Take(target, purpose) => Action::TakeSelection(target, purpose),
+        })
     }
 }
 
-/// `transcript`, with a menu for what is selected in it, or for the paragraph
-/// it is opened on.
+/// `transcript`, with a menu for the link it is opened on, for what is selected
+/// in it, or else for the paragraph it is opened on.
 pub(super) fn with_menu<'a>(
     transcript: Element<'a, Message>,
     target: Target,
     bookmark: Rc<RefCell<Bookmark>>,
+    link: MenuLink,
 ) -> Element<'a, Message> {
     crate::interaction::context_menu_beneath(transcript, move || {
         use widget::menu::Item;
-        if bookmark.borrow().range().is_none() {
-            return Vec::new();
+        let link = link.borrow();
+        let mut entries = Vec::new();
+        if let Some(link) = link.as_ref() {
+            let (open, copy) = if crate::app::file_ui::names_file(&link.address) {
+                ("Open file", "Copy path")
+            } else {
+                ("Open link", "Copy link")
+            };
+            entries.push(Item::Button(open, None, MenuEntry::Open(link)));
+            entries.push(Item::Button(copy, None, MenuEntry::CopyLink(link)));
         }
-        widget::menu::items(
-            &HashMap::new(),
-            vec![
-                Item::Button("Copy", None, MenuEntry(target, Purpose::Copy)),
-                Item::Button(
-                    "Quote in your message",
-                    None,
-                    MenuEntry(target, Purpose::Quote),
-                ),
-            ],
-        )
+        let of_text = link.as_ref().is_none_or(|link| link.with_selection);
+        if of_text && bookmark.borrow().range().is_some() {
+            if !entries.is_empty() {
+                entries.push(Item::Divider);
+            }
+            let take = |purpose| MenuEntry::Take(target, purpose);
+            entries.push(Item::Button("Copy", None, take(Purpose::Copy)));
+            entries.push(Item::Button(
+                "Quote in your message",
+                None,
+                take(Purpose::Quote),
+            ));
+        }
+        widget::menu::items(&HashMap::new(), entries)
     })
 }
 
@@ -183,6 +294,7 @@ pub(super) fn transcript_virtualized<'a>(
     catalog: Option<Arc<Catalog>>,
     request: Option<RequestContext>,
     bookmark: Rc<RefCell<Bookmark>>,
+    menu_link: MenuLink,
 ) -> Element<'a, Message> {
     Element::new(Selection {
         content: content.into(),
@@ -191,6 +303,7 @@ pub(super) fn transcript_virtualized<'a>(
         request,
         requested: std::cell::Cell::new(false),
         bookmark: Some(bookmark),
+        menu_link: Some(menu_link),
         click_clock: iced::time::Instant::now,
     })
 }
@@ -211,6 +324,7 @@ pub(super) fn transcript_catalogued<'a>(
         Some(catalog),
         None,
         bookmark,
+        MenuLink::default(),
     )
 }
 
@@ -219,13 +333,111 @@ struct Selection<'a> {
     request: Option<RequestContext>,
     requested: std::cell::Cell<bool>,
     bookmark: Option<Rc<RefCell<Bookmark>>>,
+    /// Where the menu over this finds the link it is opened on.
+    menu_link: Option<MenuLink>,
     content: Element<'a, Message>,
     context: Option<(Target, Option<Cow<'a, str>>)>,
     click_clock: fn() -> iced::time::Instant,
 }
 
 impl Selection<'_> {
-    fn save_bookmark(&self, state: &State, read: &Read) {
+    /// Whether what is selected is still the text it was selected in, as far
+    /// as the mounted text tells. `within` bounds how much of a block is read.
+    fn standing(&self, state: &State, read: &Read, within: usize) -> Standing {
+        // A catalog has settled it before this, at layout.
+        let (Some(bookmark), Some(request), None) = (&self.bookmark, self.request, &self.catalog)
+        else {
+            return Standing::Holds;
+        };
+        let saved = *bookmark.borrow();
+        if saved
+            .document
+            .is_none_or(|document| document == request.document)
+        {
+            return Standing::Holds;
+        }
+        let mut standing = Standing::Holds;
+        for (point, prefix) in [
+            // A drag that turns round anchors at the other side of the word
+            // it began with, taken from the press and not from this text. The
+            // side saved still tells whether that word can be trusted.
+            (state.anchor.and(saved.anchor), saved.anchor_prefix),
+            // An end the pointer hit just now is in the text now shown.
+            (
+                state.end.filter(|_| state.end == saved.end),
+                saved.end_prefix,
+            ),
+        ] {
+            let Some(point) = point else {
+                continue;
+            };
+            match prefix.zip(read.mounted_fingerprint(point, within)) {
+                Some((then, now)) if then != now => return Standing::Changed,
+                Some(_) => {}
+                None => standing = Standing::Unchecked,
+            }
+        }
+        standing
+    }
+
+    /// Highlights what is selected, and saves it. This is the one place that
+    /// decides when a highlight goes: once nothing is selected, or the text
+    /// under it is known to have changed. While that can't be told, as when an
+    /// end is out of view and the catalog is behind a streaming answer, the
+    /// rows keep what they highlight. Returns the ranges highlighted, where
+    /// they are known, and whether any row changed.
+    fn show_selection(
+        &mut self,
+        state: &mut State,
+        read: &Read,
+        within: usize,
+        content: &mut Tree,
+        layout: Layout<'_>,
+        renderer: &cosmic::Renderer,
+    ) -> (Option<Ranges>, bool) {
+        let reset = std::mem::take(&mut state.reset);
+        let standing = self.standing(state, read, within);
+        let ranges = matches!(standing, Standing::Holds)
+            .then(|| state.ranges(read))
+            .flatten();
+        // A mounted read may be missing the offscreen end of a selection.
+        // Only a complete, nonempty catalog can invalidate such an endpoint.
+        let complete = read
+            .catalog
+            .as_ref()
+            .map_or(!read.mounted_logical, |catalog| !catalog.is_empty());
+        if matches!(standing, Standing::Changed) || !state.selects() || ranges.is_none() && complete
+        {
+            state.forget();
+        }
+        self.save_bookmark(state, read, !matches!(standing, Standing::Unchecked));
+        if ranges.is_none() && state.selects() && self.catalog.is_none() && !reset {
+            return (None, false);
+        }
+        let mut apply = Apply {
+            ranges: ranges.as_deref().unwrap_or(&[]),
+            index: 0,
+            changed: 0,
+        };
+        self.content
+            .as_widget_mut()
+            .operate(content, layout, renderer, &mut apply);
+        let changed = apply.changed > 0;
+        (ranges, changed)
+    }
+
+    /// Makes way for a selection that takes over nothing from the last one:
+    /// not its fingerprints, nor what rows highlight for it.
+    fn start_over(&self, state: &mut State) {
+        if let Some(bookmark) = &self.bookmark {
+            *bookmark.borrow_mut() = Bookmark::default();
+        }
+        state.reset = true;
+    }
+
+    /// Saves what is selected. The ends not `checked` in the text now shown
+    /// stay saved as of the document they were last known in.
+    fn save_bookmark(&self, state: &State, read: &Read, checked: bool) {
         let Some(bookmark) = &self.bookmark else {
             return;
         };
@@ -238,14 +450,18 @@ impl Selection<'_> {
             self.catalog
                 .as_ref()
                 .and_then(|catalog| catalog.fingerprint(point))
-                .or_else(|| read.mounted_fingerprint(point))
+                .or_else(|| read.mounted_fingerprint(point, usize::MAX))
         };
         *bookmark = Bookmark {
             anchor: state.anchor,
             end: state.end,
             anchor_prefix: fingerprint(state.anchor, bookmark.anchor, bookmark.anchor_prefix),
             end_prefix: fingerprint(state.end, bookmark.end, bookmark.end_prefix),
-            document: self.request.map(|request| request.document),
+            document: if checked {
+                self.request.map(|request| request.document)
+            } else {
+                bookmark.document
+            },
             pending: state.pending,
         };
     }
@@ -260,33 +476,57 @@ impl Selection<'_> {
         }
     }
 
-    /// Where the last of what is selected is on screen.
-    fn selected_on_screen(
+    /// The menu a key opens: on the link that has the keyboard, or else on the
+    /// last of what is selected with it.
+    fn menu_at_keyboard(
         &mut self,
         tree: &mut Tree,
         layout: Layout<'_>,
         renderer: &cosmic::Renderer,
-    ) -> Option<Point> {
+    ) -> Option<KeyedMenu> {
         let mut read = self.read(None, true);
         self.content
             .as_widget_mut()
             .operate(&mut tree.children[0], layout, renderer, &mut read);
-        let ranges = tree.state.downcast_ref::<State>().ranges(&read)?;
-        read.blocks
+        if let Some((at, link)) = read.keyed_link.take() {
+            return Some(KeyedMenu {
+                at,
+                link: Some(link),
+            });
+        }
+        let state = tree.state.downcast_ref::<State>();
+        if !state.focused || (state.pending.is_none() && state.anchor == state.end) {
+            return None;
+        }
+        let on_screen = read
+            .blocks
             .iter()
-            .zip(ranges.iter())
             .rev()
-            .filter(|(block, range)| {
-                range.start < range.end.min(block.start + block.plain.len())
-                    && block.start < range.end
-            })
-            .find_map(|(block, _)| block.visible)
-            .map(|visible| visible.center())
+            .filter(|block| !block.painted.is_empty())
+            .find_map(|block| block.visible);
+        Some(KeyedMenu {
+            // Scrolled out of view, it is still what the menu is for.
+            at: on_screen.unwrap_or_else(|| layout.bounds()).center(),
+            link: None,
+        })
+    }
+
+    /// Has the menu about to open offer `link`, and what is selected with it
+    /// if `with_selection`.
+    fn offer_link(&self, link: Option<(Target, markdown::Uri)>, with_selection: bool) {
+        if let Some(offered) = &self.menu_link {
+            *offered.borrow_mut() = link.map(|(target, address)| OfferedLink {
+                target,
+                address,
+                with_selection,
+            });
+        }
     }
 
     /// Selects what a menu opened at `cursor` is about: what is selected, if
     /// it was opened on that, or else the paragraph there. Opened beside the
-    /// text it is for what is selected.
+    /// text it is for what is selected. On a link it is for that link, and
+    /// leaves what is selected as it is.
     fn select_for_menu(
         &mut self,
         tree: &mut Tree,
@@ -296,8 +536,9 @@ impl Selection<'_> {
         shell: &mut Shell<'_, Message>,
         visible: Rectangle,
     ) {
+        self.offer_link(None, false);
         let state = tree.state.downcast_mut::<State>();
-        if state.dragging || state.pending.is_some() {
+        if state.dragging {
             return;
         }
         let mut read = self.read(cursor.position(), true);
@@ -312,20 +553,31 @@ impl Selection<'_> {
         let identity = block.identity;
         // The far half of the last letter selected, and the space after it,
         // hit its end. A line break's end is the start of the next line.
-        let inside = state.ranges(&read).is_some_and(|ranges| {
-            read.blocks.iter().zip(ranges.iter()).any(|(other, range)| {
-                std::ptr::eq(other, block)
-                    && !range.is_empty()
-                    && (range.contains(&hit)
-                        || range.end == hit && !block.plain[..block.hit].ends_with('\n'))
-            })
-        });
+        let holds = |range: &Range<usize>| {
+            !range.is_empty()
+                && (range.contains(&hit)
+                    || range.end == hit && !block.plain[..block.hit].ends_with('\n'))
+        };
+        let inside = match state.ranges(&read) {
+            Some(ranges) => read
+                .blocks
+                .iter()
+                .zip(ranges.iter())
+                .any(|(other, range)| std::ptr::eq(other, block) && holds(range)),
+            // What is selected can't be placed yet, but it is highlighted.
+            None => holds(&block.painted),
+        };
+        if block.link.is_some() {
+            self.offer_link(block.link.clone(), inside);
+            return;
+        }
         let range = block.paragraph();
-        if inside || range.is_empty() {
+        if inside || state.pending.is_some() || range.is_empty() {
             return;
         }
         let at = |byte| Endpoint { identity, byte };
         let (start, end) = (at(range.start), at(range.end));
+        self.start_over(state);
         state.anchor = Some(start);
         state.end = Some(end);
         state.initial = Some((start, end));
@@ -334,17 +586,15 @@ impl Selection<'_> {
         state.focused = true;
         keyboard_owner::claim(state.identity);
         self.request_catalog(shell);
-        let ranges = state.ranges(&read);
-        self.save_bookmark(state, &read);
-        let mut apply = Apply {
-            ranges: ranges.as_deref().unwrap_or(&[]),
-            index: 0,
-            changed: 0,
-        };
-        self.content
-            .as_widget_mut()
-            .operate(&mut tree.children[0], layout, renderer, &mut apply);
-        if apply.changed > 0 {
+        let (_, changed) = self.show_selection(
+            state,
+            &read,
+            usize::MAX,
+            &mut tree.children[0],
+            layout,
+            renderer,
+        );
+        if changed {
             shell.request_redraw();
         }
     }
@@ -369,9 +619,19 @@ pub(super) struct Endpoint {
     byte: usize,
 }
 
+/// What is known of a selection in the text now shown.
+#[derive(Clone, Copy)]
+enum Standing {
+    Holds,
+    /// An end is in text that isn't mounted, or too long to read here.
+    Unchecked,
+    Changed,
+}
+
 struct State {
     identity: u64,
     context: Option<(Target, Option<String>)>,
+    /// What rows highlight is not of what is selected now.
     reset: bool,
     anchor: Option<Endpoint>,
     end: Option<Endpoint>,
@@ -387,8 +647,15 @@ struct State {
     unit: Unit,
     initial: Option<(Endpoint, Endpoint)>,
     next_scroll: Option<iced::time::Instant>,
-    /// The menu is opening by a key, for what is selected.
-    menu_by_key: bool,
+    /// The menu a key is opening.
+    menu_by_key: Option<KeyedMenu>,
+}
+
+/// A menu opened by a key.
+struct KeyedMenu {
+    at: Point,
+    /// The link it is for, or else it is for what is selected.
+    link: Option<(Target, markdown::Uri)>,
 }
 
 #[derive(Clone, Copy)]
@@ -433,6 +700,20 @@ impl Unit {
 }
 
 impl State {
+    fn selects(&self) -> bool {
+        self.pending.is_some() || self.anchor.is_some()
+    }
+
+    /// Leaves nothing selected, and no gesture under way.
+    fn forget(&mut self) {
+        self.anchor = None;
+        self.end = None;
+        self.initial = None;
+        self.pending = None;
+        self.dragging = false;
+        self.link = None;
+    }
+
     fn use_catalog_endpoints(&mut self, catalog: &Catalog) {
         let endpoints = catalog.endpoints();
         self.anchor = endpoints.map(|(anchor, _)| anchor);
@@ -489,7 +770,17 @@ impl State {
                         .map(|index| (index, point.byte))
                 }
             };
-            if index(low) < index(start) {
+            let backward = if low.identity == start.identity {
+                low.byte < start.byte
+            } else {
+                match index(low).zip(index(start)) {
+                    Some((low, start)) => low < start,
+                    // Out of view, and in no catalog yet, the start is still
+                    // on the side the drag left it.
+                    None => self.anchor == Some(end),
+                }
+            };
+            if backward {
                 self.anchor = Some(end);
                 self.end = Some(low);
             } else {
@@ -522,7 +813,7 @@ impl Default for State {
             unit: Unit::Character,
             initial: None,
             next_scroll: None,
-            menu_by_key: false,
+            menu_by_key: None,
         }
     }
 }
@@ -539,6 +830,11 @@ impl operation::Focusable for State {
         self.focused = false;
         self.dragging = false;
         self.link = None;
+    }
+    /// The conversation's text takes the keyboard from a click, to be
+    /// copied. Tab goes to the controls in it.
+    fn is_focus_stop(&self) -> bool {
+        false
     }
 }
 
@@ -569,6 +865,13 @@ struct Table {
     has_text: bool,
     lists: Vec<ListMarker>,
 }
+impl Table {
+    /// Whether `ranges` runs over the whole table and it holds no text, which
+    /// a copy gives as its empty cells.
+    fn empty_within(&self, ranges: &Ranges) -> bool {
+        !self.has_text && ranges.lo.0 < self.first_block && self.last_block <= ranges.hi.0
+    }
+}
 struct Ranges {
     blocks: Vec<Range<usize>>,
     lo: (usize, usize),
@@ -584,6 +887,8 @@ impl std::ops::Deref for Ranges {
 
 struct Block {
     identity: u64,
+    /// Whether `identity` is the one a catalog lists it by.
+    logical: bool,
     start: usize,
     plain: Arc<str>,
     block: Option<Arc<str>>,
@@ -593,6 +898,8 @@ struct Block {
     bounds: Rectangle,
     visible: Option<Rectangle>,
     hit: usize,
+    /// What its row highlights now.
+    painted: Range<usize>,
     link: Option<(Target, markdown::Uri)>,
     lists: Vec<ListMarker>,
     cell: Option<Cell>,
@@ -723,6 +1030,8 @@ struct Read {
     mounted_logical: bool,
     blocks: Vec<Block>,
     pointer: Option<Point>,
+    /// The link that has the keyboard, and where it is on screen.
+    keyed_link: Option<(Point, (Target, markdown::Uri))>,
     // Only an active drag supplies raw boundary intent. Ordinary hit testing
     // and endpoint candidate choice keep their clipped pointer.
     drag_pointer: Option<Point>,
@@ -745,6 +1054,7 @@ impl Read {
             mounted_logical: false,
             blocks: Vec::new(),
             pointer,
+            keyed_link: None,
             drag_pointer: None,
             translation: Vector::ZERO,
             pending: None,
@@ -829,7 +1139,12 @@ impl Read {
             .min_by(|a, b| distance(a.visible.unwrap()).total_cmp(&distance(b.visible.unwrap())))
     }
 
-    fn mounted_fingerprint(&self, point: Endpoint) -> Option<[u8; 32]> {
+    /// The fingerprint at `point`, where its block is mounted and `point` is
+    /// among its first `within` bytes.
+    fn mounted_fingerprint(&self, point: Endpoint, within: usize) -> Option<[u8; 32]> {
+        if point.byte >= within {
+            return None;
+        }
         self.blocks
             .iter()
             .filter(|block| block.identity == point.identity)
@@ -966,12 +1281,34 @@ impl Read {
         result
     }
 
+    /// What is selected, where that is text of one block alone: exactly the
+    /// text highlighted. An end that only touches the block before or after
+    /// takes nothing from it. A selection that leaves a table's cell is the
+    /// table's to tell, since it takes the break between cells too.
+    fn copied_alone(&self, ranges: &Ranges) -> Option<String> {
+        let mut taken = self
+            .blocks
+            .iter()
+            .zip(ranges.iter())
+            .filter(|(_, range)| !range.is_empty());
+        let (block, range) = taken.next()?;
+        let alone = taken.next().is_none()
+            && (block.cell.is_none() || ranges.lo.0 == ranges.hi.0)
+            && !self.tables.values().any(|table| table.empty_within(ranges));
+        alone.then(|| block.copied(range.clone()))
+    }
+
     fn copy(&self, ranges: &Ranges) -> String {
         if let Some(catalog) = &self.catalog {
             return ranges
                 .logical
                 .and_then(|(anchor, end)| catalog.copy(anchor, end))
                 .unwrap_or_default();
+        }
+        // Markers and indentation tell blocks apart, so they are restored
+        // only where a selection takes from several.
+        if let Some(text) = self.copied_alone(ranges) {
+            return text;
         }
         let values = self.table_values(ranges);
         let mut result = String::new();
@@ -998,9 +1335,6 @@ impl Read {
                     break;
                 }
                 tables.next();
-                let fully_empty = !table.has_text
-                    && ranges.lo.0 < table.first_block
-                    && table.last_block <= ranges.hi.0;
                 if let Some(values) = values.get(&identity) {
                     let beginning = ranges.lo.0 < table.first_block
                         || (ranges.lo.0 == table.first_block && ranges.lo.1 == 0);
@@ -1009,7 +1343,7 @@ impl Read {
                         &table.lists,
                         beginning,
                     );
-                } else if fully_empty {
+                } else if table.empty_within(ranges) {
                     append(
                         self.copy_table(identity, ranges, &HashMap::new()),
                         &table.lists,
@@ -1190,9 +1524,17 @@ impl Operation for Read {
             y: bounds.y - self.translation.y,
             ..bounds
         };
-        let (identity, start, plain, block, copies, hit, link, mounted, empty_caret) =
+        let (name, start, plain, block, copies, hit, painted, link, mounted, empty_caret) =
             if let Some(prose) = state.downcast_mut::<Prose>() {
                 prose.managed = true;
+                if let Some((line, link)) = prose.keyed_link() {
+                    let at = bounds.position() + (line.center() - Point::ORIGIN);
+                    let at = self
+                        .clip
+                        .and_then(|clip| clipped_pointer(Some(at), clip))
+                        .unwrap_or(at);
+                    self.keyed_link = Some((at, link));
+                }
                 prose.logical_active =
                     (self.catalog.is_some() || self.mounted_logical) && prose.logical.is_some();
                 let logical = prose.logical.as_ref().filter(|_| prose.logical_active);
@@ -1217,7 +1559,7 @@ impl Operation for Read {
                 let (plain, copies) =
                     catalogued.unwrap_or_else(|| (prose.plain.clone(), prose.inlines.clone()));
                 (
-                    logical.map_or(prose.identity, |logical| logical.identity),
+                    logical.map_or((prose.identity, false), |logical| (logical.identity, true)),
                     start,
                     plain,
                     block,
@@ -1228,6 +1570,7 @@ impl Operation for Read {
                             + base
                             - start
                     }),
+                    base + prose.anchor.min(prose.end)..base + prose.anchor.max(prose.end),
                     position
                         .filter(|_| self.pointer.is_some_and(|point| bounds.contains(point)))
                         .and_then(|point| prose.target.zip(prose.link(point))),
@@ -1236,12 +1579,13 @@ impl Operation for Read {
                 )
             } else if let Some(logical) = state.downcast_ref::<LogicalText>() {
                 (
-                    logical.identity,
+                    (logical.identity, true),
                     0,
                     logical.plain.clone(),
                     None,
                     logical.copies.clone(),
                     0,
+                    0..0,
                     None,
                     false,
                     false,
@@ -1249,6 +1593,7 @@ impl Operation for Read {
             } else {
                 return;
             };
+        let (identity, logical) = name;
         let lists = self.list_markers();
         let mut table = None;
         let mut cell = None;
@@ -1295,6 +1640,7 @@ impl Operation for Read {
         };
         self.blocks.push(Block {
             identity,
+            logical,
             start,
             block,
             lists,
@@ -1310,6 +1656,7 @@ impl Operation for Read {
                 })
                 .flatten(),
             hit,
+            painted,
             link,
         });
     }
@@ -1524,25 +1871,19 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Selection<'_> {
             .as_widget_mut()
             .layout(&mut tree.children[0], renderer, limits);
         let state = tree.state.downcast_mut::<State>();
-        let mut saved = self.bookmark.as_ref().map(|bookmark| *bookmark.borrow());
-        if let Some(bookmark) = saved
-            && (self
+        if let Some(bookmark) = &self.bookmark {
+            let saved = *bookmark.borrow();
+            if self
                 .request
-                .is_some_and(|request| bookmark.unverified_in(request.document))
+                .is_some_and(|request| saved.unverified_in(request.document))
                 || self
                     .catalog
                     .as_ref()
-                    .is_some_and(|catalog| bookmark.changed(catalog)))
-        {
-            state.anchor = None;
-            state.end = None;
-            state.initial = None;
-            state.pending = None;
-            state.dragging = false;
-            state.link = None;
-            state.reset = true;
-            *self.bookmark.as_ref().unwrap().borrow_mut() = Bookmark::default();
-            saved = None;
+                    .is_some_and(|catalog| saved.changed(catalog))
+            {
+                state.forget();
+                self.start_over(state);
+            }
         }
         if let Some(pending) = state.pending
             && let Some(catalog) = self.catalog.as_ref()
@@ -1555,8 +1896,8 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Selection<'_> {
                 }
             }
         }
-        let selecting = state.pending.is_some() || state.anchor.is_some();
-        if selecting || std::mem::take(&mut state.reset) {
+        let selecting = state.selects();
+        if selecting || state.reset {
             // A reset with nothing selected, as on opening a chat or showing
             // a subagent whose tree was not kept, only clears what the
             // mounted rows highlight and marks them managed. It needs no
@@ -1568,56 +1909,17 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Selection<'_> {
                 renderer,
                 &mut read,
             );
-            // The catalog may still be catching up with a publication. Only
-            // paint its mounted replacements if they prove the old endpoints.
-            let needs_proof = self.catalog.is_none()
-                && saved.is_some_and(|bookmark| {
-                    bookmark
-                        .document
-                        .zip(self.request)
-                        .is_some_and(|(document, request)| {
-                            document != request.document
-                                && [
-                                    bookmark.anchor.zip(bookmark.anchor_prefix),
-                                    bookmark.end.zip(bookmark.end_prefix),
-                                ]
-                                .into_iter()
-                                .flatten()
-                                .any(|(point, hash)| read.mounted_fingerprint(point) != Some(hash))
-                        })
-                });
-            let ranges = if needs_proof {
-                None
-            } else {
-                state.ranges(&read)
-            };
-            if ranges.is_none()
-                && (!selecting
-                    || read
-                        .catalog
-                        .as_ref()
-                        .map_or(!read.mounted_logical, |catalog| !catalog.is_empty()))
-            {
-                state.anchor = None;
-                state.end = None;
-                state.dragging = false;
-                state.link = None;
-            }
-            if !needs_proof {
-                self.save_bookmark(state, &read);
-            }
-            let mut apply = Apply {
-                ranges: ranges.as_deref().unwrap_or(&[]),
-                index: 0,
-                changed: 0,
-            };
-            self.content.as_widget_mut().operate(
+            // This runs for every chunk of an answer, so it reads no more of
+            // a long block than the catalog's first checkpoint.
+            let (_, changed) = self.show_selection(
+                state,
+                &read,
+                document::PREFIX_STRIDE,
                 &mut tree.children[0],
                 Layout::new(&node),
                 renderer,
-                &mut apply,
             );
-            if apply.changed > 0 {
+            if changed {
                 return self.content.as_widget_mut().layout(
                     &mut tree.children[0],
                     renderer,
@@ -1636,14 +1938,13 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Selection<'_> {
     ) {
         let state = tree.state.downcast_mut::<State>();
         operation.focusable(None, layout.bounds(), state);
-        if state.focused && (state.pending.is_some() || state.anchor != state.end) {
-            let mut menu = crate::interaction::MenuPlace::default();
+        let mut menu = crate::interaction::MenuPlace::default();
+        operation.custom(None, layout.bounds(), &mut menu);
+        if menu.wanted {
+            let keyed = self.menu_at_keyboard(tree, layout, renderer);
+            menu.at = keyed.as_ref().map(|keyed| keyed.at);
+            tree.state.downcast_mut::<State>().menu_by_key = keyed;
             operation.custom(None, layout.bounds(), &mut menu);
-            if menu.wanted {
-                menu.at = self.selected_on_screen(tree, layout, renderer);
-                tree.state.downcast_mut::<State>().menu_by_key = menu.at.is_some();
-                operation.custom(None, layout.bounds(), &mut menu);
-            }
         }
         self.content
             .as_widget_mut()
@@ -1661,6 +1962,37 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Selection<'_> {
         viewport: &Rectangle,
     ) {
         let state = tree.state.downcast_mut::<State>();
+        // The right click a key makes to open the menu is for what has the
+        // keyboard. Nothing under it hears it: a press would take the keyboard
+        // from the link, and a picture there would open a menu of its own.
+        // What is there hears that the pointer left instead, which closes the
+        // card of a pull request the pointer rests on: the menu is in front of
+        // the text now, and has Escape.
+        if let Some(menu) = state.menu_by_key.take()
+            && cursor.position() == Some(menu.at)
+        {
+            match event {
+                Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right)) => {
+                    state.menu_by_key = Some(menu);
+                    self.content.as_widget_mut().update(
+                        &mut tree.children[0],
+                        &Event::Mouse(mouse::Event::CursorLeft),
+                        layout,
+                        mouse::Cursor::Unavailable,
+                        renderer,
+                        clipboard,
+                        shell,
+                        viewport,
+                    );
+                    return;
+                }
+                Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Right)) => {
+                    self.offer_link(menu.link, true);
+                    return;
+                }
+                _ => {}
+            }
+        }
         if let Event::Keyboard(keyboard::Event::ModifiersChanged(modifiers)) = event {
             state.modifiers = *modifiers;
         }
@@ -1704,6 +2036,7 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Selection<'_> {
             self.request_catalog(shell);
         }
         let mut captured = false;
+        let mut finished = false;
         let visible = layout.bounds().intersection(viewport).unwrap_or_default();
         if state
             .pointer
@@ -1804,6 +2137,7 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Selection<'_> {
                         });
                         state.link = None;
                     } else {
+                        self.start_over(state);
                         state.unit = match click.kind() {
                             mouse::click::Kind::Single => Unit::Character,
                             mouse::click::Kind::Double => Unit::Word,
@@ -1840,6 +2174,7 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Selection<'_> {
                     state.extend(&read, block);
                 }
                 if release {
+                    finished = true;
                     state.dragging = false;
                     state.next_scroll = None;
                     if !state.moved
@@ -1883,63 +2218,56 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Selection<'_> {
                 }
                 captured = state.pending.is_some() || state.anchor.is_some();
             }
-            let ranges = state.ranges(&read);
-            // A mounted read may be missing the offscreen end of a selection.
-            // Only a complete, nonempty catalog can invalidate such an endpoint.
-            if ranges.is_none()
-                && (read
-                    .catalog
-                    .as_ref()
-                    .is_some_and(|catalog| !catalog.is_empty())
-                    || !read.mounted_logical && read.catalog.is_none())
-            {
-                state.anchor = None;
-                state.end = None;
-                state.dragging = false;
-                state.link = None;
-            }
-            self.save_bookmark(state, &read);
-            if command == Some('c') {
+            let (ranges, changed) = self.show_selection(
+                state,
+                &read,
+                usize::MAX,
+                &mut tree.children[0],
+                layout,
+                renderer,
+            );
+            let wanted = if command == Some('c') {
+                Some(Purpose::Copy)
+            } else {
+                (finished && state.anchor != state.end).then_some(Purpose::Primary)
+            };
+            if let Some(purpose) = wanted {
                 if let Some(request) = self.request {
-                    let range = self
-                        .bookmark
-                        .as_ref()
-                        .and_then(|bookmark| bookmark.borrow().range());
-                    if let Some(range) = range
-                        && let Some((target, _)) = &self.context
+                    if let Some((target, scope)) = &self.context
+                        && let Some(bookmark) = &self.bookmark
+                        && let Some(mut copy) = CopyRequest::of(
+                            *bookmark.borrow(),
+                            scope.as_deref().map(str::to_owned),
+                            request.document,
+                            purpose,
+                        )
                     {
-                        shell.publish(action(Action::SelectionRequested(
-                            *target,
-                            Some(CopyRequest {
-                                document: request.document,
-                                intent: text_copy::Intent::begin(),
-                                range,
-                                purpose: Purpose::Copy,
-                            }),
-                        )));
+                        // All of a conversation still being read is whatever
+                        // it holds by the time it has been.
+                        copy.highlighted = ranges
+                            .iter()
+                            .filter(|_| state.pending.is_none())
+                            .flat_map(|ranges| read.blocks.iter().zip(ranges.iter()))
+                            .filter_map(|(block, range)| Highlighted::of(block, range))
+                            .collect();
+                        shell.publish(action(Action::SelectionRequested(*target, Some(copy))));
                         captured = true;
                     }
                 } else if let Some(ranges) = &ranges {
                     let text = read.copy(ranges);
                     if !text.is_empty() {
-                        text_copy::invalidate();
-                        clipboard.write(iced::advanced::clipboard::Kind::Standard, text);
+                        let kind = if purpose == Purpose::Primary {
+                            iced::advanced::clipboard::Kind::Primary
+                        } else {
+                            text_copy::invalidate();
+                            iced::advanced::clipboard::Kind::Standard
+                        };
+                        clipboard.write(kind, text);
                         captured = true;
                     }
                 }
             }
-            let mut apply = Apply {
-                ranges: ranges.as_deref().unwrap_or(&[]),
-                index: 0,
-                changed: 0,
-            };
-            self.content.as_widget_mut().operate(
-                &mut tree.children[0],
-                layout,
-                renderer,
-                &mut apply,
-            );
-            if apply.changed > 0 {
+            if changed {
                 shell.request_redraw();
             }
         }
@@ -1978,7 +2306,7 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Selection<'_> {
         let menu_opens = matches!(
             event,
             Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Right))
-        ) && !std::mem::take(&mut tree.state.downcast_mut::<State>().menu_by_key);
+        );
         // Let changed prose invalidate its retained exchange through its own
         // shell before consuming the event at the transcript boundary.
         self.content.as_widget_mut().update(
@@ -2019,20 +2347,15 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Selection<'_> {
                 state.extend(&read, block);
                 state.moved = true;
             }
-            let ranges = state.ranges(&read);
-            self.save_bookmark(state, &read);
-            let mut apply = Apply {
-                ranges: ranges.as_deref().unwrap_or(&[]),
-                index: 0,
-                changed: 0,
-            };
-            self.content.as_widget_mut().operate(
+            let (_, changed) = self.show_selection(
+                state,
+                &read,
+                usize::MAX,
                 &mut tree.children[0],
                 layout,
                 renderer,
-                &mut apply,
             );
-            if apply.changed > 0 {
+            if changed {
                 shell.invalidate_layout();
                 shell.request_redraw();
             }
@@ -2109,5 +2432,7 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Selection<'_> {
     }
 }
 
+#[cfg(test)]
+mod menu_tests;
 #[cfg(test)]
 pub(in crate::app) mod tests;

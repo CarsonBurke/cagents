@@ -306,7 +306,8 @@ fn resolve_with_policy(
                 // only once the saved binding and absence are both proven.
                 if parked
                     || (native_error.code == ProtocolErrorCode::TerminalUnavailable
-                        && super::codex_reconnect::can_reopen_saved_chat(host, source))
+                        && (super::codex_reconnect::can_reopen_saved_chat(host, source)
+                            || super::retained_resume::ended_saved_chat(host, source)))
                 {
                     let error = ProtocolError::new(
                         ProtocolErrorCode::TerminalNotFound,
@@ -333,7 +334,7 @@ fn resolve_with_policy(
             } else if !native_error.retryable {
                 return Err(native_error);
             } else {
-                match super::codex_reconnect::restore(host, source) {
+                match super::codex_reconnect::restore(host, source, OPENING_SAVED) {
                     Ok(true) => {}
                     Ok(false) => return Err(native_error),
                     Err(error) => {
