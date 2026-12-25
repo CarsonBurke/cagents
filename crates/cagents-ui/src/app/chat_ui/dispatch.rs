@@ -3128,7 +3128,10 @@ impl Cagents {
                         let items = runtime.presents();
                         runtime.settle_commands(&snapshot, items);
                         runtime.prepare_local_prompt();
-                        if runtime.commands.turn_coming(&snapshot) {
+                        if runtime.commands.turn_coming(&snapshot)
+                            || (matches!(pending.choice, Some(commands::Choice::PermissionMode(_)))
+                                && runtime.commands.permission_mode_coming())
+                        {
                             due = commands_due(target);
                         }
                         save_accepted = runtime.commands.take_accepted_changed();

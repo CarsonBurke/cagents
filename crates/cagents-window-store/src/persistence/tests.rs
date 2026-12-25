@@ -6755,7 +6755,7 @@ fn a_chat_refuses_a_terminal_that_differs_from_its_resume_by_more_than_its_mode(
     }
     assert!(!other_conversation.resumes_in_terminal(&confirmed));
 
-    // Only Claude's terminal takes a mode from the provider.
+    // Codex's terminal has no such option.
     let (_, codex) = agent_workspace(crate::agent::Provider::Codex);
     let mut with_mode = codex.launch.terminal_recipe().unwrap();
     with_mode
@@ -6771,7 +6771,9 @@ fn a_chat_refuses_a_terminal_that_differs_from_its_resume_by_more_than_its_mode(
 fn a_native_codex_thread_converts_to_the_cli_view_the_daemon_opened_for_it() {
     // The app records the view as the chat's source before it converts
     // the card, but the writer may coalesce the two into one write.
-    for paired_first in [true, false] {
+    // The view names no permissions, as the thread keeps its own; one an
+    // older daemon opened names those the chat was launched with.
+    for (paired_first, older) in [(true, false), (false, false), (true, true), (false, true)] {
         let directory = tempdir().unwrap();
         let store =
             StateStore::open(directory.path().join("chat.sqlite3"), boot("chat-boot")).unwrap();
@@ -6786,7 +6788,11 @@ fn a_native_codex_thread_converts_to_the_cli_view_the_daemon_opened_for_it() {
             proof: Some(proof.clone()),
             terminal: None,
         };
-        native.launch.recipe.arguments = vec!["--remote".into(), "unix://".into()];
+        native.launch.recipe.arguments = vec![
+            "--remote".into(),
+            "unix://".into(),
+            "--dangerously-bypass-approvals-and-sandbox".into(),
+        ];
         let conversation = native.launch.session_id.take();
         assert!(native.claim_owned_codex_listener(&directory.path().join("daemon-tmp"), &proof));
         native.launch.session_id = conversation;
@@ -6799,7 +6805,15 @@ fn a_native_codex_thread_converts_to_the_cli_view_the_daemon_opened_for_it() {
             recovery_origin: None,
             predecessor: None,
             id: native.id,
-            launch: native.launch.terminal_recipe().unwrap(),
+            // An older daemon kept the options the chat was launched with.
+            launch: if older {
+                native.launch.terminal_recipe().unwrap()
+            } else {
+                native
+                    .launch
+                    .terminal_recipe_with_permission_mode(None)
+                    .unwrap()
+            },
             transcript_path: None,
             resume_hint: None,
             continuity: source.continuity.clone(),
