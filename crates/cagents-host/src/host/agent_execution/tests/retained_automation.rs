@@ -673,6 +673,24 @@ fn a_finished_run_settles_after_its_provider_exits_by_itself() {
     if isolated_retained() {
         return;
     }
+    a_fresh_run_settles_after_its_provider_exits(false);
+}
+
+/// The same where the provider crashes in the middle of the run: the run
+/// failed, and nothing of it keeps its automation from going on.
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+)]
+fn a_failed_run_settles_after_its_provider_crashes_in_the_middle_of_it() {
+    if isolated_retained() {
+        return;
+    }
+    a_fresh_run_settles_after_its_provider_exits(true);
+}
+
+fn a_fresh_run_settles_after_its_provider_exits(in_its_turn: bool) {
     use crate::automations::SessionMode;
 
     let (host, request, path) = fixture();
@@ -696,10 +714,17 @@ fn a_finished_run_settles_after_its_provider_exits_by_itself() {
             )
             .unwrap()
     };
+    let root = path.parent().unwrap();
+    if in_its_turn {
+        std::fs::write(root.join("crash-mid-turn"), "").unwrap();
+    }
     let accepted = claim_fixture(&host, &automation);
     dispatch_accepted(&host, accepted.clone()).unwrap();
     let done = settled(&host, accepted.run.id);
-    assert_eq!(done.state, State::Succeeded);
+    assert_eq!(done.provider_exit().is_some(), in_its_turn, "{done:?}");
+    if !in_its_turn {
+        assert_eq!(done.state, State::Succeeded);
+    }
     let source = store
         .lock()
         .unwrap()
@@ -710,14 +735,16 @@ fn a_finished_run_settles_after_its_provider_exits_by_itself() {
     let handle = host.lock().unwrap().chats[&source.id()].handle();
     let helper = handle.actor_identity().unwrap().record.holder;
 
-    let pid: libc::pid_t = std::fs::read_to_string(path.parent().unwrap().join("provider-pid"))
-        .unwrap()
-        .trim()
-        .parse()
-        .unwrap();
-    // SAFETY: the PID names the run's own provider, which is still running
-    // until this signal ends it.
-    assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
+    if !in_its_turn {
+        let pid: libc::pid_t = std::fs::read_to_string(root.join("provider-pid"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        // SAFETY: the PID names the run's own provider, which is still running
+        // until this signal ends it.
+        assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
+    }
     wait_until(|| handle.is_completed(), "the provider never exited");
     assert!(helper.is_current(), "the provider's helper goes on");
 
@@ -747,6 +774,22 @@ fn a_finished_run_settles_after_its_provider_exits_by_itself() {
         .expect("the run's conversation is kept");
     assert!(kept.exited);
     assert!(!kept.items.is_empty());
+    if in_its_turn {
+        let kept = format!("{:?}", kept.items);
+        assert!(kept.contains("HALF_OF_THE_WORK"), "{kept}");
+    }
+    let mut store = store.lock().unwrap();
+    let firing = store
+        .reconcile_automation_run(done.id, now())
+        .unwrap()
+        .unwrap();
+    let agent = store.agent(done.agent).unwrap();
+    store
+        .finish_automation_release(firing.id, &agent, now())
+        .unwrap();
+    let released = store.automation(automation.id).unwrap();
+    assert_eq!((released.active_firing, released.blocked), (None, None));
+    drop(store);
     crate::host::finish_chat_shutdown(&host).unwrap();
 }
 

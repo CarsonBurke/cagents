@@ -361,6 +361,11 @@ while IFS= read -r frame; do
       [ ! -e "$HOME/../out-of-usage" ] || frame="$frame USAGE_LIMIT"
       # Read the prompt, then exit cleanly without a result.
       [ ! -e "$HOME/../exit-before-result" ] || exit 0
+      # Says something, then crashes in the middle of the turn.
+      if [ -e "$HOME/../crash-mid-turn" ]; then
+        printf '{"type":"assistant","uuid":"half-%s","message":{"id":"half-%s","role":"assistant","content":[{"type":"text","text":"HALF_OF_THE_WORK"}],"usage":{"input_tokens":7,"output_tokens":3}}}\n' "$n" "$n"
+        exit 3
+      fi
       case "$frame" in
         *'"/compact"'*)
           if [ -e "$HOME/../compact-provider" ]; then

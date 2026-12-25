@@ -964,6 +964,16 @@ pub struct Run {
     pub result: ResultSummary,
 }
 
+impl Run {
+    /// How the provider ended, where it exited by itself in the middle of this
+    /// run and that failed it.
+    pub fn provider_exit(&self) -> Option<ProviderExit> {
+        (self.state == State::Failed && self.started_ms.is_some())
+            .then(|| ProviderExit::said_in(self.result.diagnostic.as_deref()?))
+            .flatten()
+    }
+}
+
 /// How many times a run that was cut off goes on by itself, where each cut
 /// came within a day of the last.
 pub const MOST_CUTS: u32 = 3;
