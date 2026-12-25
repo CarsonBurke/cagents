@@ -834,15 +834,13 @@ fn a_link_inside_the_worktree_opens_its_target() {
     let FileContent::Editable { content_hash, .. } = loaded.content else {
         unreachable!("asserted editable above");
     };
+    let checkout = Root::open(root.path()).unwrap();
+    let context = crate::filesystem_recovery_context::fixtures::fixture_context(&checkout).unwrap();
+    let save = |path: &Path, text: &str, overwrite: bool| {
+        retained_save::save_file_at(&checkout, path, text, content_hash, overwrite, &context)
+    };
     assert!(matches!(
-        save_file(
-            root.path(),
-            &loaded.source,
-            "# Edited\n",
-            content_hash,
-            false
-        )
-        .unwrap(),
+        save(&loaded.source, "# Edited\n", false).unwrap().outcome(),
         SaveOutcome::Saved { .. }
     ));
     assert_eq!(
@@ -853,7 +851,7 @@ fn a_link_inside_the_worktree_opens_its_target() {
         fs::read_link(root.path().join("AGENTS.md")).unwrap(),
         Path::new("CLAUDE.md")
     );
-    assert!(save_file(root.path(), Path::new("AGENTS.md"), "x", content_hash, true).is_err());
+    assert!(save(Path::new("AGENTS.md"), "x", true).is_err());
     assert_eq!(
         fs::read_link(root.path().join("AGENTS.md")).unwrap(),
         Path::new("CLAUDE.md")
@@ -931,53 +929,7 @@ fn a_link_that_cannot_be_followed_is_presented_with_the_reason() {
 }
 
 #[test]
-fn ownership_transfer_refusal_preserves_destination_and_cleans_temporary() {
-    use std::os::unix::fs::MetadataExt;
-    // Only metadata is consulted; the installed executable is not read or changed.
-    let foreign = File::open("/usr/bin/true")
-        .or_else(|_| File::open("/bin/true"))
-        .unwrap();
-    let source = foreign.metadata().unwrap();
-    let directory = tempdir().unwrap();
-    let path = directory.path().join("destination");
-    fs::write(&path, "before").unwrap();
-    let before = fs::metadata(&path).unwrap();
-    let parent = Root::open(directory.path()).unwrap();
-    let result = publish_replacement(
-        &parent,
-        Path::new("destination"),
-        &foreign,
-        b"after",
-        source.permissions(),
-        || Ok(()),
-        fs_safety::sync_directory,
-    );
-    match result {
-        Err(error) => {
-            assert!(error.to_string().contains("file ownership"), "{error}");
-            assert_eq!(fs::read(&path).unwrap(), b"before");
-            let after = fs::metadata(&path).unwrap();
-            assert_eq!((after.uid(), after.gid()), (before.uid(), before.gid()));
-        }
-        Ok(_) => {
-            // Privileged test runners may preserve a foreign owner; that is valid.
-            let after = fs::metadata(&path).unwrap();
-            assert_eq!((after.uid(), after.gid()), (source.uid(), source.gid()));
-            assert_eq!(fs::read(&path).unwrap(), b"after");
-        }
-    }
-    assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
-    assert_eq!(
-        (
-            foreign.metadata().unwrap().uid(),
-            foreign.metadata().unwrap().gid()
-        ),
-        (source.uid(), source.gid())
-    );
-}
-
-#[test]
-fn atomic_save_preserves_shared_file_ownership_and_access_mode() {
+fn a_replaced_file_keeps_its_shared_ownership_and_access_mode() {
     use std::os::unix::fs::MetadataExt;
     let root = tempdir().unwrap();
     let path = root.path().join("shared.txt");
@@ -988,15 +940,10 @@ fn atomic_save_preserves_shared_file_ownership_and_access_mode() {
     };
     fs::set_permissions(&path, Permissions::from_mode(0o660)).unwrap();
     let before = file.metadata().unwrap();
-    let outcome = save_file(
-        root.path(),
-        Path::new("shared.txt"),
-        "after\n",
-        blake3::hash(b"before\n"),
-        false,
-    )
-    .unwrap();
-    assert!(matches!(outcome, SaveOutcome::Saved { .. }));
+    assert_eq!(
+        replace_version(&path, version_of(&path), "after\n"),
+        Ok(None)
+    );
     let after = fs::metadata(&path).unwrap();
     assert_eq!((after.uid(), after.gid()), (before.uid(), group));
     assert_eq!(after.mode() & 0o777, before.mode() & 0o777);
@@ -1004,103 +951,86 @@ fn atomic_save_preserves_shared_file_ownership_and_access_mode() {
     assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
 }
 
+fn version_of(path: &Path) -> fs_safety::FileRevision {
+    fs_safety::FileRevision::from_metadata(&fs::metadata(path).unwrap())
+}
+
 #[test]
-fn atomic_save_preserves_mode_and_detects_external_changes() {
+fn only_the_version_agreed_on_is_replaced() {
     let root = tempdir().unwrap();
     let path = root.path().join("notes.md");
+    let link = root.path().join("link.md");
     fs::write(&path, "before\n").unwrap();
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
-    let expected = blake3::hash(b"before\n");
+    symlink("notes.md", &link).unwrap();
 
-    fs::write(&path, "external\n").unwrap();
-    assert!(matches!(
-        save_file(
-            root.path(),
-            Path::new("notes.md"),
-            "mine\n",
-            expected,
-            false
-        )
-        .unwrap(),
-        SaveOutcome::Conflict { .. }
-    ));
+    let agreed = version_of(&path);
+    let staged = root.path().join("staged");
+    fs::write(&staged, "external\n").unwrap();
+    fs::rename(&staged, &path).unwrap();
+    assert_eq!(
+        replace_version(&path, agreed, "mine\n"),
+        Err(ReplaceRefusal::Changed)
+    );
     assert_eq!(fs::read_to_string(&path).unwrap(), "external\n");
 
-    let outcome = save_file(root.path(), Path::new("notes.md"), "mine\n", expected, true).unwrap();
-    assert!(matches!(
-        outcome,
-        SaveOutcome::Saved {
-            durability: SaveDurability::Durable,
-            ..
-        }
-    ));
+    assert_eq!(
+        replace_version(&link, version_of(&path), "mine\n"),
+        Ok(None)
+    );
     assert_eq!(fs::read_to_string(&path).unwrap(), "mine\n");
+    assert!(fs::symlink_metadata(&link).unwrap().is_symlink());
+
+    let agreed = version_of(&path);
+    fs::remove_file(&path).unwrap();
     assert_eq!(
-        fs::metadata(&path).unwrap().permissions().mode() & 0o777,
-        0o640
+        replace_version(&path, agreed, "mine\n"),
+        Err(ReplaceRefusal::Changed)
     );
+    assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
 }
 
+/// Another program can write, replace or delete the file after the last look
+/// at it.
 #[test]
-fn failure_before_publication_leaves_destination_unchanged_and_removes_temporary() {
+fn what_happens_to_a_file_as_it_is_replaced_stays() {
+    use crate::repository::editor_file::fixture_before_exchange;
+
     let root = tempdir().unwrap();
-    let path = root.path().join("notes.txt");
-    fs::write(&path, "before\n").unwrap();
-    let expected = blake3::hash(b"before\n");
-
-    let result = save_file_with_hooks(
-        root.path(),
-        Path::new("notes.txt"),
-        "after\n",
-        expected,
-        false,
-        || Err(io::Error::other("injected failure before publication")),
-        |_| panic!("parent sync must not run when publication was not attempted"),
-    );
-
-    assert!(matches!(
-        result,
-        Err(FileIoError::Io(error)) if error.contains("injected failure before publication")
-    ));
-    assert_eq!(fs::read_to_string(path).unwrap(), "before\n");
-    assert_eq!(
-        fs::read_dir(root.path()).unwrap().count(),
-        1,
-        "a failed save must not leave its temporary file behind"
-    );
+    let path = root.path().join("notes.md");
+    let staged = root.path().join("staged");
+    let others: [(Box<dyn Fn(&Path, &Path)>, _); 3] = [
+        (
+            Box::new(|path, _| fs::write(path, "newer\n").unwrap()),
+            Some("newer\n"),
+        ),
+        (
+            Box::new(|path, staged| {
+                fs::write(staged, "newer\n").unwrap();
+                fs::rename(staged, path).unwrap();
+            }),
+            Some("newer\n"),
+        ),
+        (Box::new(|path, _| fs::remove_file(path).unwrap()), None),
+    ];
+    for (act, left) in others {
+        fs::write(&path, "before\n").unwrap();
+        let agreed = version_of(&path);
+        let (at, beside) = (path.clone(), staged.clone());
+        fixture_before_exchange(move || act(&at, &beside));
+        assert_eq!(
+            replace_version(&path, agreed, "mine\n"),
+            Err(ReplaceRefusal::Changed)
+        );
+        assert_eq!(fs::read_to_string(&path).ok().as_deref(), left);
+        assert_eq!(
+            fs::read_dir(root.path()).unwrap().count(),
+            usize::from(left.is_some())
+        );
+    }
 }
 
 #[test]
-fn parent_sync_failure_reports_replaced_but_unconfirmed_destination() {
-    let root = tempdir().unwrap();
-    let path = root.path().join("notes.txt");
-    fs::write(&path, "before\n").unwrap();
-    let expected = blake3::hash(b"before\n");
-
-    let result = save_file_with_hooks(
-        root.path(),
-        Path::new("notes.txt"),
-        "after\n",
-        expected,
-        false,
-        || Ok(()),
-        |_| Err(io::Error::other("injected parent sync failure")),
-    )
-    .unwrap();
-
-    assert!(matches!(
-        result,
-        SaveOutcome::Saved {
-            content_hash,
-            durability: SaveDurability::Unconfirmed { error },
-        } if content_hash == blake3::hash(b"after\n")
-            && error.contains("injected parent sync failure")
-    ));
-    assert_eq!(fs::read_to_string(path).unwrap(), "after\n");
-}
-
-#[test]
-fn save_preserves_set_id_bits_extended_attributes_and_reports_oversize_conflict() {
+fn a_replaced_file_keeps_its_set_id_bits_and_extended_attributes() {
     let root = tempdir().unwrap();
     let path = root.path().join("notes.txt");
     fs::write(&path, "before\n").unwrap();
@@ -1171,15 +1101,10 @@ fn save_preserves_set_id_bits_extended_attributes_and_reports_oversize_conflict(
     let supported = set_attribute(&file, attribute, b"kept");
     drop(file);
 
-    let outcome = save_file(
-        root.path(),
-        Path::new("notes.txt"),
-        "after\n",
-        blake3::hash(b"before\n"),
-        false,
-    )
-    .unwrap();
-    assert!(matches!(outcome, SaveOutcome::Saved { .. }));
+    assert_eq!(
+        replace_version(&path, version_of(&path), "after\n"),
+        Ok(None)
+    );
     assert_eq!(fs::read_to_string(&path).unwrap(), "after\n");
     assert_eq!(
         fs::metadata(&path).unwrap().permissions().mode() & 0o7777,
@@ -1193,24 +1118,6 @@ fn save_preserves_set_id_bits_extended_attributes_and_reports_oversize_conflict(
         assert_eq!(read, 4, "a save must carry the user's attributes across");
         assert_eq!(&value[..4], b"kept");
     }
-
-    // A destination replaced by a file past the editable limit can never be
-    // the baseline a buffer was loaded from, so it conflicts rather than
-    // being read whole.
-    let huge = File::options().write(true).open(&path).unwrap();
-    huge.set_len(MAX_EDITABLE_FILE_BYTES + 1).unwrap();
-    drop(huge);
-    assert!(matches!(
-        save_file(
-            root.path(),
-            Path::new("notes.txt"),
-            "mine\n",
-            blake3::hash(b"after\n"),
-            false,
-        )
-        .unwrap(),
-        SaveOutcome::Conflict { .. }
-    ));
 }
 
 #[test]

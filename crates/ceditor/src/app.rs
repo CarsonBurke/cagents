@@ -1,4 +1,5 @@
 use cagents::{
+    fs_safety::FileRevision,
     github::GitHubService,
     model::{CardId, EditorNavigation, ProjectId, RepositoryView, WorktreeId},
     process::ProcessExecutor,
@@ -6,7 +7,7 @@ use cagents::{
         CancellationToken, CommitOutcome, CommitRequest, DiffBasis, Discarded, MutationFailure,
         MutationOutcome, Oid, OperationKind, PathSelection, PushOutcome, PushRequest, RepoPath,
         RepositoryError, RepositoryId, RepositoryService, RepositorySnapshot, SavedDiscard,
-        StageRequest, UnstageRequest,
+        StageRequest, UnstageRequest, editor_file::ReplaceRefusal,
     },
     settings::{self, AppSettings, AppTheme},
 };
@@ -356,6 +357,8 @@ enum NoticeSource {
     ImageCopy,
     /// Showing a file in the file manager: that it worked, or why not.
     FileReveal,
+    /// Why Save as asks for a place again.
+    SaveAs,
 }
 
 struct SourcedNotice {
@@ -404,6 +407,9 @@ struct PendingSaveAs {
     language: Option<DocumentLanguage>,
     /// Whether the close prompt asked for it: once saved, the note closes.
     close: bool,
+    /// The version of the chosen file that was there when the reader agreed in
+    /// the chooser to replace it.
+    replaces: Option<FileRevision>,
 }
 
 /// A note saved to a file of its own, on its way to opening there.
@@ -425,16 +431,17 @@ pub struct SavedNote {
 
 impl SavedNote {
     /// Brings the file up to `text`, unless something else has written it
-    /// since the note was saved there.
-    fn write_since(&self, text: &str) -> Result<(), String> {
+    /// since the note was saved there. Answers as [`replace_version`] does.
+    ///
+    /// [`replace_version`]: cagents_ui_kit::editor::replace_version
+    fn write_since(&self, text: &str) -> Result<Option<String>, ReplaceRefusal> {
+        // Taken first, so that a write after the read makes it another version.
+        let version = file_version(&self.path).ok_or(ReplaceRefusal::Changed)?;
         let on_disk = std::fs::read(&self.path).map_err(|error| error.to_string())?;
         if on_disk != self.text.as_bytes() {
-            return Err(
-                "The file changed after the note was saved there. What you typed since is still in the note."
-                    .into(),
-            );
+            return Err(ReplaceRefusal::Changed);
         }
-        std::fs::write(&self.path, text).map_err(|error| error.to_string())
+        cagents_ui_kit::editor::replace_version(&self.path, version, text)
     }
 }
 
@@ -781,7 +788,13 @@ pub enum Message {
     Dismiss,
     ToggleSidebar,
     NewTab,
-    SavedAs(CardId, Result<Option<PathBuf>, String>),
+    /// The place chosen for a note, and the version of the file there, which
+    /// the chooser asked about replacing.
+    SavedAs(
+        CardId,
+        Result<Option<PathBuf>, String>,
+        Option<FileRevision>,
+    ),
     NoteSaved(Box<SavedNote>, Result<Opened, String>),
     Frame(Instant),
 }
@@ -1730,21 +1743,34 @@ fn suggested_note_name(
     format!("{name}.{}", if markdown { "md" } else { "txt" })
 }
 
-fn create_new_file(path: &Path, text: &str) -> Result<(), String> {
+/// The version of the file at `path`, if there is one.
+fn file_version(path: &Path) -> Option<FileRevision> {
+    std::fs::metadata(path)
+        .ok()
+        .map(|metadata| FileRevision::from_metadata(&metadata))
+}
+
+/// What to say of a save to `path` that went through and left another version
+/// beside the file, as `kept` tells. A link's file is elsewhere than the link.
+fn kept_version_notice(path: &Path, kept: &str) -> String {
+    let file = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    format!("Saved {}, but {kept}.", file.display())
+}
+
+/// Writes `text` to a file made at `path`. Answers whether it did, or something
+/// is there already.
+fn create_new_file(path: &Path, text: &str) -> Result<bool, String> {
     let parent = path.parent().ok_or("File has no parent directory")?;
     let _protection =
         cagents::worktree_cleanup::protect(parent).map_err(|error| error.to_string())?;
-    let mut file = std::fs::OpenOptions::new()
+    let mut file = match std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(path)
-        .map_err(|error| {
-            if error.kind() == std::io::ErrorKind::AlreadyExists {
-                "A file already exists at that path.".into()
-            } else {
-                error.to_string()
-            }
-        })?;
+    {
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => return Ok(false),
+        file => file.map_err(|error| error.to_string())?,
+    };
     if let Err(error) =
         std::io::Write::write_all(&mut file, text.as_bytes()).and_then(|()| file.sync_all())
     {
@@ -1755,7 +1781,7 @@ fn create_new_file(path: &Path, text: &str) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         let _ = std::fs::File::open(parent).and_then(|directory| directory.sync_all());
     }
-    Ok(())
+    Ok(true)
 }
 
 /// The Pull requests panel body: the open pull requests of the reviewed

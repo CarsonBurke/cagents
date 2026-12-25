@@ -466,6 +466,8 @@ impl Reader<'_> {
             && !bytes.contains(&0)
             && let Ok(text) = std::str::from_utf8(&bytes)
         {
+            // Matches are counted along the line as the editor holds it.
+            let text = crate::editor::without_byte_order_mark(text);
             self.scan(&path, text, &mut scanned);
         } else {
             scanned.skipped = true;

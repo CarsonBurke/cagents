@@ -269,3 +269,10 @@ inside a character. `Text` also asks `Paragraph::highlight` for each selected
 line instead of the first alone. Covered by
 `plain_text_is_selected_on_the_line_that_was_pressed` in cagents-ui-kit.
 Remove both when upstream selects across lines.
+
+## Scrolling an editor by part of a line
+
+`text::editor::Action::Scroll` counts lines in `f32` rather than `i32`, so an
+editor can be scrolled by any distance. Covered by
+`a_touchpad_moves_a_file_as_far_as_the_fingers_and_a_wheel_by_lines` in
+cagents-ui-kit. Remove this when upstream's action takes a distance.

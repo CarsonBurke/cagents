@@ -830,6 +830,52 @@ async fn edits_a_crash_left_behind_come_back_with_their_file() {
     }
 }
 
+/// An older copy kept the byte order mark as text, which the file still has
+/// once.
+#[tokio::test]
+async fn edits_a_crash_left_behind_do_not_double_a_byte_order_mark() {
+    if test_support::isolated_test(
+        "repository_widget::live_tests::edits_a_crash_left_behind_do_not_double_a_byte_order_mark",
+    ) {
+        return;
+    }
+    let copies = tempfile::tempdir().unwrap();
+    crate::editor::unsaved::keep_in(copies.path().join("unsaved"));
+    for (left, dirty) in [
+        ("\u{feff}my text", true),
+        ("my text", true),
+        ("text", false),
+    ] {
+        let root = retained_save_tests::Checkout::new();
+        let path = root.path().join("live.txt");
+        crate::editor::unsaved::leave_for_test(
+            &copies.path().join("unsaved"),
+            &path,
+            "\u{feff}text",
+            left,
+        );
+        std::fs::write(&path, "\u{feff}text").unwrap();
+        let (card, mut runtime) = opened(root.path(), "live.txt").await;
+        assert!(runtime.configure_save_recovery(Default::default(), vec![root.path().to_owned()]));
+        assert_eq!(runtime.is_dirty(), dirty, "{left:?}");
+        if !dirty {
+            assert_eq!(crate::editor::unsaved::find(&path), None);
+            continue;
+        }
+        assert_eq!(runtime.editor_text().as_deref(), Some("my text"));
+        let task = runtime.update(RepositoryAction::Save {
+            card,
+            overwrite: false,
+        });
+        settle(&mut runtime, task).await;
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "\u{feff}my text",
+            "{left:?}"
+        );
+    }
+}
+
 /// Edits made to an older version of the file stay a choice while the file
 /// goes away, changes and comes back, however it was before.
 #[tokio::test]
@@ -2312,6 +2358,88 @@ async fn keep_mine_saves_the_buffer_over_the_newer_file() {
     assert!(!runtime.has_save_conflict(), "{:?}", runtime.save_error());
     assert!(!runtime.is_dirty());
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "my edits");
+}
+
+/// The byte order mark stays the file's first character however the text
+/// after it is edited, and the buffer has no position before or after it.
+#[tokio::test]
+async fn a_byte_order_mark_stays_first_in_its_file() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("live.cs");
+    std::fs::write(&path, "\u{feff}using A;\n").unwrap();
+    let (card, mut runtime) = opened(root.path(), "live.cs").await;
+    assert!(runtime.configure_save_recovery(
+        Default::default(),
+        vec![root.path().canonicalize().unwrap()]
+    ));
+    assert_eq!(runtime.editor_text().as_deref(), Some("using A;\n"));
+    for expected in ["// x\nusing A;\n", "// x\n// x\nusing A;\n"] {
+        for action in [
+            text_editor::Action::Move(text_editor::Motion::DocumentStart),
+            text_editor::Action::Edit(text_editor::Edit::Paste(Arc::new("// x\n".into()))),
+        ] {
+            let task = runtime.update(RepositoryAction::EditorAction { card, action });
+            settle(&mut runtime, task).await;
+        }
+        let task = runtime.update(RepositoryAction::Save {
+            card,
+            overwrite: false,
+        });
+        settle(&mut runtime, task).await;
+        assert!(!runtime.has_save_conflict(), "{:?}", runtime.save_error());
+        assert!(!runtime.is_dirty());
+        assert_eq!(runtime.editor_text().as_deref(), Some(expected));
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            format!("\u{feff}{expected}")
+        );
+    }
+
+    write_atomically(&path, "\u{feff}using B;\n");
+    text(card, &mut runtime, "using B;\n").await;
+
+    // Losing the mark alone is a change of the file, which edits must not
+    // undo unasked.
+    type_text(card, &mut runtime, "mine\n").await;
+    write_atomically(&path, "using B;\n");
+    changed_underneath(card, &mut runtime).await;
+    assert!(runtime.has_save_conflict());
+    let task = runtime.update(RepositoryAction::KeepBufferVersion { card });
+    settle(&mut runtime, task).await;
+    let task = runtime.update(RepositoryAction::Save {
+        card,
+        overwrite: false,
+    });
+    settle(&mut runtime, task).await;
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "mine\n");
+}
+
+/// The comparison is of the file as it is written, so a mark on both sides
+/// marks no line as changed.
+#[tokio::test]
+async fn a_byte_order_mark_is_no_change_of_its_line() {
+    let card = CardId::new();
+    let (mut runtime, _) = RepositoryRuntime::lsp_open_fixture(card, "\u{feff}one\ntwo\n");
+    let clean = RepositoryFile {
+        path: "notes.txt".into(),
+        ..RepositoryFile::default()
+    };
+    runtime.selected = Some(clean.clone());
+    runtime.files = FileListState::Ready(vec![clean]);
+    runtime.diff_basis = DiffBasis::HeadToIndex;
+    runtime.source_surface = SourceSurface::Editor;
+    drop(runtime.working_diff_task(card));
+    for action in [
+        text_editor::Action::Move(text_editor::Motion::DocumentEnd),
+        text_editor::Action::Edit(text_editor::Edit::Insert('x')),
+    ] {
+        let task = runtime.update(RepositoryAction::EditorAction { card, action });
+        settle(&mut runtime, task).await;
+    }
+    let task = runtime.working_diff_task(card);
+    settle(&mut runtime, task).await;
+    assert!(runtime.working_annotations_current());
+    assert_eq!(runtime.working_diff.additions, vec![2]);
 }
 
 #[tokio::test]

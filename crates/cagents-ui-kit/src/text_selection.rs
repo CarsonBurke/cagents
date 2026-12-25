@@ -33,6 +33,7 @@ pub mod boundary;
 pub mod copied;
 pub mod document;
 pub(crate) mod drag_scroll;
+pub(crate) mod edge_drag;
 pub mod links;
 
 pub use drag_scroll::{drag_scroll, drag_scroll_from_end};

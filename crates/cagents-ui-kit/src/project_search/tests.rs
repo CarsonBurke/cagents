@@ -463,3 +463,21 @@ fn matches_at_the_edges_of_lines_are_found_among_other_lines() {
         assert_eq!(matches.len(), expected, "{query}");
     }
 }
+
+/// The editor holds a file without its byte order mark, so a match counted
+/// after it would open beside its text.
+#[test]
+fn a_byte_order_mark_is_not_part_of_the_first_line() {
+    let fixture = tempfile::tempdir().unwrap();
+    write_fixture(fixture.path(), &[("a.cs", "\u{feff}using A;\n")]);
+    let options = Options {
+        find: FindOptions {
+            regex: true,
+            ..FindOptions::default()
+        },
+        ..Options::default()
+    };
+    let (_, matches) = run(fixture.path(), "^using", options, Limits::DEFAULT);
+    assert_eq!(matches.len(), 1);
+    assert_eq!(matches[0].range, 0..5);
+}

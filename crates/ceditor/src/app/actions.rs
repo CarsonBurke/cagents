@@ -625,7 +625,7 @@ impl Editor {
     }
 
     pub(super) fn untitled_text(&self, id: CardId) -> String {
-        if let Some(text) = self.tab(id).and_then(|tab| tab.runtime.editor_text()) {
+        if let Some(text) = self.tab(id).and_then(|tab| tab.runtime.written_text()) {
             return text;
         }
         self.untitled_scratch_path(id)
@@ -773,23 +773,31 @@ impl Editor {
             text: self.untitled_text(id),
             language: self.tab(id).and_then(Self::tab_language),
             close: false,
+            replaces: None,
         };
         self.pending_save_as.insert(id, pending);
+        Self::choose_place(id, deleted.is_some(), folder, file_name)
+    }
+
+    /// Asks where to save, starting at `file_name` in `folder`.
+    fn choose_place(
+        id: CardId,
+        deleted: bool,
+        folder: Option<PathBuf>,
+        file_name: String,
+    ) -> Task<Message> {
         cosmic::task::future(async move {
             let mut dialog = cosmic::dialog::file_chooser::save::Dialog::new()
-                .title(
-                    if deleted.is_some() {
-                        "Save as"
-                    } else {
-                        "Save note"
-                    }
-                    .to_owned(),
-                )
+                .title(if deleted { "Save as" } else { "Save note" }.to_owned())
                 .file_name(file_name);
             if let Some(folder) = folder {
                 dialog = dialog.directory(folder);
             }
-            Message::SavedAs(id, chosen_save_path(dialog.save_file().await))
+            let place = chosen_save_path(dialog.save_file().await);
+            // The chooser has asked before it answers with a file that exists.
+            let replaces = place.as_ref().ok().and_then(Option::as_deref);
+            let replaces = replaces.and_then(file_version);
+            Message::SavedAs(id, place, replaces)
         })
     }
 
@@ -798,9 +806,10 @@ impl Editor {
         id: CardId,
         result: Result<Option<PathBuf>, String>,
     ) -> Task<Message> {
-        let Some(pending) = self.pending_save_as.remove(&id) else {
+        let Some(mut pending) = self.pending_save_as.remove(&id) else {
             return Task::none();
         };
+        self.set_notice(NoticeSource::SaveAs, None);
         let path = match result {
             Ok(Some(path)) => path,
             Ok(None) => return Task::none(),
@@ -829,11 +838,53 @@ impl Editor {
                 self.tab(id).and_then(Self::tab_language),
             )
         } else {
-            (pending.text, pending.language)
+            (std::mem::take(&mut pending.text), pending.language.take())
         };
-        if let Err(error) = create_new_file(&path, &text) {
-            self.push_notice(error);
-            return Task::none();
+        let written = match pending.replaces.take() {
+            Some(version) => cagents_ui_kit::editor::replace_version(&path, version, &text),
+            None => create_new_file(&path, &text)
+                .map_err(ReplaceRefusal::Failed)
+                .and_then(|made| made.then_some(None).ok_or(ReplaceRefusal::Changed)),
+        };
+        let kept = match written {
+            Ok(kept) => kept,
+            // Not the file the reader agreed to replace, so the chooser asks
+            // about the one there now.
+            Err(ReplaceRefusal::Changed) => {
+                let name = path.file_name().unwrap_or_default().to_string_lossy();
+                self.set_notice(
+                    NoticeSource::SaveAs,
+                    Some(format!(
+                        "\u{201c}{name}\u{201d} changed after you chose it, so nothing was saved. Choose again where to save."
+                    )),
+                );
+                let deleted = self.tab(id).is_some_and(|tab| tab.deleted);
+                let folder = path.parent().map(Path::to_path_buf);
+                let place = Self::choose_place(id, deleted, folder, name.into_owned());
+                self.pending_save_as.insert(
+                    id,
+                    PendingSaveAs {
+                        text,
+                        language,
+                        ..pending
+                    },
+                );
+                return place;
+            }
+            Err(ReplaceRefusal::Failed(error)) => {
+                let file = path.canonicalize().unwrap_or(path);
+                self.push_notice(format!("Couldn’t save {}: {error}.", file.display()));
+                return Task::none();
+            }
+        };
+        let mut stayed = Task::none();
+        if let Some(kept) = kept {
+            self.push_notice(kept_version_notice(&path, &kept));
+            // Nothing else says where that version is, so the window stays
+            // open to say it.
+            if self.exiting {
+                stayed = self.cancel_exit();
+            }
         }
         if self.exiting {
             if open {
@@ -862,7 +913,7 @@ impl Editor {
             view,
             waits: 0,
         };
-        cosmic::task::future(async move {
+        let opening = cosmic::task::future(async move {
             // The saved note reads as the reader chose, unless its new name
             // now decides its language.
             let result = tokio::task::spawn_blocking(move || Self::resolve_open(path))
@@ -871,7 +922,8 @@ impl Editor {
                 .and_then(|result| result)
                 .map(|opened| Opened { language, ..opened });
             Message::NoteSaved(Box::new(note), result)
-        })
+        });
+        Task::batch([stayed, opening])
     }
 
     /// Opens a note's new file in the tab that showed the note, where the
@@ -941,11 +993,24 @@ impl Editor {
         // Anything typed while the file was being opened belongs in it too:
         // the note is about to close.
         let text = self.untitled_text(note.card);
-        if text != note.text
-            && let Err(error) = note.write_since(&text)
-        {
-            self.push_notice(format!("{}: {error}", note.path.display()));
-            return Task::none();
+        if text != note.text {
+            match note.write_since(&text) {
+                Ok(None) => {}
+                Ok(Some(kept)) => self.push_notice(kept_version_notice(&note.path, &kept)),
+                Err(refusal) => {
+                    let reason = match refusal {
+                        ReplaceRefusal::Changed => {
+                            "The file changed after the note was saved there.".into()
+                        }
+                        ReplaceRefusal::Failed(error) => format!("Couldn’t save it: {error}."),
+                    };
+                    self.push_notice(format!(
+                        "{}: {reason} What you typed since is still in the note.",
+                        note.path.display()
+                    ));
+                    return Task::none();
+                }
+            }
         }
         let active = self.active == Some(note.card);
         if close && self.closing == Some(note.card) {

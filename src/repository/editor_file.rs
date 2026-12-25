@@ -272,7 +272,7 @@ pub fn publish_replacement<E: Into<ReplaceRefusal>>(
         fs_safety::copy_access_acl(&original, &file).map_err(|error| error.to_string())?;
         if !fs_safety::copy_extended_attributes(&original, &file).is_empty() {
             return Err(ReplaceRefusal::Failed(
-                "remote save cannot preserve this file's extended attributes".into(),
+                "the file's extended attributes can't be kept, so it wasn't replaced".into(),
             ));
         }
         file.sync_all().map_err(|error| error.to_string())?;
@@ -283,7 +283,13 @@ pub fn publish_replacement<E: Into<ReplaceRefusal>>(
             act();
         }
         match fs_safety::exchange_between(&parent, &target, &parent, &temporary) {
-            Ok(()) => Ok(Some(written)),
+            Ok(()) => {
+                #[cfg(any(test, feature = "test-support"))]
+                if let Some(act) = AFTER_EXCHANGE.take() {
+                    act();
+                }
+                Ok(Some(written))
+            }
             Err(error) if fs_safety::lacks_exchange(&error) => {
                 fs_safety::rename_within(&parent, &temporary, &target)
                     .map_err(|error| error.to_string())?;
@@ -404,6 +410,8 @@ fn take_back(
 std::thread_local! {
     static BEFORE_EXCHANGE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
+    static AFTER_EXCHANGE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// Runs `act` in this thread's next replacement, as another program would
@@ -412,6 +420,14 @@ std::thread_local! {
 #[doc(hidden)]
 pub fn fixture_before_exchange(act: impl FnOnce() + 'static) {
     BEFORE_EXCHANGE.set(Some(Box::new(act)));
+}
+
+/// Runs `act` in this thread's next replacement once the two files are
+/// exchanged, before what came out is looked at.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn fixture_after_exchange(act: impl FnOnce() + 'static) {
+    AFTER_EXCHANGE.set(Some(Box::new(act)));
 }
 
 /// Which version of a file a read saw: a different value means the file

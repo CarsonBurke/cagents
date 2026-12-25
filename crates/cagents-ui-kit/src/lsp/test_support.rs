@@ -361,7 +361,7 @@ impl ProgressFixture {
         let value = if progress.done {
             json!({"kind":"end", "message":progress.message})
         } else {
-            json!({"kind":"begin", "title":progress.title.unwrap_or_default(),
+            json!({"kind":"begin", "title":progress.title,
                 "message":progress.message, "percentage":progress.percentage})
         };
         self.handle
