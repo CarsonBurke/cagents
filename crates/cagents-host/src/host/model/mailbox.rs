@@ -148,6 +148,19 @@ pub(crate) struct ConversationClaim {
     token: [u8; 32],
 }
 
+impl ConversationClaim {
+    /// The claim of those among `ids`, and that of the others.
+    pub(crate) fn partition(self, ids: &[MessageId]) -> (Self, Self) {
+        let (among, others) = self.ids.into_iter().partition(|id| ids.contains(id));
+        let claim = |ids| Self {
+            ids,
+            session: self.session,
+            token: self.token,
+        };
+        (claim(among), claim(others))
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(crate) enum ClaimOutcome {
     KeepDelivered,
