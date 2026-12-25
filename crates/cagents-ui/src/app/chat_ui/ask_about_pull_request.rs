@@ -9,7 +9,10 @@ use crate::{
     },
     pull_request_review::{Action as ReviewAction, AgentAsk, ReviewTarget, discussion_ui},
     repository_widget::AskedLines,
-    work::show::{Asked, Subject},
+    work::{
+        holders::Contributor,
+        show::{Asked, Shown, Subject},
+    },
 };
 
 /// How long a question waits to hear whose work it is about before it goes
@@ -19,13 +22,19 @@ const LOOKUP: Duration = Duration::from_secs(3);
 impl Cagents {
     /// Looks up, off the UI thread, whose work the pull request is, for
     /// [`Self::put_in_agents_chat`].
-    pub(in crate::app) fn ask_agent_about(&self, card: CardId, ask: AgentAsk) -> Task<Message> {
-        let workers = workers_on(pull_request(&ask.target));
+    pub(in crate::app) fn ask_agent_about(&self, card: CardId, mut ask: AgentAsk) -> Task<Message> {
+        let elsewhere = self.card_elsewhere_device(card).is_some();
+        let work = (!elsewhere).then(|| pull_request_work(pull_request(&ask.target)));
         cosmic::task::future(async move {
+            let work = match work {
+                Some(work) => work.await,
+                None => PullRequestWork::default(),
+            };
+            let workers = work.apply(&mut ask.target);
             Message::AgentAsked {
                 card,
                 ask: Box::new(ask),
-                workers: workers.await,
+                workers,
             }
         })
     }
@@ -35,10 +44,11 @@ impl Cagents {
     /// known, they still go there once.
     pub(super) fn ask_agent_about_lines(&mut self, card: CardId, quote: String) -> Task<Message> {
         let focused = self.workspace.focused();
+        let elsewhere = self.card_elsewhere_device(card).is_some();
         let Some(CardRuntime::PullRequests(pane)) = self.cards.get_mut(&card) else {
             return Task::none();
         };
-        let Some(target) = pane.review.target().cloned() else {
+        let Some(mut target) = pane.review.target().cloned() else {
             return Task::none();
         };
         if pane.asking_about.iter().any(|asked| asked.quote == quote) {
@@ -50,23 +60,27 @@ impl Cagents {
             opener: None,
         });
         self.status = Some(ask_about_lines::finding_chat(card));
-        let workers = workers_on(pull_request(&target));
+        let work = (!elsewhere).then(|| pull_request_work(pull_request(&target)));
         cosmic::task::future(async move {
+            let work = match work {
+                Some(work) => work.await,
+                None => PullRequestWork::default(),
+            };
+            let workers = work.apply(&mut target);
             Message::LinesAsked {
                 card,
                 focused,
                 quote,
                 target: Box::new(target),
-                workers: workers.await,
+                workers,
             }
         })
     }
 
     /// Puts `quote` in the chat [`Self::chat_working_on`] the pull request, or
-    /// else in one beside `card` in the checkout it is read from, or else in a
-    /// new one there. Whoever went to another pane since is not taken from it,
-    /// and whoever went on to another file there keeps reading it. Nothing is
-    /// sent.
+    /// else in a new one. Whoever went to another pane since is not taken from
+    /// it, and whoever went on to another file there keeps reading it. Nothing
+    /// is sent.
     pub(in crate::app) fn put_lines_in_agents_chat(
         &mut self,
         card: CardId,
@@ -81,7 +95,7 @@ impl Cagents {
                 .is_some_and(|asked| asked.file.as_deref() != pane.runtime.selected_path());
             waiting = !pane.asking_about.is_empty();
             still_there = pane.review.target().is_some_and(|shown| {
-                shown.repository == target.repository
+                shown.repository.same_repository(&target.repository)
                     && shown.pull_request.number == target.pull_request.number
             });
         }
@@ -89,10 +103,7 @@ impl Cagents {
             self.resolve_notice(NoticeKey::AskedLines(card));
         }
         let working = self.chat_working_on(&target, workers);
-        let to = working
-            .as_ref()
-            .map(|(chat, _)| *chat)
-            .or_else(|| self.chat_beside(card, &target.worktree));
+        let to = working.as_ref().map(|(chat, _)| *chat);
         if !still_there || self.went_on(focused, to) {
             self.status = Some(TransientNotice::warning(
                 Raised::Asked,
@@ -107,7 +118,7 @@ impl Cagents {
             return self.quote_out_of_the_way(chat, quote);
         }
         let Some((chat, session)) = working else {
-            return self.quote_beside(card, to, target.worktree, quote);
+            return self.quote_beside(card, None, target.worktree, quote);
         };
         self.quote_in_open_chat(chat, &session, quote)
     }
@@ -175,8 +186,13 @@ impl Cagents {
                 (revealed, shown)
             }
             None => {
-                let (chat, opened) = self.draft_new_chat_at(target.worktree, &message);
-                (chat.is_some(), opened)
+                if let Some(device) = self.card_elsewhere_device(card) {
+                    self.refuse_elsewhere(device);
+                    (false, Task::none())
+                } else {
+                    let (chat, opened) = self.draft_new_chat_at(target.worktree, &message);
+                    (chat.is_some(), opened)
+                }
             }
         };
         let answered = discussion_ui::Action::HandedOver(handed.then_some(text));
@@ -218,15 +234,48 @@ fn pull_request(target: &ReviewTarget) -> Subject {
     }
 }
 
-/// [`workers`] on `subject`, or none if that isn't known soon.
+#[derive(Default)]
+struct PullRequestWork {
+    workers: Vec<TerminalId>,
+    worktree: Option<PathBuf>,
+}
+
+impl PullRequestWork {
+    fn apply(self, target: &mut ReviewTarget) -> Vec<TerminalId> {
+        if let Some(worktree) = self.worktree {
+            target.worktree = worktree;
+        }
+        self.workers
+    }
+}
+
+/// The sessions that made the changes of `subject` and still remember them,
+/// or none if that isn't known soon.
 pub(super) fn workers_on(subject: Subject) -> impl Future<Output = Vec<TerminalId>> + Send {
+    lookup_work(subject, |shown| contributors(shown.holder, shown.others))
+}
+
+/// Whose work a pull request is and which worktree holds it, or neither if
+/// that isn't known soon.
+fn pull_request_work(subject: Subject) -> impl Future<Output = PullRequestWork> + Send {
+    let remote = crate::device::is_remote();
+    lookup_work(subject, move |shown| work_from_shown(shown, remote))
+}
+
+fn lookup_work<T>(
+    subject: Subject,
+    extract: impl FnOnce(Shown) -> T + Send + 'static,
+) -> impl Future<Output = T> + Send
+where
+    T: Default + Send + 'static,
+{
     let context = Context::capture();
     let asked = Asked {
         scope: crate::work::Scope::All,
         subject,
     };
     async move {
-        let lookup = tokio::task::spawn_blocking(move || workers(&context, asked));
+        let lookup = tokio::task::spawn_blocking(move || show_work(&context, asked).map(extract));
         tokio::time::timeout(LOOKUP, lookup)
             .await
             .map_err(|elapsed| elapsed.to_string())
@@ -234,33 +283,48 @@ pub(super) fn workers_on(subject: Subject) -> impl Future<Output = Vec<TerminalI
             .unwrap_or_else(|error| {
                 // Another chat can answer just as well.
                 tracing::debug!(%error, "could not look up whose work a question is about");
-                Vec::new()
+                T::default()
             })
     }
 }
 
-/// The sessions that made the changes asked about and still remember them,
-/// the one that has the work now first.
-fn workers(context: &Context, asked: Asked) -> Result<Vec<TerminalId>, String> {
+/// Asks the daemon who worked on `asked` and where it is checked out.
+fn show_work(context: &Context, asked: Asked) -> Result<Shown, String> {
     // With no daemon running there is no agent to ask either.
     let mut client = context.connect_for(false, Purpose::Read, Activity::ViewWork)?;
-    let shown = client
+    Ok(client
         .work_show(context.authority(), asked, LOOKUP)
         .map_err(|error| error.to_string())?
-        .unwrap_or_default();
-    Ok(shown
-        .holder
+        .unwrap_or_default())
+}
+
+/// The sessions that made the changes asked about and still remember them,
+/// the one that has the work now first.
+fn contributors(holder: Option<Contributor>, others: Vec<Contributor>) -> Vec<TerminalId> {
+    holder
         .into_iter()
         // One that only reviewed or merged it knows less than its maker.
-        .chain(
-            shown
-                .others
-                .into_iter()
-                .filter(|worker| worker.relation.holds()),
-        )
+        .chain(others.into_iter().filter(|worker| worker.relation.holds()))
         .filter(|worker| !worker.moved_on)
         .map(|worker| worker.session)
-        .collect())
+        .collect()
+}
+
+/// The sessions working on or occupying a pull request's worktree, together
+/// with that worktree when it can host a new chat.
+fn work_from_shown(shown: Shown, remote: bool) -> PullRequestWork {
+    let Shown {
+        worktree,
+        holder,
+        others,
+        present,
+        ..
+    } = shown;
+    let mut workers = contributors(holder, others);
+    workers.extend(present.into_iter().map(|occupant| occupant.session));
+    let worktree =
+        worktree.filter(|path| !path.as_os_str().is_empty() && (remote || path.is_dir()));
+    PullRequestWork { workers, worktree }
 }
 
 #[cfg(test)]
@@ -620,5 +684,192 @@ mod tests {
         drop(app.apply_pull_request_review(card, ReviewAction::Close));
         drop(app.put_in_agents_chat(card, ask, &[]));
         assert_eq!(chats(&app), 0);
+    }
+
+    /// An unrelated chat open in the repository's checkout beside a pull
+    /// request pane is not given lines quoted from that pull request.
+    #[test]
+    fn lines_do_not_hijack_an_unrelated_chat_in_the_main_checkout() {
+        const LINES: &str = "About src/a.rs:6, in pull request #7:\n\n```rs\nlet a;\n```\n\n";
+        let (mut app, card, mut ask) = asking("");
+        let repo = tempfile::tempdir().unwrap();
+        ask.target.worktree = repo.path().to_owned();
+        let unrelated = live_chat_in(&mut app, Provider::Claude, repo.path(), Some("unrelated"));
+        app.workspace.focus(card).unwrap();
+        assert_eq!(app.chat_beside(card, &ask.target.worktree), Some(unrelated));
+
+        let workers = [TerminalId::new()];
+        drop(app.put_lines_in_agents_chat(card, Some(card), LINES.into(), ask.target, &workers));
+
+        assert_eq!(chat_runtime(&app, unrelated).composer.text().trim(), "");
+        assert_eq!(chats(&app), 2);
+        let opened = app.workspace.focused().expect("the new chat is shown");
+        assert!(opened != card && opened != unrelated);
+        let runtime = chat_runtime(&app, opened);
+        assert!(runtime.is_draft(), "nothing is started");
+        assert_eq!(runtime.session.launch.recipe.working_directory, repo.path());
+        assert_eq!(runtime.composer.text().trim_end(), LINES.trim_end());
+    }
+
+    /// Repository owner and name casing differences do not stop quoted lines
+    /// from reaching the chat that has the pull request's branch checked out.
+    #[test]
+    fn lines_match_repository_case_insensitively() {
+        const LINES: &str = "About src/a.rs:6, in pull request #7:\n\n```rs\nlet a;\n```\n\n";
+        let (mut app, card, mut ask) = asking("");
+        let folder = tempfile::tempdir().unwrap();
+        let maker = live_chat_in(&mut app, Provider::Claude, folder.path(), Some("maker"));
+        let listed = ConversationPullRequests {
+            issues: Vec::new(),
+            generated_at_unix_ms: crate::live_read::now_ms(),
+            repository: Some(ask.target.repository.clone()),
+            pull_requests: vec![ConversationPullRequest {
+                repository: ask.target.repository.clone(),
+                number: 7,
+                relation: Relation::Mentioned,
+                by_subagent: false,
+                current_branch: true,
+                pull_request: None,
+                observed_at_unix_ms: None,
+                diff: None,
+                checks: Vec::new(),
+                changed_files: None,
+            }],
+            transcript: TranscriptCoverage::Complete,
+            forge_error: None,
+            worktrees: Vec::new(),
+        };
+        assert!(
+            app.pull_request_memory
+                .remember(session(&app, maker), &listed)
+        );
+
+        ask.target.repository = GitHubRepoKey::new("GitHub.com", None, "O", "R").unwrap();
+        app.workspace.focus(card).unwrap();
+        drop(app.put_lines_in_agents_chat(card, Some(card), LINES.into(), ask.target, &[]));
+
+        assert_eq!(
+            chat_runtime(&app, maker).composer.text().trim_end(),
+            LINES.trim_end()
+        );
+        assert_eq!(chats(&app), 1);
+    }
+
+    fn contributor(session: TerminalId, relation: Relation, moved_on: bool) -> Contributor {
+        Contributor {
+            session,
+            lineage: crate::agent_execution::Lineage(session),
+            provider: Some(Provider::Claude),
+            title: None,
+            state: crate::work::holders::Standing::Idle,
+            account: None,
+            limit: None,
+            cache: None,
+            relation,
+            first_at_unix_ms: 1,
+            last_at_unix_ms: 2,
+            by_subagent: false,
+            moved_on,
+        }
+    }
+
+    fn occupant(session: TerminalId) -> crate::work::show::Occupant {
+        crate::work::show::Occupant {
+            session,
+            lineage: crate::agent_execution::Lineage(session),
+            provider: Some(Provider::Claude),
+            title: None,
+            state: crate::work::holders::Standing::Working,
+        }
+    }
+
+    /// A pull request with a checked-out local worktree keeps its contributors
+    /// and occupants in priority order, and drafts new chats in that worktree.
+    #[test]
+    fn pull_request_work_uses_present_worktree_and_occupants() {
+        let holder = TerminalId::new();
+        let other_maker = TerminalId::new();
+        let moved_on = TerminalId::new();
+        let reviewer = TerminalId::new();
+        let present = TerminalId::new();
+        let pr_worktree = tempfile::tempdir().unwrap();
+        let shown = Shown {
+            worktree: Some(pr_worktree.path().to_owned()),
+            holder: Some(contributor(holder, Relation::Created, false)),
+            others: vec![
+                contributor(other_maker, Relation::Pushed, false),
+                contributor(moved_on, Relation::Edited, true),
+                contributor(reviewer, Relation::Reviewed, false),
+            ],
+            present: vec![occupant(present)],
+            ..Shown::default()
+        };
+
+        let work = work_from_shown(shown, false);
+        assert_eq!(work.workers, [holder, other_maker, present]);
+        assert_eq!(work.worktree.as_deref(), Some(pr_worktree.path()));
+
+        // When none of those sessions is open, drafting a new chat starts it in
+        // the pull request's checked-out worktree instead of the main checkout.
+        let (mut app, card, mut ask) = asking("Why two reads?");
+        let workers = work.apply(&mut ask.target);
+        drop(app.workspace.focus(card));
+        drop(app.put_in_agents_chat(card, ask, &workers));
+        let opened = app.workspace.focused().expect("the new chat is shown");
+        assert_ne!(opened, card);
+        let runtime = chat_runtime(&app, opened);
+        assert!(runtime.is_draft(), "nothing is started");
+        assert_eq!(
+            runtime.session.launch.recipe.working_directory,
+            pr_worktree.path()
+        );
+    }
+
+    /// A missing local worktree falls back to the repository checkout, while a
+    /// remote window keeps the path reported by the remote daemon.
+    #[test]
+    fn pull_request_work_filters_missing_local_worktree_but_keeps_remote_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("removed-worktree");
+        let shown = Shown {
+            worktree: Some(missing.clone()),
+            ..Shown::default()
+        };
+        assert_eq!(work_from_shown(shown.clone(), false).worktree, None);
+        assert_eq!(
+            work_from_shown(shown, true).worktree.as_deref(),
+            Some(missing.as_path())
+        );
+
+        let empty = Shown {
+            worktree: Some(PathBuf::new()),
+            ..Shown::default()
+        };
+        assert_eq!(work_from_shown(empty, true).worktree, None);
+    }
+
+    /// An open occupant sitting in the pull request's worktree receives quoted
+    /// lines even before it has edited or pushed the branch.
+    #[test]
+    fn lines_route_to_an_open_occupant_of_the_pull_request_worktree() {
+        const LINES: &str = "About src/a.rs:6, in pull request #7:\n\n```rs\nlet a;\n```\n\n";
+        let (mut app, card, mut ask) = asking("");
+        let pr_worktree = tempfile::tempdir().unwrap();
+        let present = live_chat_in(&mut app, Provider::Claude, pr_worktree.path(), Some("new"));
+        let shown = Shown {
+            worktree: Some(pr_worktree.path().to_owned()),
+            present: vec![occupant(session(&app, present))],
+            ..Shown::default()
+        };
+        let work = work_from_shown(shown, false);
+        let workers = work.apply(&mut ask.target);
+        app.workspace.focus(card).unwrap();
+        drop(app.put_lines_in_agents_chat(card, Some(card), LINES.into(), ask.target, &workers));
+
+        assert_eq!(
+            chat_runtime(&app, present).composer.text().trim_end(),
+            LINES.trim_end()
+        );
+        assert_eq!(chats(&app), 1);
     }
 }
