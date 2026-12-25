@@ -17458,6 +17458,35 @@ fn pane_attention_tracks_semantic_events_and_a_hover_never_reads_a_pane() {
     assert!(app.sidebar_state.has_card_update(third_id));
 }
 
+/// The frame around a pane says its agent needs the person. News of a
+/// finished run is unread all the same, and only its tab and row say so.
+#[test]
+fn only_a_pane_that_waits_for_you_or_failed_is_framed() {
+    use crate::agent::{Activity, ActivityState, Provider, standing::Failure};
+    let (mut app, ids) = four_terminals();
+    let activity = |state| Some(Activity::new(Provider::Omp, state));
+
+    app.observe_agent_activity_for_card(ids[1], activity(ActivityState::Working));
+    assert!(!app.pane_needs_you(ids[1], false));
+    app.observe_agent_activity_for_card(ids[1], activity(ActivityState::Idle));
+    assert!(app.sidebar_state.has_card_update(ids[1]));
+    assert!(!app.pane_needs_you(ids[1], false), "a finished run is news");
+
+    app.observe_agent_activity_for_card(ids[2], activity(ActivityState::Waiting));
+    assert!(app.pane_needs_you(ids[2], false));
+    assert!(
+        !app.pane_needs_you(ids[2], true),
+        "the chosen pane does not mark itself"
+    );
+
+    app.sidebar_state
+        .set_failures(std::collections::BTreeMap::from([(
+            ids[3],
+            Failure::Failed,
+        )]));
+    assert!(app.pane_needs_you(ids[3], false));
+}
+
 /// Focusing a pane is enough to read it, by any choice: a press, typing in
 /// it, its tab or a row, or moving focus to it. The pane the pointer had
 /// already focused is read when chosen, at once rather than after a dwell.
