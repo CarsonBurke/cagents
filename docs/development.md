@@ -3086,6 +3086,13 @@ base, including its first adoption before snapshots existed. A missing base
 fails explicitly. A local check without `--base-ref` confirms the current
 snapshot only; it does not establish historical immutability.
 
+The number never goes back, with one exception: a number `main` took by mistake
+that no released or installed build speaks. The pull request that withdraws it
+restores every file the raise changed except the number's snapshot, which stays,
+and lists the number in `WITHDRAWN` in `scripts/check-protocol-contract`. No
+later contract can take that number again. Land it with
+`scripts/land-pr --own-version`, since `main`'s guard doesn't list it yet.
+
 The guard selects by declaration name; it does not resolve modules, imported
 types or aliases, expand macros, evaluate enclosing-module `cfg` or numeric
 expressions, or inspect custom serializers, dependency changes
