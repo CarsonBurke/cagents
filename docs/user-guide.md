@@ -2175,6 +2175,15 @@ agent has ended in a terminal pane continues in chat in that pane's place, as
 **Switch to chat** on the pane does. Claude's own
 resume list in a terminal leaves out chats you had here, so use this one for them.
 
+A closed chat with a message you didn't send says **Unsent message**, or **May
+not have been sent** when the agent might already have it. One you never sent
+anything in is listed by how its message begins. Search finds the words you
+wrote. Opening the chat puts the text and files back in the message box and
+sends nothing. If the chat is open in another window, choosing it copies the
+text, so you can paste it there. Unsent messages are kept for 30 days in the
+window you wrote them in. If the chat's folder is gone, the message opens in a
+new chat in the open project.
+
 If the folder a Claude chat ran in is gone, the chat opens to
 read and names the folder. Put the folder back, then press **Resume
 chat**.
@@ -2752,7 +2761,9 @@ bring the tab back; when you closed several tabs of one channel, each click
 brings back one, first a chat that waits for you. From wherever you are,
 **Ctrl+Shift+Z** brings the tab back, as does going to the chat from a
 notification or search. A chat that is done and that you have seen closes with
-its tab; **Ctrl+Shift+Z** or **Resume chat** opens it again.
+its tab; **Ctrl+Shift+Z** or **Resume chat** opens it again. If it had a message
+you didn't send, a notice says the message is kept, and **Reopen** on it brings
+the chat back. Later, find it in **Resume chat**.
 
 **End chat**, in a tab's menu and the command palette, stops a chat that is
 still working. It asks first. If the background service doesn't answer, cagents
