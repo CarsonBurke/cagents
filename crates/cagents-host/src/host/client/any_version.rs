@@ -5,7 +5,7 @@ use std::{
     cell::LazyCell,
     collections::{BTreeMap, BTreeSet},
     os::unix::net::UnixStream,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::OnceLock,
     time::{Duration, Instant},
 };
@@ -21,16 +21,20 @@ use crate::{
         agent_execution::{Live, everything_live, registry},
         chat::capacity::is_handed_work,
         next_version,
+        parting::has_windows,
         state::{ClientId, SharedHost},
+        taking_up::Needs,
     },
+    install::Install,
     model::TerminalId,
+    supervisor::CantReplace,
     terminal_ipc::{
         ClientRequest, OLDEST_PROTOCOL, PROTOCOL_VERSION, ProtocolError, ProtocolErrorCode,
         SHUTDOWN_VERSION, ServerResponse, ShutdownOperation, ShutdownOutcome, ShutdownState,
         StartupState,
         any_version::{
             Accepted, Answer, Asked, HELLO, Hello, PREPARE, Refused, STATUS, STOP, Session, Status,
-            WORK, Work, read_ask, write_any_version,
+            UPDATE, UpdateFailed, WINDOW_FAILED, WORK, Work, read_ask, write_any_version,
         },
     },
 };
@@ -39,7 +43,7 @@ use crate::{
 const PATIENCE: Duration = Duration::from_secs(5);
 
 /// What this service can be asked.
-const ASKS: [&str; 5] = [HELLO, STATUS, WORK, STOP, PREPARE];
+const ASKS: [&str; 7] = [HELLO, STATUS, WORK, STOP, PREPARE, UPDATE, WINDOW_FAILED];
 
 /// More than any person has open, and what one answer surely holds.
 const MOST_SESSIONS: usize = 1000;
@@ -77,7 +81,20 @@ pub(super) fn serve<F: FnOnce() -> Peer>(
                 return;
             }
         };
+        // Which sessions there are, and which of them the peer runs in, is
+        // known only once they are taken up.
+        let admitted = match ask.ask.as_str() {
+            WORK | STOP => host
+                .lifecycle()
+                .taking_up()
+                .wait_for(host, Needs::Everything),
+            _ => Ok(()),
+        };
         let answer = match ask.ask.as_str() {
+            WORK | STOP if admitted.is_err() => Answer {
+                refused: admitted.err().map(Refused::from),
+                ..none
+            },
             HELLO => Answer {
                 hello: Some(hello(host)),
                 ..none
@@ -93,13 +110,15 @@ pub(super) fn serve<F: FnOnce() -> Peer>(
                     ..none
                 }
             }
-            WORK | STOP | PREPARE if peer.requires_session_authority => Answer {
-                refused: Some(Refused::because(
-                    Refused::CALLER,
-                    "An agent's own programs can't ask for this; use the cagents command",
-                )),
-                ..none
-            },
+            WORK | STOP | PREPARE | UPDATE | WINDOW_FAILED if peer.requires_session_authority => {
+                Answer {
+                    refused: Some(Refused::because(
+                        Refused::CALLER,
+                        "An agent's own programs can't ask for this; use the cagents command",
+                    )),
+                    ..none
+                }
+            }
             WORK => Answer {
                 work: Some(work(host)),
                 ..none
@@ -120,6 +139,22 @@ pub(super) fn serve<F: FnOnce() -> Peer>(
                     refused: Some(refused),
                     ..none
                 },
+            },
+            UPDATE => match update(host, ask.to.as_deref()) {
+                Ok(()) => Answer {
+                    update: Some(Accepted { accepted: true }),
+                    ..none
+                },
+                Err(refused) => Answer {
+                    refused: Some(refused),
+                    ..none
+                },
+            },
+            WINDOW_FAILED => Answer {
+                window_failed: Some(Accepted {
+                    accepted: window_failed(host, ask.to.as_deref(), ask.why),
+                }),
+                ..none
             },
             _ => {
                 let mut word = ask.ask;
@@ -162,21 +197,24 @@ fn hello(host: &SharedHost) -> Hello {
 
 /// Whether ordinary requests are admitted.
 fn serving(host: &SharedHost) -> bool {
-    host.startup_state() == StartupState::Ready && host.shutdown_state() == ShutdownState::Running
+    host.lifecycle().startup_state_for_clients() == StartupState::Ready
+        && host.shutdown_state() == ShutdownState::Running
 }
 
 /// The folder of the version that runs, whose `bin` holds this executable.
 fn tree() -> Option<PathBuf> {
     static TREE: OnceLock<Option<PathBuf>> = OnceLock::new();
-    TREE.get_or_init(|| {
-        let executable = crate::process::current_executable().ok()?;
-        let bin = executable.parent()?;
-        if bin.file_name()? != "bin" {
-            return None;
-        }
-        Some(bin.parent()?.to_owned())
-    })
-    .clone()
+    TREE.get_or_init(|| tree_of(crate::process::current_executable().ok()?))
+        .clone()
+}
+
+/// The folder of the version that `program` belongs to.
+fn tree_of(program: PathBuf) -> Option<PathBuf> {
+    let bin = program.parent()?;
+    if bin.file_name()? != "bin" {
+        return None;
+    }
+    Some(bin.parent()?.to_owned())
 }
 
 /// Gets the newest version ready, or `version` first.
@@ -202,23 +240,36 @@ fn prepare(host: &SharedHost, version: Option<&str>) -> Result<(), Refused> {
 /// What a stop needs to know. A question for the status also gets what is to
 /// come after this version, which has to be read from the disk.
 fn status(host: &SharedHost) -> Status {
-    let (returning, startup_trouble) = match host.startup_state() {
+    let (returning, startup_trouble) = match host.lifecycle().startup_state_for_clients() {
         StartupState::Ready => (0, None),
         StartupState::Restoring { awaiting } => (awaiting, None),
         StartupState::Retained { detail } => (0, Some(detail)),
     };
+    let left = host.lifecycle().taking_up().still_left(host).len() as u64;
+    let returning = returning + left;
     let shutdown = host.shutdown_state();
     let trouble = match shutdown {
         ShutdownState::CleanupFailed { .. } => {
             Some("It could not end everything it runs, so it could not stop".to_owned())
         }
-        ShutdownState::Running | ShutdownState::Draining => startup_trouble,
+        ShutdownState::Running | ShutdownState::Draining => {
+            startup_trouble.or_else(|| host.services().supervisor().trouble())
+        }
     };
     let mut status = Status {
         serving: serving(host),
         stopping: shutdown != ShutdownState::Running,
         returning,
         trouble,
+        updating: host.services().supervisor().wanted().and_then(tree_of),
+        update_failed: host
+            .services()
+            .supervisor()
+            .unfit()
+            .map(|unfit| UpdateFailed {
+                to: tree_of(unfit.program),
+                why: unfit.reason,
+            }),
         ..Status::default()
     };
     let live = everything_live(host);
@@ -327,6 +378,76 @@ fn work(host: &SharedHost) -> Work {
     }
 }
 
+/// Has the version in the folder `to` take this one's place. This one serves
+/// until that one is ready, and [`status`] says so if it never is.
+pub(in crate::host) fn update(host: &SharedHost, to: Option<&Path>) -> Result<(), Refused> {
+    let cant = |why: &str, retry| Refused {
+        why: why.into(),
+        retry,
+        reason: None,
+    };
+    let program = to
+        .map(|tree| tree.join("bin/cagentsd"))
+        .filter(|program| program.is_absolute() && program.is_file())
+        .ok_or_else(|| cant("There is no version of cagents in that folder", false))?;
+    if host.shutdown_state() != ShutdownState::Running {
+        return Err(cant("The background service is stopping", true));
+    }
+    // Until then it holds the launch fence itself, as an installer would.
+    if !host.lifecycle().taking_up().is_open() {
+        return Err(cant("The background service is still starting", true));
+    }
+    let underway = |why| Refused {
+        retry: true,
+        ..Refused::because(Refused::UPDATE, why)
+    };
+    // It keeps the next service from starting. This one sees to that itself
+    // before it lets go, but it is no use to begin.
+    if crate::instance::update_in_progress() {
+        return Err(underway("An update is running just now"));
+    }
+    if !answers_windows(&program) && has_windows(host) {
+        return Err(cant(
+            "That version can't talk to the windows that are open. Close them and update again",
+            false,
+        ));
+    }
+    host.services()
+        .supervisor()
+        .replace(program)
+        .map_err(|error| match error {
+            CantReplace::Unsupervised => cant(
+                "The background service can't be replaced while it runs",
+                false,
+            ),
+            CantReplace::Underway => underway("Another version is taking over just now"),
+        })
+}
+
+/// Whether the version that `program` belongs to answers the windows of this
+/// one, which stay open while it takes over. One that doesn't say, such as a
+/// build from source, is tried.
+fn answers_windows(program: &Path) -> bool {
+    Install::of(program)
+        .ok()
+        .and_then(|(_, tree)| tree.serves(PROTOCOL_VERSION.into()))
+        .unwrap_or(true)
+}
+
+/// A window of the version in the folder `to` crashed. If that is this one and
+/// it is on trial, the version before it comes back, since a version whose
+/// windows don't run is no use to anyone. Returns whether it does.
+fn window_failed(host: &SharedHost, to: Option<&Path>, why: Option<String>) -> bool {
+    if to.is_none() || to != tree().as_deref() {
+        return false;
+    }
+    let mut why = why
+        .filter(|why| !why.trim().is_empty())
+        .unwrap_or_else(|| "its window crashed".into());
+    agent_execution::truncate(&mut why, NAME_BYTES);
+    host.services().supervisor().unwell(why.into())
+}
+
 /// Stops as `cagents daemon stop` does, and answers that it does.
 fn stop(
     host: &SharedHost,
@@ -422,6 +543,11 @@ fn stop(
     };
     match response {
         ServerResponse::ShutdownOutcome(ShutdownOutcome::Accepted { .. }) => {
+            // Before the answer, since whoever has it may end the daemon at
+            // once.
+            host.lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .stay_away();
             reply(stream, &accepted());
             host.lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
