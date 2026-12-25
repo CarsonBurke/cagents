@@ -5622,6 +5622,8 @@ struct Loses {
     to: Goes,
     /// What Claude's file has of the prompt afterwards, given its row.
     saved: fn(String) -> String,
+    /// Whether Claude has a file of the conversation at all afterwards.
+    keeps_conversation: bool,
     /// Whether the file that came with the prompt is still there.
     keeps_file: bool,
 }
@@ -5670,7 +5672,10 @@ impl LimitedAgent {
             "message": {"role": "user", "content": "HOLD_UNTIL_INTERRUPT"},
         });
         let kept = std::fs::read_to_string(&path).unwrap() + &(loses.saved)(format!("{row}\n"));
-        std::fs::write(path, kept).unwrap();
+        std::fs::write(&path, kept).unwrap();
+        if !loses.keeps_conversation {
+            std::fs::remove_file(path).unwrap();
+        }
         // What names the conversation once its process is gone.
         self.chat.save_pane(self.chat.session(self.chat.chat.id));
         self.chat.courier = None;
@@ -5739,6 +5744,7 @@ fn goes_again(name: &str, to: Goes, saved: fn(String) -> String, keeps_file: boo
         key: "follow-up".into(),
         to,
         saved,
+        keeps_conversation: true,
         keeps_file,
     });
     let frame: serde_json::Value = serde_json::from_str(&prompt).unwrap();
@@ -5796,6 +5802,44 @@ fn a_prompt_half_written_when_the_power_went_goes_to_its_agent_again() {
     );
 }
 
+/// A young conversation can be gone altogether, as Claude Code doesn't flush
+/// its file either. It begins anew under the ID it had, says what was lost, and
+/// the agent gets its prompt there.
+#[test]
+fn a_conversation_lost_with_the_power_begins_anew_with_its_prompt() {
+    if isolated("host::agent_execution::continuation::tests::a_conversation_lost_with_the_power_begins_anew_with_its_prompt").is_some() {
+        return;
+    }
+    let mut agent = LimitedAgent::new(|_, _| {});
+    let (run, prompt) = agent.asked_after(Loses {
+        key: "follow-up".into(),
+        to: Goes::Power,
+        saved: |_| String::new(),
+        keeps_conversation: false,
+        keeps_file: true,
+    });
+    assert!(prompt.contains("HOLD_UNTIL_INTERRUPT"), "{prompt}");
+    assert!(prompt.contains(chat::CONTINUE_AFTER_CUT), "{prompt}");
+    let conversation = agent.chat.history(&agent.chat.accounts.default);
+    let conversation = conversation.file_stem().unwrap().to_str().unwrap();
+    let arguments = std::fs::read_to_string(agent.chat.root.join("claude-arguments")).unwrap();
+    assert!(
+        arguments.contains(&format!("--session-id={conversation}")),
+        "{arguments}"
+    );
+    assert!(!arguments.contains("--resume"), "{arguments}");
+    let handle = agent.chat.handle(session(&agent.chat.host, agent.agent));
+    let shown = handle.snapshot(None).unwrap().items;
+    assert!(
+        shown.iter().any(|item| matches!(
+            &item.content,
+            chat::ItemContent::Delivery { summary, .. } if summary.contains("were lost")
+        )),
+        "{shown:?}"
+    );
+    agent.stops(run);
+}
+
 /// It stays the message of whoever sent it.
 #[test]
 fn an_agents_prompt_lost_with_the_power_goes_again_under_its_name() {
@@ -5808,6 +5852,7 @@ fn an_agents_prompt_lost_with_the_power_goes_again_under_its_name() {
         key: crate::agent_execution::owner_run_key(sender, "next"),
         to: Goes::Power,
         saved: |_| String::new(),
+        keeps_conversation: true,
         keeps_file: true,
     });
     assert!(
@@ -5836,6 +5881,7 @@ fn goes_on_alone(name: &str, to: Goes, saved: fn(String) -> String) {
         key: "follow-up".into(),
         to,
         saved,
+        keeps_conversation: true,
         keeps_file: true,
     });
     assert!(prompt.contains(chat::CONTINUE_AFTER_CUT), "{prompt}");

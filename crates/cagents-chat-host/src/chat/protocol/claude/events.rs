@@ -380,7 +380,7 @@ impl Claude {
                 session_id,
                 history,
                 history_rest,
-                history_error,
+                history_missing,
                 restart_notice,
                 pending,
                 retired,

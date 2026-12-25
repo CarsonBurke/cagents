@@ -22,7 +22,7 @@
 //! its provider, stopped it, and waits for as long as that takes.
 
 use super::{
-    AWAITS_CONTINUATION, ExecutionError, Registry, Settler, advance_agent_run_in,
+    AWAITS_CONTINUATION, ExecutionError, Registry, Settler, UNSENT, advance_agent_run_in,
     continuation_forgone, decode, encode, holds, read_agent, read_list, readable,
     resumes_after_update, take_back_in, update_suspension,
 };
@@ -1757,6 +1757,33 @@ impl Registry {
             return Ok(None);
         }
         Ok(prompt_key(&run, left.as_ref()).map(|key| PromptAtRisk { key, went_down }))
+    }
+
+    /// Whether `agent` has a run that is yet to go on and whose prompt is
+    /// [at risk](Self::agent_run_prompt_at_risk).
+    pub(in crate::host) fn agent_prompt_at_risk(
+        &self,
+        agent: AgentId,
+        now_ms: u64,
+    ) -> Result<bool, String> {
+        let runs = self
+            .db
+            .prepare(&format!(
+                "SELECT r.id FROM agent_runs r WHERE r.agent = ?1 AND {UNSENT}"
+            ))
+            .and_then(|mut query| {
+                query
+                    .query_map([agent.to_string()], |row| row.get::<_, String>(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()
+            })
+            .map_err(|error| error.to_string())?;
+        for run in runs {
+            let run = run.parse().map_err(|_| "A run has no valid ID")?;
+            if self.agent_run_prompt_at_risk(run, now_ms)?.is_some() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Notes that `run` is about to give its conversation its prompt again, so
