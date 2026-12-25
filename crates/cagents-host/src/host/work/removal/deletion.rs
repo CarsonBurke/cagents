@@ -9,7 +9,8 @@ use std::{
 };
 
 use super::{
-    CancellationToken, ContentError, DISCARDING, abandoned_in, analysis, branch, forget_in, restore,
+    CancellationToken, ContentError, DISCARDING, UNREAD, abandoned_in, analysis, branch, forget_in,
+    judgement, restore,
 };
 use crate::{
     host::{
@@ -249,6 +250,16 @@ pub(in crate::host) fn review(
             (content, None)
         }
     };
+    let judgement = match &content {
+        Content::Inspected(inspection) => {
+            let pull_requests = host
+                .services()
+                .work()
+                .map_or(Err(UNREAD), |work| work.forge_snapshot(repository));
+            Some(judgement::judge(&pull_requests, inspection, cancellation))
+        }
+        Content::Missing { .. } | Content::Disconnected { .. } => None,
+    };
     let unpushed = record
         .head_oid
         .as_deref()
@@ -259,6 +270,7 @@ pub(in crate::host) fn review(
         unpushed,
         // Last, so it is as fresh as the review can be.
         sessions: worktree_sessions(host, client_id, folder.as_deref().unwrap_or(path))?,
+        judgement,
     })
 }
 

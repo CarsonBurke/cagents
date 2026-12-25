@@ -13,7 +13,7 @@ use crate::terminal_ipc::named::{
     ChatLatest, ChatLatestReply, ChatOpenHistory, ChatOpenHistoryReply, ChatPendingRequests,
     ChatPendingRequestsReply, ChatRunningCommands, ChatRunningCommandsReply, ChatSent,
     ChatSentReply, ChatSettle, ChatStop, ChatStopReply, ChatUnfinished, ChatUnfinishedReply,
-    CheckoutChannel, HostedChat, InterruptAgent, LimitWaits, MergePullRequest,
+    CheckoutChannel, HostedChat, InterruptAgent, JudgeWorktree, LimitWaits, MergePullRequest,
     MergePullRequestReply, MobileSession, MobileSessions, MobileSessionsV2, NamedEnvelope,
     Operation, PendingRequestLine, PhoneWatching, PhoneWatchingReply, PrepareTerminalTranscript,
     PresentNotices, PresentNoticesReply, Recorded, RecoverTerminal, RemoveAgentName,
@@ -106,6 +106,7 @@ pub(super) fn serve(
     let _custody_reply = if capability == Some(ChatOpenHistory::CAPABILITY)
         || capability == Some(crate::device_service::worktree_removal::Request::CAPABILITY)
         || capability == Some(crate::worktree_deletion::Request::CAPABILITY)
+        || capability == Some(JudgeWorktree::CAPABILITY)
         || capability == Some(crate::work::Restore::CAPABILITY)
     {
         match CustodyReply::new(host, client_id) {
@@ -277,6 +278,9 @@ fn dispatch(
         }
         Some(crate::worktree_deletion::Request::CAPABILITY) => {
             worktrees::delete(host, client_id, frame, proof, negotiated)
+        }
+        Some(JudgeWorktree::CAPABILITY) => {
+            worktrees::judge(host, client_id, frame, proof, negotiated)
         }
         Some(crate::work::Restore::CAPABILITY) => worktrees::restore(host, client_id, frame, proof),
         Some(WorktreeCreation::CAPABILITY) => {

@@ -161,6 +161,8 @@ struct Deletion {
     started_at: Instant,
     /// What the person confirmed, which a retry runs on again.
     consent: Consent,
+    /// What they said themselves about the branch, for another look.
+    branch_choice: Option<BranchChoice>,
     /// Why the last attempt failed; `None` while one is running.
     failure: Option<Failure>,
 }
@@ -323,6 +325,7 @@ impl State {
                 target: target.clone(),
                 started_at: Instant::now(),
                 consent: Consent::Device(None),
+                branch_choice: None,
                 failure: None,
             },
         );
@@ -368,6 +371,7 @@ impl State {
                 },
                 started_at: Instant::now(),
                 consent: Consent::Device(None),
+                branch_choice: None,
                 failure: Some(Failure::retry("failed")),
             },
         );
@@ -461,6 +465,9 @@ struct Costs {
     closed: Option<String>,
     /// Whether terminals are among what closes.
     terminals: bool,
+    /// Whether the service is too old to have looked for a stash, which is then
+    /// said once, however many worktrees there are.
+    unjudged: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -475,10 +482,10 @@ struct Dialog {
     /// That deletion stopped because the worktree changed, so this is a
     /// second look at it and opens on Cancel.
     changed: bool,
-    /// The person's own answer to whether this branch goes too. Until they
-    /// give one, or when the worktree is on another branch now, the review's
-    /// default stands.
-    delete_branch: Option<(String, bool)>,
+    /// The person's own answer to whether the branch goes too. Until they give
+    /// one, or once it no longer [stands](BranchChoice::stands), the review's
+    /// default does.
+    branch_choice: Option<BranchChoice>,
     /// The number of the check that was still under way when Delete was
     /// pressed. Its answer, and no other's, carries the deletion out, and only
     /// if there is nothing to show first; see
@@ -496,27 +503,68 @@ impl Dialog {
         self.opened.elapsed() < super::branch_ui::DOUBLE_PRESS
     }
 
-    /// `project` knows the pull requests that would lose the branch they merge
-    /// into here, so such a branch goes only when the person says so.
+    /// A branch that [`branch_doubts`] speak for goes only when the person says
+    /// so.
     fn deletes_branch(
         &self,
         review: &crate::worktree_deletion::Review,
         project: Option<&SidebarProject>,
     ) -> bool {
-        match &self.delete_branch {
-            Some((branch, delete))
-                if worktree_deletion::landed_branch(review) == Some(branch.as_str()) =>
-            {
-                *delete
-            }
+        match &self.branch_choice {
+            Some(choice) if choice.stands(review, project) => choice.delete,
             _ => {
                 worktree_deletion::deletes_branch_by_default(review)
-                    && !worktree_deletion::landed_branch(review)
-                        .zip(project)
-                        .is_some_and(|(branch, project)| project.pull_requests_target(branch))
+                    && branch_doubts(review, project).is_empty()
             }
         }
     }
+}
+
+/// A person's own answer to whether a branch goes with its worktree.
+#[derive(Debug, Clone)]
+struct BranchChoice {
+    branch: String,
+    delete: bool,
+    /// The [`branch_doubts`] they answered in spite of.
+    despite: Vec<String>,
+}
+
+impl BranchChoice {
+    /// Whether it is about the branch of `review`, and nothing speaks for
+    /// keeping that which they hadn't seen when they had it deleted.
+    fn stands(
+        &self,
+        review: &crate::worktree_deletion::Review,
+        project: Option<&SidebarProject>,
+    ) -> bool {
+        worktree_deletion::landed_branch(review) == Some(self.branch.as_str())
+            && (!self.delete
+                || branch_doubts(review, project)
+                    .iter()
+                    .all(|doubt| self.despite.contains(doubt)))
+    }
+}
+
+/// [`worktree_deletion::branch_doubts`], and what `project` knows of pull
+/// requests that merge into the branch: the daemon lists the person's own, and
+/// this window may have seen others.
+fn branch_doubts(
+    review: &crate::worktree_deletion::Review,
+    project: Option<&SidebarProject>,
+) -> Vec<String> {
+    let mut doubts = worktree_deletion::branch_doubts(review);
+    let named = review
+        .judgement
+        .as_ref()
+        .is_some_and(|judgement| judgement.base_of.is_some());
+    if !named
+        && worktree_deletion::landed_branch(review)
+            .zip(project)
+            .is_some_and(|(branch, project)| project.pull_requests_target(branch))
+    {
+        doubts.push("An open pull request merges into its branch.".to_owned());
+    }
+    doubts
 }
 
 #[derive(Debug, Clone)]
@@ -940,7 +988,7 @@ impl Cagents {
         let Some(target) = self.project_target(project, Some(worktree)) else {
             return Task::none();
         };
-        self.start_worktree_deletion(target, consent)
+        self.start_worktree_deletion(target, consent, None)
     }
 
     /// Apply a daemon-owned project close in every window. Channels use their
@@ -2148,7 +2196,19 @@ impl Cagents {
             }
             Action::DeleteBranchToo(branch, delete) => {
                 if let Some(dialog) = &mut self.project_ui.dialog {
-                    dialog.delete_branch = Some((branch, delete));
+                    let project = self.sidebar_model.project(dialog.target.project);
+                    let despite = dialog
+                        .target
+                        .worktree
+                        .and_then(|id| self.project_ui.deletion_checks.answer(id))
+                        .and_then(Answer::review)
+                        .map(|review| branch_doubts(review, project))
+                        .unwrap_or_default();
+                    dialog.branch_choice = Some(BranchChoice {
+                        branch,
+                        delete,
+                        despite,
+                    });
                 }
             }
             Action::ConfirmDelete => {
@@ -2190,8 +2250,12 @@ impl Cagents {
                 };
                 // Confirmed is registered: the row reports the deletion from
                 // here, so the dialog has nothing left to say.
-                self.project_ui.dialog = None;
-                let deletion = self.start_worktree_deletion(target, consent);
+                let choice = self
+                    .project_ui
+                    .dialog
+                    .take()
+                    .and_then(|dialog| dialog.branch_choice);
+                let deletion = self.start_worktree_deletion(target, consent, choice);
                 return Task::batch([deletion, self.project_dialog_closed()]);
             }
             Action::RetryDelete(id) => {
@@ -2201,8 +2265,11 @@ impl Cagents {
                 let Some(failure) = &deletion.failure else {
                     return Task::none();
                 };
-                let reconfirm = failure.reconfirm;
+                // The consent binds what the worktree holds, not what speaks for
+                // its branch, which may be new.
+                let ask = failure.reconfirm || deletion.consent.deletes_branch();
                 let consent = deletion.consent.clone();
+                let choice = deletion.branch_choice.clone();
                 let project = deletion.target.project;
                 if self.refuse_project_elsewhere(project) {
                     return Task::none();
@@ -2213,7 +2280,7 @@ impl Cagents {
                     self.dismiss_failed_worktree_deletion(id);
                     return Task::none();
                 };
-                if reconfirm {
+                if ask {
                     return self.ask_worktree_deletion(target);
                 }
                 if let Some(blocker) = self.worktree_deletion_blocker(&target) {
@@ -2225,7 +2292,7 @@ impl Cagents {
                     self.sync_worktree_operation_rows();
                     return Task::none();
                 }
-                return self.start_worktree_deletion(target, consent);
+                return self.start_worktree_deletion(target, consent, choice);
             }
             Action::Deleted {
                 target,
@@ -2474,19 +2541,12 @@ impl Cagents {
             .and_then(|deletion| deletion.failure.as_ref());
         let changed = failure.is_some_and(|failure| failure.reconfirm);
         let failure = failure.map(|failure| failure.reason.clone());
-        // Confirming again keeps what they said about the branch, if the
-        // dialog asked.
-        let delete_branch = target
+        // Confirming again keeps what they said about the branch. A tick that
+        // was there by default they never said.
+        let branch_choice = target
             .worktree
             .and_then(|id| self.project_ui.deletions.get(&id))
-            .and_then(|deletion| match &deletion.consent {
-                Consent::Review {
-                    review,
-                    delete_branch,
-                } => worktree_deletion::landed_branch(review)
-                    .map(|branch| (branch.to_owned(), *delete_branch)),
-                Consent::Device(_) => None,
-            });
+            .and_then(|deletion| deletion.branch_choice.clone());
         let check = if blocker.is_none() {
             self.check_worktree_deletion(&target)
         } else {
@@ -2497,7 +2557,7 @@ impl Cagents {
             blocker,
             failure,
             changed,
-            delete_branch,
+            branch_choice,
             delete_when_answered: None,
             opened: Instant::now(),
         });
@@ -2511,7 +2571,12 @@ impl Cagents {
     /// The workspace leaves the worktree now rather than once it is gone, so
     /// nothing the user does in the meantime lands in a directory whose
     /// sessions are being closed.
-    fn start_worktree_deletion(&mut self, target: Target, consent: Consent) -> Task<Message> {
+    fn start_worktree_deletion(
+        &mut self,
+        target: Target,
+        consent: Consent,
+        branch_choice: Option<BranchChoice>,
+    ) -> Task<Message> {
         let Some(id) = target.worktree else {
             return Task::none();
         };
@@ -2532,6 +2597,7 @@ impl Cagents {
                 target: target.clone(),
                 started_at: Instant::now(),
                 consent,
+                branch_choice,
                 failure: None,
             },
         );
@@ -3171,6 +3237,15 @@ impl Cagents {
             lost,
             closed: sessions.closed,
             terminals: sessions.terminals,
+            // The control that asks about the branch says it otherwise.
+            unjudged: !matches!(
+                telling,
+                worktree_deletion::Telling::Alone {
+                    branch_offered: true
+                }
+            ) && reviews
+                .iter()
+                .any(|review| worktree_deletion::unjudged(review)),
         })
     }
 
@@ -3221,6 +3296,11 @@ impl Cagents {
             .chain(costs.lost)
             .map(super::notice_warning)
             .chain(reviewed.kept.into_iter().map(super::notice_detail))
+            .chain(
+                costs
+                    .unjudged
+                    .then(|| super::notice_detail(worktree_deletion::STASH_UNJUDGED)),
+            )
             .chain(costs.closed.map(super::notice_body))
             .collect()
     }
@@ -3467,6 +3547,11 @@ impl Cagents {
                     branch,
                     dialog.deletes_branch(review, project),
                 ));
+                rows.extend(
+                    branch_doubts(review, project)
+                        .into_iter()
+                        .map(super::notice_detail),
+                );
             }
         }
         if let Some(reason) = workspace_hold {

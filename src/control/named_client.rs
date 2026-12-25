@@ -8,7 +8,8 @@ use crate::terminal_ipc::{
     client_session::{DeadlineReader, DeadlineWriter},
     decoding_from,
     named::{
-        Frame, NamedEnvelope, Operation, RecoverTerminal, TerminalRecoveryAttachment, read_response,
+        Frame, JudgeWorktree, JudgedWorktree, NamedEnvelope, Operation, RecoverTerminal,
+        TerminalRecoveryAttachment, read_response,
     },
     write_frame,
 };
@@ -56,6 +57,65 @@ impl ControlClient {
         Ok(self
             .request_named_until(request, deadline)?
             .map(|reply| reply.0))
+    }
+
+    /// What deleting the worktree at `path` of `repository` would lose. A
+    /// daemon that predates its [`Judgement`] answers without one; `Ok(None)`
+    /// from one that predates [`crate::worktree_deletion`].
+    ///
+    /// [`Judgement`]: crate::worktree_deletion::Judgement
+    pub fn review_worktree(
+        &mut self,
+        repository: std::path::PathBuf,
+        path: std::path::PathBuf,
+    ) -> Result<Option<Box<crate::worktree_deletion::Review>>, ControlError> {
+        use crate::worktree_deletion::{DEADLINE, Reply, Request};
+        let unexpected = || ControlError::UnexpectedMessage {
+            expected: "a worktree's review",
+            actual: "another answer",
+        };
+        let request = JudgeWorktree::Review {
+            repository: repository.clone(),
+            path: path.clone(),
+        };
+        match self.request_named_until(request, Instant::now() + DEADLINE)? {
+            Some(JudgedWorktree::Review(mut review, judgement)) => {
+                review.judgement = judgement;
+                Ok(Some(review))
+            }
+            Some(JudgedWorktree::Plan(..)) => Err(unexpected()),
+            None => match self.worktree_deletion(Request::Review { repository, path })? {
+                Some(Reply::Reviewed(review)) => Ok(Some(review)),
+                Some(_) => Err(unexpected()),
+                None => Ok(None),
+            },
+        }
+    }
+
+    /// The removal plan of the card `item`, with what it can't say. `Ok(None)`
+    /// from a daemon that gives only the plan, by `work::Request::RemovalPlan`.
+    pub fn judged_removal_plan(
+        &mut self,
+        scope: crate::work::Scope,
+        item: String,
+        fetch: bool,
+        timeout: Duration,
+    ) -> Result<
+        Option<(
+            Box<crate::work::RemovalPlan>,
+            crate::worktree_deletion::Judgement,
+        )>,
+        ControlError,
+    > {
+        let request = JudgeWorktree::Plan { scope, item, fetch };
+        match self.request_named_until(request, Instant::now() + timeout)? {
+            Some(JudgedWorktree::Plan(plan, judgement)) => Ok(Some((plan, judgement))),
+            Some(JudgedWorktree::Review(..)) => Err(ControlError::UnexpectedMessage {
+                expected: "a removal plan",
+                actual: "another answer",
+            }),
+            None => Ok(None),
+        }
     }
 
     /// Reviews or deletes one worktree for the person; see
@@ -1028,6 +1088,7 @@ mod tests {
                 merged_pull_request: None,
                 unpushed: None,
                 sessions: Vec::new(),
+                judgement: None,
             };
             let answer = Reply::Reviewed(Box::new(review));
             let expected = answer.clone();

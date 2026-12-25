@@ -12,6 +12,7 @@ use cagents::work::{
     holders::{Contributor, Holders, SendBack},
 };
 use cagents::worktree_content::Verdict;
+use cagents::worktree_deletion::Judgement;
 use cagents_work_client::{self as work_client, BOARD_TIMEOUT, FRESH_BOARD_TIMEOUT};
 
 mod holders;
@@ -25,6 +26,8 @@ const PLAN_TIMEOUT: Duration = Duration::from_secs(90);
 /// Why a daemon that predates the answer doesn't say who holds a card.
 const HOLDERS_NEED_UPDATE: &str =
     "the running background service is older than this command. Restart cagents to update it";
+/// What the plan of a daemon from before [`Judgement`] leaves out.
+const UNJUDGED: &str = "The running background service is older than this command, so it didn't look for stashed changes or for pull requests into the branch.";
 const FETCHED_PLAN_TIMEOUT: Duration = Duration::from_secs(150);
 /// Removal inspects twice, or inspects and snapshots, then gives Git up to
 /// ten minutes to delete the files.
@@ -82,6 +85,37 @@ impl Daemon {
             .read_workspace_projects()
             .map_err(protocol_error)?;
         Ok(containing(&directory, &projects))
+    }
+
+    /// The removal plan of `item`, with the daemon's judgement if it is new
+    /// enough to give one.
+    fn removal_plan(
+        &mut self,
+        scope: &Scope,
+        item: &str,
+        fetch: bool,
+    ) -> Result<(Box<RemovalPlan>, Option<Judgement>), AppError> {
+        let timeout = if fetch {
+            FETCHED_PLAN_TIMEOUT
+        } else {
+            PLAN_TIMEOUT
+        };
+        let judged = self
+            .client
+            .judged_removal_plan(scope.clone(), item.to_owned(), fetch, timeout)
+            .map_err(protocol_error)?;
+        if let Some((plan, judgement)) = judged {
+            return Ok((plan, Some(judgement)));
+        }
+        let request = Request::RemovalPlan {
+            scope: scope.clone(),
+            item: item.to_owned(),
+            fetch,
+        };
+        match self.send(request, timeout)? {
+            Response::RemovalPlan(plan) => Ok((plan, None)),
+            _ => Err(AppError::new("work", "Unexpected Work board response")),
+        }
     }
 
     fn send(&mut self, request: Request, timeout: Duration) -> Result<Response, AppError> {
@@ -614,26 +648,14 @@ fn remove(
     let mut daemon = Daemon::connect(context, false)?;
     let scope = daemon.scope(arguments.project)?;
     let item = item_argument(arguments.item.expect("clap requires one without --landed"));
-    let request = Request::RemovalPlan {
-        scope: scope.clone(),
-        item: item.clone(),
-        fetch: arguments.fetch,
-    };
-    let timeout = if arguments.fetch {
-        FETCHED_PLAN_TIMEOUT
-    } else {
-        PLAN_TIMEOUT
-    };
-    let Response::RemovalPlan(plan) = daemon.send(request, timeout)? else {
-        return Err(AppError::new("work", "Unexpected Work board response"));
-    };
+    let (plan, judgement) = daemon.removal_plan(&scope, &item, arguments.fetch)?;
     // The removal, which reads the worktree again, asks on a connection of its own.
     drop(daemon);
-    let described = plan_human(&plan);
+    let described = plan_human(&plan, judgement.as_ref());
     if arguments.dry_run {
         return Ok(CommandOutput {
             command: "work.rm",
-            data: json!({ "plan": plan, "removed": null }),
+            data: json!({ "plan": plan, "judgement": judgement, "removed": null }),
             human: described,
         });
     }
@@ -687,8 +709,8 @@ fn remove(
     };
     Ok(CommandOutput {
         command: "work.rm",
-        human: removed_human(&removed, &plan.inspection.verdict),
-        data: json!({ "plan": plan, "removed": removed }),
+        human: removed_human(&removed, &plan.inspection.verdict, judgement.as_ref()),
+        data: json!({ "plan": plan, "judgement": judgement, "removed": removed }),
     })
 }
 
@@ -763,8 +785,9 @@ fn snapshots_output(
     }
 }
 
-/// The plan's verdict, then what it counted and what removal deletes.
-fn plan_human(plan: &RemovalPlan) -> String {
+/// The plan's verdict and what the daemon's judgement adds, then what it
+/// counted and what removal deletes.
+fn plan_human(plan: &RemovalPlan, judgement: Option<&Judgement>) -> String {
     let inspection = &plan.inspection;
     let mut lines = vec![
         format!(
@@ -775,6 +798,23 @@ fn plan_human(plan: &RemovalPlan) -> String {
         ),
         plan.summary(),
     ];
+    match judgement.map(Judgement::reasons) {
+        Some(reasons) if reasons.is_empty() => {
+            // One that landed on itself, as the default branch does on its
+            // remote, stays.
+            let goes = inspection.branch.as_deref().is_some_and(|branch| {
+                inspection
+                    .landed_in
+                    .as_deref()
+                    .is_none_or(|landed| !cagents::repository::is_ref_of_branch(landed, branch))
+            });
+            if inspection.verdict == Verdict::Landed && goes {
+                lines.push("Its branch may go too.".into());
+            }
+        }
+        Some(reasons) => lines.extend(reasons.iter().map(|reason| super::format::plain(reason))),
+        None => lines.push(UNJUDGED.into()),
+    }
     if let Some(number) = plan.merged_pull_request {
         lines.push(format!("Pull request #{number} merged at this commit."));
     }
@@ -836,7 +876,7 @@ fn plan_human(plan: &RemovalPlan) -> String {
 /// What a removal did to a worktree of which its plan gave this `verdict`. The
 /// snapshot is in that device's repository alone, so the command to restore it
 /// names the device.
-fn removed_human(removed: &Removed, verdict: &Verdict) -> String {
+fn removed_human(removed: &Removed, verdict: &Verdict, judgement: Option<&Judgement>) -> String {
     let mut lines = vec![format!("Removed {}", removed.path.display())];
     if let Some(snapshot) = &removed.snapshot {
         let refname = &snapshot.refname;
@@ -860,6 +900,20 @@ fn removed_human(removed: &Removed, verdict: &Verdict) -> String {
             "The branch was kept: {}",
             super::format::plain(error)
         ));
+    }
+    // With --yes at once, nobody has seen the plan.
+    let deleted = removed.deleted_branch.is_some();
+    match judgement {
+        Some(judgement) => {
+            let said = if deleted {
+                judgement.reasons()
+            } else {
+                judgement.stashed().into_iter().collect()
+            };
+            lines.extend(said.iter().map(|reason| super::format::plain(reason)));
+        }
+        None if deleted => lines.push(UNJUDGED.into()),
+        None => {}
     }
     lines.join("\n")
 }

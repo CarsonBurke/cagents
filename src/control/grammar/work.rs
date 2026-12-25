@@ -257,7 +257,8 @@ pub struct RemoveArgs {
     /// Delete unsaved changes with the worktree.
     #[arg(long)]
     pub discard: bool,
-    /// Delete the branch too; allowed only when its work landed.
+    /// Delete the branch too; allowed only when its work landed, and not while
+    /// an open pull request merges into it.
     #[arg(long)]
     pub delete_branch: bool,
     /// Show what removal would keep and lose, and remove nothing.

@@ -825,6 +825,59 @@ fn the_branch_goes_only_once_its_work_landed() {
     });
 }
 
+/// The stash outlives the worktree, and the project says which ignored folders
+/// matter, so the review a window gets says both.
+#[test]
+fn a_review_says_what_is_stashed_and_which_ignored_folders_matter() {
+    use crate::control::ControlClient;
+    isolated(|fixture| {
+        const LIST: &str = "cagents.cleanupDisposableDirectories";
+        // This daemon has no Work board, which reads pull requests.
+        const UNREAD: &str = "Its pull requests haven't been read.";
+        std::fs::write(fixture.worktree.join("tracked"), "one\n").unwrap();
+        git(&fixture.worktree, &["add", "."]);
+        git(&fixture.worktree, &["commit", "-q", "-m", "tracked"]);
+        let judgement = fixture.review().judgement.unwrap();
+        assert_eq!(judgement.reasons(), [UNREAD]);
+        assert!(judgement.disposable.unwrap().contains(&"target".to_owned()));
+
+        std::fs::write(fixture.worktree.join("tracked"), "two\n").unwrap();
+        git(&fixture.worktree, &["stash", "push", "-q"]);
+        git(&fixture.root, &["config", "--local", LIST, r#"["out"]"#]);
+        let (client, peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let host = Arc::clone(&fixture.host);
+        let server = std::thread::spawn(move || super::super::serve_fixture_user(peer, 3, host));
+        let mut client = ControlClient::from_stream(client).unwrap();
+        let review = client
+            .review_worktree(fixture.root.clone(), fixture.worktree.clone())
+            .unwrap()
+            .unwrap();
+        let judgement = review.judgement.clone().unwrap();
+        assert_eq!(
+            judgement.reasons(),
+            ["It has changes stashed on its branch.", UNREAD]
+        );
+        assert_eq!(judgement.disposable, Some(vec!["out".to_owned()]));
+        // A window from before it gets the review it knows.
+        let ask = Request::Review {
+            repository: fixture.root.clone(),
+            path: fixture.worktree.clone(),
+        };
+        let older = client.worktree_deletion(ask).unwrap();
+        let expected = Review {
+            judgement: None,
+            ..*review
+        };
+        assert_eq!(older, Some(Reply::Reviewed(Box::new(expected))));
+        drop(client);
+        server.join().unwrap();
+
+        // A list that can't be read passes over nothing.
+        git(&fixture.root, &["config", "--local", LIST, "x"]);
+        assert_eq!(fixture.review().judgement.unwrap().disposable, None);
+    });
+}
+
 #[test]
 fn an_agent_cannot_delete_a_worktree() {
     use crate::control::{ControlClient, ControlError};

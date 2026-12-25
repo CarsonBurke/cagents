@@ -7,6 +7,7 @@ mod branch;
 mod clearing;
 pub(in crate::host) mod deletion;
 mod generated;
+mod judgement;
 mod landing;
 pub(in crate::host) mod restore;
 
@@ -17,13 +18,18 @@ pub(super) use clearing::Stays;
 pub(super) use generated::handmade;
 pub(super) use landing::several_repositories;
 
-use super::{Handle, SharedHost, agent_execution};
+use super::{Handle, SharedHost, agent_execution, forge};
 use crate::{
     repository::CancellationToken,
     work::{Item, Keep, Removal, RemovalPlan, Removed, SavedSnapshot, Scope},
     worktree_cleanup::{Survey, WRITTEN_MEANWHILE},
     worktree_content::{self, Inspection, SNAPSHOT_REFS, Verdict},
+    worktree_deletion::Judgement,
 };
+
+/// What [`Handle::forge_snapshot`] knows of a project.
+type PullRequests = Result<Option<std::sync::Arc<forge::Snapshot>>, &'static str>;
+const UNREAD: &str = "its pull requests haven't been read";
 
 const FETCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 const CHANGED: &str = "The worktree changed since its removal plan; review the new plan and retry";
@@ -76,6 +82,35 @@ impl Handle {
         let inspection = analysis::inspect(&subject.request, &self.0.cancellation)
             .map_err(|error| error.to_string())?;
         Ok(subject.plan(inspection))
+    }
+
+    /// [`Self::removal_plan`] with what the plan itself can't say.
+    pub(in crate::host) fn judged_removal_plan(
+        &self,
+        host: &SharedHost,
+        scope: &Scope,
+        name: &str,
+        fetch: bool,
+    ) -> Result<(RemovalPlan, Judgement), String> {
+        let plan = self.removal_plan(host, scope, name, fetch)?;
+        let judgement = judgement::judge(
+            &self.forge_snapshot(&plan.project),
+            &plan.inspection,
+            &self.0.cancellation,
+        );
+        Ok((plan, judgement))
+    }
+
+    /// The pull requests last read of `project`: `None` when it isn't on
+    /// GitHub, and an error while it is and none have been read.
+    fn forge_snapshot(&self, project: &Path) -> PullRequests {
+        let shared = self.shared();
+        let tracked = shared.projects.get(project).ok_or(UNREAD)?;
+        match &tracked.snapshot {
+            Some(snapshot) => Ok(Some(snapshot.clone())),
+            None if tracked.forge == crate::work::Forge::NotGitHub => Ok(None),
+            None => Err(UNREAD),
+        }
     }
 
     pub(super) fn remove(&self, host: &SharedHost, removal: &Removal) -> Result<Removed, String> {
@@ -197,12 +232,22 @@ impl Handle {
         if removal.delete_branch
             && let Some(branch) = branch
         {
-            match branch::delete_landed(
-                &subject.item.project,
-                &branch,
-                head.as_deref(),
-                cancellation,
-            ) {
+            let base_of = self
+                .forge_snapshot(&subject.item.project)
+                .ok()
+                .flatten()
+                .and_then(|snapshot| snapshot.merging_into(&branch));
+            let deleted = match base_of {
+                // More is still to come into it.
+                Some(number) => Err(format!("open pull request #{number} merges into {branch}")),
+                None => branch::delete_landed(
+                    &subject.item.project,
+                    &branch,
+                    head.as_deref(),
+                    cancellation,
+                ),
+            };
+            match deleted {
                 Ok(()) => removed.deleted_branch = Some(branch),
                 Err(error) => removed.branch_error = Some(error),
             }
@@ -291,7 +336,7 @@ impl Handle {
         head: Option<&str>,
     ) -> Result<(worktree_content::Request, Option<u64>), String> {
         let merged = branch.and_then(|branch| {
-            let snapshot = self.shared().projects.get(project)?.snapshot.clone()?;
+            let snapshot = self.forge_snapshot(project).ok().flatten()?;
             snapshot
                 .for_branch(branch, head)
                 .filter(|pull_request| {

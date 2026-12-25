@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     work::{Activity, Column, Head, ItemKey, PullRequest},
-    worktree_content::IgnoredEntry,
+    worktree_content::{IgnoredEntry, Inspection},
 };
 
 /// A plan by which removing the worktree loses nothing.
@@ -41,8 +41,7 @@ fn entry(path: &str, directory: bool) -> IgnoredEntry {
 
 #[test]
 fn only_a_worktree_that_loses_nothing_goes() {
-    const MAIN: Option<&str> = Some("refs/remotes/origin/main");
-    let loses = |change: fn(&mut Inspection)| loses(&plan(change), MAIN);
+    let loses = |change: fn(&mut Inspection)| loses(&plan(change));
     assert_eq!(loses(|_| {}), None);
     assert!(
         loses(|found| found.verdict = Verdict::Unsaved {
@@ -57,11 +56,6 @@ fn only_a_worktree_that_loses_nothing_goes() {
     assert!(loses(|found| found.nested = vec!["clone".into()]).is_some());
     assert!(loses(|found| found.filtered = vec!["a.ipynb".into()]).is_some());
     assert!(loses(|found| found.token = None).is_some());
-    // The branch a pull request merged into may go without reaching main.
-    assert_eq!(
-        loses(|found| found.landed_in = Some("refs/remotes/origin/part-1".into())).unwrap(),
-        "it landed in origin/part-1, not in the default branch"
-    );
 }
 
 #[test]
