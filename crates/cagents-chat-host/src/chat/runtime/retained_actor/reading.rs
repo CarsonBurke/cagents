@@ -103,6 +103,9 @@ impl Told for Resident {
     }
 }
 
+/// What a [`Snapshot`] is worth nothing without.
+const SNAPSHOT_ESSENTIAL: &[&str] = &["session_id", "native_continuity"];
+
 impl Told for Snapshot {
     fn requests(&self) -> &[Request] {
         &self.requests
@@ -114,7 +117,7 @@ impl Told for Snapshot {
         if let Some(Value::Array(subagents)) = told.get_mut("subagents") {
             subagents.iter_mut().for_each(read_items);
         }
-        leave_out(&mut told, &["session_id", "native_continuity"])
+        leave_out(&mut told, SNAPSHOT_ESSENTIAL)
     }
 }
 
@@ -339,6 +342,8 @@ pub(super) fn told<'de, D: Deserializer<'de>, T: Told>(deserializer: D) -> Resul
 }
 
 /// What a helper presents of its conversation to whoever looks at it.
+// Never stored: whoever asked for it takes it apart at once.
+#[allow(clippy::large_enum_variant)]
 pub(super) enum Presented {
     Known(ServerResponse),
     /// What changed, in words this version doesn't all know. A change is
@@ -351,6 +356,7 @@ impl<'de> Deserialize<'de> for Presented {
         /// [`ServerResponse`], as far as a conversation is presented with it.
         #[derive(Deserialize)]
         #[serde(rename_all = "snake_case")]
+        #[allow(clippy::large_enum_variant)]
         enum Response {
             ChatSnapshot {
                 chat_id: TerminalId,
@@ -376,8 +382,9 @@ impl<'de> Deserialize<'de> for Presented {
     }
 }
 
-/// What changed, unless this version doesn't know a word of it outside a
-/// request, which itself says that it isn't read whole.
+/// What changed, unless this version doesn't know a word of the messages in
+/// it. What goes with them is told whole each time, so of that it is read as
+/// far as it is known, as in a [`Snapshot`].
 fn read_change(told: &RawValue) -> Option<Presentation> {
     #[derive(Deserialize)]
     struct Changed {
@@ -391,7 +398,9 @@ fn read_change(told: &RawValue) -> Option<Presentation> {
         return Some(read);
     }
     let mut told: Value = serde_json::from_str(told.get()).ok()?;
-    read_requests(told.get_mut("metadata")?);
+    let metadata = told.get_mut("metadata")?;
+    read_requests(metadata);
+    leave_out::<Snapshot>(metadata, SNAPSHOT_ESSENTIAL).ok()?;
     Presentation::deserialize(told).ok()
 }
 

@@ -330,6 +330,16 @@ fn what_changed_is_read_whole_or_asked_for_again() {
     assert!(more.metadata.requests[0].is_unread());
     assert_eq!(more.changes, known.changes);
 
+    // Nor is a word beside the messages a reason to ask for all of them.
+    let mut doing = change.clone();
+    doing["chat_update"]["update"]["metadata"]["activity"] = json!("Dreaming");
+    let doing = read(&doing).unwrap();
+    assert_eq!(doing.metadata.activity, ActivityState::Unknown);
+    assert_eq!(doing.changes, known.changes);
+    let mut whose = change.clone();
+    whose["chat_update"]["update"]["metadata"]["native_continuity"] = json!("Telepathic");
+    assert!(read(&whose).is_none());
+
     let mut drawn = change.clone();
     drawn["chat_update"]["update"]["changes"][0]["Replace"]["content"] =
         json!({"Hologram": {"depth": 3}});
