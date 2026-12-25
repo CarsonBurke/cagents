@@ -27,6 +27,7 @@ pub(in crate::host) struct RepositoryChanges(Mutex<Changes>);
 struct Changes {
     running: HashMap<Uuid, CancellationToken>,
     early: VecDeque<(Uuid, Instant)>,
+    checkouts: usize,
 }
 
 /// A change that can be cancelled until this is dropped.
@@ -35,6 +36,10 @@ pub(in crate::host) struct Running {
     operation: Uuid,
     cancellation: CancellationToken,
 }
+
+/// A pull request being checked out, until this is dropped.
+#[must_use = "the checkout counts as over when this is dropped"]
+pub(in crate::host) struct CheckingOut(Arc<RepositoryChanges>);
 
 impl RepositoryChanges {
     fn changes(&self) -> MutexGuard<'_, Changes> {
@@ -60,6 +65,18 @@ impl RepositoryChanges {
             operation,
             cancellation,
         })
+    }
+
+    /// Registers a checkout, which holds off a shutdown or an upgrade without
+    /// holding the control gate. The caller holds shared admission, so one
+    /// admitted before it refuses it and a later one sees it.
+    pub(in crate::host) fn check_out(self: &Arc<Self>) -> CheckingOut {
+        self.changes().checkouts += 1;
+        CheckingOut(Arc::clone(self))
+    }
+
+    pub(in crate::host) fn checking_out(&self) -> bool {
+        self.changes().checkouts > 0
     }
 
     pub(in crate::host) fn cancel(&self, operation: Uuid) -> Cancel {
@@ -96,6 +113,12 @@ impl Running {
 impl Drop for Running {
     fn drop(&mut self) {
         self.changes.changes().running.remove(&self.operation);
+    }
+}
+
+impl Drop for CheckingOut {
+    fn drop(&mut self) {
+        self.0.changes().checkouts -= 1;
     }
 }
 
@@ -141,6 +164,18 @@ mod tests {
         let running = changes.begin(operation).unwrap();
         assert!(running.cancellation().is_cancelled());
         assert!(changes.changes().early.is_empty());
+    }
+
+    #[test]
+    fn a_checkout_counts_until_the_last_one_is_over() {
+        let changes = Arc::new(RepositoryChanges::default());
+        assert!(!changes.checking_out());
+        let first = changes.check_out();
+        let second = changes.check_out();
+        drop(first);
+        assert!(changes.checking_out());
+        drop(second);
+        assert!(!changes.checking_out());
     }
 
     #[test]

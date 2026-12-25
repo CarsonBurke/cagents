@@ -6004,6 +6004,7 @@ mod tests {
             &[
                 r#"{"Run":{"operation":"00000000-0000-0000-0000-000000000007","request":"{\"Fetch\":{\"worktree\":\"/project\",\"remote\":\"origin\"}}"}}"#,
                 r#"{"Cancel":{"operation":"00000000-0000-0000-0000-000000000007"}}"#,
+                r#"{"CheckOut":{"operation":"00000000-0000-0000-0000-000000000007","plan":{"request":{"repository":"/project","worktree":"/project/feature","branch":"feature","head_repository":{"host":"fixture.invalid","port":null,"owner":"owner","name":"repo"},"head_branch":"feature","head_branch_deleted":false,"expected_head":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","remote":"origin","tracking":"RemoteBranch"},"path":"/project/feature","local_head":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","disposition":"FastForward","notice":"notice","evidence":"evidence"}}}"#,
             ],
             |text| {
                 let request = repository_change::Request::decode(text)?;
@@ -6017,6 +6018,7 @@ mod tests {
                 r#"{"Answered":"{\"Mutation\":{\"outcome\":\"applied\",\"paths\":[]}}"}"#,
                 r#"{"Cancel":"Stopping"}"#,
                 r#"{"Cancel":"NotRunning"}"#,
+                r#"{"CheckedOut":{"disposition":"FastForward","path":"/project/feature","branch":"feature","head":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","upstream":"origin/feature"}}"#,
             ],
             |text| {
                 let reply = repository_change::Reply::decode(text)?;

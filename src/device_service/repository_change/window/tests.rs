@@ -13,6 +13,9 @@ use crate::{
 
 const SOON: Duration = Duration::from_secs(20);
 
+const PLAN: &str = r#"{"request":{"repository":"/project","worktree":"/project/feature","branch":"feature","head_repository":{"host":"fixture.invalid","port":null,"owner":"owner","name":"repo"},"head_branch":"feature","head_branch_deleted":false,"expected_head":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","remote":"origin","tracking":"RemoteBranch"},"path":"/project/feature","local_head":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","disposition":"FastForward","notice":"notice","evidence":"evidence"}"#;
+const RECEIPT: &str = r#"{"disposition":"FastForward","path":"/project/feature","branch":"feature","head":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","upstream":"origin/feature"}"#;
+
 /// The device's end of one connection.
 struct Peer {
     stream: UnixStream,
@@ -29,12 +32,16 @@ fn proof() -> HostSessionProof {
 
 /// A device whose every connection arrives at the receiver, greeted.
 fn device(stops_changes: bool) -> (Connect, mpsc::Receiver<Peer>) {
+    device_supporting(stops_changes.then(Capabilities::supported))
+}
+
+fn device_supporting(capabilities: Option<Capabilities>) -> (Connect, mpsc::Receiver<Peer>) {
     let (greeted, peers) = mpsc::channel();
     let connect = move || {
         let (client, stream) = UnixStream::pair().unwrap();
         let greeted = greeted.clone();
         let greeting = thread::spawn(move || {
-            let _ = greeted.send(Peer::greet(stream, stops_changes));
+            let _ = greeted.send(Peer::greet(stream, capabilities));
         });
         let client = ControlClient::from_stream(client).map_err(|error| error.to_string());
         greeting.join().unwrap();
@@ -44,7 +51,7 @@ fn device(stops_changes: bool) -> (Connect, mpsc::Receiver<Peer>) {
 }
 
 impl Peer {
-    fn greet(mut stream: UnixStream, stops_changes: bool) -> Self {
+    fn greet(mut stream: UnixStream, capabilities: Option<Capabilities>) -> Self {
         stream.set_read_timeout(Some(SOON)).unwrap();
         let hello: ClientEnvelope = read_frame(&mut stream).unwrap().unwrap();
         let welcome = ServerEnvelope {
@@ -58,8 +65,8 @@ impl Peer {
                 },
             },
         };
-        if stops_changes {
-            write_frame(&mut stream, &Capabilities::supported().with_frame(welcome)).unwrap();
+        if let Some(capabilities) = capabilities {
+            write_frame(&mut stream, &capabilities.with_frame(welcome)).unwrap();
         } else {
             write_frame(&mut stream, &welcome).unwrap();
         }
@@ -112,7 +119,23 @@ impl Peer {
 /// made by it.
 fn change_over(connect: Connect, cancel: &CancellationToken) -> Result<String, Failure> {
     let to_cancel = Arc::clone(&connect);
-    change_through("commit".into(), cancel, &*connect, to_cancel)
+    change_through(Command("commit".into()), cancel, &*connect, to_cancel)
+}
+
+fn check_out_over(
+    connect: Connect,
+    cancel: &CancellationToken,
+) -> Result<VerifiedPrCheckout, Failure> {
+    let to_cancel = Arc::clone(&connect);
+    change_through(Checkout(plan()), cancel, &*connect, to_cancel)
+}
+
+fn plan() -> ExistingPrCheckoutPlan {
+    serde_json::from_str(PLAN).unwrap()
+}
+
+fn receipt() -> VerifiedPrCheckout {
+    serde_json::from_str(RECEIPT).unwrap()
 }
 
 type Changing = thread::JoinHandle<Result<String, Failure>>;
@@ -242,7 +265,10 @@ fn only_a_session_authenticates_before_it_cancels() {
     let socket = directory.path().join("daemon.sock");
     let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
     let device = thread::spawn(move || {
-        let mut peer = Peer::greet(listener.accept().unwrap().0, true);
+        let mut peer = Peer::greet(
+            listener.accept().unwrap().0,
+            Some(Capabilities::supported()),
+        );
         let Frame::Baseline(envelope) = peer.frame() else {
             panic!("a session cancels nothing before it authenticates");
         };
@@ -315,4 +341,103 @@ fn a_change_cancelled_first_is_never_sent() {
         Err(Failure::Failed(_))
     ));
     assert!(peers.try_recv().is_err());
+}
+
+type CheckingOut = thread::JoinHandle<Result<VerifiedPrCheckout, Failure>>;
+
+fn begin_checkout(
+    cancel: &CancellationToken,
+) -> (CheckingOut, mpsc::Receiver<Peer>, Peer, u64, Uuid) {
+    let (connect, peers) = device(true);
+    let cancel = cancel.clone();
+    let checking_out = thread::spawn(move || check_out_over(connect, &cancel));
+    let mut peer = peers.recv_timeout(SOON).unwrap();
+    let (
+        id,
+        Request::CheckOut {
+            operation,
+            plan: asked,
+        },
+    ) = peer.request()
+    else {
+        panic!("expected the checkout itself first");
+    };
+    assert_eq!(*asked, plan());
+    (checking_out, peers, peer, id, operation)
+}
+
+#[test]
+fn cancelling_a_checkout_waits_for_what_became_of_it() {
+    // It may have finished first, which the device then says.
+    for finished in [false, true] {
+        let cancel = CancellationToken::new();
+        let (checking_out, peers, mut run, id, operation) = begin_checkout(&cancel);
+        cancel.cancel();
+        let mut stopping = peers.recv_timeout(SOON).unwrap();
+        let (stop_id, request) = stopping.request();
+        assert_eq!(request, Request::Cancel { operation });
+        stopping.answer(stop_id, &Reply::Cancel(Cancel::Stopping));
+        assert!(!checking_out.is_finished());
+        if finished {
+            run.answer(id, &Reply::CheckedOut(Box::new(receipt())));
+            assert_eq!(checking_out.join().unwrap(), Ok(receipt()));
+        } else {
+            run.refuse(id, ProtocolErrorCode::InvalidRequest);
+            assert_eq!(
+                checking_out.join().unwrap(),
+                Err(Failure::Failed("No.".into()))
+            );
+        }
+    }
+}
+
+#[test]
+fn a_checkout_whose_answer_is_lost_may_have_finished() {
+    let cancel = CancellationToken::new();
+    let (checking_out, _peers, run, ..) = begin_checkout(&cancel);
+    cancel.cancel();
+    drop(run);
+    assert!(matches!(
+        checking_out.join().unwrap(),
+        Err(Failure::Unknown(_))
+    ));
+}
+
+/// A device that predates cancelling checks out as it always did.
+#[test]
+fn an_older_device_is_asked_to_check_out_as_before() {
+    let older = Capabilities::supported().without(Capability::RepositoryChange);
+    let (connect, peers) = device_supporting(Some(older));
+    let checking_out = thread::spawn(move || check_out_over(connect, &CancellationToken::new()));
+    let mut peer = peers.recv_timeout(SOON).unwrap();
+    let Frame::Named(frame) = peer.frame() else {
+        panic!("expected the request the older device knows");
+    };
+    assert_eq!(frame.capability(), Some(WorktreeCreation::CAPABILITY));
+    let WorktreeCreation(request) = frame.decode_payload().unwrap();
+    assert_eq!(
+        request,
+        worktree_creation::Request::ReconcilePullRequest(Box::new(plan()))
+            .encode()
+            .unwrap()
+    );
+    let reply = worktree_creation::Reply::Reconciled(Box::new(receipt()))
+        .encode()
+        .unwrap();
+    let reply = NamedEnvelope::new(
+        PROTOCOL_VERSION,
+        frame.request_id,
+        proof(),
+        WorktreeCreation::CAPABILITY,
+        reply,
+    )
+    .unwrap();
+    write_frame(&mut peer.stream, &reply.wire()).unwrap();
+    assert_eq!(checking_out.join().unwrap(), Ok(receipt()));
+
+    let (connect, _peers) = device(false);
+    assert!(matches!(
+        check_out_over(connect, &CancellationToken::new()),
+        Err(Failure::Failed(reason)) if reason.contains(worktree_creation::CANNOT_CHECK_OUT)
+    ));
 }

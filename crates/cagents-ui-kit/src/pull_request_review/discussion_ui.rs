@@ -310,6 +310,9 @@ const UNREAD: &str =
 const UNSAVED: &str = "Your review draft couldn't be saved. The reason and Retry saving draft are at the top of the pull request's page.";
 const SAVING: &str = "Your review draft is still being saved. Try again in a moment.";
 const CHECKING_OUT: &str = "This pull request is still being checked out. Try again once it's done, or press Cancel checkout above the review's files. If they're hidden, press Show review files first.";
+/// [`CHECKING_OUT`] on a device that runs a checkout to its end.
+const CHECKING_OUT_TO_ITS_END: &str =
+    "This pull request is still being checked out. Try again once it's done.";
 
 pub(super) struct DiscussionState {
     revision: u64,
@@ -783,7 +786,12 @@ impl State {
 
     pub(super) fn block_discussion_navigation(&mut self) -> bool {
         if self.existing_checkout.busy() {
-            self.notice = Some(CHECKING_OUT.into());
+            let message = if self.existing_checkout.cancellable() {
+                CHECKING_OUT
+            } else {
+                CHECKING_OUT_TO_ITS_END
+            };
+            self.notice = Some(message.into());
             return true;
         }
         let message = if self.discussion.busy {

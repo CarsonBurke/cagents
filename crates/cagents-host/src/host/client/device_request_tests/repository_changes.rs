@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use uuid::Uuid;
 
 /// Long before a request that should be answered isn't.
-const SOON: Duration = Duration::from_secs(60);
+pub(super) const SOON: Duration = Duration::from_secs(60);
 
 /// Outlasts anything a test waits for, and ends by itself before the test's
 /// own process is given up on.
@@ -42,12 +42,22 @@ fn staged_behind_hook(root: &Path, script: &str) {
 }
 
 /// [`wait_until`] for what a loaded machine may take long to do.
-fn eventually(ready: impl Fn() -> bool) {
+pub(super) fn eventually(ready: impl Fn() -> bool) {
     let deadline = Instant::now() + SOON;
     while !ready() {
         assert!(Instant::now() < deadline, "it never happened");
         std::thread::sleep(Duration::from_millis(10));
     }
+}
+
+/// Waits for the process whose number `written` holds to have ended.
+pub(super) fn ended(written: &Path) {
+    let process = std::fs::read_to_string(written).unwrap();
+    // Whoever adopted it may not have reaped it yet.
+    eventually(|| {
+        std::fs::read_to_string(format!("/proc/{}/stat", process.trim()))
+            .map_or(true, |stat| stat.contains(") Z "))
+    });
 }
 
 fn hook_ran(root: &Path) -> bool {
@@ -70,7 +80,7 @@ fn commit(root: &Path, operation: Uuid) -> Request {
     }
 }
 
-fn ask(
+pub(super) fn ask(
     client: &mut ControlClient,
     request: &Request,
     within: Duration,
@@ -142,12 +152,7 @@ fn a_window_cancels_its_commit_from_another_connection_while_a_shutdown_waits() 
             server.join().unwrap();
             authenticating_server.join().unwrap();
         });
-        let hook = std::fs::read_to_string(root.join(".git/hook-ran")).unwrap();
-        // Whoever adopted it may not have reaped it yet.
-        eventually(|| {
-            std::fs::read_to_string(format!("/proc/{}/stat", hook.trim()))
-                .map_or(true, |stat| stat.contains(") Z "))
-        });
+        ended(&root.join(".git/hook-ran"));
         assert_eq!(git(&root, &["rev-parse", "HEAD"]), before);
         assert_eq!(git(&root, &["diff", "--cached", "--name-only"]), "file");
         assert!(!root.join(".git/index.lock").exists());

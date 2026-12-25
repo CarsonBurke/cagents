@@ -3,9 +3,14 @@
 
 use super::super::agent_execution::terminals;
 use super::*;
-use crate::device_service::{
-    self,
-    repository_change::{Reply, Request},
+use crate::{
+    device_service::{
+        self,
+        repository_change::{Reply, Request},
+    },
+    host::repository_changes::Running,
+    process::CancellationToken,
+    repository::{ExistingPrCheckoutPlan, VerifiedPrCheckout},
 };
 use uuid::Uuid;
 
@@ -35,6 +40,9 @@ pub(super) fn answer(
         Request::Run { operation, request } => {
             Reply::Answered(run(host, client_id, operation, &request)?)
         }
+        Request::CheckOut { operation, plan } => {
+            Reply::CheckedOut(Box::new(check_out(host, client_id, operation, &plan)?))
+        }
         Request::Cancel { operation } => {
             // Never waits for the gate, nor for a daemon that is closing: what
             // both wait for may be the very change this stops. Nor has its
@@ -49,6 +57,35 @@ pub(super) fn answer(
         .map_err(|message| ProtocolError::new(ProtocolErrorCode::Internal, message, false))
 }
 
+/// Names a change that `baseline` admits, so that it can be cancelled. Only a
+/// caller that may make the change may have its name kept.
+fn begin(
+    host: &SharedHost,
+    client_id: ClientId,
+    operation: Uuid,
+    baseline: &ClientRequest,
+) -> Result<Running, ProtocolError> {
+    terminals::admit(host, client_id, baseline)?;
+    host.services()
+        .repository_changes()
+        .begin(operation)
+        .ok_or_else(|| refused("This change is already running.".into()))
+}
+
+/// Admission for a change that `arrived` then and may be cancelled meanwhile.
+/// A connection that ends doesn't cancel it.
+fn enter<'gate>(
+    gate: &'gate ControlGate,
+    arrived: Instant,
+    cancellation: &CancellationToken,
+) -> Result<Shared<'gate>, ProtocolError> {
+    gate.shared_until_while_connected(arrived + ADMITTED_WITHIN, || cancellation.is_cancelled())
+        .map_err(|failure| match failure {
+            WaitFailure::Busy => control_gate::busy(),
+            WaitFailure::Abandoned => refused("It was cancelled before it began.".into()),
+        })
+}
+
 fn run(
     host: &SharedHost,
     client_id: ClientId,
@@ -57,24 +94,32 @@ fn run(
 ) -> Result<String, ProtocolError> {
     let arrived = Instant::now();
     let baseline = baseline();
-    // Only a caller that may make the change may have its name kept.
-    terminals::admit(host, client_id, &baseline)?;
-    let running = host
-        .services()
-        .repository_changes()
-        .begin(operation)
-        .ok_or_else(|| refused("This change is already running.".into()))?;
-    let cancellation = running.cancellation();
+    let running = begin(host, client_id, operation, &baseline)?;
     let gate = control_gate(host);
     // Held to the end, as for the request that can't be cancelled, so that
-    // the daemon doesn't close under Git. A connection that ends doesn't
-    // cancel the change.
-    let _shared = gate
-        .shared_until_while_connected(arrived + ADMITTED_WITHIN, || cancellation.is_cancelled())
-        .map_err(|failure| match failure {
-            WaitFailure::Busy => control_gate::busy(),
-            WaitFailure::Abandoned => refused("It was cancelled before it began.".into()),
-        })?;
+    // the daemon doesn't close under Git.
+    let _shared = enter(&gate, arrived, running.cancellation())?;
     admit_shared_request(host, client_id, &baseline)?;
-    cagents_source_control::device::change(request, arrived, cancellation).map_err(refused)
+    cagents_source_control::device::change(request, arrived, running.cancellation())
+        .map_err(refused)
+}
+
+/// Unlike [`run`], leaves the gate while Git works: a fetch can take minutes,
+/// and a running checkout refuses a shutdown or an upgrade by itself.
+fn check_out(
+    host: &SharedHost,
+    client_id: ClientId,
+    operation: Uuid,
+    plan: &ExistingPrCheckoutPlan,
+) -> Result<VerifiedPrCheckout, ProtocolError> {
+    let arrived = Instant::now();
+    let baseline = worktree_creation::changing(&plan.request().repository);
+    let running = begin(host, client_id, operation, &baseline)?;
+    let _checkout = {
+        let gate = control_gate(host);
+        let _shared = enter(&gate, arrived, running.cancellation())?;
+        admit_shared_request(host, client_id, &baseline)?;
+        host.services().repository_changes().check_out()
+    };
+    crate::worktree_creation::reconcile_pull_request(plan, running.cancellation()).map_err(refused)
 }

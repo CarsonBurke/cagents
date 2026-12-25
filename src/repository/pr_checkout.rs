@@ -48,6 +48,10 @@ pub enum PrCheckoutDisposition {
     FastForwardAndRepair,
 }
 
+/// All there is to say of a checkout that was cancelled before it changed
+/// anything and left nothing behind.
+pub const CHECKOUT_CANCELLED: &str = "The checkout was cancelled. Nothing was changed.";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PrCheckoutFailureKind {
     Refused,
@@ -74,6 +78,21 @@ impl PrCheckoutFailure {
             detail: detail.to_string(),
             path: path.to_owned(),
             retained_ref: None,
+        }
+    }
+
+    /// Of a checkout cancelled before it changed anything. `left_running` is
+    /// whether something it started, which a cancel can't reach, runs on.
+    fn cancelled(path: &Path, left_running: bool) -> Self {
+        if left_running {
+            Self::refused(
+                path,
+                format!(
+                    "{CHECKOUT_CANCELLED} Something it started is still running and wasn't stopped, such as a program left by a Git hook or Git's credential cache. It may still change the worktree."
+                ),
+            )
+        } else {
+            Self::refused(path, CHECKOUT_CANCELLED)
         }
     }
 }
@@ -281,6 +300,10 @@ impl<E: ProcessExecutor> RepositoryService<E> {
 
     /// Execute a confirmed plan. Refusal and partial outcomes never authorize
     /// opening a checkout as if it matched the reviewed pull-request head.
+    ///
+    /// Cancelling ends it until it begins to change the checkout or its
+    /// configuration, and leaves nothing of it behind. After that it runs to
+    /// its end, since stopping partway would leave a person to sort it out.
     pub fn reconcile_existing_pr_checkout(
         &self,
         plan: &ExistingPrCheckoutPlan,

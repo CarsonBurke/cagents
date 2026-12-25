@@ -2,7 +2,11 @@
 //! out here, or asked of the selected device.
 
 use super::*;
-use crate::{device_service::Unanswered, repository::WorktreeOperationState, terminal_ipc::named};
+use crate::{
+    device_service::{Unanswered, repository_change},
+    repository::WorktreeOperationState,
+    terminal_ipc::named,
+};
 use std::{sync::mpsc, time::Duration};
 
 /// How soon, and at the longest, a cancelled setup is cancelled again while
@@ -12,7 +16,7 @@ const CANCEL_AGAIN_AT_MOST: Duration = Duration::from_secs(8);
 
 /// Follows "NAME runs an older cagents that".
 const CANNOT_CREATE: &str = "can't set up and follow a new worktree for another computer";
-const CANNOT_CHECK_OUT: &str = "can't check a pull request out for another computer";
+pub(crate) const CANNOT_CHECK_OUT: &str = "can't check a pull request out for another computer";
 
 fn ask(request: &Request, cancel: &CancellationToken) -> Result<Reply, Unanswered> {
     let (within, cannot) = match request {
@@ -232,6 +236,24 @@ pub fn prepare_pull_request(
     }
 }
 
+/// Why [`reconcile_confirmed_pull_request`] runs to its end whatever is asked,
+/// as the device said when the checkout was prepared, or nothing where it can
+/// be cancelled.
+pub fn checkout_runs_to_its_end() -> Option<String> {
+    let device = crate::device::selected()?;
+    (!repository_change::device_stops_changes()).then(|| runs_to_its_end(&device.name))
+}
+
+/// Said while the checkout runs, which updating `device` could cut short.
+fn runs_to_its_end(device: &str) -> String {
+    format!(
+        "{device} runs an older cagents that can't cancel a checkout, so this one runs to its end. \
+         Once it's done, run `cagents device update {device}`."
+    )
+}
+
+/// Checks out what `plan` was confirmed for. Cancelling it leaves the checkout
+/// as it was, or lets it finish where it had begun to change that.
 pub fn reconcile_confirmed_pull_request(
     plan: &ExistingPrCheckoutPlan,
     cancel: &CancellationToken,
@@ -239,14 +261,16 @@ pub fn reconcile_confirmed_pull_request(
     if !crate::device::is_remote() {
         return reconcile_pull_request(plan, cancel);
     }
-    // Never hung up on: it changes a checkout, and only its answer says how
-    // far it got.
-    match ask(
-        &Request::ReconcilePullRequest(Box::new(plan.clone())),
-        &CancellationToken::new(),
-    )? {
-        Reply::Reconciled(receipt) => Ok(*receipt),
-        reply => unexpected(reply).map_err(String::from),
+    repository_change::check_out(plan, cancel).map_err(checkout_failure)
+}
+
+/// Only its answer says how far a checkout got.
+fn checkout_failure(failure: repository_change::Failure) -> String {
+    match failure {
+        repository_change::Failure::Failed(reason) => reason,
+        repository_change::Failure::Unknown(reason) => {
+            format!("{reason} The checkout may or may not have finished.")
+        }
     }
 }
 
@@ -443,6 +467,16 @@ mod tests {
             self.asked.push(request.clone());
             self.replies.pop_front().expect("no further step expected")
         }
+    }
+
+    /// The older device would let an update cut the running checkout short.
+    #[test]
+    fn a_running_checkout_is_not_to_be_interrupted_by_an_update() {
+        assert_eq!(
+            runs_to_its_end("laptop"),
+            "laptop runs an older cagents that can't cancel a checkout, so this one runs to its \
+             end. Once it's done, run `cagents device update laptop`."
+        );
     }
 
     #[test]

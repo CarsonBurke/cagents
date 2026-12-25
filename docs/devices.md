@@ -124,6 +124,14 @@ panel says that it may or may not have finished and reads the checkout again.
 Closing the window or losing the connection by itself cancels nothing. A device
 on an older cagents runs each to its end, and the window offers no **Cancel**.
 
+**Cancel checkout** stops checking a pull request out into a worktree that the
+device already has, as it does here. A new push to the pull request stops it
+too. The worktree and its branch are left as they were. A checkout that has
+already begun to update the worktree finishes first, and the review says so. If
+the connection goes first, the review says that the checkout may or may not have
+finished. The device doesn't stop or update cagents while a checkout runs. A
+device on an older cagents runs each to its end, and the review says so.
+
 **Open in this computer's app** copies a file of any size here, while this
 computer's disk has room, and opens it in its usual app. It is in a file's menu
 in Device files, and in a tab whose file is binary, too large or damaged. A tab

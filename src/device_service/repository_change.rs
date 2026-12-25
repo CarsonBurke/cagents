@@ -4,6 +4,7 @@
 //! end, whatever becomes of the window. A commit, push, pull or fetch can wait
 //! minutes for a hook or the network, so the window names each one it starts
 //! and can have the device stop it by that name, on a connection of its own.
+//! So can checking a pull request out into a worktree that exists already.
 //!
 //! The name is a random one that no reply or log repeats, so only the window
 //! that started a change can cancel it. A connection that ends cancels
@@ -17,6 +18,7 @@ mod window;
 #[cfg(feature = "ui")]
 pub use window::*;
 
+use crate::repository::{ExistingPrCheckoutPlan, VerifiedPrCheckout};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -28,6 +30,13 @@ pub enum Request {
     /// [`RepositoryRequest`]: crate::repository::RepositoryRequest
     /// [`stoppable`]: crate::repository::RepositoryRequest::stoppable
     Run { operation: Uuid, request: String },
+    /// Checks a pull request out as `plan` was confirmed, and answers once
+    /// that has ended. Stopping it leaves the checkout as it was, unless it had
+    /// already begun to change it: then it runs to its end.
+    CheckOut {
+        operation: Uuid,
+        plan: Box<ExistingPrCheckoutPlan>,
+    },
     /// Stops `operation`, or keeps it from starting if it has yet to arrive.
     /// Answered at once; what became of the change is told where it was asked
     /// for.
@@ -38,6 +47,7 @@ pub enum Request {
 pub enum Reply {
     /// A [`RepositoryReply`](crate::repository::RepositoryReply) as JSON.
     Answered(String),
+    CheckedOut(Box<VerifiedPrCheckout>),
     Cancel(Cancel),
 }
 
