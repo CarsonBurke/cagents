@@ -3099,11 +3099,7 @@ impl Cagents {
                 let first_prompt = match (result, unconfirmed) {
                     (Ok(()), _) => {
                         if !pending.followups.is_empty() {
-                            let before = runtime.followups.len();
-                            runtime
-                                .followups
-                                .retain(|followup| !pending.followups.contains(&followup.id));
-                            followups_sent = runtime.followups.len() != before;
+                            followups_sent = runtime.followups_went(&pending);
                             let _ = runtime.present();
                         }
                         if let Some(sent) = pending.sent.take()

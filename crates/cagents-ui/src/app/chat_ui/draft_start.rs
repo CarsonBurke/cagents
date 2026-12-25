@@ -1942,6 +1942,14 @@ impl Cagents {
         if latest.ready
             && !latest.busy
             && !latest.exited
+            && !runtime.followups.is_empty()
+            && let Some(wait) = runtime.commands.wait_for_command_turn(target, &latest)
+        {
+            return wait;
+        }
+        if latest.ready
+            && !latest.busy
+            && !latest.exited
             && runtime.commands.outgoing().next().is_none()
         {
             match runtime.settle_restored_prompts(target, &latest) {
@@ -3478,6 +3486,8 @@ pub(super) const NOT_CONNECTED_NOT_SENT: &str =
 /// Keeps held follow-ups in the queue with a standing composer note explaining
 /// why they cannot be sent until taken back and changed.
 pub(super) fn hold_followups_with_note(runtime: &mut Runtime, error: &str) {
+    // A provider's own words may end without one.
+    let error = format!("{}.", error.trim_end_matches('.'));
     let ids: Vec<u64> = runtime.followups.iter().map(|f| f.id).collect();
     let note = if ids.len() == 1 {
         format!("Your waiting message can't be sent. {error} Take it back to change it.")

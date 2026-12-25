@@ -107,6 +107,8 @@ pub(super) struct PendingCommand {
     /// The publication on screen as the reader pressed Stop, where the turn
     /// it showed is all there was to stop; see [`Runtime::name_seen_turn`].
     pub(super) saw: Option<u64>,
+    /// The turns the provider had started when this went.
+    turns: u64,
 }
 
 impl PendingCommand {
@@ -157,6 +159,7 @@ impl PendingCommand {
             held: false,
             at_once: false,
             saw: None,
+            turns: 0,
         }
     }
 
@@ -717,6 +720,18 @@ pub(super) struct Commands {
     unconfirmed: Vec<Unconfirmed>,
     /// Whether a look back at those still being delivered is on its way.
     asks_delivering: bool,
+    /// The held provider command that went last, until its turn has begun.
+    turn_after: Option<TurnAfter>,
+}
+
+/// A turn that a held provider command may start. Codex answers `/goal
+/// resume`, and shows it, before it starts the goal's turn.
+struct TurnAfter {
+    /// The turns there were when the command went.
+    turns: u64,
+    went: Instant,
+    /// The chat that looks again once [`TURN_PATIENCE`] is over.
+    looking: Option<Target>,
 }
 
 /// Where a message not confirmed stands, as its row says.
@@ -836,6 +851,9 @@ impl Commands {
     pub(super) fn age(&mut self, by: Duration) {
         for settling in &mut self.settling {
             settling.accepted = settling.accepted.checked_sub(by).unwrap();
+        }
+        if let Some(after) = &mut self.turn_after {
+            after.went = after.went.checked_sub(by).unwrap();
         }
     }
 
@@ -974,6 +992,28 @@ impl Commands {
             })
     }
 
+    /// What waits for the turn that the held command before it may start,
+    /// where `snapshot` doesn't show that turn and it may still begin.
+    pub(super) fn wait_for_command_turn(
+        &mut self,
+        target: Target,
+        snapshot: &Snapshot,
+    ) -> Option<Task<Message>> {
+        let after = self.turn_after.as_mut()?;
+        let left = TURN_PATIENCE.saturating_sub(after.went.elapsed());
+        if snapshot.turn_generation != after.turns || left.is_zero() {
+            self.turn_after = None;
+            return None;
+        }
+        if after.looking.replace(target) == Some(target) {
+            return Some(Task::none());
+        }
+        Some(cosmic::task::future(async move {
+            tokio::time::sleep(left).await;
+            Message::ChatUi(Action::DispatchQueued(target))
+        }))
+    }
+
     /// Whether the message in flight is one the provider answers from
     /// within a turn: one for the running turn or its queue, or one whose
     /// turn has begun. Stop and an answer need not wait for that. They wait
@@ -1093,6 +1133,7 @@ impl Commands {
             for outgoing in pending.outgoing.iter_mut().chain(&mut pending.carried) {
                 outgoing.leaves_after(snapshot, items);
             }
+            pending.turns = snapshot.turn_generation;
             let (id, saw) = (pending.id, pending.saw);
             let delivery = pending.delivery();
             if delivery.is_some() {
@@ -1717,10 +1758,7 @@ impl Runtime {
     /// it to write again, whatever becomes of it here. Returns whether
     /// follow-ups went.
     pub(super) fn let_go_as_unconfirmed(&mut self, pending: &mut PendingCommand) -> bool {
-        let before = self.followups.len();
-        self.followups
-            .retain(|followup| !pending.followups.contains(&followup.id));
-        let went = self.followups.len() != before;
+        let went = self.followups_went(pending);
         let first = match pending.queued {
             Some(QueuedStep::Prompt) => self.queued.take(),
             _ => None,
@@ -1739,6 +1777,36 @@ impl Runtime {
         }
         self.prepare_local_prompt();
         went
+    }
+
+    /// Lets go of the held follow-ups `pending` carried, which the provider
+    /// took or may have taken. Returns whether there were any.
+    pub(super) fn followups_went(&mut self, pending: &PendingCommand) -> bool {
+        let (went, left): (Vec<_>, Vec<_>) = std::mem::take(&mut self.followups)
+            .into_iter()
+            .partition(|followup| pending.followups.contains(&followup.id));
+        self.followups = left;
+        if went.is_empty() {
+            return false;
+        }
+        self.commands.turn_after = went
+            .iter()
+            .any(|followup| is_command(&followup.text, &self.snapshot))
+            .then(|| TurnAfter {
+                turns: pending.turns,
+                went: Instant::now(),
+                looking: None,
+            });
+        // The update stopped the turn before these. One stopped from here on
+        // is stopped by someone.
+        let mut held_for_update = false;
+        for followup in &mut self.followups {
+            held_for_update |= std::mem::take(&mut followup.held_for_update);
+        }
+        if held_for_update {
+            self.followups_go = Some(pending.turns);
+        }
+        true
     }
 
     /// Whether `unconfirmed` can be sent again now: nobody can say what
@@ -4517,19 +4585,78 @@ mod tests {
             assert_eq!(going(chat_runtime(&app, card)), Some(sent));
             settle(&mut app, card, Ok(()));
             assert_eq!(held_texts(&app, card).len(), left);
-            assert!(
-                chat_runtime(&app, card).commands.in_flight().is_none(),
-                "the rest waits for the turn of {sent:?}"
-            );
+            let row = user_text(&format!("u-{left}"), sent);
+            // Codex shows a command it took before it starts the turn.
+            if sent == GOAL {
+                let row = row.clone();
+                publish(&mut app, card, |snapshot| snapshot.items.push(row));
+                let runtime = chat_runtime(&app, card);
+                assert_eq!(runtime.commands.outgoing().count(), 0, "it is shown");
+                assert!(runtime.commands.in_flight().is_none(), "its turn is next");
+            }
             publish(&mut app, card, |snapshot| {
                 snapshot.busy = true;
                 snapshot.turn_generation += 1;
-                snapshot.items.push(user_text(&format!("u-{left}"), sent));
+                if sent != GOAL {
+                    snapshot.items.push(row);
+                }
             });
+            assert!(chat_runtime(&app, card).commands.in_flight().is_none());
             end_turn(&mut app, card, "Ready");
         }
         assert!(chat_runtime(&app, card).commands.is_idle());
         assert!(chat_runtime(&app, card).composer.text().trim().is_empty());
+    }
+
+    /// `/goal pause` starts no turn. What waits behind it goes all the same.
+    #[test]
+    fn what_waits_behind_a_command_without_a_turn_goes_in_the_end() {
+        let (mut app, card) = holding_a_goal(&["/goal pause", "also run the tests"]);
+        let target = chat_runtime(&app, card).target;
+        end_turn(&mut app, card, "Ready");
+        assert_eq!(going(chat_runtime(&app, card)), Some("/goal pause"));
+        settle(&mut app, card, Ok(()));
+        publish(&mut app, card, |snapshot| {
+            snapshot.items.push(user_text("u-goal", "/goal pause"));
+        });
+        assert!(chat_runtime(&app, card).commands.in_flight().is_none());
+        app.chat_runtime_mut(target)
+            .unwrap()
+            .commands
+            .age(TURN_PATIENCE);
+        drop(app.update(Message::ChatUi(Action::DispatchQueued(target))));
+        assert_eq!(going(chat_runtime(&app, card)), Some("also run the tests"));
+    }
+
+    /// The update stopped the turn before what it held, which goes on. The
+    /// turn that the first of it starts is the reader's to stop, wherever.
+    #[test]
+    fn a_stop_elsewhere_after_an_update_leaves_the_rest_to_the_reader() {
+        let (mut app, card) = holding_a_goal(&[GOAL, "also run the tests"]);
+        let target = chat_runtime(&app, card).target;
+        for followup in &mut app.chat_runtime_mut(target).unwrap().followups {
+            followup.held_for_update = true;
+        }
+        end_turn(&mut app, card, chat::TURN_INTERRUPTED);
+        assert_eq!(going(chat_runtime(&app, card)), Some(GOAL));
+        settle(&mut app, card, Ok(()));
+        publish(&mut app, card, |snapshot| {
+            snapshot.items.push(user_text("u-goal", GOAL));
+        });
+        let runtime = chat_runtime(&app, card);
+        assert!(runtime.commands.is_idle());
+        assert!(!runtime.followups_wait_for_reader(), "nobody stopped it");
+
+        publish(&mut app, card, |snapshot| {
+            snapshot.busy = true;
+            snapshot.turn_generation += 1;
+            snapshot.detail = "Working".into();
+        });
+        end_turn(&mut app, card, chat::TURN_INTERRUPTED);
+        let runtime = chat_runtime(&app, card);
+        assert!(runtime.commands.is_idle(), "nothing goes by itself");
+        assert!(runtime.followups_wait_for_reader());
+        assert_eq!(held_texts(&app, card), ["also run the tests"]);
     }
 
     /// The composer would make one message of a refused command and what
