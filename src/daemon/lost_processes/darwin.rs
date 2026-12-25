@@ -162,9 +162,21 @@ pub fn provider_given(provider: Provider, authority: &str) -> Result<bool, Strin
                 Ok(None)
             };
         };
+        let given = |invocation: &inspect::Arguments| {
+            super::has_authority(invocation.environment.iter().map(Vec::as_slice), authority)
+        };
         let environment = invocation.environment.iter().map(Vec::as_slice);
-        Ok(super::is_provider_given(environment, provider, authority)
-            .then(|| survivor(record, true)))
+        if !given(&invocation) || super::is_command_of(environment, provider) {
+            return Ok(None);
+        }
+        let leader = record
+            .session
+            .and_then(|session| inspect::argument_record(session as u32).ok())
+            .and_then(|arguments| inspect::parse_arguments(&arguments));
+        if leader.is_some_and(|leader| given(&leader)) {
+            return Ok(None);
+        }
+        Ok(Some(survivor(record, true)))
     })?;
     Ok(!providers.is_empty())
 }

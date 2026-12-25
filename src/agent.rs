@@ -589,11 +589,15 @@ impl Provider {
         }
     }
 
-    /// Whether this provider sets `name` for the processes its sessions start.
-    /// It never has such a variable itself: what starts it drops them (see
-    /// [`is_session_variable`]).
-    pub fn sets_for_its_tools(self, name: &str) -> bool {
-        (self.adapter().session_environment)(name)
+    /// A variable that every command a session of this provider runs has, and
+    /// that the provider itself never has, whichever version of cagents
+    /// started it. That needs one that every version drops where it starts a
+    /// provider (see [`is_session_variable`]).
+    pub fn marks_its_commands_with(self) -> Option<&'static str> {
+        match self {
+            Self::Antigravity => Some("ANTIGRAVITY_CONVERSATION_ID"),
+            Self::Omp | Self::Claude | Self::Codex | Self::Muse => None,
+        }
     }
 
     /// Every executable name this provider is recognised by, its own first.

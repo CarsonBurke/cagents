@@ -74,29 +74,22 @@ mod platform;
 pub use platform::listener_providers;
 pub use platform::{census, listener_census, provider_given};
 
-/// Whether a process with this `environment` is the `provider` that a daemon
-/// started with `authority`. What the provider starts has the authority too,
-/// and beside it what the provider sets for its tools.
-fn is_provider_given<'a>(
-    environment: impl IntoIterator<Item = &'a [u8]>,
-    provider: Provider,
-    authority: &str,
-) -> bool {
-    let mut given = false;
-    for entry in environment {
-        let Some(at) = entry.iter().position(|byte| *byte == b'=') else {
-            continue;
-        };
-        let Ok(name) = std::str::from_utf8(&entry[..at]) else {
-            continue;
-        };
-        if provider.sets_for_its_tools(name) {
-            return false;
-        }
-        given |= name == crate::agent_execution::AUTHORITY_ENV
-            && &entry[at + 1..] == authority.as_bytes();
-    }
-    given
+/// Whether a process with this `environment` was started with `authority`, as
+/// a provider is and everything that it starts.
+fn has_authority<'a>(environment: impl IntoIterator<Item = &'a [u8]>, authority: &str) -> bool {
+    let given = format!("{}={authority}", crate::agent_execution::AUTHORITY_ENV);
+    environment
+        .into_iter()
+        .any(|entry| entry == given.as_bytes())
+}
+
+/// Whether a process with this `environment` is a command that `provider` ran.
+fn is_command_of<'a>(environment: impl IntoIterator<Item = &'a [u8]>, provider: Provider) -> bool {
+    provider.marks_its_commands_with().is_some_and(|mark| {
+        environment
+            .into_iter()
+            .any(|entry| entry.split(|byte| *byte == b'=').next() == Some(mark.as_bytes()))
+    })
 }
 
 /// Trim the command line to what can be shown in the close dialog.
