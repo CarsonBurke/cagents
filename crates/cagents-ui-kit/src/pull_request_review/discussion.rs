@@ -94,6 +94,15 @@ pub fn pending_snapshot(
             });
         }
     }
+    // Reading again would find no more of them.
+    if (comments.len() as u64) < expected
+        && (conversation.threads_truncated
+            || conversation.threads.iter().any(|thread| thread.truncated))
+    {
+        return Err(Outcome::Refused(
+            "This pull request has more comments than can be read here, some of your pending ones among them, so nothing was submitted. Submit the review on GitHub.".into(),
+        ));
+    }
     comments.sort_by(|a, b| a.id.cmp(&b.id));
     if comments.len() as u64 != expected || comments.windows(2).any(|pair| pair[0].id == pair[1].id)
     {
@@ -1015,14 +1024,14 @@ mod tests {
                 &mutation,
                 &cancellation
             ),
-            Err(Outcome::Refused(_))
+            Err(Outcome::Refused(message)) if message.contains("Submit the review on GitHub")
         ));
         assert!(api.submitted.lock().unwrap().is_empty());
         conversation.threads[0].comments.push(saved_comment);
-        // Unrelated threads and issue comments may truncate while every
-        // confirmed pending comment is still present and uniquely identified.
+        // Unrelated threads may be left out while every confirmed pending
+        // comment is still present and uniquely identified.
         conversation.threads_truncated = true;
-        conversation.truncated = true; // Only issue comments/reviews hit their page cap.
+        conversation.truncated = true;
         *api.conversation.lock().unwrap() = conversation;
         assert_eq!(
             execute_current(

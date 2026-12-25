@@ -70,6 +70,10 @@ const PR_VIEW_FIELDS: &str = "id,number,title,body,state,isDraft,headRefName,hea
 const REVIEW_COMMENT_FIELDS: &str = "id author{login} body createdAt url viewerDidAuthor viewerCanUpdate viewerCanDelete commentState:state";
 /// One review thread with its first page of comments.
 const REVIEW_THREAD_FIELDS: &str = "id path line originalLine startLine originalStartLine diffSide startDiffSide isOutdated isResolved isCollapsed viewerCanResolve viewerCanUnresolve comments(first:50){nodes{id author{login} body createdAt url viewerDidAuthor viewerCanUpdate viewerCanDelete commentState:state} pageInfo{hasNextPage endCursor}}";
+/// How many pages of review threads one read takes before reporting truncation.
+/// GitHub doesn't say in which order it lists them, so any of the first ones
+/// left out could be the newest.
+const REVIEW_THREAD_PAGES: usize = 12;
 /// How many pages of changed files one listing reads before reporting truncation.
 const FILE_PAGE_LIMIT: usize = 30;
 
@@ -686,6 +690,8 @@ pub struct PullRequestReviewThread {
 pub struct PullRequestConversation {
     pub threads_truncated: bool,
     pub threads: Vec<PullRequestReviewThread>,
+    /// Never read, like `reviews`: nothing shows either. Both stay for the
+    /// devices this is exchanged with.
     pub comments: Vec<PullRequestComment>,
     pub reviews: Vec<PullRequestReview>,
     pub truncated: bool,
@@ -2407,87 +2413,67 @@ impl<E: ProcessExecutor> GitHubService<E> {
         ]
     }
 
+    /// The pull request's review threads, in the order GitHub lists them.
     pub fn conversation(
         &self,
         key: &PullRequestKey,
         cancellation: &CancellationToken,
     ) -> Result<PullRequestConversation, GitHubError> {
         key.validate()?;
-        // Separate connections prevent an issue-comment page from multiplying
-        // every review-thread page. Explicit caps keep large discussions bounded.
         let mut result = PullRequestConversation::default();
-        for section in ["reviewThreads", "comments", "reviews"] {
-            let fields = match section {
-                "reviewThreads" => REVIEW_THREAD_FIELDS,
-                "reviews" => "id author{login} body createdAt url state viewerDidAuthor",
-                _ => "id author{login} body createdAt url viewerDidAuthor",
-            };
-            let query = format!(
-                "query($owner:String!,$name:String!,$number:Int!,$cursor:String){{repository(owner:$owner,name:$name){{pullRequest(number:$number){{{section}(first:50,after:$cursor){{nodes{{{fields}}} pageInfo{{hasNextPage endCursor}}}}}}}}}}"
-            );
-            let mut cursor: Option<String> = None;
-            for page in 0..4 {
-                let mut variables = Self::pull_request_variables(key);
-                if let Some(cursor) = &cursor {
-                    variables.push(("cursor", cursor.as_str().into()));
-                }
-                let data = self.graphql(&key.repository, &query, variables, cancellation)?;
-                let connection = data
-                    .pointer(&format!("/repository/pullRequest/{section}"))
+        let query = format!(
+            "query($owner:String!,$name:String!,$number:Int!,$cursor:String){{repository(owner:$owner,name:$name){{pullRequest(number:$number){{reviewThreads(first:50,after:$cursor){{nodes{{{REVIEW_THREAD_FIELDS}}} pageInfo{{hasNextPage endCursor}}}}}}}}}}"
+        );
+        let mut cursor: Option<String> = None;
+        for page in 1..=REVIEW_THREAD_PAGES {
+            let mut variables = Self::pull_request_variables(key);
+            if let Some(cursor) = &cursor {
+                variables.push(("cursor", cursor.as_str().into()));
+            }
+            let data = self.graphql(&key.repository, &query, variables, cancellation)?;
+            let connection: Connection<ReviewThreadPage> = decode_value(
+                data.pointer("/repository/pullRequest/reviewThreads")
                     .ok_or_else(|| {
                         GitHubError::Inspection(
                             "GitHub returned no pull request conversation.".into(),
                         )
-                    })?;
-                let info = if section == "reviewThreads" {
-                    let connection: Connection<ReviewThreadPage> = decode_value(connection)?;
-                    for mut thread in connection.nodes {
-                        let mut comments = std::mem::take(&mut thread.comments.nodes);
-                        let mut truncated = thread.comments.page_info.has_next_page;
-                        if truncated {
-                            let cursor = next_cursor(&thread.comments.page_info, None)?;
-                            let data = self.graphql(
-                                &key.repository,
-                                &format!(
-                                    "query($id:ID!,$cursor:String!){{node(id:$id){{... on PullRequestReviewThread{{comments(first:50,after:$cursor){{nodes{{{REVIEW_COMMENT_FIELDS}}} pageInfo{{hasNextPage endCursor}}}}}}}}}}"
-                                ),
-                                vec![
-                                    ("id", thread.id.as_str().into()),
-                                    ("cursor", cursor.into()),
-                                ],
-                                cancellation,
-                            )?;
-                            let more: Connection<PullRequestComment> =
-                                decode_value(data.pointer("/node/comments").ok_or_else(|| {
-                                    GitHubError::Inspection(
-                                        "GitHub returned no review thread.".into(),
-                                    )
-                                })?)?;
-                            truncated = more.page_info.has_next_page;
-                            comments.extend(more.nodes);
-                        }
-                        result.threads.push(thread.into_thread(comments, truncated));
-                    }
-                    connection.page_info
-                } else if section == "reviews" {
-                    let connection: Connection<PullRequestReview> = decode_value(connection)?;
-                    result.reviews.extend(connection.nodes);
-                    connection.page_info
-                } else {
-                    let connection: Connection<PullRequestComment> = decode_value(connection)?;
-                    result.comments.extend(connection.nodes);
-                    connection.page_info
-                };
-                if !info.has_next_page {
-                    break;
+                    })?,
+            )?;
+            for mut thread in connection.nodes {
+                let mut comments = std::mem::take(&mut thread.comments.nodes);
+                let mut truncated = thread.comments.page_info.has_next_page;
+                if truncated {
+                    let cursor = next_cursor(&thread.comments.page_info, None)?;
+                    let data = self.graphql(
+                        &key.repository,
+                        &format!(
+                            "query($id:ID!,$cursor:String!){{node(id:$id){{... on PullRequestReviewThread{{comments(first:50,after:$cursor){{nodes{{{REVIEW_COMMENT_FIELDS}}} pageInfo{{hasNextPage endCursor}}}}}}}}}}"
+                        ),
+                        vec![
+                            ("id", thread.id.as_str().into()),
+                            ("cursor", cursor.into()),
+                        ],
+                        cancellation,
+                    )?;
+                    let more: Connection<PullRequestComment> =
+                        decode_value(data.pointer("/node/comments").ok_or_else(|| {
+                            GitHubError::Inspection("GitHub returned no review thread.".into())
+                        })?)?;
+                    truncated = more.page_info.has_next_page;
+                    comments.extend(more.nodes);
                 }
-                if page == 3 {
-                    result.truncated = true;
-                    result.threads_truncated |= section == "reviewThreads";
-                    break;
-                }
-                cursor = Some(next_cursor(&info, cursor.as_deref())?);
+                result.threads.push(thread.into_thread(comments, truncated));
             }
+            let info = connection.page_info;
+            if !info.has_next_page {
+                break;
+            }
+            if page == REVIEW_THREAD_PAGES {
+                result.truncated = true;
+                result.threads_truncated = true;
+                break;
+            }
+            cursor = Some(next_cursor(&info, cursor.as_deref())?);
         }
         Ok(result)
     }

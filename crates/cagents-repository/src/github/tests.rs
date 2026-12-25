@@ -1211,13 +1211,10 @@ fn graphql_partial_errors_and_broken_pagination_do_not_look_complete() {
 }
 
 #[test]
-fn conversation_paginates_replies_and_issue_comments_independently() {
+fn conversation_reads_a_threads_further_replies() {
     let fake = Arc::new(FakeExecutor::with_outputs(vec![
         success(br#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[{"id":"thread","path":"src/lib.rs","line":null,"originalLine":12,"isOutdated":true,"isResolved":false,"comments":{"nodes":[{"author":null,"body":"Root","createdAt":"now","url":"https://github.com/owner/repo/pull/7#discussion_r1"}],"pageInfo":{"hasNextPage":true,"endCursor":"reply-cursor"}}}],"pageInfo":{"hasNextPage":false,"endCursor":null}}}}}}"#),
         success(br#"{"data":{"node":{"comments":{"nodes":[{"author":{"login":"reviewer"},"body":"Reply","createdAt":"now","url":"https://github.com/owner/repo/pull/7#discussion_r2"}],"pageInfo":{"hasNextPage":false,"endCursor":null}}}}}"#),
-        success(br#"{"data":{"repository":{"pullRequest":{"comments":{"nodes":[],"pageInfo":{"hasNextPage":true,"endCursor":"issue-cursor"}}}}}}"#),
-        success(br#"{"data":{"repository":{"pullRequest":{"comments":{"nodes":[{"author":{"login":"author"},"body":"Issue comment","createdAt":"now","url":"https://github.com/owner/repo/pull/7#issuecomment-1"}],"pageInfo":{"hasNextPage":false,"endCursor":null}}}}}}"#),
-        success(br#"{"data":{"repository":{"pullRequest":{"reviews":{"nodes":[],"pageInfo":{"hasNextPage":false,"endCursor":null}}}}}}"#),
     ]));
     let service = GitHubService::new("gh", fake);
     let conversation = service
@@ -1229,7 +1226,6 @@ fn conversation_paginates_replies_and_issue_comments_independently() {
     assert_eq!(conversation.threads[0].line, Some(12));
     assert!(conversation.threads[0].outdated);
     assert_eq!(conversation.threads[0].comments[1].body, "Reply");
-    assert_eq!(conversation.comments[0].body, "Issue comment");
     assert!(!conversation.truncated);
     assert!(!conversation.threads[0].truncated);
 }
@@ -1269,6 +1265,48 @@ fn failed(exit_code: i32, stdout: &[u8]) -> Result<ProcessOutput, ProcessFailure
 }
 
 const THREAD_JSON: &str = r#"{"id":"PRRT_1","path":"src/lib.rs","line":12,"originalLine":12,"startLine":10,"originalStartLine":10,"diffSide":"RIGHT","startDiffSide":"RIGHT","isOutdated":false,"isResolved":false,"isCollapsed":false,"viewerCanResolve":true,"viewerCanUnresolve":false,"comments":{"nodes":[{"id":"PRRC_1","author":{"login":"me"},"body":"Draft","createdAt":"now","url":"https://github.com/owner/repo/pull/7#discussion_r1","viewerDidAuthor":true,"viewerCanUpdate":true,"viewerCanDelete":true,"commentState":"PENDING"}],"pageInfo":{"hasNextPage":false,"endCursor":null}}}"#;
+
+/// A pending comment can be in any thread, so all of a long discussion's are
+/// read, and nothing else is asked for.
+#[test]
+fn conversation_reads_every_page_of_review_threads_up_to_its_cap() {
+    let read = |pages: usize| {
+        let answers = (1..=pages)
+            .map(|page| {
+                let thread = THREAD_JSON.replace("PRRT_1", &format!("PRRT_{page}"));
+                success(
+                    format!(
+                        r#"{{"data":{{"repository":{{"pullRequest":{{"reviewThreads":{{"nodes":[{thread}],"pageInfo":{{"hasNextPage":{},"endCursor":"after-{page}"}}}}}}}}}}}}"#,
+                        page < pages
+                    )
+                    .as_bytes(),
+                )
+            })
+            .collect();
+        let fake = Arc::new(FakeExecutor::with_outputs(answers));
+        let conversation = GitHubService::new("gh", fake.clone())
+            .conversation(&pull_request_key(), &CancellationToken::new())
+            .unwrap();
+        for command in fake.commands.lock().unwrap().iter() {
+            assert!(
+                argument_strings(command)
+                    .iter()
+                    .any(|argument| argument.contains("reviewThreads(first:50"))
+            );
+        }
+        let asked = fake.commands.lock().unwrap().len();
+        (conversation, asked)
+    };
+    let (ordinary, asked) = read(1);
+    assert_eq!((ordinary.threads.len(), asked), (1, 1));
+    let (long, asked) = read(6);
+    assert_eq!(asked, 6);
+    assert_eq!(long.threads.last().unwrap().id, "PRRT_6");
+    assert!(!long.threads_truncated);
+    let (longest, asked) = read(REVIEW_THREAD_PAGES + 1);
+    assert_eq!(asked, REVIEW_THREAD_PAGES);
+    assert!(longest.threads_truncated && longest.truncated);
+}
 
 #[test]
 fn browser_reads_one_cursor_page_and_checks_repository_identity() {
@@ -1318,8 +1356,6 @@ fn browser_reads_one_cursor_page_and_checks_repository_identity() {
 fn graphql_sends_integers_typed_and_never_interpolates_the_number() {
     let fake = Arc::new(FakeExecutor::with_outputs(vec![
         success(br#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[],"pageInfo":{"hasNextPage":false,"endCursor":null}}}}}}"#),
-        success(br#"{"data":{"repository":{"pullRequest":{"comments":{"nodes":[],"pageInfo":{"hasNextPage":false,"endCursor":null}}}}}}"#),
-        success(br#"{"data":{"repository":{"pullRequest":{"reviews":{"nodes":[],"pageInfo":{"hasNextPage":false,"endCursor":null}}}}}}"#),
     ]));
     let service = GitHubService::new("gh", fake.clone());
     service
