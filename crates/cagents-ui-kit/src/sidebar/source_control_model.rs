@@ -743,6 +743,8 @@ pub struct SourceControlModel {
     pub unborn: bool,
     /// The push target when the branch already has an upstream.
     pub upstream: Option<PushTarget>,
+    /// The commit last read there.
+    pub(super) upstream_oid: Option<Oid>,
     /// True when the branch has an upstream and is not ahead of it.
     pub up_to_date: bool,
     /// What `git status` measured the branch against, retained so an
@@ -1130,6 +1132,17 @@ pub(super) fn upstream_push_target(snapshot: &RepositorySnapshot) -> Option<Push
         remote,
         remote_ref: upstream,
     })
+}
+
+/// The commit the checked-out branch's upstream was last seen at.
+pub(super) fn upstream_oid(snapshot: &RepositorySnapshot) -> Option<Oid> {
+    let head = snapshot.local_refs.iter().find(|record| record.head)?;
+    let upstream = head.upstream.as_ref()?;
+    snapshot
+        .remote_refs
+        .iter()
+        .find(|record| record.name == *upstream)
+        .map(|record| record.oid.clone())
 }
 
 /// The remote naming `refs/remotes/<remote>/<branch>`, taken from the
