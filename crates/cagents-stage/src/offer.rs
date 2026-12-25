@@ -136,12 +136,22 @@ impl Stager<'_> {
         }
         match tried {
             Ok(()) => {
+                let mut refused = false;
                 install.update_state(&lock, |state| {
+                    if state.refuses(tree.name(), tree.version()) {
+                        refused = true;
+                        return;
+                    }
                     if let Some(staged) = &mut state.staged {
                         staged.tried = staged.tree == tree.name();
                     }
-                    state.failed.retain(|failed| failed.tree != tree.name());
+                    state
+                        .failed
+                        .retain(|failed| failed.tree != tree.name() || failed.retry.is_none());
                 })?;
+                if refused {
+                    return Err(Error::Busy);
+                }
                 install.set_next(&lock, Some(&tree))?;
                 Ok(tree)
             }

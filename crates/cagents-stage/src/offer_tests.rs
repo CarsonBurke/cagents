@@ -154,6 +154,31 @@ fn a_successful_try_out_clears_an_expired_failure_for_that_tree() {
 }
 
 #[test]
+fn a_concurrent_permanent_refusal_during_try_out_is_preserved() {
+    let _alone = alone();
+    let world = World::new("0.2.20", &version("0.2.20", OK));
+    world.publish("0.2.21", &version("0.2.21", OK), &[]);
+    let outcome = world.stager(false).offer(&mut |event| {
+        if matches!(event, Event::Trying { .. }) {
+            let name = world.install.state().staged.unwrap().tree;
+            let tree = world.install.tree(&name).unwrap();
+            let lock = world.install.lock().unwrap();
+            world
+                .install
+                .refuse(&lock, &tree, "somebody went back", None)
+                .unwrap();
+        }
+    });
+    assert!(matches!(outcome, Err(Error::Busy)), "{outcome:?}");
+    assert!(next(&world).is_none());
+    let failed = world.install.state().failed;
+    assert_eq!(failed.len(), 1);
+    assert_eq!(failed[0].version, "0.2.21");
+    assert_eq!(failed[0].reason, "somebody went back");
+    assert_eq!(failed[0].retry, None);
+}
+
+#[test]
 fn a_version_without_a_way_back_is_not_offered() {
     let _alone = alone();
     let world = World::new("0.2.20", &version("0.2.20", "exit 1"));
