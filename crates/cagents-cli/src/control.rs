@@ -11,7 +11,8 @@ use std::{
 };
 
 use cagents::control::{
-    ControlClient, ControlError, StartPolicy, connect_control_socket, daemon_autostart_disabled,
+    ControlClient, ControlError, StartPolicy, TypedOnce, connect_control_socket,
+    daemon_autostart_disabled,
     grammar::{standard_input, *},
     io_timeout, is_timeout_error, remote_display, spawn_ui_process, takeover_time,
     unexpected_response,
@@ -3092,9 +3093,11 @@ fn terminal_output(
         } => {
             let bytes = terminal_input(text, file, enter)?;
             let terminal_id = channels::terminal_id(&mut client, terminal_id)?;
-            client
-                .write_awaiting_approval(terminal_id, bytes)
-                .map_err(protocol_error)?;
+            let mut typed = TypedOnce::new(terminal_id, bytes);
+            patience::repeating(&mut client, |client| {
+                client.type_awaiting_approval(&mut typed)
+            })
+            .map_err(|error| protocol_error(typed.given_up(error)))?;
             Ok(CommandOutput {
                 command: "terminal.write",
                 data: json!({ "terminal_id": terminal_id, "written": true }),
