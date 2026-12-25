@@ -53,9 +53,24 @@ pub(crate) fn unpack(
     }
     let digest = Digest::of(&output);
     output.flush()?;
+    #[cfg(target_os = "macos")]
+    forget_signature(&mut output)?;
     drop(output);
     file.sync_all()?;
     Ok(digest)
+}
+
+/// macOS remembers a program's signature by what it saw through a mapping,
+/// also from before the signature was written, and then ends the program at
+/// its first start. The linkers of LLVM and Go do the same against it.
+#[cfg(target_os = "macos")]
+fn forget_signature(written: &mut MmapMut) -> io::Result<()> {
+    let flags = libc::MS_SYNC | libc::MS_INVALIDATE;
+    // SAFETY: the range is one live mapping, whose bytes are on disk already.
+    if unsafe { libc::msync(written.as_mut_ptr().cast(), written.len(), flags) } == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 fn map(path: &Path) -> io::Result<Mmap> {
@@ -132,7 +147,7 @@ pub(crate) mod tests {
     fn a_patch_rebuilds_the_new_file_from_the_old_one() {
         let folder = tempfile::tempdir().unwrap();
         let at = |name: &str| folder.path().join(name);
-        // Farther back than a decoder allows itself without being told.
+        // Farther back than the level itself would look.
         let older = noise(12 << 20, 7);
         let mut newer = older.clone();
         newer.splice(100..200, noise(5000, 9));

@@ -336,9 +336,15 @@ fn look(shared: &Shared, program: &Path) -> Looked {
             Looked::Done
         }
         Some(Event::Busy) => Looked::Busy,
-        Some(Event::Offline { reason }) => {
-            tracing::info!(reason, "could not look for a new version");
-            Looked::Offline
+        Some(Event::Offline {
+            reason,
+            detail,
+            pause,
+        }) => {
+            tracing::info!(reason, detail, "could not look for a new version");
+            pause.map_or(Looked::Offline, |pause| {
+                Looked::Refused(Duration::from_secs(pause))
+            })
         }
         _ => {
             tracing::warn!(?ended, "looking for a new version was cut short");

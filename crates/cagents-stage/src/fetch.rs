@@ -17,6 +17,9 @@ use ureq::{
 const CONNECT: Duration = Duration::from_secs(30);
 /// Notices a connection that has died, and lets a slow one finish.
 const SILENCE: Duration = Duration::from_secs(60);
+/// A repository that was renamed sends everybody to its new address first,
+/// and that one to the release.
+const HOPS: usize = 5;
 
 #[derive(Debug, thiserror::Error)]
 pub enum FetchError {
@@ -94,10 +97,13 @@ impl Web {
         }
     }
 
-    fn get(&self, path: &str, range: Option<(u64, u64)>, follow: bool) -> Result<Response<Body>> {
-        let url = format!("{}/{path}", self.base);
+    fn url(&self, path: &str) -> String {
+        format!("{}/{path}", self.base)
+    }
+
+    fn get(&self, url: &str, range: Option<(u64, u64)>, follow: bool) -> Result<Response<Body>> {
         let send = |agent: &Agent| {
-            let mut request = agent.get(&url);
+            let mut request = agent.get(url);
             if let Some((start, end)) = range {
                 request = request.header(header::RANGE, format!("bytes={start}-{}", end - 1));
             }
@@ -126,7 +132,7 @@ impl Web {
             return Ok(response);
         }
         if matches!(status, StatusCode::NOT_FOUND | StatusCode::GONE) {
-            return Err(FetchError::Missing(path.to_owned()));
+            return Err(FetchError::Missing(url.to_owned()));
         }
         Err(FetchError::Refused {
             status: status.as_u16(),
@@ -161,25 +167,36 @@ impl Fetch for Web {
     fn latest(&self, file: &str) -> Result<Option<String>> {
         // The answer is only the address of the newest release's own copy, so
         // a routine look costs one request without a body.
-        let response = match self.get(&format!("latest/download/{file}"), None, false) {
-            Err(FetchError::Missing(_)) => return Ok(None),
-            answer => answer?,
-        };
-        text(&response, header::LOCATION)
-            .and_then(version_in)
-            .map(|version| Some(version.to_owned()))
-            .ok_or_else(|| {
-                FetchError::Unexpected("the answer did not come from the release server".into())
-            })
+        let mut url = self.url(&format!("latest/download/{file}"));
+        for _ in 0..HOPS {
+            let response = match self.get(&url, None, false) {
+                Err(FetchError::Missing(_)) => return Ok(None),
+                answer => answer?,
+            };
+            let Some(address) = text(&response, header::LOCATION) else {
+                break;
+            };
+            if let Some(version) = version_in(address) {
+                return Ok(Some(version.to_owned()));
+            }
+            if !address.starts_with("https://") {
+                break;
+            }
+            url = address.to_owned();
+        }
+        Err(FetchError::Unexpected(
+            "the answer did not come from the release server".into(),
+        ))
     }
 
     fn small(&self, path: &str, limit: u64) -> Result<Vec<u8>> {
-        let body = self.get(path, None, true)?.into_body().into_reader();
+        let answer = self.get(&self.url(path), None, true)?;
+        let body = answer.into_body().into_reader();
         read_whole(body, path, limit)
     }
 
     fn range(&self, path: &str, start: u64, end: u64) -> Result<Box<dyn Read + '_>> {
-        let response = self.get(path, Some((start, end)), true)?;
+        let response = self.get(&self.url(path), Some((start, end)), true)?;
         let begins = format!("bytes {start}-");
         // Anything else is another file, or this one from its beginning.
         if response.status() != StatusCode::PARTIAL_CONTENT
