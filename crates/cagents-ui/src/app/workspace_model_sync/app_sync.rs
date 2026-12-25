@@ -1305,7 +1305,7 @@ impl Cagents {
             ModelUpdate::SavedCheckoutRefused {
                 channel,
                 attempt,
-                error,
+                refusal,
             } => {
                 let scope = crate::workspace_model::views::Scope::Channel(channel);
                 let Some(SavedCheckoutWait::Publication {
@@ -1323,15 +1323,9 @@ impl Cagents {
                     return Task::none();
                 }
                 self.shared_views.awaiting_saved_checkouts.remove(&scope);
-                tracing::debug!(%channel, %error, "Deferred publication of a saved channel");
-                self.shared_views.refuse_saved_checkout(
-                    scope,
-                    retry,
-                    CheckoutRefusal::Failed {
-                        error,
-                        present: false,
-                    },
-                );
+                tracing::debug!(%channel, ?refusal, "Deferred publication of a saved channel");
+                self.shared_views
+                    .refuse_saved_checkout(scope, retry, refusal);
                 self.reconcile_shared_views()
             }
             ModelUpdate::ViewRefused {
@@ -2260,9 +2254,22 @@ impl Cagents {
         self.reconcile_workspace_model_in(Some(&[repository]), None, HashSet::new())
     }
 
-    pub(in crate::app) fn retry_saved_checkout_sharing(&mut self, id: ChannelId) -> Task<Message> {
+    /// Asks again to share held channel `id`, or says why it can't be asked
+    /// now. A channel no longer held has nothing left to ask.
+    pub(in crate::app) fn retry_saved_checkout_sharing(
+        &mut self,
+        id: ChannelId,
+    ) -> Result<Task<Message>, &'static str> {
         if !self.checkout_sharing_refused(id) {
-            return Task::none();
+            return Ok(Task::none());
+        }
+        if self.workspace_model.identity == NO_REGISTRY {
+            return Err(
+                "Can't reach the background service. Retry sharing once it's connected again.",
+            );
+        }
+        if let Some(reason) = self.workspace_write_hold_reason() {
+            return Err(reason);
         }
         let Some(project) = self
             .durable
@@ -2271,10 +2278,13 @@ impl Cagents {
             .find(|channel| channel.id == id)
             .and_then(|channel| self.sidebar_model.project(channel.project_id))
         else {
-            return Task::none();
+            return Err(super::chat_ui::WAITING_FOR_WORKSPACE);
         };
         let repository = project.repository.clone();
-        self.reconcile_workspace_model_in(Some(&[&repository]), Some(id), HashSet::new())
+        if self.project_ui.closed.contains(&repository) {
+            return Err("This channel's project is closed. Open it, then retry sharing.");
+        }
+        Ok(self.reconcile_workspace_model_in(Some(&[&repository]), Some(id), HashSet::new()))
     }
 
     /// Defers a background repository load's reconciliation, so a run of
@@ -3650,10 +3660,6 @@ impl Cagents {
         }
         let saved_checkout_attempt = checkout.is_some().then(uuid::Uuid::new_v4);
         let checkout = if let Some(checkout) = checkout {
-            // A missing worktree validates, so what fails at its path is
-            // something else in its place, unless it still claims to be this
-            // worktree. A repository or a path that cannot be read is
-            // explained by its error instead.
             let validated = canonical_repository(&repository)
                 .map_err(|error| CheckoutRefusal::Failed {
                     error,
@@ -3661,14 +3667,7 @@ impl Cagents {
                 })
                 .and_then(|repository| {
                     crate::workspace_model::canonical_channel_checkout(&repository, &checkout)
-                        .map_err(|error| {
-                            let present = std::fs::symlink_metadata(&checkout).is_ok();
-                            if present && !claims_worktree(&repository, &checkout) {
-                                CheckoutRefusal::Occupied
-                            } else {
-                                CheckoutRefusal::Failed { error, present }
-                            }
-                        })
+                        .map_err(|error| checkout_refusal(&repository, Some(&checkout), error))
                 });
             match validated {
                 Ok(checkout) => checkout,
