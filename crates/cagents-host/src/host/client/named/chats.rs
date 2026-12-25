@@ -77,21 +77,38 @@ pub(super) fn limit_waits(
     proof: &HostSessionProof,
 ) -> Result<(NamedEnvelope, Vec<ServerMessage>), ProtocolError> {
     let request = payload::<LimitWaits>(frame)?;
-    let gate = control_gate(host);
-    let _shared = gate.shared();
-    // Read as the window's notifications are, and decided as the person
-    // acknowledging one.
-    admit_shared_request(
-        host,
-        client_id,
-        &match request.change {
-            None => ClientRequest::ReadNotifications,
-            Some(_) => ClientRequest::AcknowledgeNotification {
-                id: uuid::Uuid::nil(),
-            },
-        },
-    )?;
-    let waits = crate::host::agent_execution::continuation::plan(host, &request)?;
+    let waits = loop {
+        {
+            let gate = control_gate(host);
+            let _shared = gate.shared();
+            // Read as the window's notifications are, and decided as the person
+            // acknowledging one.
+            admit_shared_request(
+                host,
+                client_id,
+                &match request.change {
+                    None => ClientRequest::ReadNotifications,
+                    Some(_) => ClientRequest::AcknowledgeNotification {
+                        id: uuid::Uuid::nil(),
+                    },
+                },
+            )?;
+            match crate::host::agent_execution::continuation::plan(host, &request) {
+                Ok(waits) => break waits,
+                // Stopping a single chat is admitted before services start so a
+                // cut-off run can stop at once; a usage-limit wait still needs
+                // the courier, so release control and wait for startup to open.
+                Err(error)
+                    if error.code == ProtocolErrorCode::TerminalUnavailable
+                        && error.message == crate::terminal_ipc::DAEMON_TAKING_OVER
+                        && !host.lifecycle().taking_up().is_open() => {}
+                Err(error) => return Err(error),
+            }
+        }
+        host.lifecycle()
+            .taking_up()
+            .wait_for(host, Needs::Everything)?;
+    };
     reply::<LimitWaits>(frame, proof, waits, Vec::new())
 }
 

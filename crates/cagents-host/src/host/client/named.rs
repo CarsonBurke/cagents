@@ -3,6 +3,7 @@
 use super::*;
 use crate::daemon::holder_registry::Kind;
 use crate::terminal::typing::Typing;
+use crate::terminal_ipc::named::LimitWaitChange;
 use crate::terminal_ipc::named::{
     AccountCheck, AccountCheckReply, AccountChecked, AccountModels, AccountReport,
     AccountReportReply, AccountsHistory, AgentSchedule, AgentSettings, AgentStanding,
@@ -604,6 +605,21 @@ fn needs(frame: &NamedEnvelope, capability: Option<Capability>) -> Needs {
         Some(Typing::CAPABILITY) => payload::<Typing>(frame).map_or(Needs::Nothing, |typing| {
             Needs::Session(Kind::Terminal, typing.terminal)
         }),
+        Some(ChatStop::CAPABILITY) => payload::<ChatStop>(frame).map_or(Needs::Nothing, |stop| {
+            Needs::Session(Kind::Native, stop.chat)
+        }),
+        Some(LimitWaits::CAPABILITY) => {
+            payload::<LimitWaits>(frame).map_or(Needs::Nothing, limit_waits_needs)
+        }
+        _ => Needs::Everything,
+    }
+}
+
+fn limit_waits_needs(request: LimitWaits) -> Needs {
+    match request.chats.as_slice() {
+        [chat] if request.change == Some(LimitWaitChange::Stop) => {
+            Needs::Session(Kind::Native, *chat)
+        }
         _ => Needs::Everything,
     }
 }
@@ -917,5 +933,73 @@ mod tests {
         );
         // One that wasn't agreed on is answered like any that isn't known.
         assert_eq!(needs(&frame, None), Needs::Everything);
+    }
+
+    #[test]
+    fn chat_stop_and_single_limit_wait_stop_wait_only_for_their_own_chat() {
+        let chat = TerminalId::new();
+        let proof = HostSessionProof {
+            host_session_id: crate::model::HostSessionId::new("session"),
+            boot_id: crate::model::BootId::new("boot"),
+            host_incarnation: crate::model::HostIncarnation::new("incarnation"),
+        };
+        let stop = NamedEnvelope::new(
+            PROTOCOL_VERSION,
+            1,
+            proof.clone(),
+            ChatStop::CAPABILITY,
+            ChatStop { chat, seen: 3 },
+        )
+        .unwrap();
+        assert_eq!(
+            needs(&stop, Some(ChatStop::CAPABILITY)),
+            Needs::Session(Kind::Native, chat)
+        );
+        assert_eq!(needs(&stop, None), Needs::Everything);
+
+        let limit_stop = NamedEnvelope::new(
+            PROTOCOL_VERSION,
+            2,
+            proof.clone(),
+            LimitWaits::CAPABILITY,
+            LimitWaits {
+                chats: vec![chat],
+                change: Some(LimitWaitChange::Stop),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            needs(&limit_stop, Some(LimitWaits::CAPABILITY)),
+            Needs::Session(Kind::Native, chat)
+        );
+        assert_eq!(needs(&limit_stop, None), Needs::Everything);
+
+        for other in [
+            LimitWaits {
+                chats: vec![chat],
+                change: None,
+            },
+            LimitWaits {
+                chats: vec![chat],
+                change: Some(LimitWaitChange::Start),
+            },
+            LimitWaits {
+                chats: vec![chat, TerminalId::new()],
+                change: Some(LimitWaitChange::Stop),
+            },
+        ] {
+            let frame = NamedEnvelope::new(
+                PROTOCOL_VERSION,
+                3,
+                proof.clone(),
+                LimitWaits::CAPABILITY,
+                other,
+            )
+            .unwrap();
+            assert_eq!(
+                needs(&frame, Some(LimitWaits::CAPABILITY)),
+                Needs::Everything
+            );
+        }
     }
 }

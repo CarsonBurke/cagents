@@ -104,13 +104,18 @@ impl Needs {
             | R::Resize { terminal_id, .. }
             | R::SetVisibility { terminal_id, .. }
             | R::SetTheme { terminal_id, .. } => Self::Session(Kind::Terminal, *terminal_id),
-            // Reading a chat. What is sent to one starts work, and that waits
-            // until this daemon knows what all of them were doing.
+            // Reading a chat or stopping its work. What is sent to one starts
+            // work, and that waits until this daemon knows what all of them
+            // were doing.
             R::ChatAttach { session } => Self::Session(Kind::Native, session.id),
             R::ChatDetach { chat_id }
             | R::ChatVisibility { chat_id, .. }
             | R::ChatRead { chat_id, .. }
-            | R::ChatAcknowledge { chat_id, .. } => Self::Session(Kind::Native, *chat_id),
+            | R::ChatAcknowledge { chat_id, .. }
+            | R::ChatCommand {
+                chat_id,
+                command: crate::chat::Command::Interrupt | crate::chat::Command::StopSubagent { .. },
+            } => Self::Session(Kind::Native, *chat_id),
             _ => Self::Everything,
         }
     }
