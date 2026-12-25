@@ -941,6 +941,7 @@ dependencies = [
  "base64 0.22.1",
  "bitflags 2.13.1",
  "blake3",
+ "cagents-browser-devtools",
  "cagents-ids",
  "cagents-mobile-api",
  "cagents-os",
@@ -1013,6 +1014,15 @@ dependencies = [
  "tokio",
  "zbus",
  "zeroize",
+]
+
+[[package]]
+name = "cagents-browser-devtools"
+version = "0.0.0"
+dependencies = [
+ "cagents-ids",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

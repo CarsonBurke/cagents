@@ -1,0 +1,18 @@
+[package]
+name = "cagents-browser-devtools"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.93"
+license = "MIT"
+publish = false
+
+[lints]
+workspace = true
+
+[lib]
+bench = false
+
+[dependencies]
+cagents-ids = { path = "../cagents-ids" }
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true

@@ -234,7 +234,11 @@ that name nothing above themselves) is the `cagents-os` package in
 the same `host` and `ui` features as the shared library. Editing the shared
 library no longer recompiles that layer. The record and evidence identifiers
 (`WorkspaceId`, `OperationId`, `BootId` and the rest that `model` re-exports)
-are the `cagents-ids` package in `crates/cagents-ids`, beside it. GitHub and
+are the `cagents-ids` package in `crates/cagents-ids`, beside it. The framing
+of the link between a browser host's DevTools and the daemon
+(`browser_agent::devtools`) is the `cagents-browser-devtools` package in
+`crates/browser-devtools`, so the browser host can speak it without the shared
+library, nor the daemon the browser host's protocol. GitHub and
 repository state that names nothing in the shared library (`github_identity`,
 `github_status`, `worktree_content` and their helpers) is the
 `cagents-repository` package in `crates/cagents-repository`, also re-exported

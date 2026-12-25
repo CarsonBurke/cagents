@@ -5,9 +5,12 @@
 //! descriptors 3 and 4, and keeps the pipe for the host's lifetime: closing
 //! it once ends DevTools in that host for good. A thread of the window relays
 //! the pipe's messages, whole, over a socket whose other end it hands the
-//! daemon with [`super::Request::Relay`]. So DevTools traffic never passes
-//! through the window's event loop, and a daemon that restarts finds the
-//! same browser behind a new socket, never half a message.
+//! daemon with `cagents::browser_agent::Request::Relay`. So DevTools traffic
+//! never passes through the window's event loop, and a daemon that restarts
+//! finds the same browser behind a new socket, never half a message.
+//!
+//! The daemon and the browser's side share this crate, which names nothing
+//! else of theirs, so neither builds the other.
 //!
 //! Every frame on the socket is a little-endian `u32` length, then a kind
 //! byte and its body:
@@ -27,9 +30,8 @@
 
 use std::io::{self, Read, Write};
 
+use cagents_ids::BrowserId;
 use serde::{Deserialize, Serialize};
-
-use crate::model::BrowserId;
 
 /// The largest frame body either side sends: a DevTools message of up to
 /// 64 MiB, as a full-page screenshot can be, and its kind byte.

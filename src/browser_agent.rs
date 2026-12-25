@@ -51,7 +51,7 @@
 //! [`devtools`] for how a window's browser reaches the daemon, and the
 //! daemon's `browser_cdp` for what an agent reaches.
 
-pub mod devtools;
+pub use cagents_browser_devtools as devtools;
 
 use serde::{Deserialize, Serialize};
 use url::Url;
