@@ -1973,29 +1973,29 @@ impl Actor {
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .history_loading
-            || !self.store.lock().unwrap_or_else(|p| p.into_inner()).fill()
         {
             return Ok(false);
         }
-        // A search, or someone paging back, waits for these pages, whatever
-        // they take to read.
-        let waited_for = self
-            .store
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .reading_on();
-        let page = if waited_for {
+        let asked = {
+            let mut store = self.store.lock().unwrap_or_else(|p| p.into_inner());
+            let asked = store.fill_is_asked_for();
+            if !store.fill() {
+                return Ok(false);
+            }
+            asked
+        };
+        let page = if asked {
+            // However much has to be read for it.
             self.adapter.command(Command::LoadEarlier).map(Some)
         } else {
             self.adapter.fill_earlier()
         };
         match page {
-            // It waits until someone pages back.
             Ok(None) => {
                 self.store
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
-                    .history_failed();
+                    .history_put_off();
                 Ok(false)
             }
             Ok(Some(step)) => {
@@ -2145,7 +2145,7 @@ impl Actor {
             && let Some(peer) = self.native_peer.as_ref()
             && let Some(holder) = self.native_holder.as_mut()
             && self.adapter.server_identity().is_some_and(|server| {
-                super::super::native_holder::verified_codex_version(&server.user_agent).is_none()
+                super::super::native_holder::codex_version(&server.user_agent).is_none()
             })
             && !self.reconnect_only_reported
             && let Err(error) = holder.observe_update_server(peer)
@@ -2155,19 +2155,16 @@ impl Actor {
         if let Some(Some(thread)) = &identity
             && self.native_holder.is_some()
             && let Some(identity) = self.adapter.server_identity()
-            && super::super::native_holder::verified_codex_version(&identity.user_agent).is_none()
+            && super::super::native_holder::codex_version(&identity.user_agent).is_none()
             && !std::mem::replace(&mut self.reconnect_only_reported, true)
         {
-            // The holder of an unconfirmed server ends it when the daemon
-            // connection is lost, so say which conversation that leaves
-            // without the continuity the holder otherwise provides.
+            // Without a version there is nothing to recognize the server by
+            // later, so its holder ends it when the daemon's connection is
+            // lost. Say which conversation that leaves without continuity.
             tracing::warn!(
                 %thread,
-                version = super::super::native_holder::codex_version(&identity.user_agent)
-                    .unwrap_or("unrecognized"),
                 user_agent = %identity.user_agent,
-                verified = ?super::super::native_holder::VERIFIED_CODEX_VERSIONS,
-                "Codex version is not verified for durable continuity; this conversation's \
+                "This Codex server doesn't say which version it is; this conversation's \
                  server ends if the daemon exits or restarts, and the conversation then \
                  resumes from disk without its running turn"
             );
@@ -2175,8 +2172,7 @@ impl Actor {
         if let Some(Some(thread)) = &identity
             && let Some(holder) = &mut self.native_holder
             && let Some(identity) = self.adapter.server_identity()
-            && let Some(version) =
-                super::super::native_holder::verified_codex_version(&identity.user_agent)
+            && let Some(version) = super::super::native_holder::codex_version(&identity.user_agent)
         {
             let process = self
                 .native_peer

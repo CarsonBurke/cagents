@@ -706,7 +706,7 @@ pub fn same_chat_process(a: &chat::Session, b: &chat::Session) -> bool {
     a.id == b.id
         && a.proof == b.proof
         && a.launch.provider == b.launch.provider
-        && a.launch.recipe == b.launch.recipe
+        && a.launch.recipe.starts_the_same(&b.launch.recipe)
 }
 
 pub fn same_terminal_process(a: &TerminalSession, b: &TerminalSession) -> bool {
@@ -1359,10 +1359,17 @@ impl From<CompactionOutcome> for CompactionState {
 /// outcome must never be assigned to the agent's currently active run.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Update {
-    Started { provider_key: String },
+    Started {
+        provider_key: String,
+    },
     Waiting,
     Resumed,
-    Finished { state: State, result: ResultSummary },
+    /// Every version of cagents keeps this name and `result`'s: a daemon that
+    /// can't read the rest still learns from them that the run ended.
+    Finished {
+        state: State,
+        result: ResultSummary,
+    },
 }
 
 /// Adapter-local evidence. Settlement freezes the result before a deferred

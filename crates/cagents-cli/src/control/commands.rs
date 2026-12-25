@@ -27,20 +27,30 @@ impl Connection<'_> {
         }
         Ok(self.client.as_mut().expect("connected above"))
     }
+
+    fn client_before(&mut self, deadline: Instant) -> Result<&mut ControlClient, AppError> {
+        if self.client.is_none() {
+            self.client = Some(super::patience::connect_before(deadline).map_err(request_error)?);
+        }
+        Ok(self.client.as_mut().expect("connected above"))
+    }
 }
 
 impl Transport for Connection<'_> {
     fn send(&mut self, request: Request, deadline: Option<Instant>) -> Result<Response, AppError> {
         let authority = self.context.authority.clone();
         let scoped = self.context.scoped();
-        let client = self.client()?;
         // Reading a run is what a wait repeats, so it outlasts the daemon.
-        if matches!(request, Request::ShowRun { .. }) && deadline.is_some() {
+        if matches!(request, Request::ShowRun { .. })
+            && let Some(wait_deadline) = deadline
+        {
+            let client = self.client_before(wait_deadline)?;
             return super::patience::patiently(client, deadline, |client| {
                 client.command_before(authority.clone(), request.clone(), deadline)
             })
             .map_err(request_error);
         }
+        let client = self.client()?;
         // A session's command starts no daemon, so what a key keeps from
         // happening twice is asked again of the one that takes over.
         if scoped && deadline.is_none() && has_key(&request) {
@@ -64,7 +74,19 @@ impl Transport for Connection<'_> {
             return Ok(Vec::new());
         }
         let authority = self.context.authority.clone();
-        super::agents::read_wait_mail(self.client()?, &authority, deadline).map_err(request_error)
+        let client = self.client_before(deadline)?;
+        let result = super::agents::read_wait_mail(client, &authority, deadline);
+        if let Err(error) = &result
+            && (is_timeout_error(error)
+                || error.may_have_been_carried_out()
+                || matches!(error, ControlError::Frame(_)))
+        {
+            // A timed-out or broken poll may still have an unanswered reply in
+            // flight on this socket; retire it so the next ShowRun opens a fresh
+            // connection instead of hitting RequestIdMismatch.
+            self.client = None;
+        }
+        result.map_err(request_error)
     }
 }
 
@@ -686,6 +708,9 @@ fn wait_for_run(
                 messages: Vec::new(),
             });
         }
+        if Instant::now() >= deadline {
+            return Ok(Waited::default());
+        }
         if read_mail {
             match transport.read_wait_mail(deadline) {
                 Ok(messages) if !messages.is_empty() => {
@@ -695,7 +720,18 @@ fn wait_for_run(
                     });
                 }
                 Ok(_) => {}
-                Err(error) if error.kind == "timeout" => return Ok(Waited::default()),
+                Err(error) if error.kind == "timeout" => {
+                    if Instant::now() >= deadline {
+                        return Ok(Waited::default());
+                    }
+                    tracing::debug!(
+                        error = %error.message,
+                        "timed out reading messages while waiting; continuing"
+                    );
+                }
+                Err(error) if error.kind == "connection" && Instant::now() >= deadline => {
+                    return Err(error);
+                }
                 Err(error) => {
                     tracing::debug!(error = %error.message, "cannot read messages while waiting");
                     read_mail = false;

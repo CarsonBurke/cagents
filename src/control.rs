@@ -17,7 +17,7 @@ use thiserror::Error;
 
 use crate::{
     agent_execution::Authority,
-    model::{HostSessionProof, TerminalId, TerminalSession},
+    model::{DaemonRun, HostSessionProof, TerminalId, TerminalSession},
     terminal::{
         self, TerminalSpawnOptions,
         ipc::{
@@ -380,6 +380,7 @@ enum RequestDeadline {
     TerminalList(Instant),
     TerminalAttachment(Instant),
     WindowObservation(Instant),
+    DeviceProof(Instant),
     #[cfg(feature = "ui")]
     DeviceRead(Instant),
 }
@@ -568,7 +569,7 @@ pub type PreparedChatResume = (
 pub struct ControlClient {
     device_id: Option<crate::device::DeviceId>,
     stream: UnixStream,
-    proof: HostSessionProof,
+    run: DaemonRun,
     /// The envelope version this connection speaks: `PROTOCOL_VERSION`,
     /// except for an update source admitted by `from_stream_at_source_protocol`.
     protocol: u16,
@@ -660,7 +661,7 @@ impl std::fmt::Debug for ControlClient {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("ControlClient")
-            .field("proof", &self.proof)
+            .field("run", &self.run)
             .field("protocol", &self.protocol)
             .finish_non_exhaustive()
     }
@@ -682,7 +683,7 @@ const ACCOUNT_ARCHIVE_DEADLINE: Duration = Duration::from_secs(30 * 60);
 /// disk image needs far more than [`DEVICE_OPERATION_DEADLINE`], and a retry
 /// would start over. A device that is gone still ends the wait sooner: its
 /// connection closes.
-const FILE_DIGEST_DEADLINE: Duration = Duration::from_secs(30 * 60);
+pub(crate) const FILE_DIGEST_DEADLINE: Duration = Duration::from_secs(30 * 60);
 
 /// How long to wait for the device to answer `operation`.
 fn device_operation_patience(operation: &crate::device_service::Operation) -> Duration {
@@ -712,7 +713,13 @@ impl ControlClient {
     }
 
     pub fn proof(&self) -> &HostSessionProof {
-        &self.proof
+        &self.run.proof
+    }
+
+    /// Which run of the daemon answers this connection. Anything it said that
+    /// only its memory backs holds for this run alone.
+    pub fn run(&self) -> &DaemonRun {
+        &self.run
     }
 
     /// Whether this connection negotiated the optional daemon operation.
@@ -735,19 +742,20 @@ impl ControlClient {
         self.capabilities = self.capabilities.without(capability);
     }
 
-    /// The stream and proof of a connection that has asked nothing since its
+    /// The stream and daemon of a connection that has asked nothing since its
     /// handshake, for a client that goes on in a protocol of its own, as a
     /// native chat does, without connecting and handshaking again.
     ///
     /// Panics if anything was asked on it: a reply or notification it read
     /// would be lost to the new owner.
-    pub fn into_handshaken_stream(self) -> (UnixStream, HostSessionProof) {
+    pub fn into_handshaken_stream(self) -> (UnixStream, DaemonRun) {
         assert_eq!(
             self.next_request_id, 2,
             "the connection has already sent a request"
         );
+        let turn = self.run.turn;
         let (stream, proof, _) = self.into_unsubscribed_stream();
-        (stream, proof)
+        (stream, DaemonRun { proof, turn })
     }
 
     /// Hand over a current-protocol connection after ordinary round trips.
@@ -766,7 +774,7 @@ impl ControlClient {
                 && self.terminal_streams.is_empty(),
             "only an unsubscribed current-protocol connection can be handed over"
         );
-        (self.stream, self.proof, self.next_request_id)
+        (self.stream, self.run.proof, self.next_request_id)
     }
 
     /// Whether nothing has arrived on this connection since its last reply,
@@ -2983,13 +2991,41 @@ impl ControlClient {
         let deadline = Instant::now()
             .checked_add(timeout)
             .ok_or(ControlError::InvalidTimeout)?;
+        if timeout.is_zero() || Instant::now() >= deadline {
+            return Err(ControlError::WaitTimeout {
+                terminal_id,
+                text: text.to_owned(),
+            });
+        }
+        let remote = crate::device::is_remote() || crate::device::is_bridge_stream(&self.stream);
         let timed_out = |error: &ControlError| {
             matches!(error, ControlError::WaitTimeout { .. })
                 || terminal_attachment_timed_out(error, deadline)
         };
+        let step_deadline = || {
+            if remote {
+                let poll_limit = Instant::now() + io_timeout();
+                (deadline.min(poll_limit), deadline < poll_limit)
+            } else {
+                (deadline, true)
+            }
+        };
+        let map_step_timeout = |truncated: bool, error: ControlError| {
+            if is_timeout_error(&error) && truncated {
+                ControlError::WaitTimeout {
+                    terminal_id,
+                    text: text.to_owned(),
+                }
+            } else {
+                error
+            }
+        };
         let budget = Some(RequestDeadline::TerminalAttachment(deadline));
         let result = (|| {
-            self.attach_and_synchronize_before(terminal_id, Some(deadline))?;
+            let (attach_deadline, attach_truncated) = step_deadline();
+            self.attach_and_synchronize_before(terminal_id, Some(attach_deadline))
+                .map_err(|error| map_step_timeout(attach_truncated, error))?;
+            let (visible_deadline, visible_truncated) = step_deadline();
             let result = self
                 .expect_accepted_before(
                     ClientRequest::SetVisibility {
@@ -2997,9 +3033,10 @@ impl ControlClient {
                         visibility: TerminalVisibility::Visible,
                     },
                     terminal_id,
-                    budget,
+                    Some(RequestDeadline::TerminalAttachment(visible_deadline)),
                 )
-                .and_then(|()| self.wait_attached(terminal_id, text, deadline));
+                .map_err(|error| map_step_timeout(visible_truncated, error))
+                .and_then(|()| self.wait_attached(terminal_id, text, deadline, remote));
             match result {
                 Ok(snapshot) => {
                     let released = self
@@ -3028,13 +3065,20 @@ impl ControlClient {
             }
         })();
         result.map_err(|error| {
-            if timed_out(&error) {
+            if matches!(error, ControlError::WaitTimeout { .. }) {
+                self.close_terminal_connection();
+                error
+            } else if timed_out(&error) {
                 // A request or frame may still be in flight. Dropping the
                 // connection lets the daemon release all of its attachments.
                 self.close_terminal_connection();
-                ControlError::WaitTimeout {
-                    terminal_id,
-                    text: text.to_owned(),
+                if remote {
+                    error
+                } else {
+                    ControlError::WaitTimeout {
+                        terminal_id,
+                        text: text.to_owned(),
+                    }
                 }
             } else {
                 error
@@ -3272,16 +3316,37 @@ impl ControlClient {
         terminal_id: TerminalId,
         text: &str,
         deadline: Instant,
+        remote: bool,
     ) -> Result<RenderedSnapshot, ControlError> {
         while Instant::now() < deadline {
-            if let Some(snapshot) = self.request_snapshot(terminal_id, deadline)? {
+            let (poll, truncated_by_deadline) = if remote {
+                let poll_limit = Instant::now() + io_timeout();
+                (deadline.min(poll_limit), deadline < poll_limit)
+            } else {
+                (deadline, true)
+            };
+            let map_timeout = |error: ControlError| {
+                if is_timeout_error(&error) && truncated_by_deadline {
+                    ControlError::WaitTimeout {
+                        terminal_id,
+                        text: text.to_owned(),
+                    }
+                } else {
+                    error
+                }
+            };
+            if let Some(snapshot) = self
+                .request_snapshot(terminal_id, poll)
+                .map_err(map_timeout)?
+            {
                 if snapshot.text.contains(text) {
                     if Instant::now() >= deadline {
                         break;
                     }
                     return Ok(snapshot);
                 }
-                self.acknowledge_snapshot(&snapshot, deadline)?;
+                self.acknowledge_snapshot(&snapshot, poll)
+                    .map_err(map_timeout)?;
             }
             let now = Instant::now();
             if now < deadline {
@@ -3676,7 +3741,9 @@ impl ControlClient {
         // A proof's own requests are part of renewal.
         if !matches!(
             request,
-            ClientRequest::PeerChallenge | ClientRequest::PeerAuthenticate { .. }
+            ClientRequest::PeerChallenge
+                | ClientRequest::PeerAuthenticate { .. }
+                | ClientRequest::SignDeviceChallenge { .. }
         ) {
             self.renew_device_peer(sign, deadline)?;
         }
@@ -3764,7 +3831,7 @@ impl ControlClient {
         // absorbs events for every terminal already in terminal_streams.
         match deadline {
             Some(deadline) => {
-                self.request_until(request, None, RequestDeadline::TerminalList(deadline))
+                self.request_until(request, None, RequestDeadline::DeviceProof(deadline))
             }
             None => self.request_strict(request),
         }
@@ -4160,19 +4227,41 @@ impl ControlClient {
             return Err(error);
         }
         let proof_deadline = match deadline {
-            Some(RequestDeadline::TerminalAttachment(deadline)) => Some(deadline),
+            Some(
+                RequestDeadline::Request(deadline) | RequestDeadline::TerminalAttachment(deadline),
+            ) => Some(deadline),
             _ => inventory_deadline.or(window_deadline).or(device_deadline),
         };
         let request = self
             .for_device_with(request, sign_here, proof_deadline)
-            .map_err(|error| timeout().unwrap_or(error))?;
+            .map_err(|error| {
+                if let Some(expired) = timeout() {
+                    return expired;
+                }
+                if is_timeout_error(&error) {
+                    #[cfg(feature = "ui")]
+                    if device_deadline.is_some() {
+                        return ControlError::DeviceReadTimeout;
+                    }
+                    if inventory_deadline.is_some() {
+                        return ControlError::TerminalListTimeout;
+                    }
+                    if window_deadline.is_some() {
+                        return ControlError::WindowObservationTimeout;
+                    }
+                }
+                error
+            })?;
         let await_approval = matches!(deadline, Some(RequestDeadline::AwaitApproval));
+        #[cfg(feature = "ui")]
+        let device_proof = matches!(deadline, Some(RequestDeadline::DeviceProof(_)));
         let (deadline, list_limited) = match deadline {
             None | Some(RequestDeadline::AwaitApproval) => (None, false),
             Some(
                 RequestDeadline::Request(deadline)
                 | RequestDeadline::TerminalAttachment(deadline)
-                | RequestDeadline::WindowObservation(deadline),
+                | RequestDeadline::WindowObservation(deadline)
+                | RequestDeadline::DeviceProof(deadline),
             ) => (Some(deadline), false),
             #[cfg(feature = "ui")]
             Some(RequestDeadline::DeviceRead(deadline)) => (Some(deadline), false),
@@ -4205,6 +4294,7 @@ impl ControlClient {
             });
         #[cfg(feature = "ui")]
         if !matches!(result, Err(ControlError::DeviceReadTimeout))
+            && !(device_proof && result.as_ref().is_err_and(is_timeout_error))
             && !self
                 .given_up
                 .as_ref()
@@ -4244,7 +4334,7 @@ impl ControlClient {
         let envelope = ClientEnvelope {
             version: self.protocol,
             request_id,
-            proof: Some(self.proof.clone()),
+            proof: Some(self.run.proof.clone()),
             request,
         };
         if let Some(deadline) = deadline {
@@ -4553,7 +4643,7 @@ impl ControlClient {
         if !proof.is_complete() {
             return Err(ControlError::IncompleteProof);
         }
-        if *proof != self.proof {
+        if *proof != self.run.proof {
             return Err(ControlError::ProofMismatch);
         }
         Ok(())
@@ -4623,14 +4713,18 @@ fn reply_error(error: FrameError, timeout: Option<Duration>) -> ControlError {
 /// Whether `error` is a read or write that ran out of time, rather than a
 /// connection the daemon ended or a reply it gave.
 pub fn is_timeout_error(error: &ControlError) -> bool {
-    matches!(
-        error,
-        ControlError::ReplyTimeout { .. } | ControlError::TerminalListTimeout
-    ) || matches!(
-        error,
-        ControlError::Frame(FrameError::Io(error))
-            if matches!(error.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock)
-    )
+    match error {
+        ControlError::NotSent(inner) => is_timeout_error(inner),
+        ControlError::ReplyTimeout { .. }
+        | ControlError::WaitTimeout { .. }
+        | ControlError::SnapshotTimeout { .. }
+        | ControlError::TerminalListTimeout => true,
+        ControlError::Frame(FrameError::Io(error)) => matches!(
+            error.kind(),
+            io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+        ),
+        _ => false,
+    }
 }
 
 fn terminal_attachment_timed_out(error: &ControlError, deadline: Instant) -> bool {

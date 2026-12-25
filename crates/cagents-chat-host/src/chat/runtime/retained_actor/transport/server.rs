@@ -34,6 +34,8 @@ pub(super) struct Server {
     pub(super) socket_identity: (u64, u64),
     pub(super) _directory: Option<Arc<File>>,
     pub(super) closed_snapshot: Option<Arc<Snapshot>>,
+    /// The newest messages, published beside it where it ends before them.
+    pub(super) closed_newest: Option<Arc<final_snapshot::Newest>>,
     pub(super) published_exit_queue: Option<[u8; 32]>,
     pub(super) session_stopping: bool,
     // A successful ownership handoff fences authorizing commands from the old
@@ -281,6 +283,7 @@ impl Server {
                 socket_identity,
                 _directory: directory,
                 closed_snapshot: None,
+                closed_newest: None,
                 retirement_published: false,
                 published_exit_queue: None,
                 session_stopping: false,
@@ -299,11 +302,7 @@ impl Server {
         }
         registered
     }
-    pub(super) fn presentation_response(
-        &mut self,
-        id: crate::model::TerminalId,
-        after: Option<u64>,
-    ) -> Result<Option<crate::terminal_ipc::ServerResponse>, String> {
+    fn check_presentable(&self, id: crate::model::TerminalId) -> Result<(), String> {
         if id != self.source.id {
             return Err("Retained presentation names another chat".into());
         }
@@ -318,6 +317,27 @@ impl Server {
         {
             return Err(loss.reason);
         }
+        Ok(())
+    }
+    /// What `ask` wants to be shown. Unlike a presentation of the shared
+    /// window, it is not kept for other readers.
+    pub(super) fn own_window(
+        &mut self,
+        ask: &chat::own_window::Ask,
+    ) -> Result<(chat::own_window::Scope, crate::terminal_ipc::ServerResponse), String> {
+        self.check_presentable(ask.chat)?;
+        let (scope, response) = self.actor.own_window(ask)?;
+        if let Some(snapshot) = presentation_metadata(&response) {
+            self.remember_publication(snapshot.session_id.as_deref(), &snapshot.native_continuity)?;
+        }
+        Ok((scope, response))
+    }
+    pub(super) fn presentation_response(
+        &mut self,
+        id: crate::model::TerminalId,
+        after: Option<u64>,
+    ) -> Result<Option<crate::terminal_ipc::ServerResponse>, String> {
+        self.check_presentable(id)?;
         let reset = self.actor.0.cache_reader.epoch();
         let response = self.actor.presentation(id, after);
         if let Some(snapshot) = response.as_ref().and_then(presentation_metadata) {
@@ -523,6 +543,7 @@ impl Server {
             turn_outcome,
             parent_turn: Some(parent_turn),
             stops_one_turn: true,
+            takes_once: true,
             ended_turn,
             work_hold: Some(work_hold),
             account_reports,
@@ -546,6 +567,10 @@ impl Server {
         })
     }
 
+    /// Whether `source` names this chat as this helper did at any time.
+    fn issued(&self, source: &chat::Session) -> bool {
+        self.source.names_same_chat(source) || source.names_one_of(&self.published_sources())
+    }
     pub(super) fn published_sources(&self) -> Vec<chat::Session> {
         let confirmed = self.actor.confirmed_session_id();
         let continuity = self.installed_continuity();
@@ -578,7 +603,9 @@ impl Server {
                     .lineage
                     .iter()
                     .chain(std::iter::once(&self.source))
-                    .any(|issued| &published_source(issued, Some(session), &continuity) == source)
+                    .any(|issued| {
+                        published_source(issued, Some(session), &continuity).names_same_chat(source)
+                    })
         })
     }
     /// Journal commit precedes every public identity-bearing response. The
@@ -734,12 +761,12 @@ impl Server {
             }
             let (source, expected): (chat::Session, Record) =
                 serde_json::from_value(request.args).map_err(|error| error.to_string())?;
-            if expected != self.identity.record {
+            if !expected.same_holder(&self.identity.record) {
                 return Err(
                     "Retained attachment names another exact actor holder or provider".into(),
                 );
             }
-            if source != self.source && !self.published_sources().contains(&source) {
+            if !self.issued(&source) {
                 return Err(
                     "Retained actor source/account identity does not match this chat".into(),
                 );
@@ -798,7 +825,7 @@ impl Server {
                     .transpose()?;
                 value!(digest)
             }
-            "presentation_codec" => {
+            "presentation_codec" | "own_window_codec" => {
                 let (version,) = decode!((u16,));
                 value!(version == crate::terminal_ipc::PROTOCOL_VERSION)
             }
@@ -823,7 +850,8 @@ impl Server {
                     return Err("Retained source recognition requires one exact source pair".into());
                 }
                 // The journal and authenticated update_source path record exact
-                // issued aliases. No descriptor normalization grants authority.
+                // issued aliases. A descriptor another version repeats with less
+                // is recognized; one that names another chat never is.
                 // An unacknowledged outcome also issues the projections of the
                 // conversation it followed, which the daemon publishes before
                 // committing it, even after a reset replaced that conversation.
@@ -835,10 +863,10 @@ impl Server {
                     let followed = journal.followed_sessions()?;
                     let mut issued = Vec::new();
                     for source in &sources {
-                        if source == &self.source
-                            || self.lineage.contains(source)
-                            || journal.published_sources().contains(source)
-                        {
+                        let known = std::iter::once(&self.source)
+                            .chain(&self.lineage)
+                            .chain(journal.published_sources());
+                        if source.names_one_of(known) {
                             continue;
                         }
                         if !self.follows(source, &followed) {
@@ -864,7 +892,7 @@ impl Server {
                     return Err("This retained actor is not a live installed attachment".into());
                 }
                 let (source,) = decode!((chat::Session,));
-                if source != self.source && !self.published_sources().contains(&source) {
+                if !self.issued(&source) {
                     return Err(
                         "Retained source resolution requires an exact issued descriptor".into(),
                     );
@@ -924,6 +952,15 @@ impl Server {
                     .ack(through)?;
                 self.changed.fetch_add(1, Ordering::Release);
                 Ok(Value::Null)
+            }
+            "taken" => {
+                let (names,) = decode!((Vec<String>,));
+                value!(
+                    self.journal
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .taken(names)
+                )
             }
             "input_receipt" => {
                 let (identity,) = decode!((InputIdentity,));
@@ -1037,6 +1074,16 @@ impl Server {
                     // this helper does not.
                     Err(error) => refuse!(UNSUPPORTED_INPUT, error),
                 };
+                let (names, payload) = match payload {
+                    InputPayload::Once { names, input } => (names, *input),
+                    input => (Vec::new(), input),
+                };
+                if !journal::can_name(&names) {
+                    refuse!(UNSUPPORTED_INPUT, "an input has too many or too long names");
+                }
+                if journal.was_given(&names) {
+                    refuse!(ALREADY_TAKEN, "an earlier daemon gave some of it");
+                }
                 let provider = |run, command, decline_only, by_agent| {
                     let state = Arc::new(std::sync::atomic::AtomicU8::new(0));
                     let command = super::super::super::ActorCommand::RetainedProvider {
@@ -1124,8 +1171,12 @@ impl Server {
                         None,
                         None,
                     ),
+                    InputPayload::Once { .. } => {
+                        refuse!(UNSUPPORTED_INPUT, "a named input is named again")
+                    }
                 };
                 let receipt = journal.admit_with_run(&identity, run)?;
+                journal.remember_names(&identity, names);
                 self.changed.fetch_add(1, Ordering::Release);
                 match self.actor.enqueue_actor(command) {
                     Ok(reply) => {
@@ -1188,6 +1239,10 @@ impl Server {
                 let (id, after) = decode!((crate::model::TerminalId, Option<u64>));
                 let response = self.presentation_response(id, after)?;
                 value!(response)
+            }
+            "own_window" => {
+                let (ask,) = decode!((chat::own_window::Ask,));
+                value!(self.own_window(&ask)?)
             }
             "text_copy" => {
                 let (source, offset) = decode!((chat::TextCopySource, u64));
@@ -1282,20 +1337,28 @@ impl Server {
                         "Close-only source projection cannot change paired ownership".into(),
                     );
                 }
+                // Kept in this helper's own words: a daemon of another
+                // version repeats a source without what it doesn't know.
                 let mut permitted = self.published_sources();
                 permitted.push(self.source.clone());
-                let matches = permitted.iter().any(|previous| {
-                    let mut expected = previous.clone();
-                    expected.proof = Some(self.proof.clone());
-                    expected.terminal = source.terminal.clone();
-                    expected == source
-                });
-                if !matches {
+                for issued in &mut permitted {
+                    issued.proof = Some(self.proof.clone());
+                    issued.terminal.clone_from(&source.terminal);
+                }
+                let named = permitted
+                    .iter()
+                    .position(|issued| *issued == source)
+                    .or_else(|| {
+                        permitted
+                            .iter()
+                            .rposition(|issued| issued.names_same_chat(&source))
+                    });
+                let Some(source) = named.map(|index| permitted.swap_remove(index)) else {
                     return Err(
                         "Retained source update changed provider/account/issued recipe identity"
                             .into(),
                     );
-                }
+                };
                 validate_pair(
                     &source,
                     console.as_ref(),
@@ -1610,24 +1673,43 @@ impl Server {
         Ok(digest)
     }
 
+    /// What the closed actor leaves: the window its readers share, and the
+    /// newest messages where that ends before them.
+    pub(super) fn final_windows(
+        &self,
+    ) -> Result<(Snapshot, Option<final_snapshot::Newest>), String> {
+        if let Some(snapshot) = &self.closed_snapshot {
+            return Ok((
+                snapshot.as_ref().clone(),
+                self.closed_newest.as_deref().cloned(),
+            ));
+        }
+        let mut snapshot = self
+            .actor
+            .snapshot(None)
+            .ok_or("The actor has no final publication")?;
+        if let Some(loss) = self
+            .journal
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .continuity_loss()?
+        {
+            snapshot.error = Some(loss.reason.clone());
+        }
+        let newest = snapshot
+            .has_later
+            .then(|| self.actor.newest())
+            .transpose()
+            .unwrap_or_else(|error| {
+                tracing::warn!(%error, "could not read the newest messages of a chat that ended");
+                None
+            })
+            .map(final_snapshot::Newest::of);
+        Ok((snapshot, newest))
+    }
+
     pub(super) fn publish_close(&mut self) -> Result<ClosePublication, String> {
-        let snapshot = if let Some(snapshot) = &self.closed_snapshot {
-            snapshot.as_ref().clone()
-        } else {
-            let mut snapshot = self
-                .actor
-                .snapshot(None)
-                .ok_or("The actor has no final publication")?;
-            if let Some(loss) = self
-                .journal
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .continuity_loss()?
-            {
-                snapshot.error = Some(loss.reason.clone());
-            }
-            snapshot
-        };
+        let (snapshot, newest) = self.final_windows()?;
         self.remember_publication(snapshot.session_id.as_deref(), &snapshot.native_continuity)?;
         // A closing actor may be adopted by a new authenticated daemon before
         // its last semantic ACK. Refresh receipt authority without changing
@@ -1639,7 +1721,7 @@ impl Server {
         {
             self.publish_exit_queue(recovery)?;
         }
-        final_snapshot::save(
+        let newest = final_snapshot::save(
             self.installed,
             &self.identity,
             &self.proof,
@@ -1649,6 +1731,7 @@ impl Server {
             self.actor.launch_account_scope(),
             self.actor.confirmed_session_id().as_deref(),
             &snapshot,
+            newest,
             self.published_exit_queue,
             recovery.as_deref() == Some(snapshot.queued_messages.as_slice()),
             self.actor.stopped_claude_settings(),
@@ -1656,8 +1739,10 @@ impl Server {
             self.actor.detached_cleanup_proved(),
         )?;
         self.closed_snapshot = Some(Arc::new(snapshot.clone()));
+        self.closed_newest = newest.clone().map(Arc::new);
         Ok(ClosePublication {
             snapshot,
+            newest,
             resident: self.resident()?,
             #[cfg(target_os = "macos")]
             detached_cleanup_proved: self.actor.detached_cleanup_proved(),
@@ -1762,6 +1847,12 @@ impl Server {
                 if request.method == "presentation_binary" {
                     let response = self.binary_presentation(request).map(Box::new);
                     reply.send(connections::Answer::Binary(response));
+                    orphans.run();
+                    continue;
+                }
+                if request.method == "own_window_binary" {
+                    let response = self.binary_own_window(request).map(Box::new);
+                    reply.send(connections::Answer::OwnWindow(response));
                     orphans.run();
                     continue;
                 }

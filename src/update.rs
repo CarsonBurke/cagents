@@ -74,7 +74,11 @@ mod resume_point;
 mod retention;
 #[cfg(all(feature = "ui", feature = "development"))]
 mod review_fixture;
+#[cfg(target_os = "linux")]
+mod takeover;
 pub use recovery::TargetRecoveryRequired;
+#[cfg(target_os = "linux")]
+pub use takeover::{EndedChat, take_over};
 pub mod source;
 #[cfg(feature = "host")]
 pub mod stopped_turns;
@@ -91,7 +95,6 @@ mod review;
 pub mod source_inspection;
 pub use review::{Recovery, render_review};
 mod file_io;
-mod signature;
 mod terminal_review;
 mod windows;
 mod worker;
@@ -154,6 +157,9 @@ const NO_DAEMON_INSTALLED: &str = "The application files are installed. No daemo
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Handoff {
     Served,
+    /// The old service was killed under what it hosted.
+    #[cfg(target_os = "linux")]
+    Replaced,
     NoDaemon,
 }
 
@@ -663,6 +669,11 @@ fn holds_installed_tree(prefix: &Path, version: &str) -> bool {
 
 fn invalid(message: impl Into<String>) -> UpdateError {
     UpdateError::Invalid(message.into())
+}
+impl From<crate::install::Error> for UpdateError {
+    fn from(error: crate::install::Error) -> Self {
+        invalid(error.to_string())
+    }
 }
 /// Manual package changes on macOS use the installer from a system terminal.
 fn installer_updates(version: Option<&str>) -> String {

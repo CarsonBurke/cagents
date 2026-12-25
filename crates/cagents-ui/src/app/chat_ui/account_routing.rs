@@ -372,8 +372,9 @@ impl Cagents {
     }
 
     /// Puts the keyboard in the account or permission picker just opened: on
-    /// the account search, or the first account, or the permission mode in
-    /// use. The model picker's search takes it by itself.
+    /// the account search, or the first account, or the active permission mode
+    /// (falling back to the first enabled permission option rather than Close).
+    /// The model picker's search takes it by itself.
     pub(in crate::app) fn enter_chat_picker(&mut self, target: Target) -> Task<Message> {
         let card = target.card;
         let Some(runtime) = self.chat_runtime(target) else {
@@ -389,7 +390,10 @@ impl Cagents {
             (0, card_control_id(card, first))
         } else if runtime.permission_picker {
             let controls = self.permission_picker_controls(runtime);
-            let current = self.chat_picker_choice(runtime, &controls).unwrap_or(0);
+            let current = self
+                .chat_picker_choice(runtime, &controls)
+                .or_else(|| runtime.first_permission_choice(&controls))
+                .unwrap_or(0);
             let Some(control) = controls.into_iter().nth(current) else {
                 return Task::none();
             };
@@ -399,9 +403,9 @@ impl Cagents {
         };
         if let Some(runtime) = self.chat_runtime_mut(target) {
             runtime.picker_keyboard = true;
-            runtime.picker_focus = index;
         }
-        iced::widget::operation::focus(control).map(cosmic::Action::App)
+        self.focus_chat_picker(target, index, control)
+            .unwrap_or_else(Task::none)
     }
 
     /// What the keyboard walks through in `runtime`'s permission picker, as
@@ -537,8 +541,8 @@ impl Cagents {
             let index = accounts.choices.iter().position(|choice| choice.selected)?;
             card_control_id(card, &format!("chat-account-choice-{index}"))
         } else {
-            let mode = runtime.snapshot.permission_mode.as_ref()?;
-            card_control_id(card, &format!("chat-permission-mode-{mode}"))
+            let mode = runtime.chosen_permission_mode()?;
+            permissions::mode_control_id(card, mode)
         };
         ring.iter().position(|id| *id == control)
     }
@@ -610,13 +614,18 @@ impl Cagents {
             return runtime.other_menu_key(key);
         };
         let entered = runtime.picker_keyboard;
-        // Beside a search, the list starts beneath it.
-        let searches = runtime.account_query.is_some()
-            || runtime
-                .scope_picker
-                .as_ref()
-                .is_some_and(|picker| picker.query.is_some());
-        let first = usize::from(searches).min(last);
+        // Beside a search, the list starts beneath it; in permissions, it
+        // starts on the first actionable option rather than Close.
+        let first = if runtime.permission_picker {
+            runtime.first_permission_choice(&ring).unwrap_or(0)
+        } else {
+            let searches = runtime.account_query.is_some()
+                || runtime
+                    .scope_picker
+                    .as_ref()
+                    .is_some_and(|picker| picker.query.is_some());
+            usize::from(searches).min(last)
+        };
         let current = if entered {
             Some(runtime.picker_focus.min(last))
         } else {

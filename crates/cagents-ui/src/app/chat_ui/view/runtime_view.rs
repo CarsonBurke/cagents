@@ -125,13 +125,22 @@ impl Runtime {
     }
 
     pub(in crate::app::chat_ui) fn failed_history_seek(&self) -> Option<Sought> {
-        if !self.earlier_page_failed
+        if self.earlier_page_failed.is_none()
             || self.selected_subagent.is_some()
             || !self.snapshot.has_earlier
         {
             return None;
         }
         self.parent_scroll().unfetched_target(self.snapshot.history)
+    }
+
+    /// Why history that did not come can't be asked for again: the chat ended
+    /// or was paused without it. Once a message resumes the chat, it can.
+    pub(in crate::app::chat_ui) fn history_kept_back(&self) -> Option<&str> {
+        self.earlier_page_failed.as_deref().filter(|reason| {
+            chat::failure::history_not_kept(reason)
+                && (self.snapshot.exited || self.snapshot.provider_parked)
+        })
     }
 
     pub(in crate::app::chat_ui) fn can_retry_history_seek(&self) -> bool {
@@ -1606,6 +1615,7 @@ impl Runtime {
                 widget::row::with_children(actions)
                     .spacing(space::XS)
                     .align_y(Alignment::Center)
+                    .wrap()
                     .into(),
             ),
         };
@@ -2803,13 +2813,27 @@ impl Runtime {
             );
         }
         // The bar's field names the row the list is at, so the list says
-        // first how many it has room for.
+        // first how many it has room for. Both sit in one above-transcript
+        // block so the dropdown shares the bar's margins and keeps its field
+        // at the same tree slot as the list opens and closes.
         let find_list = self.find_list_view(pane_height, content_width);
-        content.extend(self.find_bar(content_width));
-        let covered = find_list.map_or(0.0, |(list, height)| {
-            content.push(list);
-            height + space::S
-        });
+        let covered = if let Some(bar) = self.find_bar(content_width) {
+            let mut find = Vec::with_capacity(2);
+            find.push(bar);
+            let covered = find_list.map_or(0.0, |(list, height)| {
+                find.push(list);
+                height + space::S
+            });
+            content.push(
+                widget::column::with_children(find)
+                    .spacing(space::S)
+                    .width(Length::Fill)
+                    .into(),
+            );
+            covered
+        } else {
+            0.0
+        };
         // The scroll viewport spans the pane, so its scrollbar follows the
         // pane edge, while the rows keep the reading column the composer
         // shares and its leading inset. The trailing side keeps extra
@@ -2928,8 +2952,10 @@ impl Runtime {
                     });
                     let history_landing = self.landing_item().map(str::to_owned);
                     let history_answer = self.newest_answer().map(str::to_owned);
-                    let history_earlier_failure =
-                        self.earlier_page_failed.then_some(snapshot.history);
+                    let history_earlier_failure = self
+                        .earlier_page_failed
+                        .is_some()
+                        .then_some(snapshot.history);
                     let history_window_layout = Some(self.history_layout());
                     let history_awaiting_navigation = self.awaits_history_viewport();
                     let find_intent_epoch = self.find_navigation.intent_epoch();
@@ -3739,6 +3765,8 @@ impl Runtime {
                         return None;
                     }
                     text_editor::Binding::from_key_press(press)
+                        // As in a box that takes typing.
+                        .filter(|binding| !matches!(binding, text_editor::Binding::Unfocus))
                         .map(|binding| noting_copy(target, binding))
                 })
                 .into()
@@ -4000,6 +4028,9 @@ impl Runtime {
                         Some(text_editor::Binding::Paste) => {
                             Some(text_editor::Binding::Custom(action(Action::Paste(target))))
                         }
+                        // An Escape with nothing to close or stop leaves the
+                        // keyboard here. Nothing else would have it.
+                        Some(text_editor::Binding::Unfocus) => None,
                         binding => binding.map(|binding| noting_copy(target, binding)),
                     }
                 })
@@ -4107,55 +4138,59 @@ impl Runtime {
             .into(),
             None => iced::widget::Space::new().height(0).into(),
         };
+        let composer_editor_id = card_control_id(target.card, "chat-composer");
         content.push(crate::interaction::composer_popover(
-            widget::container(
-                widget::column::with_children(vec![
-                    subagent_bar,
-                    widget::column::with_children(
-                        self.queue_view(transitioning, enter_sends, content_width)
-                            .map(|queue| self.with_keys_resting(queue))
-                            .into_iter()
-                            .chain(self.restored_waiting_notice())
-                            .chain(self.dictation_view())
-                            .chain(self.side_question_view())
-                            .chain(
-                                submission_waits
-                                    .then(|| design::caption(WAITING_FOR_WORKSPACE).into()),
-                            )
-                            .chain(self.composer_note_view(
-                                provider_note.map(|text| ProviderNote {
-                                    text,
-                                    action: missing_cli_action,
-                                }),
-                                can_copy_draft,
-                            ))
-                            // Above the draft, so the row with Stop keeps
-                            // its place for the second press.
-                            .chain(self.stop_confirmation())
-                            .chain(self.message_beside_plan_view(read_only))
-                            .chain(pictures)
-                            .chain(attachment_tray),
-                    )
-                    .spacing(step::GAP_XS)
-                    .into(),
-                    widget::row::with_children(row)
+            composer_surface::composer_surface(
+                widget::container(
+                    widget::column::with_children(vec![
+                        subagent_bar,
+                        widget::column::with_children(
+                            self.queue_view(transitioning, enter_sends, content_width)
+                                .map(|queue| self.with_keys_resting(queue))
+                                .into_iter()
+                                .chain(self.restored_waiting_notice())
+                                .chain(self.dictation_view())
+                                .chain(self.side_question_view())
+                                .chain(
+                                    submission_waits
+                                        .then(|| design::caption(WAITING_FOR_WORKSPACE).into()),
+                                )
+                                .chain(self.composer_note_view(
+                                    provider_note.map(|text| ProviderNote {
+                                        text,
+                                        action: missing_cli_action,
+                                    }),
+                                    can_copy_draft,
+                                ))
+                                // Above the draft, so the row with Stop keeps
+                                // its place for the second press.
+                                .chain(self.stop_confirmation())
+                                .chain(self.message_beside_plan_view(read_only))
+                                .chain(pictures)
+                                .chain(attachment_tray),
+                        )
                         .spacing(step::GAP_XS)
-                        .align_y(Alignment::End)
-                        .padding([0.0, COMPOSER_TOOLBAR_PADDING])
                         .into(),
-                    suggestion_hint,
-                ])
+                        widget::row::with_children(row)
+                            .spacing(step::GAP_XS)
+                            .align_y(Alignment::End)
+                            .padding([0.0, COMPOSER_TOOLBAR_PADDING])
+                            .into(),
+                        suggestion_hint,
+                    ])
+                    .width(Length::Fill),
+                )
+                .id(card_control_id(target.card, "chat-composer-surface"))
+                .class(design::surface(
+                    Some(composer_fill),
+                    [design::RADIUS_M; 4],
+                    false,
+                ))
                 .width(Length::Fill),
-            )
-            .id(card_control_id(target.card, "chat-composer-surface"))
-            .class(design::surface(
-                Some(composer_fill),
-                [design::RADIUS_M; 4],
-                true,
-            ))
-            .width(Length::Fill),
+                composer_editor_id.clone(),
+            ),
             menu,
-            card_control_id(target.card, "chat-composer"),
+            composer_editor_id,
             action(Action::ComposerActions(target, false)),
         ));
         let usage = &snapshot.usage;
@@ -4387,6 +4422,53 @@ impl Runtime {
                     .align_y(Alignment::Center),
             )
         });
+        // Anchor the permissions popover directly to its trigger chip (or to
+        // the blocked-permissions notice when no mode chip is shown) so it
+        // aligns above the control that opened it, matching the model picker.
+        // When both toggles (or neither) are present, fall back to the footer
+        // row so either toggle closes cleanly while presses elsewhere dismiss.
+        let mut permissions_popup = self.permission_picker.then(|| {
+            self.permissions_view(
+                available,
+                content_width - 32.0,
+                prompt_answering.clone(),
+                permission_footer,
+            )
+        });
+        let permissions_close = |toggles: &[&str]| {
+            self.picker_close(
+                super::super::PERMISSION_PICKER_CONTROL,
+                Action::PermissionPicker(target, false),
+            )
+            .placed_by_anchor(
+                toggles
+                    .iter()
+                    .map(|control| card_control_id(target.card, control)),
+            )
+        };
+        let (permissions_control, notice, anchor_on_footer) = match (controls.permissions, notice) {
+            (Some(trigger), None) => (
+                Some(crate::ui_controls::scrolling_popover(
+                    trigger,
+                    permissions_popup.take(),
+                    widget::popover::Position::Top,
+                    permissions_close(&[super::super::PERMISSION_PICKER_CONTROL]),
+                )),
+                None,
+                false,
+            ),
+            (None, Some(resolve)) => (
+                None,
+                Some(crate::ui_controls::scrolling_popover(
+                    resolve,
+                    permissions_popup.take(),
+                    widget::popover::Position::Top,
+                    permissions_close(&[super::super::PERMISSION_RESOLVE_CONTROL]),
+                )),
+                false,
+            ),
+            (permissions_control, notice) => (permissions_control, notice, true),
+        };
         // What the reader acts on: a blocked permission and the schedule.
         let mut actions: Vec<Element<'_, Message>> =
             controls.account.into_iter().chain(notice).collect();
@@ -4410,13 +4492,13 @@ impl Runtime {
                     (lead, trail) => lead.or(trail),
                 }
             };
-            let mode = beside(controls.permissions, spend, TIGHT_PERMISSIONS_LEAST);
+            let mode = beside(permissions_control, spend, TIGHT_PERMISSIONS_LEAST);
             beside(controls.model, mode, TIGHT_MODEL_LEAST).unwrap_or_else(|| {
                 widget::row::with_children(Vec::<Element<'a, Message>>::new()).into()
             })
         } else {
             widget::row::with_children(
-                [controls.model, controls.permissions, spend]
+                [controls.model, permissions_control, spend]
                     .into_iter()
                     .flatten(),
             )
@@ -4489,32 +4571,23 @@ impl Runtime {
                 .into()
             }
         };
-        let footer = crate::ui_controls::scrolling_popover(
-            footer_row,
-            self.permission_picker.then(|| {
-                self.permissions_view(
-                    available,
-                    content_width - 32.0,
-                    prompt_answering.clone(),
-                    permission_footer,
-                )
-            }),
-            widget::popover::Position::Top,
-            // The footer only places the picker above itself: a press on it,
-            // such as on its spend or status, is outside the picker, but for
-            // one on the chip or the blocked notice, which toggle it.
-            self.picker_close(
-                super::super::PERMISSION_PICKER_CONTROL,
-                Action::PermissionPicker(target, false),
-            )
-            .placed_by_anchor(
-                [
+        let footer = if anchor_on_footer {
+            crate::ui_controls::scrolling_popover(
+                footer_row,
+                permissions_popup.take(),
+                widget::popover::Position::Top,
+                // The footer only places the picker above itself: a press on
+                // it, such as on its spend or status, is outside the picker,
+                // but for one on the chip or the blocked notice, which toggle
+                // it.
+                permissions_close(&[
                     super::super::PERMISSION_PICKER_CONTROL,
                     super::super::PERMISSION_RESOLVE_CONTROL,
-                ]
-                .map(|control| card_control_id(target.card, control)),
-            ),
-        );
+                ]),
+            )
+        } else {
+            footer_row
+        };
         let arrange = if fitted {
             super::super::layout::fitted_pane
         } else if composer_alone {

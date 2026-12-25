@@ -1221,8 +1221,11 @@ impl Cagents {
         {
             return self.expand_pane_inspector(card);
         }
-        let closing_overlay =
-            !open && self.pane_inspector_layout(card) == Some(InspectorLayout::Overlay);
+        let closing_layout = if open {
+            None
+        } else {
+            self.pane_inspector_layout(card)
+        };
         if !self.pane_inspectors.set_open(
             card,
             open,
@@ -1235,12 +1238,16 @@ impl Cagents {
         self.frame_clock.reset();
         self.owe_projection(OwedProjection::full().saving_view());
         // An inspector opened over the pane's content takes the keyboard
-        // from it, so typing never lands in content it hides.
-        if closing_overlay
+        // from it, so typing never lands in content it hides. Closing a
+        // docked inspector returns the keyboard to its pane when a control
+        // inside it held focus.
+        if closing_layout == Some(InspectorLayout::Overlay)
             || (open && self.pane_inspector_layout(card) == Some(InspectorLayout::Overlay))
         {
             iced::widget::operation::focus(self.pane_inspector_toggle_id(card))
                 .map(cosmic::Action::App)
+        } else if closing_layout == Some(InspectorLayout::Docked) {
+            self.return_focus_from_closing_inspectors([card])
         } else {
             Task::none()
         }
@@ -1332,6 +1339,58 @@ impl Cagents {
         Some(panes.any(|card| self.pane_inspectors.keeps_open(card)))
     }
 
+    /// Moves keyboard focus out of any closing inspector in `closing` that
+    /// currently holds it, leaving focus alone when another control in the
+    /// window holds it.
+    ///
+    /// For the focused pane, focus goes straight to its own control (or its
+    /// toggle while an overlay is sliding away) in the same frame, except when
+    /// a chat's input is still loading so [`Message::LeavePaneInspector`]
+    /// records `keyboard_owed` only if focus actually came from the inspector.
+    /// For a secondary pane, [`Message::LeavePaneInspector`] focuses that pane
+    /// without scrolling and hands it the keyboard. When a click on a toggle
+    /// button already blurred a field inside the closing inspector, focus
+    /// returns to the focused pane's control (or closing overlay's toggle) if
+    /// mounted.
+    fn return_focus_from_closing_inspectors(
+        &self,
+        closing: impl IntoIterator<Item = CardId>,
+    ) -> Task<Message> {
+        let focused = self.workspace.focused();
+        let mut focused_overlay = None;
+        let containers: Vec<(widget::Id, workspace_widget::ContainerExit<Message>)> = closing
+            .into_iter()
+            .map(|card| {
+                let is_overlay = self.pane_inspector_layout(card) == Some(InspectorLayout::Overlay);
+                if focused == Some(card) && is_overlay {
+                    focused_overlay = Some(card);
+                }
+                let exit = if focused == Some(card) && is_overlay {
+                    workspace_widget::ContainerExit::Focus(self.pane_inspector_toggle_id(card))
+                } else if focused == Some(card) && !self.owes_chat_input(card) {
+                    workspace_widget::ContainerExit::Focus(self.pane_control_for_keys(card))
+                } else {
+                    workspace_widget::ContainerExit::Notify(Message::LeavePaneInspector(card))
+                };
+                (pane_inspector_panel_id(card), exit)
+            })
+            .collect();
+        if containers.is_empty() {
+            return Task::none();
+        }
+        let unheld_fallback = if let Some(card) =
+            focused_overlay.filter(|_| !self.modal_is_open() && !self.workspace_inputs_blocked())
+        {
+            Some(self.pane_inspector_toggle_id(card))
+        } else {
+            focused
+                .filter(|card| !self.modal_is_open() && self.card_holds_keyboard(*card))
+                .map(|card| self.pane_control_for_keys(card))
+        };
+        workspace_widget::leave_focused_container(containers, unheld_fallback)
+            .map(cosmic::Action::App)
+    }
+
     /// Closes the inspector of every pane in the strip if any keeps one
     /// open, and opens every one otherwise. Each pane keeps the result as
     /// its own choice, as its own toggle would make it, so toggling one pane
@@ -1342,13 +1401,20 @@ impl Cagents {
             return Task::none();
         };
         let open = !any_open;
-        let focused_overlay = self.workspace.focused().filter(|card| {
-            !open && self.pane_inspector_layout(*card) == Some(InspectorLayout::Overlay)
-        });
         let cards: Vec<(CardId, bool)> = self
             .strip_inspector_panes()
             .map(|card| (card, self.pane_too_narrow(card)))
             .collect();
+        let closing: Vec<CardId> = if open {
+            Vec::new()
+        } else {
+            cards
+                .iter()
+                .filter_map(|(card, _)| {
+                    self.pane_inspector_layout(*card).is_some().then_some(*card)
+                })
+                .collect()
+        };
         if !self
             .pane_inspectors
             .set_all_open(cards, open, self.frame_clock.frame(), Instant::now())
@@ -1357,12 +1423,10 @@ impl Cagents {
         }
         self.frame_clock.reset();
         self.owe_projection(OwedProjection::full().saving_view());
-        // The inspector covering the focused pane's content held the
-        // keyboard; its toggle takes it back, as closing that one alone does.
-        focused_overlay.map_or_else(Task::none, |card| {
-            iced::widget::operation::focus(self.pane_inspector_toggle_id(card))
-                .map(cosmic::Action::App)
-        })
+        // Any closing inspector that held the keyboard returns it to its pane
+        // (or, for a closing overlay on the focused pane, to its toggle)
+        // before the panel unmounts, while leaving focus elsewhere alone.
+        self.return_focus_from_closing_inspectors(closing)
     }
 
     /// The header's control showing or hiding every pane's inspector, which
@@ -1484,6 +1548,18 @@ impl Cagents {
                 && !self.pane_inspectors.is_open(*card)
                 && self.pane_inspector_layout(*card) == Some(InspectorLayout::Overlay)
         });
+        let closing_other: Vec<CardId> = if self.modal_is_open() {
+            Vec::new()
+        } else {
+            self.workspace
+                .shown()
+                .filter(|card| {
+                    !self.pane_inspectors.is_open(*card)
+                        && self.pane_inspector_layout(*card).is_some()
+                        && Some(*card) != closing_overlay
+                })
+                .collect()
+        };
         if !self.pane_inspectors.advance(now) {
             return Task::none();
         }
@@ -1507,6 +1583,18 @@ impl Cagents {
             }
             Some(card) => workspace_widget::focus_if_unheld(self.pane_inspector_toggle_id(card))
                 .map(cosmic::Action::App),
+            None if closing_other
+                .iter()
+                .any(|card| self.pane_inspector_layout(*card).is_none()) =>
+            {
+                self.workspace
+                    .focused()
+                    .filter(|card| self.card_holds_keyboard(*card))
+                    .map_or_else(Task::none, |card| {
+                        workspace_widget::focus_if_unheld(self.pane_control_for_keys(card))
+                            .map(cosmic::Action::App)
+                    })
+            }
             None => Task::none(),
         };
         Task::batch([self.rebind_source_control(), focus])
@@ -1822,17 +1910,16 @@ impl Cagents {
         let trailing = self.card_trailing_gap(card);
         let sections = self.context_card_view(card, self.pane_inspector_toggle(card, open));
         let dismissible = open && !self.modal_is_open();
-        let sections = if layout == InspectorLayout::Overlay {
-            crate::interaction::focused_key(sections, move |event| {
-                (dismissible && is_escape_press(event)).then_some(Message::ClosePaneInspector(card))
+        let overlay = layout == InspectorLayout::Overlay;
+        // Escape acts on the inspector only once no control inside it (such as
+        // a non-empty search field) has a use for the key.
+        let sections = crate::interaction::focused_unclaimed_key(sections, move |event| {
+            (dismissible && is_escape_press(event)).then_some(if overlay {
+                Message::ClosePaneInspector(card)
+            } else {
+                Message::LeavePaneInspector(card)
             })
-        } else {
-            // It covers nothing, so Escape only leaves it, and only once no
-            // control inside has a use for the key.
-            crate::interaction::focused_unclaimed_key(sections, move |event| {
-                (dismissible && is_escape_press(event)).then_some(Message::LeavePaneInspector(card))
-            })
-        };
+        });
         let surface: Element<'_, Message> =
             widget::container(design::floating_primary_layer(sections).width(Length::Fill))
                 .padding(Padding::ZERO.left(CARD_GAP))
@@ -1843,13 +1930,18 @@ impl Cagents {
         crate::input_trace::inspector(
             card,
             widget::container(crate::interaction::opaque(surface))
-                .id(card_control_id(card, "inspector.panel"))
+                .id(pane_inspector_panel_id(card))
                 .padding(Padding::ZERO.top(CARD_GAP).bottom(CARD_GAP).right(trailing))
                 .align_y(Alignment::Start)
                 .width(width)
                 .height(Length::Fill),
         )
     }
+}
+
+/// The container of `card`'s open or closing inspector panel.
+fn pane_inspector_panel_id(card: CardId) -> widget::Id {
+    card_control_id(card, "inspector.panel")
 }
 
 /// The surface the inspector's rows sit on: the floating primary layer's own

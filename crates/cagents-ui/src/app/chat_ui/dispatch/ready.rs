@@ -206,8 +206,7 @@ impl Cagents {
         let missing_cli = result
             .as_ref()
             .err()
-            .and_then(|failure| chat::failure::not_installed_provider(&failure.message))
-            .filter(|provider| self.account_ui.cli_installed(*provider) != Some(true));
+            .and_then(|failure| chat::failure::not_installed_provider(&failure.message));
         let result = result.map_err(|failure| self.explain_missing_provider(target.card, failure));
         match result {
             Ok(handle) => {
@@ -487,7 +486,7 @@ impl Cagents {
                     // restarted daemon can begin again at generation 1.
                     runtime.page_request = None;
                     runtime.deferred_page = None;
-                    runtime.earlier_page_failed = false;
+                    runtime.earlier_page_failed = None;
                     // A seek the old handle took may never have
                     // reached the daemon, so the same one is sent
                     // again rather than awaited.

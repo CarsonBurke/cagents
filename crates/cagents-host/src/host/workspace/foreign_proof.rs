@@ -2,7 +2,9 @@
 //!
 //! A second daemon over the same saved data (#4118) stamped panes with its
 //! own proof. Startup gives those panes back to the chats this daemon serves,
-//! and edits can't put another daemon's proof on a pane.
+//! and edits can't put another daemon's proof on a pane. A new pane may only
+//! carry one that an open agent's record holds: the agent waits to be reopened.
+//! A seed leaves out a chat with any other, and takes the channel's other panes.
 
 use super::*;
 
@@ -72,6 +74,7 @@ mod tests {
         let host: SharedHost = Arc::new(HostLock::new(state));
         let channel = crate::model::ChannelId::new();
         let empty_channel = crate::model::ChannelId::new();
+        let seeded_channel = crate::model::ChannelId::new();
         let chat = crate::chat::Session {
             id: TerminalId::new(),
             launch: crate::chat::Launch {
@@ -121,6 +124,13 @@ mod tests {
                     id: empty_channel,
                     repository: directory.path().to_owned(),
                     title: "empty".into(),
+                    title_source: Default::default(),
+                    checkout: None,
+                },
+                ModelEdit::CreateChannel {
+                    id: seeded_channel,
+                    repository: directory.path().to_owned(),
+                    title: "seeded".into(),
                     title_source: Default::default(),
                     checkout: None,
                 },
@@ -221,27 +231,42 @@ mod tests {
             assert_eq!(error.message, Registry::VIEW_FOREIGN_CHAT_PROOF);
             assert!(!error.retryable);
         };
-        let seeded_foreign = Pane {
+        // A seed brings every pane a window has for the channel. The others
+        // don't wait for the one that can't be shared.
+        let seeded = |proof| Pane {
             id: CardId::new(),
             kind: CardKind::Chat(crate::chat::Session {
                 id: TerminalId::new(),
-                proof: Some(proof("second")),
+                proof,
                 ..draft_session.clone()
             }),
             ..draft.clone()
         };
-        assert_foreign(
-            edit_delta(
-                &host,
-                1,
-                ModelEdit::SeedView {
-                    scope: Scope::Channel(empty_channel),
-                    panes: vec![draft.clone(), seeded_foreign],
-                    closed: vec![],
-                },
-            )
-            .expect_err("foreign seed must refuse the whole batch"),
-        );
+        let siblings = [seeded(None), seeded(None)];
+        edit_delta(
+            &host,
+            1,
+            ModelEdit::SeedView {
+                scope: Scope::Channel(seeded_channel),
+                panes: vec![
+                    siblings[0].clone(),
+                    seeded(Some(proof("second"))),
+                    siblings[1].clone(),
+                ],
+                closed: vec![],
+            },
+        )
+        .expect("a seed leaves out the chat it can't take");
+        let view = writer(&host)
+            .unwrap()
+            .lock()
+            .unwrap()
+            .view_snapshot(&Scope::Channel(seeded_channel))
+            .unwrap()
+            .0
+            .unwrap();
+        assert_eq!(view.panes, siblings);
+        assert!(view.retired.is_empty(), "nobody closed the one left out");
         assert_foreign(
             edit_empty(Change::Insert {
                 pane: new_foreign.clone(),

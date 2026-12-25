@@ -947,3 +947,272 @@ fn a_refusal_after_a_lost_answer_still_tells_the_key() {
         Ok(Response::Refused(RunError::PermissionDenied(_)))
     ));
 }
+
+#[test]
+fn wait_for_run_continues_past_transient_mail_timeout_until_deadline() {
+    use cagents::{agent_execution::mailbox, model::MessageId};
+
+    struct MailStub<S, M> {
+        send: S,
+        mail: M,
+    }
+
+    impl<S, M> Transport for MailStub<S, M>
+    where
+        S: FnMut(Request, Option<Instant>) -> Result<Response, AppError>,
+        M: FnMut(Instant) -> Result<Vec<Message>, AppError>,
+    {
+        fn send(
+            &mut self,
+            request: Request,
+            deadline: Option<Instant>,
+        ) -> Result<Response, AppError> {
+            (self.send)(request, deadline)
+        }
+
+        fn read_wait_mail(&mut self, deadline: Instant) -> Result<Vec<Message>, AppError> {
+            (self.mail)(deadline)
+        }
+    }
+
+    let command = Uuid::from_u128(1);
+    let running = accepted(command, State::Running);
+    let run_id = running.summary.id;
+    let mut succeeded = running.clone();
+    succeeded.summary.state = State::Succeeded;
+    succeeded.execution.state = State::Succeeded;
+    succeeded.execution.finished_ms = Some(125);
+
+    // A transient timeout on the inbox poll before the overall wait deadline
+    // must not cut the wait short; the next poll observes completion.
+    let mut show_polls = 0usize;
+    let mut mail_polls = 0usize;
+    let mut transport = MailStub {
+        send: |request, _| {
+            assert_eq!(request, Request::ShowRun { id: run_id });
+            show_polls += 1;
+            let run = if show_polls == 1 {
+                running.clone()
+            } else {
+                succeeded.clone()
+            };
+            Ok(Response::RunStatus(Box::new(run)))
+        },
+        mail: |_| {
+            mail_polls += 1;
+            Err(AppError::new(
+                "timeout",
+                "the daemon did not answer within 5 s",
+            ))
+        },
+    };
+    let waited = wait_for_run(
+        run_id,
+        Instant::now() + Duration::from_secs(30),
+        &mut transport,
+    )
+    .unwrap();
+    assert_eq!(show_polls, 2);
+    assert_eq!(mail_polls, 1);
+    assert_eq!(waited.run.unwrap().execution.state, State::Succeeded);
+    assert!(waited.messages.is_empty());
+
+    // A transient mail timeout also keeps mail polling enabled so a later
+    // message still wakes the wait.
+    let message = Message {
+        id: MessageId::new(),
+        from: mailbox::Party::user(),
+        to: mailbox::Party::user(),
+        reply_to: None,
+        body: "Need a review".into(),
+        wait_until_ms: None,
+        state: mailbox::State::Pending,
+        created_ms: 20,
+    };
+    let mut mail_polls = 0usize;
+    let mut transport = MailStub {
+        send: |request, _| {
+            assert_eq!(request, Request::ShowRun { id: run_id });
+            Ok(Response::RunStatus(Box::new(running.clone())))
+        },
+        mail: |_| {
+            mail_polls += 1;
+            if mail_polls == 1 {
+                Err(AppError::new(
+                    "timeout",
+                    "the daemon did not answer within 5 s",
+                ))
+            } else {
+                Ok(vec![message.clone()])
+            }
+        },
+    };
+    let waited = wait_for_run(
+        run_id,
+        Instant::now() + Duration::from_secs(30),
+        &mut transport,
+    )
+    .unwrap();
+    assert_eq!(mail_polls, 2);
+    assert!(waited.run.is_some());
+    assert_eq!(waited.messages.len(), 1);
+    assert_eq!(waited.messages[0].id, message.id);
+
+    // Once the overall deadline has actually elapsed, a mail timeout ends
+    // the wait as timed out without another poll.
+    let mut show_polls = 0usize;
+    let mut mail_polls = 0usize;
+    let deadline = Instant::now() + Duration::from_millis(250);
+    let mut transport = MailStub {
+        send: |request, _| {
+            assert_eq!(request, Request::ShowRun { id: run_id });
+            show_polls += 1;
+            Ok(Response::RunStatus(Box::new(running.clone())))
+        },
+        mail: |limit| {
+            mail_polls += 1;
+            while Instant::now() < limit {
+                let remaining = limit.saturating_duration_since(Instant::now());
+                thread::sleep(remaining + Duration::from_millis(5));
+            }
+            Err(AppError::new("timeout", "deadline elapsed"))
+        },
+    };
+    let waited = wait_for_run(run_id, deadline, &mut transport).unwrap();
+    assert_eq!(show_polls, 1);
+    assert_eq!(mail_polls, 1);
+    assert!(waited.run.is_none());
+    assert!(waited.messages.is_empty());
+}
+
+#[test]
+fn timed_out_mail_poll_retires_the_socket_instead_of_poisoning_show_run() {
+    use cagents::{
+        agent_execution::{Operation, Reply, mailbox},
+        model::{BootId, HostIncarnation, HostSessionId},
+    };
+    let authority = Authority::session("synthetic-command-wait-timeout-authority".into());
+    let server_authority = authority.clone();
+    let (stream, mut peer) = UnixStream::pair().unwrap();
+    peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    peer.set_write_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let server = thread::spawn(move || {
+        let proof = HostSessionProof {
+            host_session_id: HostSessionId::new("command-wait-timeout"),
+            boot_id: BootId::new("command-wait-timeout"),
+            host_incarnation: HostIncarnation::new("command-wait-timeout"),
+        };
+        let first: ClientEnvelope = read_frame(&mut peer).unwrap().unwrap();
+        assert!(matches!(first.request, ClientRequest::Connect { .. }));
+        write_frame(
+            &mut peer,
+            &ServerEnvelope {
+                version: PROTOCOL_VERSION,
+                request_id: Some(first.request_id),
+                proof: proof.clone(),
+                message: ServerMessage::Response {
+                    response: ServerResponse::Connected {
+                        proof: proof.clone(),
+                        resumed: vec![],
+                    },
+                },
+            },
+        )
+        .unwrap();
+        if let Ok(Some(request)) = read_frame::<ClientEnvelope>(&mut peer) {
+            assert_eq!(
+                request.request,
+                ClientRequest::Agent {
+                    authority: server_authority,
+                    operation: Operation::PeekInbox(mailbox::Inbox {
+                        all: false,
+                        replies_to: None,
+                    }),
+                }
+            );
+            let _ = release_rx.recv();
+            // A delayed reply written after the client timed out must never
+            // reach a later ShowRun on the same socket.
+            let _ = write_frame(
+                &mut peer,
+                &ServerEnvelope {
+                    version: PROTOCOL_VERSION,
+                    request_id: Some(request.request_id),
+                    proof,
+                    message: ServerMessage::Response {
+                        response: ServerResponse::Agent(Reply::Inbox(Vec::new())),
+                    },
+                },
+            );
+        }
+    });
+    let context = ServiceRequestContext {
+        authority,
+        person_in_shell: Some(false),
+    };
+    let mut connection = Connection {
+        client: Some(ControlClient::from_stream(stream).unwrap()),
+        context: &context,
+    };
+    let error = connection
+        .read_wait_mail(Instant::now() + Duration::from_millis(80))
+        .unwrap_err();
+    assert_eq!(error.kind, "timeout");
+    assert!(
+        connection.client.is_none(),
+        "a timed-out mail poll must retire its socket before the next ShowRun"
+    );
+    let _ = release_tx.send(());
+    server.join().unwrap();
+}
+
+#[test]
+fn wait_for_run_surfaces_connection_loss_from_mail_poll_at_deadline() {
+    struct Stub<S, M> {
+        send: S,
+        mail: M,
+    }
+
+    impl<S, M> Transport for Stub<S, M>
+    where
+        S: FnMut(Request, Option<Instant>) -> Result<Response, AppError>,
+        M: FnMut(Instant) -> Result<Vec<Message>, AppError>,
+    {
+        fn send(
+            &mut self,
+            request: Request,
+            deadline: Option<Instant>,
+        ) -> Result<Response, AppError> {
+            (self.send)(request, deadline)
+        }
+
+        fn read_wait_mail(&mut self, deadline: Instant) -> Result<Vec<Message>, AppError> {
+            (self.mail)(deadline)
+        }
+    }
+
+    let running = accepted(Uuid::from_u128(9), State::Running);
+    let run_id = running.summary.id;
+    let deadline = Instant::now() + Duration::from_millis(20);
+    let mut transport = Stub {
+        send: |request, _| {
+            assert_eq!(request, Request::ShowRun { id: run_id });
+            Ok(Response::RunStatus(Box::new(running.clone())))
+        },
+        mail: |limit| {
+            let remaining = limit.saturating_duration_since(Instant::now());
+            thread::sleep(remaining + Duration::from_millis(5));
+            Err(AppError::new(
+                "connection",
+                "lost connection to the background service before the wait ended",
+            ))
+        },
+    };
+    let error = wait_for_run(run_id, deadline, &mut transport)
+        .err()
+        .expect("connection loss through deadline must not become a timeout");
+    assert_eq!(error.kind, "connection");
+    assert_eq!(error_exit_code(&error), ExitCode::FAILURE);
+}

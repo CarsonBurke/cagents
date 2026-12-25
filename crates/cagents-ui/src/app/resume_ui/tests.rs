@@ -5964,3 +5964,36 @@ fn unsent_work_counts_the_queue_and_files_and_says_when_it_may_have_gone() {
     assert!(kept < 4_000, "the preview and search hold {kept} bytes");
     assert!(unsent::Unsent::of(&[&Default::default()], false, Vec::new()).is_none());
 }
+
+#[test]
+fn preview_heading_abbreviates_home_directory_paths() {
+    let app = crate::app::tests::context_inspector_test_app(false);
+    let heading_texts = |directory: &Path| {
+        let row = Row::saved(saved(directory), "Fixture".into(), "fixture".into());
+        crate::app::chat_ui::tests::texts(
+            app.resume_preview_heading(&row, 1),
+            iced::Size::new(600.0, 200.0),
+        )
+    };
+
+    let outside = Path::new("/etc/fixture-project");
+    let shown = heading_texts(outside);
+    assert!(
+        shown.iter().any(|text| text == "/etc/fixture-project"),
+        "a path outside home stays in full: {shown:?}"
+    );
+
+    if let Some(home) = crate::ui_controls::home_folder() {
+        let inside = home.join("work/fixture-project");
+        let raw = inside.display().to_string();
+        let shown = heading_texts(&inside);
+        assert!(
+            shown.iter().any(|text| text == "~/work/fixture-project"),
+            "a path under home uses ~/: {shown:?}"
+        );
+        assert!(
+            !shown.iter().any(|text| text.contains(raw.as_str())),
+            "the raw home prefix is not drawn: {shown:?}"
+        );
+    }
+}

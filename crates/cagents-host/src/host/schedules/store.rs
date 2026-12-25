@@ -50,6 +50,7 @@ impl Store {
             .map_err(|error| error.to_string())?;
         db.execute_batch(
             "PRAGMA journal_mode=WAL;
+             PRAGMA synchronous=FULL;
              CREATE TABLE IF NOT EXISTS schedules(
                  lineage TEXT PRIMARY KEY,
                  record TEXT NOT NULL

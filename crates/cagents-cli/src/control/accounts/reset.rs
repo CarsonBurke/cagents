@@ -130,9 +130,13 @@ pub(super) fn execute(
     };
     let device = cagents::device::selected().map_or("local", |device| device.name.as_str());
     let retry = retry_command(&request, &selection.scope, device);
-    // Print recovery coordinates before sending: a dropped connection must
-    // not leave the caller with no way to reuse the original request key.
-    eprintln!("{prompt}\nIf the result is unconfirmed, refresh usage before retrying:\n{retry}");
+    // Print recovery coordinates before sending in human mode: a dropped
+    // connection must not leave the caller with no way to reuse the original
+    // request key. Under --json, stderr is reserved for the JSON error
+    // envelope (which carries the retry command if the result is unconfirmed).
+    if let Some(notice) = pre_submit_notice(human_output(), &prompt, &retry) {
+        eprintln!("{notice}");
+    }
     client.authenticate(authority).map_err(protocol_error)?;
     let outcome = submit(&mut client, request.clone()).map_err(|error| {
         AppError::new("account_reset_unconfirmed", format!(
@@ -160,6 +164,12 @@ pub(super) fn execute(
             details: Some(output.data),
         })
     }
+}
+
+fn pre_submit_notice(human: bool, prompt: &str, retry: &str) -> Option<String> {
+    human.then(|| {
+        format!("{prompt}\nIf the result is unconfirmed, refresh usage before retrying:\n{retry}")
+    })
 }
 
 /// Whether a report made without a refresh already shows the reset asked for
@@ -537,16 +547,12 @@ fn quoted_labels(resets: &[&UsageReset]) -> Vec<String> {
 fn retry_command(request: &ConsumeRequest, scope: &str, device: &str) -> String {
     format!(
         "cagents --device {} account reset {} --reset-id {} --scope {} --idempotency-key {} --yes",
-        shell_operand(device),
+        super::super::format::shell_word(device),
         request.account,
-        shell_operand(&request.reset_id),
-        shell_operand(scope),
+        super::super::format::shell_word(&request.reset_id),
+        super::super::format::shell_word(scope),
         request.idempotency_key
     )
-}
-
-fn shell_operand(value: &str) -> String {
-    format!("'{}'", value.replace('\'', "'\"'\"'"))
 }
 
 fn submit(client: &mut ControlClient, request: ConsumeRequest) -> Result<ConsumeOutcome, AppError> {
@@ -1050,7 +1056,7 @@ mod tests {
             expected_identity: None,
         };
         let command = retry_command(&request, &selected.scope, "local");
-        assert!(command.contains("--reset-id 'original-credit'"));
+        assert!(command.contains("--reset-id original-credit"));
         assert!(command.contains("--scope 'Account limits'"));
         assert!(command.contains("--idempotency-key original-key"));
         assert!(!command.contains("next-credit"));
@@ -1091,8 +1097,8 @@ mod tests {
             expected_identity: None,
         };
         let command = retry_command(&request, "Weekly", "remote-work");
-        assert!(command.starts_with("cagents --device 'remote-work' account reset claude/system "));
-        assert!(command.contains("--reset-id 'cedar_ember/grant'"));
+        assert!(command.starts_with("cagents --device remote-work account reset claude/system "));
+        assert!(command.contains("--reset-id cedar_ember/grant"));
         assert!(command.contains("--idempotency-key original-key"));
         let parsed = Cli::try_parse_from([
             "cagents",
@@ -1111,9 +1117,7 @@ mod tests {
         ])
         .unwrap();
         assert_eq!(parsed.global.device.as_deref(), Some("remote-work"));
-        assert!(
-            retry_command(&request, "Weekly", "local").starts_with("cagents --device 'local' ")
-        );
+        assert!(retry_command(&request, "Weekly", "local").starts_with("cagents --device local "));
     }
     #[test]
     fn combined_confirmation_names_both_cleared_windows_and_current_count() {
@@ -1557,5 +1561,15 @@ mod tests {
                 .len(),
             4
         );
+    }
+
+    #[test]
+    fn pre_submit_notice_is_suppressed_under_json() {
+        let prompt = "Use a Weekly reset for claude/system?";
+        let retry = "cagents --device local account reset claude/system --reset-id r1 --scope Weekly --idempotency-key k1 --yes";
+        assert_eq!(pre_submit_notice(false, prompt, retry), None);
+        let shown = pre_submit_notice(true, prompt, retry).unwrap();
+        assert!(shown.starts_with(prompt), "{shown}");
+        assert!(shown.ends_with(retry), "{shown}");
     }
 }

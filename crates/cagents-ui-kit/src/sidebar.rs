@@ -53,7 +53,7 @@ pub use attention::{
 };
 pub use digest::{
     ChangesDigest, ChatShare, NextStep, SummaryActions, changes_digest, changes_digest_for,
-    changes_summary,
+    changes_summary, conflicts_label,
 };
 
 mod attention_inputs;
@@ -548,6 +548,7 @@ impl SidebarModel {
             primary: false,
             known_pull_request: false,
             unborn: false,
+            default_remote: None,
             steward: self.steward_queue,
         }
     }
@@ -882,6 +883,10 @@ pub struct SidebarProject {
     /// Why new pull requests can't be opened, where the project is on GitHub
     /// and the person can fix it or wait it out.
     pub github_refusal: Option<&'static str>,
+    /// The repository's preferred configured remote (`origin` if configured,
+    /// otherwise the first remote), used when suggesting a fetch on an unborn
+    /// branch.
+    pub default_remote: Option<String>,
     pub cached_display: Option<CachedDisplay>,
     pub operations: Vec<WorktreeOperationRow>,
     pub avatar: Option<cosmic::iced::advanced::image::Handle>,
@@ -929,6 +934,7 @@ impl SidebarProject {
             panes,
             github_ready,
             github_refusal,
+            default_remote,
             operations,
             avatar,
             unreachable,
@@ -951,6 +957,7 @@ impl SidebarProject {
             && *primary == other.primary
             && *github_ready == other.github_ready
             && *github_refusal == other.github_refusal
+            && *default_remote == other.default_remote
             && *reloading == other.reloading
             && *unreachable == other.unreachable
             && *awaiting == other.awaiting
@@ -964,6 +971,16 @@ impl SidebarProject {
                 .iter()
                 .zip(&other.worktrees)
                 .all(|(one, other)| one.draws_as(other, checkout_status))
+    }
+}
+
+/// Why "New worktree from this branch…" cannot start from an unborn branch.
+/// Matches the repository service's empty-repository errors: suggest fetching
+/// when a remote is configured, otherwise making an initial commit.
+pub(crate) fn unborn_worktree_reason(remote: Option<&str>) -> String {
+    match remote {
+        Some(remote) => format!("Fetch from {remote} or commit something first"),
+        None => "Commit something first".to_owned(),
     }
 }
 
@@ -1525,6 +1542,7 @@ impl SidebarProject {
             github_status: "GitHub has not been refreshed.".into(),
             github_ready: false,
             github_refusal: None,
+            default_remote: None,
             cached_display: None,
             operations: Vec::new(),
             avatar: None,
@@ -2258,7 +2276,7 @@ impl SidebarWorktree {
         self.checkout_birth_time = record.created_at_unix_ms;
         if let Some(status) = status {
             let changes = inspected
-                .filter(|inspected| status.untracked_omitted && !inspected.untracked_omitted)
+                .filter(|inspected| !inspected.untracked_omitted)
                 .unwrap_or(status);
             self.apply_status_parts(status, changes);
         }

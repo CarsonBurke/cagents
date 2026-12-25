@@ -20,6 +20,7 @@ use std::{
         },
     },
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 const LIMIT: u64 = 8192;
@@ -34,6 +35,18 @@ fn anchor(root: &Root) -> PathBuf {
         std::process::id(),
         root.as_fd().as_raw_fd()
     ))
+}
+/// Has Git use this administrative directory and checkout.
+fn direct(mut command: CommandSpec, admin: &Path, checkout: Option<&Path>) -> CommandSpec {
+    let mut arguments = vec![OsString::from(format!("--git-dir={}", admin.display()))];
+    if let Some(checkout) = checkout {
+        arguments.push(OsString::from(format!(
+            "--work-tree={}",
+            checkout.display()
+        )));
+    }
+    command.arguments.splice(0..0, arguments);
+    command
 }
 fn identity(root: &Root) -> Result<(u64, u64), String> {
     let metadata = root.metadata().map_err(io)?;
@@ -388,20 +401,53 @@ impl RegisteredHeads {
     }
     /// Keep the invocation on the captured original private/common metadata.
     /// RegisteredHeads owns all referenced descriptors through command return.
-    pub(crate) fn scope(&self, mut command: CommandSpec) -> Result<CommandSpec, String> {
+    pub(crate) fn scope(&self, command: CommandSpec) -> Result<CommandSpec, String> {
         self.check()?;
-        let mut arguments = vec![OsString::from(format!(
-            "--git-dir={}",
-            anchor(&self.roots[self.source_admin].root).display()
-        ))];
-        if let Some(index) = self.source_checkout {
-            arguments.push(OsString::from(format!(
-                "--work-tree={}",
-                anchor(&self.roots[index].root).display()
-            )));
-        }
-        command.arguments.splice(0..0, arguments);
+        let command = direct(
+            command,
+            &anchor(&self.roots[self.source_admin].root),
+            self.source_checkout
+                .map(|index| anchor(&self.roots[index].root))
+                .as_deref(),
+        );
         Ok(command.env("GIT_COMMON_DIR", anchor(&self.roots[0].root)))
+    }
+
+    /// [`Self::scope`] for a command that takes Git's locks itself. If this
+    /// daemon is killed, Git runs on. It then has to find its own locks to
+    /// remove them, so it holds the directories itself, as it does every HEAD.
+    ///
+    /// A policy hook can start programs that inherit no descriptors, so the
+    /// hook that calls it gives it the names from this process.
+    pub(crate) fn hand_over(&self, mut command: CommandSpec) -> Result<CommandSpec, String> {
+        self.check()?;
+        for lock in &self.locks {
+            command = lock.held_by(command).map_err(io)?;
+        }
+        let hold = |command: CommandSpec, index: usize, previous: &str| {
+            let root = &self.roots[index].root;
+            let directory = Arc::new(root.retained_directory().map_err(io)?);
+            let place = PathBuf::from(format!("/proc/self/fd/{}/.", directory.as_raw_fd()));
+            let command = command
+                .env(previous, anchor(root))
+                .inherit_file(directory)
+                .map_err(io)?;
+            Ok::<_, String>((command, place))
+        };
+        let (command, common) = hold(command, 0, "CAGENTS_DELETE_PREVIOUS_COMMON_DIR")?;
+        let (command, admin) = hold(
+            command,
+            self.source_admin,
+            "CAGENTS_DELETE_PREVIOUS_GIT_DIR",
+        )?;
+        let (command, checkout) = match self.source_checkout {
+            Some(index) => {
+                let (command, place) = hold(command, index, "CAGENTS_DELETE_PREVIOUS_WORK_TREE")?;
+                (command, Some(place))
+            }
+            None => (command, None),
+        };
+        Ok(direct(command, &admin, checkout.as_deref()).env("GIT_COMMON_DIR", common))
     }
 
     pub(crate) fn acquire(&mut self) -> Result<(), String> {
