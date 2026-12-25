@@ -3683,9 +3683,12 @@ pub(super) fn runs_in_device_window(action: &Action) -> bool {
         | Action::DeleteBranchToo(..)
         | Action::Dismiss
         | Action::EditorsLoaded(_)
+        // An owner's picture is public, and comes from GitHub to this
+        // computer whichever computer the project is on.
+        | Action::AvatarLoaded { .. }
         | Action::Finished(_) => true,
         // Commands arrive through the sidebar.
-        Action::Command { .. } | Action::AvatarLoaded { .. } => false,
+        Action::Command { .. } => false,
     }
 }
 

@@ -203,13 +203,13 @@ impl Editor {
                         .map(|r| format!("Checkout {}: {}", r.operation_id, r.detail))
                         .collect::<Vec<_>>();
                     if !messages.is_empty() {
-                        self.notice = Some(messages.join("\n"));
+                        self.push_notice(messages.join("\n"));
                     }
                     self.checkout_history = reports;
                     self.trim_checkout_history();
                 }
                 Err(error) => {
-                    self.notice = Some(format!("Worktree creation unavailable: {error}"));
+                    self.push_notice(format!("Worktree creation unavailable: {error}"));
                     self.checkout_error = Some(error);
                 }
             },
@@ -540,6 +540,7 @@ impl Editor {
                 } else {
                     self.checkout_dialog = None;
                     self.checkout_history_open = false;
+                    return self.resume_pending_files();
                 }
             }
         }

@@ -655,8 +655,7 @@ tests/fixtures/factory-day.py run --binaries DIR --restart killed
 
 `--restart` is `update` (the default), `crash` (the daemon dies), `killed` (its
 agents die too) or `reboot`, which gives the daemon a new boot ID and an empty
-runtime directory. `--limits 32,32` sets how many agents may run, for each
-caller and in all. `--night 780` lets up to that many seconds pass after the
+runtime directory. `--night 780` lets up to that many seconds pass after the
 restart for cagents to tell agents about a conflict, a failed check or a "no" by
 itself before the person looks, and `--patience 780` as long again for each that
 turns up later. With no window open cagents reads GitHub every ten minutes, so
@@ -1230,6 +1229,11 @@ collaboration calls and thread listing report its child without a nickname,
 and only the child's own thread read names it Quinn: a child discovered before
 Codex named it.
 
+With `home/.codex/fixture-goals` present, the `tool-rows` peer takes `/goal` as
+Codex does: an active goal starts the thread's next turn by itself, after an
+interrupt too, and is complete after two finished turns. Without it, the peer
+refuses the calls as an older Codex would.
+
 With `home/.codex/fixture-nested-child` present, its thread listing also
 reports a subagent the child spawned earlier, Ada, which never runs live. Like
 Codex, the peer lists a child it hasn't loaded since it started as
@@ -1256,7 +1260,8 @@ server's elicitation: the file's `"message"` and `"requestedSchema"`. The turn
 stays working until the form is answered, then says what came back. To ask
 whether an MCP tool may run, as Codex does, give an empty object schema, a
 `"serverName"`, and `"_meta"` such as
-`{"codex_approval_kind": "mcp_tool_call", "persist": ["session", "always"]}`.
+`{"codex_approval_kind": "mcp_tool_call", "persist": ["session", "always"],
+"tool_name": "deploy", "tool_params": {"berth": "north quay"}}`.
 
 The `tool-rows` peer also reads an optional `model/list` result from
 `home/.codex/fixture-models.json`. Its nonempty `data` array needs a `model`
@@ -1284,6 +1289,10 @@ present, the peer reports each prompt and steer as a `userMessage` item of its
 turn, as Codex does, so the reader's own messages appear in the transcript.
 Without it, a sent prompt and its attachments never show, so create it before
 capturing anything sent from the composer.
+While `home/.codex/fixture-hold-thread-resume` is present, and for at most 30
+seconds, the peer leaves each `thread/resume` unanswered and appends its thread
+to that file, as when Codex reads a long conversation it reopens. Remove the
+file to let it answer.
 `home/.codex/fixture-turn.json` replaces the peer's tool and subagent rows with
 one ordinary turn: `{"name", "items", "answer"}` name the thread, list completed
 app-server items such as `commandExecution` and `fileChange`, and give the
@@ -1341,6 +1350,8 @@ credentials or account changes.
 The `tool-rows` peer can play a second Codex account. A home's
 `fixture-account-email` names the login its account check reports, so a
 second linked home is a different account rather than a login conflict. With
+`fixture-account-key` in a home, its account is an API key, which has no name and
+no plan limits. With
 `fixture-rollouts` in a home, a new thread writes a minimal rollout under
 `sessions/`, as Codex keeps one; a peer asked to resume a thread it doesn't
 know takes it over when its own home has that rollout, as it does once an

@@ -627,6 +627,25 @@ impl Batch {
         // A crash before rename leaves a hard link to "pending", which restore
         // skips. Both operations use the same held destination directory.
         let recovery = self.directory.descriptor();
+        // SAFETY: the call takes no arguments and can't fail.
+        if metadata.is_file() && metadata.uid() != unsafe { libc::geteuid() } {
+            // Putting a file back can take a hard link, which another user's
+            // file may refuse. That is found out while it is still in place.
+            // SAFETY: both names are single components and both directory
+            // descriptors stay open.
+            let linked = unsafe {
+                libc::linkat(parent.descriptor(), old.as_ptr(), recovery, new.as_ptr(), 0)
+            };
+            if linked != 0 {
+                let error = io::Error::last_os_error();
+                return Err(io::Error::new(
+                    error.kind(),
+                    format!("it belongs to another user and can't be kept for undo: {error}"),
+                ));
+            }
+            fs_safety::unlink_within(&self.directory, OsStr::new(&slot))
+                .map_err(io::Error::other)?;
+        }
         // SAFETY: both names are single components and the retained directory
         // descriptor stays open through linkat.
         if unsafe { libc::linkat(recovery, c"pending".as_ptr(), recovery, new.as_ptr(), 0) } != 0 {
@@ -637,15 +656,12 @@ impl Batch {
         let result =
             unsafe { libc::renameat(parent.descriptor(), old.as_ptr(), recovery, new.as_ptr()) };
         if result != 0 {
-            let error = io::Error::last_os_error();
-            fs_safety::unlink_within(&self.directory, OsStr::new(&slot))
-                .map_err(io::Error::other)?;
-            return Err(error);
+            return self.not_taken(OsStr::new(&slot), io::Error::last_os_error());
         }
         let slot = OsStr::new(&slot);
         let preserved = self.seal(slot, metadata);
         if let Err(error) = preserved {
-            match fs_safety::rename_new_between(&self.directory, slot, parent, name) {
+            match fs_safety::publish_new_between(&self.directory, slot, parent, name) {
                 Ok(()) => return Err(error),
                 Err(rollback) => {
                     // Another entry may now occupy the original name. Keep
@@ -659,6 +675,30 @@ impl Batch {
         }
         self.kept = true;
         Ok(None)
+    }
+
+    /// Settles a move into `slot` that failed with `error`. On a network folder
+    /// it may have happened all the same, and then the slot has the only copy.
+    fn not_taken(&mut self, slot: &OsStr, error: io::Error) -> io::Result<Option<String>> {
+        // Opened, since a network folder may remember an entry that is gone.
+        let placeholder = fs_safety::open_beneath(&self.directory, Path::new(slot))
+            .map_err(io::Error::other)
+            .and_then(|file| file.metadata())
+            .and_then(|slot| {
+                fs_safety::metadata_beneath(&self.directory, Path::new(PENDING))
+                    .map(|pending| identity(&pending) == identity(&slot))
+                    .map_err(io::Error::other)
+            });
+        if matches!(placeholder, Ok(true)) {
+            // Left behind, it restores nothing.
+            let _ = fs_safety::unlink_within(&self.directory, slot);
+            return Err(error);
+        }
+        self.kept = true;
+        Ok(Some(format!(
+            "{error}; if the file is gone, it is kept in {}, copy it from there",
+            self.directory.path().join(slot).display()
+        )))
     }
 
     fn seal(&self, slot: &OsStr, selected: &Metadata) -> io::Result<()> {
@@ -955,8 +995,9 @@ fn replace(
 ) -> io::Result<()> {
     let (parent, name) =
         fs_safety::open_parent_beneath(checkout, path.as_path()).map_err(io::Error::other)?;
-    fs_safety::rename_new_between(&parent, &name, batch, aside).map_err(io::Error::other)?;
-    let put_back = || fs_safety::rename_new_between(batch, aside, &parent, &name);
+    fs_safety::take_into_private(&parent, &name, batch, aside)
+        .map_err(|error| not_moved(error, batch, slot))?;
+    let put_back = || fs_safety::publish_new_between(batch, aside, &parent, &name);
     let taken = fingerprint(batch, Path::new(aside));
     if !taken.as_ref().is_ok_and(|taken| taken == left) {
         return Err(match put_back() {
@@ -1043,16 +1084,31 @@ fn move_into_place(
     let parent = fs_safety::create_directories_beneath(checkout, relative_parent, 0o777)
         .map_err(io::Error::other)?;
     let name = destination.file_name().expect("validated repository path");
-    fs_safety::rename_new_between(batch, entry, &parent, name).map_err(|error| {
+    fs_safety::publish_new_between(batch, entry, &parent, name).map_err(|error| {
         if error.is_already_exists() {
             io::Error::new(
                 io::ErrorKind::AlreadyExists,
                 "a file already exists at the original path; move or rename it, then undo again",
             )
         } else {
-            io::Error::other(error)
+            not_moved(error, batch, entry)
         }
     })
+}
+
+/// Says where `entry` of the batch is, when the filesystem has no safe way to
+/// put it back and undoing again would fail the same.
+fn not_moved(error: fs_safety::ResolveError, batch: &Root, entry: &OsStr) -> io::Error {
+    if error.lacks_exclusive_rename()
+        && fs_safety::metadata_beneath(batch, Path::new(entry)).is_ok()
+    {
+        return io::Error::other(format!(
+            "this folder's filesystem can't put the file back without the risk of replacing a \
+             newer one; it is kept in {}, copy it from there",
+            batch.path().join(entry).display()
+        ));
+    }
+    io::Error::other(error)
 }
 
 /// Dates a file now. A build since the discard has seen the path without this
@@ -1192,6 +1248,7 @@ pub(super) fn left_by_git(batch: &Root) -> io::Result<HashMap<OsString, String>>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cagents::repository::GitFileLock;
     use std::{
         fs::{self, Permissions},
         os::unix::fs::PermissionsExt,
@@ -1343,6 +1400,35 @@ mod tests {
         assert_eq!(fs::read(selected.join("nested")).unwrap(), b"keep");
         store.finish(batch).unwrap();
         assert!(store.list(&checkout).unwrap().is_empty());
+    }
+
+    /// A move over a network can be reported as failed once it is done.
+    #[test]
+    fn a_file_that_moved_though_the_move_failed_is_kept() {
+        let fixture = tempfile::tempdir().unwrap();
+        let checkout = fixture.path().join("checkout");
+        fs::create_dir(&checkout).unwrap();
+        let checkout = Root::open(&checkout).unwrap();
+        let store = Store::open(&checkout, &checkout).unwrap();
+        let path = RepoPath::parse("draft").unwrap();
+        let failed = || io::Error::from_raw_os_error(libc::EIO);
+
+        let mut batch = store.begin(&checkout, std::slice::from_ref(&path)).unwrap();
+        let slot = batch.directory.path().join("0");
+        fs::hard_link(batch.directory.path().join(PENDING), &slot).unwrap();
+        batch.not_taken(OsStr::new("0"), failed()).unwrap_err();
+        assert!(!slot.exists());
+        assert!(!store.finish(batch).unwrap());
+
+        let mut batch = store.begin(&checkout, std::slice::from_ref(&path)).unwrap();
+        let slot = batch.directory.path().join("0");
+        fs::write(&slot, "work").unwrap();
+        let said = batch.not_taken(OsStr::new("0"), failed()).unwrap().unwrap();
+        assert!(said.contains(&slot.display().to_string()), "{said}");
+        assert!(store.finish(batch).unwrap());
+        assert_eq!(fs::read(&slot).unwrap(), b"work");
+        let kept = store.list(&checkout).unwrap();
+        assert_eq!(kept.len(), 1);
     }
 
     /// A checkout mounted by itself has nowhere above it to save into, nor
@@ -1504,6 +1590,77 @@ mod tests {
         .unwrap_err()
         .to_string();
         assert!(error.contains("move or rename it"), "{error}");
+        assert_eq!(fs::read(undo.file()).unwrap(), b"newer");
+        assert_eq!(fs::read(undo.batch.path().join("0")).unwrap(), b"work");
+        assert!(!undo.aside().exists());
+    }
+
+    /// NFS, sshfs and older ZFS have no rename that refuses to replace.
+    #[test]
+    fn undo_without_an_exclusive_rename_restores_and_never_replaces() {
+        let undo = Interrupted::new();
+        let _fault = fs_safety::fixture_no_exclusive_rename();
+        undo.undo().unwrap();
+        assert_eq!(fs::read(undo.file()).unwrap(), b"work");
+        assert!(!undo.aside().exists());
+        let kept = undo.batch.path().join("0");
+        assert!(!kept.exists());
+
+        // An untracked file, with another at its path by now.
+        fs::write(&kept, "draft").unwrap();
+        let restore = || {
+            restore_path(
+                &undo.batch,
+                OsStr::new("0"),
+                None,
+                &undo.checkout,
+                &undo.path,
+            )
+        };
+        let error = restore().unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(undo.file()).unwrap(), b"work");
+        assert_eq!(fs::read(&kept).unwrap(), b"draft");
+
+        // Cut short once the file was back but still in the batch as well.
+        fs::remove_file(undo.file()).unwrap();
+        fs::hard_link(&kept, undo.file()).unwrap();
+        restore().unwrap();
+        assert_eq!(fs::read(undo.file()).unwrap(), b"draft");
+        assert!(!kept.exists());
+    }
+
+    /// Without the index's lock, nothing there could be discarded or undone.
+    #[test]
+    fn the_index_is_locked_without_an_exclusive_rename() {
+        let folder = tempfile::tempdir().unwrap();
+        let folder = Root::open(&folder.path().canonicalize().unwrap()).unwrap();
+        let _fault = fs_safety::fixture_no_exclusive_rename();
+        let index = OsStr::new("index");
+        let mut lock = GitFileLock::acquire_beneath(&folder, index).unwrap();
+        lock.check().unwrap();
+        let taken = GitFileLock::acquire_beneath(&folder, index).err().unwrap();
+        assert!(taken.contains("another Git command is using it"), "{taken}");
+        assert_eq!(fs::read_dir(folder.path()).unwrap().count(), 1);
+        lock.release().unwrap();
+        assert_eq!(fs::read_dir(folder.path()).unwrap().count(), 0);
+    }
+
+    /// Someone can write to the file after undo has looked at it, there too.
+    #[test]
+    fn undo_without_an_exclusive_rename_returns_a_newer_file() {
+        let undo = Interrupted::new();
+        fs::write(undo.file(), "newer").unwrap();
+        let _fault = fs_safety::fixture_no_exclusive_rename();
+        replace(
+            &undo.batch,
+            OsStr::new("0"),
+            OsStr::new("replaced-0"),
+            &undo.left,
+            &undo.checkout,
+            &undo.path,
+        )
+        .unwrap_err();
         assert_eq!(fs::read(undo.file()).unwrap(), b"newer");
         assert_eq!(fs::read(undo.batch.path().join("0")).unwrap(), b"work");
         assert!(!undo.aside().exists());

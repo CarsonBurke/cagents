@@ -10,6 +10,7 @@ mod ignored_worktree_files;
 #[path = "../tests/support/isolated_git.rs"]
 mod isolated_git;
 mod managed_worktrees;
+mod missing_worktree;
 pub use ignored_worktree_files::{default_disposable_ignored_directories, ignored_beyond};
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
@@ -41,6 +42,8 @@ use parse::{
 };
 mod remedy;
 pub use remedy::git_remedy;
+#[cfg(any(feature = "ui", feature = "host"))]
+pub use remedy::{bring_over_command, force_push_command, upstream_log_command};
 mod service;
 pub use service::GitQuery;
 mod worktree_journal;
@@ -112,7 +115,7 @@ pub use request::{
     Discarded, GitHubRead, RepositoryReply, RepositoryRequest, SavedDiscard, Stash,
     UNREADABLE_REQUEST, predates_request,
 };
-pub use review::{PullRequestGit, ReviewAnswer, ReviewFailure, ReviewOperation};
+pub use review::{PictureBytes, PullRequestGit, ReviewAnswer, ReviewFailure, ReviewOperation};
 mod pr_checkout;
 mod pr_creation;
 #[cfg(any(test, feature = "test-support"))]
@@ -1346,6 +1349,17 @@ pub struct IndexPaths {
     pub gitlinks: bool,
 }
 
+/// Commits an upstream has that its branch never had, against the copies the
+/// branch has of them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpstreamOthers {
+    /// Those without a copy, oldest first.
+    pub missing: Vec<Oid>,
+    /// Whether any other counts as copied only because a commit of the branch
+    /// says so, as `git cherry-pick -x` writes. Its changes may differ.
+    pub noted: bool,
+}
+
 /// Everything the source-control surfaces need about one worktree in one shot.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RepositorySnapshot {
@@ -1365,6 +1379,11 @@ pub struct RepositorySnapshot {
     /// brings them back.
     #[serde(default)]
     pub upstream_replaced: u64,
+    /// The commits the upstream has beside those. `None` where that wasn't
+    /// read, or where they are not a few plain commits to bring over one by
+    /// one.
+    #[serde(default)]
+    pub upstream_others: Option<UpstreamOthers>,
     /// What the checked-out branch was started from, where that says more
     /// about its changes than the default branch does.
     #[serde(default)]

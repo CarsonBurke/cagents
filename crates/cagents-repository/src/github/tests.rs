@@ -53,6 +53,33 @@ fn successful_last_budget_response_is_read_then_future_calls_pause_until_reset()
 }
 
 #[test]
+fn an_answer_with_a_number_not_found_still_says_what_quota_is_left() {
+    let repository = GitHubRepoKey::new("not-found-quota.invalid", None, "o", "r").unwrap();
+    let output = format!(
+        "HTTP/2.0 200 OK\r\nX-RateLimit-Limit: 5000\r\nX-RateLimit-Remaining: 900\r\nX-RateLimit-Reset: {}\r\n\r\n{}",
+        polling::now() + 120,
+        serde_json::json!({
+            "data": {"repository": {"p0": null}},
+            "errors": [{"type": "NOT_FOUND", "path": ["repository", "p0"], "message": "No."}],
+        })
+    );
+    let mut answer = success(output.as_bytes()).unwrap();
+    answer.success = false;
+    answer.exit_code = Some(1);
+    let service = GitHubService::new("gh", Arc::new(FakeExecutor::with_outputs(vec![Ok(answer)])));
+    assert!(!polling::runs_low(&repository.authority()));
+    let (answers, failure) = service.view_numbered(
+        &repository,
+        &[7],
+        Duration::from_secs(9),
+        &CancellationToken::new(),
+    );
+    assert!(failure.is_none(), "{failure:?}");
+    assert_eq!(answers, [Numbered::Missing]);
+    assert!(polling::runs_low(&repository.authority()));
+}
+
+#[test]
 fn review_discovery_and_auth_pause_before_launching_gh_on_a_limited_remote() {
     let host = "review-discovery-pause.invalid";
     let repository = GitHubRepoKey::new(host, None, "o", "r").unwrap();
@@ -1143,6 +1170,39 @@ fn conversation_paginates_replies_and_issue_comments_independently() {
     assert!(!conversation.truncated);
     assert!(!conversation.threads[0].truncated);
 }
+
+/// What is read as two accounts is neither's discussion.
+#[test]
+fn a_conversation_says_whose_it_is() {
+    let read = |viewers: [Option<&str>; 3]| {
+        let pages = ["reviewThreads", "comments", "reviews"]
+            .into_iter()
+            .zip(viewers)
+            .map(|(section, viewer)| {
+                let mut page = serde_json::json!({"data":{"repository":{"pullRequest":{
+                    section:{"nodes":[],"pageInfo":{"hasNextPage":false,"endCursor":null}}
+                }}}});
+                if let Some(viewer) = viewer {
+                    page["data"]["viewer"] = serde_json::json!({ "login": viewer });
+                }
+                success(page.to_string().as_bytes())
+            })
+            .collect();
+        let fake = Arc::new(FakeExecutor::with_outputs(pages));
+        let read = GitHubService::new("gh", fake.clone())
+            .conversation(&pull_request_key(), &CancellationToken::new());
+        for command in fake.commands.lock().unwrap().iter() {
+            let asked = argument_strings(command);
+            assert!(asked.iter().any(|it| it.contains("viewer{login}")));
+        }
+        read
+    };
+    assert_eq!(read([Some("me"); 3]).unwrap().viewer.as_deref(), Some("me"));
+    assert_eq!(read([None; 3]).unwrap().viewer, None);
+    let error = read([Some("me"), Some("me"), Some("other")]).unwrap_err();
+    assert!(error.to_string().contains("account changed"), "{error}");
+}
+
 fn pull_request_key() -> PullRequestKey {
     PullRequestKey::new(repository(), 7).unwrap()
 }
