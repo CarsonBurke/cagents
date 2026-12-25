@@ -9091,7 +9091,13 @@ fn asks_about(acp: &mut Acp, session: &str, edit: Value, why: &str) {
 #[test]
 fn a_subagents_edits_ask_where_anything_restricts_the_conversation() {
     type Change = fn(&mut Acp, &str);
-    let changes: [(&str, Change); 5] = [
+    let changes: [(&str, Change); 6] = [
+        ("it couldn't be asked to ask", |acp, _| {
+            let refused = acp.command(Command::SetPermissionMode {
+                mode: "no such mode".into(),
+            });
+            assert!(refused.is_err());
+        }),
         ("started to ask", |acp, _| acp.bypass = false),
         ("its project may be off", |acp, _| {
             acp.subagents_may_edit = false;
@@ -9185,8 +9191,38 @@ fn a_subagents_edits_ask_where_they_are_more_than_edits_of_the_project() {
         let edit = child_edit(&acp, path, path);
         asks_about(&mut acp, &session, edit, path);
     }
+    std::fs::write(home.path().join("elsewhere/shared.md"), "a\n").unwrap();
+    std::fs::hard_link(
+        home.path().join("elsewhere/shared.md"),
+        project.join("shared.md"),
+    )
+    .unwrap();
+    let edit = child_edit(&acp, "shared", "shared.md");
+    asks_about(&mut acp, &session, edit, "a file with another name");
+    std::fs::write(project.join("notes.md"), "a\n").unwrap();
     type Change = fn(&mut Value);
-    let changes: [(&str, Change); 8] = [
+    let changes: [(&str, Change); 15] = [
+        ("a file replaced", |edit| {
+            edit["content"][0]["oldText"] = json!(null);
+        }),
+        ("a change too long to show", |edit| {
+            edit["content"][0]["newText"] = json!("b".repeat(1024 * 1024 + 1));
+        }),
+        ("line breaks", |edit| {
+            edit["content"][0]["newText"] = json!("b\r\n");
+        }),
+        ("a place without a path", |edit| {
+            edit["locations"][0] = json!({"line": 3});
+        }),
+        ("arguments that name another file", |edit| {
+            edit["rawInput"] = json!({"TargetFile": "other.md"});
+        }),
+        ("arguments that name one far off", |edit| {
+            edit["rawInput"] = json!({"Edits": [{"Target": "file:///etc/hosts"}]});
+        }),
+        ("reviewed", |edit| {
+            edit["_meta"] = json!({"antigravity": {"autoReview": {"approved": false}}});
+        }),
         ("a command", |edit| {
             edit["rawInput"] = json!({"CommandLine": "make all"});
         }),
@@ -9216,15 +9252,28 @@ fn a_subagents_edits_ask_where_they_are_more_than_edits_of_the_project() {
         change(&mut edit);
         asks_about(&mut acp, &session, edit, why);
     }
-    // Antigravity says that its own review left the edit to a person.
+    // What was shown of the call before doesn't speak for the request.
+    let shown = child_edit(&acp, "sparse", "notes.md");
+    acp.receive(update(&session, shown.clone())).unwrap();
+    let mut sparse = shown;
+    sparse.as_object_mut().unwrap().remove("content");
+    asks_about(&mut acp, &session, sparse, "a request that shows no change");
+    // Antigravity's own review left the edit to a person, as it said before
+    // or says beside the call.
     let review = json!({"antigravity": {"autoReview": {"approved": false}}});
-    let mut edit = child_edit(&acp, "reviewed", "notes.md");
-    edit["_meta"] = review.clone();
-    asks_about(&mut acp, &session, edit, "a reviewed call");
+    let edit = child_edit(&acp, "before", "notes.md");
+    let mut told = edit.clone();
+    told["_meta"] = review.clone();
+    acp.receive(update(&session, told)).unwrap();
+    asks_about(&mut acp, &session, edit, "a call reviewed before");
     let mut reviewed = asks(&session, "9", child_edit(&acp, "review", "notes.md"));
     reviewed["params"]["_meta"] = review;
     let step = acp.receive(reviewed).unwrap();
     assert_eq!(answered_unasked(&step, "9"), None);
+    // The person is still asked about this very call.
+    let again = asks(&session, "10", child_edit(&acp, "review", "notes.md"));
+    let step = acp.receive(again).unwrap();
+    assert_eq!(answered_unasked(&step, "10"), None);
     // Allowed for longer is more than was asked.
     let mut lasting = asks(&session, "9", child_edit(&acp, "lasting", "notes.md"));
     lasting["params"]["options"][0]["kind"] = json!("allow_always");

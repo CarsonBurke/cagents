@@ -333,18 +333,18 @@ impl Acp {
         // One that outlived its turn may have been stopped with it.
         if live
             && !background
-            && subagent.is_some()
-            && call["kind"] == "edit"
-            // Antigravity's own review of the call left it to a person.
-            && [params, call]
-                .iter()
-                .all(|told| told["_meta"]["antigravity"]["autoReview"].is_null())
+            // One heard of late may be an earlier turn's.
+            && self.subagents.is_matched(&call_id)
+            // The person is already asked about this call.
+            && !self.has_request(&call_id)
+            && !tools::reviewed(params)
             && let Some(once) = &allows
             && self.approves_edits_unasked()
             && self
                 .subagents
                 .calls(&call_id)
-                .is_some_and(|calls| calls.only_edits_in(&call_id, Path::new(&self.cwd)))
+                .is_some_and(|calls| calls.may_go_unasked(&call_id))
+            && tools::only_edits_in(call, Path::new(&self.cwd))
         {
             tracing::debug!(call = %call_id, "Approved a subagent's edit as the conversation's own");
             step.writes.push(rpc::result(

@@ -258,6 +258,9 @@ impl Acp {
                 // crossing it starts the conversation again in a new one,
                 // once the running one is idle.
                 if (mode == BYPASS) != self.bypass {
+                    // Refused below, it goes on in a mode the person chose to
+                    // leave.
+                    let may_edit = std::mem::take(&mut self.subagents_may_edit);
                     if !self.restarts() {
                         return Err(if self.bypass {
                             format!(
@@ -279,6 +282,7 @@ impl Acp {
                     if mode != BYPASS {
                         self.save_awaited_mode(&mode)?;
                     }
+                    self.subagents_may_edit = may_edit;
                     // The new process records Always proceed once it runs so.
                     self.restart_to = Some(mode);
                     if self.restart_waits() {

@@ -13,6 +13,7 @@ use crate::chat::{self, ChangeKind, CommandAction, FileChange, ItemContent, Tool
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path};
 
 /// The same bound the OMP and Codex adapters put on the calls they keep, so
@@ -130,6 +131,8 @@ struct Call {
     /// The reader refused it, so it will not run, whatever the agent
     /// later reports of it.
     declined: bool,
+    /// Antigravity's own review said something of it.
+    reviewed: bool,
     body: Body<CallBody>,
 }
 
@@ -169,36 +172,12 @@ impl Calls {
             .is_none_or(|call| call.title.is_empty() && call.name.is_empty())
     }
 
-    /// Whether the call `id` shows every change it would make, and makes them
-    /// only to a project's own files in `folder`: it runs and deletes nothing,
-    /// and leaves alone what tells Git or an agent what to run or to allow.
-    pub fn only_edits_in(&self, id: &str, folder: &Path) -> bool {
-        let Some(body) = self
-            .calls
+    /// Whether nobody refused the call `id`, and Antigravity's own review
+    /// never left it to a person.
+    pub fn may_go_unasked(&self, id: &str) -> bool {
+        self.calls
             .get(id)
-            .filter(|call| call.kind == "edit" && !call.declined)
-            .and_then(|call| self.bodies.load(&call.body))
-        else {
-            return false;
-        };
-        let Some(changes) = body.diffs.as_ref().filter(|changes| !changes.is_empty()) else {
-            return false;
-        };
-        let Ok(folder) = std::fs::canonicalize(folder) else {
-            return false;
-        };
-        body.diffs_left_out == 0
-            && body.locations_left_out == 0
-            && body.unread == 0
-            && asked_command(&body.input_value()).is_none()
-            && changes
-                .iter()
-                .all(|change| matches!(change.kind, ChangeKind::Added | ChangeKind::Updated))
-            && changes
-                .iter()
-                .map(|change| change.path.as_str())
-                .chain(body.locations.iter().map(String::as_str))
-                .all(|path| is_own_file(Path::new(path), &folder))
+            .is_some_and(|call| !call.declined && !call.reviewed)
     }
 
     pub fn waiting(&mut self, id: &str, open: bool) {
@@ -253,6 +232,7 @@ impl Calls {
         if let Some(kind) = update["kind"].as_str() {
             call.kind = kind.to_owned();
         }
+        call.reviewed |= reviewed(update);
         if let Some(reported) = update["status"].as_str() {
             let before = usize::from(call.working());
             let correct_parent_reply = observe_start
@@ -276,13 +256,7 @@ impl Calls {
             body.diffs = (!diffs.is_empty()).then_some(diffs);
             body.diffs_left_out = left_out;
             body.unread = unread;
-            body.line_breaks_unseen = content.iter().any(|block| {
-                block["type"] == "diff"
-                    && change_description::unseen_line_breaks(
-                        block["oldText"].as_str().unwrap_or_default(),
-                        block["newText"].as_str().unwrap_or_default(),
-                    )
-            });
+            body.line_breaks_unseen = unseen_line_breaks(content);
             body_changed = true;
         }
         if let Some(locations) = update["locations"].as_array() {
@@ -993,8 +967,93 @@ fn asked_command(input: &Value) -> Option<(String, &'static [&'static str])> {
         .or_else(|| command_line(input))
 }
 
+/// Whether Antigravity's own review says something of what `told` is about,
+/// which it then leaves to a person.
+pub(super) fn reviewed(told: &Value) -> bool {
+    !told["_meta"]["antigravity"]["autoReview"].is_null()
+}
+
+/// Whether a request's `call` itself shows every change it would make, and
+/// makes them only to a project's own files in `folder`: it runs, deletes and
+/// replaces nothing, and leaves alone what tells Git or an agent what to run
+/// or to allow.
+pub(super) fn only_edits_in(call: &Value, folder: &Path) -> bool {
+    if call["kind"] != "edit" || asked_command(&call["rawInput"]).is_some() {
+        return false;
+    }
+    let Some(content) = call["content"].as_array() else {
+        return false;
+    };
+    let (_, changes, left_out, unread) = contents(content);
+    let Ok(real) = std::fs::canonicalize(folder) else {
+        return false;
+    };
+    let in_sight = |change: &FileChange| {
+        !change.patch_too_large
+            && match change.kind {
+                // An agent calls a file new without saying whether there is
+                // one, which it would replace.
+                ChangeKind::Added => std::fs::symlink_metadata(&change.path)
+                    .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound),
+                ChangeKind::Updated => true,
+                _ => false,
+            }
+    };
+    let changed = |path: &str| {
+        let path = folder.join(path);
+        changes.iter().any(|change| Path::new(&change.path) == path)
+    };
+    !changes.is_empty()
+        && left_out == 0
+        && unread == 0
+        && !unseen_line_breaks(content)
+        && changes
+            .iter()
+            .all(|change| in_sight(change) && is_own_file(Path::new(&change.path), &real))
+        && call["locations"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .all(|location| location["path"].as_str().is_some_and(changed))
+        && names_only(&call["rawInput"], false, &changed)
+}
+
+/// Whether every file that `input` names is one that `changed` knows. `named`
+/// says that `input` is under a name for files.
+fn names_only(input: &Value, named: bool, changed: &impl Fn(&str) -> bool) -> bool {
+    match input {
+        Value::String(text) => {
+            let path = text.strip_prefix("file://").unwrap_or(text);
+            // A file's new text may start so too, and has more lines.
+            let looks_so = path.len() != text.len() || text.starts_with(['/', '~']);
+            let named = named || (looks_so && !text.contains('\n'));
+            !named || text.is_empty() || changed(path)
+        }
+        Value::Array(inputs) => inputs.iter().all(|input| names_only(input, named, changed)),
+        Value::Object(inputs) => inputs.iter().all(|(name, input)| {
+            let name = name.to_ascii_lowercase();
+            let named = named || name.contains("file") || name.contains("path");
+            names_only(input, named, changed)
+        }),
+        _ => true,
+    }
+}
+
+/// Whether any diff among `blocks` does something to line breaks that no
+/// patch shows.
+fn unseen_line_breaks(blocks: &[Value]) -> bool {
+    blocks.iter().any(|block| {
+        block["type"] == "diff"
+            && change_description::unseen_line_breaks(
+                block["oldText"].as_str().unwrap_or_default(),
+                block["newText"].as_str().unwrap_or_default(),
+            )
+    })
+}
+
 /// Whether `path` leads, through whatever links are on the way, to a file in
-/// the real `folder` that isn't in a directory Git or an agent is set up in.
+/// the real `folder` that isn't in a directory Git or an agent is set up in,
+/// and that has no other name, which may be outside it.
 fn is_own_file(path: &Path, folder: &Path) -> bool {
     const SETUP: &[&str] = &[".git", ".gemini", ".agents", ".agent", ".claude", ".codex"];
     if !path.is_absolute() {
@@ -1007,6 +1066,10 @@ fn is_own_file(path: &Path, folder: &Path) -> bool {
             // A link that leads nowhere is followed by whoever writes to it.
             Ok(_) => {
                 real = std::fs::canonicalize(place).ok().map(|real| (place, real));
+                let sole = |file: std::fs::Metadata| file.is_file() && file.nlink() == 1;
+                if place == path && !std::fs::metadata(place).is_ok_and(sole) {
+                    return false;
+                }
                 break;
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
