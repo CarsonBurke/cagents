@@ -1566,7 +1566,7 @@ eval "$3"
         let now = 1_700_000_000u64;
 
         let mut expected_invocations = 0usize;
-        let mut probe_and_expect_miss = |reason: &str| {
+        let mut probe_and_expect_miss = |reason: &str| -> usize {
             let (_, pending) = read_or_cached_at(
                 &shell,
                 &home,
@@ -1598,6 +1598,7 @@ eval "$3"
             .unwrap();
             assert!(hit_pending.is_none(), "expected cache hit after {reason}");
             assert_eq!(invocation_count(&home), expected_invocations);
+            expected_invocations
         };
 
         probe_and_expect_miss("initial cold start");
@@ -1628,7 +1629,7 @@ eval "$3"
         // 4. New tool directory creation (and stability when only its contents change).
         let local_bin = home.join(".local/bin");
         std::fs::create_dir_all(&local_bin).unwrap();
-        probe_and_expect_miss("creating ~/.local/bin");
+        let invocations = probe_and_expect_miss("creating ~/.local/bin");
         std::fs::write(local_bin.join("tool"), "#!/bin/sh\n").unwrap();
         let (_, hit_pending) = read_or_cached_at(
             &shell,
@@ -1644,7 +1645,7 @@ eval "$3"
             hit_pending.is_none(),
             "adding a binary inside an existing tool dir must not invalidate the cache"
         );
-        assert_eq!(invocation_count(&home), expected_invocations);
+        assert_eq!(invocation_count(&home), invocations);
 
         std::fs::create_dir_all(data_home.join("mise/shims")).unwrap();
         probe_and_expect_miss("creating $XDG_DATA_HOME/mise/shims");
