@@ -85,9 +85,15 @@ pub(in crate::host) enum Cause {
     Connection,
 }
 
+/// Whether the daemon carries on a run of `provider` that its account, model or
+/// network stopped.
+fn carries_on(provider: Provider) -> bool {
+    matches!(provider, Provider::Claude | Provider::Codex)
+}
+
 impl Cause {
     fn of(provider: Provider, result: &ResultSummary) -> Option<Self> {
-        if !matches!(provider, Provider::Claude | Provider::Codex) {
+        if !carries_on(provider) {
             return None;
         }
         let diagnostic = result.diagnostic.as_deref()?;
@@ -1078,6 +1084,12 @@ impl Registry {
         }
         let agent = read_agent(&self.db, super::read_agent_run(&self.db, run)?.agent)?;
         may_go_on(&self.db, &agent).map_err(Into::into)
+    }
+
+    /// Whether a run of `agent` that a usage limit refuses is
+    /// [held](Self::agent_run_is_held), to go on later, rather than failed.
+    pub(in crate::host) fn carries_on_past_limits(&self, agent: &Agent) -> Result<bool, String> {
+        Ok(carries_on(agent.spec.provider) && may_go_on(&self.db, agent)?)
     }
 
     /// Whether `agent` has a [held](Self::agent_run_is_held) run.
