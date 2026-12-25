@@ -1,9 +1,8 @@
-//! Candidates: every branch in progress and every
-//! open pull request, as one list across projects to go through, pick from
-//! and act on. What an agent filed for review is the same work under a title
-//! and description of its own, and has a page, where the user reads what
-//! changed, tells the agent what to do next, and opens the pull request or
-//! dismisses it.
+//! Candidates: every branch in progress and every open pull request, as one
+//! list across projects to go through, pick from and act on. What an agent
+//! filed for review is the same work under a title and description of its own,
+//! and has a page, where the user reads what changed, tells the agent what to
+//! do next, and opens the pull request or dismisses it.
 //!
 //! The daemon owns all of it. The branches and pull requests are the Work
 //! board's ([`crate::work_ui`]), which the daemon pushes; what was filed is
@@ -1367,12 +1366,12 @@ impl State {
             self.filter.pull_requests = self.tab_to_show();
             self.arrange(None);
         }
-        self.read_again(include_page)
+        self.read_again()
     }
 
-    fn read_again(&mut self, include_page: bool) -> Vec<Effect> {
+    fn read_again(&mut self) -> Vec<Effect> {
         let mut effects: Vec<Effect> = self.read().into_iter().collect();
-        if include_page && let Some(page) = &mut self.page {
+        if let Some(page) = &mut self.page {
             effects.extend(page.refresh().into_iter().map(Effect::Page));
         }
         effects
@@ -1546,7 +1545,7 @@ impl State {
             Action::Refresh => {
                 // A read in flight may predate what this is to show.
                 self.list.owe(Instant::now());
-                self.read_again(true)
+                self.read_again()
             }
             Action::Tick => {
                 let mut effects: Vec<Effect> = self.freshen().into_iter().collect();

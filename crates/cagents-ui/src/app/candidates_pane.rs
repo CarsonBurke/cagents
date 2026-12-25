@@ -1094,7 +1094,6 @@ mod tests {
     #[test]
     fn a_row_opens_the_page_of_what_was_filed_from_it() {
         let mut app = crate::app::tests::context_inspector_test_app(false);
-        app.settings.candidates_enabled = true;
         drop(app.open_candidates(None));
         let filed = wire::Candidate {
             id: CandidateId::from(uuid::Uuid::from_u128(7)),
@@ -1153,13 +1152,11 @@ mod tests {
     }
 
     /// Feedback that isn't sent is saved with the window, so neither closing
-    /// it, an update, a crash nor turning candidates off loses it.
+    /// it, an update, a crash nor closing the pane loses it.
     #[test]
     fn feedback_that_is_not_sent_is_saved_with_the_window() {
         use cosmic::iced::widget::text_editor;
         let mut app = crate::app::tests::context_inspector_test_app(false);
-        app.settings.candidates_enabled = true;
-        drop(app.sync_candidates_enabled());
         let id = CandidateId::from(uuid::Uuid::from_u128(7));
         drop(app.open_candidates(Some(id)));
         app.navigation_save = None;
@@ -1176,15 +1173,15 @@ mod tests {
             "Split this function"
         );
 
-        // Turned off, there is nowhere to show it, and it is still kept.
-        app.settings.candidates_enabled = false;
-        drop(app.sync_candidates_enabled());
+        // With the pane closed it is shown nowhere, and is still kept.
+        let pane = app.workspace.focused().expect("the pane it opened");
+        app.teardown_removed_card(pane);
+        assert!(app.candidates_ui.page().is_none());
         let saved = app.persistent_workspace().unsent_text.clone();
         assert_eq!(saved.feedback[&id].comment, "Split this function");
 
         // The window that comes back shows it where it was written.
         let mut back = crate::app::tests::context_inspector_test_app(false);
-        back.settings.candidates_enabled = true;
         back.restore_unsent_text(saved);
         drop(back.open_candidates(Some(id)));
         let page = back.candidates_ui.page().expect("the page it was on");
@@ -1198,8 +1195,6 @@ mod tests {
         use cosmic::iced::widget::text_editor;
         let mut app = crate::app::tests::context_inspector_test_app(false);
         app.window_comes_back = false;
-        app.settings.candidates_enabled = true;
-        drop(app.sync_candidates_enabled());
         let window = window::Id::unique();
         app.core.set_main_window_id(Some(window));
         let id = CandidateId::from(uuid::Uuid::from_u128(7));
@@ -1239,13 +1234,11 @@ mod tests {
     }
 
     /// Whether feedback on its way arrives is not known yet, so the window
-    /// waits for it, with candidates on or off.
+    /// waits for it.
     #[test]
     fn the_window_waits_for_feedback_on_its_way() {
         use cosmic::iced::widget::text_editor;
         let mut app = crate::app::tests::context_inspector_test_app(false);
-        app.settings.candidates_enabled = true;
-        drop(app.sync_candidates_enabled());
         let window = window::Id::unique();
         app.core.set_main_window_id(Some(window));
         drop(app.open_candidates(Some(CandidateId::from(uuid::Uuid::from_u128(7)))));
@@ -1255,28 +1248,21 @@ mod tests {
             ))),
         ))));
         drop(app.update_candidates_ui(Action::Page(PageAction::Send)));
-        app.settings.candidates_enabled = false;
-        drop(app.sync_candidates_enabled());
         assert!(app.window_update_blocker().is_some());
         drop(app.update(Message::WindowCloseRequested(window)));
         assert_eq!(app.dialogs.transient_work_close, Some(window));
     }
 
     /// The list opens on pull requests. Another choice stays when the pane is
-    /// opened again, and is not the Worktrees view's.
+    /// opened again.
     #[test]
     fn the_list_opens_on_pull_requests_and_keeps_another_choice() {
         use crate::settings::PullRequestFilter;
         let mut app = crate::app::tests::context_inspector_test_app(false);
-        app.settings.candidates_enabled = true;
         drop(app.open_candidates(None));
         assert_eq!(
             app.candidates_ui.pull_request_filter(),
             PullRequestFilter::With
-        );
-        assert_eq!(
-            app.worktrees_ui.pull_request_filter(),
-            PullRequestFilter::Any
         );
 
         drop(app.update_candidates_ui(Action::PullRequests(PullRequestFilter::Without)));
@@ -1288,10 +1274,6 @@ mod tests {
         assert_eq!(
             app.settings.candidates_pull_request_filter,
             PullRequestFilter::Without
-        );
-        assert_eq!(
-            app.worktrees_ui.pull_request_filter(),
-            PullRequestFilter::Any
         );
     }
 

@@ -181,7 +181,7 @@ impl Cagents {
 }
 
 #[cfg(test)]
-pub(super) mod tests {
+mod tests {
     use super::*;
 
     fn identities(subscription: Subscription<Message>) -> Vec<u64> {
@@ -222,14 +222,12 @@ pub(super) mod tests {
         }
     }
 
-    /// A window whose focused pane is Work, on `layout`.
-    pub(in crate::app) fn open_work_on(layout: crate::work_ui::Layout) -> (Cagents, CardId) {
+    /// A window whose focused pane is Candidates.
+    fn open_candidates_pane() -> (Cagents, CardId) {
         let mut app = super::super::tests::context_inspector_test_app(false);
-        app.settings.candidates_enabled = true;
         app.refresh_ui.focused = true;
         app.refresh_ui.occluded = None;
         app.workspace.resize_viewport(1200.0);
-        drop(app.update_work_ui(crate::work_ui::Action::Layout(layout)));
         drop(app.open_utility_card(CardKind::Work));
         let card = app
             .durable
@@ -261,7 +259,7 @@ pub(super) mod tests {
     #[test]
     fn rebind_and_health_recovery_trigger_one_catchup_read_and_preserve_backoff() {
         for health_first in [true, false] {
-            let (mut app, _card) = open_work_on(crate::work_ui::Layout::Candidates);
+            let (mut app, _card) = open_candidates_pane();
             // Initial bind on startup does not owe a read.
             drop(app.update_notifications(notification_ui::Action::HostBound(proof("h1"))));
             assert!(!reading(&app));
@@ -336,7 +334,7 @@ pub(super) mod tests {
 
         // Lagged HostDisconnected arriving AFTER DaemonHealth(Responsive)
         // must also not queue a duplicate read on the subsequent HostBound.
-        let (mut app, _card) = open_work_on(crate::work_ui::Layout::Candidates);
+        let (mut app, _card) = open_candidates_pane();
         drop(app.update_notifications(notification_ui::Action::HostBound(proof("h1"))));
         drop(app.candidates_shown());
         answer(&mut app, Ok(()));
@@ -387,7 +385,7 @@ pub(super) mod tests {
     /// flips while Work is open, and stops once Work closes.
     #[test]
     fn wake_subscription_survives_visibility_flips_while_work_is_open() {
-        let (mut app, card) = open_work_on(crate::work_ui::Layout::Candidates);
+        let (mut app, card) = open_candidates_pane();
         assert!(
             !identities(app.computer_wake_subscription()).is_empty(),
             "wake subscription runs while Work is open"
@@ -400,11 +398,6 @@ pub(super) mod tests {
         assert!(!identities(app.computer_wake_subscription()).is_empty());
 
         app.set_presence(card, Exposure::Offscreen, Residency::Hot);
-        assert!(!identities(app.computer_wake_subscription()).is_empty());
-
-        drop(app.update_work_ui(crate::work_ui::Action::Layout(
-            crate::work_ui::Layout::Board,
-        )));
         assert!(!identities(app.computer_wake_subscription()).is_empty());
 
         // Closing Work resets Candidates and stops the wake subscription.
@@ -434,7 +427,7 @@ pub(super) mod tests {
     /// deadline timer re-arms when reads start, finish, or abandon.
     #[test]
     fn candidates_visibility_catchup_and_deadline_rearming() {
-        let (mut app, card) = open_work_on(crate::work_ui::Layout::Candidates);
+        let (mut app, card) = open_candidates_pane();
         assert!(app.candidates_watched());
         assert!(identities(app.candidates_subscription()).is_empty());
 
@@ -452,8 +445,8 @@ pub(super) mod tests {
         assert_eq!(settled_id.len(), 1);
         assert_ne!(settled_id, in_flight_id);
 
-        // Focus loss, occlusion, offscreen, or switching Work layout hides the
-        // subscription and prevents reads.
+        // Focus loss, occlusion or offscreen hides the subscription and
+        // prevents reads.
         app.refresh_ui.focused = false;
         assert!(!app.candidates_watched());
         assert!(identities(app.candidates_subscription()).is_empty());
@@ -481,17 +474,6 @@ pub(super) mod tests {
         app.workspace.native_scroll(0.0, 600.0);
         assert!(app.candidates_watched());
 
-        drop(app.update_work_ui(crate::work_ui::Action::Layout(
-            crate::work_ui::Layout::Board,
-        )));
-        assert!(!app.candidates_watched());
-        drop(app.update_work_ui(crate::work_ui::Action::Layout(
-            crate::work_ui::Layout::Candidates,
-        )));
-        assert!(app.candidates_watched());
-        assert!(reading(&app), "returning to Candidates reads immediately");
-        answer(&mut app, Ok(()));
-
         // Catch-up does nothing while fresh, and reads once its cadence elapses.
         drop(app.candidates_caught_up());
         assert!(!reading(&app));
@@ -516,7 +498,7 @@ pub(super) mod tests {
     /// when a read starts or finishes.
     #[test]
     fn candidates_deadline_tracks_earliest_of_list_and_page() {
-        let (mut app, _card) = open_work_on(crate::work_ui::Layout::Candidates);
+        let (mut app, _card) = open_candidates_pane();
         drop(app.candidates_shown());
         assert!(app.candidates_ui.reading());
         let list_in_flight = identities(app.candidates_subscription());
@@ -557,10 +539,10 @@ pub(super) mod tests {
 
     /// Daemon-pushed `CandidatesChanged` catches up immediately while watched,
     /// queues a follow-up read when arriving mid-read or while hidden, and is a
-    /// no-op when Candidates are disabled or Work is closed.
+    /// no-op once the pane is closed.
     #[test]
     fn candidates_changed_push_catches_up_immediately_and_queues_when_hidden_or_in_flight() {
-        let (mut app, card) = open_work_on(crate::work_ui::Layout::Candidates);
+        let (mut app, card) = open_candidates_pane();
         // Settle an initial list read so the list is fresh (not due by cadence).
         drop(app.candidates_shown());
         let first_ticket = app.candidates_ui.reading_ticket().unwrap();
@@ -650,38 +632,13 @@ pub(super) mod tests {
         );
         assert!(app.candidates_ui.page_reading_ticket().is_none());
 
-        // 4. Switching Work to Worktrees with an open candidate page: settle
-        // the layout-switch list read, then a push refreshes the list only
-        // without looping on the hidden page's debt.
-        drop(app.update_work_ui(crate::work_ui::Action::Layout(
-            crate::work_ui::Layout::Worktrees,
-        )));
-        if let Some(switch_ticket) = app.candidates_ui.reading_ticket() {
-            drop(
-                app.update_candidates_ui(crate::candidates_ui::Action::Listed(
-                    switch_ticket,
-                    Ok(None),
-                )),
-            );
-        }
-        assert!(!app.candidates_ui.reading());
-        drop(app.update_notifications(notification_ui::Action::CandidatesChanged));
-        assert!(app.candidates_ui.reading());
-        assert!(!app.candidates_ui.list_owed());
-        assert!(app.candidates_ui.page_owed());
-        let wt_ticket = app.candidates_ui.reading_ticket().unwrap();
-        drop(app.update_candidates_ui(crate::candidates_ui::Action::Listed(wt_ticket, Ok(None))));
-        assert!(!app.candidates_ui.reading());
-        assert!(app.candidates_ui.page_reading_ticket().is_none());
-
-        // 5. Failure backoff: a live push overrides backoff once without looping.
-        drop(app.update_work_ui(crate::work_ui::Action::Layout(
-            crate::work_ui::Layout::Candidates,
-        )));
+        // 4. Failure backoff: a live push overrides backoff once without looping.
+        drop(app.update_candidates_ui(crate::candidates_ui::Action::Back));
+        drop(app.candidates_shown());
         let t = app
             .candidates_ui
             .reading_ticket()
-            .expect("switching back to Candidates starts a list read");
+            .expect("showing the list again reads it");
         drop(
             app.update_candidates_ui(crate::candidates_ui::Action::Listed(
                 t,
@@ -705,7 +662,7 @@ pub(super) mod tests {
         assert!(!app.candidates_ui.reading());
         assert!(!app.candidates_ui.list_owed());
 
-        // 6. Push while hidden (unfocused) does not read immediately, marks
+        // 5. Push while hidden (unfocused) does not read immediately, marks
         // owed, and reads immediately once the view returns.
         app.refresh_ui.focused = false;
         drop(app.update_notifications(notification_ui::Action::CandidatesChanged));
@@ -726,13 +683,7 @@ pub(super) mod tests {
             )),
         );
 
-        // 7. Disabled Candidates or closed Work ignores CandidatesChanged.
-        app.settings.candidates_enabled = false;
-        drop(app.update_notifications(notification_ui::Action::CandidatesChanged));
-        assert!(!app.candidates_ui.reading());
-        assert!(!app.candidates_ui.list_owed());
-
-        app.settings.candidates_enabled = true;
+        // 6. A closed pane ignores CandidatesChanged.
         app.teardown_removed_card(card);
         std::sync::Arc::make_mut(&mut app.durable)
             .cards

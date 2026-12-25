@@ -8641,7 +8641,6 @@ fn listed_candidate() -> (Cagents, CardId, Target, crate::model::TerminalId) {
     use crate::{candidates as wire, candidates_ui as ui, work_ui as board};
     let (mut app, card, target) = live_app(Some("limited"));
     let session = chat_runtime(&app, card).session.id;
-    app.settings.candidates_enabled = true;
     app.settings.candidates_pull_request_filter = crate::settings::PullRequestFilter::Any;
     drop(app.open_candidates(None));
     let generation = app.work_ui.watch_generation();

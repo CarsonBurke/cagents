@@ -2405,38 +2405,6 @@ fn repository_find_and_replace_beneath_the_palette_take_no_focus() {
     );
 }
 
-#[test]
-fn a_checkouts_filter_beneath_the_palette_neither_opens_nor_takes_focus() {
-    use crate::ui_controls::search_toggle::Event as Filter;
-    let mut app = context_inspector_test_app(false);
-    drop(app.open_worktrees());
-    drop(app.workspace.resize_viewport(1600.0));
-    drop(app.run_workspace_command(
-        workspace_widget::GlobalShortcut::FindInPane,
-        keyboard::Modifiers::empty(),
-    ));
-    // Left holding text, the filter shows as a field without being open.
-    for event in [Filter::Input("fix".into()), Filter::Left] {
-        drop(
-            app.update(Message::WorktreesUi(crate::worktrees_ui::Action::Filter(
-                event,
-            ))),
-        );
-    }
-    assert!(app.worktrees_ui.filter_shown());
-    click_field_beneath_the_palette(
-        &mut app,
-        &widget::Id::new(crate::worktrees_ui::FILTER_ID),
-        |message| {
-            matches!(
-                message,
-                Message::WorktreesUi(crate::worktrees_ui::Action::Filter(Filter::Open))
-            )
-        },
-        |_| {},
-    );
-}
-
 /// An app whose focused pane is a browser, laid out in the window's frame.
 #[cfg(target_os = "linux")]
 pub(super) fn app_showing_a_page() -> (Cagents, CardId) {
@@ -10362,84 +10330,18 @@ fn a_focused_terminal_keeps_shell_keys_as_the_setting_says() {
 }
 
 #[test]
-fn find_in_pane_opens_the_focused_work_boards_card_filter() {
-    let mut app = context_inspector_test_app(true);
-    let card = app.workspace.focused().unwrap();
-    app.cards.insert(card, CardRuntime::Work);
-    app.card_state_mut(card).unwrap().kind = CardKind::Work;
-    let find = |app: &mut Cagents| {
-        drop(app.run_workspace_command(
-            workspace_widget::GlobalShortcut::FindInPane,
-            keyboard::Modifiers::empty(),
-        ));
-    };
-    // Until the board arrives there is nothing to filter, as the disabled
-    // button says, so Find opens nothing.
-    find(&mut app);
-    assert!(!app.work_ui.filter_shown());
-    let generation = app.work_ui.watch_generation();
-    drop(app.update(Message::WorkUi(crate::work_ui::Action::Watched(
-        generation,
-        crate::work_ui::Watch::Board {
-            version: crate::work_ui::BoardVersion {
-                daemon: Arc::new(HostSessionProof {
-                    host_session_id: crate::model::HostSessionId::new("host"),
-                    boot_id: crate::model::BootId::new("boot"),
-                    host_incarnation: crate::model::HostIncarnation::new("incarnation"),
-                }),
-                revision: 1,
-            },
-            board: Arc::new(crate::work::Board {
-                generated_at_unix_ms: 1_000,
-                stale_after_days: 7,
-                projects: Vec::new(),
-                items: Vec::new(),
-                linear_unavailable: None,
-            }),
-            first: true,
-        },
-    ))));
-    find(&mut app);
-    assert!(app.work_ui.filter_shown());
-    // Escape in the field clears it and folds it back into its button.
-    drop(app.update(Message::WorkUi(crate::work_ui::Action::Filter(
-        crate::ui_controls::search_toggle::Event::Close,
-    ))));
-    assert!(!app.work_ui.filter_shown());
-    assert_eq!(app.workspace.focused(), Some(card));
-
-    // On the checkouts, Find opens their own filter, and leaving for the
-    // board folds it while it is empty.
-    drop(app.update(Message::WorkUi(crate::work_ui::Action::Layout(
-        crate::work_ui::Layout::Worktrees,
-    ))));
-    find(&mut app);
-    assert!(app.worktrees_ui.filter_shown());
-    assert!(!app.work_ui.filter_shown());
-    drop(
-        app.update(Message::WorktreesUi(crate::worktrees_ui::Action::Layout(
-            crate::work_ui::Layout::Board,
-        ))),
+fn find_in_pane_goes_to_the_candidates_filter() {
+    let mut app = context_inspector_test_app(false);
+    drop(app.open_candidates(None));
+    drop(app.workspace.resize_viewport(1600.0));
+    let task = app.run_workspace_command(
+        workspace_widget::GlobalShortcut::FindInPane,
+        keyboard::Modifiers::empty(),
     );
-    assert!(!app.work_ui.shows_worktrees());
-    assert!(!app.worktrees_ui.filter_shown());
-
-    // Opening the pane again on its checkouts folds an empty filter left
-    // open, but one holding text stays in sight.
-    drop(app.open_worktrees());
-    find(&mut app);
-    assert!(app.worktrees_ui.filter_shown());
-    drop(app.open_worktrees());
-    assert!(app.work_ui.shows_worktrees());
-    assert!(!app.worktrees_ui.filter_shown());
-    find(&mut app);
-    drop(
-        app.update(Message::WorktreesUi(crate::worktrees_ui::Action::Filter(
-            crate::ui_controls::search_toggle::Event::Input("fix".into()),
-        ))),
+    assert_eq!(
+        focused(&app, task),
+        Some(widget::Id::new(crate::candidates_ui::FILTER_ID))
     );
-    drop(app.open_worktrees());
-    assert!(app.worktrees_ui.filter_shown());
 }
 
 #[test]
@@ -17018,128 +16920,94 @@ fn sidebar_checkouts_wait_for_their_experiment() {
     assert_eq!(app.settings.sidebar_worktrees, Hidden);
 }
 
-/// Candidates are offered until turned off. Off, the window has no way to
-/// them and stops reading them: the header button, the Work pane's view, the
-/// palette entry and the shortcut go, a Work pane showing them moves to the
-/// worktrees, and their chord is typing. Turning them on, here or in another
-/// window, brings every way back.
+/// Both shortcuts, the sidebar, the palette and the title bar's button lead
+/// to one pane of the window, which the palette also finds by the names its
+/// earlier views had.
 #[test]
-fn candidates_go_entirely_while_turned_off() {
+fn every_way_to_candidates_shows_the_same_pane() {
+    use cosmic::iced::advanced::clipboard;
+    use cosmic::iced::runtime::{UserInterface, user_interface::Cache};
+    use cosmic::iced::{Event, mouse};
+    use keyboard::key::Code;
     use workspace_widget::GlobalShortcut;
-    let directory = tempfile::tempdir().unwrap();
+
     let mut app = context_inspector_test_app(false);
-    let path = writable_settings(&mut app, directory.path());
-    let offers_entry = |app: &Cagents| {
-        app.palette_entries().iter().any(|(_, _, message)| {
-            matches!(message, Message::RunCommand(GlobalShortcut::OpenCandidates))
-        })
-    };
-    let press = || {
-        KeyPress::character("j")
-            .code(keyboard::key::Code::KeyJ)
-            .modifiers(keyboard::Modifiers::CTRL | keyboard::Modifiers::ALT)
-    };
-    app.settings.keyboard_shortcuts.open_candidates = vec!["Ctrl+Alt+J".into()];
+    let mut ways = vec![("the sidebar", Message::Sidebar(SidebarAction::OpenWork))];
 
-    // On by default, the shortcut opens the Work pane on them.
-    assert!(app.candidates_enabled());
-    assert!(app.candidates_control().is_some());
-    assert!(offers_entry(&app));
-    assert_eq!(
-        app.offered_global_shortcut(&press().event()),
-        Some(GlobalShortcut::OpenCandidates)
-    );
-    drop(app.update(Message::RunCommand(GlobalShortcut::OpenCandidates)));
-    assert!(app.work_ui.shows_candidates());
-    drop(app.freshen_candidates());
-    assert!(
-        app.candidates_ui.reading(),
-        "the list is read while offered"
-    );
+    for (way, character, code) in [
+        ("Ctrl+Shift+K", "k", Code::KeyK),
+        ("Ctrl+Shift+E", "e", Code::KeyE),
+    ] {
+        let press = KeyPress::character(character)
+            .code(code)
+            .modifiers(keyboard::Modifiers::CTRL | keyboard::Modifiers::SHIFT);
+        let command = app
+            .offered_global_shortcut(&press.event())
+            .unwrap_or_else(|| panic!("{way} is a shortcut"));
+        ways.push((way, Message::RunCommand(command)));
+    }
 
-    // Turned off in Settings while the pane shows them.
-    drop(app.apply_setting_input(SettingsField::CandidatesEnabled, "false".into()));
-    assert!(!app.settings.candidates_enabled);
-    assert!(
-        app.work_ui.shows_worktrees(),
-        "the pane moves to the worktrees"
-    );
-    assert!(
-        !app.candidates_ui.reading(),
-        "the read in flight is forgotten"
-    );
-    assert!(app.candidates_control().is_none());
-    assert!(!offers_entry(&app));
-    assert!(
-        app.withheld_shortcuts()
-            .contains(GlobalShortcut::OpenCandidates)
-    );
-    assert_eq!(app.offered_global_shortcut(&press().event()), None);
-    // No way in opens them, and nothing reads them.
-    drop(app.update(Message::RunCommand(GlobalShortcut::OpenCandidates)));
-    drop(app.open_candidates(None));
-    drop(app.update(Message::WorkUi(crate::work_ui::Action::Layout(
-        crate::work_ui::Layout::Candidates,
-    ))));
-    assert!(app.work_ui.shows_worktrees());
-    drop(app.candidates_shown());
-    drop(app.freshen_candidates());
-    assert!(!app.candidates_ui.reading());
-    app.save_settings_now().unwrap();
-    assert!(!settings::load(&path).unwrap().candidates_enabled);
+    drop(app.update_palette(palette_ui::Action::Open));
+    for typed in [">candidates", ">work", ">worktrees"] {
+        drop(app.update_palette(palette_ui::Action::Query(typed.into())));
+        let mut entries = app.palette_entries();
+        entries.retain(|(_, _, message)| {
+            matches!(
+                message,
+                Message::Sidebar(SidebarAction::OpenWork)
+                    | Message::RunCommand(
+                        GlobalShortcut::OpenCandidates | GlobalShortcut::OpenWorktrees
+                    )
+            )
+        });
+        let [(title, _, message)] = <[_; 1]>::try_from(entries)
+            .unwrap_or_else(|entries| panic!("{typed} finds one entry: {entries:?}"));
+        assert_eq!(title, "Candidates", "{typed}");
+        ways.push((typed, message));
+    }
+    drop(app.update_palette(palette_ui::Action::Close));
 
-    // Another window turning them on brings them back here, but reads
-    // nothing while no Work pane is on screen.
-    let observe = |app: &mut Cagents, enabled: bool| {
-        let mut external = settings::load(&path).unwrap();
-        external.set_candidates_enabled(enabled);
-        settings::save(&path, &external).unwrap();
-        drop(app.update(Message::SharedPreferencesObserved {
-            generation: app.settings_persistence.ack_generation,
-            settings: Box::new(external),
-        }));
-    };
-    let work = app
-        .durable
-        .cards
-        .iter()
-        .find(|card| card.kind == CardKind::Work)
-        .map(|card| card.id)
-        .expect("the shortcut opened a Work pane");
-    assert_ne!(
-        app.workspace.visibility(work),
-        Some(VisibilityClass::Visible)
+    let mut pressed = Vec::new();
+    let at = iced::Point::new(8.0, 8.0);
+    UserInterface::build(
+        app.candidates_control(),
+        iced::Size::new(200.0, 200.0),
+        Cache::new(),
+        &mut headless_renderer(),
+    )
+    .update(
+        &[
+            Event::Mouse(mouse::Event::CursorMoved { position: at }),
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+        ],
+        mouse::Cursor::Available(at),
+        &mut headless_renderer(),
+        &mut clipboard::Null,
+        &mut pressed,
     );
-    observe(&mut app, true);
-    assert!(app.candidates_enabled());
-    assert!(
-        !app.candidates_ui.reading(),
-        "nothing reads them off screen"
-    );
-    // With the Work pane on screen, the worktrees read them for their links.
-    observe(&mut app, false);
-    assert!(!app.candidates_enabled());
-    app.workspace.resize_viewport(2400.0);
-    app.workspace.native_scroll(0.0, 2400.0);
-    assert_eq!(
-        app.workspace.visibility(work),
-        Some(VisibilityClass::Visible)
-    );
-    observe(&mut app, true);
-    assert!(
-        app.candidates_ui.reading(),
-        "the worktrees read them for their links"
-    );
-    assert!(app.candidates_control().is_some());
-    assert!(offers_entry(&app));
-    assert!(
-        !app.withheld_shortcuts()
-            .contains(GlobalShortcut::OpenCandidates)
-    );
-    drop(app.update(Message::RunCommand(GlobalShortcut::OpenCandidates)));
-    assert!(app.work_ui.shows_candidates());
+    let [message] = <[Message; 1]>::try_from(pressed).expect("the button sends one message");
+    ways.push(("the title bar", message));
+
+    let mut pane = None;
+    for (way, message) in ways {
+        drop(app.open_utility_card(CardKind::Settings));
+        assert!(!app.work_card_focused());
+        drop(app.update(message));
+        let open: Vec<_> = app
+            .durable
+            .cards
+            .iter()
+            .filter(|card| card.kind == CardKind::Work && card.existence.is_open())
+            .map(|card| card.id)
+            .collect();
+        let [card] = open[..] else {
+            panic!("{way} leaves one pane open: {open:?}");
+        };
+        assert_eq!(*pane.get_or_insert(card), card, "{way}");
+        assert_eq!(app.workspace.focused(), Some(card), "{way}");
+    }
 }
-
 #[test]
 fn sidebar_preferences_observed_after_local_save_can_reset_external_override() {
     let directory = tempfile::tempdir().unwrap();
@@ -17373,7 +17241,6 @@ pub(super) fn context_inspector_test_app(with_focused_card: bool) -> Cagents {
         automation_reads_ahead: Default::default(),
         prompt_answering: crate::prompt_answering_ui::State::default(),
         work_ui: crate::work_ui::State::default(),
-        worktrees_ui: crate::worktrees_ui::State::default(),
         candidates_ui: crate::candidates_ui::State::default(),
         window_comes_back: true,
         automation_approval: automation_approval::State::default(),
@@ -21253,16 +21120,16 @@ fn deleting_the_worktree_the_window_is_in_from_the_candidates_list_keeps_the_lis
         .focused()
         .and_then(|card| app.cards.get(&card));
     assert!(
-        matches!(focused, Some(CardRuntime::Work)) && app.work_ui.shows_candidates(),
+        matches!(focused, Some(CardRuntime::Work)),
         "the candidates list is shown where the window lands"
     );
 }
 
-/// Turning candidates off stops reading them, not the changes asked for
+/// Closing the pane stops reading candidates, not the changes asked for
 /// before: a dismissal that answers afterwards still deletes the worktrees
 /// it named and says how it went, while a read's answer is still dropped.
 #[test]
-fn a_dismissal_answered_after_candidates_are_turned_off_still_finishes() {
+fn a_dismissal_answered_after_the_pane_is_closed_still_finishes() {
     use crate::candidates::{Candidate, CandidateId, State};
     use crate::candidates_ui::{Action, Listed};
     let (mut app, _directory, project, worktree) = deletable_worktree_app();
@@ -21292,8 +21159,8 @@ fn a_dismissal_answered_after_candidates_are_turned_off_still_finishes() {
             worktree_deletion::Answer::clean().consent(false).unwrap(),
         ),
     );
-    app.settings.set_candidates_enabled(false);
-    let _ = app.sync_candidates_enabled();
+    let pane = app.workspace.focused().expect("the pane it opened");
+    app.teardown_removed_card(pane);
     assert!(!app.candidates_ui.reading());
 
     let _ = app.update(Message::CandidatesUi(Action::Dismissed {
@@ -21360,10 +21227,8 @@ fn a_dismissal_answered_after_candidates_are_turned_off_still_finishes() {
     )));
     assert!(app.candidates_ui.candidates().is_empty());
 
-    // Turned back on, they are read again.
-    app.settings.set_candidates_enabled(true);
-    let _ = app.sync_candidates_enabled();
-    let _ = app.freshen_candidates();
+    // Shown again, they are read again.
+    let _ = app.open_candidates(None);
     assert!(app.candidates_ui.reading());
 }
 
@@ -22038,7 +21903,7 @@ fn the_candidates_view_catches_up_when_the_window_returns() {
     )));
     app.workspace.resize_viewport(2400.0);
     app.workspace.native_scroll(0.0, 2400.0);
-    assert!(app.candidates_on_screen());
+    assert!(app.candidates_watched());
     let answer = |app: &mut Cagents| {
         let ticket = app
             .candidates_ui
@@ -22190,8 +22055,8 @@ fn cross_view_pull_request_state_syncs_through_app_update_with_distinct_read_tim
     let browser_at = base + 1_000;
     let fake_synced_at = base + 500_000;
 
-    // Attach a checked-out worktree on PR #20's branch so sidebar and Projects
-    // (worktrees_ui) both display it.
+    // Attach a checked-out worktree on PR #20's branch so the sidebar
+    // displays it.
     let mut feature = SidebarWorktree::from_durable(
         WorktreeId::new(),
         "/repo/fix".into(),
@@ -22201,7 +22066,7 @@ fn cross_view_pull_request_state_syncs_through_app_update_with_distinct_read_tim
     app.sidebar_model.projects[0].worktrees.push(feature);
     app.repository_load.generations.insert(project, 1);
     app.active_workspace = Some("/repo".into());
-    drop(app.open_work(true));
+    drop(app.open_candidates(None));
     let (browser_card, _) = app.add_pull_requests_card("/repo".into());
     let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
 
@@ -22372,6 +22237,17 @@ fn cross_view_pull_request_state_syncs_through_app_update_with_distinct_read_tim
     };
     let msg = work_board(&app, Read::new("me", board_at), 1);
     drop(app.update(msg));
+    let ticket = app.candidates_ui.reading_ticket().expect("a read");
+    drop(
+        app.update(Message::CandidatesUi(crate::candidates_ui::Action::Listed(
+            ticket,
+            Ok(Some(crate::candidates_ui::Listed::new(
+                Vec::new(),
+                Vec::new(),
+                None,
+            ))),
+        ))),
+    );
 
     // 4. PR browser loads PR #20 at `browser_at` under the same credentials "me".
     {
@@ -22421,27 +22297,7 @@ fn cross_view_pull_request_state_syncs_through_app_update_with_distinct_read_tim
     let work_names = |app: &Cagents| {
         let daemon = crate::daemon_health::State::default();
         accessible_nodes(
-            &mut app
-                .work_ui
-                .view(false, &app.settings.keyboard_shortcuts, &daemon),
-            &renderer,
-            iced::Size::new(900.0, 600.0),
-        )
-        .into_iter()
-        .filter_map(|node| node.node().label().map(str::to_owned))
-        .collect::<Vec<_>>()
-    };
-    let projects_names = |app: &Cagents| {
-        accessible_nodes(
-            &mut app.worktrees_ui.view(
-                &app.sidebar_model.projects,
-                &app.sidebar_model.external_editors,
-                None,
-                None,
-                false,
-                false,
-                &app.settings.keyboard_shortcuts,
-            ),
+            &mut app.candidates_ui.view(&app.work_ui, false, &daemon),
             &renderer,
             iced::Size::new(900.0, 600.0),
         )
@@ -22476,16 +22332,11 @@ fn cross_view_pull_request_state_syncs_through_app_update_with_distinct_read_tim
         Some(WorktreePullRequestState::Open)
     );
     assert_eq!(app.sidebar_model.projects[0].reviews_requested(), 0);
-    assert!(
-        !projects_names(&app)
-            .iter()
-            .any(|label| label.contains("review requested"))
-    );
 
     // At `board_lapse` (past both `project_at` and `board_at`, before
-    // `browser_at`), all 5 surfaces still show PR #20 as Open because the
+    // `browser_at`), all 4 surfaces still show PR #20 as Open because the
     // browser read confirmed the same lifecycle under the same credentials —
-    // while sidebar/Projects and Work board checks/review have expired!
+    // while the sidebar's and Candidates' checks/review have expired!
     advance_to(&mut app, board_lapse);
     let sidebar_pr = app.sidebar_model.projects[0].worktrees[1]
         .pull_request()
@@ -22510,7 +22361,7 @@ fn cross_view_pull_request_state_syncs_through_app_update_with_distinct_read_tim
         !board_labels
             .iter()
             .any(|label| label.contains("Checks:") || label.contains("Approved")),
-        "Work board checks and review must expire on board_at, not Forge::Synced or browser_at: {board_labels:?}"
+        "Candidates' checks and review must expire on board_at, not Forge::Synced or browser_at: {board_labels:?}"
     );
     // Chat hover card also reflects the extended per-PR confirmation time
     // while dropping expired project-list checks.
@@ -22522,7 +22373,7 @@ fn cross_view_pull_request_state_syncs_through_app_update_with_distinct_read_tim
     assert_eq!(card.read_at, Some(browser_at));
     assert!(card.status.checks.is_none());
 
-    // At `browser_lapse`, ALL 5 surfaces agree PR #20 has expired, and every
+    // At `browser_lapse`, ALL 4 surfaces agree PR #20 has expired, and every
     // accessible sentence uses lowercase state names.
     advance_to(&mut app, browser_lapse);
     let sidebar_pr = app.sidebar_model.projects[0].worktrees[1]
@@ -22537,19 +22388,11 @@ fn cross_view_pull_request_state_syncs_through_app_update_with_distinct_read_tim
         sidebar_pr.state_words_in_sentence(),
         std::borrow::Cow::Borrowed(_)
     ));
-    let projects_row = projects_names(&app)
-        .into_iter()
-        .find(|label| label.contains("pull request #20"))
-        .expect("Projects worktree row");
-    assert!(
-        projects_row.contains("pull request #20, open as of "),
-        "{projects_row}"
-    );
     assert_eq!(chat_glyph(&app), None);
     let work_card = work_names(&app)
         .into_iter()
         .find(|label| label.starts_with("Open ") && label.contains("#20"))
-        .expect("Work board card");
+        .expect("its row in Candidates");
     assert!(work_card.contains(", open as of "), "{work_card}");
     let lapsed_browser = browser_name(&app);
     assert!(lapsed_browser.contains(", open as of "), "{lapsed_browser}");
@@ -22573,7 +22416,7 @@ fn cross_view_pull_request_state_syncs_through_app_update_with_distinct_read_tim
     assert!(browser_name(&app).contains(", open as of "));
 
     // A newer read under the SAME credentials confirming the SAME lifecycle
-    // restores all 5 surfaces through `app.update(...)`.
+    // restores all 4 surfaces through `app.update(...)`.
     let msg = work_board(&app, Read::new("me", browser_lapse + 500), 3);
     drop(app.update(msg));
     advance_to(&mut app, browser_lapse + 600);
@@ -22583,11 +22426,6 @@ fn cross_view_pull_request_state_syncs_through_app_update_with_distinct_read_tim
             .unwrap()
             .shown_state(),
         Some(WorktreePullRequestState::Open)
-    );
-    assert!(
-        projects_names(&app)
-            .iter()
-            .any(|label| label.contains("pull request #20 open"))
     );
     assert_eq!(
         chat_glyph(&app),

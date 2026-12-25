@@ -1,5 +1,5 @@
 use super::*;
-use crate::work::{Comparison, Dirty, Project, PullRequest};
+use crate::work::{Column, Comparison, Dirty, Project, PullRequest};
 
 /// Keyboard focus rings a card and leaves its fill alone, so the card
 /// the keyboard is on never looks like the one under the pointer, and
@@ -90,6 +90,12 @@ fn board(items: Vec<Item>) -> Arc<Board> {
         items,
         linear_unavailable: None,
     })
+}
+
+/// What the board shown calls each piece of work.
+fn shown(state: &State) -> Vec<String> {
+    let board = state.board.as_ref().expect("a board");
+    board.items.iter().map(Item::label).collect()
 }
 
 fn version(revision: u64) -> BoardVersion {
@@ -230,11 +236,10 @@ fn one_rate_limit_reads_once_however_many_projects_it_stops() {
         format!("Pull requests may be out of date: {RATE_LIMIT}")
     );
 
-    let texts = texts(state.status().unwrap());
+    let texts = texts(state.unread(None).unwrap());
     assert_eq!(
         texts,
         [
-            "16 cards".to_owned(),
             format!("Pull requests may be out of date: {RATE_LIMIT}"),
             "· 16 projects".to_owned(),
         ],
@@ -322,7 +327,7 @@ fn distinct_reasons_stay_distinct_and_the_widest_leads() {
     let mut state = State::default();
     connected(&mut state, 1, board);
     assert_eq!(
-        texts(state.status().unwrap())[1..],
+        texts(state.unread(None).unwrap()),
         [
             format!("Pull requests may be out of date: {RATE_LIMIT}"),
             "· +4 more".to_owned(),
@@ -347,7 +352,7 @@ fn distinct_reasons_stay_distinct_and_the_widest_leads() {
 }
 
 fn problems_of(state: &State) -> Vec<Problem<'_>> {
-    problems(state.board.as_ref().unwrap(), state.scope.as_deref())
+    problems(state.board.as_ref().unwrap(), None)
 }
 
 #[test]
@@ -356,14 +361,12 @@ fn a_lone_problem_names_its_project_and_a_scope_shows_only_its_own() {
     let scope = limited.projects[1].repository.clone();
     let mut state = State::default();
     connected(&mut state, 1, limited);
-    state.update(Action::Scope(Some(scope)));
     // Still a button: its details hold the whole reason, however narrow.
     assert_eq!(
-        texts(state.status().unwrap()),
-        [
-            "1 card".to_owned(),
-            format!("Pull requests for project-01 could not be read: {RATE_LIMIT}"),
-        ],
+        texts(state.unread(Some(&scope)).unwrap()),
+        [format!(
+            "Pull requests for project-01 could not be read: {RATE_LIMIT}"
+        ),],
     );
 }
 
@@ -375,7 +378,7 @@ fn in_a_narrow_window_the_count_keeps_its_room() {
         state.watch_generation(),
         Watch::Lost("the daemon closed the socket".into()),
     ));
-    let laid_out = laid_out(state.status().unwrap(), 400.0);
+    let laid_out = laid_out(state.unread(None).unwrap(), 400.0);
     let bounds = |wanted: &str| {
         laid_out
             .iter()
@@ -383,34 +386,31 @@ fn in_a_narrow_window_the_count_keeps_its_room() {
             .unwrap_or_else(|| panic!("{wanted} is drawn: {laid_out:?}"))
             .1
     };
-    for fixed in ["16 cards", "· 16 projects"] {
-        let fixed = bounds(fixed);
-        assert!(
-            fixed.width > 0.0 && fixed.x + fixed.width <= 400.0,
-            "{fixed:?} in {laid_out:?}"
-        );
-    }
+    let count = bounds("· 16 projects");
+    assert!(
+        count.width > 0.0 && count.x + count.width <= 400.0,
+        "{count:?} in {laid_out:?}"
+    );
     // The summary fades in what is left.
     let summary = bounds(&format!("Pull requests may be out of date: {RATE_LIMIT}"));
     assert!(summary.width > 0.0, "{laid_out:?}");
 
-    // Disconnection is shown as a dedicated stale notice beneath the status row
+    // Disconnection is shown as a dedicated stale notice beneath the problems
     // so it keeps full width and Try again without crowding the count.
-    let shortcuts = crate::settings::KeyboardShortcuts::default();
     let health = crate::daemon_health::State::default();
-    let header_texts: Vec<String> = self::laid_out(state.header(false, &shortcuts, &health), 400.0)
+    let notice: Vec<String> = self::laid_out(state.stale(false, &health).unwrap(), 400.0)
         .into_iter()
         .map(|(text, _)| text)
         .collect();
     assert!(
-        header_texts
+        notice
             .iter()
             .any(|text| text.contains("the daemon closed the socket")),
-        "stale notice should surface the disconnect reason: {header_texts:?}"
+        "stale notice should surface the disconnect reason: {notice:?}"
     );
     assert!(
-        header_texts.iter().any(|text| text == "Try again"),
-        "stale notice should offer Try again: {header_texts:?}"
+        notice.iter().any(|text| text == "Try again"),
+        "stale notice should offer Try again: {notice:?}"
     );
 }
 
@@ -426,14 +426,9 @@ fn the_details_close_when_nothing_is_left_to_detail() {
     watched(&mut state, 3, board(vec![item("main", "project-00")]));
     assert!(!state.problems_open);
     watched(&mut state, 4, rate_limited(4));
-    assert!(state.status().is_some());
+    assert!(state.unread(None).is_some());
     assert!(!state.problems_open);
-    // Choosing a project, another layout or closing the pane closes them.
-    for leave in [Action::Scope(None), Action::Layout(Layout::List)] {
-        state.update(Action::Problems(true));
-        state.update(leave);
-        assert!(!state.problems_open);
-    }
+    // Closing the pane closes them.
     state.update(Action::Problems(true));
     state.reset();
     assert!(!state.problems_open);
@@ -444,10 +439,7 @@ fn an_older_board_never_replaces_a_newer_one() {
     let mut state = State::default();
     connected(&mut state, 2, board(vec![item("new", "cagents")]));
     watched(&mut state, 1, board(vec![item("old", "cagents")]));
-    assert_eq!(
-        state.visible().map(Item::label).collect::<Vec<_>>(),
-        ["new"]
-    );
+    assert_eq!(shown(&state), ["new"]);
     // A new daemon starts its revisions over, whether or not this pane
     // saw the old connection fail.
     connected(
@@ -455,10 +447,7 @@ fn an_older_board_never_replaces_a_newer_one() {
         1,
         board(vec![item("stale reconnect", "cagents")]),
     );
-    assert_eq!(
-        state.visible().map(Item::label).collect::<Vec<_>>(),
-        ["new"]
-    );
+    assert_eq!(shown(&state), ["new"]);
     let mut restarted = version(1);
     Arc::make_mut(&mut restarted.daemon).host_incarnation = "new daemon".into();
     state.update(Action::Watched(
@@ -469,300 +458,7 @@ fn an_older_board_never_replaces_a_newer_one() {
             first: true,
         },
     ));
-    assert_eq!(
-        state.visible().map(Item::label).collect::<Vec<_>>(),
-        ["restarted"]
-    );
-}
-
-#[test]
-fn scope_and_query_filter_cards_and_a_closed_project_leaves_scope() {
-    let mut state = State::default();
-    let mut reviewed = item("fix/login", "redact");
-    reviewed.pull_request = Some(PullRequest {
-        number: 42,
-        title: "Fix login redirect".into(),
-        url: "https://github.com/o/redact/pull/42".into(),
-        state: PullRequestState::Open,
-        draft: false,
-        head_oid: "a".into(),
-        contains_local_head: true,
-        checks: None,
-        review: None,
-        updated_at: String::new(),
-        read: None,
-        size: None,
-        created_at: None,
-        mergeable: None,
-    });
-    watched(
-        &mut state,
-        1,
-        board(vec![item("feat/board", "cagents"), reviewed]),
-    );
-    state.update(Action::Filter(SearchEvent::Input("REDIRECT".into())));
-    assert_eq!(
-        state.visible().map(Item::label).collect::<Vec<_>>(),
-        ["fix/login"]
-    );
-    state.update(Action::Filter(SearchEvent::Input("#42".into())));
-    assert_eq!(state.visible().count(), 1);
-    state.update(Action::Filter(SearchEvent::Input(String::new())));
-    state.update(Action::Scope(Some(PathBuf::from("/repos/cagents/.git"))));
-    assert_eq!(
-        state.visible().map(Item::label).collect::<Vec<_>>(),
-        ["feat/board"]
-    );
-    watched(&mut state, 2, board(vec![item("fix/login", "redact")]));
-    assert_eq!(state.scope, None);
-}
-
-/// A lane whose cards the filter hides says that none match, never that there
-/// is no such work.
-#[test]
-fn a_filtered_lane_does_not_claim_there_is_no_such_work() {
-    let mut state = State::default();
-    let mut review = item("feat/board", "cagents");
-    review.column = Column::InReview;
-    connected(
-        &mut state,
-        1,
-        board(vec![review, item("fix/login", "cagents")]),
-    );
-    let drawn = |state: &State| texts(state.board_view(1600.0));
-    let says = |drawn: &[String], text: &str| drawn.iter().any(|drawn| drawn == text);
-    let unfiltered = drawn(&state);
-    assert!(says(&unfiltered, empty_lane(Column::Stale)));
-    assert!(!says(&unfiltered, "No matches"));
-
-    state.update(Action::Filter(SearchEvent::Input("login".into())));
-    let some = drawn(&state);
-    assert_eq!(
-        some.iter().filter(|text| *text == "No matches").count(),
-        Column::ALL.len() - 1,
-        "{some:?}"
-    );
-    for column in Column::ALL {
-        assert!(!says(&some, empty_lane(column)), "{some:?}");
-    }
-
-    state.update(Action::Filter(SearchEvent::Input("nowhere".into())));
-    let none = drawn(&state);
-    assert!(says(&none, "No cards match"), "{none:?}");
-    assert!(!says(&none, "No matches"), "{none:?}");
-}
-
-/// Each focusable control the header lays out `width` wide, by id.
-fn header_controls(state: &State, width: f32) -> HashMap<String, iced::Rectangle> {
-    let shortcuts = crate::settings::KeyboardShortcuts::default();
-    let health = crate::daemon_health::State::Responsive;
-    crate::ui_controls::accessibility_probe::focusable_bounds(
-        state.header(false, &shortcuts, &health),
-        width,
-        &[FILTER_ID, FILTER_TOGGLE_ID, SCOPE_CONTROL_ID],
-    )
-}
-
-#[test]
-fn the_card_filter_opens_from_its_button_and_folds_away_only_when_empty() {
-    let focuses = |effect: Option<Effect>, name: &'static str| matches!(effect, Some(Effect::Focus(id)) if id == widget::Id::new(name));
-    let mut state = State::default();
-    // Before there are cards, the shortcut is as inert as the button.
-    assert!(state.update(Action::Filter(SearchEvent::Open)).is_none());
-    assert!(!state.filter_shown());
-    watched(
-        &mut state,
-        1,
-        board(vec![
-            item("feat/board", "cagents"),
-            item("fix/login", "redact"),
-        ]),
-    );
-    // At rest it is a button, not a field taking the header's room.
-    let controls = header_controls(&state, 1200.0);
-    assert!(controls.contains_key(FILTER_TOGGLE_ID));
-    assert!(!controls.contains_key(FILTER_ID));
-
-    // Opening it gives the field the keyboard; leaving it empty folds it.
-    assert!(focuses(
-        state.update(Action::Filter(SearchEvent::Open)),
-        FILTER_ID
-    ));
-    let controls = header_controls(&state, 1200.0);
-    assert!(controls.contains_key(FILTER_ID));
-    assert!(!controls.contains_key(FILTER_TOGGLE_ID));
-    assert!(state.update(Action::Filter(SearchEvent::Left)).is_none());
-    assert!(!header_controls(&state, 1200.0).contains_key(FILTER_ID));
-
-    // Text keeps it open after the keyboard leaves, so a filter hiding
-    // cards never hides itself.
-    state.update(Action::Filter(SearchEvent::Open));
-    state.update(Action::Filter(SearchEvent::Input("login".into())));
-    state.update(Action::Filter(SearchEvent::Left));
-    assert!(header_controls(&state, 1200.0).contains_key(FILTER_ID));
-    assert_eq!(
-        state.visible().map(Item::label).collect::<Vec<_>>(),
-        ["fix/login"]
-    );
-    // Emptied by its clear control, it stays open and takes the
-    // keyboard, so the control does not vanish from under the pointer
-    // with the focus.
-    assert!(focuses(
-        state.update(Action::Filter(SearchEvent::Clear)),
-        FILTER_ID
-    ));
-    assert!(state.filter.query().is_empty());
-    assert!(header_controls(&state, 1200.0).contains_key(FILTER_ID));
-    state.update(Action::Filter(SearchEvent::Left));
-    assert!(header_controls(&state, 1200.0).contains_key(FILTER_TOGGLE_ID));
-
-    // An empty field the checkouts replaced, with no blur to fold it, is
-    // folded on the way back to the board.
-    state.update(Action::Filter(SearchEvent::Open));
-    state.update(Action::Layout(Layout::Worktrees));
-    state.update(Action::Layout(Layout::Board));
-    assert!(!state.filter_shown());
-    state.update(Action::Filter(SearchEvent::Open));
-    state.show(true);
-    state.show(false);
-    assert!(!state.filter_shown());
-
-    // Escape clears and folds it, and the keyboard returns to its button.
-    state.update(Action::Filter(SearchEvent::Open));
-    state.update(Action::Filter(SearchEvent::Input("board".into())));
-    assert!(focuses(
-        state.update(Action::Filter(SearchEvent::Close)),
-        FILTER_TOGGLE_ID
-    ));
-    assert!(state.filter.query().is_empty());
-    assert_eq!(state.visible().count(), 2);
-    assert!(header_controls(&state, 1200.0).contains_key(FILTER_TOGGLE_ID));
-    // A second Escape, with nothing open, moves nothing.
-    assert!(state.update(Action::Filter(SearchEvent::Close)).is_none());
-}
-
-/// Folded, the filter is a button that stays in the toolbar, after the
-/// picker, down to the narrowest pane.
-#[test]
-fn the_folded_filter_stays_in_any_pane() {
-    let mut state = State::default();
-    watched(&mut state, 1, board(vec![item("feat/board", "cagents")]));
-    for width in [1600.0, 720.0, 560.0, 540.0, 360.0] {
-        let controls = header_controls(&state, width);
-        let button = controls[FILTER_TOGGLE_ID];
-        let picker = controls[SCOPE_CONTROL_ID];
-        assert!(
-            button.x >= picker.x + picker.width && button.x + button.width <= width,
-            "{width}: the button stays in the pane after the picker: {button:?}"
-        );
-    }
-}
-
-/// #7925: in a pane beside a chat, the toolbar's controls wrap beneath
-/// the title rather than run past the pane's edge.
-#[test]
-fn every_toolbar_control_stays_whole_inside_a_narrow_pane() {
-    let mut state = State::default();
-    watched(&mut state, 1, board(vec![item("feat/board", "cagents")]));
-    let shortcuts = crate::settings::KeyboardShortcuts::default();
-    let health = crate::daemon_health::State::Responsive;
-    let names = crate::ui_controls::accessibility_probe::assert_controls_whole(
-        || state.header(false, &shortcuts, &health),
-        1600.0,
-        &[720.0, 360.0, 285.0],
-    );
-    for expected in ["Choose project", "Board", "Candidates"] {
-        assert!(names.iter().any(|name| name == expected), "{names:?}");
-    }
-}
-
-#[test]
-fn the_open_filter_takes_only_its_width_beside_the_picker_in_any_pane() {
-    let mut state = State::default();
-    watched(&mut state, 1, board(vec![item("feat/board", "cagents")]));
-    state.update(Action::Filter(SearchEvent::Open));
-    // Down to the narrowest pane a card is given.
-    for width in [1600.0, 720.0, 540.0, 360.0] {
-        let controls = header_controls(&state, width);
-        let field = controls[FILTER_ID];
-        let picker = controls[SCOPE_CONTROL_ID];
-        assert!(
-            field.width <= crate::ui_controls::search_toggle::WIDTH + 0.5,
-            "{width}: the field stays a filter's width: {field:?}"
-        );
-        assert!(
-            width < 540.0 || field.width >= 96.0,
-            "{width}: the field keeps room to type in: {field:?}"
-        );
-        assert!(
-            field.x >= picker.x + picker.width,
-            "{width}: the field follows the picker: {field:?} {picker:?}"
-        );
-        assert!(
-            field.x + field.width <= width,
-            "{width}: the field stays in the pane: {field:?}"
-        );
-    }
-    // Wide, it ends where the button it opened from ended.
-    state.update(Action::Filter(SearchEvent::Left));
-    let button = header_controls(&state, 1600.0)[FILTER_TOGGLE_ID];
-    state.update(Action::Filter(SearchEvent::Open));
-    let field = header_controls(&state, 1600.0)[FILTER_ID];
-    assert!(
-        (field.x + field.width - (button.x + button.width)).abs() < 0.5,
-        "{field:?} ends where {button:?} did"
-    );
-}
-
-/// The daemon sends each board newest activity first. While agents edit
-/// two cards by turns, the cards hold still until a minute has passed
-/// since they were sorted, or a card comes or goes.
-#[test]
-fn cards_hold_their_order_between_sorts() {
-    const MINUTE: u64 = 60 * 1000;
-    let at = |names: &[&str], now: u64| {
-        let mut board = board(names.iter().map(|name| item(name, "cagents")).collect());
-        Arc::make_mut(&mut board).generated_at_unix_ms = now;
-        board
-    };
-    let shown = |state: &State| {
-        state
-            .visible()
-            .map(|item| item.branch.clone().unwrap())
-            .collect::<Vec<_>>()
-    };
-    let mut state = State::default();
-    connected(&mut state, 1, at(&["a", "b"], 10 * MINUTE));
-    assert_eq!(shown(&state), ["a", "b"]);
-    watched(&mut state, 2, at(&["b", "a"], 10 * MINUTE + 1_000));
-    assert_eq!(shown(&state), ["a", "b"], "held within the minute");
-    // A pin changes the card in place, not the order.
-    let card = CardRef::of(state.visible().next().unwrap());
-    state.update(Action::Pin(card, Some(Column::Stale)));
-    assert_eq!(shown(&state), ["a", "b"]);
-    watched(&mut state, 3, at(&["b", "a"], 11 * MINUTE));
-    assert_eq!(shown(&state), ["b", "a"], "sorted again after it");
-    watched(&mut state, 4, at(&["a", "b"], 11 * MINUTE + 1_000));
-    assert_eq!(shown(&state), ["b", "a"]);
-    watched(&mut state, 5, at(&["c", "a", "b"], 11 * MINUTE + 2_000));
-    assert_eq!(shown(&state), ["c", "a", "b"], "a new card sorts them");
-}
-
-#[test]
-fn a_pin_moves_the_card_at_once_and_names_it_to_the_daemon() {
-    let mut state = State::default();
-    watched(&mut state, 1, board(vec![item("feat/board", "cagents")]));
-    let card = CardRef::of(&state.board.as_ref().unwrap().items[0]);
-    let effect = state.update(Action::Pin(card.clone(), Some(Column::Stale)));
-    assert!(matches!(
-        effect,
-        Some(Effect::Pin { ref item, column: Some(Column::Stale), .. }) if item.storage_key() == "branch:feat/board"
-    ));
-    let shown = state.item(&card).unwrap();
-    assert_eq!((shown.column, shown.pinned), (Column::Stale, true));
-    state.update(Action::Pin(card.clone(), None));
-    let shown = state.item(&card).unwrap();
-    assert_eq!((shown.column, shown.pinned), (shown.derived, false));
+    assert_eq!(shown(&state), ["restarted"]);
 }
 
 #[cfg(unix)]
@@ -790,12 +486,6 @@ fn non_utf8_branch_copy_is_disabled_without_affecting_the_literal_label() {
     });
     let mut state = State::default();
     watched(&mut state, 1, board(vec![invalid.clone(), literal]));
-    let effect = state.update(Action::Pin(CardRef::of(&invalid), Some(Column::Stale)));
-    assert!(matches!(
-        effect,
-        Some(Effect::Pin { item, column: Some(Column::Stale), .. })
-            if item.storage_key() == "branch::6c65676163792dff:second-checkout"
-    ));
     let effect = state.update(Action::OpenDestination(
         CardRef::of(&invalid),
         Destination::Worktree(worktree_path.clone()),
@@ -808,157 +498,10 @@ fn non_utf8_branch_copy_is_disabled_without_affecting_the_literal_label() {
 }
 
 #[test]
-fn a_refused_pin_returns_the_card() {
-    let mut state = State::default();
-    watched(&mut state, 1, board(vec![item("feat/board", "cagents")]));
-    let card = CardRef::of(&state.board.as_ref().unwrap().items[0]);
-    let Some(Effect::Pin { ticket, .. }) =
-        state.update(Action::Pin(card.clone(), Some(Column::Stale)))
-    else {
-        panic!("pin")
-    };
-    assert!(matches!(
-        state.update(Action::Pinned(
-            ticket,
-            Err("the Work board store is unavailable".into()),
-        )),
-        Some(Effect::PinFailed(error)) if error == "the Work board store is unavailable"
-    ));
-    let shown = state.item(&card).unwrap();
-    assert_eq!((shown.column, shown.pinned), (Column::InProgress, false));
-}
-
-#[test]
-fn a_refused_pin_preserves_the_confirmed_pin_and_derived_state() {
-    let mut state = State::default();
-    let mut pinned = item("feat/board", "cagents");
-    pinned.column = Column::Stale;
-    pinned.pinned = true;
-    watched(&mut state, 1, board(vec![pinned]));
-    let confirmed = state.confirmed.clone().unwrap();
-    let card = CardRef::of(&confirmed.items[0]);
-
-    let Some(Effect::Pin { ticket, .. }) =
-        state.update(Action::Pin(card.clone(), Some(Column::InReview)))
-    else {
-        panic!("pin")
-    };
-    let shown = state.item(&card).unwrap();
-    assert_eq!(
-        (shown.column, shown.pinned, shown.derived),
-        (Column::InReview, true, Column::InProgress)
-    );
-    assert!(Arc::ptr_eq(state.confirmed.as_ref().unwrap(), &confirmed));
-    let original = &confirmed.items[0];
-    assert_eq!(
-        (original.column, original.pinned, original.derived),
-        (Column::Stale, true, Column::InProgress)
-    );
-
-    assert!(matches!(
-        state.update(Action::Pinned(ticket, Err("Permission denied".into()))),
-        Some(Effect::PinFailed(_))
-    ));
-    let shown = state.item(&card).unwrap();
-    assert_eq!(
-        (shown.column, shown.pinned, shown.derived),
-        (Column::Stale, true, Column::InProgress)
-    );
-    assert!(Arc::ptr_eq(state.confirmed.as_ref().unwrap(), &confirmed));
-    assert!(Arc::ptr_eq(state.board.as_ref().unwrap(), &confirmed));
-}
-
-#[test]
-fn pin_replies_respect_card_pane_and_publication_order() {
-    let mut state = State::default();
-    let a = item("fix", "app");
-    let b = item("fix", "docs");
-    let card = CardRef::of(&a);
-    let other = CardRef::of(&b);
-    let listing = board(vec![a.clone(), b]);
-    connected(&mut state, 1, listing.clone());
-    let Some(Effect::Pin { ticket: old, .. }) =
-        state.update(Action::Pin(card.clone(), Some(Column::Stale)))
-    else {
-        panic!("pin")
-    };
-    let Some(Effect::Pin {
-        ticket: unrelated, ..
-    }) = state.update(Action::Pin(other, Some(Column::InReview)))
-    else {
-        panic!("other pin")
-    };
-    state.update(Action::Pinned(
-        unrelated,
-        Err("other project refused".into()),
-    ));
-    assert_eq!(state.item(&card).unwrap().column, Column::Stale);
-
-    state.reset();
-    connected(&mut state, 1, listing.clone());
-    assert!(!state.item(&card).unwrap().pinned);
-    assert!(
-        state
-            .update(Action::Pin(card.clone(), Some(Column::InReview)))
-            .is_none(),
-        "the reopened pane waits for its earlier write to finish"
-    );
-    let Some(Effect::Pin {
-        ticket: current,
-        column: Some(Column::InReview),
-        ..
-    }) = state.update(Action::Pinned(old.clone(), Err("old pane".into())))
-    else {
-        panic!("latest pin")
-    };
-    assert!(
-        state
-            .update(Action::Pinned(old, Err("duplicate".into())))
-            .is_none()
-    );
-    state.update(Action::Pinned(current, Ok(version(2))));
-    watched(&mut state, 2, listing);
-    assert_eq!(
-        state.item(&card).unwrap().column,
-        Column::InReview,
-        "an older publication can arrive after the write reply"
-    );
-    // A newer board is authoritative, even when another window has pinned it since.
-    let mut external = a;
-    external.column = Column::Stale;
-    external.pinned = true;
-    watched(&mut state, 3, board(vec![external]));
-    assert_eq!(state.item(&card).unwrap().column, Column::Stale);
-}
-
-#[test]
-fn an_old_failure_cannot_settle_a_new_selection_of_the_same_column() {
-    let mut state = State::default();
-    let item = item("fix", "app");
-    let card = CardRef::of(&item);
-    connected(&mut state, 1, board(vec![item]));
-    let Some(Effect::Pin { ticket, .. }) =
-        state.update(Action::Pin(card.clone(), Some(Column::Stale)))
-    else {
-        panic!("pin")
-    };
-    state.update(Action::Pin(card.clone(), Some(Column::InReview)));
-    state.update(Action::Pin(card.clone(), Some(Column::Stale)));
-    assert!(matches!(
-        state.update(Action::Pinned(ticket, Err("first write failed".into()))),
-        Some(Effect::Pin {
-            column: Some(Column::Stale),
-            ..
-        })
-    ));
-    assert_eq!(state.item(&card).unwrap().column, Column::Stale);
-}
-
-#[test]
 fn stale_work_actions_cannot_retarget_a_destination_or_reopened_pane() {
     let mut state = State::default();
     let mut a = item("fix", "app");
-    let b = item("fix", "docs");
+    let b = item("docs", "docs");
     let old_path = PathBuf::from("/repos/old");
     a.worktree = Some(crate::work::Worktree {
         path: old_path.clone(),
@@ -967,26 +510,19 @@ fn stale_work_actions_cannot_retarget_a_destination_or_reopened_pane() {
         created_at_unix_ms: None,
     });
     let card = CardRef::of(&a);
-    let other = CardRef::of(&b);
     let original = board(vec![a.clone(), b.clone()]);
     connected(&mut state, 1, original.clone());
-    let pane = state.pane();
     let generation = state.watch_generation();
     a.worktree.as_mut().unwrap().path = "/repos/replacement".into();
     watched(&mut state, 2, board(vec![a, b.clone()]));
     assert!(
         state
-            .update(Action::Open(
-                card.clone(),
-                Some(Destination::Worktree(old_path))
+            .update(Action::OpenDestination(
+                card,
+                Destination::Worktree(old_path)
             ))
             .is_none()
     );
-    state.update(Action::Menu(other.clone(), true));
-    state.update(Action::Menu(card.clone(), false));
-    state.update(Action::Dismiss(card.control_id("actions")));
-    assert_eq!(state.menu.as_ref(), Some(&other));
-
     state.reset();
     connected(&mut state, 1, board(vec![b]));
     state.update(Action::Watched(
@@ -997,125 +533,13 @@ fn stale_work_actions_cannot_retarget_a_destination_or_reopened_pane() {
             first: true,
         },
     ));
-    state.update(Action::Rendered(
-        pane,
-        Box::new(Action::Scope(Some(other.project.clone()))),
-    ));
-    state.update(Action::Scope(Some(card.project)));
-    assert!(state.scope.is_none());
-    assert_eq!(state.visible().count(), 1);
+    assert_eq!(shown(&state), ["docs"]);
 }
 
+/// What became of a pull request's problems is known of that one alone,
+/// while it is open, and only from the watch in use.
 #[test]
-fn a_card_menu_closes_when_its_card_leaves_the_board() {
-    let mut state = State::default();
-    watched(&mut state, 1, board(vec![item("feat/board", "cagents")]));
-    let card = CardRef::of(&state.board.as_ref().unwrap().items[0]);
-    state.update(Action::Menu(card.clone(), true));
-    watched(&mut state, 2, board(vec![item("feat/board", "cagents")]));
-    assert_eq!(state.menu.as_ref(), Some(&card));
-    watched(&mut state, 3, board(vec![item("feat/other", "cagents")]));
-    assert_eq!(state.menu, None);
-    // A card that comes back does not reopen its menu.
-    watched(&mut state, 4, board(vec![item("feat/board", "cagents")]));
-    assert_eq!(state.menu, None);
-}
-
-#[test]
-fn an_open_pull_request_says_its_checks_and_review_as_named_glyphs() {
-    use cosmic::iced::advanced::{Layout, layout, mouse, widget::Tree};
-    let mut pull_request = PullRequest {
-        number: 42,
-        title: "Fix login redirect".into(),
-        url: "https://github.com/o/redact/pull/42".into(),
-        state: PullRequestState::Open,
-        draft: false,
-        head_oid: "a".into(),
-        contains_local_head: true,
-        checks: Some(crate::work::Checks {
-            passed: 10,
-            failed: 2,
-            pending: 0,
-            ..Default::default()
-        }),
-        review: Some(crate::work::Review::ChangesRequested),
-        updated_at: String::new(),
-        read: None,
-        size: None,
-        created_at: None,
-        mergeable: None,
-    };
-    let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
-    let described = |pull_request: &PullRequest| {
-        let mut element: Element<'_, ()> =
-            widget::row::with_children(pull_request_badges(pull_request)).into();
-        let mut tree = Tree::new(element.as_widget());
-        let node = element.as_widget_mut().layout(
-            &mut tree,
-            &renderer,
-            &layout::Limits::new(iced::Size::ZERO, iced::Size::new(400.0, 40.0)),
-        );
-        let mut texts = Vec::new();
-        element.as_widget_mut().operate(
-            &mut tree,
-            Layout::new(&node),
-            &renderer,
-            &mut Texts(&mut texts),
-        );
-        let nodes =
-            element
-                .as_widget()
-                .a11y_nodes(Layout::new(&node), &tree, mouse::Cursor::Unavailable);
-        let names = nodes
-            .root()
-            .iter()
-            .chain(nodes.children())
-            .filter_map(|node| node.node().label().map(str::to_owned))
-            .collect::<Vec<_>>();
-        (names, texts, node.size().height)
-    };
-    let (names, texts, height) = described(&pull_request);
-    assert_eq!(names, ["Checks: 2 failing, 10 passed", "Changes requested"]);
-    assert!(texts.is_empty(), "no words are drawn: {texts:?}");
-    assert_eq!(height, f32::from(design::COMPACT_ICON_SIZE));
-    pull_request.checks = Some(crate::work::Checks {
-        cancelled: 1,
-        skipped: 2,
-        ..Default::default()
-    });
-    assert_eq!(
-        described(&pull_request).0,
-        ["Checks: 1 cancelled, 2 skipped", "Changes requested"]
-    );
-    // A merged pull request's checks and review are history; its state
-    // glyph says all a card needs.
-    pull_request.state = PullRequestState::Merged;
-    assert!(described(&pull_request).0.is_empty());
-
-    struct Texts<'a>(&'a mut Vec<String>);
-    impl iced::advanced::widget::Operation for Texts<'_> {
-        fn traverse(
-            &mut self,
-            operate: &mut dyn FnMut(&mut dyn iced::advanced::widget::Operation<()>),
-        ) {
-            operate(self);
-        }
-        fn text(
-            &mut self,
-            _id: Option<&iced::advanced::widget::Id>,
-            _bounds: iced::Rectangle,
-            text: &str,
-        ) {
-            self.0.push(text.to_owned());
-        }
-    }
-}
-
-/// What became of a pull request's problems is said on its card and row
-/// and aloud while it is open, and an agent the person closed is replaced
-/// only from there.
-#[test]
-fn a_card_says_what_became_of_its_pull_requests_problems() {
+fn what_became_of_its_problems_is_known_of_an_open_pull_request() {
     let mut card = item("fix/login", "redact");
     card.worktree = Some(crate::work::Worktree {
         path: PathBuf::from("/repos/redact/.worktrees/login"),
@@ -1153,244 +577,32 @@ fn a_card_says_what_became_of_its_pull_requests_problems() {
             }]),
         ));
     };
-    let start = || Action::StartAgent(CardRef::of(&card), 42);
 
     told(&mut state, SendBack::Sent);
-    for (texts, names) in [card_words(&state, &card), row_words(&state, &card)] {
-        assert!(texts.iter().any(|text| text == "Sent back to its agent"));
-        assert!(
-            names
-                .iter()
-                .any(|name| name.ends_with(". Sent back to its agent"))
-        );
-        assert!(!texts.iter().any(|text| text == "Start an agent"));
-    }
-    let (texts, _) = card_words(&state, &other);
-    assert!(!texts.iter().any(|text| text.contains("Sent back")));
-    assert!(state.update(start()).is_none(), "its agent is at work");
-
+    assert!(matches!(state.sent_back(&card), Some(SendBack::Sent)));
+    assert!(state.sent_back(&other).is_none(), "another project's #42");
     told(&mut state, SendBack::AgentClosed);
-    for (texts, names) in [card_words(&state, &card), row_words(&state, &card)] {
-        assert!(
-            texts
-                .iter()
-                .any(|text| text == "Needs you: its agent is closed")
-        );
-        assert!(names.iter().any(|name| name == "Start an agent for #42"));
-    }
     assert!(matches!(
-        state.update(start()),
-        Some(Effect::StartAgent { project, number: 42, worktree: Some(worktree) })
-            if project == card.project && Some(&worktree) == card.worktree.as_ref().map(|at| &at.path)
+        state.sent_back(&card),
+        Some(SendBack::AgentClosed)
     ));
-    assert!(
-        state
-            .update(Action::StartAgent(CardRef::of(&card), 7))
-            .is_none()
-    );
-    assert!(
-        state
-            .update(Action::StartAgent(CardRef::of(&other), 42))
-            .is_none()
-    );
 
     let mut merged = card.clone();
     merged.pull_request.as_mut().unwrap().state = PullRequestState::Merged;
-    assert!(state.send_back(&merged).is_none());
+    assert!(state.sent_back(&merged).is_none());
 
     let stale = state.watch_generation();
     state.reconnect();
     state.update(Action::Watched(stale, Watch::SentBack(Vec::new())));
     assert!(
-        state.send_back(&card).is_some(),
+        state.sent_back(&card).is_some(),
         "an old watch says nothing"
     );
     state.update(Action::Watched(
         state.watch_generation(),
         Watch::SentBack(Vec::new()),
     ));
-    assert!(state.send_back(&card).is_none());
-}
-
-/// The words a list row draws and the names its controls and marks
-/// publish, in tree order.
-fn row_words(state: &State, item: &Item) -> (Vec<String>, Vec<String>) {
-    words(state.row(item).map(|_| ()), 900.0)
-}
-
-/// The same of a board card, at a lane's width.
-fn card_words(state: &State, item: &Item) -> (Vec<String>, Vec<String>) {
-    words(state.card(item).map(|_| ()), COLUMN_WIDTH)
-}
-
-fn words(mut element: Element<'_, ()>, width: f32) -> (Vec<String>, Vec<String>) {
-    use cosmic::iced::advanced::{Layout, layout, mouse, widget::Tree};
-    struct Texts<'a>(&'a mut Vec<String>);
-    impl iced::advanced::widget::Operation for Texts<'_> {
-        fn traverse(
-            &mut self,
-            operate: &mut dyn FnMut(&mut dyn iced::advanced::widget::Operation<()>),
-        ) {
-            operate(self);
-        }
-        fn text(
-            &mut self,
-            _id: Option<&iced::advanced::widget::Id>,
-            _bounds: iced::Rectangle,
-            text: &str,
-        ) {
-            self.0.push(text.to_owned());
-        }
-    }
-    let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
-    let mut tree = Tree::new(element.as_widget());
-    let node = element.as_widget_mut().layout(
-        &mut tree,
-        &renderer,
-        &layout::Limits::new(iced::Size::ZERO, iced::Size::new(width, 400.0)),
-    );
-    let mut texts = Vec::new();
-    element.as_widget_mut().operate(
-        &mut tree,
-        Layout::new(&node),
-        &renderer,
-        &mut Texts(&mut texts),
-    );
-    let nodes =
-        element
-            .as_widget()
-            .a11y_nodes(Layout::new(&node), &tree, mouse::Cursor::Unavailable);
-    let names = nodes
-        .root()
-        .iter()
-        .chain(nodes.children())
-        .filter_map(|node| node.node().label().map(str::to_owned))
-        .collect();
-    (texts, names)
-}
-
-/// A list row leads with its pull request and names its branch and
-/// project beneath it in plain words. What needs the user is a glyph
-/// that says itself; the folder, the counts against the base and a
-/// column its glyph already implies are not drawn.
-#[test]
-fn a_list_row_leads_with_its_pull_request_and_marks_what_needs_the_user() {
-    let mut state = State::default();
-    let mut card = item("feat/android", "cagents");
-    card.worktree = Some(crate::work::Worktree {
-        path: "/repos/cagents/.worktrees/android".into(),
-        primary: false,
-        locked: false,
-        created_at_unix_ms: None,
-    });
-    card.comparison = Some(Comparison {
-        base: "origin/main".into(),
-        ahead: 6,
-        behind: 22,
-    });
-    card.dirty = Some(Dirty {
-        paths: 3,
-        conflicted: 0,
-        newest_modified_at_unix_ms: None,
-    });
-    card.pull_request = Some(PullRequest {
-        number: 1089,
-        title: "Add the Android app".into(),
-        url: "https://github.com/o/cagents/pull/1089".into(),
-        state: PullRequestState::Open,
-        draft: false,
-        head_oid: "a".into(),
-        contains_local_head: false,
-        checks: None,
-        review: None,
-        updated_at: String::new(),
-        // Read a moment before the board was generated, so its state
-        // is current.
-        read: Some(crate::work::Read::new("reader", 1_000)),
-        size: None,
-        created_at: None,
-        mergeable: None,
-    });
-    card.head_comparison = Some(crate::work::HeadComparison {
-        unpushed: Some(true),
-        unpulled: None,
-    });
-    card.column = Column::InReview;
-    card.derived = Column::InReview;
-    let mut landed = item("fix/login", "cagents");
-    landed.column = Column::Landed;
-    landed.derived = Column::Landed;
-    connected(&mut state, 1, board(vec![card.clone(), landed.clone()]));
-
-    let (texts, names) = row_words(&state, &card);
-    assert_eq!(
-        texts,
-        ["Add the Android app", "—", "#1089 · feat/android · cagents"],
-        "{names:?}"
-    );
-    assert!(
-        names.iter().any(|name| name == "3 uncommitted changes"),
-        "{names:?}"
-    );
-    assert!(
-        names
-            .iter()
-            .any(|name| name == crate::ui_controls::UNPUSHED_LABEL),
-        "{names:?}"
-    );
-    // As a conversation's Work list marks it: its author pushed again
-    // from elsewhere, and nothing of the card's is missing from it.
-    // and before its review.
-    let mut moved = card.clone();
-    moved.head_comparison = Some(crate::work::HeadComparison {
-        unpushed: Some(false),
-        unpulled: Some(true),
-    });
-    moved.pull_request.as_mut().unwrap().review = Some(crate::work::Review::ChangesRequested);
-    connected(&mut state, 2, board(vec![moved.clone(), landed.clone()]));
-    let (_, moved_names) = row_words(&state, &moved);
-    let at = |label: &str| moved_names.iter().position(|name| name == label);
-    let unpulled = at(crate::ui_controls::UNPULLED_LABEL);
-    let review = at(crate::ui_controls::review_label(
-        crate::work::Review::ChangesRequested,
-    ));
-    assert!(
-        unpulled.is_some() && review.is_some() && unpulled < review,
-        "{moved_names:?}"
-    );
-    assert!(
-        !moved_names
-            .iter()
-            .any(|name| name == crate::ui_controls::UNPUSHED_LABEL),
-        "{moved_names:?}"
-    );
-    // What the daemon does not know is not marked either way.
-    let mut unknown = card.clone();
-    unknown.head_comparison = None;
-    connected(&mut state, 3, board(vec![unknown.clone(), landed.clone()]));
-    let (_, unknown_names) = row_words(&state, &unknown);
-    assert!(
-        !unknown_names
-            .iter()
-            .any(|name| name == crate::ui_controls::UNPUSHED_LABEL
-                || name == crate::ui_controls::UNPULLED_LABEL),
-        "{unknown_names:?}"
-    );
-    connected(&mut state, 4, board(vec![card.clone(), landed.clone()]));
-    // Its state and column, which no word on it draws, are in its name.
-    assert!(
-        names.iter().any(|name| name
-            == "Open Add the Android app, #1089, feat/android, open pull request, In review"),
-        "{names:?}"
-    );
-    // A branch without a pull request is named by the branch, and a
-    // column nothing else implies is said.
-    let (texts, _) = row_words(&state, &landed);
-    assert_eq!(texts, ["fix/login", "Landed", "—", "cagents"]);
-    // In one project's scope, the project goes unsaid.
-    state.update(Action::Scope(Some(landed.project.clone())));
-    let (texts, _) = row_words(&state, &landed);
-    assert_eq!(texts, ["fix/login", "Landed", "—"]);
+    assert!(state.sent_back(&card).is_none());
 }
 
 fn terminal(id: u128) -> TerminalId {
@@ -1412,9 +624,8 @@ fn session(
     }
 }
 
-/// An agent whose build still runs is not idle on its card: the card is
-/// marked, and says which command it is. A server it left up does not hide
-/// the pull request, which is what is next for the card.
+/// An agent whose build still runs is not idle: what it does names the
+/// command.
 #[test]
 fn a_card_says_which_command_its_agent_left_running() {
     use crate::agent::background::{Background, Task, Tasks};
@@ -1435,46 +646,10 @@ fn a_card_says_which_command_its_agent_left_running() {
         session_state(&server, 0),
         "A background command is still running: npm run dev"
     );
-
-    let mut card = item("feature", "atlas");
-    for sessions in [vec![build.clone()], vec![server.clone()]] {
-        card.sessions = sessions;
-        assert!(matches!(Leading::of(&card), Leading::Background));
-        assert!(
-            status_words(&card, Holds::at(0, None))
-                .starts_with("An agent is running something in the background")
-        );
-    }
-    card.pull_request = Some(PullRequest {
-        number: 212,
-        title: "Rank search results by recency".into(),
-        url: "https://github.com/o/atlas/pull/212".into(),
-        state: PullRequestState::Open,
-        draft: false,
-        head_oid: "a".into(),
-        contains_local_head: true,
-        checks: None,
-        review: None,
-        updated_at: "2026-10-21T00:00:00Z".into(),
-        read: None,
-        size: None,
-        created_at: None,
-        mergeable: None,
-    });
-    assert!(matches!(Leading::of(&card), Leading::PullRequest(_)));
-    card.sessions = vec![build];
-    assert!(matches!(Leading::of(&card), Leading::Background));
-    card.sessions.push(session(
-        2,
-        Some(crate::agent::Provider::Codex),
-        ActivityState::Approval,
-    ));
-    assert!(matches!(Leading::of(&card), Leading::Waiting(_)));
 }
 
-/// An agent that stopped is not idle on its card, and a shell is not an idle
-/// agent. The mark of the card's agents shows it, so that the card's own
-/// glyph still says who is at work, or how the pull request stands.
+/// An agent that stopped is not idle, and a shell is not an idle agent. The
+/// one most in need of the user comes first.
 #[test]
 fn a_card_says_that_its_agent_stopped() {
     use crate::agent::{
@@ -1517,10 +692,8 @@ fn a_card_says_that_its_agent_stopped() {
 
     let mut state = State::default();
     let mut card = item("feat/search", "atlas");
-    card.sessions = vec![limited.clone(), failed.clone()];
-    assert!(matches!(Leading::of(&card), Leading::Branch));
+    card.sessions = vec![limited, failed];
     card.sessions.insert(0, working);
-    assert!(matches!(Leading::of(&card), Leading::Working));
     assert_eq!(
         urgent_sessions(&card)
             .iter()
@@ -1529,177 +702,40 @@ fn a_card_says_that_its_agent_stopped() {
         [terminal(1), terminal(2), terminal(3)]
     );
     connected(&mut state, 1, board(vec![card.clone()]));
-    let (_, names) = card_words(&state, &card);
     assert!(
-        names
-            .iter()
-            .any(|name| name.starts_with("Focus Claude") && name.contains(", Crashed; ")),
-        "{names:?}"
+        state
+            .sessions_tip(&card)
+            .starts_with("Claude Code 1: Crashed\n"),
+        "{}",
+        state.sessions_tip(&card)
     );
 }
 
 /// A checkout whose HEAD is detached is called by its folder, which says
-/// what it is for; that it is detached is said where its state is, on
-/// its glyph and in its name, and its search finds it by either.
+/// what it is for.
 #[test]
 fn a_detached_checkout_is_called_by_its_folder() {
-    let mut state = State::default();
     let path = PathBuf::from("/repos/atlas/.worktrees/pr-207-review");
     let mut card = item("unused", "atlas");
     card.key = ItemKey::Worktree(path.clone());
     card.branch = None;
-    card.head = Some(crate::work::Head {
-        oid: "4af0965aa1".into(),
-        committed_at_unix_ms: None,
-    });
     card.worktree = Some(crate::work::Worktree {
         path,
         primary: false,
         locked: false,
         created_at_unix_ms: None,
     });
-    connected(&mut state, 1, board(vec![card.clone()]));
-
-    let (texts, names) = card_words(&state, &card);
-    assert_eq!(texts[0], "pr-207-review", "{texts:?}");
-    assert!(
-        !texts.iter().any(|text| text.contains("Detached")),
-        "{texts:?}"
-    );
-    assert!(
-        names
-            .iter()
-            .any(|name| name == "Open pr-207-review, Detached worktree, Started"),
-        "{names:?}"
-    );
-    let (texts, _) = row_words(&state, &card);
-    assert_eq!(texts[0], "pr-207-review", "{texts:?}");
-    assert!(
-        details(&card)
-            .unwrap()
-            .starts_with("Detached HEAD at 4af0965\n")
-    );
-    state.update(Action::Filter(SearchEvent::Input("detached".into())));
-    assert_eq!(state.visible().count(), 1);
-    state.update(Action::Filter(SearchEvent::Input("207".into())));
-    assert_eq!(state.visible().count(), 1);
-    // With an agent at work its glyph says so, and its name still says
-    // it is detached.
-    card.sessions = vec![session(
-        1,
-        Some(crate::agent::Provider::Claude),
-        ActivityState::Working,
-    )];
-    assert_eq!(
-        open_name(&card, Holds::default()),
-        "Open pr-207-review, detached HEAD, An agent is working, Started"
-    );
-    card.sessions.clear();
+    assert_eq!(name(&card), "pr-207-review");
     // The primary checkout's folder is the project's name, which would
     // read as the project rather than a detached checkout.
     card.worktree.as_mut().unwrap().primary = true;
-    assert_eq!(title(&card), "Detached HEAD");
+    assert_eq!(name(&card), "Detached HEAD");
 }
 
-/// Without a pull request, a card leads with what its first commit or its
-/// agent says the work is, and names its branch or folder beneath it.
-#[test]
-fn a_card_leads_with_the_words_its_commits_or_its_agent_have_for_it() {
-    let mut state = State::default();
-    let mut card = item("feat/search", "atlas");
-    connected(&mut state, 1, board(vec![card.clone()]));
-    let (texts, _) = card_words(&state, &card);
-    assert_eq!(texts[..2], ["feat/search", "atlas"], "{texts:?}");
-
-    card.sessions = vec![crate::work::Session {
-        title: Some("Search ranking".into()),
-        ..session(1, Some(crate::agent::Provider::Claude), ActivityState::Idle)
-    }];
-    let (texts, _) = card_words(&state, &card);
-    assert_eq!(texts[..2], ["Search ranking", "feat/search · atlas"]);
-
-    card.subject = Some("Rank search results by recency".into());
-    connected(&mut state, 2, board(vec![card.clone()]));
-    for (texts, names) in [card_words(&state, &card), row_words(&state, &card)] {
-        assert_eq!(texts[0], "Rank search results by recency", "{texts:?}");
-        assert!(
-            texts.contains(&"feat/search · atlas".to_owned()),
-            "{texts:?}"
-        );
-        assert!(
-            names
-                .iter()
-                .any(|name| name
-                    == "Open Rank search results by recency, feat/search, Branch, Started"),
-            "{names:?}"
-        );
-    }
-    for query in ["recency", "feat/search"] {
-        state.update(Action::Filter(SearchEvent::Input(query.into())));
-        assert_eq!(state.visible().count(), 1, "{query}");
-    }
-
-    // A checkout on no branch still says so.
-    card.key = ItemKey::Worktree("/repos/atlas/.worktrees/try".into());
-    card.branch = None;
-    card.worktree = Some(crate::work::Worktree {
-        path: "/repos/atlas/.worktrees/try".into(),
-        primary: false,
-        locked: false,
-        created_at_unix_ms: None,
-    });
-    card.sessions[0].state = ActivityState::Working;
-    let (texts, _) = card_words(&state, &card);
-    assert_eq!(
-        texts[..2],
-        ["Rank search results by recency", "try · atlas"]
-    );
-    assert_eq!(
-        open_name(&card, Holds::default()),
-        "Open Rank search results by recency, try, detached HEAD, An agent is working, Started"
-    );
-}
-
-/// A card leads with its pull request's title, as its list row does, and
-/// names its number, branch and project quietly beneath it, with its age.
-#[test]
-fn a_card_leads_with_its_pull_request_like_its_list_row() {
-    let mut state = State::default();
-    let mut card = item("feat/search", "atlas");
-    card.pull_request = Some(PullRequest {
-        number: 212,
-        title: "Rank search results by recency".into(),
-        url: "https://github.com/o/atlas/pull/212".into(),
-        state: PullRequestState::Open,
-        draft: true,
-        head_oid: "a".into(),
-        contains_local_head: true,
-        checks: None,
-        review: None,
-        updated_at: String::new(),
-        read: None,
-        size: None,
-        created_at: None,
-        mergeable: None,
-    });
-    connected(&mut state, 1, board(vec![card.clone()]));
-    let (texts, _) = card_words(&state, &card);
-    assert_eq!(
-        texts,
-        [
-            "Rank search results by recency",
-            "#212 · feat/search · atlas",
-            "—"
-        ]
-    );
-    let (row, _) = row_words(&state, &card);
-    assert_eq!(row[0], texts[0]);
-}
-
-/// A card shows its pull request's state, checks and review only while
-/// its project's last successful poll vouches for them, by the rule the
-/// sidebar and the chat's links follow, and says when GitHub last
-/// confirmed it once that has lapsed.
+/// A pull request's state, checks and review hold only while its project's
+/// last successful poll vouches for them, by the rule the sidebar and the
+/// chat's links follow; after that its state is said with when GitHub last
+/// confirmed it.
 #[test]
 fn a_cards_pull_request_state_lapses_with_its_projects_last_poll() {
     use crate::sidebar::WorktreePullRequestState;
@@ -1732,26 +768,20 @@ fn a_cards_pull_request_state_lapses_with_its_projects_last_poll() {
     connected(&mut state, 1, Arc::new(synced));
     let lapse = WorktreePullRequestState::Open.holds_until(Some(1_000));
 
+    let known = WorktreePullRequestState::Open;
     assert_eq!(state.hold_pull_requests(2_000), Some(lapse));
-    let holds = state.holds(&card);
-    assert!(holds.shows(WorktreePullRequestState::Open));
-    assert!(open_name(&card, holds).contains("open pull request"));
-    let (_, marks) = card_words(&state, &card);
-    assert!(
-        marks.iter().any(|said| said.contains("Checks")),
-        "{marks:?}"
+    let (holds, evidence) = state.card_holds(&CardRef::of(&card), &card);
+    assert!(holds.shows(known) && evidence.shows(known));
+    assert_eq!(
+        pull_request_words_in_sentence(known, holds),
+        "open pull request"
     );
 
     assert_eq!(state.hold_pull_requests(lapse), None);
-    let holds = state.holds(&card);
-    assert!(!holds.shows(WorktreePullRequestState::Open));
-    let name = open_name(&card, holds);
-    assert!(name.contains("open as of "), "{name}");
-    let (_, marks) = card_words(&state, &card);
-    assert!(
-        !marks.iter().any(|said| said.contains("Checks")),
-        "{marks:?}"
-    );
+    let (holds, evidence) = state.card_holds(&CardRef::of(&card), &card);
+    assert!(!holds.shows(known) && !evidence.shows(known));
+    let words = pull_request_words_in_sentence(known, holds);
+    assert!(words.contains("open as of "), "{words}");
 }
 
 #[test]
@@ -1840,26 +870,24 @@ fn cached_branch_lookup_is_not_extended_by_project_sync_but_same_credential_obse
     state.show_pull_requests(&Arc::new(same_account));
     assert_eq!(state.hold_pull_requests(first_lapse), Some(later_lapse));
     assert!(state.holds(&card).shows(WorktreePullRequestState::Open));
-    let (_, marks) = card_words(&state, &card);
     assert!(
-        !marks
-            .iter()
-            .any(|said| said.contains("Checks") || said.contains("Approved")),
-        "checks and review must stay tied to the board's own evidence: {marks:?}"
+        !state
+            .card_holds(&CardRef::of(&card), &card)
+            .1
+            .shows(WorktreePullRequestState::Open),
+        "checks and review must stay tied to the board's own evidence"
     );
     assert_eq!(state.hold_pull_requests(later_lapse), None);
     assert!(!state.holds(&card).shows(WorktreePullRequestState::Open));
 }
 
-/// Several agents are one mark with their count, as a channel's are in
-/// the sidebar. Pressing it focuses the one most in need of the user,
-/// whose state the card's glyph says, and the menu focuses any of them.
+/// The agents of a piece of work are listed with the one most in need of the
+/// user first, each with what it is doing.
 #[test]
-fn a_cards_agents_are_one_counted_mark_that_focuses_the_most_urgent() {
+fn the_agents_of_a_piece_of_work_are_listed_by_how_much_they_need_the_user() {
     use crate::agent::Provider;
-    let mut state = State::default();
+    let state = State::default();
     let mut card = item("feat/search", "atlas");
-    card.column = Column::Active;
     card.sessions = vec![
         session(1, Some(Provider::Claude), ActivityState::Working),
         session(2, Some(Provider::Claude), ActivityState::Idle),
@@ -1867,8 +895,6 @@ fn a_cards_agents_are_one_counted_mark_that_focuses_the_most_urgent() {
         session(4, Some(Provider::Claude), ActivityState::Approval),
     ];
     card.sessions[3].title = Some("Run the tests".into());
-    connected(&mut state, 1, board(vec![card.clone()]));
-
     assert_eq!(
         urgent_sessions(&card)
             .iter()
@@ -1876,53 +902,12 @@ fn a_cards_agents_are_one_counted_mark_that_focuses_the_most_urgent() {
             .collect::<Vec<_>>(),
         [terminal(4), terminal(3), terminal(1), terminal(2)]
     );
-    assert!(
-        status_words(&card, Holds::default())
-            .starts_with("An agent is waiting for your permission")
-    );
-    let (texts, names) = card_words(&state, &card);
-    // One mark and its count, not a glyph per agent.
     assert_eq!(
-        texts.iter().filter(|text| *text == "4").count(),
-        1,
-        "{texts:?}"
-    );
-    let focus = names
-        .iter()
-        .filter(|name| name.starts_with("Focus "))
-        .collect::<Vec<_>>();
-    assert_eq!(focus.len(), 1, "{names:?}");
-    assert!(
-        focus[0].starts_with("Focus Run the tests, Waiting for your permission; Claude"),
-        "{focus:?}"
-    );
-    // A list row carries the same mark.
-    let (texts, names) = row_words(&state, &card);
-    assert_eq!(
-        texts.iter().filter(|text| *text == "4").count(),
-        1,
-        "{texts:?}"
-    );
-    assert_eq!(
-        names
-            .iter()
-            .filter(
-                |name| name.starts_with("Focus Run the tests, Waiting for your permission; Claude")
-            )
-            .count(),
-        1,
-        "{names:?}"
-    );
-    // A second provider working does not take the mark from the agent
-    // pressing it focuses.
-    card.sessions[0].provider = Some(Provider::Codex);
-    connected(&mut state, 2, board(vec![card.clone()]));
-    let (_, names) = card_words(&state, &card);
-    assert!(
-        names
-            .iter()
-            .any(|name| name.starts_with("Focus Run the tests, Waiting for your permission; ")),
-        "{names:?}"
+        state.sessions_tip(&card),
+        "Run the tests: Waiting for your permission\n\
+         Claude Code 3: Waiting for your answer\n\
+         Claude Code 1: Working\n\
+         Claude Code 2: Idle"
     );
 }
 
@@ -1934,7 +919,6 @@ fn untitled_agents_are_named_by_their_channel_and_numbered_among_namesakes() {
     use crate::agent::Provider;
     let mut state = State::default();
     let mut card = item("feat/search", "atlas");
-    card.column = Column::Active;
     card.sessions = vec![
         session(1, Some(Provider::Claude), ActivityState::Working),
         session(2, Some(Provider::Claude), ActivityState::Question),
@@ -1969,12 +953,13 @@ fn untitled_agents_are_named_by_their_channel_and_numbered_among_namesakes() {
             (terminal(6), "Terminal in Release notes".into()),
         ])
     );
-    // The mark focuses the one asking, by that name.
-    let (_, names) = card_words(&state, &card);
+    // The one asking comes first, by that name.
     assert!(
-        names.iter().any(|name| name
-            .starts_with("Focus Claude Code 1 in Release notes, Waiting for your answer")),
-        "{names:?}"
+        state
+            .sessions_tip(&card)
+            .starts_with("Claude Code 1 in Release notes: Waiting for your answer\n"),
+        "{}",
+        state.sessions_tip(&card)
     );
     // Alone in its channel, an agent needs no number.
     card.sessions.truncate(1);
@@ -2050,304 +1035,6 @@ fn untitled_agents_skip_names_used_as_session_titles() {
     );
 }
 
-/// Frames of a Work board at a long-lived installation's scale, 600 cards
-/// and, for headroom, 3,000, every one with an open pull request whose
-/// checks and review are known, and most with one to five agents and
-/// terminals in every state, in the board and list layouts. A rebuilt
-/// frame makes the view again, as every message does; a scrolled frame
-/// delivers a wheel step and the redraw that follows it, as scrolling
-/// does. Run it optimized:
-///
-/// ```sh
-/// scripts/cargo-gate test --locked --profile local -p cagents-ui \
-///     --lib -- --ignored --nocapture work_ui::tests::board_frame_workload
-/// ```
-#[test]
-#[ignore = "timing workload; run optimized with --ignored --nocapture"]
-fn board_frame_workload() {
-    use cosmic::iced::runtime::{UserInterface, user_interface::Cache};
-    use std::time::{Duration, Instant};
-    const FRAMES: usize = 48;
-    const WARMUP: usize = 8;
-    const SCREEN: iced::Size = iced::Size::new(1240.0, 900.0);
-    const STEP: f32 = 96.0;
-
-    /// The furthest any scrollable has been scrolled down.
-    struct Scrolled(f32);
-    impl iced::advanced::widget::Operation for Scrolled {
-        fn traverse(
-            &mut self,
-            operate: &mut dyn FnMut(&mut dyn iced::advanced::widget::Operation<()>),
-        ) {
-            operate(self);
-        }
-        fn scrollable(
-            &mut self,
-            _id: Option<&iced::advanced::widget::Id>,
-            _bounds: iced::Rectangle,
-            _content_bounds: iced::Rectangle,
-            translation: iced::Vector,
-            _state: &mut dyn iced::advanced::widget::operation::Scrollable,
-        ) {
-            self.0 = self.0.max(translation.y);
-        }
-    }
-
-    let reviews = [
-        Some(crate::work::Review::Approved),
-        Some(crate::work::Review::ChangesRequested),
-        Some(crate::work::Review::Required),
-        None,
-    ];
-    let activity = [
-        ActivityState::Working,
-        ActivityState::Approval,
-        ActivityState::Question,
-        ActivityState::Idle,
-        ActivityState::Plan,
-    ];
-    let millis = |took: Duration| took.as_secs_f64() * 1e3;
-    let shortcuts = crate::settings::KeyboardShortcuts::default();
-    let mut renderer = crate::ui_controls::accessibility_probe::headless_renderer();
-    let theme = cosmic::Theme::dark();
-    let style = iced::advanced::renderer::Style::default();
-    for cards in [600, 3000] {
-        let items = (0..cards)
-            .map(|index| {
-                let mut item = item(&format!("feature/change-{index}"), "cagents");
-                item.column = [Column::Active, Column::InProgress, Column::InReview][index % 3];
-                item.pull_request = Some(PullRequest {
-                    number: index as u64 + 1,
-                    title: format!("Change number {index}"),
-                    url: format!("https://github.com/o/cagents/pull/{}", index + 1),
-                    state: PullRequestState::Open,
-                    draft: false,
-                    head_oid: "a".into(),
-                    contains_local_head: true,
-                    checks: Some(crate::work::Checks {
-                        passed: 40 + index as u32 % 7,
-                        failed: index as u32 % 3,
-                        pending: index as u32 % 2,
-                        ..Default::default()
-                    }),
-                    review: reviews[index % reviews.len()],
-                    updated_at: String::new(),
-                    read: None,
-                    size: None,
-                    created_at: None,
-                    mergeable: None,
-                });
-                // Sorted, labelled and laid out as one layered mark
-                // per card or row.
-                item.sessions = (0..index % 6)
-                    .map(|n| {
-                        let mut session = session(
-                            (index * 8 + n) as u128,
-                            [
-                                Some(crate::agent::Provider::Claude),
-                                Some(crate::agent::Provider::Codex),
-                                None,
-                            ][n % 3],
-                            activity[(index + n) % activity.len()],
-                        );
-                        session.title = (n % 2 == 0).then(|| format!("Review change {index}.{n}"));
-                        session
-                    })
-                    .collect();
-                item
-            })
-            .collect();
-        let mut state = State::default();
-        connected(&mut state, 1, board(items));
-        // Within the first lane, and within the list.
-        for (name, list, pointer) in [
-            ("board", false, iced::Point::new(120.0, 500.0)),
-            ("list", true, iced::Point::new(620.0, 500.0)),
-        ] {
-            if list {
-                state.update(Action::Layout(Layout::List));
-            }
-            let mut cache = Cache::new();
-            // The view is built lazily inside layout, so building the
-            // interface is where the cards' widgets are made.
-            let mut stages = [Duration::ZERO; 2];
-            for frame in 0..WARMUP + FRAMES {
-                let clock = Instant::now();
-                let health = crate::daemon_health::State::default();
-                let mut ui = UserInterface::build(
-                    state.view(false, &shortcuts, &health),
-                    SCREEN,
-                    std::mem::replace(&mut cache, Cache::new()),
-                    &mut renderer,
-                );
-                let built = clock.elapsed();
-                let clock = Instant::now();
-                ui.draw(
-                    &mut renderer,
-                    &theme,
-                    &style,
-                    iced::mouse::Cursor::Unavailable,
-                );
-                let drawn = clock.elapsed();
-                cache = ui.into_cache();
-                if frame >= WARMUP {
-                    for (stage, took) in stages.iter_mut().zip([built, drawn]) {
-                        *stage += took;
-                    }
-                }
-            }
-            let [build, draw] = stages.map(|stage| millis(stage) / FRAMES as f64);
-
-            let health = crate::daemon_health::State::default();
-            let view = state.view(false, &shortcuts, &health);
-            let mut ui = UserInterface::build(view, SCREEN, cache, &mut renderer);
-            let cursor = iced::mouse::Cursor::Available(pointer);
-            ui.draw(&mut renderer, &theme, &style, cursor);
-            let wheel = iced::Event::Mouse(iced::mouse::Event::WheelScrolled {
-                delta: iced::mouse::ScrollDelta::Pixels { x: 0.0, y: -STEP },
-            });
-            let (mut total, mut worst) = (Duration::ZERO, Duration::ZERO);
-            for frame in 0..WARMUP + FRAMES {
-                let redraw = iced::Event::Window(iced::window::Event::RedrawRequested(
-                    iced::time::Instant::now(),
-                ));
-                let clock = Instant::now();
-                let mut messages = Vec::new();
-                let _ = ui.update(
-                    &[wheel.clone(), redraw],
-                    cursor,
-                    &mut renderer,
-                    &mut iced::advanced::clipboard::Null,
-                    &mut messages,
-                );
-                ui.draw(&mut renderer, &theme, &style, cursor);
-                let took = clock.elapsed();
-                if frame >= WARMUP {
-                    total += took;
-                    worst = worst.max(took);
-                }
-            }
-            let mut scrolled = Scrolled(0.0);
-            ui.operate(&renderer, &mut scrolled);
-            assert!(
-                scrolled.0 >= STEP * (WARMUP + FRAMES) as f32 * 0.9,
-                "the {name} scrolled only {} px",
-                scrolled.0
-            );
-            // The first wheel of a gesture, which on a board that scrolls
-            // sideways decides where the gesture goes: a pointer motion
-            // this long after the last wheel ends the gesture before.
-            const GESTURES: usize = 8;
-            let mut started = Duration::ZERO;
-            for _ in 0..GESTURES {
-                std::thread::sleep(Duration::from_millis(120));
-                let moved =
-                    iced::Event::Mouse(iced::mouse::Event::CursorMoved { position: pointer });
-                let _ = ui.update(
-                    &[moved],
-                    cursor,
-                    &mut renderer,
-                    &mut iced::advanced::clipboard::Null,
-                    &mut Vec::new(),
-                );
-                let clock = Instant::now();
-                let _ = ui.update(
-                    std::slice::from_ref(&wheel),
-                    cursor,
-                    &mut renderer,
-                    &mut iced::advanced::clipboard::Null,
-                    &mut Vec::new(),
-                );
-                started += clock.elapsed();
-            }
-            eprintln!(
-                "work {name}, {cards} cards: rebuilt frame {build:.3} ms view, build and \
-                     layout + {draw:.3} ms draw; scrolled frame {:.3} ms mean, {:.3} ms worst; \
-                     a gesture's first wheel {:.3} ms",
-                millis(total) / FRAMES as f64,
-                millis(worst),
-                millis(started) / GESTURES as f64,
-            );
-        }
-    }
-}
-
-#[test]
-fn the_wheel_scrolls_the_lane_under_the_pointer_when_the_board_scrolls_sideways() {
-    use cosmic::iced::runtime::{UserInterface, user_interface::Cache};
-    struct Offsets(Vec<iced::Vector>);
-    impl iced::advanced::widget::Operation for Offsets {
-        fn traverse(
-            &mut self,
-            operate: &mut dyn FnMut(&mut dyn iced::advanced::widget::Operation<()>),
-        ) {
-            operate(self);
-        }
-        fn scrollable(
-            &mut self,
-            _id: Option<&iced::advanced::widget::Id>,
-            _bounds: iced::Rectangle,
-            _content_bounds: iced::Rectangle,
-            translation: iced::Vector,
-            _state: &mut dyn iced::advanced::widget::operation::Scrollable,
-        ) {
-            self.0.push(translation);
-        }
-    }
-    let items = (0..30)
-        .map(|index| item(&format!("feature/change-{index}"), "cagents"))
-        .collect();
-    let mut state = State::default();
-    connected(&mut state, 1, board(items));
-    let shortcuts = crate::settings::KeyboardShortcuts::default();
-    let mut renderer = crate::ui_controls::accessibility_probe::headless_renderer();
-    // Too narrow for every lane, so the board scrolls sideways.
-    let health = crate::daemon_health::State::default();
-    let mut ui = UserInterface::build(
-        state.view(false, &shortcuts, &health),
-        iced::Size::new(1000.0, 700.0),
-        Cache::new(),
-        &mut renderer,
-    );
-    // The runtime redraws before any input arrives; a scrollable's first
-    // redraw records its viewport.
-    let _ = ui.update(
-        &[iced::Event::Window(iced::window::Event::RedrawRequested(
-            iced::time::Instant::now(),
-        ))],
-        iced::mouse::Cursor::Unavailable,
-        &mut renderer,
-        &mut iced::advanced::clipboard::Null,
-        &mut Vec::new(),
-    );
-    // Within the second lane, In progress, where the cards are.
-    let position = iced::Point::new(440.0, 400.0);
-    let now = iced::time::Instant::now();
-    let _ = ui.update(
-        &[
-            iced::Event::Mouse(iced::mouse::Event::CursorMoved { position }),
-            iced::Event::Mouse(iced::mouse::Event::WheelScrolled {
-                delta: iced::mouse::ScrollDelta::Lines { x: 0.0, y: -2.0 },
-            }),
-            iced::Event::Window(iced::window::Event::RedrawRequested(now)),
-            iced::Event::Window(iced::window::Event::RedrawRequested(
-                now + std::time::Duration::from_millis(200),
-            )),
-        ],
-        iced::mouse::Cursor::Available(position),
-        &mut renderer,
-        &mut iced::advanced::clipboard::Null,
-        &mut Vec::new(),
-    );
-    let mut offsets = Offsets(Vec::new());
-    ui.operate(&renderer, &mut offsets);
-    // The board's own scrollable stays put, and the lane scrolls.
-    assert_eq!(
-        offsets.0,
-        [iced::Vector::new(0.0, 0.0), iced::Vector::new(0.0, 120.0)]
-    );
-}
-
 #[test]
 fn an_age_reads_inside_a_sentence() {
     let minute = 60_000;
@@ -2356,49 +1043,31 @@ fn an_age_reads_inside_a_sentence() {
     assert_eq!(ago(3 * 60 * minute, 0), "—");
 }
 
-/// Escape returns the keyboard to what opened a popover: the scope or
-/// problems control, a card's actions control, or the card a right
-/// click opened its menu on.
+/// Escape returns the keyboard to the control that opened the problems.
 #[test]
 fn dismissing_a_popover_returns_to_what_opened_it() {
-    let item = item("fix", "cagents");
-    let card = CardRef::of(&item);
     let mut state = State::default();
-    connected(&mut state, 1, board(vec![item]));
-    let dismissed = |state: &mut State, opener: widget::Id| {
-        assert!(matches!(
-            state.update(Action::Dismiss(opener.clone())),
-            Some(Effect::ReturnFocus(to)) if to == opener
-        ));
-        assert!(!state.scope_menu && !state.problems_open && state.menu.is_none());
-        assert!(
-            state.update(Action::Dismiss(opener)).is_none(),
-            "nothing open, nothing to return from"
-        );
-    };
-    state.scope_menu = true;
-    dismissed(&mut state, widget::Id::new(SCOPE_CONTROL_ID));
-    state.problems_open = true;
-    dismissed(&mut state, widget::Id::new(PROBLEMS_CONTROL_ID));
-    for (open, role) in [
-        (Action::Menu(card.clone(), true), "actions"),
-        (Action::CardMenu(card.clone()), "open"),
-    ] {
-        state.update(open);
-        let opener = state.menu_opener(&card);
-        assert_eq!(opener, card.control_id(role));
-        dismissed(&mut state, opener);
-    }
+    connected(&mut state, 1, rate_limited(4));
+    let opener = widget::Id::new(PROBLEMS_CONTROL_ID);
+    state.update(Action::Problems(true));
+    assert!(matches!(
+        state.update(Action::Dismiss(opener.clone())),
+        Some(Effect::ReturnFocus(to)) if to == opener
+    ));
+    assert!(!state.problems_open);
+    assert!(
+        state.update(Action::Dismiss(opener)).is_none(),
+        "nothing open, nothing to return from"
+    );
 }
 
 #[test]
 fn failed_and_stale_work_board_defer_to_daemon_health_outage_and_offer_retry_otherwise() {
-    let shortcuts = crate::settings::KeyboardShortcuts::default();
     let healthy = crate::daemon_health::State::Responsive;
     let outage = crate::daemon_health::State::Unreachable {
         since: std::time::SystemTime::UNIX_EPOCH,
     };
-    let transport_error = "Couldn't view Work.\nI/O error while transferring IPC frame: Connection reset by peer (os error 104)";
+    let transport_error = "Couldn't view candidates.\nI/O error while transferring IPC frame: Connection reset by peer (os error 104)";
     let other_error = "Work board snapshot rejected";
 
     // 1. Empty board failed with a daemon transport error defers to the bottom
@@ -2468,14 +1137,14 @@ fn failed_and_stale_work_board_defer_to_daemon_health_outage_and_offer_retry_oth
     ));
     assert!(loaded.board.is_some(), "last good board is preserved");
 
-    let stale_outage: Vec<String> = laid_out(loaded.header(false, &shortcuts, &outage), 700.0)
+    let stale_outage: Vec<String> = laid_out(loaded.stale(false, &outage).unwrap(), 700.0)
         .into_iter()
         .map(|(text, _)| text)
         .collect();
     assert!(
         stale_outage
             .iter()
-            .any(|text| text.contains("Showing the Work board last read")),
+            .any(|text| text.contains("Showing the candidates last read")),
         "{stale_outage:?}"
     );
     assert!(

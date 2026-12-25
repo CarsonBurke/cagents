@@ -1253,7 +1253,6 @@ fn deleting_a_worktree_leaves_a_window_on_no_worktree_where_it_is() {
         "the window stays on no worktree"
     );
     assert!(list.is_some() && app.workspace.focused() == list);
-    assert!(app.work_ui.shows_candidates());
 }
 
 /// A chat with a draft in each of `directories`, all in one channel of
@@ -2612,73 +2611,6 @@ fn a_skipped_project_removal_goes_at_once_and_a_worktree_still_asks() {
     }
 }
 
-/// Taking a pull request over from an agent the person closed only drafts a
-/// chat: in the worktree's channel, or in a new one of the project where the
-/// pull request has no worktree here.
-#[test]
-fn an_agent_for_a_pull_request_is_drafted_where_its_work_is() {
-    let repository = tempfile::tempdir().unwrap();
-    let linked_directory = tempfile::tempdir().unwrap();
-    let runtime = tempfile::tempdir().unwrap();
-    let primary = SidebarWorktree::from_durable(
-        WorktreeId::new(),
-        repository.path().into(),
-        Some("main".into()),
-    );
-    let linked = SidebarWorktree::from_durable(
-        WorktreeId::new(),
-        linked_directory.path().into(),
-        Some("feature/login".into()),
-    );
-    let (mut app, _state, project) = deletable_app(repository.path(), &linked, &primary);
-    app.worktree_protections
-        .use_fixture_runtime(runtime.path().into());
-
-    let channels = app.durable.channels.len();
-    let cards = app.durable.cards.len();
-    drop(app.draft_agent_for(Path::new("/repos/elsewhere/.git"), 42, None));
-    assert_eq!(app.durable.channels.len(), channels);
-    assert_eq!(app.durable.cards.len(), cards);
-    assert!(app.status.is_some(), "a project not open here is said");
-
-    for (worktree, directory) in [
-        (Some(linked_directory.path()), linked_directory.path()),
-        (None, repository.path()),
-    ] {
-        let old_cards = app.durable.cards.clone();
-        drop(app.draft_agent_for(repository.path(), 42, worktree.map(Path::to_path_buf)));
-
-        let added = app
-            .durable
-            .cards
-            .iter()
-            .filter(|card| !old_cards.iter().any(|old| old.id == card.id))
-            .collect::<Vec<_>>();
-        let [card] = added[..] else {
-            panic!("one chat is drafted");
-        };
-        let CardKind::Chat(session) = &card.kind else {
-            panic!("a native chat")
-        };
-        assert_eq!(session.launch.recipe.working_directory, directory);
-        let channel = app
-            .durable
-            .channels
-            .iter()
-            .find(|channel| Some(channel.id) == app.durable.active_channel)
-            .expect("its channel is shown");
-        assert_eq!(channel.project_id, project);
-        assert_eq!(channel.checkout.as_deref(), worktree);
-        let Some(CardRuntime::Chat(runtime)) = app.cards.get(&card.id) else {
-            panic!("the chat is open");
-        };
-        assert!(runtime.is_draft(), "nothing starts until it is sent");
-        let text = runtime.unsent_text();
-        assert!(text.starts_with("Pull request #42 needs work"), "{text}");
-        assert_eq!(text.contains("a worktree of its own"), worktree.is_none());
-    }
-}
-
 #[test]
 fn worktree_row_thread_opens_in_the_worktrees_channel_and_refuses_before_draft() {
     for blocked in [true, false] {
@@ -3310,18 +3242,10 @@ fn retry_after_a_worktree_identity_refusal_requires_confirmation() {
     let key = NoticeKey::WorktreeDelete(linked.id);
     app.notices.record_at(notice, Instant::now());
 
-    // The status bar says it until the worktree's row has; Notices keeps it.
-    let in_the_bar = |app: &Cagents| {
-        app.notices
-            .answers()
-            .any(|entry| entry.notice.key.as_ref() == Some(&key))
-    };
-    assert!(in_the_bar(&app));
-    drop(app.update_worktrees_ui(crate::worktrees_ui::Action::DeletionReasonShown(linked.id)));
-    assert!(!in_the_bar(&app));
+    // The status bar says it until it is dismissed or tried again.
     assert!(
         app.notices
-            .recent()
+            .answers()
             .any(|entry| entry.notice.key.as_ref() == Some(&key))
     );
 

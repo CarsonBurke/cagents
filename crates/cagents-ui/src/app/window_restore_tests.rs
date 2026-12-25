@@ -349,11 +349,12 @@ fn selected_worktree_and_channel_restore_their_focused_pane_from_stores() {
     }
 }
 
-/// The Agents page was a layout of this pane, which no store ever recorded: a
-/// window saved while it showed opens the Work board there, and a window from
-/// before the page went away reads what this one saves.
+/// The Agents page, the board, the list and the worktrees were views of this
+/// pane, which no store ever recorded: a window saved on any of them opens
+/// Candidates there, with candidates turned off in settings saved by an
+/// earlier version too, and an earlier version reads what this one saves.
 #[test]
-fn a_window_saved_on_the_agents_page_restores_the_work_pane_between_its_neighbours() {
+fn a_saved_work_pane_restores_as_candidates_between_its_neighbours() {
     let saved = serde_json::json!({ "kind": "work" });
     assert_eq!(serde_json::to_value(CardKind::Work).unwrap(), saved);
 
@@ -387,8 +388,8 @@ fn a_window_saved_on_the_agents_page_restores_the_work_pane_between_its_neighbou
     });
     drop(app.restore_worktree_scope());
 
-    let database = directory.path().join("agents-page.sqlite3");
-    let restored = restart(app, &database, false);
+    let database = directory.path().join("work-pane.sqlite3");
+    let mut restored = restart(app, &database, false);
     assert_eq!(restored.durable.active_channel, Some(channel));
     assert_eq!(restored.workspace.order().collect::<Vec<_>>(), order);
     assert_eq!(restored.workspace.focused(), Some(work.id));
@@ -399,7 +400,23 @@ fn a_window_saved_on_the_agents_page_restores_the_work_pane_between_its_neighbou
             .iter()
             .any(|card| card.id == work.id && card.kind == CardKind::Work)
     );
-    assert_eq!(restored.work_ui.layout(), crate::work_ui::Layout::Board);
+
+    let settings = directory.path().join("work-pane.toml");
+    let mut saved = std::fs::read_to_string(&settings)
+        .unwrap()
+        .parse::<toml::Table>()
+        .unwrap();
+    saved.insert("candidates_enabled".into(), false.into());
+    std::fs::write(&settings, toml::to_string(&saved).unwrap()).unwrap();
+    restored.settings = crate::settings::load(&settings).unwrap();
+    assert_eq!(
+        restored.card_own_title(restored.card_state(work.id).unwrap()),
+        "Candidates"
+    );
+    drop(restored.open_candidates(None));
+    assert_eq!(restored.workspace.order().collect::<Vec<_>>(), order);
+    assert_eq!(restored.workspace.focused(), Some(work.id));
+    assert!(restored.candidates_ui.reading());
 }
 
 #[test]

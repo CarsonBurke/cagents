@@ -1072,7 +1072,6 @@ mod tests {
         use iced::widget::text_editor;
         // GitHub's last answer didn't have 9, which is listed all the same.
         let (mut app, _) = pull_request_test_app(&[8, 7, 5]);
-        app.settings.candidates_enabled = true;
         drop(app.open_candidates(None));
         // Listed by when each was touched last, which isn't by number, and
         // one branch has no pull request.
@@ -1420,7 +1419,6 @@ mod tests {
     #[test]
     fn a_pull_request_is_read_when_the_person_looks_at_it() {
         let (mut app, _) = pull_request_test_app(&[7]);
-        app.settings.candidates_enabled = true;
         app.refresh_ui.focused = true;
         drop(app.workspace.resize_viewport(3000.0));
         let card = open_review(&mut app);
