@@ -423,7 +423,7 @@ for argument do
         -*|*=*) ;;
         *)
             case $previous in
-                --max-time|--connect-timeout|--max-filesize|--max-redirs|--retry|--retry-delay|--user-agent|-A|-m) ;;
+                --max-time|--connect-timeout|--max-filesize|--max-redirs|--retry|--retry-delay|--user-agent|-A|-m|--write-out|-w|--speed-limit|--speed-time|--continue-at|-C|--proto|--proto-redir) ;;
                 *) refused=1 ;;
             esac
             ;;

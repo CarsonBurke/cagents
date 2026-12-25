@@ -263,6 +263,33 @@ class RehearseFeedGithubAndWorkflowTests(unittest.TestCase):
                     )
                     self.assertEqual(blocked.returncode, 7)
                     self.assertIn("reads only https://github.com/CarsonBurke/cagents/releases/", blocked.stderr)
+            # The exact curl option flags src/update/feed.rs passes must not be rejected by the wrapper.
+            curl_text = (root / "bin/curl").read_text(encoding="utf-8")
+            probe_wrapper = root / "bin/curl-probe"
+            probe_wrapper.write_text(
+                curl_text.replace('exec /usr/bin/curl "$@"', 'printf "ALLOWED\\n"'),
+                encoding="utf-8",
+            )
+            probe_wrapper.chmod(0o755)
+            allowed = subprocess.run(
+                [
+                    str(probe_wrapper),
+                    "--disable", "--silent", "--fail",
+                    "--write-out", "%{stderr}%{http_code}",
+                    "--location", "--max-redirs", "10",
+                    "--proto", "=https", "--proto-redir", "=https",
+                    "--connect-timeout", "30",
+                    "--speed-limit", "1024", "--speed-time", "120",
+                    "--user-agent", "cagents-updater",
+                    "--max-filesize", "1048576",
+                    "--continue-at", "0",
+                    "--", "https://github.com/CarsonBurke/cagents/releases/download/v0.2.19/release-metadata-2.json",
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(allowed.returncode, 0, allowed.stderr)
+            self.assertEqual(allowed.stdout.strip(), "ALLOWED")
 
     def test_workflow_matches_ship_contract_and_has_no_secrets(self):
         text = WORKFLOW.read_text(encoding="utf-8")
