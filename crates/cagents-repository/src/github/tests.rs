@@ -601,7 +601,7 @@ fn auth_status_reports_unsupported_json_without_authorizing_a_repository() {
     let availability = GitHubAvailability::from_error(error);
     assert_eq!(availability, GitHubAvailability::UnsupportedCli);
     assert!(availability.repository_key().is_none());
-    assert!(availability.guidance().contains("Upgrade gh"));
+    assert!(availability.guidance().contains("too old for cagents"));
     assert!(!availability.guidance().contains("connection"));
     assert_eq!(fake.commands.lock().unwrap().len(), 1);
 }

@@ -159,18 +159,15 @@ impl Cagents {
         Task::batch([closed, self.save_unsent_text_soon()])
     }
 
-    /// Opens the page of the pull request `dialog` became.
+    /// Opens the page of the pull request a dialog became, and shows it in
+    /// `project` as `read`, where it was.
     pub(super) fn show_pull_request(
         &mut self,
-        dialog: &PullRequestDialog,
+        project: ProjectId,
         url: Url,
+        read: Option<&PullRequest>,
     ) -> Task<Message> {
-        // The device's next read would show it; this one shows it now.
-        let reread = if crate::device::is_remote() {
-            self.read_device_github(dialog.project_id, false)
-        } else {
-            Task::none()
-        };
+        let reread = self.show_created_pull_request(project, read);
         // Only the page waits for an open dialog: the form this answers may
         // itself be open again.
         let open = cosmic::task::message(Message::OpenCreatedPullRequest(url));
