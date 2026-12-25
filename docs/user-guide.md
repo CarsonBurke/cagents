@@ -173,8 +173,8 @@ To be asked instead, turn off **Trust your projects in chats** under **Settings 
   for how a row says what its agents are doing.
   The All and Attention views keep separate scroll
   positions.
-- Right-click project or worktree rows for their actions. Icon tooltips appear
-  after 300 milliseconds.
+- Right-click a project or worktree row for its actions, or press the **Menu**
+  key or **Shift+F10** on it. Icon tooltips appear after 300 milliseconds.
 - Deleting a worktree first shows what it holds. Uncommitted changes, and commits
   on no branch, are saved in a snapshot. **Restore** in the notice afterwards
   brings them back, as does
@@ -330,7 +330,11 @@ determine which models and permissions are available.
   commands, `@` for panes, or `#` for channels and worktrees. With a file open, `:42`
   or `:42:7` goes to that line and column of it, and so does its path with them, as
   a compiler prints it. **Up** and **Down**, or
-  **Tab** and **Shift+Tab**, move the highlight while you keep typing;
+  **Tab** and **Shift+Tab**, move the highlight while you keep typing, and
+  **Page Up** and **Page Down** move it by a page. **Home** and **End** go to
+  the first and last result while the search is empty; with text in it they move
+  the cursor, and `Ctrl+Home` and `Ctrl+End` (`Cmd+Home` and `Cmd+End` on macOS)
+  reach those results.
   **Enter** runs the highlighted result, and **Shift+Enter** edits a
   highlighted saved command.
   Keyboard settings let you record a chord, remove it, or reset a command;
@@ -376,8 +380,9 @@ determine which models and permissions are available.
 - Hold **Alt+Tab** to switch channel or worktree. Recently used worktrees and channels
   come first, then the rest in sidebar order; a quick tap goes back to the
   previous one. **Tab**, **Shift+Tab** and the arrow keys move the selection;
-  **Home** and **End** choose the first and last row. Hover selects a row,
-  and a click opens it. Release **Alt** or press **Enter** to open the
+  **Page Up** and **Page Down** move it by a page, and **Home** and **End**
+  choose the first and last row. Hover selects a row, and a click opens it.
+  Release **Alt** or press **Enter** to open the
   highlighted one; **Escape**, leaving the window, or releasing on the
   one already open cancels. Keys pressed while the list is open go to it,
   not to the pane underneath, and previewing does not start panes in the
@@ -1275,12 +1280,12 @@ marked **Current**. A row shows
 the branch or pull request, uncommitted changes and conflicts, commits ahead of
 and behind its upstream, the pull request's state, checks and review, and the
 chats and terminals working in it; pressing one of those goes to it. Clicking a
-row opens the checkout. Its menu, also on right-click, starts a thread or
-terminal there, copies the branch or path, creates a worktree from the branch,
-opens or creates its pull request, opens the folder or an editor, and deletes the
-worktree after the usual checks. A GitHub project's heading has a pull request
-button that lists its open pull requests, including those with no worktree,
-to review or check out. The project's own menu opens its folder,
+row opens the checkout. Its menu, also on right-click, the **Menu** key or
+**Shift+F10**, starts a thread or terminal there, copies the branch or path,
+creates a worktree from the branch, opens or creates its pull request, opens the
+folder or an editor, and deletes the worktree after the usual checks. A GitHub
+project's heading has a pull request button that lists its open pull requests,
+including those with no worktree, to review or check out. The project's own menu opens its folder,
 editors and GitHub repository, and removes the project; the folder button
 beside the view switch adds one. The filter matches projects, branches, pull
 request titles and worktrees being created, listing rows that spell the query
@@ -2378,8 +2383,10 @@ which provider CLIs the daemon finds; see
 
 Choose **New tab → Resume chat**, **Resume chat** in an empty
 channel, or the command of the same name in the command palette. Search by
-chat title, provider, project path, or account. Use the arrow keys and
-Enter, or click a chat to open it.
+chat title, provider, project path, or account. Use the arrow keys, or
+**Page Up** and **Page Down** for a page at a time, and Enter, or click a chat
+to open it. **Home** and **End** work as in the
+[command palette](#command-palette).
 
 The picker includes saved native chats that were closed in an earlier run and
 chat history from the configured Claude, Codex, and OMP accounts. It

@@ -261,7 +261,7 @@ impl Cagents {
         }
         let worktree_owners =
             projection_stage!("worktree_panes", self.refresh_sidebar_worktree_panes());
-        projection_stage!("worktrees_pane", self.refresh_worktrees_pane());
+        let worktrees_pane = projection_stage!("worktrees_pane", self.refresh_worktrees_pane());
         projection_stage!("candidates_pane", self.refresh_candidates_pane());
         // Ahead of the rebind, which pins what the inspector drawing source
         // control chose: a pane that has just arrived, closed or taken focus
@@ -302,6 +302,7 @@ impl Cagents {
         Task::batch([
             protections,
             worktree_owners,
+            worktrees_pane,
             binding,
             chrome,
             terminal_probes,

@@ -411,6 +411,18 @@ impl Entry {
         }
         hasher.finish()
     }
+
+    /// The menu of this line's actions, if it has one.
+    fn menu(&self) -> Option<Menu> {
+        match *self {
+            Self::Project { id, .. } => Some(Menu::Project(id)),
+            Self::Folder { id, .. } => Some(Menu::Folder(id)),
+            Self::Worktree {
+                id, worktree_id, ..
+            } => Some(Menu::Worktree(id, worktree_id)),
+            Self::Operation { .. } | Self::Empty { .. } => None,
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -489,17 +501,44 @@ impl State {
     }
 
     /// Lists the rows again if the projects or the query changed since.
-    pub fn refresh(&mut self, revision: u64, projects: &[SidebarProject]) {
+    ///
+    /// A menu closes with the row it opened from, and with it goes the
+    /// keyboard inside: this returns the control nearest that row, for the
+    /// keyboard to go to.
+    pub fn refresh(&mut self, revision: u64, projects: &[SidebarProject]) -> Option<widget::Id> {
         if self.listed.as_ref().is_some_and(|(listed, query, filter)| {
             *listed == revision && *query == self.filter.query() && *filter == self.pull_requests
         }) {
-            return;
+            return None;
         }
-        self.entries = list(projects, self.filter.query(), self.pull_requests);
+        let before = std::mem::replace(
+            &mut self.entries,
+            list(projects, self.filter.query(), self.pull_requests),
+        );
         self.listed = Some((revision, self.filter.query().to_owned(), self.pull_requests));
-        if self.menu.is_some_and(|menu| !self.lists(menu)) {
-            self.menu = None;
-        }
+        let gone = self.menu.filter(|menu| !self.lists(*menu))?;
+        self.menu = None;
+        self.beside(&before, gone)
+    }
+
+    /// The control nearest the row of `gone`, which is no longer listed as it
+    /// was in `before`: that of the next row of its project, else of the one
+    /// above, else of whatever is left below.
+    fn beside(&self, before: &[Entry], gone: Menu) -> Option<widget::Id> {
+        let at = before.iter().position(|entry| entry.menu() == Some(gone))?;
+        let (above, below) = (&before[..at], &before[at + 1..]);
+        below
+            .iter()
+            .take_while(|entry| !matches!(entry, Entry::Project { .. }))
+            .chain(above.iter().rev())
+            .chain(below)
+            .filter_map(Entry::menu)
+            .find(|menu| self.lists(*menu))
+            .map(|menu| match menu {
+                // A project's heading isn't pressed itself.
+                Menu::Project(_) => menu.control_id("actions"),
+                _ => menu.row_id(),
+            })
     }
 
     /// Renames the listed panes whose titles changed since they were
@@ -587,17 +626,7 @@ impl State {
         if menu == Menu::PullRequests {
             return true;
         }
-        self.entries.iter().any(|entry| match (entry, menu) {
-            (Entry::Project { id, .. }, Menu::Project(project))
-            | (Entry::Folder { id, .. }, Menu::Folder(project)) => *id == project,
-            (
-                Entry::Worktree {
-                    id, worktree_id, ..
-                },
-                Menu::Worktree(project, worktree),
-            ) => *id == project && *worktree_id == worktree,
-            _ => false,
-        })
+        self.entries.iter().any(|entry| entry.menu() == Some(menu))
     }
 
     pub fn update(&mut self, action: Action) -> Option<Effect> {
