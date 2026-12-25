@@ -83,12 +83,14 @@ impl PushPreview {
             address,
             elsewhere,
             branch,
+            default_branch,
             unpushed_submodules,
         } = self;
         Self {
             address: address.map(address_without_credentials),
             elsewhere,
             branch,
+            default_branch,
             unpushed_submodules,
         }
     }
@@ -421,6 +423,7 @@ mod tests {
                 address: Some(address.into()),
                 elsewhere: true,
                 branch: RemoteBranch::Absent,
+                default_branch: Some("main".into()),
                 unpushed_submodules: vec!["me@lib".into()],
             }),
         ]
