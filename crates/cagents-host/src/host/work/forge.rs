@@ -1631,7 +1631,10 @@ mod tests {
             let open = &snapshot.others[&format!("open-{number}")];
             assert_eq!(open.check_summaries().len(), 2);
             // Of its description, only what a card says is kept.
-            assert_eq!(open.summary.as_deref(), Some("What it does."));
+            assert_eq!(
+                open.summary.as_deref(),
+                Some("What it does. The rest of it.")
+            );
             assert_eq!(open.body, None);
         }
         // Finished ones stand however long; the open ones and the branch
