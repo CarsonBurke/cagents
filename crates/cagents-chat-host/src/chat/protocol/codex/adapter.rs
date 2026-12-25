@@ -678,6 +678,7 @@ impl Codex {
                     step,
                     "thread/queue/add",
                 )?));
+                step.prompt_queued = true;
                 if let Some(stopped) = &mut self.stopped {
                     stopped.written.push(client);
                 }

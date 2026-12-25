@@ -1435,13 +1435,6 @@ impl Actor {
                 &command,
                 Command::Prompt { .. } | Command::RunScheduled { .. }
             ) && !self.state.lock().unwrap_or_else(|p| p.into_inner()).busy;
-            let queues = matches!(
-                &command,
-                Command::Prompt {
-                    mode: super::super::PromptMode::Queue,
-                    ..
-                }
-            );
             // A scheduled run the provider refuses waits for the next idle
             // moment; the conversation has nothing to show for it.
             let scheduled_run = matches!(&command, Command::RunScheduled { .. });
@@ -1524,14 +1517,9 @@ impl Actor {
             };
             match prepared {
                 Ok(step) => {
-                    // Until the provider answers, a message only given to its
-                    // queue has started nothing that would end again.
-                    let starts_turn = starts_turn
-                        && !(queues
-                            && matches!(
-                                step.prompt_acknowledgement,
-                                Some(PromptAcknowledgement::Pending(_))
-                            ));
+                    // A message only given to the provider's queue has
+                    // started nothing that would end again.
+                    let starts_turn = starts_turn && !step.prompt_queued;
                     let prompt_request = match &step.prompt_acknowledgement {
                         Some(PromptAcknowledgement::Pending(request)) if interactive_prompt => {
                             Some(request.clone())
