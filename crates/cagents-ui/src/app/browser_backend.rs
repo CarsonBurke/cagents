@@ -457,9 +457,7 @@ impl Cagents {
                     return self.browser_factory_unavailable(BrowserUnavailable::ParentUnavailable);
                 };
                 self.browser_factory = Some(binding.factory);
-                self.browser_window_hidden(
-                    self.refresh_ui.is_occluded() && !self.refresh_ui.focused,
-                );
+                self.tell_browser_window_hidden();
                 self.browser_backend.phase = Phase::Available;
                 self.browser_recovered();
                 self.register_deferred_browsers();
@@ -475,9 +473,9 @@ impl Cagents {
 
     /// Tells the browser panes whether the main window is hidden, and so
     /// whether their pages draw.
-    pub(super) fn browser_window_hidden(&self, hidden: bool) {
+    pub(super) fn tell_browser_window_hidden(&self) {
         if let Some(factory) = &self.browser_factory {
-            factory.set_window_hidden(hidden);
+            factory.set_window_hidden(self.refresh_ui.pages_unseen());
         }
     }
 
@@ -906,6 +904,10 @@ mod action_tests {
                 (Action::Occluded(window::Id::unique(), false), true),
                 // The keyboard is in it, so it can be seen.
                 (Action::Focused(parent, true), false),
+                (Action::Occluded(parent, false), false),
+                // It is hidden before the keyboard leaves it.
+                (Action::Occluded(parent, true), false),
+                (Action::Focused(parent, false), true),
             ] {
                 drop(app.update(Message::RefreshUi(event)));
                 assert_eq!(window.window_hidden(), hidden);
