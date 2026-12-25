@@ -93,6 +93,8 @@ pub enum Command {
     /// Show the newest messages again.
     Latest {
         id: u64,
+        /// The app asks by itself, for someone at the end.
+        following: bool,
     },
     /// End the watch.
     Stop,
@@ -674,7 +676,9 @@ impl Connection {
                 Ok(Input::Command(Command::Read { id, checkpoint })) => {
                     self.acknowledge_view(&mut followed, id, checkpoint)
                 }
-                Ok(Input::Command(Command::Latest { id })) => self.latest(&mut followed, id),
+                Ok(Input::Command(Command::Latest { id, following })) => {
+                    self.latest(&mut followed, id, following)
+                }
                 Ok(Input::Frame(link, _)) if link != self.link => Ok(()),
                 Ok(Input::Frame(_, frame)) => match *frame {
                     Ok(Some(arrived)) => self.arrived(&mut followed, arrived),
@@ -1063,7 +1067,7 @@ impl Connection {
         ) && self
             .window
             .as_mut()
-            .is_some_and(|window| window.sends(&followed.snapshot))
+            .is_some_and(|window| window.latest(&followed.snapshot))
         {
             followed.changed = true;
         }
@@ -1101,8 +1105,13 @@ impl Connection {
         }
     }
 
-    /// Show the newest messages again, where they are left out.
-    fn latest(&mut self, followed: &mut Followed, id: u64) -> Result<(), End> {
+    /// Show the newest messages again, where they are left out. Someone who
+    /// only follows the conversation moves no window that others read.
+    fn latest(&mut self, followed: &mut Followed, id: u64, following: bool) -> Result<(), End> {
+        if following && !self.window.as_ref().is_some_and(OwnWindow::moves_alone) {
+            self.outbox.ok(id);
+            return Ok(());
+        }
         match self.window.as_mut().filter(|window| window.goes_back()) {
             Some(window) => {
                 if window.latest(&followed.snapshot) {
@@ -1362,13 +1371,7 @@ impl Connection {
                         ));
                     }
                 }
-                // One without the message the phone sent isn't shown, since
-                // the newest messages come next.
-                let starts_over = self.window.as_ref().is_some_and(OwnWindow::starts_over);
-                followed.changed |= starts_over;
-                if !starts_over || followed.ending || refresh.is_some() {
-                    self.publish(followed, refresh);
-                }
+                self.publish(followed, refresh);
                 if wanted > 0 {
                     self.shown(followed, wanted, first.as_deref(), failed)?;
                 }
@@ -1814,7 +1817,7 @@ fn waiting_requests(inputs: &Receiver<Input>) -> impl Iterator<Item = u64> + '_ 
             | Command::AttachedPrompt { id, .. }
             | Command::RefreshReadCheckpoint { id }
             | Command::Read { id, .. }
-            | Command::Latest { id },
+            | Command::Latest { id, .. },
         ) => Some(id),
         _ => None,
     })

@@ -231,7 +231,13 @@ pub enum Call {
     /// Show a watched conversation's newest items again, when its state says
     /// `has_later`.
     #[serde(rename = "conversation.latest")]
-    ShowLatest { session: String },
+    ShowLatest {
+        session: String,
+        /// The app asks by itself, since the person was at the end when they
+        /// were left out. Then a window that others read stays where it is.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        following: Option<bool>,
+    },
     /// Read the saved output of an item in the watched transcript.
     #[serde(rename = "conversation.output")]
     ReadOutput {

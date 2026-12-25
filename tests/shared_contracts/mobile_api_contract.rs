@@ -267,7 +267,23 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
         ),
         (
             "conversation.latest",
-            request(9, Call::ShowLatest { session: session() }),
+            request(
+                9,
+                Call::ShowLatest {
+                    session: session(),
+                    following: None,
+                },
+            ),
+        ),
+        (
+            "conversation.latest following",
+            request(
+                9,
+                Call::ShowLatest {
+                    session: session(),
+                    following: Some(true),
+                },
+            ),
         ),
         (
             "conversation.send",

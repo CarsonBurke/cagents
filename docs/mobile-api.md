@@ -394,7 +394,7 @@ Detail requests return one page in the request's `ok` reply.
 | `conversation.read_checkpoint` | `session` | Captures attention for the current watch and sends a fresh `conversation` reset with its checkpoint. Commands on the watch can continue. |
 | `conversation.read` | `session`, `checkpoint` | Acknowledges attention after the phone displays the conversation. The checkpoint comes from its reset or a refresh on that watch. Older presentations and background watches leave attention unread. |
 | `conversation.load_earlier` | `session` | Extends the window to older items, when `has_earlier` is set. Fails when the computer can't read them. See [Earlier and newer messages](#earlier-and-newer-messages). |
-| `conversation.latest` | `session` | Shows the newest items again, when `has_later` is set. |
+| `conversation.latest` | `session`, `following` | Shows the newest items again, when `has_later` is set. See [Earlier and newer messages](#earlier-and-newer-messages). |
 | `conversation.send` | `session`, `text`, `mode` | Sends a message. `mode` is `send` (default), `steer` (into the running turn) or `queue` (after it). |
 | `conversation.output` | `session`, `item`, `cursor` | Reads saved command or tool output. |
 | `conversation.diff` | `session`, `item`, `path`, `cursor` | Reads the conversation's saved patches for a file listed in that edit item. |
@@ -793,10 +793,14 @@ The window holds about a thousand items. Once it is full, newer items are left
 out: loading earlier ones moves it back, and items that arrive don't push out
 the first ones it shows. `state` then has `has_later`, and the last item in
 `order` is a `system` text item with the ID `cagents:newer-messages` that says
-so. A client can show a button there instead. `conversation.latest`, or sending
-a message, goes back to the newest items. A client whose person was at the end
-when `has_later` appeared asks for them itself, so that they go on seeing a
-reply as it is written.
+so. A client can show a button there instead. `conversation.latest` goes back to
+the newest items, and so does sending a message while `has_later` is set.
+
+A message sent from a full window, or its answer, can be what is left out. A
+client whose person is at the end when `has_later` appears, as after sending,
+asks for the newest items itself, with `following` set to true. That is answered
+`ok` and changes nothing where others read the same window or the conversation
+ended.
 
 The computer keeps the loaded items of the last few conversations a connection
 watched. A client that watches one again passes `returning`: true when the

@@ -1220,9 +1220,13 @@ impl Bridge {
             api::Call::LoadEarlier { session } => {
                 self.command(id, &session, chat::Command::LoadEarlier)
             }
-            api::Call::ShowLatest { session } => {
-                self.to_conversation(&session, conversation::Command::Latest { id })
-            }
+            api::Call::ShowLatest { session, following } => self.to_conversation(
+                &session,
+                conversation::Command::Latest {
+                    id,
+                    following: following.unwrap_or(false),
+                },
+            ),
             api::Call::ReadOutput {
                 session,
                 item,
