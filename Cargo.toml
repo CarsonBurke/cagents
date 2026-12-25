@@ -285,6 +285,10 @@ incremental = true
 [profile.dev.package."*"]
 debug = 0
 
+# A workspace member only so that its tests run.
+[profile.dev.package.iced_wgpu]
+debug = 0
+
 [profile.dev-runtime]
 inherits = "dev"
 
@@ -296,6 +300,11 @@ debug = 0
 # wildcard above leaves out; it runs per cell of every frame.
 [profile.dev-runtime.package.ghostty-vt]
 opt-level = 2
+
+# So is the vendored renderer, which draws every frame.
+[profile.dev-runtime.package.iced_wgpu]
+opt-level = 2
+debug = 0
 
 # With debug assertions, WGPU captures a backtrace whenever it takes its
 # snatch lock, which every rendered frame does. Under the runner's
@@ -309,6 +318,9 @@ debug-assertions = false
 debug = "line-tables-only"
 
 [profile.test.package."*"]
+debug = 0
+
+[profile.test.package.iced_wgpu]
 debug = 0
 
 # The HOST harness re-executes itself as a recovery daemon. Keep linked debug

@@ -1166,7 +1166,7 @@ and the persistent sentinel worktree cache, without a held slot between lanes.
 The sentinel neither merges nor modifies another checkout or native session.
 A lane fails when it does not compile or when a workspace crate prints a
 compiler or Clippy warning; it reads Cargo's JSON messages to tell the workspace's crates, the
-checked commit's `[workspace] members`, from vendored path dependencies, whose
+checked commit's `[workspace] members` outside `vendor/`, from vendored ones, whose
 warnings do not count. The lane tasks apply the same rule with the same code,
 `scripts/cargo_warnings.py`, so the rule an author checks a branch against is
 the one main is held to. Its logs hold Cargo's rendered diagnostics, and
