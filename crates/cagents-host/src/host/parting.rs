@@ -15,8 +15,9 @@ use crate::{
         holder_registry::{self, Kind, holding_process},
         supervision::SERVICE,
     },
+    instance::AdmissionFence,
     model::{HostSessionProof, TerminalId},
-    supervisor::{Expected, Line, Note, Unwell},
+    supervisor::{Expected, LetGo, Line, Note, Unwell},
     terminal::{TerminalHandle, stop_reading_output},
     terminal_ipc::{PROTOCOL_VERSION, ServerEnvelope, ServerMessage, StartupState},
 };
@@ -25,12 +26,16 @@ use std::{
     collections::BTreeSet,
     io,
     marker::PhantomData,
+    mem,
     path::Path,
     sync::Arc,
     thread,
     time::{Duration, Instant},
 };
 
+/// How long this daemon goes on while something else holds the launch fence. A
+/// window that opens has it for a moment, an update until it is done.
+const FENCED: Duration = Duration::from_secs(1);
 /// How long requests may take before new ones have to wait for them.
 const POLITE: Duration = Duration::from_secs(1);
 /// How long they may take after that before they are left behind.
@@ -43,8 +48,9 @@ const LOOK_AGAIN: Duration = Duration::from_millis(2);
 const HEALTH_CHECK: Duration = Duration::from_millis(250);
 /// How long it may take a session whose helper lives to be taken up.
 const TAKING_UP: Duration = Duration::from_secs(30);
-/// How long it may take a window that still runs to connect again. The
-/// supervisor hears why before its own patience ends.
+/// How long it may take a window that still runs to connect again, and the
+/// schedules, which are tried again and again, to be opened. The supervisor
+/// hears why before its own patience ends.
 const CONNECTING: Duration = Duration::from_secs(50);
 
 /// A client's request that this thread carries out.
@@ -122,14 +128,29 @@ pub(super) fn last_word(proof: &HostSessionProof) -> ServerEnvelope {
     }
 }
 
-/// Lets go of everything, and returns what the next daemon should find. This
-/// process has to end afterwards. `None` if it is stopping: then it ends the
-/// sessions too, and nobody is to follow.
-pub(super) fn let_go(host: &SharedHost) -> Option<Note> {
-    let started = Instant::now();
-    let polite = started + POLITE;
+/// Lets go of everything, and returns what the next daemon should find. One
+/// that is stopping ends the sessions too, and nobody is to follow.
+pub(super) fn let_go(host: &SharedHost) -> LetGo {
     // The second is set before whoever stops it lets go of the gate.
     let stopping = || SERVICE.leaving() || host.shutting_down();
+    // The next daemon needs the fence to start, so this one doesn't leave
+    // before it knows that nobody else has it.
+    let patience = Instant::now() + FENCED;
+    let fence = loop {
+        match AdmissionFence::acquire() {
+            Ok(fence) => break fence,
+            Err(_) if stopping() => return LetGo::Stopping,
+            Err(error) if error.kind() != io::ErrorKind::WouldBlock => {
+                return LetGo::Cant(format!("the launch fence can't be held ({error})"));
+            }
+            Err(_) if Instant::now() >= patience => {
+                return LetGo::Cant("an update is running".into());
+            }
+            Err(_) => thread::sleep(LOOK_AGAIN),
+        }
+    };
+    let started = Instant::now();
+    let polite = started + POLITE;
     // One that is stopped after this ends at once, as if it had been killed
     // right after. The next start takes up its sessions.
     if stopping()
@@ -138,7 +159,7 @@ pub(super) fn let_go(host: &SharedHost) -> Option<Note> {
             .close(polite, polite + INSISTING, stopping)
     {
         tracing::info!("this daemon is stopping, so no other takes its place");
-        return None;
+        return LetGo::Stopping;
     }
     let closed = started.elapsed();
 
@@ -198,7 +219,10 @@ pub(super) fn let_go(host: &SharedHost) -> Option<Note> {
         remembered,
         "let go for the daemon that takes this one's place"
     );
-    Some(note)
+    // The exit frees it, and not before: whoever had it in between would find
+    // nobody serving.
+    mem::forget(fence);
+    LetGo::Done(note)
 }
 
 /// The conversations and terminals that go on in processes of their own.
@@ -369,7 +393,6 @@ impl Waiting {
     ) -> Health {
         without.retain(|name| self.without.contains(name) == self.in_doubt);
         let windows: Vec<u32> = self.windows.difference(connected).copied().collect();
-        let sessions: Vec<_> = self.sessions.iter().map(|id| id.as_uuid()).collect();
         let started = match startup {
             StartupState::Ready => true,
             StartupState::Restoring { .. } => false,
@@ -388,38 +411,45 @@ impl Waiting {
             // It may not have tried yet.
             without.clear();
         }
-        if started && sessions.is_empty() && windows.is_empty() && without.is_empty() {
+        if started && self.sessions.is_empty() && windows.is_empty() && without.is_empty() {
             return Health::Well;
         }
         let lacks = |name: &str| without.iter().any(|lacking| lacking == name);
-        let why = if lacks(PROJECTS) {
+        // Only what is the reason: the rest may just not have come yet.
+        let lacking = |name: &str| Note {
+            without: vec![name.to_owned()],
+            ..Note::default()
+        };
+        let (why, missing) = if lacks(PROJECTS) {
             // Nothing tries that again.
-            "it can't open the saved projects".into()
-        } else if elapsed >= TAKING_UP && lacks(SCHEDULES) {
-            "it can't open the schedules".into()
-        } else if elapsed >= TAKING_UP && !sessions.is_empty() {
-            match sessions.len() {
+            ("it can't open the saved projects".into(), lacking(PROJECTS))
+        } else if elapsed >= TAKING_UP && !self.sessions.is_empty() {
+            let why = match self.sessions.len() {
                 1 => "a running session wasn't taken up".into(),
                 count => format!("{count} running sessions weren't taken up"),
-            }
-        } else if elapsed >= CONNECTING {
-            match windows.len() {
+            };
+            let missing = Note {
+                sessions: self.sessions.iter().map(|id| id.as_uuid()).collect(),
+                ..Note::default()
+            };
+            (why, missing)
+        } else if elapsed < CONNECTING {
+            return Health::Coming;
+        } else if lacks(SCHEDULES) {
+            ("it can't open the schedules".into(), lacking(SCHEDULES))
+        } else {
+            let why = match windows.len() {
                 0 => "it didn't finish starting".into(),
                 1 => "a window didn't connect again".into(),
                 count => format!("{count} windows didn't connect again"),
-            }
-        } else {
-            return Health::Coming;
-        };
-        Health::Unwell(Unwell {
-            why,
-            missing: Note {
-                sessions,
+            };
+            let missing = Note {
                 windows,
-                unrestored: false,
-                without,
-            },
-        })
+                ..Note::default()
+            };
+            (why, missing)
+        };
+        Health::Unwell(Unwell { why, missing })
     }
 }
 
@@ -536,7 +566,6 @@ mod tests {
                 why: "a running session wasn't taken up".into(),
                 missing: Note {
                     sessions: vec![id.as_uuid()],
-                    windows: vec![1],
                     ..Note::default()
                 },
             })
@@ -637,11 +666,11 @@ mod tests {
             Health::Coming
         );
         assert_eq!(
-            judge(&[], false, at_once, ready.clone(), &[SCHEDULES]),
+            judge(&[], false, TAKING_UP, ready.clone(), &[SCHEDULES]),
             Health::Coming
         );
         assert_eq!(
-            judge(&[], false, TAKING_UP, ready, &[SCHEDULES]),
+            judge(&[], false, CONNECTING, ready, &[SCHEDULES]),
             lacks("it can't open the schedules", SCHEDULES)
         );
     }
