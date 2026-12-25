@@ -767,7 +767,7 @@ impl<'a> View<'a> {
         let mut button = owned(row.card.clone(), hover_reveal::region(button, &hover));
         if let Some(item) = entry.item {
             button = context_menu_lazy(button, move || {
-                let mut choices = row_choices(&row.card, item);
+                let mut choices = row_choices(state, row);
                 let queue = state.steward.as_deref().filter(|_| !row.is_finished());
                 if queue.is_some() && !choices.is_empty() {
                     choices.push(menu::Item::Divider);
@@ -989,13 +989,11 @@ impl<'a> View<'a> {
                 drawn: true,
             });
         }
-        // Told after what needs the person: every branch has some of it.
-        if let Some(gone) = (entry.item)
-            .filter(|_| !entry.row.pull_request && !entry.row.is_finished())
-            .and_then(|item| work_ui::ahead_and_behind(item.comparison.as_ref()?))
-        {
+        // Drawn after what the work is about, where there is room, and so told
+        // on hover too: nearly every branch has some of it.
+        if let Some(gone) = entry.from_base() {
             said.push(Said {
-                drawn: said.len() < DRAWN_SENTENCES,
+                drawn: false,
                 text: gone.into(),
                 class: design::muted_text,
             });
@@ -1034,7 +1032,8 @@ impl<'a> View<'a> {
         let summary = rows::summary(entry.item, filed).filter(|summary| !summary.is_empty());
         let lead = self.lead(entry);
         let mut spans = Vec::with_capacity(said.len() + 2);
-        let follows = !said.is_empty() || summary.is_some();
+        let from_base = entry.from_base();
+        let follows = !said.is_empty() || summary.is_some() || from_base.is_some();
         spans.extend(lead.map(|lead| {
             let lead = if follows { format!("{lead} · ") } else { lead };
             span(lead.into(), design::muted_text)
@@ -1047,7 +1046,13 @@ impl<'a> View<'a> {
             };
             spans.push(span(format!("{}{stop}", said.text).into(), said.class));
         }
-        spans.extend(summary.map(|summary| span(summary.into(), design::timeline_text)));
+        if let Some(summary) = summary {
+            spans.push(span(summary.into(), design::timeline_text));
+            if from_base.is_some() {
+                spans.push(span(" · ".into(), design::muted_text));
+            }
+        }
+        spans.extend(from_base.map(|gone| span(gone.into(), design::muted_text)));
         (!spans.is_empty()).then(|| {
             widget::container(
                 iced::widget::rich_text(spans)
@@ -1396,6 +1401,13 @@ struct Entry<'a> {
 }
 
 impl<'a> Entry<'a> {
+    /// How far a branch without a pull request is from its base. GitHub says
+    /// it of one with.
+    fn from_base(&self) -> Option<String> {
+        let item = (self.item).filter(|_| !self.row.pull_request && !self.row.is_finished())?;
+        work_ui::ahead_and_behind(item.comparison.as_ref()?)
+    }
+
     /// The agent on it that most needs a look. A terminal without one is
     /// nobody.
     fn agent(&self) -> Option<&'a crate::work::Session> {
@@ -1615,11 +1627,12 @@ struct Said<'a> {
     drawn: bool,
 }
 
-/// Where a row's own menu leads, without the places its work doesn't have.
-fn row_choices<'a>(card: &'a CardRef, item: &Item) -> Vec<menu::Item<OnRow<'a>, &'static str>> {
+/// Where a row's own menu leads, without the places its work doesn't have or
+/// is losing.
+fn row_choices<'a>(state: &State, row: &'a Row) -> Vec<menu::Item<OnRow<'a>, &'static str>> {
     RowCommand::ALL
         .into_iter()
-        .filter(|command| command.effect(item).is_some())
+        .filter(|command| state.row_effect(row, *command).is_some())
         .map(|command| {
             let (label, icon) = match command {
                 RowCommand::OpenWorktree => ("Open worktree", Icon::OpenFolder),
@@ -1627,7 +1640,7 @@ fn row_choices<'a>(card: &'a CardRef, item: &Item) -> Vec<menu::Item<OnRow<'a>, 
                 RowCommand::OpenLinearIssue => ("Open Linear issue", Icon::Browser),
                 RowCommand::CopyBranch => ("Copy branch name", Icon::Copy),
             };
-            menu::Item::Button(label, Some(icon.handle()), OnRow(card, command))
+            menu::Item::Button(label, Some(icon.handle()), OnRow(&row.card, command))
         })
         .collect()
 }

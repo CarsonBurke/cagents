@@ -3635,6 +3635,12 @@ fn a_rows_menu_offers_the_places_its_work_has() {
     let worktree = filed.worktree.as_ref().expect("a worktree");
     assert_eq!((project, path), (&filed.project, &worktree.path));
     assert!(choose(RowCommand::OpenOnGitHub).is_empty());
+    // Nobody is led into a folder that is going.
+    let deleting = HashMap::from([(worktree.path.clone(), RowDeletion::Deleting)]);
+    state.set_deletions(deleting);
+    let card = CardRef::of(&filed);
+    let opened = state.update(Action::OnRow(card, RowCommand::OpenWorktree));
+    assert!(opened.is_empty(), "{opened:?}");
 }
 
 /// How far a branch has gone from its base is on its row. A pull request says

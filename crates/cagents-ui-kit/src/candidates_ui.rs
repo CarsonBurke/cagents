@@ -885,6 +885,15 @@ impl State {
             .map(|row| &row.card)
     }
 
+    /// Where `command` leads from a row, or `None` where its work has no such
+    /// place, or is losing it.
+    fn row_effect(&self, row: &Row, command: RowCommand) -> Option<work_ui::Effect> {
+        if command == RowCommand::OpenWorktree && self.deletes_worktree(row) {
+            return None;
+        }
+        command.effect(self.item(row)?)
+    }
+
     fn deletes_worktree(&self, row: &Row) -> bool {
         self.deletion(row) == Some(&RowDeletion::Deleting)
     }
@@ -1673,7 +1682,7 @@ impl State {
             }
             Action::OnRow(card, command) => (self.rows.iter())
                 .find(|row| row.card == card)
-                .and_then(|row| command.effect(self.item(row)?))
+                .and_then(|row| self.row_effect(row, command))
                 .map(Effect::Board)
                 .into_iter()
                 .collect(),
