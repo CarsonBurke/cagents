@@ -182,6 +182,10 @@ pub(in crate::host) struct AutomationWait {
     pub cause: Cause,
     /// When a provider without capacity, or out of reach, is asked again.
     pub again_ms: Option<u64>,
+    /// Whether each use of its account might be billed when the run went
+    /// there. `None` where nothing said so.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub billed: Option<bool>,
 }
 
 impl LimitWait {

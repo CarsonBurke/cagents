@@ -11314,6 +11314,56 @@ fn delivery_details_are_closed_at_narrow_width_and_preserve_literal_output() {
     );
 }
 
+/// The row about what a project would pay with has one button, without being
+/// opened, where there is something to use.
+#[test]
+fn a_projects_key_can_be_used_from_its_row() {
+    use iced::advanced::{Layout, layout, widget::Tree};
+    let mut item = frame_cost::transcript(1).remove(0);
+    item.id = "cagents-project-payer".into();
+    let renderer = crate::app::tests::headless_renderer();
+    let settings = design::markdown_settings(&cosmic::Theme::dark(), design::TEXT_TRANSCRIPT);
+    let limits = layout::Limits::new(iced::Size::ZERO, iced::Size::new(600.0, 1000.0));
+    let entry = "ANTHROPIC_API_KEY from .claude/settings.json";
+    let mut heights = Vec::new();
+    for sender in [String::new(), format!("/fixture/project\n{entry}")] {
+        let offers = !sender.is_empty();
+        item.content = ItemContent::Delivery {
+            kind: chat::DeliveryKind::Notice,
+            from: String::new(),
+            sender,
+            summary: format!("{entry} isn’t used"),
+            body: "This chat runs on the account you chose.".into(),
+        };
+        let (runtime, _handle) = frame_cost::live_runtime(std::slice::from_ref(&item));
+        let item = &runtime.snapshot.items[0];
+        let mut view = runtime.delivery_view(item, &runtime.cache[&item.id], settings);
+        let mut tree = Tree::new(&view);
+        let node = view.as_widget_mut().layout(&mut tree, &renderer, &limits);
+        heights.push(node.size().height);
+        if !offers {
+            continue;
+        }
+        let layout = Layout::new(&node);
+        let button = layout.children().next().unwrap().children().last().unwrap();
+        let mut messages = Vec::new();
+        click(
+            &mut view,
+            &mut tree,
+            layout,
+            &renderer,
+            iced::mouse::Cursor::Available(button.bounds().center()),
+            &layout.bounds(),
+            &mut messages,
+        );
+        let [Message::ChatUi(Action::UseProjectPayer(project, used))] = &messages[..] else {
+            panic!("the button wasn't pressed: {messages:?}");
+        };
+        assert_eq!((&**project, &**used), ("/fixture/project", entry));
+    }
+    assert!(heights[0] < heights[1], "{heights:?}");
+}
+
 #[test]
 fn monitor_event_output_remains_visible_and_selectable_without_expanding() {
     use iced::advanced::{layout, widget::Tree};

@@ -8622,6 +8622,62 @@ fn conversations_ran_names_open_panes_and_dates_agents() {
     );
 }
 
+/// Every place a Claude chat may have run in is found, however many agents
+/// came after it, and also where the project is closed or has no agent.
+#[test]
+fn claude_directories_reach_past_the_newest_agents() {
+    use crate::workspace_model::views::Scope;
+    let (mut registry, directory, mut request) = fixture();
+    let project = directory.path().to_owned();
+    let old = project.join("old");
+    std::fs::create_dir(&old).unwrap();
+    let Destination::New(spec) = &mut request.destination else {
+        unreachable!()
+    };
+    spec.target.directory = old.clone();
+    let accepted = registry.submit_agent(&Origin::User, &request, 1).unwrap();
+    registry
+        .db
+        .execute(
+            "WITH RECURSIVE newer(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM newer WHERE n < 1100)
+             INSERT INTO agents(id, origin, record, closed)
+             SELECT 'newer-' || n, origin,
+                 json_set(record, '$.spec.target.directory', iif(n % 2, '/newer', '/codex'),
+                     '$.spec.provider', iif(n % 2, 'Claude', 'Codex')), 1
+             FROM newer, agents",
+            [],
+        )
+        .unwrap();
+    let closed = directory.path().join("closed");
+    std::fs::create_dir(&closed).unwrap();
+    registry
+        .apply(&ModelEdit::OpenProject {
+            repository: closed.clone(),
+            name: "Closed".into(),
+            kind: ProjectKind::Folder,
+        })
+        .unwrap();
+    registry
+        .apply(&ModelEdit::CloseProject {
+            repository: closed.clone(),
+        })
+        .unwrap();
+    let HostedSession::Chat(open) = source() else {
+        unreachable!()
+    };
+    registry
+        .apply(&ModelEdit::SeedView {
+            scope: Scope::Channel(accepted.agent.channel().unwrap()),
+            panes: vec![chat_pane(crate::model::CardId::new(), &open)],
+            closed: vec![],
+        })
+        .unwrap();
+    assert_eq!(
+        registry.claude_directories().unwrap(),
+        BTreeSet::from([project, old, closed, "/newer".into(), "/fixture".into()])
+    );
+}
+
 /// `request` as one that goes on with `conversation` from the provider's
 /// history, under `key`.
 fn going_on(request: &Submit, conversation: &str, key: &str) -> Submit {

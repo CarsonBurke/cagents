@@ -30,6 +30,8 @@ use crate::{
 };
 
 mod off;
+#[cfg(any(feature = "ui", feature = "host"))]
+pub mod payer;
 
 pub use off::{
     Asked, ClaudeOff, joined_server, start_claude_off, start_codex_off, start_off,

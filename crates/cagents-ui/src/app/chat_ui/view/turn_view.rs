@@ -3192,6 +3192,17 @@ impl Runtime {
                 show_surface,
             )
         };
+        // The answer is kept on the computer the chat runs on.
+        let offered =
+            cagents::project_trust::payer::offered(item).filter(|_| !crate::device::is_remote());
+        let body = match offered {
+            Some((project, entry)) => {
+                let answer = Action::UseProjectPayer(project.to_owned(), entry.to_owned());
+                let offer = widget::button::link("Use it in this project");
+                widget::column::with_children([body, offer.on_press(action(answer)).into()]).into()
+            }
+            None => body,
+        };
         widget::container(body)
             .max_width(design::READABLE_MEASURE)
             .width(Length::Fill)

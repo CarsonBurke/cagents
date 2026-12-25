@@ -2491,6 +2491,7 @@ fn a_run_on_an_account_not_listed_asks_for_the_accounts_once() {
         account: work.id.clone(),
         reason: AccountReason::Default,
         instead_of: None,
+        billed: None,
     });
     let mut state = State {
         run: Some(detail),

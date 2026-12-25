@@ -4,7 +4,7 @@
 //! saved: the daemon that starts the chat reads it from the settings.
 
 use super::*;
-use cagents::project_trust::{self, Brings, Decision, Place};
+use cagents::project_trust::{self, Brings, Decision, Place, payer};
 
 /// A project's trust a draft waits on.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -330,6 +330,20 @@ impl Cagents {
         }
     }
 
+    pub(super) fn project_payer_kept(&mut self, kept: Result<(), String>) {
+        self.status = Some(match kept {
+            Ok(()) => TransientNotice::success(
+                Raised::Asked,
+                "Later chats and automations in this project will use it. This chat does from its next start.",
+            ),
+            Err(error) => TransientNotice::failure(
+                Raised::Asked,
+                "Couldn’t keep your answer, so the project’s key still isn’t used. Try again.",
+                error,
+            ),
+        });
+    }
+
     /// The card that asks draft `runtime`'s question, where its agent's other
     /// requests are shown.
     pub(super) fn project_trust_card<'a>(&self, runtime: &Runtime) -> Option<Element<'a, Message>> {
@@ -386,6 +400,21 @@ impl Runtime {
             .filter(|question| question.saving.is_none())
             .map(|_| refusal_id(self.target.card))
     }
+}
+
+/// Has chats and automations in `project` use `entry` of its settings from
+/// now on, as the chat's row offered.
+pub(super) fn use_payer(project: String, entry: String) -> Task<Message> {
+    cosmic::task::future(async move {
+        let kept = tokio::task::spawn_blocking(move || -> Result<(), String> {
+            let store = payer::Store::installation().ok_or("There is no folder for settings")?;
+            store
+                .agree(&project, &entry)
+                .map_err(|error| error.to_string())
+        });
+        let kept = kept.await.unwrap_or_else(|error| Err(error.to_string()));
+        action(Action::ProjectPayerKept(kept))
+    })
 }
 
 fn listed_name(projects: &[crate::workspace_model::ModelProject], project: &Path) -> String {

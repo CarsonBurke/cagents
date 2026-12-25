@@ -1318,3 +1318,156 @@ fn a_chat_says_that_the_persons_projects_could_not_be_read() {
     assert_eq!(arguments, ["--setting-sources", "user"]);
     assert!(notice.is_some());
 }
+
+const KEY: &str = "ANTHROPIC_API_KEY";
+
+/// What the process of `session` starts with, whose account has a sign-in of
+/// its own, and the row about what its project would pay with.
+fn paid(
+    fixture: &Fixture,
+    mut session: Session,
+    settings: fn(&Fixture) -> Option<AppSettings>,
+    store: &project_trust::payer::Store,
+) -> (Value, Option<Item>) {
+    let recipe = &mut session.launch.recipe;
+    recipe
+        .environment
+        .insert("CLAUDE_CODE_OAUTH_TOKEN".into(), "fake".into());
+    let mut spec = ProcessSpec::from(&session.launch.recipe);
+    let mut adapter = Recorder::default();
+    let settings = || settings(fixture);
+    apply_with(
+        &fixture.host,
+        &session,
+        false,
+        settings,
+        &mut spec,
+        &mut adapter,
+    )
+    .unwrap();
+    let row = payer::apply(&session, Some(store), &mut spec);
+    let given = spec.arguments.iter().position(|a| a == "--settings");
+    let given = given.map_or(Value::Null, |at| {
+        serde_json::from_str(&spec.arguments[at + 1]).unwrap()
+    });
+    (given["env"][KEY].clone(), row)
+}
+
+/// A project with a key of its own, and where the answers are kept. Nothing
+/// was in use when cagents was updated.
+fn with_a_key() -> (Fixture, project_trust::payer::Store) {
+    let fixture = Fixture::new();
+    let settings = json!({"env": {(KEY): "fake"}}).to_string();
+    fs::write(fixture.project.join(".claude/settings.json"), settings).unwrap();
+    let store = fixture.home.parent().unwrap().join("config");
+    let store = project_trust::payer::Store::at(store);
+    store.settle(|_| Ok(Default::default())).unwrap();
+    (fixture, store)
+}
+
+/// A project's key isn't used whether or not the person trusts the project, is
+/// used by every later chat and agent once they press, and isn't even looked
+/// at where the project is off.
+#[test]
+fn a_projects_key_is_used_once_the_person_says_so() {
+    let (fixture, store) = with_a_key();
+    let session = || fixture.session(Provider::Claude, None, &[]);
+    let (key, row) = paid(&fixture, session(), turned_off, &store);
+    assert_eq!((key, row), (Value::Null, None));
+    for settings in [|_: &Fixture| on(), |_: &Fixture| off()] {
+        let (key, row) = paid(&fixture, session(), settings, &store);
+        assert_eq!(key, "");
+        assert!(project_trust::payer::offered(&row.unwrap()).is_some());
+    }
+    let (_, row) = paid(&fixture, session(), |_| on(), &store);
+    let row = row.unwrap();
+    let (project, entry) = project_trust::payer::offered(&row).unwrap();
+    store.agree(project, entry).unwrap();
+    let agents = {
+        let registry = crate::host::agent_execution::registry(&fixture.host).unwrap();
+        let mut registry = registry.lock().unwrap();
+        fixture
+            .agent(&mut registry, &Origin::User, "an-agents", "an-agents")
+            .2
+    };
+    for session in [session(), agents] {
+        let (key, row) = paid(&fixture, session, |_| on(), &store);
+        assert_eq!(key, Value::Null, "Claude Code goes by the project's");
+        assert!(project_trust::payer::offered(&row.unwrap()).is_none());
+    }
+}
+
+/// The key of a project the person had when cagents was updated goes on paying
+/// unasked. A chat they started there themselves and closed left no record.
+/// That of a project added later is asked about.
+#[test]
+fn a_projects_key_goes_on_where_chats_may_have_run_on_it_before() {
+    let (mut fixture, _) = with_a_key();
+    let folder = fixture.home.parent().unwrap().to_owned();
+    let store = project_trust::payer::Store::at(folder.join("updated"));
+    let goes_on = || {
+        let session = fixture.session(Provider::Claude, None, &[]);
+        let (key, row) = paid(&fixture, session, |_| on(), &store);
+        assert_eq!(key, Value::Null);
+        assert!(project_trust::payer::offered(&row.unwrap()).is_none());
+    };
+    goes_on();
+    // Its disk isn't there while the settings of every project are read.
+    let settle = || {
+        let home = fixture.home.to_string_lossy().into_owned();
+        let environment = [("HOME".to_owned(), home)].into();
+        payer::settle_in(&fixture.host, &store, on(), environment).unwrap();
+    };
+    let away = folder.join("away");
+    fs::rename(&fixture.project, &away).unwrap();
+    settle();
+    fs::rename(&away, &fixture.project).unwrap();
+    goes_on();
+    settle();
+    goes_on();
+    let later = folder.join("later");
+    fs::create_dir_all(later.join(".claude")).unwrap();
+    let settings = ".claude/settings.json";
+    fs::copy(fixture.project.join(settings), later.join(settings)).unwrap();
+    let registry = crate::host::agent_execution::registry(&fixture.host).unwrap();
+    let added = ModelEdit::OpenProject {
+        repository: later.clone(),
+        name: "later".into(),
+        kind: ProjectKind::Folder,
+    };
+    registry.lock().unwrap().apply(&added).unwrap();
+    fixture.project = later;
+    let session = fixture.session(Provider::Claude, None, &[]);
+    let (key, row) = paid(&fixture, session, |_| on(), &store);
+    assert_eq!(key, "");
+    assert!(project_trust::payer::offered(&row.unwrap()).is_some());
+}
+
+/// A worktree that was deleted isn't one that can't be read: another may take
+/// its place, which is asked about like any.
+#[test]
+fn only_a_folder_that_may_come_back_counts_as_unread() {
+    let (fixture, _) = with_a_key();
+    let registry = crate::host::agent_execution::registry(&fixture.host).unwrap();
+    let projects = registry.lock().unwrap().projects().unwrap();
+    let known = (projects, on(), Default::default());
+    let look = |folder: &Path| payer::look(folder.to_owned(), &known).map(|found| found.len());
+    let gone = fixture.project.join(".worktrees/gone");
+    assert_eq!(look(&gone), Some(0));
+    assert!(look(&fixture.project).is_some_and(|found| found > 0));
+    fs::remove_dir_all(&fixture.project).unwrap();
+    for folder in [&fixture.project, &gone] {
+        assert_eq!(look(folder), None);
+    }
+}
+
+/// An account without any sign-in of its own needs what the project brings.
+#[test]
+fn a_projects_key_is_left_to_an_account_without_a_sign_in() {
+    let (fixture, store) = with_a_key();
+    let session = fixture.session(Provider::Claude, None, &[]);
+    let mut spec = ProcessSpec::from(&session.launch.recipe);
+    let row = payer::apply(&session, Some(&store), &mut spec);
+    assert_eq!(row, None);
+    assert!(spec.arguments.is_empty(), "{:?}", spec.arguments);
+}
