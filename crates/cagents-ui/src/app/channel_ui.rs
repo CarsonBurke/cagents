@@ -1613,9 +1613,10 @@ impl Cagents {
         Task::batch([scope, default])
     }
 
-    pub(super) fn new_project_channel(&mut self) -> Task<Message> {
-        let project = self
-            .durable
+    /// The project a command that names none acts on: that of the channel or
+    /// worktree in front, or the one the sidebar points at.
+    pub(super) fn project_in_front(&self) -> Option<ProjectId> {
+        self.durable
             .active_channel
             .and_then(|id| {
                 self.durable
@@ -1640,8 +1641,11 @@ impl Cagents {
                     .projects
                     .first()
                     .map(|project| project.id)
-            });
-        match project {
+            })
+    }
+
+    pub(super) fn new_project_channel(&mut self) -> Task<Message> {
+        match self.project_in_front() {
             Some(project) => self.handle_channel_ui(Action::Create(project)),
             None => cosmic::task::message(Message::OpenRepository),
         }
