@@ -5399,11 +5399,11 @@ fn find_brings_in_a_match_outside_the_loaded_part_and_lands_on_it() {
     assert_eq!(chat_runtime(&app, card).find_count(), "No matches");
 
     drop(found_before_the_window(&mut app, target));
-    assert_eq!(chat_runtime(&app, card).find_count(), "1 match");
+    assert_eq!(chat_runtime(&app, card).find_count(), "1 message");
     drop(find_navigation::step_for_test(&mut app, target, true));
     let runtime = chat_runtime(&app, card);
     assert!(runtime.commands.repeats(&Command::Seek { index: 100 }));
-    assert_eq!(runtime.find_count(), "1 of 1");
+    assert_eq!(runtime.find_count(), "message 1 of 1");
     assert_eq!(
         runtime.snapshot.history.before, 200,
         "what they read stays until the match is loaded"
@@ -5430,7 +5430,7 @@ fn find_brings_in_a_match_outside_the_loaded_part_and_lands_on_it() {
     ));
     let runtime = chat_runtime(&app, card);
     assert_eq!(runtime.find_matches.len(), 1);
-    assert_eq!(runtime.find_count(), "1 of 1");
+    assert_eq!(runtime.find_count(), "message 1 of 1");
     assert!(
         find_navigation::lands_on_for_test(runtime, "old-100"),
         "the match is gone to once it is loaded"
@@ -5457,14 +5457,14 @@ fn several_words_find_the_messages_that_hold_them_all() {
         drop(find_navigation::find_for_test(app, target, query.into()));
         chat_runtime(app, card).find_count()
     };
-    assert_eq!(find(&mut app, "memory linker"), "1 of 2");
-    assert_eq!(find(&mut app, "\"the linker\" memory"), "1 of 2");
+    assert_eq!(find(&mut app, "memory linker"), "message 1 of 2");
+    assert_eq!(find(&mut app, "\"the linker\" memory"), "message 1 of 2");
     assert_eq!(find(&mut app, "\"memory linker\""), "No matches");
-    assert_eq!(find(&mut app, "\"out of memory\""), "1 of 1");
+    assert_eq!(find(&mut app, "\"out of memory\""), "message 1 of 1");
     let marks = |app: &Cagents, item: &str| {
         find_navigation::marking(chat_runtime(app, card).target, find_navigation::owner(item))
     };
-    assert_eq!(find(&mut app, "memory linker"), "1 of 2");
+    assert_eq!(find(&mut app, "memory linker"), "message 1 of 2");
     assert_eq!(marks(&app, "turned"), Some(true));
     assert_eq!(marks(&app, "both"), Some(false));
     assert_eq!(marks(&app, "one"), None, "it holds one of the words only");
@@ -5473,7 +5473,7 @@ fn several_words_find_the_messages_that_hold_them_all() {
     // before the window.
     drop(found_before_the_window(&mut app, target));
     let runtime = chat_runtime(&app, card);
-    assert_eq!(runtime.find_count(), "1 of 2");
+    assert_eq!(runtime.find_count(), "message 1 of 2");
     assert_eq!(
         runtime.find_navigation.whole.missing(Instant::now()),
         Some(Missing::Older)
@@ -5722,6 +5722,59 @@ fn escape_goes_back_to_what_was_read_before_find_moved_it() {
     }
 }
 
+/// Rows that are prepared anew while the reader scrolls are measured again
+/// only then. The one they were at says meanwhile where they were.
+#[test]
+fn escape_goes_back_to_where_rows_were_still_prepared() {
+    let (mut app, card, target, handle) = history_app();
+    publish_live_history(&mut app, target, &handle);
+    let memory = &chat_runtime(&app, card).scroll_memory;
+    memory.save_window(None, &["step-30", "step-31"]);
+    memory.pass_unprepared(50.0);
+    search_needles(&mut app, target);
+    drop(found_before_the_window(&mut app, target));
+    drop(find_navigation::step_for_test(&mut app, target, true));
+    drop(app.handle_chat_ui(Action::LeaveFind(target)));
+    let runtime = chat_runtime(&app, card);
+    assert_eq!(runtime.scroll_memory.returning(), Some((230, -50.0)));
+    assert_eq!(runtime.deferred_page, Some(HistoryNavigation::Seek));
+}
+
+/// A window on its way to a match can't be called back. Where the reader was is
+/// loaded still, and is asked for again once that window took it away.
+#[test]
+fn escape_goes_back_though_a_match_is_still_on_its_way() {
+    let (mut app, card, target, handle) = history_app();
+    publish_live_history(&mut app, target, &handle);
+    chat_runtime(&app, card)
+        .scroll_memory
+        .save_window(None, &["step-30"]);
+    search_needles(&mut app, target);
+    drop(found_before_the_window(&mut app, target));
+    drop(find_navigation::step_for_test(&mut app, target, true));
+    assert!(
+        chat_runtime(&app, card)
+            .commands
+            .repeats(&Command::Seek { index: 100 })
+    );
+    drop(app.handle_chat_ui(Action::LeaveFind(target)));
+    let runtime = chat_runtime(&app, card);
+    assert_eq!(runtime.scroll_memory.returning(), Some((230, 0.0)));
+    assert_eq!(runtime.deferred_page, Some(HistoryNavigation::Seek));
+
+    publish_around_the_match(&mut app, target, &handle);
+    let runtime = chat_runtime(&app, card);
+    runtime.observed_scroll.borrow_mut().insert(
+        None,
+        live_history_scroll(22_500.0).with_history_layout(Some(runtime.history_layout())),
+    );
+    settle(&mut app, card, Ok(()));
+    let runtime = chat_runtime(&app, card);
+    assert!(runtime.commands.repeats(&Command::Seek { index: 230 }));
+    assert_eq!(runtime.scroll_memory.landing(), Some(230));
+    assert_eq!(runtime.scroll_memory.returning(), Some((230, 0.0)));
+}
+
 /// Messages that arrive before the reader's place move it, both while Find is
 /// open and while the chat can't be asked for that place yet.
 #[test]
@@ -5839,23 +5892,31 @@ fn the_count_the_rows_and_the_arrows_of_find_agree() {
         if index > 0 {
             drop(app.handle_chat_ui(Action::FindArrow(target, false)));
         }
-        let count = format!("{} of 4", index + 1);
+        let count = format!("message {} of 4", index + 1);
         assert_eq!(at(&app), (count, row.to_owned()));
     }
 
     drop(app.handle_chat_ui(Action::FindArrow(target, false)));
-    assert_eq!(at(&app), ("5 of 6".to_owned(), "old-90".to_owned()));
+    assert_eq!(at(&app), ("result 5 of 6".to_owned(), "old-90".to_owned()));
     assert_eq!(rows(&app)[4..], ["old-90", "old-80"]);
     assert_eq!(chat_runtime(&app, card).find_list(), Some((6, None)));
     drop(app.handle_chat_ui(Action::FindArrow(target, true)));
-    assert_eq!(at(&app), ("4 of 6".to_owned(), "old-100".to_owned()));
+    assert_eq!(at(&app), ("result 4 of 6".to_owned(), "old-100".to_owned()));
+
+    // Few words fit in a narrow pane, and the tooltip has them all.
+    let runtime = chat_runtime(&app, card);
+    assert_eq!(runtime.find_counted(false), "4/6");
+    assert_eq!(
+        runtime.find_count_tip(),
+        "4 messages and 2 steps contain this text, newest first."
+    );
 
     // A press on the last line lists them where the reader is.
     let (mut app, _, target, _handle) = listed_matches();
     drop(app.handle_chat_ui(Action::FindSteps(target)));
     let runtime = app.chat_runtime(target).unwrap();
     assert_eq!(runtime.find_list(), Some((6, None)));
-    assert_eq!(runtime.find_count(), "1 of 6");
+    assert_eq!(runtime.find_count(), "result 1 of 6");
 }
 
 #[test]
@@ -5865,21 +5926,22 @@ fn enter_takes_a_match_and_goes_on_through_them_without_the_list() {
     let listed = |app: &Cagents| chat_runtime(app, card).find_list().is_some();
     drop(app.handle_chat_ui(Action::FindEnter(target)));
     assert!(!listed(&app));
-    assert_eq!(count(&app), "1 of 4", "they stay at the match");
+    assert_eq!(count(&app), "message 1 of 4", "they stay at the match");
+    find_navigation::row_searched_for_test(&mut app, target);
     drop(app.handle_chat_ui(Action::FindEnter(target)));
-    assert_eq!(count(&app), "2 of 4");
-    drop(app.handle_chat_ui(Action::FindNext(target, true)));
-    assert_eq!(count(&app), "1 of 4");
+    assert_eq!(count(&app), "message 2 of 4");
+    drop(find_navigation::step_for_test(&mut app, target, true));
+    assert_eq!(count(&app), "message 1 of 4");
     assert!(!listed(&app));
 
     search_needles(&mut app, target);
     assert!(listed(&app), "typing opens it");
     drop(app.handle_chat_ui(Action::FindChoose(target, "step-20".into())));
     assert!(!listed(&app), "a pressed row is taken too");
-    assert_eq!(count(&app), "3 of 3");
+    assert_eq!(count(&app), "message 3 of 3");
     drop(app.handle_chat_ui(Action::FindArrow(target, true)));
     assert!(listed(&app), "an arrow key opens it");
-    assert_eq!(count(&app), "2 of 3");
+    assert_eq!(count(&app), "message 2 of 3");
 }
 
 /// Enter before anything is found takes the first match when it is, and
@@ -5896,7 +5958,7 @@ fn enter_before_the_first_match_is_found_takes_it() {
     drop(app.open_find(target));
     find_navigation::enter_early_for_test(&mut app, target, "needle");
     let runtime = chat_runtime(&app, card);
-    assert_eq!(runtime.find_count(), "1 of 2");
+    assert_eq!(runtime.find_count(), "message 1 of 2");
     assert_eq!(runtime.find_list(), None, "it is taken");
 
     find_navigation::enter_early_for_test(&mut app, target, "elsewhere");
@@ -5913,7 +5975,7 @@ fn enter_before_the_first_match_is_found_takes_it() {
     assert_eq!(chat_runtime(&app, card).find_list(), Some((0, Some(1))));
     drop(app.handle_chat_ui(Action::FindEnter(target)));
     let runtime = chat_runtime(&app, card);
-    assert_eq!(runtime.find_count(), "1 of 1");
+    assert_eq!(runtime.find_count(), "result 1 of 1");
     assert_eq!(runtime.find_list(), None);
 }
 
@@ -5951,10 +6013,11 @@ fn matches_in_output_are_reached_in_a_pane_with_no_room_for_the_list() {
         assert_eq!(runtime.find_list(), None);
         drop(app.handle_chat_ui(press(target)));
         let runtime = chat_runtime(&app, card);
-        assert_eq!(runtime.find_count(), "1 of 2");
+        assert_eq!(runtime.find_count(), "result 1 of 2");
         assert!(runtime.commands.repeats(&Command::Seek { index: 90 }));
+        find_navigation::row_searched_for_test(&mut app, target);
         drop(app.handle_chat_ui(Action::FindEnter(target)));
-        assert_eq!(chat_runtime(&app, card).find_count(), "2 of 2");
+        assert_eq!(chat_runtime(&app, card).find_count(), "result 2 of 2");
     }
 }
 
@@ -6010,10 +6073,10 @@ fn find_opens_with_the_last_search_and_moves_nobody() {
         drop(find_navigation::open_for_test(&mut app, target));
         let runtime = chat_runtime(&app, card);
         assert_eq!(runtime.find.as_deref(), Some("commands"));
-        assert_eq!(runtime.find_count(), "128 matches");
+        assert_eq!(runtime.find_count(), "128 messages");
         // The first step goes to the match nearest to what they read.
         drop(find_navigation::step_for_test(&mut app, target, true));
-        assert_eq!(chat_runtime(&app, card).find_count(), "1 of 128");
+        assert_eq!(chat_runtime(&app, card).find_count(), "message 1 of 128");
     }
 }
 
@@ -11783,16 +11846,10 @@ fn a_send_cancelled_after_its_switch_went_ahead_keeps_the_move_and_the_message()
     }
 }
 
-/// Escape in the message input, which keeps the keyboard while it is read
-/// only during the wait, cancels the send as the Cancel beside it does.
-#[test]
-fn escape_in_the_waiting_message_input_cancels_the_send() {
+/// What Escape in `card`'s message input asks for.
+fn escape_in_message_input(app: &Cagents, card: CardId) -> Vec<Message> {
     use iced::advanced::{clipboard, widget::operation::focusable};
     use iced::runtime::user_interface::{Cache, UserInterface};
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let (card, target) = limited_automatic_chat(&mut app, "Keep this message");
-    drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Send))));
-    assert!(app.chat_account_move_pending(card));
     let mut renderer = crate::app::tests::headless_renderer();
     let mut ui = UserInterface::build(
         app.chat_view(card),
@@ -11815,7 +11872,40 @@ fn escape_in_the_waiting_message_input_cancels_the_send() {
         &mut clipboard::Null,
         &mut messages,
     );
-    drop(ui);
+    messages
+}
+
+/// The Escape that closes a dialog over a waiting send brings the keyboard back
+/// to the message input. Pressed twice, it doesn't cancel the send as well.
+#[test]
+fn a_second_escape_after_a_dialog_leaves_the_waiting_send() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let (card, target) = limited_automatic_chat(&mut app, "Keep this message");
+    drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Send))));
+    assert!(app.chat_account_move_pending(card));
+    let cancels = |messages: &[Message]| {
+        messages
+            .iter()
+            .any(|message| matches!(message, Message::ChatUi(Action::CancelAutomaticSend(_))))
+    };
+    chat_runtime(&app, card).rest_composer_keys();
+    let messages = escape_in_message_input(&app, card);
+    assert!(!cancels(&messages), "{messages:?}");
+
+    chat_runtime(&app, card).composer_rests.set(None);
+    let messages = escape_in_message_input(&app, card);
+    assert!(cancels(&messages), "{messages:?}");
+}
+
+/// Escape in the message input, which keeps the keyboard while it is read
+/// only during the wait, cancels the send as the Cancel beside it does.
+#[test]
+fn escape_in_the_waiting_message_input_cancels_the_send() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let (card, target) = limited_automatic_chat(&mut app, "Keep this message");
+    drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Send))));
+    assert!(app.chat_account_move_pending(card));
+    let messages = escape_in_message_input(&app, card);
     assert!(
         messages
             .iter()
@@ -12224,7 +12314,7 @@ fn scrolling_a_subagent_transcript_leaves_the_parents_news_unread() {
     assert!(!app.sidebar_state.has_card_update(card));
 }
 
-pub(super) fn draft_chat_for_provider(app: &mut Cagents, provider: Provider) -> CardId {
+pub(in crate::app) fn draft_chat_for_provider(app: &mut Cagents, provider: Provider) -> CardId {
     draft_chat_in(app, provider, Path::new(FIXTURE_DIRECTORY))
 }
 
@@ -12621,9 +12711,9 @@ fn child_find_ownership_follows_window_pruning_and_preserves_manual_choices() {
             drop(find_navigation::settle_current_find_for_test(
                 &mut app, target,
             ));
-            drop(app.handle_chat_ui(Action::FindNext(target, true)));
+            drop(find_navigation::step_for_test(&mut app, target, true));
         }
-        drop(app.handle_chat_ui(Action::FindNext(target, true)));
+        drop(find_navigation::step_for_test(&mut app, target, true));
         last_item = item;
         last_part = coordinated;
     }
@@ -13364,6 +13454,59 @@ fn a_background_agents_report_folds_into_the_row_that_started_it() {
             runtime.row_part_unfolded(&launch, coordination::REPORT_PART),
             "{provider:?}"
         );
+    }
+}
+
+/// An agent's report is a match of its own, and only what it holds counts as
+/// in it, though the row that started the agent draws it and holds the text
+/// as well.
+#[test]
+fn find_goes_through_the_matches_of_a_report_in_the_row_that_holds_it() {
+    let (mut app, card, target, handle) = history_app_for(Provider::Codex);
+    app.chat_runtime_mut(target).unwrap().show(true);
+    let launch = ItemContent::Tool {
+        name: "spawnAgent".into(),
+        input: "Look for a needle or another needle.".into(),
+        output: r#"{"thread-a":{"agentPath":"/root/review","status":"running"}}"#.into(),
+        status: chat::ToolStatus::Succeeded,
+    };
+    let report = ItemContent::Delivery {
+        kind: chat::DeliveryKind::Report,
+        from: "review".into(),
+        sender: String::new(),
+        summary: String::new(),
+        body: "One needle and one more needle.".into(),
+    };
+    publish(&mut app, target, &handle, |snapshot| {
+        snapshot.items = vec![
+            item("prompt", chat::Role::User, text("Have it looked for.")),
+            item("spawn", chat::Role::Assistant, launch),
+            item("report", chat::Role::User, report),
+            presentation_text("answer", "It is there."),
+        ];
+        snapshot.subagents = vec![chat::Subagent {
+            description: "Review".into(),
+            background: true,
+            ..subagent("thread-a", chat::ToolStatus::Succeeded, Vec::new())
+        }];
+    });
+    preparation::drain_fixture(app.chat_runtime_mut(target).unwrap());
+    assert!(chat_runtime(&app, card).reports.contains_key("spawn"));
+    search_needles(&mut app, target);
+    for (at, byte) in [(1, 4), (2, 24)] {
+        preparation::drain_fixture(app.chat_runtime_mut(target).unwrap());
+        // The search before it gives its place back on another thread.
+        preparation::retirement_barrier();
+        let task = app.resume_current_find(target, false);
+        let reply = find_navigation::finish_indexing_for_test(&mut app, task);
+        drop(app.handle_chat_ui(reply));
+        let runtime = chat_runtime(&app, card);
+        let navigation = &runtime.find_navigation;
+        assert_eq!(navigation.whole.current().unwrap().item, "report");
+        let (row, _, found) = navigation.current_hit().unwrap();
+        assert_eq!((row, found), ("spawn", byte), "it is drawn in that row");
+        assert_eq!(runtime.find_here(), Some((at, "2".to_owned())));
+        drop(app.handle_chat_ui(Action::FindNext(target, false)));
     }
 }
 
@@ -19260,13 +19403,15 @@ fn a_device_window_stages_any_dropped_or_chosen_file() {
             "the drop ends the hover"
         );
     };
+    app.status = None;
+    app.notices.clear();
     for loading in 1..=2 {
         dropped(&mut app, "file:///fixture/local.txt\r\n");
         let runtime = chat_runtime(&app, card);
         assert_eq!(runtime.attachment_inserts.count(), loading);
         assert_eq!(runtime.composer_note(), None);
         assert!(runtime.composer.text().is_empty());
-        assert!(app.status.is_none());
+        assert_eq!(crate::app::tests::last_notice(&app), None);
     }
     // One past the two that load at once goes in only as far as the device
     // can use it: its link, and no path on this computer.
@@ -20196,6 +20341,27 @@ fn a_conversations_activity_projects_nothing() {
     // the first update of any kind pays.
     assert_eq!(read(&mut app, false), 1);
     assert_eq!(read(&mut app, true), 0);
+}
+
+/// Only the inspector shows what a conversation set going, so a hidden window
+/// doesn't ask for it.
+#[test]
+fn a_hidden_window_does_not_read_a_conversations_activity() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    app.workspace.resize_viewport(1600.0);
+    let card = live_chat(&mut app, Some("session"));
+    app.open_pane_inspector_now(card);
+
+    // Where nothing says whether it is hidden, it reads without focus too.
+    app.refresh_ui.focused = false;
+    assert_eq!(app.refresh_ui.occluded, None);
+    assert_eq!(app.chat_activity_subscription().units(), 1);
+
+    drop(app.main_window_occlusion_changed(true));
+    assert_eq!(app.chat_activity_subscription().units(), 0);
+
+    drop(app.main_window_occlusion_changed(false));
+    assert_eq!(app.chat_activity_subscription().units(), 1);
 }
 
 #[test]
@@ -22091,7 +22257,7 @@ fn non_floor_read_only_snapshot_renders_without_index_reads_or_writer_permission
         for _ in 0..100 {
             assert!(runtime.has_connected_saved_history(&runtime.snapshot));
             assert_eq!(
-                runtime.composer_action_rows(false),
+                runtime.composer_action_rows(false, false),
                 vec![(ComposerRow::Attach, true)]
             );
             assert!(!runtime.composer_available(false));
@@ -23756,7 +23922,7 @@ fn a_parked_chat_offers_its_composer_and_pane_actions() {
     // Verify enabled controls and zero "Press Resume conversation above" refusals at rest.
     let (app, card, target) = parked_claude_chat();
     let runtime = chat_runtime(&app, card);
-    let rows = runtime.composer_action_rows(false);
+    let rows = runtime.composer_action_rows(false, false);
     for expected in [
         ComposerRow::Attach,
         ComposerRow::Plan,
@@ -23769,7 +23935,7 @@ fn a_parked_chat_offers_its_composer_and_pane_actions() {
             "expected {expected:?} enabled while parked, got {rows:?}"
         );
     }
-    assert!(runtime.can_fork(false));
+    assert!(runtime.can_fork(false, false));
     assert!(
         runtime
             .names_matching(side_question::COMMAND, true)
@@ -36712,7 +36878,7 @@ fn composer_actions_navigate_dismiss_and_ignore_stale_targets() {
     snapshot.capabilities.compact = true;
     // The menu lists its rows in a fixed order; opening it focuses the
     // first one that can be pressed.
-    let rows = |app: &Cagents| chat_runtime(app, card).composer_action_rows(false);
+    let rows = |app: &Cagents| chat_runtime(app, card).composer_action_rows(false, false);
     assert_eq!(
         rows(&app),
         [(ComposerRow::Fork, true), (ComposerRow::Compact, true)]
@@ -36735,7 +36901,7 @@ fn composer_actions_navigate_dismiss_and_ignore_stale_targets() {
     );
     assert!(
         chat_runtime(&app, card)
-            .composer_action_rows(true)
+            .composer_action_rows(true, false)
             .iter()
             .all(|(_, enabled)| !enabled)
     );
@@ -36812,7 +36978,7 @@ fn composer_menu_names_commands_and_skills_into_the_draft() {
     }];
     let entries = |app: &Cagents| {
         chat_runtime(app, card)
-            .composer_menu(false)
+            .composer_menu(false, false)
             .into_iter()
             .map(|(entry, enabled)| {
                 let label = match entry {
@@ -36963,7 +37129,7 @@ fn composer_menu_names_commands_and_skills_into_the_draft() {
 #[test]
 fn composer_menu_plan_row_enters_and_leaves_plan_mode() {
     let (mut app, card, target) = live_app_for(Provider::Claude, Some("composer-plan"));
-    let rows = |app: &Cagents| chat_runtime(app, card).composer_action_rows(false);
+    let rows = |app: &Cagents| chat_runtime(app, card).composer_action_rows(false, false);
     // Providers without a plan mode have no row for it.
     assert!(!rows(&app).iter().any(|(row, _)| *row == ComposerRow::Plan));
 
@@ -45444,7 +45610,7 @@ fn fork_is_offered_on_the_terms_its_press_is_taken() {
     snapshot.capabilities.branch = true;
     let fork = |app: &Cagents| {
         chat_runtime(app, card)
-            .composer_action_rows(false)
+            .composer_action_rows(false, false)
             .into_iter()
             .find(|(row, _)| *row == ComposerRow::Fork)
             .map(|(_, enabled)| enabled)
@@ -45455,7 +45621,7 @@ fn fork_is_offered_on_the_terms_its_press_is_taken() {
     let runtime = chat_runtime(&app, card);
     assert!(runtime.branch_picker);
     assert!(!runtime.commands.is_idle(), "the fork points are asked for");
-    assert!(!runtime.can_fork(false));
+    assert!(!runtime.can_fork(false, false));
     assert_eq!(fork(&app), Some(false));
     assert_eq!(app.chat_fork_target(card), None);
 }
@@ -46831,6 +46997,11 @@ fn chat_subscription_omits_one_second_tick_for_busy_chats_and_live_subagents() {
         idle_subs.is_subset(&schedule_subs) && schedule_subs.len() == idle_subs.len() + 1,
         "lists_automation_due() must add the single 15s SCHEDULE_CHECK_INTERVAL tick"
     );
+
+    // A hidden window has no "runs in 5 min" to keep current.
+    app.refresh_ui.occluded = Some(true);
+    let tick = &schedule_subs - &idle_subs;
+    assert!(fingerprints(app.chat_subscription()).is_disjoint(&tick));
 }
 
 #[test]

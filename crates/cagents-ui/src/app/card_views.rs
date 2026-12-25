@@ -486,6 +486,11 @@ impl Cagents {
                     .into_iter()
                     .chain(
                         browser_runtime
+                            .filter(|browser| browser.unverified)
+                            .map(|_| browser_view::unverified_mark()),
+                    )
+                    .chain(
+                        browser_runtime
                             .filter(|browser| browser.document.is_none())
                             .and_then(|browser| browser_view::zoom_reset(id, browser.zoom)),
                     )
@@ -535,6 +540,11 @@ impl Cagents {
             let mut toolbar = vec![toolbar.into(), crate::design::horizontal_rule()];
             if let Some(find) = browser_runtime.and_then(|browser| browser.find.as_ref()) {
                 toolbar.push(browser_view::find_bar(id, find));
+                toolbar.push(crate::design::horizontal_rule());
+            }
+            // What the page waits on comes first.
+            if browser_runtime.is_some_and(|browser| browser.cut_off && browser.dialog.is_none()) {
+                toolbar.push(browser_view::cut_off_notice(id));
                 toolbar.push(crate::design::horizontal_rule());
             }
             // Its tips open over the page, which draws over what the window
@@ -828,6 +838,8 @@ impl Cagents {
                                 } else {
                                     format!("{reason}. Open this page in your system browser instead.")
                                 })
+                            } else if matches!(message, terminal_failure::Failure::BrowserInUse) {
+                                std::borrow::Cow::Borrowed(message.message())
                             } else if cfg!(target_os = "linux") {
                                 std::borrow::Cow::Borrowed("The browser could not load. Try again or open it in your system browser.")
                             } else {
@@ -879,9 +891,7 @@ impl Cagents {
                                 // The recovery guidance above says why the
                                 // pane cannot retry now.
                                 Vec::new()
-                            } else if lead == FailedPaneLead::SystemBrowser
-                                && let Some(reason) = self.browser_unavailable_reason()
-                            {
+                            } else if lead == FailedPaneLead::SystemBrowser {
                                 // The page can still be read: the system
                                 // browser is the way to it, and a check that
                                 // may succeed again can be retried.
@@ -892,7 +902,10 @@ impl Cagents {
                                         .on_press(Message::OpenBrowserInSystem(id))
                                         .into(),
                                 ];
-                                if reason.is_recoverable() {
+                                if self
+                                    .browser_unavailable_reason()
+                                    .is_none_or(crate::capability::BrowserUnavailable::is_recoverable)
+                                {
                                     controls.push(
                                         crate::ui_controls::button::secondary("Retry")
                                             .id(card_control_id(id, "browser.recheck"))

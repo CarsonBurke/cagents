@@ -351,6 +351,9 @@ pub(super) fn background_poll(message: &Message) -> bool {
             | Message::ChatActivity(_)
             // Relabels chats' links, which every update ends by doing.
             | Message::RefreshUi(refresh_ui::Action::LabelsLapsed)
+            // A project's folder is still missing, which only decides when to
+            // look for it again. One that is back is read.
+            | Message::RefreshUi(refresh_ui::Action::RootChecked { present: false, .. })
             // Other devices' registries, which nothing the window shows
             // reads yet (#5592).
             | Message::DeviceMirrorsListed(_)

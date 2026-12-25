@@ -521,7 +521,15 @@ pub enum BrowserEvent {
     LoadStateChanged(String),
     /// The main frame began loading a new document, which ends the scripts
     /// of the one before it. Only CEF says so.
-    DocumentStarted(DocumentArrival),
+    DocumentStarted {
+        arrival: DocumentArrival,
+        /// The person let its server's certificate stand unverified.
+        unverified: bool,
+    },
+    /// Whether the page can't load more until it is reloaded, as the person
+    /// went to another server on this computer since: see
+    /// [`cagents_browser::protocol::Event::CutOff`].
+    CutOff(bool),
     FocusChanged(bool),
     InputMethod(Option<InputMethodState>),
     /// The pointer's shape over the page changed.
@@ -571,6 +579,9 @@ pub enum BrowserEvent {
         reason: String,
         backtrace: Option<String>,
     },
+    /// The browser didn't start, as another cagents window's runs with the
+    /// profile they share.
+    InUse,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]

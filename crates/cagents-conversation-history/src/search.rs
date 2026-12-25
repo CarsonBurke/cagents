@@ -8,9 +8,9 @@ use crate::{
     Cache, Found, Listing,
     account::{Account, home::Homes, registry::Store},
     chat,
-    conversation_search::{self as wire, Hit, Search},
+    conversation_search::{self as wire, Hit, Search, Unsearched},
     model::TerminalId,
-    wire::{Heard, Passage},
+    wire::{Heard, Messages, Passage},
 };
 use memchr::memmem;
 use std::{cmp::Reverse, path::Path};
@@ -72,6 +72,14 @@ impl Keys {
             .join("\n")
             .to_lowercase(),
         }
+    }
+
+    /// Also finds the conversation by `message`, which its summary lacks.
+    pub fn add_said(&mut self, message: &str) {
+        if !self.said.is_empty() {
+            self.said.push('\n');
+        }
+        self.said.push_str(&one_line(message).to_lowercase());
     }
 
     /// Whether the title or the place has `word` as typed.
@@ -391,7 +399,7 @@ struct Index {
     opened: Instant,
     used: Instant,
     /// What was said of the last query, for the later pages of its answer.
-    heard: Option<(String, Arc<[Heard]>)>,
+    said: Option<(String, Said)>,
 }
 
 #[cfg(feature = "host")]
@@ -425,16 +433,16 @@ impl Index {
             seen: Default::default(),
             opened: now,
             used: now,
-            heard: None,
+            said: None,
         }
     }
 
     /// What was said of `search` when its first page was answered. A later
     /// page takes the same, or what was read in between could move a
     /// conversation to a page already given, or give it twice.
-    fn heard_before(&self, search: &Search) -> Option<Arc<[Heard]>> {
-        let (query, heard) = self.heard.as_ref()?;
-        (search.from > 0 && *query == search.query).then(|| Arc::clone(heard))
+    fn said_before(&self, search: &Search) -> Option<Said> {
+        let (query, said) = self.said.as_ref()?;
+        (search.from > 0 && *query == search.query).then(|| said.clone())
     }
 
     fn reading(&self) -> bool {
@@ -521,6 +529,7 @@ impl Index {
             hits,
             matched: ranked.len(),
             reading: self.reading(),
+            unsearched: None,
         }
     }
 
@@ -637,6 +646,37 @@ impl Kept {
     }
 }
 
+/// What was said of a search, and why that may not be all.
+#[cfg(feature = "host")]
+#[derive(Clone, Default)]
+struct Said {
+    heard: Arc<[Heard]>,
+    unsearched: Option<Unsearched>,
+}
+
+#[cfg(feature = "host")]
+impl Said {
+    /// What came of looking for `asked` in every message.
+    fn of(asked: &str, messages: Result<Messages, String>) -> Self {
+        let said = match messages {
+            Ok(messages) => Self {
+                unsearched: messages.unsearched(),
+                heard: messages.heard.into(),
+            },
+            Err(_) => Self {
+                unsearched: Some(Unsearched::Failed),
+                ..Self::default()
+            },
+        };
+        // With nothing to look for, no message is left out.
+        let looks = !Query::new(asked).text().is_empty();
+        Self {
+            unsearched: said.unsearched.filter(|_| looks),
+            ..said
+        }
+    }
+}
+
 /// Searches the histories of the accounts this computer has, keeping what
 /// it read for the next search.
 #[cfg(feature = "host")]
@@ -645,22 +685,26 @@ pub(crate) fn installation(search: Search, store: Option<PathBuf>) -> Result<wir
         index: Mutex::new(None),
         expiring: AtomicBool::new(false),
     };
-    // What was said is searched as far as it was read: a client takes
-    // `reading` to mean the listing, and waits for that.
     let kept = || KEPT.index.lock().unwrap_or_else(|p| p.into_inner());
     // Only for a later page: another search can hold the reading for a while.
     let before = if search.from > 0 {
-        kept()
-            .as_ref()
-            .and_then(|index| index.heard_before(&search))
+        kept().as_ref().and_then(|index| index.said_before(&search))
     } else {
         None
     };
-    let heard: Arc<[Heard]> = match before {
-        Some(heard) => heard,
-        None if search.exact.is_some() => Arc::default(),
-        None => crate::messages::installation(asked_of_messages(&search.query), store.as_deref())
-            .map_or_else(|_| Arc::default(), |messages| messages.heard.into()),
+    // What was said is searched as far as it was read: a client takes
+    // `reading` to mean the listing, and asks again at once until that is
+    // done. `unsearched` tells it of the rest, which can take far longer.
+    let said = match before {
+        Some(said) => said,
+        None if search.exact.is_some() => Said::default(),
+        None => {
+            let asked = asked_of_messages(&search.query);
+            Said::of(
+                asked,
+                crate::messages::installation(asked, store.as_deref()),
+            )
+        }
     };
     let mut index = kept();
     let now = Instant::now();
@@ -692,9 +736,12 @@ pub(crate) fn installation(search: Search, store: Option<PathBuf>) -> Result<wir
     index.used = now;
     KEPT.expire(IDLE);
     index.read_on(now + READING);
-    let found = index.search(&search, &heard);
+    let found = wire::Found {
+        unsearched: said.unsearched,
+        ..index.search(&search, &said.heard)
+    };
     if search.exact.is_none() {
-        index.heard = Some((search.query, heard));
+        index.said = Some((search.query, said));
     }
     Ok(found)
 }
@@ -724,6 +771,18 @@ mod tests {
                 ..Default::default()
             }),
         )
+    }
+
+    #[test]
+    fn an_added_message_is_found_as_one_that_was_said() {
+        let mut keys = keys("Tidy up", "shop", "check the invoice");
+        let fit = |keys: &Keys, query| Query::new(query).fit(keys);
+        assert_eq!(fit(&keys, "zürich ledger"), None);
+        keys.add_said("Send the LEDGER\nto ZÜRICH");
+        assert_eq!(fit(&keys, "zürich ledger"), Some(Fit::Together));
+        assert_eq!(fit(&keys, "ledger to"), Some(Fit::Said));
+        // One message ends as the next begins.
+        assert_eq!(fit(&keys, "invoice send"), Some(Fit::Words));
     }
 
     #[test]
@@ -921,7 +980,38 @@ mod tests {
             ..Default::default()
         };
         let reply = serde_json::to_string(&crate::wire::Reply::Search(found.clone())).unwrap();
+        // As a daemon from before the field writes it.
+        assert!(!reply.contains("unsearched"));
         assert_eq!(wire::Found::of_reply(&reply).unwrap(), found);
+        let found = wire::Found {
+            unsearched: Some(Unsearched::Reading),
+            ..found
+        };
+        let reply = serde_json::to_string(&crate::wire::Reply::Search(found.clone())).unwrap();
+        assert_eq!(wire::Found::of_reply(&reply).unwrap(), found);
+    }
+
+    #[test]
+    fn a_search_says_why_what_was_said_was_not_all_looked_through() {
+        let reading = || Messages {
+            reading: true,
+            ..Default::default()
+        };
+        let unsearched = |query, messages| Said::of(asked_of_messages(query), messages).unsearched;
+        assert_eq!(unsearched("invoice", Ok(Messages::default())), None);
+        assert_eq!(
+            unsearched("invoice", Ok(reading())),
+            Some(Unsearched::Reading)
+        );
+        assert_eq!(
+            unsearched("invoice", Err("damaged".into())),
+            Some(Unsearched::Failed)
+        );
+        // The newest are asked for, which nothing said can add to.
+        assert_eq!(unsearched(" ", Ok(reading())), None);
+        assert_eq!(unsearched("", Err("damaged".into())), None);
+        // One letter is looked for in the listing alone.
+        assert_eq!(unsearched("a", Ok(reading())), None);
     }
 
     #[test]
@@ -1011,13 +1101,18 @@ mod tests {
             from,
             ..Default::default()
         };
-        assert!(index.heard_before(&search("invoice", 30)).is_none());
-        let heard: Arc<[Heard]> = Arc::default();
-        index.heard = Some(("invoice".into(), Arc::clone(&heard)));
-        let page = index.heard_before(&search("invoice", 30)).unwrap();
-        assert!(Arc::ptr_eq(&page, &heard));
-        assert!(index.heard_before(&search("invoice", 0)).is_none());
-        assert!(index.heard_before(&search("invoices", 30)).is_none());
+        assert!(index.said_before(&search("invoice", 30)).is_none());
+        let said = Said {
+            heard: Arc::default(),
+            unsearched: Some(Unsearched::Reading),
+        };
+        index.said = Some(("invoice".into(), said.clone()));
+        let page = index.said_before(&search("invoice", 30)).unwrap();
+        assert!(Arc::ptr_eq(&page.heard, &said.heard));
+        // Nor does it claim more was looked through by then.
+        assert_eq!(page.unsearched, said.unsearched);
+        assert!(index.said_before(&search("invoice", 0)).is_none());
+        assert!(index.said_before(&search("invoices", 30)).is_none());
     }
 
     #[test]

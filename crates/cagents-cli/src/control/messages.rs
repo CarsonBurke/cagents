@@ -8,7 +8,9 @@ use cagents::agent_execution::{
     },
 };
 use cagents::control::grammar::messages::*;
-use cagents::control::transcript_output::{Arrival, arrival_phrase, receipt_recipient_label};
+use cagents::control::transcript_output::{
+    Arrival, CHAT_REOPENED, MAY_HAVE_BEEN_SENT, arrival_phrase, receipt_recipient_label,
+};
 #[cfg(test)]
 use cagents::control::transcript_output::{read_messages, read_sent_line};
 use cagents::model::MessageId;
@@ -25,10 +27,6 @@ fn read(message: MessageArgs) -> Result<String, AppError> {
     )
 }
 
-pub(super) fn answer_lost(error: &ControlError) -> bool {
-    error.is_connection_closed() || is_timeout_error(error)
-}
-
 /// Why a send failed. One whose answer was lost may have arrived, which the
 /// caller must know before it sends the same thing again.
 fn unsent(error: ControlError, answer_lost: bool) -> AppError {
@@ -41,7 +39,7 @@ fn unsent(error: ControlError, answer_lost: bool) -> AppError {
 
 fn perhaps_sent(why: &str) -> String {
     format!(
-        "The background service didn't answer, so the message may or may not have been sent. Check with its recipient before you send it again. ({why})"
+        "The background service didn't answer, so {MAY_HAVE_BEEN_SENT}. Check with its recipient before you send it again. ({why})"
     )
 }
 
@@ -355,7 +353,7 @@ fn delivery_lines(handed: &Handed) -> String {
             start,
             cagents::agent_execution::Start::Sent { resumed: true }
         ) {
-            lines.push("Its chat had stopped, so cagents reopened it to take the message.".into());
+            lines.push(CHAT_REOPENED.into());
         }
         lines.push(format!(
             "It runs as run {} of agent {}.",
@@ -582,7 +580,9 @@ impl Mailbox {
         let mut lost = false;
         let sent = super::patience::repeating(&mut self.client, |client| {
             let sent = client.send_once(authority.clone(), id, outgoing.clone());
-            lost |= sent.as_ref().is_err_and(answer_lost);
+            lost |= sent
+                .as_ref()
+                .is_err_and(ControlError::may_have_been_carried_out);
             sent
         });
         match sent {
@@ -605,7 +605,7 @@ impl Mailbox {
             Ok(Reply::Handed(handed)) => Ok(handed),
             Ok(_) => Err(AppError::new("message", "Unexpected send response")),
             Err(error) => {
-                let lost = answer_lost(&error);
+                let lost = error.may_have_been_carried_out();
                 Err(unsent(error, lost))
             }
         }

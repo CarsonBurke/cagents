@@ -1205,7 +1205,7 @@ same words. A phone needs no permission for it beyond being paired.
 or out of date, and `reading` until its branches and pull requests have been
 read once, when none listed doesn't mean there are none. `items` are last touched first. An item keeps its `id` when
 its branch gets a pull request, and names nothing on the computer. `title` is
-the best name there is for the work, and `summary` the first sentences written
+the best name there is for the work, and `summary` the first sentence written
 about what it does. `branch` is absent for a pull request whose branch isn't on
 the computer. `size` counts what its commits change, once measured, and
 `uncommitted` the files changed in its checkout since; `unpushed` says the
@@ -1578,6 +1578,21 @@ matched: ask again with `from` as the number already read. `reading` says
 that the computer hasn't read all its histories yet, as just after it
 started, so asking again may find more or change the order; it reads for a
 while before it answers, so a client can ask again at once.
+
+`unsearched` says that the search didn't look through everything that was said,
+so a conversation that matches may be missing. It is absent when the search
+did, without `query`, and from an older computer:
+
+| `unsearched` | Meaning |
+| --- | --- |
+| `reading` | Much of what was said is still to be read for the first time, which can take many minutes. |
+| `latest` | Only the latest is still to be read, which takes a moment. |
+| `partly` | Some of it couldn't be read or searched. |
+| `failed` | None of it could be searched. |
+
+Treat a value you don't know as `partly`. Each passes, so ask again while the
+person looks at the results, but unlike for `reading` above, wait between: a few
+seconds at first and longer after that, or about a minute for `partly`.
 
 The computer runs one of a phone's searches at a time. Of those that wait for
 it only the newest runs, so a client can search as the person types; the ones
