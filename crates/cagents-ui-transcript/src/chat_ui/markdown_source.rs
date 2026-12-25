@@ -330,6 +330,8 @@ struct Blocks {
     /// Whether the paragraph so far has a dollar sign that math written in
     /// TeX's delimiters, handed over in dollar signs, could pair with.
     dollars: bool,
+    /// Whether the paragraph is a table, of which its header was read.
+    table: bool,
 }
 
 /// Display math that runs on over the lines after the one that opened it.
@@ -366,6 +368,7 @@ impl Default for Blocks {
             span: 0,
             display: None,
             dollars: false,
+            table: false,
         }
     }
 }
@@ -409,6 +412,7 @@ impl Blocks {
         {
             return read;
         }
+        let in_table = std::mem::take(&mut self.table);
         // Outside a fence the white space ending a line means nothing until
         // something follows it, and what follows decides what the line is.
         // A quote's own marker may end with the space set aside here.
@@ -517,6 +521,21 @@ impl Blocks {
             .unwrap_or(0);
         let item_indent = tracked.max(previous);
         let can_open_block = trailing_indent.saturating_sub(item_indent) < 4;
+        let heading = trimmed.starts_with('#');
+        let inner = &text[quoted..];
+        // The line under it says whether a line is a table's header. Until
+        // that has arrived, the line is prose, as the parser reads it too.
+        let (table, sure) = if in_table
+            && quote == previous_quote
+            && (inner.trim_start().starts_with('|') || continues(inner) || table_rule(inner))
+        {
+            (true, true)
+        } else if complete && !heading && text.contains('|') {
+            under_header(beyond, quote)
+        } else {
+            (false, true)
+        };
+        self.table = table;
         let prose = Prose {
             complete,
             open: beyond.open,
@@ -529,8 +548,8 @@ impl Blocks {
             },
             // A heading is one line, and a table's cells are read apart, so
             // a code span left open in either does not run on.
-            following: (!trimmed.starts_with('#') && !text.contains('|'))
-                .then_some(beyond.following),
+            following: (!heading && !table).then_some(beyond.following),
+            table,
             quote,
             content_start: Some(text.len() - trimmed.len()),
         };
@@ -575,7 +594,7 @@ impl Blocks {
             )
         };
         self.end_line(ending, out);
-        read
+        if sure { read } else { Read::Open }
     }
 
     /// Ends a line of prose: with its line end, or within display math it
@@ -611,6 +630,7 @@ impl Blocks {
             open: beyond.open,
             block_start: None,
             following: Some(beyond.following),
+            table: false,
             quote,
             content_start: None,
         };
@@ -812,6 +832,29 @@ fn rule(line: &str) -> bool {
             .all(|byte| matches!(byte, b'-' | b'*' | b'_' | b':' | b'|' | b' ' | b'\t'))
 }
 
+/// Whether `line`, less any quote markers, is the line under a table's
+/// header.
+fn table_rule(line: &str) -> bool {
+    line.contains('|')
+        && line.contains('-')
+        && line
+            .bytes()
+            .all(|byte| matches!(byte, b'-' | b':' | b'|' | b' ' | b'\t' | b'\r'))
+}
+
+/// Whether the line after one in `quote` block quotes makes that one a table's
+/// header, and whether it stays so whatever arrives.
+fn under_header(beyond: Beyond<'_>, quote: usize) -> (bool, bool) {
+    let line = beyond.following.split_inclusive('\n').next();
+    let complete = !beyond.open || line.is_some_and(|line| line.ends_with('\n'));
+    let line = line.unwrap_or_default().trim_end_matches('\n');
+    let (depth, quoted) = quote_prefix(line, usize::MAX);
+    let inner = &line[quoted..];
+    // No more of the line changes that it holds something else.
+    let other = inner.contains(|ch: char| !matches!(ch, '-' | ':' | '|' | ' ' | '\t' | '\r'));
+    (depth == quote && table_rule(inner), complete || other)
+}
+
 /// Whether `line` opens a list item, and where the item's own text starts.
 fn list_prefix(line: &str) -> (bool, usize) {
     let bytes = line.as_bytes();
@@ -901,6 +944,9 @@ struct Prose<'a> {
     /// The lines after this one, where a code span or display math it leaves
     /// open could run on into them.
     following: Option<&'a str>,
+    /// Whether the line is a row of a table, whose cells the parser splits at
+    /// each `|` before it reads any math.
+    table: bool,
     /// How many block quotes the line is in.
     quote: usize,
     /// Where the line's text starts, after its quote and list markers, if
@@ -1146,8 +1192,7 @@ fn math(text: &str, at: usize, closer: Closer, prose: Prose<'_>, dollars: bool) 
     let math = tex.balanced()
         && after.is_none_or(|after| !after.is_alphanumeric() && !matches!(after, '(' | '['))
         && source.contains(char::is_alphanumeric)
-        // A table's cells are split at `|` before math is read.
-        && (prose.following.is_some() || !source.contains('|'))
+        && !(prose.table && source.contains('|'))
         && match closer {
             Closer::Parenthesis => !words(source) && !pattern(source),
             // Alone on its line, it is display math whatever it holds.

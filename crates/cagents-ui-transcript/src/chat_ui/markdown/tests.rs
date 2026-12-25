@@ -53,6 +53,15 @@ fn tex_delimiters_are_typeset_and_copy_as_written() {
         )]
     );
     assert_eq!(
+        answer("The policy \\(\\pi(a|s)\\) maximizes."),
+        [(
+            "The policy \\pi(a|s) maximizes.".to_owned(),
+            "The policy \\(\\pi(a|s)\\) maximizes.".to_owned(),
+            1,
+            false
+        )]
+    );
+    assert_eq!(
         answer("The sum\n\\[\n\\sum_{i=1}^n i\n\\]\nis quadratic."),
         [
             ("The sum".to_owned(), "The sum".to_owned(), 0, false),
