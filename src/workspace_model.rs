@@ -14,6 +14,7 @@ pub mod delta;
 pub mod metadata;
 pub mod registry_copy;
 pub mod removal;
+pub mod unsent_sidebar;
 pub mod views;
 
 use std::path::{Path, PathBuf};
@@ -157,6 +158,14 @@ impl ModelChannel {
             channel.title = title;
         }
         channel
+    }
+
+    /// The name the person gave the channel, empty if it has none.
+    pub fn person_title(&self) -> &str {
+        match self.title_source {
+            crate::model::ChannelTitleSource::Manual => &self.title,
+            _ => "",
+        }
     }
 
     /// Applies the person's name, or with an empty one removes it, which

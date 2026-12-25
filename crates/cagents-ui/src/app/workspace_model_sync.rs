@@ -318,14 +318,23 @@ impl ModelPublisher {
         _admission: &WorkspaceWriteAdmission,
         request: ModelRequest,
     ) -> Result<(), String> {
-        let unsent = request.unsent.as_ref().map(Arc::downgrade);
+        let unsent = request.unsent.clone();
         self.requests
             .try_send(request)
             .map_err(|error| error.to_string())?;
         if let Some(change) = unsent {
-            self.unsent.queued(change);
+            self.unsent.queued(&change);
         }
         Ok(())
+    }
+
+    /// Takes what this window kept since it was last open, for the first read
+    /// of the registry to settle.
+    pub(super) fn restore_unsent(
+        &mut self,
+        kept: crate::workspace_model::unsent_sidebar::UnsentSidebar,
+    ) {
+        self.unsent.restore(kept);
     }
 
     #[cfg(test)]
