@@ -1224,8 +1224,22 @@ exec /usr/bin/git "$@"
                           f"publish-release --version 0.2.4 --offer {digest} --canaries passed.json"])
         self.assertEqual(sum(line.startswith("pr create") for line in self.log("gh.log")), 1)
         self.assertEqual([line for line in self.log("calls.log") if line.startswith("land-pr")],
-                         ["land-pr 77 -R CarsonBurke/cagents"] * 2)
+                         [self.landing(), "land-pr 77 -R CarsonBurke/cagents"])
         self.assertFalse((self.repo / ".worktrees/release-bump-0.2.5").exists())
+
+    def landing(self):
+        """How the next version's pull request lands: at the commit the script pushed, and no other."""
+        return f"land-pr 77 -R CarsonBurke/cagents --expect-head {self.git('rev-parse', 'release/bump-0.2.5', cwd=self.origin)}"
+
+    def test_a_bump_somebody_else_pushed_to_is_not_landed_by_itself(self):
+        self.cut_signed()
+        self.git("push", "-q", "origin", "main")
+        self.state("published")
+        (self.root / "land-statuses").write_text("4\n" * 4)
+        refused = self.release("offer", "0.2.4")
+        self.assertEqual(refused.returncode, 1)
+        self.assertIn("#77, which starts 0.2.5, did not land", refused.stderr)
+        self.assertEqual([line for line in self.log("calls.log") if line.startswith("land-pr")], [self.landing()] * 4)
 
     def test_a_bump_that_conflicts_with_main_is_made_again(self):
         self.cut_signed()
@@ -1242,7 +1256,7 @@ exec /usr/bin/git "$@"
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("conflicts with main; making the bump again", result.stdout)
         self.assertEqual([line for line in self.log("calls.log") if line.startswith("land-pr")],
-                         ["land-pr 77 -R CarsonBurke/cagents"] * 3)
+                         ["land-pr 77 -R CarsonBurke/cagents"] + [self.landing()] * 2)
         self.assertEqual(self.git("rev-parse", "release/bump-0.2.5^", cwd=self.origin), later)
         self.assertFalse(any(line.startswith("pr create") for line in self.log("gh.log")))
 
@@ -1367,7 +1381,7 @@ exec /usr/bin/git "$@"
         self.assertEqual(result.returncode, 0, result.stderr)
         calls = self.log("calls.log")
         self.assertLess(calls.index(f"publish-release --version 0.2.4 --offer {digest} --canaries passed.json"),
-                        calls.index("land-pr 77 -R CarsonBurke/cagents"))
+                        calls.index(self.landing()))
         create = next(line for line in self.log("gh.log") if line.startswith("pr create"))
         self.assertIn("--head release/bump-0.2.5", create)
         self.assertIn("--title chore(release): start 0.2.5 after v0.2.4", create)
@@ -2073,7 +2087,7 @@ exec /usr/bin/git "$@"
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn(f"publish-release --version 0.2.4 --offer {digest} --canaries passed.json",
                       self.log("calls.log"))
-        self.assertIn("land-pr 77 -R CarsonBurke/cagents", self.log("calls.log"))
+        self.assertIn(self.landing(), self.log("calls.log"))
 
     def test_a_failed_rehearsal_withdraws_an_earlier_pass(self):
         self.drafted()
@@ -2474,7 +2488,7 @@ exec /usr/bin/git "$@"
         started = asked.index("workflow run release-canary.yml -R CarsonBurke/cagents --ref main -f version=0.2.4")
         self.assertLess(started, next(idx for idx, line in enumerate(asked) if line.startswith("run list") and "--event push" in line))
         self.assertEqual(sum(line.startswith("workflow run") for line in asked), 1)
-        self.assertLess(self.log("calls.log").index(offered), self.log("calls.log").index("land-pr 77 -R CarsonBurke/cagents"))
+        self.assertLess(self.log("calls.log").index(offered), self.log("calls.log").index(self.landing()))
         self.assertRegex(result.stdout, r"v0\.2\.4 is out, \d+ s after ship began\.\n$")
         # The draft was not rehearsed, and nothing asks for that.
         self.assertFalse((self.root / "rehearse.log").exists())
@@ -2533,7 +2547,7 @@ exec /usr/bin/git "$@"
         self.assertEqual([line.split()[3] for line in self.publications()], ["--promote"])
         create = next(line for line in self.log("gh.log") if line.startswith("pr create"))
         self.assertIn("--title chore(release): start 0.2.5, abandoning v0.2.4", create)
-        self.assertIn("land-pr 77 -R CarsonBurke/cagents", self.log("calls.log"))
+        self.assertIn(self.landing(), self.log("calls.log"))
         show = lambda path: self.git("show", f"release/bump-0.2.5:{path}", cwd=self.origin)
         self.assertIn('version = "0.2.5"', show("Cargo.toml"))
         self.assertRegex(show("scripts/release-metadata"), r'# a canary could not update to it[^"]*"v0\.2\.4",\n}\)')
@@ -2591,7 +2605,7 @@ exec /usr/bin/git "$@"
         result = self.release("ship")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("Going on with the release tooling of main", result.stdout)
-        self.assertIn("land-pr 77 -R CarsonBurke/cagents", self.log("calls.log"))
+        self.assertIn(self.landing(), self.log("calls.log"))
 
     def test_ship_releases_only_the_version_main_declares(self):
         self.qualified({self.fix: True})
@@ -2675,7 +2689,7 @@ exec /usr/bin/git "$@"
         (self.root / "release-state").unlink()
         result = self.release(*give_up, stdin="0.2.4\n")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("land-pr 77 -R CarsonBurke/cagents", self.log("calls.log"))
+        self.assertIn(self.landing(), self.log("calls.log"))
 
 
 if __name__ == "__main__":
