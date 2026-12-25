@@ -1711,7 +1711,10 @@ fn failure_reason(journal: &WorktreeJournal) -> String {
     let told = warnings
         .next()
         .filter(|warning| warning.message.contains(SNAPSHOT_REFS))
-        .map_or_else(|| failure.reported_detail(), |warning| warning.message.clone());
+        .map_or_else(
+            || failure.reported_detail(),
+            |warning| warning.message.clone(),
+        );
     format!(" ({told})")
 }
 
