@@ -2440,7 +2440,7 @@ mod tests {
         let settled = serde_json::json!({
             "version": 2,
             "job": job,
-            "request_identity": sha256_hex(&serde_json::to_vec(&reviewed).unwrap()),
+            "request_identity": sha256_hex(serde_json::to_vec(&reviewed).unwrap()),
             "job_request_hash": sha256_hex(&request),
             "reviewed": reviewed,
             "source": old,
@@ -2456,7 +2456,7 @@ mod tests {
             "settled": true,
             "successor": proof("earlier-boot", "first-recovery"),
             "target": daemon,
-            "target_hash": sha256_hex(&fs::read(&daemon).unwrap()),
+            "target_hash": sha256_hex(fs::read(&daemon).unwrap()),
         });
         let outcome = store
             .path
