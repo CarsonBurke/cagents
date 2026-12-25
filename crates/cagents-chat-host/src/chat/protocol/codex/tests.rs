@@ -3102,7 +3102,7 @@ pub(super) fn adapter() -> Codex {
 
 fn assert_retry_notice(item: &Item, expected: &str, cause: &str) {
     assert_eq!(item.role, Role::System);
-    assert!(item.id.starts_with("codex-retry:"));
+    assert!(chat::is_retry_notice(item));
     assert!(chat::failure::provider_error_text(Provider::Codex, item).is_none());
     let ItemContent::Delivery {
         kind: chat::DeliveryKind::Notice,

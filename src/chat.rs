@@ -3236,6 +3236,38 @@ pub fn is_trying_again(detail: &str) -> bool {
     detail.contains(TRYING_AGAIN)
 }
 
+/// How the ID of the row that tells of Codex's attempts to reach the model
+/// again starts.
+pub const CODEX_RETRY_PREFIX: &str = "codex-retry:";
+/// How the ID of the row that tells of Oh My Pi's attempts starts.
+pub const OMP_RETRY_PREFIX: &str = "retry:";
+
+/// Whether `item` is a row about reaching the model again, which is nothing
+/// the agent did for a message.
+pub fn is_retry_notice(item: &Item) -> bool {
+    matches!(
+        item.content,
+        ItemContent::Delivery {
+            kind: DeliveryKind::Notice,
+            ..
+        }
+    ) && [CODEX_RETRY_PREFIX, OMP_RETRY_PREFIX]
+        .iter()
+        .any(|prefix| item.id.starts_with(prefix))
+}
+
+/// The name of the step that replaces a conversation's context with a summary.
+pub const COMPACT_CONTEXT: &str = "Compact context";
+
+/// Whether `item` is such a step that didn't get to its end.
+pub fn is_unfinished_compaction(item: &Item) -> bool {
+    matches!(
+        &item.content,
+        ItemContent::Tool { name, status, .. }
+            if name == COMPACT_CONTEXT && *status != ToolStatus::Succeeded
+    )
+}
+
 /// Where the person stopped a turn: a quiet marker in the timeline, in place
 /// of the provider's own record of the interruption, which reads as a
 /// message the person never typed or as a failure when nothing failed.

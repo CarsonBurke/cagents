@@ -1197,7 +1197,12 @@ impl Adapter for Omp {
                     .map(|most| format!(" of {most}"))
                     .unwrap_or_default();
                 step.events.push(Event::Item(deliveries::notice(
-                    format!("retry:{}:{}", self.process_tag.0, self.retries),
+                    format!(
+                        "{}{}:{}",
+                        chat::OMP_RETRY_PREFIX,
+                        self.process_tag.0,
+                        self.retries
+                    ),
                     format!("The model didn't answer · retry {attempt}{of}"),
                     text(&frame, "errorMessage").trim(),
                 )));

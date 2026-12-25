@@ -35,6 +35,16 @@ pub(super) enum Request {
     ContinueWithMessage,
 }
 
+/// Whether `error` can be what ended a Codex turn. A refused request, or a
+/// message that was not or may not have been delivered, says nothing about the
+/// message the conversation holds.
+fn can_end_codex_turn(error: &str) -> bool {
+    !error.starts_with(chat::CODEX_REFUSED_PREFIX)
+        && !chat::failure::is_notice(error)
+        && !chat::failure::unacknowledged(error)
+        && chat::failure::DeliveryOutcome::parse(error).is_none()
+}
+
 impl Runtime {
     /// The reader's last message, when its reply is what failed last.
     pub(super) fn failed_reply(&self) -> Option<FailedReply> {
@@ -73,7 +83,9 @@ impl Runtime {
         if !said_failed && !ended_on_error {
             return None;
         }
-        let mut reported = false;
+        // Codex says what failed a turn only as the conversation's error, and
+        // writes nothing into the conversation.
+        let mut reported = said_failed && self.codex_error().is_some();
         let mut worked = false;
         for (index, item) in self.snapshot.items.iter().enumerate().rev() {
             if item.role == chat::Role::User
@@ -108,22 +120,34 @@ impl Runtime {
                 } else if reported || provider == Provider::Claude {
                     Some(Request::Continue)
                 } else {
-                    // Codex and Oh My Pi write what failed a turn into the
+                    // Without a report of what failed the turn, the message
+                    // was refused before it arrived, and the one here is an
+                    // older one. Oh My Pi writes that report into the
                     // conversation, after the message it was answering.
-                    // Without it there, the message was refused before it
-                    // arrived, and the one here is an older one.
                     return None;
                 };
                 return Some(FailedReply { worked, request });
             }
+            // Codex compacts in a turn of its own, or before it records the
+            // message, so the message here may be one it has answered.
+            if chat::is_unfinished_compaction(item) {
+                return None;
+            }
             if chat::failure::provider_error_text(provider, item).is_some() {
                 reported = true;
-            } else if turn::renders(&item.content) {
+            } else if turn::renders(&item.content) && !chat::is_retry_notice(item) {
                 worked = true;
             }
         }
         // The message is further back than what is loaded.
         None
+    }
+
+    /// The conversation's error, where it can be what ended a Codex turn.
+    fn codex_error(&self) -> Option<&str> {
+        self.snapshot.error.as_deref().filter(|error| {
+            self.session.launch.provider == Provider::Codex && can_end_codex_turn(error)
+        })
     }
 
     /// [`Self::failed_reply`], where `incident` is what ended it and trying
@@ -242,7 +266,7 @@ impl Runtime {
     /// in the transcript stands for.
     pub(super) fn unexplained_failure(&self) -> Option<FailedReply> {
         // Nor is it one while the chat goes on by itself after a usage limit.
-        if self.failure_closes() || self.goes_on_after_limit() {
+        if self.failure_closes() || self.goes_on_after_limit() || self.codex_error().is_some() {
             return None;
         }
         self.failed_reply()
@@ -362,6 +386,8 @@ mod tests {
     use super::*;
 
     const OVERLOADED: &str = "API Error: 529 overloaded_error";
+    /// What Codex says of the same.
+    const AT_CAPACITY: &str = "Selected model is at capacity. Please try a different model.";
 
     fn asked(id: &str, body: &str) -> Arc<chat::Item> {
         item(format!("{id}:0"), chat::Role::User, text(body))
@@ -371,6 +397,21 @@ mod tests {
         let mut said = (*item(id, chat::Role::Assistant, text(body))).clone();
         assert!(chat::failure::mark_provider_error(provider, &mut said));
         Arc::new(said)
+    }
+
+    /// The row about reaching the model again, under a provider's `prefix`.
+    fn retry(prefix: &str, summary: &str) -> Arc<chat::Item> {
+        item(
+            format!("{prefix}1"),
+            chat::Role::System,
+            ItemContent::Delivery {
+                kind: chat::DeliveryKind::Notice,
+                from: String::new(),
+                sender: String::new(),
+                summary: summary.into(),
+                body: String::new(),
+            },
+        )
     }
 
     fn work() -> Arc<chat::Item> {
@@ -614,11 +655,15 @@ mod tests {
     /// answered.
     #[test]
     fn a_message_refused_before_it_arrived_is_not_a_failed_reply() {
-        for provider in [Provider::Codex, Provider::Omp] {
+        let refused = format!("{}{AT_CAPACITY}", chat::CODEX_REFUSED_PREFIX);
+        for (provider, error) in [
+            (Provider::Codex, refused.as_str()),
+            (Provider::Omp, OVERLOADED),
+        ] {
             let (app, card, ..) = failed(
                 provider,
                 vec![asked("ask", "Tidy the notes"), work()],
-                Some(OVERLOADED),
+                Some(error),
             );
             assert_eq!(
                 chat_runtime(&app, card).failed_reply(),
@@ -627,6 +672,116 @@ mod tests {
             );
             assert!(!offers(&app, card));
         }
+    }
+
+    /// Codex reports what failed a turn as the conversation's error alone.
+    #[test]
+    fn a_failed_codex_reply_can_be_tried_again() {
+        let lost = || retry(chat::CODEX_RETRY_PREFIX, "Lost the connection");
+        for (done, kept, asks) in [
+            (vec![], "Your message is saved.", "Tidy the notes"),
+            (vec![lost()], "Your message is saved.", "Tidy the notes"),
+            (
+                vec![work(), lost()],
+                "Your message and the work so far are saved.",
+                CONTINUE,
+            ),
+        ] {
+            let mut items = vec![asked("ask", "Tidy the notes")];
+            items.extend(done);
+            let (mut app, card, target, _) = failed(Provider::Codex, items, Some(AT_CAPACITY));
+            assert!(offers(&app, card));
+            let said = visible_text(&app, card).join("\n");
+            assert_eq!(
+                said.matches("Codex is temporarily at capacity").count(),
+                1,
+                "{said}"
+            );
+            assert!(said.contains(kept), "{said}");
+            drop(app.handle_chat_ui(Action::TryAgain(target)));
+            drop(app.handle_chat_ui(Action::TryAgain(target)));
+            assert_eq!(sent(&app, card), [asks]);
+        }
+    }
+
+    #[test]
+    fn a_codex_error_that_did_not_end_the_reply_offers_nothing() {
+        let sign_in = chat::failure::codex_error_report(
+            chat::failure::CodexErrorCode::Unauthorized,
+            "Your session has ended.".into(),
+        );
+        let refused = format!("{}not now", chat::CODEX_REFUSED_PREFIX);
+        for error in [
+            refused.as_str(),
+            sign_in.as_str(),
+            "You've hit your usage limit. Try again later.",
+            chat::failure::COMMAND_OUT_OF_MEMORY,
+            chat::failure::COMMAND_UNACKNOWLEDGED,
+            chat::failure::delivery::UNACKNOWLEDGED_INPUT,
+            chat::failure::delivery::CLOSING_INPUT,
+        ] {
+            let items = vec![asked("ask", "Tidy the notes")];
+            let (app, card, ..) = failed(Provider::Codex, items, Some(error));
+            assert!(!offers(&app, card), "{error}");
+        }
+        // A turn that was stopped, or that ended well, didn't fail for the
+        // error beside it, and a chat opened later may have none.
+        for (detail, error) in [
+            (chat::TURN_INTERRUPTED, Some(AT_CAPACITY)),
+            ("", Some(AT_CAPACITY)),
+            (chat::TURN_FAILED, None),
+        ] {
+            let items = vec![asked("ask", "Tidy the notes")];
+            let (mut app, card, target, handle) = failed(Provider::Codex, items, error);
+            publish(&mut app, target, &handle, |snapshot| {
+                snapshot.detail = detail.into();
+                snapshot.finished_at = snapshot.finished_at.map(|at| at + 1);
+            });
+            assert!(!offers(&app, card), "{detail:?} {error:?}");
+        }
+    }
+
+    /// Codex compacts without the reader's message, so what is here may have
+    /// been answered.
+    #[test]
+    fn a_codex_compaction_that_failed_is_not_a_failed_reply() {
+        for (status, offered) in [
+            (chat::ToolStatus::Stopped, false),
+            (chat::ToolStatus::Succeeded, true),
+        ] {
+            let compaction = item(
+                "compaction",
+                chat::Role::Assistant,
+                ItemContent::Tool {
+                    name: chat::COMPACT_CONTEXT.into(),
+                    input: String::new(),
+                    output: String::new(),
+                    status,
+                },
+            );
+            let lost = retry(chat::CODEX_RETRY_PREFIX, "Lost the connection");
+            let items = vec![asked("ask", "Tidy the notes"), work(), compaction, lost];
+            let (app, card, ..) = failed(Provider::Codex, items, Some(AT_CAPACITY));
+            assert_eq!(offers(&app, card), offered, "{status:?}");
+        }
+    }
+
+    #[test]
+    fn a_retry_oh_my_pi_reports_is_not_work() {
+        let (mut app, card, target, _) = failed(
+            Provider::Omp,
+            vec![
+                asked("ask", "Tidy the notes"),
+                retry(
+                    chat::OMP_RETRY_PREFIX,
+                    "The model didn't answer · retry 2 of 5",
+                ),
+                error(Provider::Omp, "error", OVERLOADED),
+            ],
+            None,
+        );
+        drop(app.handle_chat_ui(Action::TryAgain(target)));
+        assert_eq!(sent(&app, card), ["Tidy the notes"]);
     }
 
     #[test]
