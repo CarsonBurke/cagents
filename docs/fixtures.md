@@ -1229,6 +1229,11 @@ collaboration calls and thread listing report its child without a nickname,
 and only the child's own thread read names it Quinn: a child discovered before
 Codex named it.
 
+With `home/.codex/fixture-goals` present, the `tool-rows` peer takes `/goal` as
+Codex does: an active goal starts the thread's next turn by itself, after an
+interrupt too, and is complete after two finished turns. Without it, the peer
+refuses the calls as an older Codex would.
+
 With `home/.codex/fixture-nested-child` present, its thread listing also
 reports a subagent the child spawned earlier, Ada, which never runs live. Like
 Codex, the peer lists a child it hasn't loaded since it started as
@@ -1340,6 +1345,8 @@ credentials or account changes.
 The `tool-rows` peer can play a second Codex account. A home's
 `fixture-account-email` names the login its account check reports, so a
 second linked home is a different account rather than a login conflict. With
+`fixture-account-key` in a home, its account is an API key, which has no name and
+no plan limits. With
 `fixture-rollouts` in a home, a new thread writes a minimal rollout under
 `sessions/`, as Codex keeps one; a peer asked to resume a thread it doesn't
 know takes it over when its own home has that rollout, as it does once an

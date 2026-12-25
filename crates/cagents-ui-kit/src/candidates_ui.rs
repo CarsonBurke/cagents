@@ -711,10 +711,6 @@ impl State {
             })
     }
 
-    pub fn pull_request_filter(&self) -> PullRequestFilter {
-        self.filter.pull_requests
-    }
-
     /// Whether Git reads run on this computer, where the candidates are.
     pub fn set_local(&mut self, local: bool) {
         self.local = local;
@@ -1250,11 +1246,6 @@ impl State {
         self.page.as_ref().and_then(Page::due_at)
     }
 
-    /// Whether a read of what was filed is in flight.
-    pub fn reading(&self) -> bool {
-        self.list.reading()
-    }
-
     pub fn update(&mut self, action: Action) -> Vec<Effect> {
         self.now_ms = now_ms();
         self.note_scroll();
@@ -1699,7 +1690,7 @@ impl State {
     ) -> Option<Effect> {
         let trouble = match &result {
             Err(error) => Some((
-                "Your feedback couldn’t be sent. Open the candidate to try again.",
+                "Your feedback may not have arrived. Open the candidate to see whether it did.",
                 design::failure_cause(error).to_owned(),
             )),
             Ok(receipt) => match &receipt.delivery {
@@ -2506,6 +2497,15 @@ pub(crate) fn files(count: u64) -> String {
 impl State {
     pub fn page_mut(&mut self) -> Option<&mut Page> {
         self.page.as_mut()
+    }
+
+    pub fn pull_request_filter(&self) -> PullRequestFilter {
+        self.filter.pull_requests
+    }
+
+    /// Whether a read of what was filed is in flight.
+    pub fn reading(&self) -> bool {
+        self.list.reading()
     }
 
     /// The ticket the list read in flight will answer with.

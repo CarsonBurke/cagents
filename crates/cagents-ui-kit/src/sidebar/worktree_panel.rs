@@ -1244,7 +1244,27 @@ pub fn git_inspector_panel_for<'a>(
         scope,
         modal_open,
         WorktreePanel::Changes,
-        true,
+        Rows::Listed,
+    )
+}
+
+/// [`git_inspector_panel_for`] beneath a [`changes_summary`](super::changes_summary),
+/// which already counts the uncommitted files, so their pill doesn't.
+pub fn summarized_git_inspector_panel_for<'a>(
+    model: &'a SidebarModel,
+    state: &'a SidebarState,
+    source: Option<&'a SourceControlModel>,
+    scope: PanelScope,
+    modal_open: bool,
+) -> InspectorPanel<'a> {
+    inspector_panel(
+        model,
+        state,
+        source,
+        scope,
+        modal_open,
+        WorktreePanel::Changes,
+        Rows::Summarized,
     )
 }
 
@@ -1280,7 +1300,7 @@ pub fn folded_git_inspector_panel_for<'a>(
         scope,
         modal_open,
         WorktreePanel::Changes,
-        false,
+        Rows::Folded,
     )
 }
 
@@ -1315,8 +1335,18 @@ pub fn files_inspector_panel_for<'a>(
         scope,
         modal_open,
         WorktreePanel::Files,
-        true,
+        Rows::Listed,
     )
+}
+
+/// How an inspector section shows its rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Rows {
+    /// Not at all: they aren't even built.
+    Folded,
+    Listed,
+    /// Listed under a summary that counts the uncommitted ones.
+    Summarized,
 }
 
 fn inspector_panel<'a>(
@@ -1326,7 +1356,7 @@ fn inspector_panel<'a>(
     scope: PanelScope,
     modal_open: bool,
     panel: WorktreePanel,
-    rows: bool,
+    rows: Rows,
 ) -> InspectorPanel<'a> {
     let Some(source) = source else {
         let loading = state.active_worktree().is_some();
@@ -1360,7 +1390,7 @@ fn inspector_panel<'a>(
         FileMenus::of(model),
         modal_open,
         view,
-        rows,
+        rows != Rows::Folded,
         scope,
     );
     // The notices stand apart from the body, so a summary that folds the
@@ -1371,10 +1401,18 @@ fn inspector_panel<'a>(
             .width(Length::Fill)
             .into()
     });
-    let body = if rows {
-        inspector_body(source, parts.content, parts.footer, modal_open, view, scope)
-    } else {
+    let body = if rows == Rows::Folded {
         widget::Space::new().into()
+    } else {
+        inspector_body(
+            source,
+            parts.content,
+            parts.footer,
+            modal_open,
+            view,
+            scope,
+            rows == Rows::Summarized,
+        )
     };
     InspectorPanel {
         title: Some((header.title.to_owned(), header.tooltip.to_owned())),
@@ -1396,11 +1434,12 @@ fn inspector_body<'a>(
     modal_open: bool,
     view: PanelView,
     scope: PanelScope,
+    summarized: bool,
 ) -> Element<'a, SidebarAction> {
     let mut body = widget::column::with_capacity(3);
     if let PanelView::Git(_) = view {
         body = body.push(crate::ui_controls::pill_tabs(git_view_tabs(
-            source, modal_open, view, scope,
+            source, modal_open, view, scope, summarized,
         )));
     }
     // The commit box heads what it commits, so a long list of changes never
@@ -1424,12 +1463,14 @@ fn inspector_body<'a>(
 }
 
 /// The Git panel's Uncommitted, Branch and History views as tabs, each
-/// counting the files it lists.
+/// counting the files it lists. While they are `summarized` just above, the
+/// uncommitted count is only in that tab's description.
 fn git_view_tabs<'a>(
     source: &'a SourceControlModel,
     modal_open: bool,
     view: PanelView,
     scope: PanelScope,
+    summarized: bool,
 ) -> Vec<crate::ui_controls::ViewTab<'a, SidebarAction>> {
     ChangesTab::ALL
         .into_iter()
@@ -1438,8 +1479,14 @@ fn git_view_tabs<'a>(
         })
         .map(|tab| crate::ui_controls::ViewTab {
             label: Cow::Borrowed(tab.label()),
-            description: Cow::Borrowed(tab.description()),
+            description: match source.change_count_label.as_deref() {
+                Some(count) if summarized && tab == ChangesTab::Changes => {
+                    format!("{}: {count}", tab.description()).into()
+                }
+                _ => Cow::Borrowed(tab.description()),
+            },
             count: match tab {
+                ChangesTab::Changes if summarized => None,
                 ChangesTab::Changes => source
                     .change_count_label
                     .as_deref()
@@ -1503,7 +1550,7 @@ fn panel_navigation<'a>(
     let tabs = match navigation {
         PanelNavigation::None => return None,
         PanelNavigation::GitViews => {
-            git_view_tabs(source, modal_open, view, PanelScope::Standalone)
+            git_view_tabs(source, modal_open, view, PanelScope::Standalone, false)
         }
         // The host said this is a Git worktree; see `worktree_sidebar`.
         PanelNavigation::Panels => {
@@ -4135,8 +4182,9 @@ fn pull_choice<'a>(
     if source.operation.is_some() {
         return None;
     }
-    let caption =
-        |text: String| design::caption(text).wrapping(cosmic::iced::widget::text::Wrapping::Word);
+    let caption = |text: String| {
+        design::caption(text).wrapping(cosmic::iced::widget::text::Wrapping::WordOrGlyph)
+    };
     let Some(target) = source.upstream.as_ref() else {
         // It was being published, to a name the remote already has.
         return refused.then(|| {
@@ -4154,31 +4202,49 @@ fn pull_choice<'a>(
             }
             _ => 0,
         };
-        return refused.then(|| {
-            let advice = if new > 0 {
-                // Still counted once cherry-picked, as copies of them.
-                format!(
-                    "It also has {} from elsewhere. In a terminal, cherry-pick {} onto {} unless you have already, then run “git push --force-with-lease”.",
-                    digest::commits(new),
-                    if new == 1 { "it" } else { "them" },
-                    branch.as_str()
-                )
-            } else {
-                // The lease alone is no protection once a fetch has read
-                // what someone else pushed. Nor do these tell whose commits
-                // they were: a pull that was reset away counts too.
-                format!(
-                    "In a terminal, “git push --force-with-lease --force-if-includes” deletes {} there too, whoever made {}.",
-                    digest::commits(source.upstream_replaced),
-                    if source.upstream_replaced == 1 { "it" } else { "them" },
-                )
+        if !refused {
+            return None;
+        }
+        let command = source
+            .upstream_oid
+            .as_ref()
+            .and_then(|seen| force_push_command(branch, target, seen).ok());
+        let advice = if new > 0 {
+            // Still counted once cherry-picked, as copies of them.
+            let replace = match command {
+                Some(command) => format!("run “{command}”"),
+                None => format!("replace {destination} with {}", branch.as_str()),
             };
+            format!(
+                "It also has {} from elsewhere. In a terminal, cherry-pick {} onto {} unless you have already, then {replace}.",
+                digest::commits(new),
+                if new == 1 { "it" } else { "them" },
+                branch.as_str()
+            )
+        } else {
+            // It doesn't tell whose commits they were: a pull that was reset
+            // away counts too.
+            let replacing = match command {
+                Some(command) => format!("In a terminal, “{command}”"),
+                None => format!("Replacing {destination} in a terminal"),
+            };
+            format!(
+                "{replacing} deletes {} there too, whoever made {}.",
+                digest::commits(source.upstream_replaced),
+                if source.upstream_replaced == 1 {
+                    "it"
+                } else {
+                    "them"
+                },
+            )
+        };
+        return Some(
             caption(format!(
                 "{} dropped commits that {destination} still has, as amending, rebasing or resetting does, and pulling would bring them back. {advice}",
                 branch.as_str()
             ))
-            .into()
-        });
+            .into(),
+        );
     }
     let standing = match source.tracking {
         _ if refused => None,
