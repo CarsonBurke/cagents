@@ -18,7 +18,7 @@ use crate::{
 use arc_swap::ArcSwap;
 use std::{
     cell::Cell,
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     io,
     net::Shutdown,
     os::unix::net::UnixStream,
@@ -260,12 +260,7 @@ fn find_moved(
         };
         match found {
             Some(Ok((handle, given))) => {
-                let shown = handle.snapshot();
-                if shown.ready
-                    && !shown.exited
-                    && shown.session_id == source.launch.session_id
-                    && super::is_account_recovery(source, &handle.session())
-                {
+                if carries_on(&handle, source) {
                     given.store(true, Ordering::Release);
                     return Some(handle);
                 }
@@ -287,6 +282,27 @@ fn find_moved(
             thread::sleep(left.min(LOST_MOVE_CANCEL));
         }
     }
+}
+
+/// Whether what `handle` attached has `source`'s conversation open under a chat
+/// of its own.
+fn carries_on(handle: &ClientHandle, source: &Session) -> bool {
+    let shown = handle.snapshot();
+    shown.ready
+        && !shown.exited
+        && shown.session_id == source.launch.session_id
+        && super::is_account_recovery(source, &handle.session())
+}
+
+/// The chat in `live` that runs `source`'s conversation in its place, unless
+/// `shown` elsewhere in the window that asks.
+fn runs_as<'a>(
+    source: &Session,
+    live: &'a [Session],
+    shown: &BTreeSet<crate::model::TerminalId>,
+) -> Option<&'a Session> {
+    live.iter()
+        .find(|chat| !shown.contains(&chat.id) && super::is_account_recovery(source, chat))
 }
 
 fn start_failure(error: ipc::ProtocolError) -> StartFailure {
@@ -1918,30 +1934,72 @@ impl ClientHandle {
         let cancelled = || cancel.as_ref().is_some_and(SwitchCancel::cancelled);
         let wake = Arc::clone(wake);
         find_moved(&source, until, LOST_MOVE_LOOK, cancelled, move || {
-            // The window hears only of the connection it is given.
-            let given = Arc::new(AtomicBool::new(false));
-            let (wake, told) = (Arc::clone(&wake), Arc::clone(&given));
-            let handle = Self::connect_on(
-                endpoint,
-                chat_stream(endpoint, Intent::RestoreExisting)?,
-                replacement.clone(),
-                Intent::RestoreExisting,
-                None,
-                false,
-                None,
-                None,
-                None,
-                move |change| {
-                    if told.load(Ordering::Acquire) {
-                        wake(change);
-                    }
-                },
-            )?;
-            Ok((handle, given))
+            Self::look(endpoint, replacement.clone(), None, &wake)
         })
         .ok_or(MoveFailure {
             failure,
             unanswered: true,
+        })
+    }
+
+    /// Attaches `chat` where it runs. The window hears only of the connection
+    /// it is given.
+    fn look(
+        endpoint: DeviceEndpoint,
+        chat: Session,
+        attachment: Option<AttachmentTarget>,
+        wake: &Arc<dyn Fn(Wake) + Send + Sync>,
+    ) -> Look {
+        let given = Arc::new(AtomicBool::new(false));
+        let (wake, told) = (Arc::clone(wake), Arc::clone(&given));
+        let handle = Self::connect_on(
+            endpoint,
+            chat_stream(endpoint, Intent::RestoreExisting)?,
+            chat,
+            Intent::RestoreExisting,
+            None,
+            false,
+            None,
+            None,
+            attachment,
+            move |change| {
+                if told.load(Ordering::Acquire) {
+                    wake(change);
+                }
+            },
+        )?;
+        Ok((handle, given))
+    }
+
+    /// Attaches the chat that runs `source`'s conversation in its place, such
+    /// as on the account it moved to while nobody waited for the answer. The
+    /// daemon starts no other while that runs, so `source` can't be resumed.
+    /// Nothing is started, sent or closed. One in `shown` is open in another
+    /// pane already, and is left to it.
+    pub fn attach_where_it_runs(
+        endpoint: DeviceEndpoint,
+        source: &Session,
+        shown: &BTreeSet<crate::model::TerminalId>,
+        wake: impl Fn(Wake) + Send + Sync + 'static,
+    ) -> Option<Self> {
+        let socket = endpoint.socket_path().ok()?;
+        let live = crate::control::ControlClient::connect(&socket)
+            .and_then(|mut client| client.list_chats())
+            .inspect_err(|error| {
+                tracing::debug!(%error, "could not list where a refused chat runs");
+            })
+            .ok()?;
+        let chat = runs_as(source, &live, shown)?.clone();
+        let wake: Arc<dyn Fn(Wake) + Send + Sync> = Arc::new(wake);
+        let id = chat.id;
+        let (handle, given) = Self::look(endpoint, chat, Some(AttachmentTarget::Exact), &wake)
+            .inspect_err(|failure| {
+                tracing::debug!(chat = %id, reason = %failure.message, "could not attach a chat where it runs");
+            })
+            .ok()?;
+        carries_on(&handle, source).then(|| {
+            given.store(true, Ordering::Release);
+            handle
         })
     }
 

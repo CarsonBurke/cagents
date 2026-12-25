@@ -204,6 +204,7 @@ mod literal_content;
 mod logical_prose;
 mod make_default;
 pub use make_default::DefaultPart;
+mod moved_chat;
 mod new_chat_scope;
 mod new_defaults;
 use new_chat_scope::carry_project_unchosen;

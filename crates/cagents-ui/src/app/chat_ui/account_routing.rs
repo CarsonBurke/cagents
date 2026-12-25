@@ -2156,6 +2156,11 @@ impl Cagents {
         );
         let sender = self.chat_ui.sender.clone();
         let endpoint = self.card_endpoint(card);
+        // An earlier choice of account may have gone through unheard.
+        let moved = automatic
+            .is_none()
+            .then(|| self.moved_chat(card, &source))
+            .flatten();
         cosmic::task::future(async move {
             let result = tokio::task::spawn_blocking(move || {
                 Self::started_chat(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
@@ -2172,9 +2177,16 @@ impl Cagents {
                                 cancel,
                                 wake,
                             ),
-                            None => {
-                                ClientHandle::recover_account(endpoint?, source, replacement, wake)
-                            }
+                            None => ClientHandle::recover_account(
+                                endpoint?,
+                                source,
+                                replacement,
+                                wake.clone(),
+                            )
+                            .or_else(|refused| match moved {
+                                Some(moved) => moved.instead_of(refused, endpoint, wake),
+                                None => Err(refused),
+                            }),
                         }
                         .map(Arc::new)
                     },

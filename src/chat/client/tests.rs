@@ -1329,6 +1329,21 @@ fn a_move_whose_answer_was_lost_is_found_on_its_new_account() {
     );
 }
 
+/// A conversation that can't be resumed because it runs under another chat is
+/// found there, but not another conversation, nor one open in another pane.
+#[test]
+fn a_refused_chat_is_found_where_its_conversation_runs() {
+    let (source, moved) = moved_conversation();
+    let mut other = moved.clone();
+    other.id = TerminalId::new();
+    other.launch.session_id = Some("another-conversation".into());
+    let live = [source.clone(), other, moved.clone()];
+    let nowhere = BTreeSet::new();
+    assert_eq!(runs_as(&source, &live, &nowhere), Some(&moved));
+    assert_eq!(runs_as(&source, &live[..2], &nowhere), None);
+    assert_eq!(runs_as(&source, &live, &BTreeSet::from([moved.id])), None);
+}
+
 /// A look that a daemon never answers, which ends only once the sender goes.
 fn unanswered_look() -> (
     std::sync::mpsc::Sender<()>,

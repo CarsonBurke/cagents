@@ -53,10 +53,35 @@ impl Cagents {
             // to it, with what is typed here.
             return self.reconcile_shared_views();
         }
+        // The conversation couldn't start because it already runs under
+        // another chat, which came back instead (`moved_chat`). The pane takes
+        // it over as after any change of account.
+        if attempt.recovery.is_none()
+            && attempt.shared_attachment.is_none()
+            && let Ok(handle) = &result
+            && handle.authenticated_upgrade_recovery().is_none()
+            && handle.resumed_from().is_none()
+            && let Some(CardKind::Chat(shown)) = self.card_state(target.card).map(|card| &card.kind)
+            && shown.id == attempt.session.id
+            && chat::is_account_recovery(shown, &handle.session())
+        {
+            attempt.recovery = Some(AccountRecovery {
+                source: shown.clone(),
+                committed: false,
+                submit: None,
+            });
+        }
         let (account_source, account_committed, automatic_submit) = match attempt.recovery.take() {
             Some(recovery) => (Some(recovery.source), recovery.committed, recovery.submit),
             None => (None, false, None),
         };
+        // Such an attempt is for the original itself, not for a new chat.
+        // Where the pane couldn't be saved with the other one, nothing was
+        // started that would have to be closed, and no account is gone.
+        let went_on = account_source
+            .as_ref()
+            .is_some_and(|source| source.id == attempt.session.id);
+        let account_source = account_source.filter(|_| result.is_ok() || !went_on);
         let upgrade = result
             .as_ref()
             .ok()
@@ -66,6 +91,12 @@ impl Cagents {
             .ok()
             .and_then(|handle| handle.resumed_from())
             .cloned();
+        // It was running before this attempt, so it isn't this one's to close.
+        let ran_already = upgrade.is_none()
+            && resumed_source.is_none()
+            && result
+                .as_ref()
+                .is_ok_and(|handle| handle.session().id != attempt.session.id);
         if !self.card_state(target.card).is_some_and(|card| {
             card.existence.is_open()
                 && match &card.kind {
@@ -121,6 +152,10 @@ impl Cagents {
                     // A peer removing its pane only detaches this client.
                     drop(handle);
                     Task::none()
+                }
+                Ok(handle) if ran_already => {
+                    drop(handle);
+                    self.reconcile_shared_views()
                 }
                 Ok(handle) => self.retire_chat(target.card, Some(handle), None),
                 Err(_) => {
@@ -600,6 +635,8 @@ impl Cagents {
                         // A saved chat starts its provider this way.
                         | chat::Intent::Start
                 ) && snapshot.read_only_reason.is_none()
+                    // The person sent it to the chat on its earlier account.
+                    && !went_on
                     && (!snapshot.exited || snapshot.provider_parked)
                     && session.launch.session_id == attempt.session.launch.session_id;
                 self.chat_ui.explicit_starts.remove(&target.card);
@@ -701,10 +738,14 @@ impl Cagents {
                 let confirmed = (confirmed_idle_resume || confirmed_reconnect) && !disconnected;
                 let mut idle_resume_action = None;
                 if let Some(runtime) = self.chat_card_runtime_mut(target)
-                    && let Some(&(attempted, _)) = runtime.idle_resume.as_ref()
+                    && let Some(&(attempted, ref pending)) = runtime.idle_resume.as_ref()
                 {
+                    let sent = matches!(pending, IdleResumeAction::Submit { .. });
                     if !confirmed || attempted != target {
                         self.end_idle_resume(attempted);
+                        if went_on && sent {
+                            self.note_cancelled_account_send(target);
+                        }
                     } else if runtime.snapshot.ready || runtime.silently_parked() {
                         idle_resume_action = runtime.take_idle_resume(target);
                     }

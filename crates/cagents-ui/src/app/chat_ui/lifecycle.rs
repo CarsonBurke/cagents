@@ -3971,6 +3971,19 @@ impl Cagents {
         );
         let sender = self.chat_ui.sender.clone();
         let endpoint = self.card_endpoint(card);
+        let moved = (source.is_none()
+            && !terminate_source
+            && shared_attachment.is_none()
+            && pane_start.is_none()
+            && matches!(
+                intent,
+                chat::Intent::Start
+                    | chat::Intent::RetryStart
+                    | chat::Intent::Resume
+                    | chat::Intent::Restore
+            ))
+        .then(|| self.moved_chat(card, &session))
+        .flatten();
         cosmic::task::future(async move {
             let retired = Arc::new(Mutex::new(None));
             let collected = Arc::clone(&retired);
@@ -4000,8 +4013,12 @@ impl Cagents {
                             pane_start,
                             resume_origin,
                             attach_history_resume,
-                            wake,
+                            wake.clone(),
                         )
+                        .or_else(|refused| match moved {
+                            Some(moved) => moved.instead_of(refused, endpoint, wake),
+                            None => Err(refused),
+                        })
                         .map(|handle| {
                             // Background restorations must not queue full bodies
                             // in Ready messages while the UI processes other panes.
