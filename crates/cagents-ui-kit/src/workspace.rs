@@ -1772,12 +1772,16 @@ impl Workspace {
         let Some(current) = self.focused_index() else {
             return Ok(ViewportUpdate::unchanged());
         };
-        let id = self.cards[self.next_shown(current, direction)].id;
+        self.step_to(self.cards[self.next_shown(current, direction)].id)
+    }
+
+    /// Goes to `id`, which stepping from the focused pane led to. That is the
+    /// same pane past an end of the strip, or with no other to step to. It is
+    /// still brought back into view, as any navigation would, but the keyboard
+    /// stays where it is: asking for it again would pull it out of a find bar
+    /// and back to the pane's default control.
+    pub fn step_to(&mut self, id: CardId) -> Result<ViewportUpdate, WorkspaceError> {
         if self.focused == Some(id) {
-            // There is no neighbour past an end of the strip. The pane is
-            // still brought back into view, as any navigation would, but the
-            // keyboard stays where it is: asking for it again would pull it
-            // out of a find bar and back to the pane's default control.
             self.reveal_focused();
             return Ok(self.refresh_visibility(false));
         }

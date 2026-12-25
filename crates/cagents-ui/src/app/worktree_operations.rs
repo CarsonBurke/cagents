@@ -47,12 +47,22 @@ pub(super) struct ActiveWorktreeOperation {
     /// Another window, or this one before it was reopened, started it on the
     /// device. That window opens what it makes; this one only shows it.
     elsewhere: bool,
+    /// The pull request it was for, which changed while the device was lost.
+    /// Whoever asked for it is told so when it is ready.
+    outdated_origin: Option<super::pr_checkout_ui::PrCheckoutOrigin>,
 }
 
 impl ActiveWorktreeOperation {
     #[cfg(test)]
     pub(super) fn pr_cancellation_for_test(&self) -> Option<&CancellationToken> {
         self.token.as_ref()
+    }
+
+    #[cfg(test)]
+    pub(super) fn outdated_origin_for_test(
+        &self,
+    ) -> Option<&super::pr_checkout_ui::PrCheckoutOrigin> {
+        self.outdated_origin.as_ref()
     }
 
     /// One a device was lost during goes on there, and is found again without
@@ -65,6 +75,19 @@ impl ActiveWorktreeOperation {
         self.draft
             .as_ref()
             .and_then(|draft| draft.pr_checkout.as_ref())
+    }
+
+    /// Lets a creation the device was lost during go on without the pull
+    /// request it was for, now closed or, if `changed`, no longer as it was:
+    /// it becomes an ordinary new worktree. Returns whether it does.
+    pub(super) fn outlive_pull_request(&mut self, changed: bool) -> bool {
+        if self.lost {
+            // Trying it again would create it without the pull request's
+            // checks, so the whole draft goes.
+            let origin = self.draft.take().and_then(|draft| draft.pr_checkout);
+            self.outdated_origin = origin.filter(|_| changed);
+        }
+        self.lost
     }
 
     pub(super) fn project(&self) -> ProjectId {
@@ -326,6 +349,7 @@ impl Cagents {
                 losses: 0,
                 taken_on: false,
                 elsewhere: false,
+                outdated_origin: None,
             },
         );
         self.sync_worktree_operation_rows();
@@ -565,7 +589,10 @@ impl Cagents {
         operation.receiver = None;
         let project_id = operation.project;
         let elsewhere = operation.elsewhere;
-        let origin = operation.pr_origin().cloned();
+        let origin = operation
+            .outdated_origin
+            .take()
+            .or_else(|| operation.pr_origin().cloned());
         let repository = operation
             .request
             .as_ref()
@@ -799,6 +826,7 @@ impl Cagents {
                             losses: 0,
                             taken_on: true,
                             elsewhere: false,
+                            outdated_origin: None,
                         },
                     );
                 }
@@ -1017,6 +1045,7 @@ mod tests {
             losses: 0,
             taken_on: false,
             elsewhere: false,
+            outdated_origin: None,
         }
     }
 
@@ -1348,6 +1377,7 @@ mod tests {
                     losses: 0,
                     taken_on: false,
                     elsewhere: false,
+                    outdated_origin: None,
                 },
             );
             let _ = app.cancel_worktree_operation(id);

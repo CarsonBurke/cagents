@@ -43,7 +43,7 @@ pub(super) struct Pages {
     /// began, so successive reads reach every page rather than the first.
     pub(super) hidden_reread_done: BTreeSet<String>,
     /// The request cursor of the page that last delivered each later mark.
-    /// Cursors stay valid while the head, base and viewer do.
+    /// Cursors stay valid while the head, merge base and viewer do.
     pub(super) origin: HashMap<RepoPath, String>,
     /// While `loading`, the page being reread for revalidation; otherwise the
     /// in-flight request is the next unread page at `cursor`.
@@ -195,11 +195,18 @@ impl State {
                         .insert(file.entry.path.clone(), cursor.clone());
                     // Mutations remove revalidation eligibility, including
                     // when their ACK arrives before this older page does.
-                    if file.sync == ViewedSync::Unknown
+                    if matches!(file.sync, ViewedSync::Unknown | ViewedSync::Unlisted)
                         || self.pages.revalidate.remove(&file.entry.path).is_some()
                     {
                         file.viewed = remote.viewer_viewed_state == FileViewedState::Viewed;
                         file.sync = ViewedSync::Settled;
+                    }
+                }
+                if !revalidation && self.pages.cursor.is_none() {
+                    for file in &mut self.files {
+                        if file.sync == ViewedSync::Unknown {
+                            file.sync = ViewedSync::Unlisted;
+                        }
                     }
                 }
                 if let Some(range) = self.range.clone() {
@@ -439,7 +446,7 @@ mod tests {
         assert!(state.files[105].viewed);
         assert_eq!(
             state.files[999].sync,
-            ViewedSync::Unknown,
+            ViewedSync::Unlisted,
             "absent state is not unviewed"
         );
     }
@@ -483,6 +490,78 @@ mod tests {
         assert!(state.pages.seek_unviewed);
         answer(&mut state, vec![remote_file("file-0100.rs", false)], "me");
         assert_eq!(state.selected.as_ref(), Some(&path));
+    }
+
+    /// Some paths GitHub never lists, so no page brings their marks.
+    #[test]
+    fn a_file_github_does_not_list_is_passed_over_and_says_so() {
+        let (mut state, _) = state();
+        drop(state.update(Action::Open(target(1))));
+        let name = |i: usize| format!("src/file-{i:04}.rs");
+        let path = |i: usize| RepoPath::parse(&name(i)).unwrap();
+        let mut snapshot = loaded(
+            (0..103)
+                .map(|i| entry(&name(i), ChangeKind::Modified))
+                .collect(),
+            (0..100).map(|i| remote_file(&name(i), true)).collect(),
+        );
+        snapshot.next_file_cursor = Some("page-2".into());
+        finish_load(&mut state, snapshot.clone());
+        drop(state.update(Action::NextUnviewed));
+        assert!(state.pages.seek_unviewed);
+        answer(
+            &mut state,
+            vec![
+                remote_file(&name(101), false),
+                remote_file(&name(102), true),
+            ],
+            "me",
+        );
+        assert_eq!(state.selected, Some(path(101)));
+
+        let said = format!("{}.", viewed::UNLISTED);
+        drop(state.update(Action::ToggleViewed(path(100))));
+        assert_eq!(state.notice.as_ref(), Some(&said));
+        assert!(!state.pages.hydrate_all);
+        assert!(state.viewed.is_idle());
+        drop(state.update(Action::SelectFile(path(100))));
+        drop(state.update(Action::MarkViewedAndAdvance));
+        assert_eq!(state.selected, Some(path(101)), "it goes on");
+        assert_eq!(state.notice.as_ref(), Some(&said));
+
+        finish_load(&mut state, snapshot);
+        assert_eq!(state.files[100].sync, ViewedSync::Unlisted);
+        let list = state.file_list(false, &crate::shortcut_hints::EditorChords::default());
+        let texts = super::super::tests::element_texts(list);
+        let caption = "GitHub doesn’t list 1 file, so it can’t be marked viewed";
+        assert!(texts.iter().any(|text| text == caption), "{texts:?}");
+        assert!(
+            !texts.iter().any(|text| text.contains("not loaded")),
+            "{texts:?}"
+        );
+
+        // The folder's mark is for the files GitHub has.
+        drop(state.update(Action::SetDirectoryViewed {
+            directory: RepoPath::parse("src").unwrap(),
+            viewed: true,
+        }));
+        assert!(state.files[101].viewed);
+        assert!(!state.files[100].viewed);
+        assert_eq!(
+            directory_tallies(&state.rows, &state.files)[0],
+            Tally {
+                viewed: 102,
+                total: 103,
+                unknown: 0,
+                unlisted: 1,
+            }
+        );
+        drop(state.update(Action::SelectFile(path(101))));
+        drop(state.update(Action::MarkViewedAndAdvance));
+        assert_eq!(
+            state.notice.as_deref(),
+            Some("Every file GitHub lists is viewed.")
+        );
     }
 
     #[test]
@@ -549,6 +628,13 @@ mod tests {
         assert_eq!(state.files[105].sync, ViewedSync::Settled);
         assert!(state.pages.cursor.is_none());
         assert!(state.pages.seen.contains("page-2"));
+        // The base branch moving on changes none of the files.
+        snapshot.context.base_oid = "d".repeat(40);
+        snapshot.range.base_tip = Oid::parse("d".repeat(40)).unwrap();
+        finish_load(&mut state, snapshot.clone());
+        assert!(state.files[105].viewed);
+        assert_eq!(state.files[105].sync, ViewedSync::Settled);
+        assert!(state.pages.cursor.is_none());
         snapshot.context.head_oid = "c".repeat(40);
         snapshot.range.head = Oid::parse(&snapshot.context.head_oid).unwrap();
         finish_load(&mut state, snapshot);

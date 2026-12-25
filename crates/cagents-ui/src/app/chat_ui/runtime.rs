@@ -748,7 +748,7 @@ impl Runtime {
         if self
             .opening_attachment
             .as_ref()
-            .is_some_and(|(_, attachment)| !self.attachments.contains(attachment))
+            .is_some_and(|opening| !self.attachments.contains(&opening.attachment))
         {
             self.opening_attachment = None;
         }
@@ -2004,6 +2004,7 @@ impl Runtime {
             limit_wait: Default::default(),
             limit_ways: Default::default(),
             continuing: Default::default(),
+            has_keyboard: Default::default(),
             cut_off: Default::default(),
             limit_refresh_pending: false,
             visible_limit_episode: None,
@@ -3977,6 +3978,7 @@ impl Runtime {
     /// in place of the one shown: what choosing a subagent's row changes in
     /// the chat itself, apart from resuming history navigation.
     pub(in crate::app) fn select_subagent(&mut self, selected: Option<String>) {
+        self.find_navigation.reader_moved();
         self.find_navigation.cancel_all();
         if selected != self.selected_subagent {
             self.page_previews.clear_sight();

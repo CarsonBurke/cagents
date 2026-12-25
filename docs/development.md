@@ -118,6 +118,21 @@ tests' own build reports for what it compiles; `check:host` covers the daemon's
 whole build. Both the task and the sentinel judge a warning with
 `scripts/cargo_warnings.py`.
 
+A `test:*` lane task says how many tests ran, right after them and
+before the closing Clippy step:
+
+```
+cargo-lane: 27 tests ran: 27 passed, 0 failed (0 ignored, 4210 filtered out)
+```
+
+It exits 1 when a test name matches nothing, or a `--test` target has no tests in
+that lane, though Cargo calls both a pass, and says which name it was. Given
+several names, it catches one that matched nothing only while the output lists
+every test, so not under `--quiet`:
+`cargo-lane: FAILED, no test ran: wrong:: matches none; …`. `test:lib` refuses
+such a name before it runs anything. Quote the count when you report a test run;
+a pipe such as `| tail` hides the exit status.
+
 The development runner (`mise run dev`) and `scripts/native-evidence build`,
 on the build host or in your checkout with `--remote`, run their three
 builds through `scripts/cargo-lane --allow-warnings`: the same rule for
@@ -3189,6 +3204,13 @@ Exit zero confirms a readable snapshot; inspect `checks_state` to decide
 whether CI passed, failed or is pending.
 For GraphQL snapshots, the aggregate check state covers all contexts;
 `checks_complete=false` means the displayed context list stops at 100.
+A cancelled check that a later run of the same workflow, event and name
+replaced is left out. GitHub's own aggregate stays `FAILURE` over it, so when
+the list is complete `checks_state` says what the remaining checks come to.
+If they all passed it is `SUCCESS` only while `mergeStateStatus` is `CLEAN`,
+`HAS_HOOKS` or `UNSTABLE`; otherwise a required check may never have reported,
+and it is `PENDING`. `mergeStateStatus` is GitHub's own and can still say
+`UNSTABLE`.
 Passing checks are counted in `checks_passed` rather than listed: `checks`
 holds only the contexts that are running or have not passed, each with its
 name, state and link (`detailsUrl`, or `targetUrl` and `description`), and
@@ -3680,6 +3702,13 @@ harness, it provides:
   A window opened by a device switch or the app's new-window action appends
   to the log of the window it came from. `stop` ends all the windows and their
   fixture processes.
+- **Losing the graphics device.** A development build destroys its own
+  graphics device when it gets SIGUSR2, at the next frame it draws, and has to
+  replace it as after a driver reset. The driver and other applications don't
+  notice. In a session, send it to every window with
+  `nested sh -c "niri msg --json windows | jq '.[].pid' | sort -u | xargs kill -USR2"`,
+  then move the pointer or type so that a frame is drawn. The log says
+  `The graphics device was lost`, then `Graphics restored`.
 - **UI-only restart.** To measure restored chats while their providers keep
   running, close the app window normally, then run `relaunch` in the same
   session. It reuses the recorded executables through the development runner

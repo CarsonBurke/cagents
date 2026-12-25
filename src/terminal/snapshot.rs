@@ -156,7 +156,6 @@ pub struct CellSnapshot {
     pub foreground: Rgb,
     pub background: Rgb,
     pub style: CellStyle,
-    pub selected: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

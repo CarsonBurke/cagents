@@ -846,7 +846,7 @@ fn request_preview(app: &mut Cagents, target: Target, index: usize) -> uuid::Uui
         .opening_attachment
         .as_ref()
         .unwrap()
-        .0
+        .request
 }
 
 #[test]
@@ -870,6 +870,39 @@ fn only_the_image_opened_last_shows_when_loads_finish_out_of_order() {
             app.chat_runtime_mut(target).unwrap().error.as_deref(),
             Some("could not read it")
         );
+    });
+}
+
+/// The keyboard goes back to the chip whose image was opened, whatever the
+/// reader pressed while it was being read.
+#[test]
+fn an_attached_image_closes_back_to_what_a_key_opened_it_from() {
+    use crate::app::dialog_ui::tests::{key_control, key_press};
+    use keyboard::key::Named;
+    let _admission = attachment_draft::test_admission();
+    chat::attachment_assets::with_test_image(|image| {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let target = draft_with_images(&mut app, "See ", std::slice::from_ref(&image));
+        let press = |id: &str, key| {
+            let id = iced::widget::Id::new(id.to_owned());
+            let button = widget::button::custom(iced::widget::Space::new())
+                .id(id.clone())
+                .on_press(Message::ChatUi(Action::Tick));
+            let window = crate::interaction::window_input(button, true);
+            drop(key_control(window, id, key_press(key)));
+        };
+        press("the chip", Named::Enter);
+        let request = request_preview(&mut app, target, 0);
+        press("something else", Named::Enter);
+        let loaded = images::attachment_preview(&image);
+        drop(app.handle_chat_ui(Action::AttachmentOpened(target, request, loaded)));
+        let keyboard = Some(images::ViewerFocus::Image { ringed: true });
+        drop(app.handle_chat_ui(Action::ImageKeyboard(target, keyboard)));
+        press("the image", Named::Escape);
+        let pane = images::ViewerHost::Pane(target);
+        assert!(app.image_viewer(pane).is_some());
+        let task = app.handle_chat_ui(Action::CloseImage(pane));
+        assert!(task_focuses(task, &iced::widget::Id::new("the chip")).0);
     });
 }
 

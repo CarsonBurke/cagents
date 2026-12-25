@@ -57,6 +57,15 @@ cagents work setup prepare .worktrees/my-feature --skip
   override variables cleared, keeping the worktree and completed copies intact
   if a command fails.
 
+If you made a worktree in the app without trusting its setup commands, open a
+terminal in that worktree to run them:
+
+```sh
+cagents work setup show    # read the commands
+cagents work setup trust   # trust them for this project
+cagents work setup run .   # run them in this worktree
+```
+
 ## What setup copies and runs
 
 `setup` also accepts one string. Each entry is a shell command; entries run in
