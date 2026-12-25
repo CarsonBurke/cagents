@@ -116,6 +116,9 @@ pub(super) struct Goals {
     /// The turn to end once its first item shows that it is the goal's, as a
     /// stop asked before it was known.
     unwanted: Option<String>,
+    /// When Codex answered a stop while none of the goal's turns ran. It can
+    /// have begun one just before, and announce it only after.
+    stopped_at: Option<std::time::Instant>,
     /// Rows that arrived before the answer to the `/goal` that caused them.
     held: Vec<Event>,
 }
@@ -138,6 +141,7 @@ impl Goals {
     /// A message was sent that begins a turn.
     pub(super) fn turn_prompted(&mut self) {
         self.latest_turn = Began::Prompted;
+        self.stopped_at = None;
     }
 
     /// A turn began that no message sent from here is known to have begun. One
@@ -146,9 +150,10 @@ impl Goals {
         self.latest_turn = Began::Unknown;
     }
 
-    /// An item of the latest turn, in the order they came.
+    /// An item of the latest turn, in the order they came. Codex can compact the
+    /// conversation before it takes up the turn's message, so that says nothing.
     pub(super) fn turn_item(&mut self, item: &Value) {
-        if self.latest_turn == Began::Unknown {
+        if self.latest_turn == Began::Unknown && item["type"] != "contextCompaction" {
             self.latest_turn = if item["type"] == "userMessage" {
                 Began::Prompted
             } else {
@@ -307,6 +312,7 @@ impl Codex {
         let id = self.goal_call(request, step)?;
         if starts {
             self.goals.keep_turn();
+            self.goals.stopped_at = None;
             for pending in self.pending.values_mut() {
                 if let Pending::GoalStop { next_turn, .. } = pending {
                     *next_turn = NextTurn::Wanted;
@@ -328,7 +334,11 @@ impl Codex {
             && self.direct_input
             && !self.activity.is_busy()
             && !self.goal_unanswered()
-            && !self.stop_unconfirmed()
+            // Given up or not, the goal is one the reader stopped.
+            && !self
+                .pending
+                .values()
+                .any(|pending| matches!(pending, Pending::GoalStop { .. }))
     }
 
     /// Sets the goal active again, for Codex to begin its next turn. `text`
@@ -375,7 +385,13 @@ impl Codex {
                 if let Err(error) = &result {
                     tracing::debug!(%error, "Codex did not take the goal up again");
                 }
-                return self.send_prompt(text, Vec::new(), PromptMode::Send, step);
+                match self.send_prompt(text, Vec::new(), PromptMode::Send, step) {
+                    Ok(()) => return Ok(()),
+                    Err(message) => step.events.push(Event::Error {
+                        message,
+                        fatal: false,
+                    }),
+                }
             }
         }
         // The actor took this for the start of a turn, which Codex announces.
@@ -612,7 +628,14 @@ impl Codex {
             // The goal can have begun another turn before cagents heard of it.
             // It is the same stop, so a message queued since still goes after
             // it.
-            None => self.end_next_turn(interrupted, next_turn, step)?,
+            None => {
+                if next_turn == NextTurn::End
+                    && self.turn().is_none_or(|turn| Some(turn) == interrupted)
+                {
+                    self.goals.stopped_at = Some(std::time::Instant::now());
+                }
+                self.end_next_turn(interrupted, next_turn, step)?;
+            }
             // It ended before the stop reached it, so nothing goes on.
             Some(error) if has_no_goal(error) => {}
             Some(_) if next_turn == NextTurn::Wanted => {}
@@ -633,14 +656,26 @@ impl Codex {
         let Some(turn) = self.turn().filter(|turn| Some(*turn) != interrupted) else {
             return Ok(());
         };
-        let compacts = self
-            .tracked_compaction
-            .as_ref()
-            .is_some_and(|compaction| compaction.turn.as_deref() == Some(turn));
-        if next_turn == NextTurn::End && !compacts {
+        if next_turn == NextTurn::End && !self.compacts(turn) {
             self.goals.unwanted = Some(turn.to_owned());
         }
         self.end_unwanted_turn(step)
+    }
+
+    /// Whether `turn` is the one a `/compact` began.
+    fn compacts(&self, turn: &str) -> bool {
+        self.tracked_compaction
+            .as_ref()
+            .is_some_and(|compaction| compaction.turn.as_deref() == Some(turn))
+    }
+
+    /// `turn` began, and no message sent from here is known to have begun it.
+    pub(super) fn turn_began_by_itself(&mut self, turn: &str) {
+        self.goals.turn_began();
+        let stopped = self.goals.stopped_at.take();
+        if stopped.is_some_and(|at| at.elapsed() < STOP_WAIT) && !self.compacts(turn) {
+            self.goals.unwanted = Some(turn.to_owned());
+        }
     }
 
     /// Whether the turn under way is one a stop may still end.
