@@ -1695,6 +1695,7 @@ fn a_number_a_tool_call_used_in_another_checkout_is_not_the_chats_own() {
             .map(|(_, key)| key)
     };
     assert!(board.refresh(&projects, key_of, just_polled, 0));
+    let home = std::env::home_dir().unwrap();
     // The repository `#20` is in, in a chat of widgets that ran `commands`,
     // each in its directory.
     let meant = |commands: &[(&str, &str)], inspected: &Inspected, watched: bool| {
@@ -1715,10 +1716,14 @@ fn a_number_a_tool_call_used_in_another_checkout_is_not_the_chats_own() {
         let mut tooled = Tooled::default();
         assert!(tooled.observe(conversation(1), &snapshot(&[]), &snapshot(&items)));
         tooled.locate(|directory| {
-            [("/w/widgets", widgets), ("/w/stats", stats)]
-                .into_iter()
-                .find(|(root, _)| directory.starts_with(root))
-                .map(|(_, project)| project)
+            [
+                ("/w/widgets".into(), widgets),
+                ("/w/stats".into(), stats),
+                (home.join("stats"), stats),
+            ]
+            .into_iter()
+            .find(|(root, _)| directory.starts_with(root))
+            .map(|(_, project)| project)
         });
         let reference = Reference {
             repository: None,
@@ -1742,6 +1747,7 @@ fn a_number_a_tool_call_used_in_another_checkout_is_not_the_chats_own() {
         &[named, ("/w/stats", merge)],
         &[went],
         &[looked],
+        &[("/w/widgets", "cd ~/stats && gh pr view 20")],
         // Only looking at the chat's own says nothing.
         &[looked, ("/w/widgets", "gh pr view 20")],
     ] {

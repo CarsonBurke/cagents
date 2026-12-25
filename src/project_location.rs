@@ -17,6 +17,17 @@ use cagents_repository::git_read;
 pub(crate) use cagents_repository::project_location::GIT_REPOSITORY_ENVIRONMENT;
 pub use cagents_repository::project_location::{GitDirectories, git_directories, lexically_normal};
 
+/// `path` with the `~` it starts with, if any, as the shell reads it.
+pub fn from_home(path: &str) -> PathBuf {
+    path.strip_prefix('~')
+        .filter(|rest| rest.is_empty() || rest.starts_with('/'))
+        .and_then(|rest| {
+            let home = directories::BaseDirs::new()?;
+            Some(home.home_dir().join(rest.trim_start_matches('/')))
+        })
+        .unwrap_or_else(|| path.into())
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub struct ProjectLocation {
     pub key: PathBuf,

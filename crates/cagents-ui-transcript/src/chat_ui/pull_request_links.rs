@@ -60,7 +60,7 @@
 
 use crate::github_identity::{GitHubRepoKey, PullRequestKey};
 use crate::model::ProjectId;
-use crate::project_location::lexically_normal;
+use crate::project_location::{from_home, lexically_normal};
 use crate::pull_request_signals::scope::{
     QUALIFIER_BYTES, Qualifier, qualifier, qualifier_floor, references_within,
 };
@@ -419,7 +419,7 @@ impl Tooled {
                     Reference::Number(number) => {
                         let directory = signal
                             .directory
-                            .map(|directory| lexically_normal(Path::new(&directory)));
+                            .map(|directory| lexically_normal(&from_home(&directory)));
                         changed |= self.used_in.insert((number, directory, worked));
                         continue;
                     }

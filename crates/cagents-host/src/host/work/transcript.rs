@@ -6,7 +6,7 @@
 //! and prose are read; everything else in a line is ignored.
 
 use crate::process::shell_quote;
-use crate::project_location::lexically_normal;
+use crate::project_location::{from_home, lexically_normal};
 use crate::pull_request_signals::{self, Reference, Relation, Signal};
 use serde_json::Value;
 use std::{
@@ -65,17 +65,6 @@ impl Origin {
             });
         lexically_normal(&place)
     }
-}
-
-/// `path` with the `~` it starts with, if any, as the shell reads it.
-fn from_home(path: &str) -> PathBuf {
-    path.strip_prefix('~')
-        .filter(|rest| rest.is_empty() || rest.starts_with('/'))
-        .and_then(|rest| {
-            let home = directories::BaseDirs::new()?;
-            Some(home.home_dir().join(rest.trim_start_matches('/')))
-        })
-        .unwrap_or_else(|| path.into())
 }
 
 /// What a call or line points at, and the files it edited there.
