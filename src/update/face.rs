@@ -62,7 +62,8 @@ pub struct Here {
     /// The version being fetched or tried out.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub preparing: Option<String>,
-    /// The version it goes to, from the press until that has proven itself.
+    /// The version it goes to, from the press until that has proven itself. The
+    /// one that the person goes back to has already, and so only until it runs.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub updating: Option<String>,
     /// The version it came from, until somebody was told that it was updated.
@@ -131,6 +132,7 @@ impl Computer {
 pub enum Button {
     Update { version: String },
     Updating { version: String },
+    GoingBack { version: String },
 }
 
 impl Button {
@@ -138,14 +140,33 @@ impl Button {
         match self {
             Self::Update { version } => format!("Update to {version}"),
             Self::Updating { version } => format!("Updating to {version}"),
+            Self::GoingBack { version } => format!("Going back to {version}"),
         }
     }
+
+    pub fn version(&self) -> &str {
+        let (Self::Update { version } | Self::Updating { version } | Self::GoingBack { version }) =
+            self;
+        version
+    }
+}
+
+/// Whether `version` came out before `other`.
+fn precedes(version: &str, other: &str) -> bool {
+    let read = |version: &str| semver::Version::parse(version).ok();
+    read(version)
+        .zip(read(other))
+        .is_some_and(|(version, other)| version < other)
 }
 
 impl Status {
     pub fn button(&self) -> Option<Button> {
         if let Some(version) = self.here.updating.clone() {
-            return Some(Button::Updating { version });
+            return Some(if precedes(&version, &self.here.running) {
+                Button::GoingBack { version }
+            } else {
+                Button::Updating { version }
+            });
         }
         self.offer.as_ref().map(|offer| Button::Update {
             version: offer.version.clone(),
@@ -174,8 +195,28 @@ impl Status {
 
     /// Said once `here.running` has replaced another version.
     pub fn updated(&self) -> String {
+        let Here {
+            running, updated, ..
+        } = &self.here;
+        if updated.as_ref().is_some_and(|it| precedes(running, it)) {
+            return format!("{running} is back");
+        }
         self.all_run()
-            .unwrap_or_else(|| format!("Updated to {}", self.here.running))
+            .unwrap_or_else(|| format!("Updated to {running}"))
+    }
+
+    /// How it ended to go to `version`, once it has: `Ok` if that runs here,
+    /// and otherwise a sentence.
+    pub fn arrived(&self, version: &str) -> Option<Result<(), String>> {
+        let here = &self.here;
+        if here
+            .went_back
+            .as_ref()
+            .is_some_and(|it| it.version == version)
+        {
+            return self.went_back().map(Err);
+        }
+        (here.running == version && here.updating.is_none()).then_some(Ok(()))
     }
 
     /// Said once the linked computers have followed, if there are any.
@@ -227,7 +268,7 @@ impl Status {
         if let Some(button) = self.button() {
             match button {
                 Button::Update { version } => format!("{version} is ready"),
-                updating @ Button::Updating { .. } => updating.label(),
+                going @ (Button::Updating { .. } | Button::GoingBack { .. }) => going.label(),
             }
         } else if let Some(trouble) = &here.trouble {
             trouble.clone()
@@ -279,6 +320,43 @@ mod tests {
         status.here.updating = Some("0.2.21".into());
         assert_eq!(status.button().unwrap().label(), "Updating to 0.2.21");
         assert_eq!(status.stands(), "Updating to 0.2.21");
+    }
+
+    #[test]
+    fn a_person_goes_back_as_simply() {
+        let mut status = running("0.2.21");
+        status.here.updating = Some("0.2.20".into());
+        assert_eq!(status.button().unwrap().label(), "Going back to 0.2.20");
+        assert_eq!(status.stands(), "Going back to 0.2.20");
+        assert_eq!(status.arrived("0.2.20"), None);
+
+        let mut status = running("0.2.20");
+        status.here.updated = Some("0.2.21".into());
+        assert_eq!(status.updated(), "0.2.20 is back");
+        assert_eq!(status.arrived("0.2.20"), Some(Ok(())));
+    }
+
+    #[test]
+    fn a_version_has_arrived_once_it_has_proven_itself() {
+        let mut status = running("0.2.21");
+        status.here.updating = Some("0.2.21".into());
+        assert_eq!(status.arrived("0.2.21"), None);
+        status.here.updating = None;
+        assert_eq!(status.arrived("0.2.21"), Some(Ok(())));
+
+        let mut status = running("0.2.20");
+        assert_eq!(status.arrived("0.2.21"), None);
+        status.here.went_back = Some(WentBack {
+            version: "0.2.21".into(),
+            reason: String::new(),
+        });
+        assert_eq!(
+            status.arrived("0.2.21"),
+            Some(Err(
+                "cagents 0.2.21 didn't work here, so 0.2.20 is back.".into()
+            ))
+        );
+        assert_eq!(status.arrived("0.2.22"), None);
     }
 
     #[test]

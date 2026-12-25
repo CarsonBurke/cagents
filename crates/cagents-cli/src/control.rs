@@ -1543,7 +1543,7 @@ fn execute_with_model_context(
             command,
             &project_channel_context.unwrap_or_else(ProjectChannelContext::capture),
         ),
-        TopCommand::Update { version } => update::execute(version),
+        TopCommand::Update { version, back } => update::execute(version, back),
         TopCommand::UpdateWorker { job_id } => {
             cagents::update::run_worker(&job_id).map_err(|error| AppError::new("update", error))?;
             Ok(CommandOutput {

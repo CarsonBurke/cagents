@@ -1035,6 +1035,10 @@ pub struct StartUpdate(#[serde(with = "automation_reply_json")] pub StartUpdateR
 pub struct StartUpdateRequest {
     /// The release to update to, or the newest.
     pub version: Option<String>,
+    /// Go back to the version this computer came from, instead. `version` then
+    /// says which one the person was shown, if they were.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub back: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -3490,6 +3494,7 @@ mod tests {
             331,
             &StartUpdate(StartUpdateRequest {
                 version: Some("0.2.21".into()),
+                back: false,
             }),
             &StartUpdateReply(Answer::Newest),
         );

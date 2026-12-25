@@ -681,11 +681,10 @@ impl ControlClient {
     /// daemon that predates it.
     pub fn start_update(
         &mut self,
-        version: Option<String>,
+        request: crate::terminal_ipc::named::StartUpdateRequest,
     ) -> Result<Option<crate::update::direct::Answer>, ControlError> {
-        use crate::terminal_ipc::named::{StartUpdate, StartUpdateRequest};
         let reply = self.request_named_until(
-            StartUpdate(StartUpdateRequest { version }),
+            crate::terminal_ipc::named::StartUpdate(request),
             Instant::now() + crate::update::direct::START_DEADLINE,
         )?;
         Ok(reply.map(|reply| reply.0))

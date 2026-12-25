@@ -954,11 +954,16 @@ fn only_the_person_and_an_agent_with_full_approvals_can_merge_a_pull_request() {
 /// who it is or not. One with Full approvals can.
 #[test]
 fn only_the_person_and_an_agent_with_full_approvals_can_update() {
-    use crate::update::direct::Answer;
+    use crate::{terminal_ipc::named::StartUpdateRequest, update::direct::Answer};
 
     const SOCKET: &str = "CAGENTS_TEST_UPDATING_AGENT_SOCKET";
     // Named, so that nobody asks the release server.
-    let start = |client: &mut ControlClient| client.start_update(Some("9.8.7".into()));
+    let start = |client: &mut ControlClient| {
+        client.start_update(StartUpdateRequest {
+            version: Some("9.8.7".into()),
+            back: false,
+        })
+    };
     let name = thread::current().name().unwrap().to_owned();
     if let Some(socket) = std::env::var_os(SOCKET) {
         let mut unsaid = ControlClient::connect(Path::new(&socket)).unwrap();
