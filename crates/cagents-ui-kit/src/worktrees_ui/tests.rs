@@ -1058,9 +1058,10 @@ fn a_refused_pull_request_says_why_unless_it_is_known() {
 }
 
 /// An unborn branch in the worktrees popover cannot start a new worktree yet;
-/// with a remote configured its grey reason also suggests fetching from it.
+/// its grey reason stays "Commit something first" even when a remote exists
+/// because fetching does not give an unborn `HEAD` branch a commit.
 #[test]
-fn an_unborn_branch_in_worktrees_popover_suggests_fetch_when_a_remote_is_configured() {
+fn an_unborn_branch_in_worktrees_popover_says_commit_something_first() {
     let mut cagents = project("cagents", vec![worktree("/src/cagents", "main", 0)]);
     let item = |project: &SidebarProject| {
         controls(View::new_worktree_from_branch_item(
@@ -1079,22 +1080,10 @@ fn an_unborn_branch_in_worktrees_popover_suggests_fetch_when_a_remote_is_configu
         Some((format!("{title}. Commit something first"), true))
     );
 
-    cagents.default_remote = Some("origin".into());
+    cagents.github_ready = true;
     assert_eq!(
         item(&cagents),
-        Some((
-            format!("{title}. Fetch from origin or commit something first"),
-            true
-        ))
-    );
-
-    cagents.default_remote = Some("upstream".into());
-    assert_eq!(
-        item(&cagents),
-        Some((
-            format!("{title}. Fetch from upstream or commit something first"),
-            true
-        ))
+        Some((format!("{title}. Commit something first"), true))
     );
 
     cagents.worktrees[0].unborn = false;

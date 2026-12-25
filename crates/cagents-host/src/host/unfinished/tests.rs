@@ -1032,6 +1032,40 @@ fn a_picked_mode_outlives_the_daemon() {
     assert!(!handle.has_pick(&resumed));
 }
 
+/// One pick that a later version left keeps nobody else's from being read, and
+/// stays for that version.
+#[test]
+fn a_pick_that_can_not_be_read_is_left_alone() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join(FILE_NAME);
+    let (known, unknown) = (session(Some("known")), session(Some("unknown")));
+    {
+        let (handle, writer) = Handle::at(&path).unwrap();
+        handle.pick_mode("known", "acceptEdits");
+        handle.pick_mode("unknown", "acceptEdits");
+        drop(writer);
+    }
+    let database = rusqlite::Connection::open(&path).unwrap();
+    database
+        .execute_batch("UPDATE picked_modes SET asked = x'01' WHERE conversation = 'unknown'")
+        .unwrap();
+
+    let (handle, writer) = Handle::at(&path).unwrap();
+    assert!(handle.is_picked(&known, "acceptEdits"));
+    assert!(!handle.has_pick(&unknown));
+    handle.mode_seen(&unknown, uuid::Uuid::new_v4(), "acceptEdits");
+    drop(writer);
+
+    let left: Vec<u8> = database
+        .query_row(
+            "SELECT asked FROM picked_modes WHERE conversation = 'unknown'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(left, [1]);
+}
+
 /// Planning is left for a mode again. Only the one that was picked stands.
 #[test]
 fn planning_neither_picks_nor_drops_a_mode() {

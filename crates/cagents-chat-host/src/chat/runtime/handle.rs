@@ -550,6 +550,11 @@ impl Handle {
             Owner::Remote(remote) => remote.already_taken(names),
         }
     }
+    /// Whether a retained helper tracks message names and answers
+    /// [`Self::already_taken`].
+    pub fn takes_once(&self) -> bool {
+        matches!(&self.0, Owner::Remote(remote) if remote.state().takes_once)
+    }
     pub fn accepts_mailbox_evidence(&self) -> bool {
         match &self.0 {
             Owner::Local(_) => true,
@@ -879,6 +884,19 @@ impl Handle {
             self.provider_state(),
             ProviderState::Running | ProviderState::Retiring
         )
+    }
+
+    /// Whether this attachment's provider process is confirmed to have exited
+    /// or been parked (never true for preserved holders, shared servers,
+    /// read-only history attachments, or a helper that may still own work).
+    pub fn provider_confirmed_stopped(&self) -> bool {
+        match &self.0 {
+            Owner::Local(local) => local.provider_confirmed_stopped(),
+            Owner::Remote(remote) => {
+                let state = remote.state();
+                state.completed && !state.owns_work
+            }
+        }
     }
 
     pub fn provider_state(&self) -> ProviderState {
@@ -1679,6 +1697,36 @@ impl Handle {
             }
         }
     }
+    /// Current activity, leading pending request ID, waiting notification
+    /// content, and resident generation sampled atomically under one
+    /// resident-state lock.
+    pub fn attention_state(
+        &self,
+    ) -> (
+        crate::agent::ActivityState,
+        Option<String>,
+        Option<crate::notifications::Content>,
+        u64,
+    ) {
+        match &self.0 {
+            Owner::Local(local) => local.attention_state(),
+            Owner::Remote(remote) => {
+                let state = remote.state();
+                let activity = state.status().0;
+                let leading_request_id =
+                    chat::leading_request(&state.requests).map(|request| request.id.clone());
+                let content = if activity.waits_on_user() {
+                    super::super::notification::waiting_content(
+                        state.title.as_deref(),
+                        &state.requests,
+                    )
+                } else {
+                    None
+                };
+                (activity, leading_request_id, content, state.generation)
+            }
+        }
+    }
     /// How the provider read `action` of the pending request `request_id`
     /// when it asked it: `None` for an action it reads neither way, and for
     /// any action of a retained helper that predates sending its readings.
@@ -2133,5 +2181,7 @@ mod tests {
         assert!(handle.is_completed());
         assert!(handle.failure().is_some());
         assert!(handle.owns_work());
+        assert!(!handle.provider_confirmed_stopped());
+        assert!(Handle::fixture_ended_remote().provider_confirmed_stopped());
     }
 }

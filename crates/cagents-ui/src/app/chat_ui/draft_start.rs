@@ -1933,7 +1933,7 @@ impl Cagents {
         // A message to resume stopped work, held while its conversation
         // reopened, may find it reopened stopped: saved history read without
         // a provider, say. It then takes the pane's way back first. While
-        // nothing can bring one back yet (its history still loading, say),
+        // nothing can bring one back yet (its folder still missing, say),
         // it waits for the change that can, as the message does.
         if !self.chat_start_pending(target.card)
             && self.chat_ui.resuming_on_attach.contains_key(&target.card)
@@ -3176,6 +3176,7 @@ impl Cagents {
                     }
                 }
             }
+            IdleResumeAction::RetrySideQuestion => self.retry_side_question(target),
             IdleResumeAction::PermissionMode { mode, remember } => {
                 if let Some(runtime) = self.chat_runtime_mut(target) {
                     runtime.mode_to_remember = remember.then(|| mode.clone());
