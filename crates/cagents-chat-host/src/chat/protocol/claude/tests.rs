@@ -19423,7 +19423,8 @@ fn a_claude_send_now_handover_waits_for_the_replacement_commands_result() {
     adapter
         .receive(json!({"type":"system","subtype":"session_state_changed","state":"idle"}))
         .unwrap();
-    assert_eq!(adapter.outcome_deadline(), None);
+    // Should nothing follow, Claude Code is asked what it still holds.
+    assert!(adapter.outcome_deadline().is_some());
 
     // The first Stop also takes the waiting message back, once, and Claude
     // Code starts it before it hears so.
@@ -19437,6 +19438,7 @@ fn a_claude_send_now_handover_waits_for_the_replacement_commands_result() {
         assert_eq!(subtypes, requests);
     }
     adapter.receive(lifecycle(replacement, "started")).unwrap();
+    assert_eq!(adapter.outcome_deadline(), None);
     assert!(adapter.interrupt_by_reader().unwrap().writes.is_empty());
     let old = adapter
         .receive(json!({"type":"result","uuid":"older","command_uuid":first,"is_error":false}))

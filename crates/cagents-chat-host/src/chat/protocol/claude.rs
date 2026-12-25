@@ -933,6 +933,10 @@ struct Submission {
     /// A Stop is taking this message out of Claude Code's queue, which would
     /// otherwise start it once the turn ends. It is then [held](Held) here.
     hold: Option<Hold>,
+    /// Claude Code answered that this message isn't in its queue, without
+    /// having said that it started. It may have run, so it never goes again
+    /// and is never handed back as unsent.
+    missing: bool,
 }
 
 /// What becomes of a message a Stop is taking out of Claude Code's queue.
@@ -949,6 +953,25 @@ enum Hold {
 struct Held {
     input: QueuedInput,
     bytes: usize,
+}
+
+/// A turn that made way for a Send now, until a message it made way for
+/// starts.
+struct HandOver {
+    /// The turn's notification key.
+    key: String,
+    /// Claude Code went idle, or lost a message, without starting one: the
+    /// work was cut short and nothing carried it on.
+    stalled: bool,
+}
+
+impl HandOver {
+    fn new(key: String) -> Self {
+        Self {
+            key,
+            stalled: false,
+        }
+    }
 }
 
 /// A written request to send what is queued now.
@@ -1359,10 +1382,10 @@ struct Claude {
     /// What was written for the current request. Until every queued message
     /// has been admitted the request is held back, and this stays empty.
     send_now_request: Option<SendNowRequest>,
-    /// The notification key of a turn that made way for a Send now, while
-    /// the messages it made way for have yet to start. Their turn carries on
-    /// its run and settles it; should none start, this one settles then.
-    hand_over: Option<String>,
+    /// A turn that made way for a Send now, while the messages it made way
+    /// for have yet to start. Their turn carries on its run and settles it;
+    /// should none start, this one settles then.
+    hand_over: Option<HandOver>,
     submissions: HashMap<String, Submission>,
     queued: Vec<chat::QueuedMessage>,
     /// What a Stop took out of `queued`, in the order it waited.
@@ -2960,6 +2983,8 @@ const COMPACTING: &str = "Claude is compacting the conversation";
 /// The status once Claude Code says a compaction failed, until the turn
 /// goes on to something else.
 const COMPACTION_FAILED: &str = "Claude couldn't compact the conversation";
+/// The notice under a message Claude Code lost without saying it started.
+const MAY_NOT_HAVE_GONE: &str = "This message may not have gone";
 /// The status of a turn at work, with nothing more particular to say.
 const WORKING: &str = "Claude is working";
 
@@ -3293,8 +3318,17 @@ impl Claude {
                 if frame["parent_tool_use_id"]
                     .as_str()
                     .is_some_and(|parent| !parent.is_empty())
-                    || !self.matches_turn_command(frame)
                 {
+                    return Ok(());
+                }
+                if state == "idle" && self.hand_over.is_some() {
+                    // It can trail the turn that made way, whichever command
+                    // it names. Should nothing follow, Claude Code is asked
+                    // what it still holds.
+                    self.arm_idle_result_grace();
+                    return Ok(());
+                }
+                if !self.matches_turn_command(frame) {
                     return Ok(());
                 }
                 let exact_command = self.is_turn_prompt(frame["command_uuid"].as_str());
@@ -3306,7 +3340,6 @@ impl Claude {
                         || self.turn_prompt.is_some()
                         || self.execution.is_some()
                         || self.awaiting_courier
-                        || self.hand_over.is_some()
                         || !self.pending.is_empty())
                 {
                     // An untagged idle can trail the previous result while

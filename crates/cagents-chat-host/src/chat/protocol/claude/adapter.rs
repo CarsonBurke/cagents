@@ -110,7 +110,10 @@ impl Adapter for Claude {
         }
         if self.idle_result_deadline().is_some_and(|at| at <= now) {
             self.idle_result = None;
-            if let Some(step) = self.expire_idle_prompt() {
+            if let Some(step) = self
+                .expire_idle_prompt()
+                .or_else(|| self.expire_hand_over())
+            {
                 return Some(step);
             }
         }
@@ -150,7 +153,7 @@ impl Adapter for Claude {
                 self.queued
                     .iter()
                     .filter_map(|message| self.submissions.get(&message.id))
-                    .filter(|submission| submission.admitted)
+                    .filter(|submission| submission.admitted && !submission.missing)
                     .map(|submission| &submission.input),
             )
             .map(QueuedInput::recovery)
@@ -163,7 +166,7 @@ impl Adapter for Claude {
                 && self
                     .submissions
                     .values()
-                    .all(|submission| submission.courier)))
+                    .all(|submission| submission.courier || submission.missing)))
         .then_some(proved)
     }
     fn refresh_visible_context(&mut self, observed: &dyn Fn() -> bool) -> Option<Step> {

@@ -467,6 +467,7 @@ impl Claude {
                     courier,
                     released: false,
                     hold: None,
+                    missing: false,
                 },
             );
         }

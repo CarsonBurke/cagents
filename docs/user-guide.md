@@ -2588,6 +2588,12 @@ still being sent after 30 seconds say **Not gone yet**. Try **Stop**, or `Esc` i
 you have a draft: it asks the agent to end the turn and give them back, which
 takes the agent's answer.
 
+If Claude Code cuts a reply short and then never starts the message, cagents asks
+for the message back. It then waits in the queue until you send it. If Claude
+Code no longer has it, it moves into the conversation with **This message may not
+have gone**. It isn't sent again: check the conversation, then copy it if you
+still need it.
+
 Revising a waiting message means taking it back. The message leaves the queue
 and returns to the composer with its attachments, ahead of anything typed
 since, so the agent cannot start on a message that is being rewritten. `Up`

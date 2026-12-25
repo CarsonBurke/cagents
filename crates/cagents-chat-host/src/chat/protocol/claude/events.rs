@@ -596,8 +596,13 @@ impl Claude {
             ),
             _ => false,
         };
+        // Idle after a turn that made way opens nothing: it says that nothing
+        // has followed.
+        let idle_in_hand_over =
+            self.hand_over.is_some() && kind == "system" && string(&frame, "state") == "idle";
         if !child
             && reports_activity
+            && !idle_in_hand_over
             && frame["command_uuid"]
                 .as_str()
                 .is_some_and(|id| self.retired_prompts.iter().any(|retired| retired == id))
@@ -608,6 +613,18 @@ impl Claude {
             && !child
             && (!self.matches_turn_command(&frame) || !self.new_root_result(frame["uuid"].as_str()))
         {
+            return Ok(step);
+        }
+        if kind == "result"
+            && !child
+            && self.hand_over.is_some()
+            && !self.turn_start.is_started()
+            && frame["command_uuid"].as_str().is_none_or(str::is_empty)
+            && cut_short(&frame)
+        {
+            // The turn that made way has been settled as one Claude Code left
+            // without a result, which this is, late. The messages it made way
+            // for have yet to start.
             return Ok(step);
         }
         if frame["parent_tool_use_id"].is_null() {
@@ -750,6 +767,7 @@ impl Claude {
                         || response["response"]["cancelled"] == false)
                     && let Some(id) = request["message_uuid"].as_str()
                 {
+                    self.lost_in_hand_over(id);
                     if request["_cagents_hold"] == true {
                         // A Stop asked, not the reader: the message was no
                         // longer waiting.
@@ -1357,7 +1375,7 @@ impl Claude {
                 if had_turn || frame["uuid"].as_str().is_some() {
                     TurnBoundary::Settled.publish(&mut step.events);
                 }
-                self.hand_over = handing_over.then(|| format!("claude:{result_id}"));
+                self.hand_over = handing_over.then(|| HandOver::new(format!("claude:{result_id}")));
                 if !handing_over && (had_turn || frame["uuid"].as_str().is_some()) {
                     use crate::notifications::Kind;
                     let key = Some(format!("claude:{result_id}"));
@@ -1560,6 +1578,16 @@ impl Claude {
                             }
                         }
                     } else if matches!(state, "started" | "completed") || dropped {
+                        if !dropped
+                            && self.submissions.get(id).is_some_and(|submission| {
+                                submission.missing && submission.deferred.is_none()
+                            })
+                        {
+                            // It went after all.
+                            step.events.push(Event::ItemsRemoved {
+                                ids: vec![may_not_have_gone_id(id)],
+                            });
+                        }
                         if matches!(state, "started" | "completed")
                             && self.submissions.contains_key(id)
                         {

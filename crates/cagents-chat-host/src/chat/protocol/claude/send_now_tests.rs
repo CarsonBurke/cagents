@@ -460,6 +460,270 @@ fn a_reply_that_made_way_without_a_result_is_not_the_persons_stop() {
     }
 }
 
+/// A run whose turn was cut short for the queued "first", which Claude Code
+/// has yet to start, and the message's ID. The turn ended with its result or,
+/// without `result`, by Claude Code going idle.
+fn handed_over(result: bool) -> (Claude, crate::model::RunId, String) {
+    let mut adapter = Claude {
+        ready: true,
+        async_input: true,
+        send_now_advertised: true,
+        ..Default::default()
+    };
+    let run = crate::model::RunId::new();
+    let sent = adapter
+        .command_for_run(
+            run,
+            Command::Prompt {
+                text: "Check the report".into(),
+                attachments: Vec::new(),
+                mode: PromptMode::Send,
+            },
+        )
+        .unwrap();
+    let prompt = string(&sent.writes[0], "uuid").to_owned();
+    lifecycle(&mut adapter, &prompt, "started");
+    let first = queue(&mut adapter, "first", PromptMode::Queue, true);
+    let asked = adapter.command(Command::SendQueuedNow).unwrap();
+    answer(
+        &mut adapter,
+        &asked,
+        json!({"still_queued":[first],"send_now":"stopped"}),
+    );
+    if result {
+        adapter.receive(late_result()).unwrap();
+    } else {
+        adapter
+            .receive(
+                json!({"type":"user","uuid":"stop-record","parent_tool_use_id":null,
+                "message":{"role":"user","content":[
+                    {"type":"text","text":"[Request interrupted by user]"}]}}),
+            )
+            .unwrap();
+        idle(&mut adapter);
+        expire(&mut adapter);
+    }
+    assert!(adapter.hand_over.is_some() && adapter.activity.is_busy());
+    (adapter, run, first)
+}
+
+/// The result of a turn cut short, which names no message.
+fn late_result() -> Value {
+    json!({"type":"result","subtype":"error_during_execution","is_error":true,
+        "terminal_reason":"aborted_streaming","stop_reason":null,
+        "errors":["[ede_diagnostic] result_type=user"]})
+}
+
+fn lifecycle(adapter: &mut Claude, id: &str, state: &str) -> Step {
+    adapter
+        .receive(json!({"type":"command_lifecycle","command_uuid":id,"state":state}))
+        .unwrap()
+}
+
+fn idle(adapter: &mut Claude) {
+    adapter
+        .receive(json!({"type":"system","subtype":"session_state_changed","state":"idle"}))
+        .unwrap();
+}
+
+/// Lets the grace Claude Code has to go on run out.
+fn expire(adapter: &mut Claude) -> Step {
+    let deadline = adapter.outcome_deadline().expect("a grace is running");
+    adapter.expire_outcome(deadline).unwrap()
+}
+
+/// How `step` says that `run` ended, if it does.
+fn run_outcome(step: &Step, run: crate::model::RunId) -> Option<crate::notifications::Kind> {
+    step.events.iter().find_map(|event| match event {
+        Event::Execution {
+            run: ended,
+            event: crate::agent_execution::ProviderEvent::Finished { outcome },
+        } if *ended == run => Some(*outcome),
+        _ => None,
+    })
+}
+
+/// The messages `step` writes, which Claude Code would run.
+fn sent_messages(step: &Step) -> usize {
+    step.writes
+        .iter()
+        .filter(|write| write["type"] == "user")
+        .count()
+}
+
+/// Claude Code goes idle without starting the message the turn made way for.
+/// It is asked for the message back, which proves that it never ran: that
+/// then waits for the person, and the conversation is free.
+#[test]
+fn a_message_claude_never_starts_comes_back_and_frees_the_conversation() {
+    for result in [true, false] {
+        let (mut adapter, run, first) = handed_over(result);
+        if result {
+            assert_eq!(adapter.outcome_deadline(), None, "nothing says so yet");
+            idle(&mut adapter);
+        }
+        let asked = expire(&mut adapter);
+        assert_eq!(asked.writes.len(), 1);
+        assert_eq!(
+            asked.writes[0]["request"],
+            json!({"subtype":"cancel_async_message","message_uuid":first})
+        );
+        // The time alone ends nothing.
+        assert_eq!(run_outcome(&asked, run), None);
+        assert!(adapter.activity.is_busy());
+        assert_eq!(adapter.outcome_deadline(), None);
+
+        let back = lifecycle(&mut adapter, &first, "cancelled");
+        assert!(back.writes.is_empty(), "nothing is sent by itself");
+        assert_eq!(
+            run_outcome(&back, run),
+            Some(crate::notifications::Kind::Interrupted)
+        );
+        assert!(!adapter.activity.is_busy() && adapter.hand_over.is_none());
+        assert_eq!(adapter.send_now, None);
+        assert_eq!(adapter.held.len(), 1);
+        assert!(adapter.capabilities().queue_holds);
+
+        let again = adapter.command(Command::SendQueuedNow).unwrap();
+        assert_eq!(sent_messages(&again), 1);
+        assert!(adapter.held.is_empty());
+    }
+}
+
+/// Claude Code no longer has the message and never says that it started. It
+/// may have run, so it is shown as one that may not have gone, is neither
+/// sent again nor handed back, and the conversation is free. Pressing Stop
+/// gets the same answer as the daemon's own question.
+#[test]
+fn a_message_claude_lost_is_shown_and_never_sent_again() {
+    for stop_pressed in [false, true] {
+        let (mut adapter, run, first) = handed_over(true);
+        let asked = if stop_pressed {
+            adapter.interrupt_by_reader().unwrap()
+        } else {
+            idle(&mut adapter);
+            expire(&mut adapter)
+        };
+        assert_eq!(
+            asked.writes[0]["request"]["subtype"],
+            "cancel_async_message"
+        );
+        let lost = adapter
+            .receive(
+                json!({"type":"control_response","response":{"subtype":"error",
+                "request_id":asked.writes[0]["request_id"],
+                "error":"Message not found in queue"}}),
+            )
+            .unwrap();
+        // Its start can still be on the way.
+        assert_eq!(run_outcome(&lost, run), None);
+        assert!(adapter.activity.is_busy());
+        assert_eq!(adapter.recovery_queue(), None, "nobody says it is unsent");
+        if stop_pressed {
+            adapter
+                .receive(
+                    json!({"type":"control_response","response":{"subtype":"success",
+                    "request_id":asked.writes[1]["request_id"],
+                    "response":{"still_queued":[]}}}),
+                )
+                .unwrap();
+        }
+
+        let ended = expire(&mut adapter);
+        assert!(ended.writes.is_empty(), "nothing is sent again");
+        assert_eq!(
+            run_outcome(&ended, run),
+            Some(crate::notifications::Kind::Interrupted)
+        );
+        assert!(!adapter.activity.is_busy() && adapter.hand_over.is_none());
+        assert_eq!(adapter.send_now, None);
+        assert!(adapter.queued.is_empty() && adapter.held.is_empty());
+        assert_eq!(adapter.recovery_queue(), Some(Vec::new()));
+        let shown = |wanted: &str| {
+            ended.events.iter().any(|event| match event {
+                Event::Item(item) => match &item.content {
+                    ItemContent::Text { text, .. } => text == wanted,
+                    ItemContent::Delivery { summary, .. } => summary == wanted,
+                    _ => false,
+                },
+                _ => false,
+            })
+        };
+        assert!(shown("first"), "it can be read and copied");
+        assert!(shown(MAY_NOT_HAVE_GONE));
+
+        // Should it start after all, the notice is wrong and goes.
+        let started = lifecycle(&mut adapter, &first, "started");
+        assert!(started.events.contains(&Event::ItemsRemoved {
+            ids: vec![may_not_have_gone_id(&first)],
+        }));
+        assert!(started.writes.is_empty());
+        assert!(adapter.activity.is_busy());
+    }
+}
+
+/// The message can start while Claude Code is being asked for it.
+#[test]
+fn a_message_that_starts_as_it_is_asked_back_carries_the_run_on() {
+    let (mut adapter, run, first) = handed_over(true);
+    idle(&mut adapter);
+    let asked = expire(&mut adapter);
+    lifecycle(&mut adapter, &first, "started");
+    adapter
+        .receive(
+            json!({"type":"control_response","response":{"subtype":"success",
+            "request_id":asked.writes[0]["request_id"],"response":{"cancelled":false}}}),
+        )
+        .unwrap();
+    assert_eq!(adapter.outcome_deadline(), None);
+    let done = adapter
+        .receive(json!({"type":"result","subtype":"success","is_error":false,
+            "terminal_reason":"completed","stop_reason":"end_turn"}))
+        .unwrap();
+    assert_eq!(
+        run_outcome(&done, run),
+        Some(crate::notifications::Kind::Succeeded)
+    );
+    assert!(!adapter.activity.is_busy() && adapter.held.is_empty());
+}
+
+/// Settled as one Claude Code left without a result, the turn that made way
+/// can still get one. It ends neither the run nor the wait for the message.
+#[test]
+fn a_late_result_of_the_turn_that_made_way_ends_nothing() {
+    let (mut adapter, run, first) = handed_over(false);
+    let late = adapter.receive(late_result()).unwrap();
+    assert!(late.events.is_empty());
+    assert!(adapter.hand_over.is_some() && adapter.activity.is_busy());
+    assert!(adapter.outcome_deadline().is_some());
+    lifecycle(&mut adapter, &first, "started");
+    assert_eq!(adapter.execution, Some(run), "its turn carries the run on");
+}
+
+/// The person can take the message back while Claude Code sits idle on it.
+#[test]
+fn a_message_taken_back_after_an_idle_hand_over_frees_the_conversation() {
+    let (mut adapter, run, first) = handed_over(false);
+    let asked = adapter
+        .command(Command::RemoveQueued { id: first.clone() })
+        .unwrap();
+    assert_eq!(asked.writes.len(), 1);
+    let gone = lifecycle(&mut adapter, &first, "cancelled");
+    assert!(
+        gone.events
+            .contains(&Event::QueueRemoval(chat::QueueRemoval {
+                id: first,
+                removed: true,
+            }))
+    );
+    assert_eq!(
+        run_outcome(&gone, run),
+        Some(crate::notifications::Kind::Succeeded)
+    );
+    assert!(!adapter.activity.is_busy() && adapter.held.is_empty());
+    assert_eq!(adapter.send_now, None);
+}
+
 fn finished(step: &Step) -> bool {
     step.events.iter().any(|event| {
         matches!(
