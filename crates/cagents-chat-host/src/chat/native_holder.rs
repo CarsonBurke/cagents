@@ -197,7 +197,7 @@ impl Recovery {
         }) || self
             .server_version
             .as_ref()
-            .is_some_and(|version| !names_a_version(version))
+            .is_some_and(|version| !super::NativeContinuity::names_a_release(version))
         {
             return Err("Native holder has invalid provider confirmation".into());
         }
@@ -379,29 +379,23 @@ fn issued_source_matches(issued: &super::Session, source: &super::Session) -> bo
 /// Codex's initialize response includes its own version in a user agent whose
 /// prefix is the client name supplied by this application. Use that response
 /// from the actual owned server, rather than a separate executable probe that
-/// could race an installation update.
+/// could race an installation update. Of a prerelease or a build of one, this
+/// is the release it belongs to.
 ///
-/// A server that says it outlives its daemon, whatever its version is: one
-/// that turns out to end when its client is gone has lost no more than one
-/// ended on purpose. Every version tried so far goes on with its turn, see
+/// A server that says it outlives its daemon, whatever its version is. Never
+/// compare it with versions this build knows: the holder may be one a later
+/// release left behind, with a Codex that is newer than this build. Every
+/// version tried so far goes on with its turn, see
 /// `crates/cagents-host/tests/codex_continuity_qualification.rs`.
 pub(crate) fn codex_version(user_agent: &str) -> Option<&str> {
-    user_agent
+    let version = user_agent
         .strip_prefix("cagents/")?
         .split_whitespace()
-        .next()
-        .filter(|version| names_a_version(version))
-}
-
-/// Whether this can be a version of Codex. Never compare it with versions
-/// this build knows: the holder may be one a later release left behind, with a
-/// Codex that is newer than this build.
-fn names_a_version(version: &str) -> bool {
-    version.len() <= 64
-        && version.starts_with(|first: char| first.is_ascii_digit())
-        && version
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || b".-+_".contains(&byte))
+        .next()?;
+    let release = version
+        .split_once(['-', '+'])
+        .map_or(version, |(release, _)| release);
+    super::NativeContinuity::names_a_release(release).then_some(release)
 }
 
 #[cfg(test)]
@@ -604,10 +598,12 @@ mod tests {
             ),
             ("cagents/0.153.0 (Linux)", Some("0.153.0")),
             ("cagents/1.0.0 (Linux)", Some("1.0.0")),
-            ("cagents/0.180.0-alpha.3 (Linux)", Some("0.180.0-alpha.3")),
+            ("cagents/0.180.0-alpha.3 (Linux)", Some("0.180.0")),
+            ("cagents/0.180.0+build.7 (Linux)", Some("0.180.0")),
             ("another-client/0.157.1 (Linux)", None),
             ("cagents/ (Linux)", None),
             ("cagents/latest (Linux)", None),
+            ("cagents/-alpha.3 (Linux)", None),
             ("cagents/0.157.1\u{202e} (Linux)", None),
             ("cagents/", None),
             ("", None),
@@ -627,6 +623,8 @@ mod tests {
             assert_eq!(held.is_durable(), version.is_some(), "{user_agent}");
             assert_eq!(held.server_version.as_deref(), version, "{user_agent}");
             held.validate(&boot).unwrap();
+            // Whoever else reads the chat has to agree.
+            assert!(held.source.has_valid_native_continuity(), "{user_agent}");
         }
     }
 

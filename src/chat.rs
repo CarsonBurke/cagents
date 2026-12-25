@@ -818,6 +818,17 @@ impl NativeContinuity {
         self.retained_actor_protocol().is_some()
     }
 
+    /// Whether `version` can be that of a provider in a chat that is
+    /// [`Self::Durable`]: a release's digits and dots. Every version of
+    /// cagents takes a saved chat with any other for damaged.
+    pub fn names_a_release(version: &str) -> bool {
+        !version.is_empty()
+            && version.len() <= 64
+            && version
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || byte == b'.')
+    }
+
     /// Whether this continuity uses the currently supported retained-actor
     /// helper protocol version.
     pub fn is_supported_retained_actor(&self) -> bool {
@@ -1005,11 +1016,7 @@ impl Session {
                         .session_id
                         .as_ref()
                         .is_some_and(|id| !id.is_empty() && id.len() <= 1024)
-                    && !provider_version.is_empty()
-                    && provider_version.len() <= 64
-                    && provider_version
-                        .bytes()
-                        .all(|byte| byte.is_ascii_digit() || byte == b'.')
+                    && NativeContinuity::names_a_release(provider_version)
             }
         }
     }
