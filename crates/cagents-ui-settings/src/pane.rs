@@ -873,7 +873,7 @@ vec![settings_group("", "", fields),            settings_group(
             // strictly, and where one is, shows nowhere else, and matters
             // once there are others to stand in for it.
             let explanation = if context.accounts.iter().any(|(_, choices)| choices.len() > 1) {
-                "When the account you choose runs out, work moves to another. To keep a project on one account, open Accounts and choose “Use for” that project in the account’s menu."
+                "When the account you choose runs out, work moves to another. To keep a project on one account, open the project, then Accounts, and choose “Use for … only” in the account’s menu."
             } else {
                 ""
             };
@@ -3909,7 +3909,7 @@ mod keyboard_table_tests {
         context.accounts = vec![(agent::Provider::Claude, choices(2))];
         assert_eq!(
             detail(&context),
-            "When the account you choose runs out, work moves to another. To keep a project on one account, open Accounts and choose “Use for” that project in the account’s menu."
+            "When the account you choose runs out, work moves to another. To keep a project on one account, open the project, then Accounts, and choose “Use for … only” in the account’s menu."
         );
         for query in [
             "automatic",
