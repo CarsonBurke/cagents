@@ -42,6 +42,16 @@ pub(super) fn image_extension_mime(extension: &str) -> Option<&'static str> {
     }
 }
 
+/// What the inline images of one message to an agent may come to, encoded, so
+/// that the frame it goes in, bounded by the runtime at 32 MiB, has room for
+/// the rest. Those past it go by path.
+pub(super) const MAX_INLINE_IMAGES: usize = 28 * 1024 * 1024;
+
+/// The largest file whose base64 fits in `room` bytes.
+pub(super) fn encodes_within(room: usize) -> u64 {
+    (room / 4 * 3) as u64
+}
+
 /// Reads an image file at `path` for inline transmission when its size is at
 /// most `max_bytes` and its decoded header is a valid PNG, JPEG, GIF, or WebP
 /// within `max_side` pixels per side.

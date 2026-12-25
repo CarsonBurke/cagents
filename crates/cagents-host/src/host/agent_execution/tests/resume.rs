@@ -437,6 +437,28 @@ fn resume_refuses_what_it_cannot_name_exactly() {
     assert!(error.contains("at least 4 characters"), "{error}");
 }
 
+/// An ID that was given out for a session since replaced, and that nothing
+/// lists any more, still names its conversation.
+#[test]
+fn resume_finds_a_conversation_by_an_earlier_sessions_id() {
+    if in_child("resume_finds_a_conversation_by_an_earlier_sessions_id") {
+        return;
+    }
+    let (host, accepted, _) = stopped_agent(crate::daemon::read_boot_id().unwrap());
+    let current = session_of(&host, accepted.agent.id).id;
+    let earlier = crate::model::TerminalId::new();
+    drop(
+        registry(&host)
+            .unwrap()
+            .lock()
+            .unwrap()
+            .succeed(earlier, current, None, |_| false)
+            .unwrap(),
+    );
+    let resumed = resume(&host, earlier.to_string()).unwrap();
+    assert_eq!(resumed.stopped, current, "{resumed:?}");
+}
+
 /// A successor of the agent's conversation that a pane prepared but never
 /// started: prepared again on resume, as the pane does, rather than started
 /// in place.
