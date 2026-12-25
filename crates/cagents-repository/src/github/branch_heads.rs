@@ -79,7 +79,8 @@ fn pull_request_ttl_secs(pr: &PullRequest) -> u64 {
 /// once (e.g. both `open` and `all` in `authored_pull_requests`), the first
 /// copy is kept. When two *distinct* PR numbers share the exact same
 /// `(head_repository, branch, head_oid)`, that key is treated as ambiguous and
-/// skipped so [`GitHubService::resolve_branch_heads`] resolves it directly.
+/// skipped so [`GitHubService::resolve_branch_heads`] resolves it directly, as
+/// it does a merged one read without the repository it merged into.
 pub(super) fn record_discovered_pull_requests<'a>(
     repository: &GitHubRepoKey,
     pull_requests: impl IntoIterator<Item = &'a PullRequest>,
@@ -126,7 +127,7 @@ pub(super) fn record_discovered_pull_requests<'a>(
     let updates: Vec<(String, repo_cache::CachedBranchHead)> = by_key
         .into_iter()
         .filter_map(|(key, pr)| {
-            let pr = pr?;
+            let pr = pr.filter(|pr| pr.state.0 != "MERGED" || pr.base_repository.is_some())?;
             let ttl = pull_request_ttl_secs(pr);
             Some((
                 key,
@@ -742,11 +743,26 @@ mod tests {
         let ambig_two_val = pull_request(32, "shared-head", "sha-dup", "CLOSED");
         let ambig_one = decode_branch_pull_request(ambig_one_val.clone(), &repo).unwrap();
         let ambig_two = decode_branch_pull_request(ambig_two_val.clone(), &repo).unwrap();
-        let merged = open_pr(41, "done-b", "sha-b", "MERGED");
+        let merged = PullRequest {
+            base_repository: Some(crate::github::GitHubBaseRepository {
+                is_fork: false,
+                default_branch_ref: None,
+            }),
+            ..open_pr(41, "done-b", "sha-b", "MERGED")
+        };
+        // Whoever looks this one up may need to know where it merged.
+        let unplaced = open_pr(42, "done-c", "sha-c", "MERGED");
 
         record_discovered_pull_requests(
             &repo,
-            [&open_rich, &open_sparse, &ambig_one, &ambig_two, &merged],
+            [
+                &open_rich,
+                &open_sparse,
+                &ambig_one,
+                &ambig_two,
+                &merged,
+                &unplaced,
+            ],
             &CancellationToken::new(),
         );
 
@@ -780,5 +796,7 @@ mod tests {
         );
         assert_eq!(forge.queries.lock().unwrap().len(), 1);
         assert_eq!(ambig, vec![BranchPullRequest::Missing]);
+        service.resolve_branch_heads(&repo, &[head("done-c", "sha-c")], &CancellationToken::new());
+        assert_eq!(forge.queries.lock().unwrap().len(), 2);
     }
 }

@@ -10,6 +10,24 @@ use crate::{
     worktree_content::{Inspection, Verdict},
 };
 
+/// Whether the `addresses` of a clone's remotes may name more than one
+/// repository. Two that can't be told to be the same one count as two.
+pub(in crate::host::work) fn several_repositories<'a>(
+    addresses: impl IntoIterator<Item = &'a str>,
+) -> bool {
+    let mut addresses = addresses.into_iter();
+    let Some(first) = addresses.next() else {
+        return false;
+    };
+    let named = remote_repository_key(first);
+    addresses.any(|other| {
+        other != first
+            && !named.as_ref().is_some_and(|named| {
+                remote_repository_key(other).is_some_and(|other| other.same_repository(named))
+            })
+    })
+}
+
 /// A clone's remotes, by name and address.
 pub(super) struct Remotes(Vec<(String, String)>);
 
@@ -26,19 +44,8 @@ impl Remotes {
         ))
     }
 
-    /// Whether they may name more than one repository. Two addresses that
-    /// can't be told to be the same one count as two.
     fn several(&self) -> bool {
-        let Some(((_, first), others)) = self.0.split_first() else {
-            return false;
-        };
-        let named = remote_repository_key(first);
-        others.iter().any(|(_, other)| {
-            other != first
-                && !named.as_ref().is_some_and(|named| {
-                    remote_repository_key(other).is_some_and(|other| other.same_repository(named))
-                })
-        })
+        several_repositories(self.0.iter().map(|(_, address)| address.as_str()))
     }
 
     /// Whether `refname` is a branch of `repository`, as a remote has it.
