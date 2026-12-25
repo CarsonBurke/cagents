@@ -531,9 +531,11 @@ private fun BottomPanel(
     // It opens on the request the lists name, which the person tapped the
     // row for, and keeps what it opened on in front: a request that comes
     // later and leads doesn't take its place under the person's finger.
-    val blocked = whyClosed(conversation, watch)
-    val decisions = rememberDecisionSheetState(session, request = leadingRequest) { vm.leftAnswers.leave(session, it, boxShows = blocked == null) }
+    val decisions = rememberDecisionSheetState(session, request = leadingRequest)
     val requests = state.requests
+    val blocked = whyClosed(conversation, watch)
+    val deciding = requests.isNotEmpty() && blocked == null && !decisions.replying
+    decisions.onLeft = { vm.leftAnswers.leave(session, it, boxShows = visible && blocked == null && !deciding) }
     // Not of what is stale: what it lacks may only not have come back yet.
     if (conversation.loaded && !conversation.stale) LaunchedEffect(requests) { decisions.keepOnly(requests) }
     LaunchedEffect(requests.map { it.id }, leadingRequest) {
@@ -547,7 +549,6 @@ private fun BottomPanel(
             watch.showDraft = false
         }
     }
-    val deciding = requests.isNotEmpty() && blocked == null && !decisions.replying
 
     // On the chat's own ground: the message box is what stands out.
     Surface {

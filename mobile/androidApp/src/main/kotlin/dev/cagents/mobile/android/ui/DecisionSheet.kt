@@ -289,8 +289,8 @@ class DecisionSheetState internal constructor(selected: String?) {
 
 /** A [DecisionSheetState] kept for as long as its caller, starting at [request] when given. */
 @Composable
-internal fun rememberDecisionSheetState(key: Any, request: String? = null, onLeft: (LeftAnswer) -> Unit): DecisionSheetState =
-    rememberSaveable(key, saver = DecisionSheetState.Saver) { DecisionSheetState(request) }.also { it.onLeft = onLeft }
+internal fun rememberDecisionSheetState(key: Any, request: String? = null): DecisionSheetState =
+    rememberSaveable(key, saver = DecisionSheetState.Saver) { DecisionSheetState(request) }
 
 /** What the computer serves that a decision uses. */
 data class DecisionFeatures(val typedAnswers: Boolean, val notes: Boolean) {
@@ -623,10 +623,16 @@ private fun DecisionPanel(
         }
     }
     // The field being written in stays in view as the keyboard and the
-    // answer's own button take their room from the request.
+    // answer's own button take their room from the request. Room given back
+    // moves nothing: the person may have scrolled up to read.
     val writing = remember { BringIntoViewRequester() }
     LaunchedEffect(scroll, writing) {
-        snapshotFlow { scroll.viewportSize to scroll.maxValue }.collectLatest { writing.bringIntoView() }
+        var room = 0
+        snapshotFlow { scroll.viewportSize }.collectLatest { now ->
+            val less = now < room
+            room = now
+            if (less) writing.bringIntoView()
+        }
     }
     val onExpand = { state.expandedFor = request.id }
     val inline: @Composable (Modifier) -> Unit = { modifier ->
