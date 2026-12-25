@@ -1448,6 +1448,9 @@ impl MutationReport {
                         "Marked {} resolved{in_loc}, {suffix}.",
                         file_count(self.paths.len())
                     ),
+                    MutationOperation::AddToGitignore => {
+                        format!("Added to .gitignore{in_loc}, but another rule still includes it.")
+                    }
                     _ => format!("Finished{in_loc}, {suffix}."),
                 }
             }
@@ -2082,6 +2085,23 @@ mod report_tests {
         assert_eq!(
             preserve_warn.headline_for(Some("~/repo")),
             "Discarded 1 file in ~/repo, with a warning."
+        );
+
+        let still_included = mutation_report(
+            MutationOperation::AddToGitignore,
+            Ok(MutationOutcome::PartiallyApplied {
+                paths: vec![RepoPath::parse("sub/keep.log").unwrap()],
+                failures: vec![MutationFailure::Path {
+                    path: RepoPath::parse("sub/keep.log").unwrap(),
+                    reason: "“!keep.log” on line 1 of sub/.gitignore includes it".into(),
+                }],
+            }),
+        )
+        .expect("a file that isn't ignored yet produces a report");
+        assert_eq!(
+            still_included.into_single_text(None),
+            "Added to .gitignore, but another rule still includes it.\n\
+             sub/keep.log: “!keep.log” on line 1 of sub/.gitignore includes it"
         );
 
         // Duplicate failed paths are deduplicated before computing totals.

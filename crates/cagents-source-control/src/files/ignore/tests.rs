@@ -1,5 +1,5 @@
 use super::*;
-use cagents::repository::test_fixture::git::{git, git_output};
+use cagents::repository::test_fixture::git::{git, git_output, service};
 use std::fs;
 use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::PermissionsExt as _;
@@ -9,9 +9,14 @@ fn named(name: &[u8]) -> RepoPath {
     RepoPath::from_bytes(name).unwrap()
 }
 
+fn outcome(worktree: &Path, name: &[u8]) -> MutationOutcome {
+    let token = CancellationToken::new();
+    add_to_gitignore(&service(), worktree, named(name), None, &token).unwrap()
+}
+
 fn added(worktree: &Path, name: &[u8]) {
     assert_eq!(
-        add_to_gitignore(worktree, named(name), None).unwrap(),
+        outcome(worktree, name),
         MutationOutcome::Applied {
             paths: vec![named(name)]
         }
@@ -19,7 +24,7 @@ fn added(worktree: &Path, name: &[u8]) {
 }
 
 fn refusal(worktree: &Path, name: &[u8]) -> String {
-    match add_to_gitignore(worktree, named(name), None).unwrap() {
+    match outcome(worktree, name) {
         MutationOutcome::NotApplied {
             failure: MutationFailure::Rejected { reason },
         } => reason,
@@ -121,8 +126,8 @@ fn git_ignores_the_file_or_folder_asked_for_and_no_other() {
 
 #[test]
 fn the_rules_keep_their_line_endings_and_a_missing_last_one() {
-    let work = tempfile::tempdir().unwrap();
-    let rules = work.path().join(NAME);
+    let (_directory, work) = repository();
+    let rules = work.join(NAME);
     let cases: [(&[u8], &[u8]); 8] = [
         (b"", b"/a.log\n"),
         (b"x\n", b"x\n/a.log\n"),
@@ -136,7 +141,7 @@ fn the_rules_keep_their_line_endings_and_a_missing_last_one() {
     ];
     for (before, after) in cases {
         fs::write(&rules, before).unwrap();
-        added(work.path(), b"a.log");
+        added(&work, b"a.log");
         let written = fs::read(&rules).unwrap();
         assert_eq!(written, after, "{}", before.escape_ascii());
     }
@@ -144,24 +149,80 @@ fn the_rules_keep_their_line_endings_and_a_missing_last_one() {
 
 #[test]
 fn an_existing_file_keeps_its_mode_and_one_that_cannot_be_edited_is_left() {
-    let work = tempfile::tempdir().unwrap();
-    let rules = work.path().join(NAME);
+    let (_directory, work) = repository();
+    let rules = work.join(NAME);
     let mode = |mode| fs::set_permissions(&rules, fs::Permissions::from_mode(mode)).unwrap();
     fs::write(&rules, "x\n").unwrap();
     mode(0o640);
-    added(work.path(), b"a.log");
+    added(&work, b"a.log");
     let metadata = fs::metadata(&rules).unwrap();
     assert_eq!(metadata.permissions().mode() & 0o777, 0o640);
 
     mode(0o440);
-    assert_eq!(refusal(work.path(), b"b.log"), ".gitignore is read-only.");
+    assert_eq!(refusal(&work, b"b.log"), ".gitignore is read-only.");
     assert_eq!(fs::read(&rules).unwrap(), b"x\n/a.log\n");
 
-    assert!(refusal(work.path(), b"line\nbreak").contains("line break"));
+    assert!(refusal(&work, b"line\nbreak").contains("line break"));
 
     fs::remove_file(&rules).unwrap();
-    fs::write(work.path().join("shared"), "x\n").unwrap();
+    fs::write(work.join("shared"), "x\n").unwrap();
     std::os::unix::fs::symlink("shared", &rules).unwrap();
-    assert!(refusal(work.path(), b"b.log").contains("is a link"));
-    assert_eq!(fs::read(work.path().join("shared")).unwrap(), b"x\n");
+    assert!(refusal(&work, b"b.log").contains("is a link"));
+    assert_eq!(fs::read(work.join("shared")).unwrap(), b"x\n");
+}
+
+/// NFS, sshfs and older ZFS have no rename that refuses to replace.
+#[test]
+fn a_first_gitignore_is_made_without_an_exclusive_rename() {
+    let (_directory, work) = repository();
+    let _fault = fs_safety::fixture_no_exclusive_rename();
+    added(&work, b"a.log");
+    assert_eq!(fs::read(work.join(NAME)).unwrap(), b"/a.log\n");
+    let mut names: Vec<_> = fs::read_dir(&work)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    names.sort();
+    assert_eq!(names, [".git", NAME], "nothing temporary is left");
+}
+
+#[test]
+fn a_nearer_rule_that_still_includes_the_file_is_named() {
+    let (_directory, work) = repository();
+    fs::create_dir(work.join("sub")).unwrap();
+    fs::write(work.join("sub/keep.log"), "").unwrap();
+    fs::write(work.join("sub").join(NAME), "*.tmp\n!keep.log\n").unwrap();
+    // The second time the rule is there already, and changes as little.
+    for _ in 0..2 {
+        assert_eq!(
+            outcome(&work, b"sub/keep.log"),
+            MutationOutcome::PartiallyApplied {
+                paths: vec![named(b"sub/keep.log")],
+                failures: vec![MutationFailure::Path {
+                    path: named(b"sub/keep.log"),
+                    reason: "“!keep.log” on line 2 of sub/.gitignore includes it".into(),
+                }],
+            }
+        );
+        assert_eq!(fs::read(work.join(NAME)).unwrap(), b"/sub/keep.log\n");
+    }
+}
+
+/// Git reads the index's rules where a sparse checkout left the file out, and
+/// none where someone deleted it.
+#[test]
+fn a_gitignore_left_out_of_the_checkout_keeps_its_rules() {
+    for (sparse, expected) in [(true, &b"*.key\n/a.log\n"[..]), (false, b"/a.log\n")] {
+        let (_directory, work) = repository();
+        let rules = work.join(NAME);
+        fs::write(&rules, "*.key\n").unwrap();
+        git(&work, &["add", NAME]);
+        git(&work, &["commit", "-m", "Ignore keys"]);
+        if sparse {
+            git(&work, &["update-index", "--skip-worktree", NAME]);
+        }
+        fs::remove_file(&rules).unwrap();
+        added(&work, b"a.log");
+        assert_eq!(fs::read(&rules).unwrap(), expected, "sparse: {sparse}");
+    }
 }

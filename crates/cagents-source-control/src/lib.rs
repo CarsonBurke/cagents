@@ -262,9 +262,9 @@ fn run<E: ProcessExecutor>(
         RepositoryRequest::PushPreview { request, commit } => {
             RepositoryReply::PushPreview(service.push_preview(&request, &commit, cancellation)?)
         }
-        RepositoryRequest::AddToGitignore { worktree, path } => {
-            RepositoryReply::Mutation(add_to_gitignore(&worktree, path, checkout)?)
-        }
+        RepositoryRequest::AddToGitignore { worktree, path } => RepositoryReply::Mutation(
+            add_to_gitignore(service, &worktree, path, checkout, cancellation)?,
+        ),
     })
 }
 

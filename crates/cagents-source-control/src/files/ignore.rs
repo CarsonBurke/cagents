@@ -3,7 +3,10 @@
 use super::open_root;
 use cagents::fs_safety::{self, FileRevision, Root};
 use cagents::repository::editor_file::{MAX_EDITABLE_FILE_BYTES, publish_replacement};
-use cagents::repository::{MutationFailure, MutationOutcome, RepoPath, RepositoryError};
+use cagents::repository::{
+    CancellationToken, IndexTag, MutationFailure, MutationOutcome, ProcessExecutor, RepoPath,
+    RepositoryError, RepositoryService, git_failure, parse_tagged_index_paths,
+};
 use std::io::Write as _;
 use std::path::Path;
 
@@ -92,7 +95,7 @@ fn create(root: &Root, rules: &[u8]) -> Result<(), String> {
         .and_then(|()| file.sync_all())
         .map_err(|error| error.to_string())
         .and_then(|()| {
-            fs_safety::rename_new_within(root, &temporary, NAME.as_ref())
+            fs_safety::publish_new_between(root, &temporary, root, NAME.as_ref())
                 .map_err(|error| error.to_string())
         });
     if written.is_err() {
@@ -101,14 +104,90 @@ fn create(root: &Root, rules: &[u8]) -> Result<(), String> {
     written
 }
 
-fn add(root: &Root, path: &RepoPath) -> Result<(), String> {
+/// The rules Git reads where the checkout has no `.gitignore`: the index's,
+/// if a sparse checkout left the file out, and otherwise none.
+fn left_out<E: ProcessExecutor>(
+    service: &RepositoryService<E>,
+    worktree: &Path,
+    cancellation: &CancellationToken,
+) -> Result<Vec<u8>, RepositoryError> {
+    let tagged = service.run_checked(
+        &service.git_literal_read(worktree, ["ls-files", "-t", "-z", "--", NAME]),
+        cancellation,
+    )?;
+    let left_out = parse_tagged_index_paths(&tagged.stdout)?
+        .iter()
+        .any(|(_, tag)| *tag == IndexTag::SkipWorktree);
+    if !left_out {
+        return Ok(Vec::new());
+    }
+    let entry = format!(":0:{NAME}");
+    let rules = service.run_checked(
+        &service.git_literal_read(worktree, ["cat-file", "blob", entry.as_str()]),
+        cancellation,
+    )?;
+    Ok(rules.stdout)
+}
+
+/// Why Git still doesn't ignore `path`, or `None` if it does.
+fn still_included<E: ProcessExecutor>(
+    service: &RepositoryService<E>,
+    worktree: &Path,
+    path: &RepoPath,
+    cancellation: &CancellationToken,
+) -> Result<Option<String>, RepositoryError> {
+    // As in `Index::untracked_refusal`: a "./" prefix keeps ":(top)x" literal.
+    let input = [&b"./"[..], path.as_bytes(), b"\0"].concat();
+    let arguments = [
+        "check-ignore",
+        "--no-index",
+        "--verbose",
+        "--non-matching",
+        "-z",
+        "--stdin",
+    ];
+    let command = service.git_read(worktree, arguments).stdin(input);
+    let output = service.run(&command, cancellation)?;
+    // One says that no rule matched.
+    if !matches!(output.exit_code, Some(0 | 1)) {
+        return Err(git_failure(&command, output).into());
+    }
+    let mut fields = output.stdout.split(|&byte| byte == 0);
+    let (Some(source), Some(line), Some(rule)) = (fields.next(), fields.next(), fields.next())
+    else {
+        return Err(RepositoryError::InvalidOutput {
+            field: "check_ignore",
+            reason: "it said nothing of the path".into(),
+        });
+    };
+    Ok(if rule.is_empty() {
+        Some("Git found no rule that ignores it".into())
+    } else if rule.starts_with(b"!") {
+        let [source, line, rule] = [source, line, rule].map(String::from_utf8_lossy);
+        Some(format!("“{rule}” on line {line} of {source} includes it"))
+    } else {
+        None
+    })
+}
+
+fn add<E: ProcessExecutor>(
+    service: &RepositoryService<E>,
+    worktree: &Path,
+    root: &Root,
+    path: &RepoPath,
+    cancellation: &CancellationToken,
+) -> Result<(), String> {
     let pattern = pattern(path)
         .ok_or_else(|| format!("{NAME} can't hold a name with a line break in it."))?;
     let current = read(root)?;
-    let rules = current
-        .as_ref()
-        .map_or(&[][..], |(rules, _)| rules.as_slice());
-    let Some(rules) = with_pattern(rules, &pattern) else {
+    let rules = match &current {
+        Some((rules, _)) => with_pattern(rules, &pattern),
+        // A file made without them would end the rules the index holds.
+        None => left_out(service, worktree, cancellation)
+            .map(|rules| with_pattern(&rules, &pattern))
+            .map_err(|error| format!("Couldn't read {NAME}: {error}"))?,
+    };
+    let Some(rules) = rules else {
         return Ok(());
     };
     // Once the rules are in place, a failed directory sync takes nothing back.
@@ -139,11 +218,14 @@ fn add(root: &Root, path: &RepoPath) -> Result<(), String> {
 /// if there is none. `checkout` is the worktree the caller selected and
 /// locked; without one the worktree is opened here.
 ///
-/// A `.gitignore` nearer the file still has the last word.
-pub fn add_to_gitignore(
+/// A `.gitignore` nearer the file still has the last word. The outcome is then
+/// [`MutationOutcome::PartiallyApplied`], and names its rule.
+pub fn add_to_gitignore<E: ProcessExecutor>(
+    service: &RepositoryService<E>,
     worktree: &Path,
     path: RepoPath,
     checkout: Option<&Root>,
+    cancellation: &CancellationToken,
 ) -> Result<MutationOutcome, RepositoryError> {
     let opened;
     let root = match checkout {
@@ -153,10 +235,20 @@ pub fn add_to_gitignore(
             &opened
         }
     };
-    Ok(match add(root, &path) {
-        Ok(()) => MutationOutcome::Applied { paths: vec![path] },
-        Err(reason) => MutationOutcome::NotApplied {
+    if let Err(reason) = add(service, worktree, root, &path, cancellation) {
+        return Ok(MutationOutcome::NotApplied {
             failure: MutationFailure::Rejected { reason },
+        });
+    }
+    // The rule is in place, whether or not Git can say what came of it. A
+    // failure to ask is in the log already.
+    let included = still_included(service, worktree, &path, cancellation).unwrap_or_default();
+    let paths = vec![path.clone()];
+    Ok(match included {
+        None => MutationOutcome::Applied { paths },
+        Some(reason) => MutationOutcome::PartiallyApplied {
+            paths,
+            failures: vec![MutationFailure::Path { path, reason }],
         },
     })
 }
