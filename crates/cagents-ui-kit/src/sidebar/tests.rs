@@ -19697,6 +19697,7 @@ fn a_stopped_folder_search_says_how_far_it_searched() {
                     stopped,
                     skipped_folders,
                 },
+                ..FolderListing::default()
             }),
         );
         let model = panel_model().with_source_control(Some(source));

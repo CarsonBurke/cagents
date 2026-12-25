@@ -864,12 +864,14 @@ pub(super) fn folder_read(
         files,
         hidden,
         coverage,
+        folder_errors,
     } = read?;
     let listing = FolderListing {
         query,
         files,
         hidden,
         coverage,
+        folder_errors,
     };
     if previous == Some(&listing) {
         return Ok(None);
@@ -893,7 +895,6 @@ fn read_local_folder(
     with_expanded_folders(files, expanded, cancellation, |path| {
         repository_widget::load_directory_listing(root, path)
     })
-    .map(repository_widget::FileMatches::listing)
 }
 
 fn read_device_folder(
@@ -907,22 +908,29 @@ fn read_device_folder(
         return folders.search(root, query, cancellation);
     }
     let files = folders.listing(root, Path::new(""), true)?;
-    with_expanded_folders(files, expanded, cancellation, |path| {
+    let mut listing = with_expanded_folders(files, expanded, cancellation, |path| {
         folders.listing(root, path, true)
-    })
-    .map(repository_widget::FileMatches::listing)
+    })?;
+    // A lost device says nothing of the folders it was asked for.
+    if folders.lost()
+        && let Some((_, lost)) = listing.folder_errors.pop_last()
+    {
+        return Err(lost);
+    }
+    Ok(listing)
 }
 
 /// Adds each expanded folder's entries to a folder project's top listing.
 /// A folder is read only while the listing still shows it, parents first,
 /// so one removed while it was open, by an agent say, closes instead of
-/// failing every later read.
+/// failing every later read. One that can't be read says so in its place.
 fn with_expanded_folders(
     mut files: Vec<repository_widget::RepositoryFile>,
     expanded: &[PathBuf],
     cancellation: &CancellationToken,
     mut list: impl FnMut(&Path) -> Result<Vec<repository_widget::RepositoryFile>, String>,
-) -> Result<Vec<repository_widget::RepositoryFile>, String> {
+) -> Result<repository_widget::FileMatches, String> {
+    let mut folder_errors = std::collections::BTreeMap::new();
     let mut expanded = expanded.iter().collect::<Vec<_>>();
     expanded.sort_by_key(|path| path.components().count());
     let mut shown = files
@@ -937,7 +945,14 @@ fn with_expanded_folders(
         if !shown.contains(path.as_path()) {
             continue;
         }
-        let entries = list(path)?;
+        let entries = match list(path) {
+            Ok(entries) => entries,
+            Err(error) => {
+                let folder = RepoPath::parse(path).map_err(|invalid| invalid.to_string())?;
+                folder_errors.insert(folder, error);
+                continue;
+            }
+        };
         shown.extend(
             entries
                 .iter()
@@ -946,7 +961,10 @@ fn with_expanded_folders(
         );
         files.extend(entries);
     }
-    Ok(files)
+    Ok(repository_widget::FileMatches {
+        folder_errors,
+        ..repository_widget::FileMatches::listing(files)
+    })
 }
 
 /// [`repository_widget::expand_ignored_directories`] for a device's
@@ -1154,7 +1172,7 @@ mod tests {
             PathBuf::from("docs"),
         ];
         let mut listed = Vec::new();
-        let files = with_expanded_folders(top, &expanded, &CancellationToken::new(), |path| {
+        let listing = with_expanded_folders(top, &expanded, &CancellationToken::new(), |path| {
             listed.push(path.to_path_buf());
             match path.to_str().unwrap() {
                 "docs" => Ok(vec![entry("docs/guides", true)]),
@@ -1167,8 +1185,10 @@ mod tests {
             listed,
             [PathBuf::from("docs"), PathBuf::from("docs/guides")]
         );
+        assert!(listing.folder_errors.is_empty());
         assert_eq!(
-            files
+            listing
+                .files
                 .iter()
                 .map(|file| file.path.as_path())
                 .collect::<Vec<_>>(),
@@ -1179,6 +1199,55 @@ mod tests {
                 Path::new("docs/guides/start.md"),
             ]
         );
+    }
+
+    /// An open folder that can't be read says so in its place, and leaves the
+    /// rest of the project on screen. A retry that fails the same way puts
+    /// the reason back.
+    #[test]
+    fn an_unreadable_open_folder_leaves_the_rest_of_the_project_listed() {
+        let entry = |path: &str, directory| repository_widget::RepositoryFile {
+            path: path.into(),
+            directory,
+            ..Default::default()
+        };
+        let read = || {
+            with_expanded_folders(
+                vec![entry("docs", true), entry("locked", true)],
+                &[PathBuf::from("locked"), PathBuf::from("docs")],
+                &CancellationToken::new(),
+                |path| match path.to_str().unwrap() {
+                    "docs" => Ok(vec![entry("docs/start.md", false)]),
+                    _ => Err("Permission denied".into()),
+                },
+            )
+        };
+        let key = ActiveWorktreeKey {
+            project_id: crate::model::ProjectId::new(),
+            worktree_id: crate::model::WorktreeId::new(),
+            canonical_path: "/notes".into(),
+        };
+        let locked = repo_path("locked");
+        let mut panel = folder_read(key.clone(), None, String::new(), read())
+            .unwrap()
+            .expect("a first read builds the panel");
+        assert!(
+            panel
+                .files
+                .iter()
+                .any(|row| row.path == repo_path("docs/start.md"))
+        );
+        assert_eq!(
+            panel.ignored_directory_errors().get(&locked).unwrap(),
+            "Permission denied"
+        );
+
+        panel.retry_ignored_directories();
+        let shown = panel.folder_listing().cloned();
+        let again = folder_read(key, shown.as_deref(), String::new(), read())
+            .unwrap()
+            .expect("the panel no longer says why");
+        assert!(again.ignored_directory_errors().contains_key(&locked));
     }
 
     fn unstaged(path: &str) -> ChangedPath {

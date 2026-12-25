@@ -1223,7 +1223,7 @@ impl Application for Editor {
                         && matches!(
                             &action,
                             RepositoryAction::FilesLoaded { result: Ok(_), .. }
-                                | RepositoryAction::DirectoryListed { result: Ok(_), .. }
+                                | RepositoryAction::DirectoryListed { .. }
                         );
                     let task = tab
                         .runtime
@@ -1263,6 +1263,7 @@ impl Application for Editor {
                                 key,
                                 std::sync::Arc::new(FolderListing {
                                     files: tab.runtime.listed_files().to_vec(),
+                                    folder_errors: tab.runtime.directory_errors().clone(),
                                     ..FolderListing::default()
                                 }),
                             ),
@@ -1841,6 +1842,7 @@ impl Application for Editor {
                         SidebarAction::ToggleDirectory { path, .. } => {
                             tab.pending_sidebar_focus = None;
                             if tab.navigation.directory_is_expanded(&path) {
+                                tab.runtime.retry_failed_directory(&path);
                                 repository_task(
                                     tab.runtime.list_directory(id, path.as_path().to_path_buf()),
                                 )

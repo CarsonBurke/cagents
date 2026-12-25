@@ -20,8 +20,8 @@ use crate::{
     device_folders::DeviceSession,
     device_service::FileSaveFailure,
     editor::{
-        FileContent, FileIoError, LoadedFile, MAX_EDITABLE_FILE_BYTES, OversizeKind, PdfTone,
-        PdfZoom, ReadOnlyReason, SaveDurability, SaveOutcome,
+        FileContent, FileIoError, LoadedFile, MAX_EDITABLE_FILE_BYTES, OversizeKind, PdfView,
+        ReadOnlyReason, SaveDurability, SaveOutcome,
     },
     file_watch::FileWatch,
     fs_safety::FileRevision,
@@ -50,6 +50,12 @@ pub trait DeviceFiles: Send + Sync + fmt::Debug {
     /// Reports changes to its files.
     fn watch(&self) -> Option<FileWatch> {
         None
+    }
+
+    /// Whether asking again may be answered, so that a failed read is worth
+    /// trying again.
+    fn may_answer(&self) -> bool {
+        true
     }
 }
 
@@ -97,6 +103,10 @@ impl DeviceFiles for UnreachableDevice {
             message: self.message.clone(),
             outcome_unknown: false,
         })
+    }
+
+    fn may_answer(&self) -> bool {
+        false
     }
 }
 
@@ -161,7 +171,7 @@ pub(super) fn read(
     session: &mut dyn DeviceSession,
     worktree: &Path,
     path: &Path,
-    tone: PdfTone,
+    view: PdfView,
 ) -> Result<(LoadedFile, Option<FileRevision>), FileIoError> {
     crate::editor::validate_repo_path(path)?;
     for _ in 0..READ_ATTEMPTS {
@@ -218,7 +228,7 @@ pub(super) fn read(
             offset: bytes.len() as u64,
         };
         let whole = if document {
-            rest.document(bytes, tone)?
+            rest.document(bytes, view)?
         } else {
             let mut contents = Vec::with_capacity(total as usize);
             contents.extend_from_slice(&bytes);
@@ -310,9 +320,9 @@ impl Parts<'_> {
     }
 
     /// Keeps a private copy of the document whose first part is `first`,
-    /// and renders its first page from that copy, as a document on this
+    /// and renders the page `view` names from that copy, as a document on this
     /// computer is rendered from its own file.
-    fn document(&mut self, first: Vec<u8>, tone: PdfTone) -> Result<Whole, FileIoError> {
+    fn document(&mut self, first: Vec<u8>, view: PdfView) -> Result<Whole, FileIoError> {
         let mut changed = false;
         let copy = crate::device_service::file_download::keep_copy(self.source, |file| {
             let keep = |file: &mut std::fs::File, bytes: &[u8]| {
@@ -333,15 +343,15 @@ impl Parts<'_> {
             return Ok(Whole::Changed);
         }
         let copy = copy.map_err(FileIoError::Device)?;
-        let content = match crate::editor::render_document_page(&copy, 0, tone, PdfZoom::default())
-        {
-            Ok(crate::editor::DocumentPage { pages, page, .. }) => FileContent::Pdf {
-                pages,
-                page,
-                copy: Some(copy),
-            },
-            Err(reason) => FileContent::ReadOnly(ReadOnlyReason::Document(reason)),
-        };
+        let content =
+            match crate::editor::render_document_page(&copy, view.page, view.tone, view.zoom) {
+                Ok(crate::editor::DocumentPage { pages, page, .. }) => FileContent::Pdf {
+                    pages,
+                    page,
+                    copy: Some(copy),
+                },
+                Err(reason) => FileContent::ReadOnly(ReadOnlyReason::Document(reason)),
+            };
         Ok(Whole::Read(LoadedFile {
             source: self.source.to_owned(),
             content,

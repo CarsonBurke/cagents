@@ -100,7 +100,7 @@ use crate::{
         styled_line_spans,
     },
     editor::{
-        FileContent, FileIoError, LinkRefusal, LoadedFile, OversizeKind, ReadOnlyReason,
+        FileContent, FileIoError, LinkRefusal, LoadedFile, OversizeKind, PdfView, ReadOnlyReason,
         SaveDurability, SaveOutcome,
         language::{self, DocumentLanguage},
     },
@@ -1486,7 +1486,8 @@ impl RepositoryAction {
     ///
     /// User input aimed at a pane behind a modal is refused, whereas dropping
     /// a completion strands whatever it completes (for example, a dropped
-    /// `PdfPageRendered` leaves the viewer reading "Rendering page", and a
+    /// `PdfPageRendered` leaves the viewer reading "Rendering page", a dropped
+    /// `DiffWrapMeasured` leaves the comparison's lines unwrapped, and a
     /// dropped `FileListUnchanged` or `DirectoryListed` strands the file list
     /// behind its debounce).
     pub fn allowed_while_modal(&self) -> bool {
@@ -1502,6 +1503,7 @@ impl RepositoryAction {
                 | Self::DocumentReloaded { .. }
                 | Self::DiffLoaded { .. }
                 | Self::DiffColored { .. }
+                | Self::DiffWrapMeasured { .. }
                 | Self::DiffBasisResolved { .. }
                 | Self::DiffBasisRefreshed { .. }
                 | Self::WorkspaceEditRead { .. }
@@ -1515,6 +1517,7 @@ impl RepositoryAction {
                 | Self::DiskComparisonLoaded { .. }
                 | Self::FindLoaded { .. }
                 | Self::DiffFindLoaded { .. }
+                | Self::PreviewFindAnchored { .. }
                 | Self::FindReplacementLoaded { .. }
                 | Self::AutoSaveDue { .. }
                 | Self::ReadingDue { .. }
@@ -1771,20 +1774,22 @@ impl DiskProblem {
         let name = file_name(&document.path);
         match self {
             Self::Deleted => format!(
-                "{name} was deleted or moved. Your text is kept here; saving creates the file again."
+                "{name} was deleted or moved. Your text is kept here until you close it or open another file; saving creates the file again."
             ),
             Self::Unreadable { .. } => {
-                format!("{name} can't be read right now. Your text is kept here.")
+                format!(
+                    "{name} can't be read right now. Your text is kept here until you close it or open another file."
+                )
             }
             Self::Relinked { .. } => {
                 format!(
-                    "{name} no longer leads to this file. Your text is kept here; saving writes it to {}.",
+                    "{name} no longer leads to this file. Your text is kept here until you close it or open another file; saving writes it to {}.",
                     document.source.display()
                 )
             }
             Self::NotText { .. } => {
                 format!(
-                    "{name} changed on disk and no longer opens as text. Your text is kept here."
+                    "{name} changed on disk and no longer opens as text. Your text is kept here until you close it or open another file."
                 )
             }
         }
@@ -2795,17 +2800,17 @@ enum DocumentState {
     },
 }
 
-/// Everything about the open document that decides which raster belongs on
-/// screen.
-///
-/// One value rather than three fields compared pairwise, because every place
-/// that asks "is this the page the reader is looking at" has to ask about all
-/// three, and a comparison that forgets one silently accepts a stale raster.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct PdfView {
-    page: usize,
-    tone: crate::editor::PdfTone,
-    zoom: crate::editor::PdfZoom,
+/// What outlives the pixels when an image or a paged document is read again.
+enum KeptView {
+    Image {
+        source: PathBuf,
+        zoom: crate::editor::ImageZoom,
+    },
+    Pdf {
+        page: usize,
+        zoom: crate::editor::PdfZoom,
+        chosen_tone: Option<crate::editor::PdfTone>,
+    },
 }
 
 /// The page turn a child process is rendering now.
@@ -3439,14 +3444,21 @@ pub struct RepositoryRuntime {
     /// Counter fencing PDF page renders. A page turn supersedes the render in
     /// flight, and the reader can turn faster than a page rasterizes.
     pdf_request: u64,
-    /// The tone the open file's load rendered its first document page with.
-    ///
-    /// Taken when the load is dispatched rather than when it completes,
-    /// because a document takes as long to rasterize as it takes and the
-    /// reader may change their shell theme while it does. Reading the theme
-    /// again at completion would record a tone the pixels do not have, and
-    /// the theme-change re-render would then decide there was nothing to do.
+    /// The tone the shell's theme last asked for, which a document is drawn
+    /// in unless the reader chose another.
     document_tone: crate::editor::PdfTone,
+    /// What the latest read draws a paged document as.
+    ///
+    /// Taken when the read is dispatched rather than when it completes,
+    /// because the reader may turn a page or change their shell theme while
+    /// it rasterizes. Taking it at completion would record a view the pixels
+    /// do not have, and the render that corrects them would then decide there
+    /// was nothing to do.
+    document_read_view: PdfView,
+    /// How the reader has the open file's image or pages, and which file that
+    /// is. Kept beside the document because a file being written again is
+    /// often read once while it is empty, partial or gone.
+    kept_view: Option<(PathBuf, KeptView)>,
     file_list_loading: bool,
     /// When the outstanding file-list read started.
     ///
@@ -3593,6 +3605,8 @@ pub struct RepositoryRuntime {
     line_height: f32,
     syntax_theme: crate::settings::SyntaxTheme,
     listed_directories: BTreeSet<PathBuf>,
+    /// The folders among them whose last listing failed, with the reason.
+    directory_errors: BTreeMap<RepoPath, String>,
     file_search_generation: u64,
     file_search_cancel: CancellationToken,
     auto_save_pending: Option<(u64, u64)>,
@@ -3863,11 +3877,11 @@ fn page_edge(theme: &cosmic::Theme) -> cosmic::widget::container::Style {
     }
 }
 
-/// Reads the file, rendering a document's first page with `tone`.
+/// Reads the file, drawing a paged document as `view` says.
 fn file_task(
     host: FileHost,
     identity: AsyncIdentity,
-    tone: crate::editor::PdfTone,
+    view: PdfView,
     original: Option<Arc<crate::fs_safety::Root>>,
     retained_source: Option<PathBuf>,
     watch: Option<FileWatch>,
@@ -3894,7 +3908,7 @@ fn file_task(
             // Accept only a read whose actual source was already watched.
             for _ in 0..4 {
                 let revision = watch.as_ref().map(FileWatch::revision);
-                let mut result = host.read(&worktree, &path, tone, original.clone());
+                let mut result = host.read(&worktree, &path, view, original.clone());
                 if let (Some(watch), Ok(read)) = (&watch, &result)
                     && let Some(source) = read.source()
                     && let source = WatchTarget::File(worktree.join(source))
@@ -4356,6 +4370,8 @@ pub struct FileMatches {
     /// A count of what was found, never an estimate of what was not.
     pub hidden: usize,
     pub coverage: SearchCoverage,
+    /// The open folders of a listing that couldn't be read, with the reason.
+    pub folder_errors: BTreeMap<RepoPath, String>,
 }
 
 impl From<names::Names> for FileMatches {
@@ -4371,6 +4387,7 @@ impl From<names::Names> for FileMatches {
                 .collect(),
             hidden: found.hidden,
             coverage: found.coverage,
+            folder_errors: BTreeMap::new(),
         }
     }
 }
@@ -4490,16 +4507,31 @@ pub fn load_directory_listing(root: &Path, relative: &Path) -> Result<Vec<Reposi
         if crate::repository::RepoPath::parse(&path).is_err() {
             continue;
         }
-        let metadata = crate::fs_safety::metadata_beneath(&handle_root, &path)
-            .map_err(|error| error.to_string())?;
-        files.push(RepositoryFile {
-            path,
-            directory: metadata.is_dir(),
-            ..RepositoryFile::default()
-        });
+        if let Some(file) = listed_entry(&handle_root, path)? {
+            files.push(file);
+        }
     }
     files.sort_by(|left, right| left.path.cmp(&right.path));
     Ok(files)
+}
+
+/// What a folder's listing says of one entry it named, or `None` once the
+/// entry is gone: a build's temporary file must not take the folder with it.
+fn listed_entry(
+    root: &crate::fs_safety::Root,
+    path: PathBuf,
+) -> Result<Option<RepositoryFile>, String> {
+    match crate::fs_safety::metadata_beneath(root, &path) {
+        Ok(metadata) => Ok(Some(RepositoryFile {
+            path,
+            directory: metadata.is_dir(),
+            ..RepositoryFile::default()
+        })),
+        Err(crate::fs_safety::ResolveError::Io {
+            not_found: true, ..
+        }) => Ok(None),
+        Err(error) => Err(error.to_string()),
+    }
 }
 
 /// Files beneath `root` on this computer whose paths contain `query`, as a

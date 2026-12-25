@@ -21,7 +21,7 @@ use super::{
 use crate::{
     device_folders::DeviceSession,
     diff_view::read_repository_diff,
-    editor::{FileIoError, FileRead, PdfTone},
+    editor::{FileIoError, FileRead, PdfView},
     file_watch::FileWatch,
     repository::{
         CancellationToken, CommitSummary, DiffBasis, DiffContent, FileInventoryDigest,
@@ -63,6 +63,14 @@ impl FileHost {
         matches!(self, Self::Local)
     }
 
+    /// Whether a read that failed may do better when it is tried again.
+    pub(super) fn may_answer(&self) -> bool {
+        match self {
+            Self::Local => true,
+            Self::Device(device) => device.may_answer(),
+        }
+    }
+
     /// Reports changes to the pane's files, unless this host can't.
     pub(super) fn watch(&self) -> Option<FileWatch> {
         match self {
@@ -73,21 +81,21 @@ impl FileHost {
 
     /// Reads and classifies one file of `worktree`. `original` is the
     /// physical root an earlier read of this pane captured, which a local
-    /// read is held to.
+    /// read is held to. `view` is how a paged document is drawn.
     pub(super) fn read(
         &self,
         worktree: &Path,
         path: &Path,
-        tone: PdfTone,
+        view: PdfView,
         original: Option<Arc<crate::fs_safety::Root>>,
     ) -> Result<FileRead, FileIoError> {
         match self {
-            Self::Local => crate::editor::read_file_at(worktree, path, tone, original),
+            Self::Local => crate::editor::read_file_at(worktree, path, view, original),
             Self::Device(device) => {
                 let result = Self::connect(device)
                     .map_err(FileIoError::DeviceLost)
                     .and_then(|mut session| {
-                        let read = device_host::read(session.as_mut(), worktree, path, tone);
+                        let read = device_host::read(session.as_mut(), worktree, path, view);
                         match read {
                             Err(FileIoError::Device(message)) if session.lost() => {
                                 Err(FileIoError::DeviceLost(message))
@@ -236,6 +244,7 @@ impl FileHost {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::editor::PdfTone;
 
     /// This computer's host answers exactly as the functions it wraps.
     #[test]
@@ -250,7 +259,7 @@ mod tests {
             .read(
                 worktree.path(),
                 Path::new("notes/plan.md"),
-                PdfTone::Original,
+                PdfView::opening(PdfTone::Original),
                 None,
             )
             .unwrap();

@@ -635,7 +635,10 @@ impl RepositoryRuntime {
         if !reopening || self.committed_selection.is_some() {
             self.leave_place();
         }
-        if !reopening {
+        if reopening {
+            self.keep_view();
+        } else {
+            self.kept_view = None;
             // Coming back to the file is a fresh choice of what to compare.
             self.kept_comparison = None;
         }
@@ -757,6 +760,7 @@ impl RepositoryRuntime {
             self.markdown_mode = MarkdownMode::Edit;
         }
         self.document_tone = pdf_tone(&cosmic::theme::active());
+        let view = self.document_view_to_read();
         let identity = self.next_identity(card, path);
         let watch = self.host.watch();
         self.document_watch = watch.clone();
@@ -776,7 +780,7 @@ impl RepositoryRuntime {
         let read = file_task(
             self.host.clone(),
             identity,
-            self.document_tone,
+            view,
             self.original_editor_root.clone(),
             retained_source,
             watch,

@@ -1548,13 +1548,15 @@ pub(super) fn editor_surface<'a>(
             ))
             .icon(Icon::Info)
             .detail(message.as_str());
-            // Its device may only have been out of reach.
-            if runtime.files_on_device() {
+            if runtime.host.may_answer() {
                 failed
                     .action(
-                        crate::ui_controls::button::secondary("Retry")
+                        crate::ui_controls::button::secondary("Try again")
                             .description("Read the file again")
-                            .on_press(RepositoryAction::ReadAgain { card }),
+                            .on_press_maybe(
+                                (!runtime.document_reading)
+                                    .then_some(RepositoryAction::ReadAgain { card }),
+                            ),
                     )
                     .into()
             } else {

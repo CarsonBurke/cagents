@@ -218,6 +218,8 @@ fn refuse(message: &str) -> ExitCode {
 /// `MAX_DOCUMENT_BYTES` resident in the process that holds the reader's
 /// unsaved work. The name was already resolved beneath the worktree root by
 /// the caller, and the helper only reads it.
+///
+/// A document with no page `index` answers with its last one.
 pub fn render_document_page(
     path: &Path,
     index: usize,
@@ -491,6 +493,12 @@ fn lower_limit(resource: Resource, value: libc::rlim_t) -> Result<(), String> {
     Ok(())
 }
 
+/// The page a document of `pages` pages is drawn at for a reader who asks for
+/// `wanted`: that one, or the last.
+fn last_page_at_most(wanted: usize, pages: usize) -> usize {
+    wanted.min(pages.saturating_sub(1))
+}
+
 /// Only opened behind the helper's resource limits.
 struct ParsedDocument {
     pdf: Pdf,
@@ -527,9 +535,9 @@ impl ParsedDocument {
 
     fn render(&self, index: usize, tone: PdfTone, zoom: f32) -> Result<DocumentPage, String> {
         let pages = self.pdf.pages();
-        let page = pages
-            .get(index)
-            .ok_or_else(|| format!("This PDF has no page {}.", index.saturating_add(1)))?;
+        // A document written again may have become shorter.
+        let index = last_page_at_most(index, pages.len());
+        let page = &pages[index];
         // The reader's zoom raises the raster's resolution along with the size
         // the page is drawn at, so text stays as sharp magnified as it was at the
         // pane's width. What the buffer actually measures is asked of the pixmap
@@ -768,14 +776,15 @@ impl PageHeader {
                 "page {index} is outside the document's {pages} pages"
             ));
         }
-        if index != requested as u64 {
+        let expected = last_page_at_most(requested, pages as usize);
+        if index != expected as u64 {
             return Err(format!(
                 "page {index} arrived for a request for {requested}"
             ));
         }
         Ok(Self {
             pages: pages as usize,
-            index: requested,
+            index: expected,
             width,
             height,
             points_wide,
@@ -981,7 +990,12 @@ mod tests {
         assert_eq!(&inverted.page.rgba[..4], &[255, 255, 255, 255]);
         assert_eq!(&inverted.page.rgba[(width - 1) * 4..][..4], &[0, 0, 0, 255]);
 
-        assert!(render_page(&path, 1, PdfTone::Original, 1.0).is_err());
+        let beyond = render_page(&path, 1, PdfTone::Original, 1.0).unwrap();
+        assert_eq!(
+            beyond, rendered,
+            "a page past the end of a shorter document is its last"
+        );
+        assert_eq!(decode(&frame(&beyond), 1).unwrap(), rendered);
         std::fs::write(&path, b"%PDF-1.7\nnonsense").unwrap();
         assert!(render_page(&path, 0, PdfTone::Original, 1.0).is_err());
     }

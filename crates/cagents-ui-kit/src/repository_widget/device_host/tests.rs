@@ -353,6 +353,64 @@ async fn a_device_pane_reads_and_saves_on_the_device() {
     assert!(runtime.take_lsp_intents().is_empty());
 }
 
+/// Another file asked for during a save opens once what was typed meanwhile
+/// is saved too, which starts as the first save ends and not after autosave's
+/// idle delay.
+#[tokio::test]
+async fn an_open_that_waits_on_a_device_save_saves_later_typing_at_once() {
+    use iced::futures::{FutureExt as _, StreamExt as _};
+    let device = FixtureDevice::with(&[("notes.md", "plan\n"), ("other.md", "other\n")]);
+    let (mut runtime, card) = device_pane(&device);
+    open(&mut runtime, card, "notes.md").await;
+    runtime.set_auto_save(true);
+    let insert = |runtime: &mut RepositoryRuntime, typed| {
+        drop(runtime.update(RepositoryAction::EditorAction {
+            card,
+            action: text_editor::Action::Edit(text_editor::Edit::Insert(typed)),
+        }));
+    };
+    insert(&mut runtime, '!');
+    let opening = runtime.update(RepositoryAction::OpenFile {
+        card,
+        path: "other.md".into(),
+    });
+    let Some(iced::runtime::Action::Output(due @ RepositoryAction::AutoSaveDue { .. })) =
+        iced::runtime::task::into_stream(opening)
+            .unwrap()
+            .next()
+            .await
+    else {
+        panic!("the open did not make the save due");
+    };
+    let save = runtime.update(due);
+    assert!(runtime.is_saving());
+    insert(&mut runtime, '?');
+
+    let mut save = iced::runtime::task::into_stream(save).unwrap();
+    let finished = loop {
+        let action = save.next().await.expect("the save answers");
+        if let iced::runtime::Action::Output(
+            finished @ RepositoryAction::DeviceSaveFinished { .. },
+        ) = action
+        {
+            break finished;
+        }
+    };
+    let followup = runtime.update(finished);
+    let mut followup = iced::runtime::task::into_stream(followup).unwrap();
+    let mut again = None;
+    while let Some(Some(action)) = followup.next().now_or_never() {
+        if let iced::runtime::Action::Output(due @ RepositoryAction::AutoSaveDue { .. }) = action {
+            again = Some(due);
+        }
+    }
+    let again = again.expect("the newer edits were not saved straight away");
+    let save = runtime.update(again);
+    settle(&mut runtime, save).await;
+    assert_eq!(device.file("notes.md"), "!?plan\n");
+    assert_eq!(runtime.selected_path(), Some(Path::new("other.md")));
+}
+
 /// A file changed on the device since it was read is not saved over
 /// unasked: the pane says so and reads the newer file, and Overwrite saves.
 #[tokio::test]
@@ -560,7 +618,7 @@ fn a_file_that_changes_between_parts_is_read_again() {
         .read(
             Path::new(WORKTREE),
             Path::new("large.txt"),
-            crate::editor::PdfTone::Original,
+            crate::editor::PdfView::opening(crate::editor::PdfTone::Original),
             None,
         )
         .unwrap();
@@ -588,7 +646,7 @@ fn an_outdated_device_says_to_update_it() {
         .read(
             Path::new(WORKTREE),
             Path::new("notes.md"),
-            crate::editor::PdfTone::Original,
+            crate::editor::PdfView::opening(crate::editor::PdfTone::Original),
             None,
         )
         .unwrap();
@@ -890,7 +948,7 @@ async fn device_images_above_8mib_use_the_dedicated_image_limit() {
         &mut session,
         Path::new(WORKTREE),
         Path::new("too-big.png"),
-        crate::editor::PdfTone::Original,
+        crate::editor::PdfView::opening(crate::editor::PdfTone::Original),
     )
     .unwrap();
     assert!(matches!(
@@ -969,6 +1027,84 @@ async fn an_open_device_file_follows_changes_on_the_device() {
     hear(&mut runtime, card).await;
     assert_eq!(text(&runtime), "!third\n");
     assert!(runtime.save_error().is_some());
+}
+
+/// Opens `notes.md` while the device can't be reached, as a link's own pane
+/// or from the Files panel, whose list failed too.
+async fn open_during_an_outage(
+    device: &FixtureDevice,
+    browsing: bool,
+) -> (RepositoryRuntime, CardId) {
+    let (mut runtime, card) = device_pane(device);
+    device.state().unreachable = true;
+    if browsing {
+        runtime = RepositoryRuntime::new(RepositoryView {
+            project: crate::model::ProjectId::new(),
+            repository: WORKTREE.into(),
+            worktree: WORKTREE.into(),
+            selected_file: None,
+            reveal: None,
+        });
+        runtime.set_file_host(FileHost::Device(Arc::new(device.clone())));
+        let listing = runtime.initial_load(card);
+        settle(&mut runtime, listing).await;
+        assert!(matches!(runtime.files, FileListState::Failed(_)));
+    }
+    let opening = runtime.update(RepositoryAction::OpenFileFromBrowser {
+        card,
+        path: RepoPath::parse("notes.md").unwrap(),
+    });
+    settle(&mut runtime, opening).await;
+    assert!(
+        matches!(&runtime.document, DocumentState::Failed { message, .. }
+            if message.contains("Lost the connection")),
+        "the pane says why it is empty"
+    );
+    (runtime, card)
+}
+
+/// The link drops once the device watches the file, which is as it was when
+/// the device answers again: that it can be read now is the news.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_that_an_outage_kept_shut_opens_when_the_device_answers() {
+    let device = FixtureDevice::with(&[("notes.md", "first\n")]).watching();
+    let (mut runtime, card) = device_pane(&device);
+    let opening = runtime.update(RepositoryAction::OpenFile {
+        card,
+        path: "notes.md".into(),
+    });
+    let mut read = read_brought(&mut runtime, opening).await;
+    let RepositoryAction::FileLoadedAt { result, .. } = &mut read else {
+        panic!("a file being opened is read in front of the reader");
+    };
+    *result = Err(FileIoError::DeviceLost("the link is down".into()));
+    let task = runtime.update(read);
+    settle(&mut runtime, task).await;
+    assert!(matches!(runtime.document, DocumentState::Failed { .. }));
+    hear(&mut runtime, card).await;
+    assert_eq!(text(&runtime), "first\n");
+}
+
+/// A device too old to say when it answers is asked again by the reader.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_that_an_outage_kept_shut_opens_on_try_again() {
+    for browsing in [false, true] {
+        let device = FixtureDevice::with(&[("notes.md", "first\n")]);
+        let (mut runtime, card) = open_during_an_outage(&device, browsing).await;
+
+        let again = runtime.update(RepositoryAction::ReadAgain { card });
+        settle(&mut runtime, again).await;
+        assert!(matches!(runtime.document, DocumentState::Failed { .. }));
+
+        device.state().unreachable = false;
+        let again = runtime.update(RepositoryAction::ReadAgain { card });
+        assert!(matches!(
+            runtime.document,
+            DocumentState::Loading { predecessor: None }
+        ));
+        settle(&mut runtime, again).await;
+        assert_eq!(text(&runtime), "first\n");
+    }
 }
 
 /// Runs `task`, and answers what its read of the file brought rather than
@@ -1200,26 +1336,33 @@ async fn an_agents_edit_over_an_unanswered_save_is_still_a_conflict() {
 /// the line asked for, once the device answers again.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_file_opened_as_the_link_drops_opens_once_it_is_back() {
-    let device = FixtureDevice::with(&[("notes.md", "first\nsecond\nthird\n")]).watching();
-    let (mut runtime, card) = device_pane(&device);
-    device.state().drop_at_connect = true;
-    let task = runtime.update(RepositoryAction::OpenFile {
-        card,
-        path: "notes.md".into(),
-    });
-    runtime.go_to_line_on_open(3, None);
-    settle(&mut runtime, task).await;
-    assert!(
-        matches!(&runtime.document, DocumentState::Failed { message, .. }
-        if message.contains("Lost the connection"))
-    );
+    // The reader may press Try again before the device is heard from.
+    for pressed in [false, true] {
+        let device = FixtureDevice::with(&[("notes.md", "first\nsecond\nthird\n")]).watching();
+        let (mut runtime, card) = device_pane(&device);
+        device.state().drop_at_connect = true;
+        let task = runtime.update(RepositoryAction::OpenFile {
+            card,
+            path: "notes.md".into(),
+        });
+        runtime.go_to_line_on_open(3, None);
+        settle(&mut runtime, task).await;
+        assert!(
+            matches!(&runtime.document, DocumentState::Failed { message, .. }
+            if message.contains("Lost the connection"))
+        );
 
-    device.state().unreachable = false;
-    hear(&mut runtime, card).await;
-    assert_eq!(text(&runtime), "first\nsecond\nthird\n");
-    let DocumentState::Editable(document) = &runtime.document else {
-        panic!("the file is open");
-    };
-    assert_eq!(document.content.cursor().position.line, 2);
-    assert_eq!(runtime.save_error(), None);
+        device.state().unreachable = false;
+        if pressed {
+            read_again(&mut runtime, card).await;
+        } else {
+            hear(&mut runtime, card).await;
+        }
+        assert_eq!(text(&runtime), "first\nsecond\nthird\n");
+        let DocumentState::Editable(document) = &runtime.document else {
+            panic!("the file is open");
+        };
+        assert_eq!(document.content.cursor().position.line, 2);
+        assert_eq!(runtime.save_error(), None);
+    }
 }
