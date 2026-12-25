@@ -40,6 +40,7 @@ pub mod clipboard;
 pub mod conversion;
 pub mod frame_pacing;
 pub mod handoff;
+pub mod option_key;
 pub mod platform_specific;
 pub mod recovery;
 pub mod visibility;
@@ -1843,6 +1844,19 @@ async fn run_instance<P>(
                             | winit::event::WindowEvent::Occluded(false)
                     ) {
                         window.display_may_have_changed();
+                    }
+
+                    #[cfg(target_os = "macos")]
+                    if matches!(
+                        event,
+                        winit::event::WindowEvent::Focused(true)
+                    ) || matches!(
+                        &event,
+                        winit::event::WindowEvent::ModifiersChanged(held)
+                            if held.state().alt_key()
+                    ) {
+                        option_key::read_layout();
+                        window.follow_option_key();
                     }
 
                     #[cfg(wayland_platform)]

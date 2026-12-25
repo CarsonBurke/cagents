@@ -1306,7 +1306,7 @@ fn initialize_serving_host(
         }
     }
     let codex_listeners = chat::CodexListenerRoots::in_runtime_directory(&paths.directory);
-    let native_chat_capacity = crate::native_chat_capacity::load()? as usize;
+    let native_chat_capacity = crate::native_chat_capacity::load_or_default() as usize;
     let (chat_deliveries, durable_deliveries) = open_chat_deliveries(require_durable_workspace)?;
     let prompt_cache = Arc::new(agent_execution::prompt_cache::Calibration::installation());
     host.services().set_chat_deliveries(chat_deliveries);
@@ -1530,9 +1530,15 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
     #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
     let mut state = HostState::new(proof);
     if saved_state_claim.is_some() {
-        state
-            .device_id
-            .set(Some(crate::device::load_or_create_id(&receipt_root)?));
+        // Only other computers need the ID, and they refuse a daemon that
+        // reports none. Everything on this one opens without it.
+        match crate::device::load_or_create_id(&receipt_root) {
+            Ok(id) => state.device_id.set(Some(id)),
+            Err(error) => tracing::error!(
+                %error,
+                "this computer's device ID cannot be read; computers that saved it cannot connect until the next start that can read it"
+            ),
+        }
     }
     state
         .exited_queue_archive
