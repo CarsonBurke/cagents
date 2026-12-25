@@ -354,7 +354,6 @@ fn a_full_agent_arranges_other_sessions_but_a_limited_one_and_consent_stay_bound
     for guardrail in [
         super::terminals::Guardrail::Permissions,
         super::terminals::Guardrail::Attention,
-        super::terminals::Guardrail::WorktreeSetup,
     ] {
         for client in [FULL, LIMITED] {
             consent(refusal(super::terminals::admit_person_only(
@@ -363,12 +362,14 @@ fn a_full_agent_arranges_other_sessions_but_a_limited_one_and_consent_stay_bound
         }
         super::terminals::admit_person_only(&host, USER, guardrail).unwrap();
     }
-    // It may merge a pull request, ask about that, and bring a removed
-    // worktree back, as the person may.
+    // It may merge a pull request, ask about that, bring a removed worktree
+    // back and approve a project's setup commands, as the person may.
     for request in [
         "ask_about_merging",
         "merge_pull_request",
         "restore_worktree",
+        "trust_worktree_setup",
+        "untrust_worktree_setup",
     ] {
         for client in [FULL, USER] {
             super::terminals::admit_person_or_full(&host, client, request).unwrap();

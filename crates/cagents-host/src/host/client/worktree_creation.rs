@@ -1,7 +1,7 @@
 //! Serves [`crate::worktree_creation::Request`] to a window on another
 //! computer.
 
-use super::super::agent_execution::terminals::{Guardrail, admit_person_only};
+use super::super::agent_execution::terminals::admit_person_or_full;
 use super::*;
 use crate::{
     device_service::{self, GitOperation},
@@ -38,7 +38,9 @@ fn root(request: &Request) -> &Path {
         Request::Project { repository }
         | Request::Branches { repository }
         | Request::Compare { repository, .. } => repository,
-        Request::Trust { primary, .. } | Request::PrepareSetup { primary, .. } => primary,
+        Request::Trust { primary, .. }
+        | Request::Untrust { primary }
+        | Request::PrepareSetup { primary, .. } => primary,
         Request::Resolve { input, .. } => &input.repository,
         Request::Start { request, .. } => &request.repository,
         Request::PreparePullRequest(target) => &target.repository,
@@ -65,8 +67,12 @@ pub(super) fn answer(
         let _shared = gate.shared();
         admit_shared_request(host, client_id, &baseline)?;
     }
-    if matches!(request, Request::Trust { .. }) {
-        admit_person_only(host, client_id, Guardrail::WorktreeSetup)?;
+    // What a project may run in each new worktree is recorded as what it is,
+    // whoever approves it.
+    match &request {
+        Request::Trust { .. } => admit_person_or_full(host, client_id, "trust_worktree_setup")?,
+        Request::Untrust { .. } => admit_person_or_full(host, client_id, "untrust_worktree_setup")?,
+        _ => {}
     }
     // Git can take minutes, which must not hold the fence that shutdown and
     // upgrades take. A running creation refuses those itself.
@@ -114,7 +120,7 @@ pub(super) fn answer(
         }
         // Runs to its end without its window, since half of it would be left
         // for a person to sort out.
-        Request::Trust { .. } | Request::ReconcilePullRequest(_) => {
+        Request::Trust { .. } | Request::Untrust { .. } | Request::ReconcilePullRequest(_) => {
             carry_out(request, &CancellationToken::new())
         }
         Request::Project { .. }
@@ -152,6 +158,9 @@ fn carry_out(request: Request, cancel: &CancellationToken) -> Result<Reply, Stri
             .map(|(ahead, behind)| Reply::Compared { ahead, behind }),
         Request::Trust { primary, plan } => {
             worktree_creation::trust(&primary, &plan, cancel).map(|()| Reply::Trusted)
+        }
+        Request::Untrust { primary } => {
+            worktree_creation::untrust(&primary, cancel).map(|revoked| Reply::Untrusted { revoked })
         }
         Request::Resolve { mut input, consent } => {
             // The window can't say where this computer keeps its worktrees.

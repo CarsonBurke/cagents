@@ -1151,20 +1151,46 @@ fn work_setup_cli_shows_trusts_and_prepares_worktree_config() {
     assert!(untrusted.human.contains("cagents work setup trust"));
     std::fs::remove_file(linked.join(".env")).unwrap();
 
-    // Hosted agent sessions cannot grant trust.
-    let agent_trust = match execute_with_context(
-        WorkCommand::Setup {
-            command: WorkSetupCommand::Trust {
-                project: Some(primary.clone()),
-                fingerprint: Some(fingerprint.clone()),
-            },
-        },
-        &hosted,
-    ) {
-        Err(error) => error,
-        Ok(_) => panic!("hosted agent must not grant worktree setup trust"),
+    // An agent's approval is the daemon's to allow and record: this command
+    // asks it with the exact plan, and records nothing itself either way.
+    let trust = || WorkSetupCommand::Trust {
+        project: Some(primary.clone()),
+        fingerprint: Some(fingerprint.clone()),
     };
-    assert_eq!(agent_trust.kind, "work_setup_user_only");
+    let still_untrusted = || {
+        let shown = execute_with_context(
+            WorkCommand::Setup {
+                command: WorkSetupCommand::Show {
+                    project: Some(primary.clone()),
+                },
+            },
+            &user,
+        )
+        .unwrap();
+        assert_eq!(shown.data["trusted"], false);
+    };
+    let refused = setup_with(trust(), &hosted, |_| {
+        Err(AppError::new("protocol", "its approvals are limited"))
+    })
+    .err()
+    .unwrap();
+    assert_eq!(refused.message, "its approvals are limited");
+    still_untrusted();
+    let approved = setup_with(trust(), &hosted, |request| {
+        let TrustRequest::Trust {
+            primary: asked,
+            plan,
+        } = request
+        else {
+            panic!("expected an approval");
+        };
+        assert_eq!(asked, &primary);
+        assert_eq!(plan.fingerprint, fingerprint);
+        Ok(TrustReply::Trusted)
+    })
+    .unwrap();
+    assert_eq!(approved.data["trusted"], true);
+    still_untrusted();
 
     // Mismatched fingerprint is refused.
     let wrong_fp = match execute_with_context(
@@ -1351,19 +1377,28 @@ fn work_setup_run_enforces_trust_executes_recipe_and_preserves_worktree_on_failu
     assert!(linked.join(".env").exists());
 
     // Untrust revokes recorded trust, is idempotent, and blocks subsequent runs.
+    // For an agent it asks the daemon, and changes nothing itself.
     let scoped = hosted_agent_context();
-    let scoped_err = match execute_with_context(
-        WorkCommand::Setup {
-            command: WorkSetupCommand::Untrust {
-                project: Some(primary.clone()),
-            },
-        },
-        &scoped,
-    ) {
-        Err(error) => error,
-        Ok(_) => panic!("hosted session must not untrust worktree setup"),
+    let untrust = || WorkSetupCommand::Untrust {
+        project: Some(primary.clone()),
     };
-    assert_eq!(scoped_err.kind, "work_setup_user_only");
+    let refused = setup_with(untrust(), &scoped, |_| {
+        Err(AppError::new("protocol", "its approvals are limited"))
+    })
+    .err()
+    .unwrap();
+    assert_eq!(refused.message, "its approvals are limited");
+    let asked = setup_with(untrust(), &scoped, |request| {
+        assert_eq!(
+            request,
+            &TrustRequest::Untrust {
+                primary: primary.clone()
+            }
+        );
+        Ok(TrustReply::Untrusted { revoked: true })
+    })
+    .unwrap();
+    assert_eq!(asked.data["revoked"], json!(true));
 
     let revoked = execute_with_context(
         WorkCommand::Setup {

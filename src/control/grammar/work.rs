@@ -206,7 +206,7 @@ pub enum WorkSetupCommand {
         #[arg(long)]
         project: Option<PathBuf>,
     },
-    /// Record explicit user trust for the current `.cagents/worktree.toml` setup commands.
+    /// Approve the current `.cagents/worktree.toml` setup commands.
     Trust {
         /// Repository or worktree path (default: current directory).
         #[arg(long)]

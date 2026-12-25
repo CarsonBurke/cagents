@@ -1186,13 +1186,14 @@ approve, and apply it from the CLI:
 
 ```sh
 cagents work setup show                           # show copy patterns, commands, fingerprint, and trust
-cagents work setup trust --fingerprint SHA256     # explicitly trust setup commands (user CLI only)
+cagents work setup trust --fingerprint SHA256     # approve the setup commands
 cagents work setup prepare .worktrees/fix-login   # copy approved files and print the prepared command
 ```
 
-Copy-only configurations need no trust; setup commands require explicit user
+Copy-only configurations need no trust; setup commands require explicit
 approval tied to the file's SHA-256 fingerprint and are never executed
-implicitly. See [Worktree setup](worktree-setup.md) for the full configuration
+implicitly. An agent with **Full approvals** on this computer can approve them
+too. See [Worktree setup](worktree-setup.md) for the full configuration
 format and safety guarantees.
 
 ## Removing a worktree

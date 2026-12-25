@@ -67,9 +67,8 @@ impl ControlClient {
         self.request_named_until(request, Instant::now() + crate::worktree_deletion::DEADLINE)
     }
 
-    /// One step of [`crate::worktree_creation`], as a window's own requests
+    /// One step of `crate::worktree_creation`, as a window's own requests
     /// carry it. `Ok(None)` from a daemon that predates it.
-    #[cfg(any(test, feature = "test-support"))]
     pub fn worktree_creation(
         &mut self,
         request: String,

@@ -455,6 +455,14 @@ fn an_open_connection_proves_itself_again_or_loses_its_capability_and_closes() {
     ] {
         refused(&host, client, request);
     }
+    // Nor what a local agent with Full approvals may do as the person does.
+    let error = super::super::agent_execution::terminals::admit_person_or_full(
+        &host,
+        client,
+        "merge_pull_request",
+    )
+    .unwrap_err();
+    assert!(error.message.contains("capability has ended"), "{error:?}");
     assert!(
         super::super::agent_execution::terminals::authenticate(&host, client, &lowered).is_err()
     );
@@ -622,18 +630,24 @@ fn a_linked_session_with_full_approvals_still_changes_only_its_own() {
             "{request:?}"
         );
     }
-    // Nor does the connection that relays its mail, or it itself, merge or
-    // remove a worktree.
+    // Nor does the connection that relays its mail, or it itself, merge, remove
+    // or restore a worktree, or approve a project's setup commands.
     let relay: ClientId = 8;
     host.peers().lock().issue_relay(relay, peer);
     for client in [client, relay] {
-        let error = super::super::agent_execution::terminals::admit_person_or_full(
-            &host,
-            client,
+        for request in [
+            "ask_about_merging",
             "merge_pull_request",
-        )
-        .unwrap_err();
-        assert_eq!(error.code, ProtocolErrorCode::PermissionDenied);
+            "restore_worktree",
+            "trust_worktree_setup",
+            "untrust_worktree_setup",
+        ] {
+            let error = super::super::agent_execution::terminals::admit_person_or_full(
+                &host, client, request,
+            )
+            .unwrap_err();
+            assert_eq!(error.code, ProtocolErrorCode::PermissionDenied, "{request}");
+        }
         let error =
             super::super::agent_execution::terminals::admit(&host, client, &remove_worktree())
                 .unwrap_err();

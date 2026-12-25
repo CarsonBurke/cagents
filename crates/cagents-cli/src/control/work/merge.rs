@@ -187,13 +187,6 @@ fn may_have_arrived(error: &ControlError) -> bool {
     }
 }
 
-fn too_old() -> AppError {
-    AppError::new(
-        "unsupported",
-        "The running background service is older than this command. Restart cagents to update it",
-    )
-}
-
 fn question_json(question: &Question) -> Value {
     let standing = &question.standing;
     json!({
