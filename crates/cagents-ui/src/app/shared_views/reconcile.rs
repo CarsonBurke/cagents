@@ -505,7 +505,8 @@ impl Cagents {
                 .panes
                 .iter()
                 .filter(|pane| {
-                    self.shared_views.closed.contains(&pane.id) || self.closed_here(pane.id)
+                    self.shared_views.closed.contains(&pane.id)
+                        || self.closed_here_for(pane.id, &pane.kind)
                 })
                 .map(|pane| pane.id)
                 .collect();

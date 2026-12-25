@@ -263,6 +263,16 @@ impl State {
         self.cancel_navigation();
         self.forget_presses();
     }
+    /// Retires in-flight Find callbacks addressed to an earlier target while
+    /// preserving any open query or pending debounce draft to resume on the
+    /// new target.
+    pub(super) fn retarget(&mut self) {
+        self.whole.retarget();
+        self.cancel_all();
+        self.settling = None;
+        self.typing = None;
+        self.typing_epoch = self.typing_epoch.wrapping_add(1);
+    }
     fn cancel_navigation(&mut self) {
         self.clock.fetch_add(1, Ordering::AcqRel);
         self.trips.fetch_add(1, Ordering::AcqRel);
@@ -1168,6 +1178,25 @@ impl Cagents {
             Some(intent) => self.resume_find_navigation(target, intent, false),
         };
         Task::batch([navigation, whole])
+    }
+    /// Resumes an open Find search after the pane's runtime has been
+    /// retargeted to a new connection.
+    pub(super) fn resume_find_after_retarget(&mut self, target: Target) -> Task<Message> {
+        if let Some(flushed) = self.flush_find_debounce(target) {
+            return flushed;
+        }
+        if self.chat_runtime(target).is_some_and(|runtime| {
+            runtime
+                .find
+                .as_deref()
+                .is_some_and(|query| !query.is_empty())
+        }) {
+            return Task::batch([
+                self.read_find_origin(target),
+                self.resume_current_find(target, true),
+            ]);
+        }
+        Task::none()
     }
     /// Shows `selected`'s transcript, or the conversation's own with `None`,
     /// and searches it for what Find has open. The reader stays where they are.
@@ -4188,6 +4217,11 @@ fn find_places(runtime: &Runtime) -> (whole::Window, HashMap<String, u64>) {
             && (runtime.selected_subagent.is_some() || !runtime.snapshot.has_earlier),
     };
     (window, places)
+}
+
+/// The place in the conversation of every loaded item that is drawn.
+pub(super) fn loaded_places(runtime: &Runtime) -> HashMap<String, u64> {
+    find_places(runtime).1
 }
 
 /// The group that draws `item`, if the window holds it: of several rows that

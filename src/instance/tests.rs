@@ -1106,7 +1106,7 @@ fn update_guard_sees_no_windows_without_mistaking_its_own_fence_for_a_legacy_ui(
     assert!(guard.verified_windows().unwrap().is_empty());
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn an_update_lets_go_of_the_launch_fence_and_takes_it_back() {
     let runtime = tempdir().unwrap();
@@ -2971,6 +2971,39 @@ fn activation_socket_focuses_a_running_listener() {
     assert_eq!(read_capped_line(&stream).unwrap(), "ok");
     let activation = receiver.recv_blocking().unwrap();
     assert_eq!(activation.token.as_deref(), Some("wayland-token"));
+}
+
+/// The screen that waits to open a device window comes forward when asked,
+/// and leaves the window its own socket.
+#[cfg(feature = "ui")]
+#[test]
+fn a_reconnect_screen_is_raised_beside_the_window_it_opens() {
+    let runtime = tempdir().unwrap();
+    let slot = "device-0123456789abcdef";
+    let raise = || activate_device_reconnect_in(runtime.path(), slot, Some("wayland-token"));
+    assert!(!raise().unwrap(), "no screen shows");
+
+    let (sender, screen) = async_channel::unbounded();
+    let listener = UiActivationListener::bind_named(
+        runtime.path(),
+        device_reconnect_socket_name(slot),
+        sender,
+    )
+    .unwrap();
+    assert!(!activate_window_in(runtime.path(), slot).unwrap());
+    assert!(raise().unwrap());
+    let activation = screen.try_recv().unwrap();
+    assert_eq!(activation.token.as_deref(), Some("wayland-token"));
+
+    let (sender, window) = async_channel::unbounded();
+    let _window =
+        UiActivationListener::bind_named(runtime.path(), slot_socket_name(slot), sender).unwrap();
+    assert!(activate_window_in(runtime.path(), slot).unwrap());
+    assert!(window.try_recv().is_ok());
+    assert!(screen.try_recv().is_err());
+
+    drop(listener);
+    assert!(!raise().unwrap(), "the screen closed");
 }
 
 #[cfg(feature = "ui")]

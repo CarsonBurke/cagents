@@ -319,6 +319,31 @@ impl Operation for ChatContinueOn {
     type Reply = ChatContinueOnReply;
 }
 
+/// Ends the Codex that a person runs by hand in `terminal`, so that its
+/// conversation can go on in chat. The rest of the terminal ends with it. Codex run that
+/// way keeps its conversation in its own process, which chat can't join. The
+/// daemon refuses, and leaves it running, where it can't tell which one
+/// conversation it holds, or while it works, unless `end_turn` says that the
+/// person agreed to end its turn.
+///
+/// The answer comes once it ended, with what resumes the conversation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EndCodexForChat {
+    pub terminal: TerminalId,
+    pub end_turn: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EndCodexForChatReply {
+    /// As [`crate::model::TerminalSession::resume_hint`] saves it.
+    pub resume_hint: String,
+}
+
+impl Operation for EndCodexForChat {
+    const CAPABILITY: Capability = Capability::EndCodexForChat;
+    type Reply = EndCodexForChatReply;
+}
+
 /// Removes the name an agent gave a pane or channel, which then shows the
 /// person's name if they gave it one, or else its automatic title. Only the
 /// person may send it: an agent's connection is refused, and removes its own
@@ -450,7 +475,7 @@ impl Operation for AutomationWithVisibility {
 #[derive(Serialize, Deserialize)]
 pub struct AutomationJson {
     pub authority: crate::agent_execution::Authority,
-    #[serde(with = "automation_reply_json")]
+    #[serde(with = "automation_request_json")]
     pub operation: crate::automations::Request,
 }
 
@@ -590,6 +615,63 @@ mod automation_reply_json {
     ) -> Result<T, D::Error> {
         let json = String::deserialize(deserializer)?;
         serde_json::from_str(&json).map_err(de::Error::custom)
+    }
+}
+
+/// [`automation_reply_json`] for a request, with the ID to create an
+/// automation under, which the positional layout has no place for.
+mod automation_request_json {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
+    use uuid::Uuid;
+
+    use crate::automations::{Definition, Request};
+
+    #[derive(Serialize)]
+    enum WithId<'a> {
+        Create {
+            id: Uuid,
+            definition: &'a Definition,
+        },
+    }
+
+    #[derive(Deserialize)]
+    enum IdOf {
+        Create {
+            #[serde(default)]
+            id: Option<Uuid>,
+        },
+    }
+
+    pub(super) fn serialize<S: Serializer>(
+        request: &Request,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        match request {
+            Request::Create {
+                id: Some(id),
+                definition,
+            } => super::automation_reply_json::serialize(
+                &WithId::Create {
+                    id: *id,
+                    definition,
+                },
+                serializer,
+            ),
+            _ => super::automation_reply_json::serialize(request, serializer),
+        }
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Request, D::Error> {
+        let json = String::deserialize(deserializer)?;
+        let mut request: Request = serde_json::from_str(&json).map_err(de::Error::custom)?;
+        if let Request::Create { id, .. } = &mut request {
+            let IdOf::Create { id: sent } =
+                serde_json::from_str(&json).map_err(de::Error::custom)?;
+            *id = sent;
+        }
+        Ok(request)
     }
 }
 
@@ -916,6 +998,11 @@ pub struct AgentLost {
     pub why: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    /// How its provider ended, where its last run failed by that, as a
+    /// [`crate::agent_execution::ProviderExit`] shows it. An older daemon
+    /// doesn't say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit: Option<String>,
 }
 
 impl Operation for AgentsLost {
@@ -3030,6 +3117,52 @@ mod tests {
     }
 
     #[test]
+    fn end_codex_for_chat_frames_match_the_recording() {
+        // Recorded with CAGENTS_RECORD_WIRE_FORMAT=1; the payload never
+        // changes shape afterwards.
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/wire-formats/capabilities/terminal.end_codex.v1.json");
+        let proof = HostSessionProof {
+            host_session_id: "session".into(),
+            boot_id: "boot".into(),
+            host_incarnation: "incarnation".into(),
+        };
+        let feature = EndCodexForChat::CAPABILITY;
+        let asked = EndCodexForChat {
+            terminal: TerminalId::from_uuid(uuid::Uuid::from_u128(1)),
+            end_turn: true,
+        };
+        let ended = EndCodexForChatReply {
+            resume_hint: "hint".into(),
+        };
+        let request = NamedEnvelope::new(319, 41, proof.clone(), feature, asked).unwrap();
+        assert_eq!(request.decode_payload::<EndCodexForChat>().unwrap(), asked);
+        let response = NamedEnvelope::new(319, 41, proof, feature, &ended).unwrap();
+        assert_eq!(
+            response.decode_payload::<EndCodexForChatReply>().unwrap(),
+            ended
+        );
+        let bytes = |envelope: NamedEnvelope| {
+            let mut bytes = Vec::new();
+            write_frame(&mut bytes, &envelope.wire()).unwrap();
+            hex(&bytes)
+        };
+        let current = serde_json::json!({
+            "feature": feature.name(),
+            "request": bytes(request),
+            "response": bytes(response),
+        });
+        if std::env::var_os("CAGENTS_RECORD_WIRE_FORMAT").is_some() {
+            let text = serde_json::to_string_pretty(&current).unwrap() + "\n";
+            std::fs::write(&path, &text).unwrap();
+            return;
+        }
+        let recorded: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(current, recorded);
+    }
+
+    #[test]
     fn chat_continue_on_frames_match_the_recording() {
         // Recorded with CAGENTS_RECORD_WIRE_FORMAT=1; the payload never
         // changes shape afterwards.
@@ -3583,6 +3716,47 @@ mod tests {
         }
     }
 
+    /// Either side may be the older one, which neither sends nor reads the ID.
+    #[test]
+    fn an_automation_is_created_under_the_id_sent_with_it() {
+        use crate::automations::{Request, builtin};
+
+        let definition = builtin::default_at(
+            builtin::PERMISSION_REVIEWER,
+            1,
+            crate::agent_execution::Target {
+                repository: "/repo".into(),
+                directory: "/repo".into(),
+                placement: None,
+            },
+        )
+        .unwrap();
+        for id in [None, Some(uuid::Uuid::from_u128(7))] {
+            let operation = Request::Create {
+                id,
+                definition: definition.clone(),
+            };
+            let sent = postcard::to_stdvec(&AutomationJson {
+                authority: crate::agent_execution::Authority::default(),
+                operation: operation.clone(),
+            })
+            .unwrap();
+            let read: AutomationJson = postcard::from_bytes(&sent).unwrap();
+            assert_eq!(read.operation, operation);
+
+            let (_, json): (crate::agent_execution::Authority, String) =
+                postcard::from_bytes(&sent).unwrap();
+            assert_eq!(
+                serde_json::from_str::<Request>(&json).unwrap(),
+                Request::Create {
+                    id: None,
+                    definition: definition.clone(),
+                },
+                "an older daemon still creates it"
+            );
+        }
+    }
+
     #[test]
     fn automation_json_frames_match_the_recording() {
         use crate::automations::{
@@ -3613,7 +3787,10 @@ mod tests {
             },
         )
         .unwrap();
-        let operation = Request::Create { definition };
+        let operation = Request::Create {
+            id: None,
+            definition,
+        };
         let request = NamedEnvelope::new(
             305,
             41,
@@ -4893,6 +5070,7 @@ mod tests {
             agent: crate::model::AgentId::from_uuid(uuid::Uuid::from_u128(1)),
             why: "cut off; 1 command was still running: Build".into(),
             name: None,
+            exit: None,
         }]);
         let response = NamedEnvelope::new(319, 47, proof, feature, &reply).unwrap();
         assert_eq!(response.decode_payload::<AgentsLostReply>().unwrap(), reply);

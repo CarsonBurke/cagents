@@ -83,9 +83,12 @@ fn pull_request_ttl_secs(pr: &PullRequest) -> u64 {
 /// `(head_repository, branch, head_oid)`, that key is treated as ambiguous and
 /// skipped so [`GitHubService::resolve_branch_heads`] resolves it directly, as
 /// it does a merged one read without the repository it merged into.
+///
+/// `asked_at` is when they were asked for, in Unix seconds.
 pub(super) fn record_discovered_pull_requests<'a>(
     repository: &GitHubRepoKey,
     pull_requests: impl IntoIterator<Item = &'a PullRequest>,
+    asked_at: u64,
     cancellation: &CancellationToken,
 ) {
     if cancellation.is_cancelled() {
@@ -125,7 +128,6 @@ pub(super) fn record_discovered_pull_requests<'a>(
             }
         }
     }
-    let recorded_at = polling::now();
     let updates: Vec<(String, repo_cache::CachedBranchHead)> = by_key
         .into_iter()
         .filter_map(|(key, pr)| {
@@ -134,15 +136,15 @@ pub(super) fn record_discovered_pull_requests<'a>(
             Some((
                 key,
                 repo_cache::CachedBranchHead {
-                    recorded_at,
-                    expires_at: recorded_at.saturating_add(ttl),
+                    recorded_at: asked_at,
+                    expires_at: asked_at.saturating_add(ttl),
                     pull_request: Some(pr.clone()),
                 },
             ))
         })
         .collect();
     if !updates.is_empty() {
-        let _ = repo_cache::record_branch_heads(&root, updates, recorded_at);
+        let _ = repo_cache::record_branch_heads(&root, updates, polling::now());
     }
 }
 
@@ -324,6 +326,7 @@ impl<E: ProcessExecutor> GitHubService<E> {
                 super::numbered::record_discovered_pull_requests(
                     repository,
                     discovered_prs,
+                    now_unix,
                     cancellation,
                 );
             }
@@ -1010,6 +1013,7 @@ mod tests {
                 &merged,
                 &unplaced,
             ],
+            polling::now() - 60,
             &CancellationToken::new(),
         );
 
@@ -1034,6 +1038,15 @@ mod tests {
             other => panic!("expected cached Found(#21), got {other:?}"),
         }
         assert_eq!(number(&resolved[1]), Some(41));
+
+        // A shared answer is as old as the listing's request.
+        let dated = service.resolve_changed_branch_heads(
+            &repo,
+            &[head("feat-a", "sha-a")],
+            &[],
+            &CancellationToken::new(),
+        );
+        assert!(dated[0].1.unwrap() <= polling::now() - 60);
 
         // The ambiguous head was not cached, so resolve_branch_heads queries GitHub for it.
         let ambig = service.resolve_branch_heads(

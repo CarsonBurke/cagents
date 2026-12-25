@@ -11,7 +11,7 @@ use crate::agent::antigravity::{
     read_settings, selected_home, terminal_settings_options,
 };
 use crate::agent_execution::permission::Restriction;
-use crate::chat::{self, Launch};
+use crate::chat::{self, Launch, failure::permission, protocol::RecordedMode};
 use crate::instance::{OwnedLock, owned_file_lock};
 use std::{
     fs::OpenOptions,
@@ -141,7 +141,8 @@ fn launch(launch: &Launch) -> Result<Startup, String> {
 /// state lock. Validation and environment comparison use `launch` alone.
 /// With `follows_choice`, a saved conversation's launch also gives way to a
 /// mode the person chose for it after it started, such as asking again after
-/// Always proceed. A live terminal's observed launch does not.
+/// Always proceed, and to one that allows less which it went on in since. A
+/// live terminal's observed launch does not.
 pub(super) fn startup_following_choice(
     launch: &Launch,
     records: Option<&Records>,
@@ -150,18 +151,7 @@ pub(super) fn startup_following_choice(
 ) -> Result<Startup, String> {
     let mut startup = (PROFILE.launch)(launch)?;
     let named_mode = startup.settings.mode.is_some() || startup.bypass;
-    if named_mode && !restore_confirmed {
-        if follows_choice
-            && let Some((mode, true)) = launch
-                .session_id
-                .as_deref()
-                .and_then(|id| records?.permission_choice(id))
-        {
-            startup.bypass = mode == chat::ANTIGRAVITY_BYPASS;
-            startup.settings.mode = (!startup.bypass).then(|| PROFILE.own_mode(&mode).into());
-        }
-        return Ok(startup);
-    }
+    let saved = |id: &str| records.and_then(|records| records.permission_choice(id));
     // Account settings are a default for a new conversation only. A saved
     // conversation follows its own last confirmed choice, or asks if none is
     // available, even on a device that approves everything for new chats.
@@ -170,11 +160,13 @@ pub(super) fn startup_following_choice(
     // the card's original launch; a mode only observed from the provider
     // stays within it.
     let (mode, chosen) = match launch.session_id.as_deref() {
-        Some(id) => records
-            .and_then(|records| records.permission_choice(id))
-            .map_or(("default".to_owned(), false), |(mode, chosen)| {
-                (mode, chosen)
-            }),
+        Some(id) if named_mode && !restore_confirmed => {
+            let Some(followed) = follows_choice.then(|| saved(id)).flatten() else {
+                return Ok(startup);
+            };
+            followed
+        }
+        Some(id) => saved(id).unwrap_or_else(|| ("default".to_owned(), false)),
         None if !named_mode => {
             if !chat::antigravity_configured_bypass(&launch.recipe) {
                 startup.settings.mode = Some(PROFILE.own_mode("default").into());
@@ -200,6 +192,12 @@ fn within_original_mode(mode: &str, startup: &Startup) -> bool {
     };
     let tier = |mode| Ceiling::confirmed(Provider::Antigravity, Some(mode)).tier();
     tier(mode) <= tier(original)
+}
+
+/// The permission mode the conversation `id` of `launch` was last in, as the
+/// process that had it saved it.
+pub(in crate::chat::protocol) fn recorded_mode(launch: &Launch, id: &str) -> Option<RecordedMode> {
+    Records::for_launch(&launch.recipe)?.recorded_mode(id)
 }
 
 pub(super) type SettingsDocument = serde_json::Map<String, serde_json::Value>;
@@ -334,16 +332,12 @@ pub(super) fn permission_settings(
     let root = Provider::Antigravity
         .session_root(&launch.recipe)
         .filter(|path| path.is_absolute())
-        .ok_or(
-            "Antigravity needs an absolute account directory to keep the chosen permission mode.",
-        )?;
+        .ok_or(permission::NO_ACCOUNT_DIRECTORY)?;
     let settings = match previous {
         Some(previous) => previous.clone(),
         None => {
             let mut settings = read_settings(&root.join("settings.json"))
-                .map_err(|error| {
-                    format!("Antigravity's account settings could not be read safely: {error}. The conversation was not started.")
-                })?
+                .map_err(permission::account_settings_unread)?
                 .unwrap_or_default();
             let carries_strict = terminal_settings_options(&launch.recipe.arguments)
                 .last()
@@ -396,9 +390,7 @@ impl PermissionSettings {
                 .map_err(|_| std::io::Error::other("the private settings path is not text"))?;
             Ok((directory, name))
         };
-        let (directory, name) = write().map_err(|error| {
-            format!("Cannot preserve Antigravity's chosen permission mode: {error}. The conversation was not started.")
-        })?;
+        let (directory, name) = write().map_err(permission::mode_not_preserved)?;
         self.directory = Some(directory);
         Ok(vec!["--cli_dir_name".into(), name])
     }
@@ -638,7 +630,10 @@ mod tests {
             assert!(!local.exists());
         }
         std::fs::write(source, b"{").unwrap();
-        assert!(permission_settings(&launch, &["acp".into()], None).is_err());
+        assert!(
+            permission_settings(&launch, &["acp".into()], None)
+                .is_err_and(|error| permission::is_reported(&error))
+        );
         assert!(super::launch(&launch_of(&["--cli_dir_name", "other"], None)).is_err());
     }
 

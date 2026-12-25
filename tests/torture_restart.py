@@ -470,6 +470,366 @@ class TortureProviderHookTests(unittest.TestCase):
             )
         )
 
+    def test_resolve_allow_action_across_providers_and_fallbacks(self):
+        self.assertEqual(
+            torture.resolve_allow_action({
+                "id": "r1",
+                "subject": {"allows": "allow"},
+                "actions": [{"id": "allow"}, {"id": "deny"}],
+            }),
+            "allow",
+        )
+        # Codex modern decision-N ID from subject.allows takes precedence over actions fallback.
+        self.assertEqual(
+            torture.resolve_allow_action({
+                "id": "r2",
+                "subject": {"allows": "decision-0"},
+                "actions": [{"id": "decision-0"}, {"id": "decision-1"}],
+            }),
+            "decision-0",
+        )
+        self.assertEqual(
+            torture.resolve_allow_action({
+                "id": "r3",
+                "subject": {"allows": "accept"},
+                "actions": [{"id": "decline"}, {"id": "accept"}],
+            }),
+            "accept",
+        )
+        # Without subject.allows, fall back to the first matching ID among allow/accept/proceed_once.
+        self.assertEqual(
+            torture.resolve_allow_action({
+                "id": "r4",
+                "actions": [{"id": "decline"}, {"id": "accept"}],
+            }),
+            "accept",
+        )
+        self.assertEqual(
+            torture.resolve_allow_action({
+                "id": "r5",
+                "subject": {"allows": None},
+                "actions": [{"id": "cancel"}, {"id": "proceed_once"}],
+            }),
+            "proceed_once",
+        )
+        # Default fallback when neither subject.allows nor known actions are present.
+        self.assertEqual(torture.resolve_allow_action({"id": "r6", "actions": [{"id": "other"}]}), "allow")
+        self.assertEqual(torture.resolve_allow_action({"id": "r7"}), "allow")
+        self.assertEqual(torture.resolve_allow_action(None), "allow")
+
+    def test_is_transient_prelaunch_child_edge_cases(self):
+        for state in ("Accepted", "accepted", "Running", "running"):
+            with self.subTest(allowed_state=state):
+                self.assertTrue(
+                    torture.is_transient_prelaunch_child(
+                        {"closed": False, "session": None},
+                        {"state": state},
+                        ever_bound=False,
+                    )
+                )
+        # Once ever bound, disappearing from sessions --all is never transient.
+        self.assertFalse(
+            torture.is_transient_prelaunch_child(
+                {"closed": False, "session": None}, {"state": "Accepted"}, ever_bound=True
+            )
+        )
+        # Closed child is never transient.
+        self.assertFalse(
+            torture.is_transient_prelaunch_child(
+                {"closed": True, "session": None}, {"state": "Accepted"}, ever_bound=False
+            )
+        )
+        # Bound session must appear in sessions --all.
+        self.assertFalse(
+            torture.is_transient_prelaunch_child(
+                {"closed": False, "session": {"Chat": {"id": "s1"}}},
+                {"state": "Running"},
+                ever_bound=False,
+            )
+        )
+        # Terminal, waiting, or missing run states are never transient prelaunch.
+        for bad_state in ("Interrupted", "Failed", "Succeeded", "Cancelled", "Waiting", "", None):
+            with self.subTest(disallowed_state=bad_state):
+                self.assertFalse(
+                    torture.is_transient_prelaunch_child(
+                        {"closed": False, "session": None},
+                        {"state": bad_state},
+                        ever_bound=False,
+                    )
+                )
+        self.assertFalse(torture.is_transient_prelaunch_child(None, {"state": "Accepted"}, False))
+        self.assertFalse(torture.is_transient_prelaunch_child({"closed": False, "session": None}, None, False))
+
+    def test_is_codex_durable(self):
+        self.assertTrue(
+            torture.is_codex_durable({"id": "s1", "native_continuity": {"Durable": {"provider_version": "0.162.0"}}})
+        )
+        self.assertFalse(torture.is_codex_durable({"id": "s1", "native_continuity": "ReconnectOnly"}))
+        self.assertFalse(
+            torture.is_codex_durable({"id": "s1", "native_continuity": {"RetainedClaudeActor": {"protocol": 2}}})
+        )
+        self.assertFalse(torture.is_codex_durable({}))
+        self.assertFalse(torture.is_codex_durable(None))
+
+    def test_per_provider_launch_counters_filter_probes(self):
+        with tempfile.TemporaryDirectory(prefix="tlc", dir="/var/tmp") as tmp:
+            base = Path(tmp)
+            claude_log = base / "fixture-launches"
+            claude_log.write_text("pid=1\n\npid=2\npid=3\n", encoding="utf-8")
+            self.assertEqual(len(torture.count_claude_launches(claude_log)), 3)
+            self.assertEqual(torture.count_claude_launches(base / "missing"), [])
+
+            codex_log = base / "codex-provider.jsonl"
+            codex_rows = [
+                {"event": "launch", "argv": ["--version"]},
+                {"event": "launch", "argv": ["app-server"]},
+                {"event": "launch", "argv": ["app-server", "--listen", "unix:///tmp/cagents-codex-1/control.sock"]},
+                {"event": "listening", "socket": "/tmp/cagents-codex-1/control.sock"},
+                {"event": "launch", "argv": ["app-server", "--listen=unix:///tmp/cagents-codex-2/control.sock"]},
+            ]
+            codex_log.write_text(
+                "\n".join(json.dumps(r) for r in codex_rows) + "\nnot-json\n",
+                encoding="utf-8",
+            )
+            codex_launches = torture.count_codex_launches(codex_log)
+            self.assertEqual(len(codex_launches), 2)
+            self.assertEqual(codex_launches[0][1], "--listen")
+            self.assertTrue(codex_launches[1][1].startswith("--listen="))
+
+            agy_log = base / "launches"
+            agy_rows = [
+                ["acp", "--app-data-dir", "probe-123"],
+                ["acp", "--app-data-dir=probe-456"],
+                ["acp", "--cli_dir_name", "../../rt/priv"],
+                ["acp", "--dangerously-skip-permissions"],
+            ]
+            agy_log.write_text(
+                "\n".join(json.dumps(r) for r in agy_rows) + "\nbad-json\n",
+                encoding="utf-8",
+            )
+            agy_launches = torture.count_agy_launches(agy_log)
+            self.assertEqual(len(agy_launches), 2)
+            self.assertIn("--cli_dir_name", agy_launches[0])
+            self.assertIn("--dangerously-skip-permissions", agy_launches[1])
+
+    def test_provider_cycling_and_drive_steady_work_hits_every_provider(self):
+        with tempfile.TemporaryDirectory(prefix="tcyc", dir="/var/tmp") as directory:
+            root = Path(directory)
+            for program in ("cagents", "cagentsd"):
+                (root / program).write_text("#!/bin/sh\n")
+                (root / program).chmod(0o755)
+            options = torture.build_parser().parse_args(
+                ["run", "--binaries", directory, "--root", directory, "--profile", "full", "--seed", "7"]
+            )
+            with unittest.mock.patch.object(torture.TortureRun, "root_is_prepared", True):
+                run = torture.TortureRun(options)
+            run.chats = {
+                "chat-1": {"id": "a1", "provider": "claude"},
+                "chat-2": {"id": "a2", "provider": "claude"},
+                "codex-1": {"id": "a3", "provider": "codex"},
+                "codex-2": {"id": "a4", "provider": "codex"},
+                "agy-1": {"id": "a5", "provider": "agy"},
+                "agy-2": {"id": "a6", "provider": "agy"},
+            }
+            calls = []
+
+            def fake_cli(*args, **kwargs):
+                calls.append(args)
+                if args[:2] == ("agent", "send"):
+                    return 0, {"ok": True, "data": {"run": {"id": f"r-{len(calls)}"}, "start": {"Queued": {}}}}, "", ""
+                if args[:3] == ("--no-start", "agent", "send"):
+                    return 0, {"ok": True, "data": {"run": {"id": f"rr-{len(calls)}"}}}, "", ""
+                if args[:2] == ("agent", "requests"):
+                    target = args[2]
+                    prov = run.chats[target]["provider"]
+                    last_prompt = next(
+                        a[-1] for a in reversed(calls) if a[:3] == ("agent", "send", target)
+                    )
+                    tok = last_prompt.split("[torture-prompt: ")[1].split()[0]
+                    is_q = "approve=question" in last_prompt
+                    allow_id = "allow" if prov == "claude" else ("accept" if prov == "codex" else "allow")
+                    return 0, {
+                        "ok": True,
+                        "data": {
+                            "requests": [{
+                                "id": f"req-{tok}",
+                                "kind": "Question" if is_q else "Approval",
+                                "description": f"Run torture command for {tok}",
+                                "subject": {"allows": allow_id},
+                                "actions": [{"id": allow_id}, {"id": "deny"}],
+                                "fields": (
+                                    [{"id": "f1", "choices": [{"label": "Yes"}]}] if is_q else []
+                                ),
+                            }]
+                        },
+                    }, "", ""
+                if args[:1] == ("send",):
+                    return 0, {"ok": True, "data": {"message": {"id": f"m-{len(calls)}"}}}, "", ""
+                return 0, {"ok": True, "data": {}}, "", ""
+
+            with unittest.mock.patch.object(run, "cli", side_effect=fake_cli):
+                for kill_index in range(1, 16):
+                    # Clear pending approvals between kills just as post-restart answering does.
+                    run.pending_approvals.clear()
+                    inflight = run.drive_steady_work(kill_index)
+                    if inflight is not None:
+                        inflight[0].join(timeout=5.0)
+
+            approval_providers = set()
+            for meta in run.accepted_prompts.values():
+                prompt = meta["prompt"]
+                prov = run.chats[meta["agent"]]["provider"]
+                if "approve=" in prompt:
+                    approval_providers.add(prov)
+                    if prov != "claude":
+                        self.assertIn("approve=bash", prompt)
+                if "spawn-child=" in prompt:
+                    self.assertEqual(prov, "claude")
+            self.assertEqual(approval_providers, {"claude", "codex", "agy"})
+
+            fifo_providers = {run.chats[entry["agent"]]["provider"] for entry in run.expected_fifo}
+            self.assertEqual(fifo_providers, {"claude", "codex", "agy"})
+
+            mail_senders = {
+                run.chats[meta["agent"]]["provider"]
+                for meta in run.accepted_prompts.values()
+                if meta.get("expected_session_mail")
+            }
+            self.assertEqual(mail_senders, {"claude", "codex", "agy"})
+
+            reply_targets = {
+                run.chats[meta["target"]]["provider"]
+                for meta in run.expected_user_replies.values()
+            }
+            self.assertEqual(reply_targets, {"claude", "codex", "agy"})
+
+            race_providers = {
+                run.chats[args[3]]["provider"]
+                for args in calls
+                if args[:3] == ("--no-start", "agent", "send")
+            }
+            self.assertEqual(race_providers, {"claude", "codex", "agy"})
+
+    def test_answer_surviving_approvals_resolves_provider_action(self):
+        with tempfile.TemporaryDirectory(prefix="tans", dir="/var/tmp") as directory:
+            root = Path(directory)
+            for program in ("cagents", "cagentsd"):
+                (root / program).write_text("#!/bin/sh\n")
+                (root / program).chmod(0o755)
+            options = torture.build_parser().parse_args(["run", "--binaries", directory, "--root", directory])
+            with unittest.mock.patch.object(torture.TortureRun, "root_is_prepared", True):
+                run = torture.TortureRun(options)
+            run.pending_approvals = {
+                "codex-1": {"request_id": "req-c", "kind": "Approval", "token": "tok-c"},
+                "muse-1": {"request_id": "req-m", "kind": "Approval", "token": "tok-m"},
+            }
+            answers = []
+            answered_once = set()
+
+            def fake_cli(*args, **kwargs):
+                if args[:2] == ("agent", "requests"):
+                    if args[2] == "codex-1":
+                        return 0, {
+                            "ok": True,
+                            "data": {"requests": [{
+                                "id": "req-c",
+                                "kind": "Approval",
+                                "subject": {"allows": "decision-0"},
+                                "actions": [{"id": "decision-0"}, {"id": "decision-1"}],
+                            }]},
+                        }, "", ""
+                    return 0, {
+                        "ok": True,
+                        "data": {"requests": [{
+                            "id": "req-m",
+                            "kind": "Approval",
+                            "actions": [{"id": "cancel"}, {"id": "proceed_once"}],
+                        }]},
+                    }, "", ""
+                if args[:2] == ("agent", "answer"):
+                    key = (args[2], args[3])
+                    if key not in answered_once:
+                        answered_once.add(key)
+                        answers.append(args)
+                        return 0, {"ok": True, "data": {}}, "", ""
+                    return 1, None, "", json.dumps({
+                        "ok": False,
+                        "error": {
+                            "kind": "protocol",
+                            "message": "That prompt is no longer waiting: it was answered.",
+                            "details": {"code": "invalid_request", "retryable": False},
+                        },
+                    })
+                raise AssertionError(f"unexpected cli call: {args}")
+
+            with unittest.mock.patch.object(run, "cli", side_effect=fake_cli):
+                run._answer_surviving_approvals(kill_index=1)
+            self.assertEqual(run.failures, [])
+            self.assertEqual(
+                answers,
+                [
+                    ("agent", "answer", "codex-1", "req-c", "decision-0"),
+                    ("agent", "answer", "muse-1", "req-m", "proceed_once"),
+                ],
+            )
+
+    def test_transient_prelaunch_child_suppression_is_bounded_by_ever_bound(self):
+        with tempfile.TemporaryDirectory(prefix="tchild", dir="/var/tmp") as directory:
+            root = Path(directory)
+            for program in ("cagents", "cagentsd"):
+                (root / program).write_text("#!/bin/sh\n")
+                (root / program).chmod(0o755)
+            options = torture.build_parser().parse_args(
+                ["run", "--binaries", directory, "--root", directory, "--profile", "full"]
+            )
+            with unittest.mock.patch.object(torture.TortureRun, "root_is_prepared", True):
+                run = torture.TortureRun(options)
+            run.child_agents = {
+                "cid-1": {"name": "child-3-1", "token": "ch-1", "source_token": "sp-1", "ever_bound": False}
+            }
+            phase = {"step": 1}
+
+            def fake_cli(*args, **kwargs):
+                if args == ("agent", "status", "cid-1"):
+                    if phase["step"] in (1, 3):
+                        return 0, {
+                            "ok": True,
+                            "data": {
+                                "agent": {"name": "child-3-1", "closed": False, "session": None},
+                                "run": {"state": "Accepted"},
+                            },
+                        }, "", ""
+                    return 0, {
+                        "ok": True,
+                        "data": {
+                            "agent": {"name": "child-3-1", "closed": False, "session": {"Chat": {"id": "s1"}}},
+                            "run": {"state": "Running"},
+                        },
+                    }, "", ""
+                if args == ("sessions", "--all"):
+                    if phase["step"] == 2:
+                        return 0, {"ok": True, "data": {"sessions": [{"agent": "cid-1", "owner": "agent"}]}}, "", ""
+                    return 0, {"ok": True, "data": {"sessions": []}}, "", ""
+                raise AssertionError(f"unexpected cli call: {args}")
+
+            with unittest.mock.patch.object(run, "cli", side_effect=fake_cli):
+                # Step 1: unbound Accepted child missing from sessions --all -> transiently suppressed.
+                run._verify_full_features_post_restart(kill_index=3)
+                self.assertEqual(run.failures, [])
+                self.assertEqual(run.transient_prelaunch_children, 1)
+                self.assertFalse(run.child_agents["cid-1"]["ever_bound"])
+
+                # Step 2: child appears in sessions --all -> ever_bound becomes True.
+                phase["step"] = 2
+                run._verify_full_features_post_restart(kill_index=4)
+                self.assertEqual(run.failures, [])
+                self.assertTrue(run.child_agents["cid-1"]["ever_bound"])
+
+                # Step 3: once ever_bound=True, disappearing again MUST fail even if Accepted/session=None.
+                phase["step"] = 3
+                run._verify_full_features_post_restart(kill_index=5)
+                self.assertEqual([f["kind"] for f in run.failures], ["child_agent_missing_in_sessions"])
+
 
 class SetupTests(unittest.TestCase):
     def curl_after_setup(self, prepared):
@@ -492,6 +852,61 @@ class SetupTests(unittest.TestCase):
         self.assertEqual(self.curl_after_setup(prepared=True), "reads a release feed\n")
         self.assertIn("no network access", self.curl_after_setup(prepared=False))
 
+    def test_full_profile_installs_codex_and_agy_and_respects_subclass_isolation(self):
+        self.assertEqual(torture.PROFILES["full"]["codex_chats"], 2)
+        self.assertEqual(torture.PROFILES["full"]["acp_chats"], 2)
+        self.assertEqual(torture.PROFILES["smoke"]["codex_chats"], 0)
+        self.assertEqual(torture.PROFILES["smoke"]["acp_chats"], 0)
+        self.assertEqual(torture.PROFILES["scale"]["codex_chats"], 0)
+        self.assertEqual(torture.PROFILES["scale"]["acp_chats"], 0)
+
+        with tempfile.TemporaryDirectory(prefix="tr", dir="/var/tmp") as directory:
+            root = Path(directory)
+            for program in ("cagents", "cagentsd"):
+                (root / program).write_text("#!/bin/sh\n")
+                (root / program).chmod(0o755)
+            options = torture.build_parser().parse_args([
+                "run", "--binaries", directory, "--root", directory, "--profile", "full",
+            ])
+            with unittest.mock.patch.object(torture.TortureRun, "root_is_prepared", True):
+                run = torture.TortureRun(options)
+            self.assertEqual((run.codex_chat_count(), run.acp_chat_count(), run.acp_provider()), (2, 2, "agy"))
+            run.setup()
+            self.assertTrue((root / "bin/codex").is_file())
+            self.assertTrue((root / "bin/agy").is_file())
+            launches_file = root / "acp/agy/launches"
+            self.assertTrue(launches_file.is_file())
+            self.assertEqual(launches_file.stat().st_mode & 0o777, 0o600)
+            self.assertNotIn("TMPDIR", run.env())
+
+        class IsolatedSubclass(torture.TortureRun):
+            include_extra_providers = False
+
+        with tempfile.TemporaryDirectory(prefix="tr", dir="/var/tmp") as directory:
+            root = Path(directory)
+            for program in ("cagents", "cagentsd"):
+                (root / program).write_text("#!/bin/sh\n")
+                (root / program).chmod(0o755)
+            # Simulate a subclass parser (such as scripts/prove-update) without codex/acp CLI flags.
+            options = torture.argparse.Namespace(
+                binaries=directory, root=directory, instance="proof", profile="full",
+                terminals=None, chats=4, term_interval=None, kills=1, seed=1,
+                pace_min=0.2, pace_max=1.0, kill_at=None, wait_schedules=False,
+                restart_via="daemon-start", keep=False, json=False, report=None,
+            )
+            with unittest.mock.patch.object(IsolatedSubclass, "root_is_prepared", True):
+                isolated = IsolatedSubclass(options)
+            self.assertEqual((isolated.codex_chat_count(), isolated.acp_chat_count()), (0, 0))
+            isolated.setup()
+            self.assertFalse((root / "bin/codex").exists())
+            self.assertFalse((root / "bin/agy").exists())
+
+    def test_cli_overrides_codex_and_acp_options(self):
+        opts = torture.build_parser().parse_args([
+            "run", "--profile", "smoke", "--codex-chats", "3", "--acp-chats", "1", "--acp-provider", "muse",
+        ])
+        self.assertEqual((opts.codex_chats, opts.acp_chats, opts.acp_provider), (3, 1, "muse"))
+
 
 class EndingProcessesTests(unittest.TestCase):
     def signals(self, *searches):
@@ -511,6 +926,205 @@ class EndingProcessesTests(unittest.TestCase):
 
     def test_nothing_is_signalled_where_nothing_runs(self):
         self.assertEqual(self.signals([]), [])
+
+
+class DarwinPlatformTests(unittest.TestCase):
+    def test_darwin_path_budget_and_allowed_prefixes(self):
+        with unittest.mock.patch.object(torture.sys, "platform", "darwin"):
+            self.assertTrue(torture.is_darwin())
+            self.assertEqual(torture.unix_path_limit(), 103)
+            self.assertEqual(torture.default_temp_dir(), "/private/tmp")
+            # 18-byte /private/tmp/t1a2b + /rt/cagents-development-torture/native-holders/<uuid> = 101 <= 103.
+            self.assertEqual(
+                torture.validate_root_path("/private/tmp/t1a2b", "torture", real_home="/Users/tester"),
+                Path("/private/tmp/t1a2b"),
+            )
+            # 23-byte /private/tmp/tr12345678 exceeds Darwin's 103-byte sun_path limit (106 > 103).
+            with self.assertRaisesRegex(ValueError, "103 bytes"):
+                torture.validate_root_path("/private/tmp/tr12345678", "torture", real_home="/Users/tester")
+            # /dev/shm is Linux-only.
+            with self.assertRaisesRegex(ValueError, "/private/tmp"):
+                torture.validate_root_path("/dev/shm/t1", "torture", real_home="/Users/tester")
+
+    def test_darwin_workspace_db_and_env(self):
+        with tempfile.TemporaryDirectory(prefix="td", dir="/var/tmp") as directory:
+            root = Path(directory)
+            for program in ("cagents", "cagentsd"):
+                (root / program).write_text("#!/bin/sh\n")
+                (root / program).chmod(0o755)
+            (root / fixture_home.FIXTURE_ROOT_MARKER).touch()
+            options = torture.build_parser().parse_args(
+                ["run", "--binaries", directory, "--root", directory, "--instance", "mac"]
+            )
+            with (
+                unittest.mock.patch.object(torture.sys, "platform", "darwin"),
+                unittest.mock.patch.object(torture.TortureRun, "root_is_prepared", True),
+                unittest.mock.patch.object(torture, "validate_root_path", return_value=root),
+            ):
+                run = torture.TortureRun(options)
+                run.runtime_subdir = root / "rt/cagents-development-mac"
+                self.assertEqual(run.data_home, root / "home/Library/Application Support")
+                expected_db = (
+                    root / "home/Library/Application Support/dev.cagents.cagents-development-mac/workspace-model.sqlite3"
+                )
+                self.assertEqual(run.workspace_db_path, expected_db)
+                env = run.env()
+                path_parts = env["PATH"].split(os.pathsep)
+                self.assertIn("/opt/homebrew/bin", path_parts)
+                self.assertLess(path_parts.index("/opt/homebrew/bin"), path_parts.index("/usr/bin"))
+                self.assertEqual(env["LANG"], "en_US.UTF-8")
+
+    def test_darwin_procargs2_and_bsdinfo_parsers(self):
+        raw = (
+            torture.struct.pack("i", 3)
+            + b"/Users/me/Library/Application Support/cagents-install/versions/0.2.20/bin/cagentsd\0\0\0"
+            + b"cagentsd\0--supervised\0--flag\0"
+            + b"HOME=/private/tmp/t1a2b/home\0XDG_RUNTIME_DIR=/private/tmp/t1a2b/rt\0"
+            + b"APP_DIR=/Users/me/Library/Application Support/cagents\0\0"
+            + b"executable_path=/ignored\0"
+        )
+        parsed = torture.parse_darwin_procargs2(raw)
+        self.assertIsNotNone(parsed)
+        argv, env = parsed
+        self.assertEqual(argv, [b"cagentsd", b"--supervised", b"--flag"])
+        self.assertEqual(
+            env,
+            [
+                b"HOME=/private/tmp/t1a2b/home",
+                b"XDG_RUNTIME_DIR=/private/tmp/t1a2b/rt",
+                b"APP_DIR=/Users/me/Library/Application Support/cagents",
+            ],
+        )
+        self.assertEqual(torture.parse_darwin_procargs2(torture.struct.pack("i", 0) + b"/bin/x"), ([], []))
+        self.assertIsNone(torture.parse_darwin_procargs2(b"\x01\x00"))
+        self.assertIsNone(torture.parse_darwin_procargs2(torture.struct.pack("i", -1) + b"/bin/x\0"))
+
+        bsd = bytearray(torture._DARWIN_BSDINFO_SIZE)
+        torture.struct.pack_into("I", bsd, 4, 3)  # SSLEEP -> "S"
+        torture.struct.pack_into("I", bsd, 12, 4242)
+        torture.struct.pack_into("I", bsd, 16, 1001)
+        torture.struct.pack_into("QQ", bsd, 120, 1700000000, 123456)
+        self.assertEqual(
+            torture.parse_darwin_bsdinfo(bytes(bsd), expected_pid=4242),
+            ("S", 1001, 1700000000_123456),
+        )
+        torture.struct.pack_into("I", bsd, 4, 5)  # SZOMB -> "Z"
+        self.assertEqual(torture.parse_darwin_bsdinfo(bytes(bsd), expected_pid=4242)[0], "Z")
+        self.assertIsNone(torture.parse_darwin_bsdinfo(bytes(bsd), expected_pid=9999))
+        self.assertIsNone(torture.parse_darwin_bsdinfo(b"short"))
+
+    def test_darwin_process_pin_and_cgroup_noop(self):
+        class FakeKqueue:
+            def __init__(self):
+                self.events = []
+                self.closed = False
+
+            def control(self, changelist, max_events, timeout):
+                self.events.extend(changelist)
+                return []
+
+            def fileno(self):
+                return 77
+
+            def close(self):
+                self.closed = True
+
+        fake_kq = FakeKqueue()
+        with (
+            unittest.mock.patch.object(torture.sys, "platform", "darwin"),
+            unittest.mock.patch.object(torture.select, "kqueue", return_value=fake_kq, create=True),
+            unittest.mock.patch.object(
+                torture.select, "kevent", side_effect=lambda ident, **kw: (ident, kw), create=True
+            ),
+            unittest.mock.patch.object(torture.select, "KQ_FILTER_PROC", -5, create=True),
+            unittest.mock.patch.object(torture.select, "KQ_EV_ADD", 1, create=True),
+            unittest.mock.patch.object(torture.select, "KQ_EV_ENABLE", 4, create=True),
+            unittest.mock.patch.object(torture.select, "KQ_NOTE_EXIT", 0x80000000, create=True),
+            unittest.mock.patch.object(torture, "read_proc_stat", return_value=("S", 1, 555)),
+        ):
+            self.assertIsNone(torture.read_proc_cgroup_scope(1234))
+            pin = torture.ProcessPin(1234)
+            self.assertEqual(pin.fileno(), 77)
+            self.assertEqual(pin.start_ticks, 555)
+            with (
+                unittest.mock.patch.object(torture.select, "select", return_value=([], [], [])),
+                unittest.mock.patch.object(torture.os, "kill") as killed,
+            ):
+                pin.send_signal(torture.signal.SIGKILL)
+                killed.assert_called_once_with(1234, torture.signal.SIGKILL)
+            torture.close_process_pin(pin)
+            self.assertTrue(fake_kq.closed)
+            # Closing a second time is safe.
+            torture.close_process_pin(pin)
+            # Invalid or init PIDs are rejected before creating a kqueue pin.
+            for bad_pid in (-1, 0, 1):
+                with self.assertRaises(ValueError):
+                    torture.ProcessPin(bad_pid)
+
+    def test_darwin_verify_live_processes_matches_unlinked_cloned_images(self):
+        with tempfile.TemporaryDirectory(prefix="tdi", dir="/var/tmp") as directory:
+            root = Path(directory)
+            (root / "bin").mkdir()
+            for program in ("cagents", "cagentsd"):
+                (root / "bin" / program).write_text("#!/bin/sh\n")
+                (root / "bin" / program).chmod(0o755)
+            (root / "rt/images").mkdir(parents=True)
+            daemon_bin = (root / "bin/cagentsd").resolve()
+            options = torture.build_parser().parse_args(
+                ["run", "--binaries", str(root / "bin"), "--root", str(root), "--instance", "mac"]
+            )
+            with (
+                unittest.mock.patch.object(torture.sys, "platform", "darwin"),
+                unittest.mock.patch.object(torture.TortureRun, "root_is_prepared", True),
+                unittest.mock.patch.object(torture, "validate_root_path", return_value=root),
+            ):
+                run = torture.TortureRun(options)
+                cloned_term = str(root / "rt/images/200-0/cagentsd")
+                cloned_native = str(root / "rt/images/200-1/cagentsd")
+                # Also verify parse_darwin_procargs2_full extracts exec_path cleanly.
+                raw_clone = (
+                    torture.struct.pack("i", 2)
+                    + cloned_term.encode() + b"\0\0"
+                    + b"cagentsd\0--cagents-terminal-holder\0"
+                    + f"HOME={root}/home\0\0".encode()
+                )
+                exec_path, argv_b, _ = torture.parse_darwin_procargs2_full(raw_clone)
+                self.assertEqual(exec_path, cloned_term)
+                self.assertEqual(argv_b, [b"cagentsd", b"--cagents-terminal-holder"])
+
+                # Simulate Darwin unlinked own_image() holders (proc_exe -> "" or unlinked path)
+                # alongside an unrelated process and a path-traversal spoofing attempt.
+                fake_procs = [
+                    {
+                        "pid": 200, "ppid": 1, "state": "S", "start_ticks": 10,
+                        "exe": str(daemon_bin), "exec_path": str(daemon_bin),
+                        "argv": [str(daemon_bin), "--supervised"], "scope": None,
+                    },
+                    {
+                        "pid": 201, "ppid": 200, "state": "S", "start_ticks": 11,
+                        "exe": "", "exec_path": cloned_term,
+                        "argv": [cloned_term, "--cagents-terminal-holder"], "scope": None,
+                    },
+                    {
+                        "pid": 202, "ppid": 200, "state": "S", "start_ticks": 12,
+                        "exe": cloned_native, "exec_path": cloned_native,
+                        "argv": [cloned_native, "--cagents-native-actor"], "scope": None,
+                    },
+                    {
+                        "pid": 203, "ppid": 200, "state": "S", "start_ticks": 13,
+                        "exe": "", "exec_path": str(root / "rt/images/200-2/../../evil/cagentsd"),
+                        "argv": ["cagentsd", "--unexpected-flag"], "scope": None,
+                    },
+                ]
+                holder_recs = {"t1": {"holder": {"pid": 201, "start": 11}}}
+                native_recs = {"s1": {"holder": {"pid": 202, "start": 12}}}
+                with unittest.mock.patch.object(torture, "discover_root_processes", return_value=fake_procs):
+                    run.verify_live_processes(1, 200, holder_recs, native_recs)
+                self.assertEqual(run.failures, [])
+                # Verify traversal attempt is NOT treated as a daemon image.
+                self.assertFalse(
+                    torture.is_daemon_program_process(fake_procs[3], run.daemon_programs(), run.runtime)
+                )
 
 
 if __name__ == "__main__":

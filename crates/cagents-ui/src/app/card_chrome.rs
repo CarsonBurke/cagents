@@ -1316,7 +1316,13 @@ impl Cagents {
             Some(CardKind::Terminal(session)) if account::login::is_codex_browser(&session.launch)
         ) && account::login::callback_failed(reason))
         .then(|| self.browser_sign_in_busy(card));
-        let failure = terminal_failure::creation_failure(reason, login_busy);
+        let failure = if crate::workspace_model::refused_for_closed_project(reason)
+            && self.closed_terminal_agent_project(card).is_some()
+        {
+            terminal_failure::project_closed_creation_failure()
+        } else {
+            terminal_failure::creation_failure(reason, login_busy)
+        };
         self.sidebar_state.clear_agent_activity(card);
         self.mark_runtime_failed(card, failure.message().to_owned());
         self.cards.insert(card, CardRuntime::Failed(failure));
@@ -1472,6 +1478,8 @@ impl Cagents {
                 ))
         {
             FailedPaneLead::SystemBrowser
+        } else if self.terminal_closed_project(card) {
+            FailedPaneLead::ReopenProject
         } else if self.terminal_retry_unavailable(card) {
             FailedPaneLead::NewTerminal
         } else {
@@ -1497,6 +1505,7 @@ impl Cagents {
             FailedPaneLead::SystemBrowser | FailedPaneLead::Retry(SYSTEM_BROWSER_RETRY) => {
                 Some("Open it in your system browser from its pane.")
             }
+            FailedPaneLead::ReopenProject => Some("Reopen the project from its pane."),
             FailedPaneLead::NewTerminal => Some("Open a new terminal from its pane instead."),
             FailedPaneLead::Retry(_) if self.terminal_retry_opens_conversation(card) => {
                 Some("Press Retry in its pane to open its chat.")
@@ -1640,6 +1649,8 @@ impl Cagents {
         if !already_ended {
             self.terminal_end_seen(card);
         }
+        // A Codex ended for chat was asked to, and its conversation opens next.
+        let intentional = intentional || self.codex_ending_for_chat(card);
         // An install says how it went once its agent has been looked for.
         let installs = matches!(
             self.card_state(card).map(|state| &state.kind),
@@ -1702,6 +1713,7 @@ impl Cagents {
             .is_none_or(|state| !state.existence.is_open())
             || self.pane_close_owned(card)
             || self.chat_start_pending(card)
+            || self.codex_ending_for_chat(card)
             || self.chat_retry_blocked(card)
             || self.antigravity_recovery_home(card).is_some()
             // Its pane says Retry can't start anything, and disables it.
@@ -2064,6 +2076,8 @@ pub(super) enum FailedPaneLead {
     SystemBrowser,
     /// Retry can't start anything, so the pane offers a new terminal.
     NewTerminal,
+    /// The agent's working project is closed, so the pane offers to reopen it.
+    ReopenProject,
     /// Retry, under this label.
     Retry(&'static str),
 }

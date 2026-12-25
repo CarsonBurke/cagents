@@ -15,7 +15,6 @@ use super::{
     EXECUTION_CLIENT, SharedHost, caller, consoles, directory, mailbox, registry, start_gate,
 };
 use crate::{
-    agent::Provider,
     agent_execution::{
         Accepted, Agent, Authority, Destination, HostedSession, Lineage, Origin, Placement, State,
         Submit,
@@ -53,8 +52,9 @@ pub(super) enum Basis<'a> {
     Explicit(&'a Origin),
     /// An agent's next prompt. Without an explicit request it reopens in place
     /// when this daemon observed its provider exit, an earlier boot ran it, a
-    /// standalone agent without a pane has an exact recorded stop, or the
-    /// provider an earlier daemon ran itself is [gone](earlier_provider_ended).
+    /// standalone agent without a pane has an exact recorded stop, nothing is
+    /// left of the Codex server an earlier daemon had, or the provider that
+    /// one ran itself is [gone](earlier_provider_ended).
     Prompt,
     /// The daemon's own resume when this computer starts, which the person
     /// opted into. It reopens only what an earlier boot ran, whose processes
@@ -545,12 +545,18 @@ pub(super) fn resume(
     )?;
     let registry = registry(host)?;
     let retry_initial = |mut resumed: Resumed| {
-        if retry_refused_initial_prompt(host, &registry, authority, &caller_origin, resumed.session)
-            .is_err()
-        {
+        if let Err(reason) = retry_refused_initial_prompt(
+            host,
+            &registry,
+            authority,
+            &caller_origin,
+            resumed.session,
+        ) {
             add_note(
                 &mut resumed.note,
-                "The conversation reopened, but its original prompt could not be submitted.".into(),
+                format!(
+                    "The conversation reopened, but its original prompt could not be submitted: {reason}"
+                ),
             );
         }
         resumed
@@ -558,14 +564,9 @@ pub(super) fn resume(
     let agents = {
         let store = registry.lock().unwrap_or_else(|p| p.into_inner());
         let mut agents = store.agents(None)?;
-        let normalized = handle.trim().to_ascii_lowercase();
-        if !normalized.is_empty()
-            && !(normalized.len() == 36 && uuid::Uuid::parse_str(&normalized).is_ok())
-        {
-            for named in store.agents_named(&normalized)? {
-                if !agents.iter().any(|agent| agent.id == named.id) {
-                    agents.push(named);
-                }
+        for named in super::named_agent::lookup(&store, handle)? {
+            if !agents.iter().any(|agent| agent.id == named.id) {
+                agents.push(named);
             }
         }
         agents
@@ -876,10 +877,8 @@ pub(super) fn earlier_provider_ended(
 ) -> Result<bool, String> {
     const ENDS: Duration = Duration::from_secs(2);
     // A helper keeps what the others run in, and says itself how it ended.
-    if !matches!(
-        source.launch.provider,
-        Provider::Antigravity | Provider::Muse | Provider::Omp
-    ) || super::super::chat::has_native_owner(source).map_err(|error| error.message)?
+    if !super::super::chat::ran_in_daemon(source.launch.provider)
+        || super::super::chat::has_native_owner(source).map_err(|error| error.message)?
     {
         return Ok(false);
     }
@@ -1419,7 +1418,14 @@ fn reopen_at(
         && bound
             .as_ref()
             .is_some_and(|agent| !agent.closed && agent.console.is_none());
-    if (stopped_without_pane || ended_with_boot)
+    // Nor did a daemon that was killed. A pane opens its chat again once
+    // nothing is left that could write it, and so does a prompt.
+    let ended_with_daemon = unhosted
+        && !earlier_boot
+        && original.is_none()
+        && pane_origin.is_none()
+        && super::super::chat::codex_reconnect::can_reopen_saved_chat(host, saved);
+    if (stopped_without_pane || ended_with_boot || ended_with_daemon)
         && saved.owns_codex_listener()
         && !saved.native_continuity.retains_provider()
         && saved.proof.as_ref() != Some(&proof)
@@ -1798,6 +1804,42 @@ pub(in crate::host) fn reopen_ended(host: &SharedHost, agent: &Agent) -> Result<
     super::resume(host, &registry, &agent, &source).map(drop)
 }
 
+/// Reopens the conversation that `source` names, whose provider ended with the
+/// daemon that ran it, for a window that shows it. Nothing is sent to it. False
+/// when no open agent has it. Its caller holds the daemon control gate.
+pub(in crate::host) fn reopen_for_window(
+    host: &SharedHost,
+    source: &Session,
+) -> Result<bool, String> {
+    let registry = registry(host)?;
+    let agent = registry
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .agent_for_session(source.id)?;
+    let Some(agent) = agent else {
+        return Ok(false);
+    };
+    let gate = start_gate(host, agent.id);
+    let _start = gate.lock().unwrap_or_else(|p| p.into_inner());
+    // Another window or a prompt may have opened it in the meantime.
+    if host
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .chats
+        .contains_key(&source.id)
+    {
+        return Ok(true);
+    }
+    let agent = registry
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .agent(agent.id)?;
+    if agent.closed {
+        return Ok(false);
+    }
+    super::resume(host, &registry, &agent, source).map(|_| true)
+}
+
 /// Refuses new work while the daemon is closing or an update holds it back,
 /// as the courier's own starts are refused.
 fn open_for_work(host: &SharedHost) -> Result<(), String> {
@@ -1953,50 +1995,6 @@ pub(super) enum Resolved<'a> {
     Stopped(TerminalId, Option<String>),
 }
 
-/// The open agent whose exact `--name` handle is `handle`, matching
-/// `cagents send`: a unique open match resolves for any caller, a duplicate
-/// resolves to the caller's own agent when `origin` owns exactly one of them,
-/// and any remaining duplicate fails with an ambiguity error listing every
-/// matching agent ID. Whole UUIDs never match by name.
-pub(super) fn named_agent<'a>(
-    agents: &'a [Agent],
-    origin: Option<&Origin>,
-    handle: &str,
-) -> Result<Option<&'a Agent>, String> {
-    if handle.is_empty() || (handle.len() == 36 && uuid::Uuid::parse_str(handle).is_ok()) {
-        return Ok(None);
-    }
-    let mut matching: Vec<&Agent> = agents
-        .iter()
-        .filter(|agent| !agent.closed && agent.name.as_deref() == Some(handle))
-        .collect();
-    matching.sort_by_key(|agent| agent.id);
-    match matching.as_slice() {
-        [] => Ok(None),
-        [only] => Ok(Some(*only)),
-        many => {
-            let mut owned = origin.into_iter().flat_map(|origin| {
-                many.iter()
-                    .copied()
-                    .filter(move |agent| agent.origin == *origin)
-            });
-            match (owned.next(), owned.next()) {
-                (Some(only), None) => Ok(Some(only)),
-                _ => {
-                    let ids = many
-                        .iter()
-                        .map(|agent| agent.id.to_string())
-                        .collect::<Vec<_>>()
-                        .join(", ");
-                    Err(format!(
-                        "Agent name {handle:?} is ambiguous. Use an agent ID from {ids}"
-                    ))
-                }
-            }
-        }
-    }
-}
-
 /// The one conversation `handle` names among the listed provider sessions
 /// and open agents, by an open agent's `--name` handle or by session, lineage
 /// or agent ID (whole or a prefix), as `cagents send` names its recipient. A
@@ -2012,7 +2010,7 @@ pub(super) fn resolve<'a>(
     mine: impl Fn(TerminalId) -> bool,
 ) -> Result<Resolved<'a>, String> {
     let handle = handle.trim().to_ascii_lowercase();
-    let named_agent = named_agent(agents, Some(origin), &handle)?;
+    let named_agent = super::named_agent::resolve(agents, Some(origin), &handle)?;
     if named_agent.is_none() && handle.len() < MIN_ID_PREFIX {
         return Err(format!(
             "Name the session by at least {MIN_ID_PREFIX} characters of its ID"
@@ -3516,6 +3514,42 @@ mod tests {
             .unwrap(),
             Resolved::Stopped(id, _) if id == first_session
         ));
+
+        // Two open agents sharing the same name and owner are also ambiguous:
+        // resume must not pick one arbitrarily.
+        let owned_dup_agents = [
+            make_agent(
+                first_agent,
+                Some("reviewer2"),
+                parent_a.clone(),
+                first_session,
+            ),
+            make_agent(
+                second_agent,
+                Some("reviewer2"),
+                parent_a.clone(),
+                second_session,
+            ),
+        ];
+        let Err(owned_ambiguous) = resolve(
+            members.iter(),
+            &owned_dup_agents,
+            &parent_a,
+            "reviewer2",
+            |lineage| Ok(vec![lineage.0]),
+            |_| true,
+        ) else {
+            panic!("duplicate owned agent name must be ambiguous");
+        };
+        assert!(owned_ambiguous.contains("ambiguous"), "{owned_ambiguous}");
+        assert!(
+            owned_ambiguous.contains(&first_agent.to_string()),
+            "{owned_ambiguous}"
+        );
+        assert!(
+            owned_ambiguous.contains(&second_agent.to_string()),
+            "{owned_ambiguous}"
+        );
 
         // A running agent resolved by `--name` returns `Resolved::Running`.
         let running_members = [make_member(

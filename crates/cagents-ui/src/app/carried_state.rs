@@ -109,10 +109,17 @@ pub(super) struct State {
     /// handed over.
     view: Option<u64>,
     strip: Option<window::Strip>,
+    /// What [`Cagents::open_state_stamp`] was when what is open in the window
+    /// was last handed over.
+    open: Option<u64>,
     /// Where the lists and the keyboard were, until they are there again.
     places: crate::interaction::OwedPlaces,
     #[cfg(test)]
     last_view: Option<serde_json::Value>,
+    #[cfg(test)]
+    last_open: Option<serde_json::Value>,
+    #[cfg(test)]
+    open_writes: usize,
 }
 
 impl State {

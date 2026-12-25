@@ -718,12 +718,23 @@ fn start_successor(
                 && !stopping()
                 && let Some(carried) = carried
             {
-                // What it isn't given in time stays owed, and is given or
+                // Codex confirms a thread before it has the mode it was asked
+                // for. Refused only then, that is refused all the same. A
+                // thread that shows its mode goes on without one it doesn't
+                // take. What it isn't given in time stays owed, and is given or
                 // chosen before anything runs there.
+                let opening =
+                    source.launch.provider == Provider::Codex && handle.permission_mode().is_none();
                 let left = deadline.saturating_duration_since(Instant::now());
                 carried.give(host, id, &handle, left.min(TAKES_SETTINGS));
                 #[cfg(test)]
                 given();
+                if opening
+                    && carried.lacks_mode(&handle)
+                    && let Some(failure) = handle.failure()
+                {
+                    return Ok(Err(failure));
+                }
             }
             Ok(confirmed)
         },

@@ -1,7 +1,7 @@
 //! Bounded local control for the process owner. Provider JSON goes directly
 //! between the daemon and app-server; this process never sees a prompt.
 
-use super::Recovery;
+use super::{ProjectLimits, Recovery};
 use crate::{
     chat::{
         NATIVE_HOLDER_START_IO_TIMEOUT as START_TIMEOUT, Session,
@@ -144,11 +144,15 @@ impl Spawn {
             command.current_dir(&self.directory);
         }
         crate::descriptor_limit::inherit(&mut command);
-        // On Linux the helper's signalfd owns SIGCHLD, blocked in every
+        // Seal every inherited descriptor above stdio before exec so the
+        // provider never inherits holder control sockets, watches, or
+        // `directory_fd` (which remains open for `fchdir` below and closes on
+        // exec). On Linux the helper's signalfd owns SIGCHLD, blocked in every
         // thread; its provider must receive the usual unblocked child-exit
         // signals after exec. Darwin's kqueue blocks nothing, so there this
         // usually has nothing to undo.
         unsafe {
+            command.pre_exec(crate::daemon::seal_inherited_descriptors);
             command.pre_exec(crate::daemon::child_events::unblock_sigchld_for_exec);
         }
         if let Some(fd) = self.directory_fd {
@@ -871,7 +875,12 @@ impl Drop for Holder {
     }
 }
 
-pub fn spawn(mut spec: ProcessSpec, source: Session) -> Result<Holder, String> {
+/// `project_limits` go with the server, for whoever takes its conversation up.
+pub fn spawn(
+    mut spec: ProcessSpec,
+    source: Session,
+    project_limits: ProjectLimits,
+) -> Result<Holder, String> {
     // Every image that can start a holder has to be able to serve as one.
     // Referencing the initializer keeps the linker from discarding the object
     // that holds its entry. Not the entry itself: Apple's linker turns
@@ -910,6 +919,7 @@ pub fn spawn(mut spec: ProcessSpec, source: Session) -> Result<Holder, String> {
         execution_environment: crate::terminal_ipc::ChatExecutionEnvironment(
             spec.environment.clone(),
         ),
+        project_limits,
     };
     recovery.validate(&crate::daemon::read_boot_id().map_err(|error| error.to_string())?)?;
     let source_proof = retained_source

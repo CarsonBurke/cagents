@@ -39,7 +39,7 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 
 use super::{
-    journal::{Journal, Reader},
+    journal::{Journal, Reader, lineage_changed},
     mobile_relay,
     phone_watch::{PhoneWatch, Watching},
 };
@@ -323,7 +323,14 @@ fn run(
             }
         } else {
             let finished = Settings::load(&paths.settings).is_ok_and(|settings| settings.finished);
-            let outcome = journal.at(&paths.journal).and_then(|reader| {
+            let outcome = journal.at(&paths.journal).and_then(|opened| {
+                if opened.replaced {
+                    tracing::info!(
+                        lineage_changed = opened.lineage_changed,
+                        "Attention journal was replaced; checking push wake state"
+                    );
+                    wakes.journal_replaced(opened.lineage_changed);
+                }
                 if wakes.through.is_none() {
                     wakes.owed = Owed::load(&owed_path);
                 }
@@ -331,7 +338,7 @@ fn run(
                 let gone = wakes.poll(
                     now,
                     now_seconds(),
-                    reader,
+                    opened.journal,
                     &enrolments.phones,
                     finished,
                     &phones_watching(now),
@@ -368,8 +375,9 @@ fn run(
                         tracing::warn!(%error, "Could not read attention to wake phones");
                     }
                     failures += 1;
-                    // Reopen on the next pass.
-                    journal = Reader::default();
+                    // Reopen on the next pass, keeping the last observed file
+                    // identity so a live replacement is still detected.
+                    journal.reset();
                 }
             }
             let owed = wakes.owed();
@@ -419,6 +427,9 @@ fn run(
 struct Owed {
     /// The latest notice considered. What came after it is news.
     through: i64,
+    /// The journal lineage `through`, `phones`, and `shown` ordinals belong to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    lineage: Option<String>,
     /// The phones owed a wake, by fingerprint.
     phones: BTreeMap<String, OwedPhone>,
     /// The unread notices that may show on each phone. One read by the time
@@ -484,8 +495,14 @@ pub(super) struct Wakes {
     owed: Option<Owed>,
     /// Notices already considered, starting with those present at startup.
     through: Option<i64>,
+    /// The journal lineage `through` and tracked phone ordinals belong to.
+    lineage: Option<String>,
     /// When the previous pass read the journal.
     polled: Option<Instant>,
+    /// Whether the journal file was replaced since the previous pass.
+    journal_replaced: bool,
+    /// Whether the reader observed a lineage change since the previous pass.
+    lineage_reset: bool,
     phones: HashMap<String, Lane>,
 }
 
@@ -615,7 +632,9 @@ impl Pending {
 
 /// What the wakes read of the attention journal.
 pub(super) trait Attention {
+    fn lineage(&mut self) -> rusqlite::Result<Option<String>>;
     fn latest_ordinal(&mut self) -> rusqlite::Result<i64>;
+    fn sequence_watermark(&mut self) -> rusqlite::Result<i64>;
     fn unread_notices_since(
         &mut self,
         after: i64,
@@ -625,8 +644,16 @@ pub(super) trait Attention {
 }
 
 impl Attention for Journal {
+    fn lineage(&mut self) -> rusqlite::Result<Option<String>> {
+        Journal::lineage(self)
+    }
+
     fn latest_ordinal(&mut self) -> rusqlite::Result<i64> {
         Journal::latest_ordinal(self)
+    }
+
+    fn sequence_watermark(&mut self) -> rusqlite::Result<i64> {
+        Journal::sequence_watermark(self)
     }
 
     fn unread_notices_since(
@@ -643,6 +670,11 @@ impl Attention for Journal {
 }
 
 impl Wakes {
+    pub(super) fn journal_replaced(&mut self, lineage_changed: bool) {
+        self.journal_replaced = true;
+        self.lineage_reset |= lineage_changed;
+    }
+
     /// What a daemon started now would have to send. `None` before the first
     /// pass, when that is still what the last one left.
     fn owed(&self) -> Option<Owed> {
@@ -670,6 +702,7 @@ impl Wakes {
             });
         Some(Owed {
             through: self.through?,
+            lineage: self.lineage.clone(),
             phones: phones.collect(),
             shown: shown.collect(),
         })
@@ -688,8 +721,53 @@ impl Wakes {
         watching: &Watching,
         mut send: impl FnMut(&Enrolment, Wake, Urgency) -> Result<(), Failure>,
     ) -> rusqlite::Result<Vec<Enrolment>> {
+        let current_lineage = journal.lineage()?;
         let latest = journal.latest_ordinal()?;
+        let watermark = journal.sequence_watermark()?;
         let Some(through) = self.through else {
+            let replaced_lineage = self.lineage_reset
+                || self.owed.as_ref().is_some_and(|owed| {
+                    lineage_changed(owed.lineage.as_deref(), current_lineage.as_deref())
+                        || (owed.lineage.is_none() && watermark < owed.through)
+                });
+            if replaced_lineage {
+                tracing::info!(
+                    "Attention journal lineage changed on startup; resetting push wake state"
+                );
+                let mut owed = self.owed.take().unwrap_or_default();
+                for enrolment in phones {
+                    let lane = self.phones.entry(enrolment.phone.clone()).or_default();
+                    lane.registered(&enrolment.endpoint);
+                    let had_shown = owed
+                        .shown
+                        .remove(&enrolment.phone)
+                        .is_some_and(|shown| !shown.is_empty())
+                        || owed
+                            .phones
+                            .remove(&enrolment.phone)
+                            .is_some_and(|phone| phone.clear);
+                    lane.shown.clear();
+                    lane.seen_live.clear();
+                    lane.pending = if had_shown {
+                        Pending::owed(
+                            OwedPhone {
+                                notices: BTreeMap::new(),
+                                clear: true,
+                            },
+                            now,
+                            wall,
+                        )
+                    } else {
+                        None
+                    };
+                }
+                self.journal_replaced = false;
+                self.lineage_reset = false;
+                self.lineage = current_lineage;
+                self.through = Some(0);
+                self.polled = Some(now);
+                return Ok(Vec::new());
+            }
             // Whatever is unread when the wakes start may already show on a
             // phone registered then, so reading it later wakes that phone to
             // clear it. That leaves out what the last daemon had yet to wake
@@ -698,7 +776,7 @@ impl Wakes {
             let through = self
                 .owed
                 .as_ref()
-                .map_or(latest, |owed| owed.through.min(latest));
+                .map_or(latest, |owed| owed.through.min(watermark).min(latest));
             let mut initial: BTreeSet<i64> = journal
                 .unread_notices_since(0, through)?
                 .into_iter()
@@ -721,45 +799,108 @@ impl Wakes {
                 cap_set(&mut lane.shown);
                 lane.pending = Pending::owed(owed, now, wall);
             }
+            self.journal_replaced = false;
+            self.lineage_reset = false;
+            self.lineage = current_lineage;
             self.through = Some(through);
             self.polled = Some(now);
             return Ok(Vec::new());
         };
+        let reset = self.lineage_reset
+            || lineage_changed(self.lineage.as_deref(), current_lineage.as_deref())
+            || (self.journal_replaced && self.lineage.is_none() && watermark < through);
+        let clamped_through = if reset { 0 } else { through.min(watermark) };
+        let clamped = !reset && clamped_through < through;
+        let effective_through = clamped_through;
         // Every journal read happens before any state changes, so a failed
         // read leaves the next pass to see the same news and clears.
         let mut news = BTreeMap::new();
-        if latest > through {
-            for (ordinal, event) in journal.unread_notices_since(through, latest)? {
+        if latest > effective_through {
+            for (ordinal, event) in journal.unread_notices_since(effective_through, latest)? {
                 if let Some(wake) = classify(&event, finished) {
                     news.insert(ordinal, Unwoken { wake, at: wall });
                 }
             }
         }
         // Which of the notices any phone may show, could see, or waits to be
-        // woken for are still unread.
-        let tracked: BTreeSet<i64> = self
-            .phones
-            .values()
-            .flat_map(|lane| {
-                lane.shown
-                    .iter()
-                    .chain(lane.seen_live.keys())
-                    .chain(
-                        lane.pending
-                            .iter()
-                            .flat_map(|pending| pending.notices.keys()),
-                    )
-                    .copied()
-            })
-            .chain(news.keys().copied())
-            .collect();
+        // woken for are still unread. On a rebuilt journal whose lineage
+        // changed, old tracked ordinals belong to the replaced file and must
+        // not be matched against new notices. On a partial salvage whose
+        // sequence watermark dropped below `through`, ordinals above the
+        // watermark were lost and must not linger to collide with new ones.
+        let tracked: BTreeSet<i64> = if reset {
+            news.keys().copied().collect()
+        } else {
+            self.phones
+                .values()
+                .flat_map(|lane| {
+                    lane.shown
+                        .iter()
+                        .chain(lane.seen_live.keys())
+                        .chain(
+                            lane.pending
+                                .iter()
+                                .flat_map(|pending| pending.notices.keys()),
+                        )
+                        .copied()
+                        .filter(|ordinal| !clamped || *ordinal <= watermark)
+                })
+                .chain(news.keys().copied())
+                .collect()
+        };
         let unread = if tracked.is_empty() {
             BTreeSet::new()
         } else {
             journal.unread_among(&tracked)?
         };
 
-        self.through = Some(latest);
+        self.journal_replaced = false;
+        self.lineage_reset = false;
+        self.lineage = current_lineage;
+        let mut cleared_on_reset = BTreeSet::new();
+        if reset {
+            tracing::info!("Attention journal lineage changed; resetting push wake state");
+            for (phone, lane) in &mut self.phones {
+                let had_shown_or_clear = !lane.shown.is_empty()
+                    || lane.pending.as_ref().is_some_and(|pending| pending.clear);
+                if had_shown_or_clear {
+                    cleared_on_reset.insert(phone.clone());
+                }
+                lane.shown.clear();
+                lane.seen_live.clear();
+                lane.pending = None;
+            }
+        } else if clamped {
+            tracing::info!(
+                from = through,
+                to = clamped_through,
+                "Attention journal sequence dropped after salvage; clamping push wake state"
+            );
+            for (phone, lane) in &mut self.phones {
+                if lane.shown.iter().any(|ordinal| *ordinal > watermark) {
+                    cleared_on_reset.insert(phone.clone());
+                }
+                lane.shown.retain(|ordinal| *ordinal <= watermark);
+                lane.seen_live.retain(|ordinal, _| *ordinal <= watermark);
+                lane.pending.take_if(|pending| {
+                    pending.notices.retain(|ordinal, _| *ordinal <= watermark);
+                    if !pending.wants(Wake::Needs) {
+                        pending.needs_due = None;
+                    }
+                    if !pending.clear && !pending.wants(Wake::Done) {
+                        pending.quiet_due = None;
+                    }
+                    pending.wake().is_none()
+                });
+            }
+        }
+        self.through = Some(if reset {
+            latest
+        } else if clamped {
+            clamped_through.max(latest)
+        } else {
+            through.max(latest)
+        });
         let since = self.polled.replace(now).unwrap_or(now);
         self.phones
             .retain(|phone, _| phones.iter().any(|enrolment| enrolment.phone == *phone));
@@ -770,7 +911,7 @@ impl Wakes {
             let shown = lane.shown.len();
             lane.shown.retain(|ordinal| unread.contains(ordinal));
             lane.seen_live.retain(|ordinal, _| unread.contains(ordinal));
-            let read = lane.shown.len() < shown;
+            let read = lane.shown.len() < shown || cleared_on_reset.contains(&enrolment.phone);
             lane.pending.take_if(|pending| {
                 pending.forget_read(&unread);
                 pending.wake().is_none()

@@ -277,6 +277,7 @@ fn summary_row(
         .put("state", word(summary.state))
         .put("taken_over", taken_over)
         .put("run", summary.run)
+        .put("exit", exit_note(summary, stopped))
         .put("stopped", stopped_note(summary, stopped))
         .put("background", going_note(summary, going))
         .put(
@@ -343,7 +344,12 @@ fn list_human(
                 handles.name(summary.agent.id),
                 summary.agent.name.clone().unwrap_or_default(),
                 summary.agent.spec.provider.executable().into(),
-                state_label(summary.state).into(),
+                match exit_note(summary, stopped) {
+                    Some(exit) => {
+                        format!("{} ({})", state_label(summary.state), format::plain(exit))
+                    }
+                    None => state_label(summary.state).into(),
+                },
                 handles.name(summary.run),
                 if single.is_some() {
                     String::new()
@@ -473,11 +479,22 @@ const GOING_UNKNOWN: &str = "Couldn't check whether any left a command running";
 /// Why the agent of `summary` stopped, once its run is over: one still going
 /// is taken up by itself.
 fn stopped_note<'a>(summary: &Summary, stopped: &'a [AgentLost]) -> Option<&'a str> {
+    loss(summary, stopped).map(|lost| lost.why.as_str())
+}
+
+/// How the provider of `summary` ended, where that failed its run, as
+/// `agent status` says it.
+fn exit_note<'a>(summary: &Summary, stopped: &'a [AgentLost]) -> Option<&'a str> {
+    loss(summary, stopped)
+        .filter(|_| summary.state == State::Failed)
+        .and_then(|lost| lost.exit.as_deref())
+}
+
+fn loss<'a>(summary: &Summary, stopped: &'a [AgentLost]) -> Option<&'a AgentLost> {
     stopped
         .iter()
         .find(|lost| lost.agent == summary.agent.id)
         .filter(|_| summary.state.is_terminal())
-        .map(|lost| lost.why.as_str())
 }
 
 /// What the agent of `summary` left going, which its run's state doesn't say.
@@ -1084,7 +1101,7 @@ fn has_pull_request_remote(remotes: &[cagents::repository::RemoteRecord]) -> boo
 /// pull requests. Plain folders and local-only repositories have no pull
 /// requests for cagents to send problems back from.
 fn project_may_have_pull_requests(project: &Path) -> bool {
-    let Some(common) = cagents::project_location::common_directory(project) else {
+    let Some(common) = cagents::project_location::find_common_directory(project) else {
         return false;
     };
     let Ok(remotes) = cagents::repository::RepositoryService::system("git")
@@ -2343,15 +2360,7 @@ pub(super) fn execute_with_context(
         AgentCommand::Requests { agent: None, all } => all_requests(&mut session, all),
         AgentCommand::Requests {
             agent: Some(agent), ..
-        } => {
-            let agent = session.any_agent(&agent)?.id();
-            let requests = requests_reply(session.call(Operation::Requests(agent))?)?;
-            Ok(CommandOutput {
-                command: "agent.requests",
-                human: requests_lines(agent, &requests, session.handles_about(agent, None)),
-                data: json!({"agent": agent, "requests": requests}),
-            })
-        }
+        } => requests_command(&mut session, &agent),
         AgentCommand::Answer {
             agent,
             request,
@@ -2518,6 +2527,16 @@ fn wait_command(
         command: "agent.wait",
         data,
         human,
+    })
+}
+
+fn requests_command(session: &mut Session, agent: &str) -> Result<CommandOutput, AppError> {
+    let agent = session.any_agent(agent)?.id();
+    let requests = requests_reply(session.call(Operation::Requests(agent))?)?;
+    Ok(CommandOutput {
+        command: "agent.requests",
+        human: requests_lines(agent, &requests, session.handles_about(agent, None)),
+        data: json!({"agent": agent, "requests": requests}),
     })
 }
 
@@ -3896,16 +3915,27 @@ fn requests_lines(agent: AgentId, requests: &[cagents::chat::Request], handles: 
                 .lines()
                 .map(|line| format!("  {line}").trim_end().to_owned()),
         );
-        lines.push("  actions:".into());
-        for action in &request.actions {
-            // What each does, where it says more than its ID.
-            lines.push(choice_line(action));
+        if request.actions.is_empty() {
+            lines.push("  actions: (none accepted here)".into());
+        } else {
+            lines.push("  actions:".into());
+            for action in &request.actions {
+                // What each does, where it says more than its ID.
+                lines.push(choice_line(action));
+            }
         }
         for (field, key, used_label) in request.displayed_field_keys() {
-            // A key beginning with '-' needs '=' so clap does not see another flag.
-            let flag_separator = if key.starts_with('-') { '=' } else { ' ' };
-            let mut line = format!("  --field{flag_separator}{}", field_flag_value(key));
-            let detail = field_detail(field, key, used_label);
+            // Without an answer to give, a field only says what is asked.
+            let (mut line, detail) = if request.actions.is_empty() {
+                ("  asks:".to_owned(), field_detail(field, "", false))
+            } else {
+                // A key beginning with '-' needs '=' so clap does not see another flag.
+                let flag_separator = if key.starts_with('-') { '=' } else { ' ' };
+                (
+                    format!("  --field{flag_separator}{}", field_flag_value(key)),
+                    field_detail(field, key, used_label),
+                )
+            };
             if !detail.is_empty() {
                 line.push_str("  ");
                 line.push_str(&detail);
@@ -3941,11 +3971,17 @@ fn requests_lines(agent: AgentId, requests: &[cagents::chat::Request], handles: 
             }
         }
     }
-    let request = match requests {
+    // One this caller has no answer to give says so in its description.
+    let answerable: Vec<_> = requests
+        .iter()
+        .filter(|request| !request.actions.is_empty())
+        .collect();
+    let request = match answerable.as_slice() {
+        [] => return printable_lines(&lines.join("\n")),
         [only] => super::format::shell_word(&only.id),
         _ => "REQUEST".into(),
     };
-    let fields = if requests.iter().any(|request| !request.fields.is_empty()) {
+    let fields = if answerable.iter().any(|request| !request.fields.is_empty()) {
         " --field FIELD=VALUE"
     } else {
         ""

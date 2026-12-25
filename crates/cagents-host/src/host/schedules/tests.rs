@@ -40,6 +40,35 @@ fn a_created_job_is_described_and_runs_next_at_its_time() {
 }
 
 #[test]
+fn saving_a_schedule_preserves_unknown_fields_from_a_newer_release() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("schedules.sqlite3");
+    let store = store::Store::open(&path).unwrap();
+    let lineage = Lineage(TerminalId::new());
+    let mut schedule = Schedule::default();
+    create(&mut schedule, "*/5 * * * *", true);
+    store.save(lineage, &schedule).unwrap();
+
+    // Simulate a newer release storing an unknown field in the schedule record.
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute(
+        "UPDATE schedules SET record = json_set(record, '$.future_field', 'from-0.2.21')",
+        [],
+    )
+    .unwrap();
+
+    create(&mut schedule, "0 0 1 1 *", false);
+    store.save(lineage, &schedule).unwrap();
+
+    let raw: String = db
+        .query_row("SELECT record FROM schedules", [], |row| row.get(0))
+        .unwrap();
+    let json: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(json["future_field"], "from-0.2.21");
+    assert_eq!(json["jobs"].as_array().unwrap().len(), 2);
+}
+
+#[test]
 fn a_job_is_described_by_when_it_really_runs() {
     let mut schedule = Schedule::default();
     for (cron, recurring, description) in [

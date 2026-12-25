@@ -38,7 +38,7 @@ use crate::{
 
 pub use crate::project_sessions::SavedSessionOwner;
 pub use crate::repository::{PendingOperation, PendingOperationStatus};
-pub use carried::{Carried, CarriedBarrier, CarriedKey, CarriedState};
+pub use carried::{Carried, CarriedBarrier, CarriedKey, CarriedState, LentCarried};
 #[cfg(feature = "ui")]
 pub(crate) use damaged::replace_damaged;
 pub use project_owners::{add_saved_owners, read_project_session_owners};
@@ -1981,6 +1981,33 @@ impl StateStore {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         adopt_chat_identity_transaction(&transaction, card_id, expected_id, canonical)?;
         transaction.commit()?;
+        Ok(())
+    }
+
+    /// Lets a chat or terminal card the person closed be saved open as a chat
+    /// again, because something new reopened its pane.
+    ///
+    /// A snapshot can't tell that from an old copy of the card, so it never
+    /// reopens an explicit close. This turns the stored close into one
+    /// [`card_may_return_as_chat`] accepts (still subject to conversion checks
+    /// when a closed terminal returns as a chat); the card stays closed until
+    /// a snapshot shows it open, and closing it again is as final as before. A
+    /// card stored open, archived, of another kind, or not at all, is left
+    /// alone.
+    pub fn retract_chat_close(&self, card_id: CardId) -> Result<()> {
+        let mut inner = self.lock_inner()?;
+        ensure_open(&inner)?;
+        let StoreInner {
+            connection,
+            offered_cards,
+            ..
+        } = &mut *inner;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        retract_chat_close_transaction(&transaction, card_id)?;
+        transaction.commit()?;
+        // The row keeps its generation, by which a refused close is recognized
+        // when it is offered again. That close now has something to store.
+        offered_cards.refused.remove(&card_id);
         Ok(())
     }
 

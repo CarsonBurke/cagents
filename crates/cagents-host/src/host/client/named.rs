@@ -16,17 +16,17 @@ use crate::terminal_ipc::named::{
     ChatPendingRequests, ChatPendingRequestsReply, ChatReopens, ChatRunningCommands,
     ChatRunningCommandsReply, ChatSent, ChatSentReply, ChatSettle, ChatStop, ChatStopReply,
     ChatUnfinished, ChatUnfinishedReply, ChatWaitingWork, ChatWaitingWorkReply, CheckoutChannel,
-    HostedChat, InterruptAgent, LimitWaits, MergePullRequest, MergePullRequestReply, MobileSession,
-    MobileSessions, MobileSessionsV2, NamedEnvelope, Operation, PendingRequestLine, PhoneWatching,
-    PhoneWatchingReply, PrepareTerminalTranscript, PresentNotices, PresentNoticesReply, Recorded,
-    RecoverTerminal, RemoveAgentName, ReopenObservedProject, ReopenObservedProjectReply,
-    ResolveExistingChat, RoutingUsage, SearchFiles, SendOnce, SessionListing, SessionListingV2,
-    ShowDeviceNotices, ShowDeviceNoticesReply, StartAgent, StartAgentReply, StartAttached,
-    StartAttachedReply, StartUpdate, StartUpdateReply, StewardQueue, StewardQueueReply,
-    TerminalHookActivity, UpdateInterruptionImpact, UpdateStatus, UpdateStatusReply, UsageReport,
-    UsageReportReply, WatchFiles, WorkFetch, WorkHolders, WorkHoldersReply, WorkSentBack,
-    WorkSentBackReply, WorkShow, WorkShowReply, WorkspaceSequence, WorkspaceSequenceReply,
-    WorktreeCreation,
+    HostedChat, InterruptAgent, LimitWaitChange, LimitWaits, MergePullRequest,
+    MergePullRequestReply, MobileSession, MobileSessions, MobileSessionsV2, NamedEnvelope,
+    Operation, PendingRequestLine, PhoneWatching, PhoneWatchingReply, PrepareTerminalTranscript,
+    PresentNotices, PresentNoticesReply, Recorded, RecoverTerminal, RemoveAgentName,
+    ReopenObservedProject, ReopenObservedProjectReply, ResolveExistingChat, RoutingUsage,
+    SearchFiles, SendOnce, SessionListing, SessionListingV2, ShowDeviceNotices,
+    ShowDeviceNoticesReply, StartAgent, StartAgentReply, StartAttached, StartAttachedReply,
+    StartUpdate, StartUpdateReply, StewardQueue, StewardQueueReply, TerminalHookActivity,
+    UpdateInterruptionImpact, UpdateStatus, UpdateStatusReply, UsageReport, UsageReportReply,
+    WatchFiles, WorkFetch, WorkHolders, WorkHoldersReply, WorkSentBack, WorkSentBackReply,
+    WorkShow, WorkShowReply, WorkspaceSequence, WorkspaceSequenceReply, WorktreeCreation,
 };
 
 mod accounts;
@@ -89,6 +89,7 @@ pub(super) fn serve(
         )
         .is_ok();
     }
+    let entered = Instant::now();
     let taking_up = host.lifecycle().taking_up();
     if !taking_up.has_everything()
         && let Err(error) = taking_up.wait_for(host, needs(&frame, capability))
@@ -110,6 +111,7 @@ pub(super) fn serve(
         None
     };
     let peer_request = super::super::device_trust::begin_request(host, client_id, delivery);
+    let mut hook_claim = None;
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         dispatch(
             host,
@@ -117,8 +119,12 @@ pub(super) fn serve(
             stream,
             &frame,
             &proof,
-            negotiated,
+            RequestMeta {
+                negotiated,
+                entered,
+            },
             pending_transcript,
+            &mut hook_claim,
         )
     }))
     .unwrap_or_else(|_| {
@@ -128,7 +134,7 @@ pub(super) fn serve(
             false,
         ))
     });
-    let keep_open = match result {
+    let (keep_open, flushed) = match result {
         Ok((reply, extras)) => {
             #[cfg(feature = "development")]
             if capability == Some(AutomationOpenPane::CAPABILITY) {
@@ -136,8 +142,15 @@ pub(super) fn serve(
                 // released the control and agent gates and published the edit.
                 reply_fixture::delay_open_pane_reply(|| host.client_standing().peer_pid(client_id));
             }
-            let reply = super::super::delivery::Outbound::named(reply);
-            if let Some(replay) = &replay {
+            let mut reply = super::super::delivery::Outbound::named(reply);
+            let flushed = if hook_claim.is_some() {
+                let (tx, rx) = crossbeam_channel::bounded(1);
+                reply = reply.with_flush_notify(tx);
+                Some(rx)
+            } else {
+                None
+            };
+            let pushed = if let Some(replay) = &replay {
                 replay.push(reply).is_ok()
                     && extras.into_iter().all(|message| {
                         replay
@@ -152,11 +165,33 @@ pub(super) fn serve(
             } else {
                 debug_assert!(extras.is_empty());
                 delivery.push(reply).is_ok()
-            }
+            };
+            (pushed, flushed)
         }
-        Err(error) => push_error(delivery, host, frame.request_id, error).is_ok(),
+        Err(error) => {
+            if let Some(claim) = hook_claim.take() {
+                crate::host::agent_execution::mailbox::settle_hook_claim(
+                    host,
+                    claim,
+                    crate::host::model::ClaimOutcome::ReturnPending,
+                );
+            }
+            (
+                push_error(delivery, host, frame.request_id, error).is_ok(),
+                None,
+            )
+        }
     };
     drop(replay);
+    if let Some(claim) = hook_claim.take() {
+        let delivered = keep_open && flushed.and_then(|rx| rx.recv().ok()).unwrap_or(false);
+        let outcome = if delivered {
+            crate::host::model::ClaimOutcome::KeepDelivered
+        } else {
+            crate::host::model::ClaimOutcome::ReturnPending
+        };
+        crate::host::agent_execution::mailbox::settle_hook_claim(host, claim, outcome);
+    }
     let lapsed = peer_request.is_some_and(super::super::device_trust::InFlightRequest::finish);
     keep_open && !lapsed
 }
@@ -179,18 +214,27 @@ fn relays(
     }
 }
 
+struct RequestMeta {
+    negotiated: Capabilities,
+    entered: Instant,
+}
+
 fn dispatch(
     host: &SharedHost,
     client_id: ClientId,
     stream: &UnixStream,
     frame: &NamedEnvelope,
     proof: &HostSessionProof,
-    negotiated: Capabilities,
+    request: RequestMeta,
     pending_transcript: &mut Option<PendingTranscript>,
+    hook_claim: &mut Option<crate::host::model::ConversationClaim>,
 ) -> Result<(NamedEnvelope, Vec<ServerMessage>), ProtocolError> {
     use crate::device_service;
 
-    match frame.capability().filter(|&name| negotiated.contains(name)) {
+    match frame
+        .capability()
+        .filter(|&name| request.negotiated.contains(name))
+    {
         Some(crate::device_trust::RelayStatuses::CAPABILITY) => {
             device::relay_statuses(host, client_id, frame, proof)
         }
@@ -224,11 +268,16 @@ fn dispatch(
         Some(ChatFind::CAPABILITY) => chats::find(host, client_id, frame, proof),
         Some(ChatOwnWindow::CAPABILITY) => chats::own_window(host, client_id, frame, proof),
         Some(HostedChat::CAPABILITY) => chats::hosted(host, client_id, frame, proof),
+        Some(terminals::EndCodexForChat::CAPABILITY) => {
+            terminals::end_codex_for_chat(host, client_id, frame, proof)
+        }
         Some(ChatStop::CAPABILITY) => chats::stop(host, client_id, frame, proof),
         Some(ChatAccountRoute::CAPABILITY) => {
             accounts::route_chat(host, client_id, stream, frame, proof)
         }
-        Some(LimitWaits::CAPABILITY) => chats::limit_waits(host, client_id, frame, proof),
+        Some(LimitWaits::CAPABILITY) => {
+            chats::limit_waits(host, client_id, frame, proof, request.entered)
+        }
         Some(ChatContinueOn::CAPABILITY) => chats::continue_on(host, client_id, frame, proof),
         Some(ChatChildren::CAPABILITY) => agents::chat_children(host, client_id, frame, proof),
         Some(crate::device_trust::Relay::CAPABILITY) => {
@@ -261,7 +310,9 @@ fn dispatch(
         Some(UpdateStatus::CAPABILITY) => update::status(host, client_id, stream, frame, proof),
         Some(WorkShow::CAPABILITY) => work::show(host, client_id, frame, proof),
         Some(TerminalHookActivity::CAPABILITY) => {
-            agents::hook_activity(host, client_id, frame, proof)
+            let (envelope, extras, claim) = agents::hook_activity(host, client_id, frame, proof)?;
+            *hook_claim = claim;
+            Ok((envelope, extras))
         }
         Some(AutomationWithVisibility::CAPABILITY) => {
             automations::with_visibility(host, client_id, stream, frame, proof)
@@ -302,7 +353,7 @@ fn dispatch(
             worktrees::remove(host, client_id, frame, proof)
         }
         Some(crate::worktree_deletion::Request::CAPABILITY) => {
-            worktrees::delete(host, client_id, frame, proof, negotiated)
+            worktrees::delete(host, client_id, frame, proof, request.negotiated)
         }
         Some(crate::work::Restore::CAPABILITY) => worktrees::restore(host, client_id, frame, proof),
         Some(WorktreeCreation::CAPABILITY) => {
@@ -604,6 +655,21 @@ fn needs(frame: &NamedEnvelope, capability: Option<Capability>) -> Needs {
         Some(Typing::CAPABILITY) => payload::<Typing>(frame).map_or(Needs::Nothing, |typing| {
             Needs::Session(Kind::Terminal, typing.terminal)
         }),
+        Some(ChatStop::CAPABILITY) => payload::<ChatStop>(frame).map_or(Needs::Nothing, |stop| {
+            Needs::Session(Kind::Native, stop.chat)
+        }),
+        Some(LimitWaits::CAPABILITY) => {
+            payload::<LimitWaits>(frame).map_or(Needs::Nothing, limit_waits_needs)
+        }
+        _ => Needs::Everything,
+    }
+}
+
+fn limit_waits_needs(request: LimitWaits) -> Needs {
+    match request.chats.as_slice() {
+        [chat] if request.change == Some(LimitWaitChange::Stop) => {
+            Needs::Session(Kind::Native, *chat)
+        }
         _ => Needs::Everything,
     }
 }
@@ -917,5 +983,73 @@ mod tests {
         );
         // One that wasn't agreed on is answered like any that isn't known.
         assert_eq!(needs(&frame, None), Needs::Everything);
+    }
+
+    #[test]
+    fn chat_stop_and_single_limit_wait_stop_wait_only_for_their_own_chat() {
+        let chat = TerminalId::new();
+        let proof = HostSessionProof {
+            host_session_id: crate::model::HostSessionId::new("session"),
+            boot_id: crate::model::BootId::new("boot"),
+            host_incarnation: crate::model::HostIncarnation::new("incarnation"),
+        };
+        let stop = NamedEnvelope::new(
+            PROTOCOL_VERSION,
+            1,
+            proof.clone(),
+            ChatStop::CAPABILITY,
+            ChatStop { chat, seen: 3 },
+        )
+        .unwrap();
+        assert_eq!(
+            needs(&stop, Some(ChatStop::CAPABILITY)),
+            Needs::Session(Kind::Native, chat)
+        );
+        assert_eq!(needs(&stop, None), Needs::Everything);
+
+        let limit_stop = NamedEnvelope::new(
+            PROTOCOL_VERSION,
+            2,
+            proof.clone(),
+            LimitWaits::CAPABILITY,
+            LimitWaits {
+                chats: vec![chat],
+                change: Some(LimitWaitChange::Stop),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            needs(&limit_stop, Some(LimitWaits::CAPABILITY)),
+            Needs::Session(Kind::Native, chat)
+        );
+        assert_eq!(needs(&limit_stop, None), Needs::Everything);
+
+        for other in [
+            LimitWaits {
+                chats: vec![chat],
+                change: None,
+            },
+            LimitWaits {
+                chats: vec![chat],
+                change: Some(LimitWaitChange::Start),
+            },
+            LimitWaits {
+                chats: vec![chat, TerminalId::new()],
+                change: Some(LimitWaitChange::Stop),
+            },
+        ] {
+            let frame = NamedEnvelope::new(
+                PROTOCOL_VERSION,
+                3,
+                proof.clone(),
+                LimitWaits::CAPABILITY,
+                other,
+            )
+            .unwrap();
+            assert_eq!(
+                needs(&frame, Some(LimitWaits::CAPABILITY)),
+                Needs::Everything
+            );
+        }
     }
 }

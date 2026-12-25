@@ -1426,7 +1426,7 @@ fn requests_say_what_each_action_does() {
         ),
         "{text}"
     );
-    let text = requests_lines(agent, &[claude], Handles::default());
+    let text = requests_lines(agent, std::slice::from_ref(&claude), Handles::default());
     assert!(
         text.contains("  --field Report=…  Which crash report?\n"),
         "{text}"
@@ -1465,6 +1465,25 @@ fn requests_say_what_each_action_does() {
         ),
         "{text}"
     );
+
+    // One the caller has no answer to give offers none, and still says what
+    // is asked.
+    let unanswerable = Request {
+        id: "theirs".into(),
+        description: "Ask the person to answer it.".into(),
+        actions: vec![],
+        ..claude
+    };
+    assert_eq!(
+        requests_lines(
+            agent,
+            std::slice::from_ref(&unanswerable),
+            Handles::default()
+        ),
+        "request theirs: Claude questions\n  Ask the person to answer it.\n  actions: (none accepted here)\n  asks:  Report: Which crash report?"
+    );
+    let text = requests_lines(agent, &[unanswerable, request.clone()], Handles::default());
+    assert!(text.contains(" plan-1 ACTION"), "{text}");
 
     // A patch keeps its tabs and shows what would act on the terminal.
     let patch = Request {
@@ -2404,6 +2423,37 @@ fn readable_agent_list_labels_waiting_and_unknown_results_with_an_empty_state() 
     assert!(list_human(&[entry], &[], &[], &[], "cagents").contains("Outcome unknown"));
 }
 
+/// A listing says how a provider ended that failed its agent's run, as
+/// `agent status` does, and only of that run.
+#[test]
+fn an_agent_whose_provider_crashed_says_how_it_ended() {
+    let mut entry = summary(
+        "abcdef00-0000-4000-8000-000000000001",
+        "12345678-0000-4000-8000-000000000001",
+    );
+    let stopped = [AgentLost {
+        agent: entry.agent.id,
+        why: "crashed while it was working".into(),
+        name: None,
+        exit: Some("signal 9".into()),
+    }];
+    entry.state = State::Failed;
+    let human = list_human(std::slice::from_ref(&entry), &[], &stopped, &[], "cagents");
+    assert!(human.contains("Failed (signal 9)"), "{human}");
+    let row = summary_row(&entry, &[], &stopped, &[], false, Detail::Sparse);
+    assert_eq!(
+        (&row["state"], &row["exit"]),
+        (&json!("failed"), &json!("signal 9"))
+    );
+    for state in [State::Running, State::Succeeded, State::Cancelled] {
+        entry.state = state;
+        let human = list_human(std::slice::from_ref(&entry), &[], &stopped, &[], "cagents");
+        assert!(!human.contains("signal 9"), "{human}");
+        let row = summary_row(&entry, &[], &stopped, &[], false, Detail::Sparse);
+        assert!(row.get("exit").is_none());
+    }
+}
+
 /// What an agent lost when the computer stopped shows beside a run that
 /// succeeded, and not while a run of its own goes on.
 #[test]
@@ -2417,6 +2467,7 @@ fn an_agent_cut_off_after_its_run_says_so() {
         agent,
         why: why.to_owned(),
         name: name.map(str::to_owned),
+        exit: None,
     };
     let stopped = [lost(entry.agent.id, None)];
     entry.state = cagents::agent_execution::State::Succeeded;
@@ -4770,4 +4821,240 @@ fn never_started_cancelled_agent_omits_transcript_hint() {
         )),
         "hint: `cagents transcript 99998888` reads its chat"
     );
+}
+
+#[test]
+fn requests_and_answer_commands_render_daemon_filtered_requests_without_extra_rpcs() {
+    use cagents::chat::{Choice, Field, Request, RequestKind};
+
+    let entry = summary(
+        "11111111-0000-4000-8000-000000000001",
+        "22222222-0000-4000-8000-000000000001",
+    );
+    let agent_id = entry.agent.id;
+    let choice = |id: &str, label: &str| Choice {
+        id: id.into(),
+        label: label.into(),
+        description: String::new(),
+    };
+    let filtered_request = Request {
+        kind: RequestKind::Approval,
+        id: "req-1".into(),
+        title: "Allow Bash?".into(),
+        description: "cargo test\n\nThe child's run has ended (Succeeded), so you can only refuse this request. Refuse it, then send the child a new message with `cagents agent send`, or ask the person or an agent with Full approvals to answer it in cagents.".into(),
+        fields: Vec::new(),
+        actions: vec![choice("deny", "Deny")],
+        subject: None,
+    };
+
+    // `agent requests` makes a single `Operation::Requests` call, emits no
+    // `decline_only` JSON fields, and shows the daemon's explanation from
+    // `request.description`.
+    let (client_stream, mut server_stream) = UnixStream::pair().unwrap();
+    let reply = filtered_request.clone();
+    let server = thread::spawn(move || {
+        answer(&mut server_stream, |_| true, connected());
+        answer(
+            &mut server_stream,
+            |request| {
+                matches!(
+                    request,
+                    ClientRequest::Agent {
+                        operation: Operation::Requests(id),
+                        ..
+                    } if *id == agent_id
+                )
+            },
+            ServerResponse::Agent(Reply::Requests(vec![reply])),
+        );
+        assert!(
+            read_frame::<ClientEnvelope>(&mut server_stream)
+                .unwrap()
+                .is_none()
+        );
+    });
+    let mut session = Session::new(&ServiceRequestContext {
+        authority: Authority::session("limited-agent".into()),
+        person_in_shell: Some(false),
+    });
+    session.summaries = Some(vec![entry.clone()]);
+    session.connection = Some(ControlClient::from_stream(client_stream).unwrap());
+    let output = requests_command(&mut session, &agent_id.to_string()).unwrap();
+    assert!(!output.human.contains("\n    allow"), "{}", output.human);
+    assert!(output.human.contains("\n    deny\n"), "{}", output.human);
+    assert!(
+        output
+            .human
+            .contains("The child's run has ended (Succeeded)"),
+        "{}",
+        output.human
+    );
+    assert!(
+        output.human.contains("agent answer 11111111 req-1 ACTION"),
+        "{}",
+        output.human
+    );
+    assert!(output.data.get("decline_only").is_none(), "{}", output.data);
+    assert!(
+        output.data.get("decline_only_reason").is_none(),
+        "{}",
+        output.data
+    );
+    drop(session);
+    server.join().unwrap();
+
+    // A request with no accepted actions prints `asks:` instead of `--field`
+    // flags and omits the `agent answer` hint, still with a single RPC.
+    let unanswerable = Request {
+        kind: RequestKind::Question,
+        id: "req-2".into(),
+        title: "Codex questions".into(),
+        description: "The child's run has ended (Interrupted), so you could only refuse this request, and cagents knows none of its answers to do that. Ask the person or an agent with Full approvals to answer it in cagents.".into(),
+        fields: vec![Field {
+            id: "target".into(),
+            label: "Target".into(),
+            description: "Which branch?".into(),
+            choices: Vec::new(),
+            multiple: false,
+            secret: false,
+            initial: String::new(),
+            choices_only: false,
+        }],
+        actions: Vec::new(),
+        subject: None,
+    };
+    let (client_stream, mut server_stream) = UnixStream::pair().unwrap();
+    let server = thread::spawn(move || {
+        answer(&mut server_stream, |_| true, connected());
+        answer(
+            &mut server_stream,
+            |request| {
+                matches!(
+                    request,
+                    ClientRequest::Agent {
+                        operation: Operation::Requests(id),
+                        ..
+                    } if *id == agent_id
+                )
+            },
+            ServerResponse::Agent(Reply::Requests(vec![unanswerable])),
+        );
+        assert!(
+            read_frame::<ClientEnvelope>(&mut server_stream)
+                .unwrap()
+                .is_none()
+        );
+    });
+    let mut session = Session::new(&ServiceRequestContext {
+        authority: Authority::session("limited-agent".into()),
+        person_in_shell: Some(false),
+    });
+    session.summaries = Some(vec![entry.clone()]);
+    session.connection = Some(ControlClient::from_stream(client_stream).unwrap());
+    let output = requests_command(&mut session, &agent_id.to_string()).unwrap();
+    assert!(
+        output.human.contains("actions: (none accepted here)"),
+        "{}",
+        output.human
+    );
+    assert!(
+        output.human.contains("  asks:  Target: Which branch?"),
+        "{}",
+        output.human
+    );
+    assert!(!output.human.contains("--field"), "{}", output.human);
+    assert!(!output.human.contains("agent answer"), "{}", output.human);
+    assert!(output.data.get("decline_only").is_none(), "{}", output.data);
+    drop(session);
+    server.join().unwrap();
+
+    // `agent answer` renders remaining daemon-filtered requests directly with
+    // no extra `Operation::Status` probe and no `decline_only` JSON keys.
+    let (client_stream, mut server_stream) = UnixStream::pair().unwrap();
+    let remaining = filtered_request;
+    let server = thread::spawn(move || {
+        answer(&mut server_stream, |_| true, connected());
+        loop {
+            let req: ClientEnvelope = read_frame(&mut server_stream).unwrap().unwrap();
+            match req.request {
+                ClientRequest::Agent {
+                    operation: Operation::Requests(id),
+                    ..
+                } if id == agent_id => {
+                    write_frame(
+                        &mut server_stream,
+                        &ServerEnvelope {
+                            version: PROTOCOL_VERSION,
+                            request_id: Some(req.request_id),
+                            proof: proof(),
+                            message: ServerMessage::Response {
+                                response: ServerResponse::Agent(Reply::Requests(Vec::new())),
+                            },
+                        },
+                    )
+                    .unwrap();
+                }
+                ClientRequest::Agent {
+                    operation:
+                        Operation::Control {
+                            agent,
+                            command:
+                                Control::Answer {
+                                    request_id, action, ..
+                                },
+                        },
+                    ..
+                } if agent == agent_id && request_id == "req-0" && action == "deny" => {
+                    write_frame(
+                        &mut server_stream,
+                        &ServerEnvelope {
+                            version: PROTOCOL_VERSION,
+                            request_id: Some(req.request_id),
+                            proof: proof(),
+                            message: ServerMessage::Response {
+                                response: ServerResponse::Agent(Reply::Requests(vec![remaining])),
+                            },
+                        },
+                    )
+                    .unwrap();
+                    break;
+                }
+                other => panic!("unexpected request: {other:?}"),
+            }
+        }
+        assert!(
+            read_frame::<ClientEnvelope>(&mut server_stream)
+                .unwrap()
+                .is_none()
+        );
+    });
+    let mut session = Session::new(&ServiceRequestContext {
+        authority: Authority::session("limited-agent".into()),
+        person_in_shell: Some(false),
+    });
+    session.summaries = Some(vec![entry]);
+    session.connection = Some(ControlClient::from_stream(client_stream).unwrap());
+    let output = answer_command(
+        &mut session,
+        &agent_id.to_string(),
+        "req-0".into(),
+        "deny".into(),
+        &[],
+    )
+    .unwrap();
+    assert!(
+        output
+            .human
+            .contains("The child's run has ended (Succeeded)"),
+        "{}",
+        output.human
+    );
+    assert!(output.data.get("decline_only").is_none(), "{}", output.data);
+    assert!(
+        output.data.get("decline_only_reason").is_none(),
+        "{}",
+        output.data
+    );
+    drop(session);
+    server.join().unwrap();
 }

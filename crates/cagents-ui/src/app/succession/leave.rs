@@ -7,7 +7,9 @@ use std::{
 };
 
 use cagents::window_words::{Facts, Speaker, Word};
-use cagents_window_store::{CarriedBarrier, StateStore, StoreError};
+use cagents_window_store::{
+    CarriedBarrier, CarriedFiles, LentCarried, LentCarriedFiles, StateStore, StoreError,
+};
 
 use super::super::{
     Opening,
@@ -39,6 +41,8 @@ pub(super) struct Leaving {
     pub(super) store: Arc<StateStore>,
     /// What is kept beside the store.
     pub(super) carried: Option<CarriedBarrier>,
+    /// Files named by what is kept beside the store.
+    pub(super) carried_files: Option<CarriedFiles>,
     pub(super) hold: Arc<Hold>,
     pub(super) opening: Option<Opening>,
     pub(super) host: Speaker,
@@ -72,29 +76,55 @@ impl Leaving {
     pub(super) fn run(self) -> Left {
         let left = || self.until.saturating_duration_since(Instant::now());
         let (settings, saved) = self.save.run(left());
+        let mut lent_carried = None;
+        let mut lent_files = None;
         let unsaved = match (&settings, saved) {
             (_, Err(error)) => Some(error),
             (Err(error), Ok(())) if self.settings_matter => Some(error.clone()),
-            // Nothing is handed over any more by now.
-            _ if (self.carried.as_ref()).is_some_and(|carried| !carried.flush(left())) => {
-                Some("its latest changes aren't on disk".into())
+            _ => {
+                if let Some(carried) = &self.carried {
+                    lent_carried = carried.lend(left());
+                }
+                if self.carried.is_some() && lent_carried.is_none() {
+                    Some("its latest changes aren't on disk".into())
+                } else {
+                    if let Some(files) = &self.carried_files {
+                        lent_files = files.lend(left());
+                    }
+                    if self.carried_files.is_some() && lent_files.is_none() {
+                        Some("its carried files are still being cleaned up".into())
+                    } else if left().is_zero() {
+                        Some("its saves took too long".into())
+                    } else {
+                        None
+                    }
+                }
             }
-            _ if left().is_zero() => Some("its saves took too long".into()),
-            _ => None,
+        };
+        let resume_carried = |carried: Option<LentCarried>, files: Option<LentCarriedFiles>| {
+            if let Some(carried) = carried {
+                carried.resume();
+            }
+            if let Some(files) = files {
+                files.take_back();
+            }
         };
         let end = |how| Left { settings, how };
         if let Some(error) = unsaved {
+            resume_carried(lent_carried, lent_files);
             tracing::warn!(%error, "this window keeps its program, as it couldn't save");
             let _ = self.host.say(Word::Withdraw);
             return end(How::Kept);
         }
         // The next program failed before anything was let go.
         if self.answer.try_recv().is_ok() {
+            resume_carried(lent_carried, lent_files);
             return end(How::Kept);
         }
         let lent = match self.store.lend() {
             Ok(lent) => lent,
             Err(error) => {
+                resume_carried(lent_carried, lent_files);
                 tracing::warn!(%error, "this window keeps its program, as its data stays open");
                 let _ = self.host.say(Word::Withdraw);
                 return end(How::Kept);
@@ -123,8 +153,11 @@ impl Leaving {
         }
         match lent.take_back() {
             Ok(true) => {
-                if let Some(carried) = &self.carried {
-                    carried.write_again();
+                if let Some(carried) = lent_carried {
+                    carried.take_back();
+                }
+                if let Some(files) = lent_files {
+                    files.take_back();
                 }
                 end(How::Kept)
             }
@@ -154,10 +187,10 @@ mod tests {
 
     use cagents::{
         instance::ApplicationLeaseError,
-        model::{BootId, WorkspaceState},
+        model::{BootId, WorkspaceId, WorkspaceState},
         window_words::{self, Heard, Listener},
     };
-    use cagents_window_store::SnapshotBase;
+    use cagents_window_store::{Carried, CarriedKey, CarriedState, SnapshotBase};
 
     use super::*;
 
@@ -225,6 +258,7 @@ mod tests {
                 settings_matter,
                 store: Arc::clone(&store),
                 carried: None,
+                carried_files: None,
                 hold: Arc::clone(&hold),
                 opening: None,
                 host: speaker,
@@ -365,5 +399,115 @@ mod tests {
             .unwrap();
         window.answers.send(Answer::Stay).unwrap();
         window.assert_left(How::Lost { readable: false });
+    }
+
+    #[test]
+    fn carried_state_and_files_stay_frozen_after_gone_and_resume_when_kept() {
+        for answer in [Answer::End, Answer::Stay] {
+            let directory = tempfile::tempdir().unwrap();
+            let database = directory.path().join("sessions.sqlite3");
+            let store = Arc::new(open(directory.path()));
+            let workspace = WorkspaceId::new();
+            let (carried, _) = Carried::open(&store, workspace, &["window.places"]);
+            let carried = carried.unwrap();
+            let files = CarriedFiles::beside(&store);
+            carried.keep(CarriedKey::Window, "window.places", &"before");
+            let orphan = files.keep(b"orphan").unwrap();
+            let orphan_name = orphan.name().to_owned();
+            drop(orphan);
+
+            let held = Arc::<AtomicUsize>::default();
+            let hold = Arc::new(Hold::taken_with({
+                let held = Arc::clone(&held);
+                move || {
+                    assert_eq!(held.fetch_add(1, Ordering::SeqCst), 0);
+                    Ok(Box::new(Lease(Arc::clone(&held))))
+                }
+            }));
+            let (mine, host) = window_words::pair().unwrap();
+            let (speaker, _) = window_words::on(mine).unwrap();
+            let (_, mut hears) = window_words::on(host).unwrap();
+            let (saves, flush) = mpsc::channel();
+            let (answers, answer_rx) = mpsc::channel();
+            let leaving = Leaving {
+                until: Instant::now() + cagents::test_timing::EVENTUALLY,
+                save: WorkspaceSave {
+                    edits: Vec::new(),
+                    settings: Err("settings.toml can't be written".into()),
+                    view: None,
+                    flush,
+                },
+                settings_matter: false,
+                store: Arc::clone(&store),
+                carried: Some(carried.barrier()),
+                carried_files: Some(files.clone()),
+                hold: Arc::clone(&hold),
+                opening: None,
+                host: speaker,
+                facts: Facts::new(),
+                answer: answer_rx,
+            };
+            let leaves = std::thread::spawn(|| leaving.run());
+            saves.send(Ok(())).unwrap();
+            let soon = Instant::now() + cagents::test_timing::EVENTUALLY;
+            assert!(matches!(
+                hears.hear(Some(soon)),
+                Heard::Word(Word::Gone(_), _)
+            ));
+
+            // While gone, another program holds a file of its own.
+            let next_store = open(directory.path());
+            let next_files = CarriedFiles::beside(&next_store);
+            let next_file = next_files.keep(b"next").unwrap();
+            let next_name = next_file.name().to_owned();
+            drop(next_store);
+
+            // Late writes and clean-up attempts from the old program do nothing.
+            carried.keep(CarriedKey::Window, "window.places", &"late");
+            files.clean_up(|| carried.barrier());
+            std::thread::sleep(Duration::from_millis(150));
+            assert_eq!(
+                CarriedState::read(&database)
+                    .unwrap()
+                    .take::<String>(CarriedKey::Window, "window.places"),
+                Some(("before".to_owned(), false))
+            );
+            assert!(directory.path().join("carried").join(&next_name).is_file());
+            assert!(
+                directory
+                    .path()
+                    .join("carried")
+                    .join(&orphan_name)
+                    .is_file()
+            );
+
+            drop(next_file);
+            drop(next_files);
+            answers.send(answer).unwrap();
+            let left = leaves.join().unwrap();
+            match answer {
+                Answer::End => {
+                    assert_eq!(left.how, How::Replaced);
+                    assert!(!carried.flush(Duration::from_millis(100)));
+                    assert!(directory.path().join("carried").join(&next_name).is_file());
+                }
+                Answer::Stay => {
+                    assert_eq!(left.how, How::Kept);
+                    assert!(carried.flush(Duration::from_secs(5)));
+                    assert_eq!(
+                        CarriedState::read(&database)
+                            .unwrap()
+                            .take::<String>(CarriedKey::Window, "window.places"),
+                        Some(("late".to_owned(), false))
+                    );
+                    files.clean_up(|| carried.barrier());
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    while directory.path().join("carried").join(&orphan_name).exists() {
+                        assert!(Instant::now() < deadline, "clean-up did not resume");
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                }
+            }
+        }
     }
 }

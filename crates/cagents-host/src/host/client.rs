@@ -1,6 +1,6 @@
 use std::{
     cell::LazyCell,
-    io::{self, Read},
+    io::{self, Read, Write},
     net::Shutdown,
     os::{
         fd::{AsFd, AsRawFd},
@@ -927,8 +927,9 @@ fn serve_connection_inner<R: Into<Answer>>(
                     // stream before its acknowledgement is queued.
                     break;
                 }
-                let response = match response.into() {
-                    Answer::Now(response) => response,
+                let (response, hook_claim) = match response.into() {
+                    Answer::Now(response) => (response, None),
+                    Answer::HookReply { response, claim } => (response, Some(claim)),
                     Answer::Later(unanswered) => {
                         answer_later(
                             &host,
@@ -974,8 +975,28 @@ fn serve_connection_inner<R: Into<Answer>>(
                         .unwrap_or_else(|poisoned| poisoned.into_inner())
                         .stay_away();
                 }
-                let response_failed =
-                    push_response(&delivery, &proof, request_id, response).is_err();
+                let (response_failed, flushed) = if hook_claim.is_some() {
+                    let (tx, rx) = crossbeam_channel::bounded(1);
+                    let outbound =
+                        super::delivery::Outbound::response(&proof, request_id, response)
+                            .with_flush_notify(tx);
+                    (delivery.push(outbound).is_err(), Some(rx))
+                } else {
+                    (
+                        push_response(&delivery, &proof, request_id, response).is_err(),
+                        None,
+                    )
+                };
+                if let Some(claim) = hook_claim {
+                    let delivered =
+                        !response_failed && flushed.and_then(|rx| rx.recv().ok()).unwrap_or(false);
+                    let outcome = if delivered {
+                        super::model::ClaimOutcome::KeepDelivered
+                    } else {
+                        super::model::ClaimOutcome::ReturnPending
+                    };
+                    super::agent_execution::mailbox::settle_hook_claim(&host, claim, outcome);
+                }
                 if shutdown {
                     // It is answered before the daemon says its last word.
                     drop(carrying_out);
@@ -1201,6 +1222,12 @@ fn disconnect_client(host: &SharedHost, client_id: ClientId) {
 #[allow(clippy::large_enum_variant)]
 pub(in crate::host) enum Answer {
     Now(crate::terminal_ipc::PreparedResponse),
+    /// A terminal hook reply carrying a mailbox delivery claim that must be
+    /// settled once the wire frame flushes (or fails to flush).
+    HookReply {
+        response: crate::terminal_ipc::PreparedResponse,
+        claim: super::model::ConversationClaim,
+    },
     /// A message its provider answers later, while the connection takes its
     /// next requests.
     Later(super::chat::Unanswered),
@@ -2246,6 +2273,14 @@ pub(in crate::host) fn process_wire_request(
         answer_wire_request(host, client_id, request, stream, transcript)?;
     let response = match answer {
         Answer::Now(response) => response,
+        Answer::HookReply { response, claim } => {
+            super::agent_execution::mailbox::settle_hook_claim(
+                host,
+                claim,
+                super::model::ClaimOutcome::KeepDelivered,
+            );
+            response
+        }
         Answer::Later(unanswered) => unanswered.settle()?.into(),
     };
     Ok((response, extras, shutdown))
@@ -2505,6 +2540,14 @@ fn answer_wire_request(
             super::workspace::browser_with_approval(host, client_id, browser_req, Some(approval))?;
         crate::daemon::wake();
         return Ok((ServerResponse::Browser(reply).into(), Vec::new(), false));
+    }
+    if let ClientRequest::Agent {
+        authority,
+        operation: crate::agent_execution::Operation::Hook(hook),
+    } = request
+    {
+        let answer = dispatch::agents::hook(host, client_id, authority, hook)?;
+        return Ok((answer, Vec::new(), false));
     }
     let (response, extras, shutdown) =
         process_admitted_request(host, client_id, request, shared, false, stream, transcript)?;
@@ -2978,15 +3021,39 @@ fn answer_later(
 }
 
 fn writer_loop(mut stream: UnixStream, delivery: Arc<DeliveryQueue>) {
+    struct AbortOnPanic<'a> {
+        delivery: &'a DeliveryQueue,
+        armed: bool,
+    }
+    impl Drop for AbortOnPanic<'_> {
+        fn drop(&mut self) {
+            if self.armed {
+                self.delivery
+                    .abort("the client writer stopped unexpectedly");
+            }
+        }
+    }
+    let mut panic_guard = AbortOnPanic {
+        delivery: &delivery,
+        armed: true,
+    };
     let mut codec = FrameCodec::new(MAX_FRAME_BYTES);
     while let Some(message) = delivery.pop() {
-        if let Err(error) = message.write(&mut codec, &mut stream) {
+        let result = message.write(&mut codec, &mut stream).and_then(|()| {
+            stream
+                .flush()
+                .map_err(|error| format!("the client reply could not be flushed: {error}"))
+        });
+        let ok = result.is_ok();
+        message.notify_flushed(ok);
+        if let Err(error) = result {
             // Queued frames cannot be delivered, so there is nothing to drain
             // and the peer only sees the EOF below; `abort` records why.
             delivery.abort(error);
             break;
         }
     }
+    panic_guard.armed = false;
     delivery.finish_writing();
     let _ = stream.shutdown(Shutdown::Both);
 }

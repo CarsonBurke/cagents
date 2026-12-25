@@ -356,6 +356,7 @@ pub const LIST_FIELDS: &[&str] = &[
     "state",
     "taken_over",
     "run",
+    "exit",
     "stopped",
     "project",
     "directory",

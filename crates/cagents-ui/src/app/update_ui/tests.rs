@@ -2572,3 +2572,38 @@ fn a_version_that_did_not_work_is_told_until_somebody_has_seen_it() {
     stands(&mut app, serde_json::json!({"here": {"running": "0.2.20"}}));
     assert!(said(&app).is_empty());
 }
+
+#[test]
+fn concurrent_window_press_does_not_show_failure_when_switch_is_underway_or_done() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let pressed = crate::update::face::Button::Updating {
+        version: "0.2.21".into(),
+    };
+    // Service already moved to updating when this window's press hit the switch.
+    stands(
+        &mut app,
+        serde_json::json!({"here": {"running": "0.2.20", "updating": "0.2.21"}}),
+    );
+    drop(app.update_update_ui(Action::Answered {
+        pressed: pressed.clone(),
+        answer: Err("connection closed".into()),
+    }));
+    assert!(said(&app).is_empty());
+
+    // Or the service already arrived at the target version (or a newer one).
+    stands(&mut app, serde_json::json!({"here": {"running": "0.2.22"}}));
+    drop(app.update_update_ui(Action::Answered {
+        pressed: pressed.clone(),
+        answer: Err("The background service is stopping".into()),
+    }));
+    assert!(said(&app).is_empty());
+
+    // An explicit refusal from the service is still shown.
+    drop(app.update_update_ui(Action::Answered {
+        pressed,
+        answer: Ok(Some(crate::update::direct::Answer::Failed(
+            "cagents 0.2.21 was taken back".into(),
+        ))),
+    }));
+    assert_eq!(said(&app), ["Couldn't update to 0.2.21"]);
+}
