@@ -84,6 +84,7 @@ const BUNDLED: &[&str] = &[
     "3720056af233ab26970761c80fc7059b6c9f67223aad032047d7d4838e166ea4",
     // Agents end their work and wait for others as their user has them.
     "7dcd267d18f5daf66f5748b99aaa76d4200b33940b41719b03d5239de744f999",
+    // Agents set up the worktrees they make.
     "dd3cd28ca3cdf01c266e7929de2bc0c22657be01163d52f8ce819585c89674fa",
 ];
 
