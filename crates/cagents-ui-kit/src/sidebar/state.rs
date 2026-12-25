@@ -309,6 +309,29 @@ impl SidebarState {
         }
     }
 
+    /// Hashes everything [`Self::saved_view`] is made of.
+    pub fn hash_saved_view(&self, state: &mut impl std::hash::Hasher) {
+        use std::hash::Hash;
+        let nav = &*self.nav;
+        nav.query.hash(state);
+        nav.controls_expanded.hash(state);
+        nav.collapsed_projects.hash(state);
+        nav.expanded_worktree_groups.hash(state);
+        nav.selection.hash(state);
+        self.expanded_directories.hash(state);
+        self.collapsed_change_directories.hash(state);
+        nav.in_progress_open.hash(state);
+        nav.filter.hash(state);
+        self.toggled_sections.hash(state);
+        self.panel_open.hash(state);
+        self.files_query.hash(state);
+        self.files_filter_open.hash(state);
+        self.change_list_mode.hash(state);
+        self.change_list_mode_chosen.hash(state);
+        self.changes_tab.hash(state);
+        self.changes_tab_chosen.hash(state);
+    }
+
     /// How changed files are arranged: the user's choice, or flat until they
     /// make one. A flat list reads each file as its name with its folder
     /// beside it, which a short list of changes needs more than a tree.
@@ -556,6 +579,7 @@ impl SidebarState {
             || self.update_concerns.contains_key(&card)
             || self.failures.contains_key(&card)
             || self.approval_requests.contains(&card)
+            || self.page_dialogs.contains(&card)
             || self.usage_waits.contains(&card)
             || self.stopping.contains(&card)
             || self.agent_activity.contains_key(&card)
@@ -565,6 +589,7 @@ impl SidebarState {
                 state.update_concerns.remove(&card);
                 state.failures.remove(&card);
                 state.approval_requests.remove(&card);
+                state.page_dialogs.remove(&card);
                 state.usage_waits.remove(&card);
                 state.stopping.remove(&card);
                 state.agent_activity.remove(&card);
@@ -771,6 +796,7 @@ impl SidebarState {
             self.has_card_update(card),
             self.update_concerns.get(&card).copied(),
         )
+        .page_asking(self.page_dialogs.contains(&card))
     }
 
     pub(super) fn attention_owner(&self, card: CardId) -> Option<(ProjectId, WorktreeId)> {
@@ -845,6 +871,27 @@ impl SidebarState {
                     state.approval_requests.insert(card);
                 } else {
                     state.approval_requests.remove(&card);
+                }
+            });
+        }
+        !changed.is_empty()
+    }
+
+    /// Replaces the browser panes out of view whose page waits for the user to
+    /// answer it. Returns whether any card's attention changed.
+    pub fn set_page_dialogs(&mut self, cards: BTreeSet<CardId>) -> bool {
+        let changed: Vec<_> = self
+            .page_dialogs
+            .symmetric_difference(&cards)
+            .copied()
+            .collect();
+        for card in &changed {
+            let card = *card;
+            self.change_attention(card, |state| {
+                if cards.contains(&card) {
+                    state.page_dialogs.insert(card);
+                } else {
+                    state.page_dialogs.remove(&card);
                 }
             });
         }

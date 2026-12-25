@@ -277,12 +277,19 @@ pub(in crate::host) fn reconcile_previous_boot_history(host: &SharedHost) -> Res
             if !ownership.is_pending() || ownership.owner().boot != proof.boot_id {
                 continue;
             }
-            if !registry
+            match registry
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
-                .has_previous_boot_execution(ownership.source().id, &proof.boot_id)?
+                .has_previous_boot_execution(ownership.source().id, &proof.boot_id)
             {
-                continue;
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(error) => {
+                    // A later release may have written it. The service starts
+                    // all the same, and nothing of it is archived.
+                    tracing::warn!(actor=%ownership.actor(), %error, "A historical execution can't be read; original records preserved");
+                    continue;
+                }
             }
             let inspection = match Handle::inspect_remote_until(
                 ownership.owner(),
@@ -356,7 +363,11 @@ pub(in crate::host) fn reconcile_previous_boot_history(host: &SharedHost) -> Res
                     &proof.boot_id,
                     &issued,
                     &inspection.source,
-                )?;
+                )
+                .unwrap_or_else(|error| {
+                    tracing::warn!(actor=%ownership.actor(), %error, "Historical execution cleanup remains retryable");
+                    false
+                });
             if archived {
                 // Retire performs the existing final semantic ACK/real exit
                 // checks. Archival supplied no alias or execution authority.
