@@ -584,7 +584,7 @@ private fun MarkdownTable(table: MarkdownBlock.Table, modifier: Modifier, whole:
                 placeables.chunked(columns).forEachIndexed { row, cells ->
                     var x = 0
                     cells.forEachIndexed { column, placeable ->
-                        placeable.place(x, y)
+                        placeable.placeRelative(x, y)
                         x += widths[column]
                     }
                     y += heights[row]
