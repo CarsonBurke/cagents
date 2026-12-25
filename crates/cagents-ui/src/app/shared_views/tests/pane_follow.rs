@@ -1489,6 +1489,51 @@ fn a_moved_pane_stays_open_whichever_of_its_channels_is_read_first() {
     }
 }
 
+/// The pane being read is in the channel it went to before the edit that moved
+/// it arrives. The window goes with it all the same, and what is typed goes on
+/// there, unless the person has turned to the pane beside it by then.
+#[test]
+fn a_window_follows_a_pane_read_where_it_went_ahead_of_its_move() {
+    use crate::app::{keyboard_focus::LandingEvent, tests::Keyboard};
+
+    for (run, turned) in [(false, false), (true, false), (false, true)] {
+        let (mut app, source, destination, [moved, stays]) = two_panes(0);
+        let sequence = app.workspace_model.sequence + 2;
+        let (edge, views) = transfer_over(
+            app.workspace_model.identity,
+            sequence,
+            app.workspace_model.views.clone(),
+            moved.id,
+            source,
+            destination,
+            uuid::Uuid::new_v4(),
+        );
+        let read = channel_read_ahead(&app, &views, destination, sequence);
+        if run {
+            deliver(&mut app, vec![read, edge], true);
+        } else {
+            deliver(&mut app, vec![read], false);
+            assert!(!holds(&app, source, moved.id));
+            assert_eq!(app.workspace.focused(), Some(stays.id));
+            if turned {
+                drop(app.update(Message::Landing(LandingEvent::Pressed)));
+                Keyboard::new(&mut app).press(cosmic::iced::keyboard::key::Named::Shift);
+            }
+            deliver(&mut app, vec![edge], false);
+        }
+        let (channel, front, said) = if turned {
+            (source, stays.id, "example.com moved to Release notes")
+        } else {
+            (destination, moved.id, "Moved to Release notes")
+        };
+        let case = format!("one run: {run}, turned to the other: {turned}");
+        assert_eq!(app.durable.active_channel, Some(channel), "{case}");
+        assert_eq!(app.workspace.focused(), Some(front), "{case}");
+        assert_eq!(notice(&app), Some(said), "{case}");
+        assert!(!app.has_landing(), "{case}");
+    }
+}
+
 /// A close another window made looks the same in a channel read on its own,
 /// so the pane closes here once the edit that closed it says so.
 #[test]

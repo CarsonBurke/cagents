@@ -67,6 +67,8 @@ pub(super) struct State {
     shell: Option<CardId>,
     /// See [`EndedShell`].
     ended_shell: Option<EndedShell>,
+    /// See [`super::pane_follow::ReadAhead`].
+    pub(super) read_ahead: Option<super::pane_follow::ReadAhead>,
     /// Since when the strip opened here has had no pane yet. The first one to
     /// arrive was asked for with it, unless something was pressed since.
     pub(super) awaiting_pane: Option<Instant>,
@@ -469,7 +471,7 @@ impl Cagents {
 
     /// Whether what is typed may be for a pane that has gone, with `front` in
     /// front now; see [`Landing`].
-    fn typing_waits(&self, front: Option<CardId>) -> bool {
+    pub(super) fn typing_waits(&self, front: Option<CardId>) -> bool {
         self.input_focus.landing.as_ref().is_some_and(|landing| {
             (landing.card.is_none() || landing.card == front) && Instant::now() < landing.until
         })
