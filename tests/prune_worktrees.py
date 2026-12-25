@@ -657,10 +657,11 @@ class PruneWorktreesTest(unittest.TestCase):
     def test_an_interrupted_apply_reports_what_it_removed(self) -> None:
         first, last = self.merged_worktree("a"), self.merged_worktree("b")
         # Interrupts the script's process group, as Ctrl-C does, while Git removes the first.
+        # Dash takes the "--" only after "-s".
         shim = self.tmp / "bin" / "git"
         shim.parent.mkdir()
         shim.write_text(f'''#!/bin/sh
-case "$*" in *"worktree remove"*) kill -INT -- "-$PPID" ;; esac
+case "$*" in *"worktree remove"*) kill -s INT -- "-$PPID" ;; esac
 exec {shutil.which("git")} "$@"
 ''')
         shim.chmod(0o755)

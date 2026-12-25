@@ -698,6 +698,17 @@ impl Handle {
             Owner::Remote(remote) => remote.call("readiness", serde_json::Value::Null),
         }
     }
+    /// What a permission mode the person chose waits for, and what they can
+    /// do about it, where that can take long: it keeps the conversation from
+    /// closing, which a close only reports as [`IdleCloseOutcome::Changed`].
+    /// `None` as well where that can't be learned, as from an older helper.
+    pub fn mode_wait(&self) -> Option<String> {
+        match &self.0 {
+            Owner::Local(local) => local.mode_wait(),
+            Owner::Remote(remote) => remote.call("mode_wait", serde_json::Value::Null),
+        }
+        .unwrap_or_default()
+    }
     pub fn interrupt_run(&self, run: crate::model::RunId) -> Result<(), Rejection> {
         self.interrupt_for_daemon(Some(run))
     }
@@ -787,6 +798,14 @@ impl Handle {
             Owner::Remote(remote) => remote.observe_next_update(),
         }
     }
+    /// Counts generations on from `generation`, the last that the actor this
+    /// one replaces reached, so a window that followed that one takes what
+    /// this one says for newer. A helper counts its own.
+    pub fn continue_from(&self, generation: u64) {
+        if let Owner::Local(local) = &self.0 {
+            local.continue_from(generation);
+        }
+    }
     /// Answer a changed files query from the cached edit metadata. Only
     /// [`Command::queries_file_changes`] commands are queries.
     pub fn file_query(&self, command: &Command) -> Result<chat::FileChangeReply, ReadFailure> {
@@ -805,6 +824,15 @@ impl Handle {
         match &self.0 {
             Owner::Local(local) => Ok(Some(local.find(request)?)),
             Owner::Remote(remote) => remote.find(request),
+        }
+    }
+    /// What the person wrote in the conversation after `since`, in Unix
+    /// milliseconds, or in all of it for 0. `None` from a helper that
+    /// predates the question.
+    pub fn asked(&self, since: u64) -> Result<Option<chat::asked::Asked>, ReadFailure> {
+        match &self.0 {
+            Owner::Local(local) => Ok(Some(local.asked(since)?)),
+            Owner::Remote(remote) => remote.asked(since),
         }
     }
     /// Copy is served by the same Store which published the immutable source.
@@ -1328,6 +1356,7 @@ impl Handle {
                     generation: state.close.turn_generation,
                     scheduled: state.scheduled_turn,
                     running: !state.completed && !state.idle,
+                    outcome: state.turn_outcome,
                 }
             }
         }
@@ -1823,6 +1852,18 @@ impl Handle {
             Owner::Remote(remote) => remote.answer_pending(answer),
         }
     }
+    /// Answers as an agent, or as someone who can't be told from one: refused
+    /// with [`crate::chat::PERSON_ONLY`] where only a person may answer, and
+    /// with [`crate::chat::REVIEW_LASTING`] for an answer that lasts past its
+    /// request, checked by the provider actor itself. The caller reads the
+    /// request first too, so either refuses.
+    pub fn answer_by_agent(&self, command: Command) -> Result<(), Rejection> {
+        match &self.0 {
+            Owner::Local(local) => local.answer_by_agent(command),
+            Owner::Remote(remote) => remote.answer_by_agent(command),
+        }
+    }
+    /// As [`Self::answer_by_agent`], and only to turn the request down.
     pub fn decline_answer(&self, command: Command) -> Result<(), String> {
         match &self.0 {
             Owner::Local(local) => local.decline_answer(command),

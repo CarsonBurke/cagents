@@ -4,7 +4,7 @@ use std::{
     ffi::OsStr,
     fs,
     io::{self, Read, Seek},
-    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
+    os::unix::fs::{DirBuilderExt, FileExt, MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
 };
 
@@ -35,15 +35,27 @@ pub struct Staged {
     temporary: Option<Temporary>,
     /// What the provider keeps beside the transcript of a live conversation.
     sidecar: Option<Sidecar>,
+    /// Copies of what a branched conversation goes on from.
+    bases: Vec<Staged>,
+    /// Set for one of those: how much of the source the branch goes on from.
+    /// Only that is copied, and a file the destination has already is never
+    /// replaced.
+    base_length: Option<u64>,
 }
 
 /// Stages `source`'s history for `replacement`'s account. It refuses an
 /// alternate account whose copy of the conversation has diverged.
 pub fn stage(source: &Session, replacement: &Session) -> Result<Staged, String> {
     let provider = source.launch.provider;
-    let (source, destination) = locate(source, replacement)?;
+    let (source, destination, bases) = locate(source, replacement)?;
+    let bases = bases
+        .into_iter()
+        .map(stage_base)
+        .collect::<io::Result<Vec<_>>>()
+        .map_err(rollouts::stays)?;
     stage_transcript(source, destination, Staging::Active)
         .and_then(|mut staged| {
+            staged.bases = bases;
             if provider == Provider::Claude {
                 staged.sidecar = Some(Sidecar::stage(&staged.source, &staged.destination)?);
             }
@@ -85,6 +97,10 @@ impl Staged {
 
     /// Publish the final history after the original provider has closed.
     pub fn commit_after_close(mut self) -> Result<(), String> {
+        // Whoever finds a branch there finds all that it goes on from.
+        for base in std::mem::take(&mut self.bases).into_iter().rev() {
+            base.commit_after_close()?;
+        }
         if let Publication::Visible(error) =
             commit_transcript(&mut self, fs_safety::sync_directory).map_err(commit_error)?
         {
@@ -93,6 +109,15 @@ impl Staged {
             tracing::warn!(%error, "Published account history could not be synced");
         }
         Ok(())
+    }
+
+    /// The history to copy, as the source holds it now.
+    fn history(&self) -> io::Result<History> {
+        let history = History::open(&self.source, self.decode)?;
+        match self.base_length {
+            Some(length) => history.first(length),
+            None => Ok(history),
+        }
     }
 
     /// Publishes what is kept beside the transcript. This comes last before
@@ -151,8 +176,30 @@ fn still_named(parent: &fs_safety::Root, name: &OsStr, expected: (u64, u64)) -> 
         .is_ok_and(|named| named.is_file() && identity(&named) == expected)
 }
 
-/// The source transcript and its place under the alternate account's home.
-fn locate(source: &Session, replacement: &Session) -> Result<(PathBuf, PathBuf), String> {
+/// Why the saved history of `source`, where that can be read, can't go on
+/// under `replacement`'s account. That doesn't change by trying again, unlike
+/// what else [`stage`] refuses for.
+pub fn stays(source: &Session, replacement: &Session) -> Option<String> {
+    if source.launch.provider != Provider::Codex {
+        return None;
+    }
+    let (id, original, target) = homes(source, replacement).ok()?;
+    match rollouts::lineage(&original, &target, id) {
+        Ok(lineage) => lineage?
+            .bases
+            .iter()
+            .find_map(|base| compare_base(base).err())
+            .map(rollouts::stays),
+        Err(error) => Some(rollouts::stays(error)),
+    }
+}
+
+/// The conversation's identity and its account's home, with links resolved,
+/// and the alternate account's home.
+fn homes<'a>(
+    source: &'a Session,
+    replacement: &Session,
+) -> Result<(&'a str, PathBuf, PathBuf), String> {
     let provider = source.launch.provider;
     let id = source
         .launch
@@ -172,12 +219,30 @@ fn locate(source: &Session, replacement: &Session) -> Result<(PathBuf, PathBuf),
         return Err("Account switching needs absolute provider home paths".into());
     }
     let original = original.canonicalize().map_err(|error| error.to_string())?;
-    let path = match provider {
+    Ok((id, original, target))
+}
+
+/// The source transcript, its place under the alternate account's home, and
+/// what else it goes on from.
+fn locate(
+    source: &Session,
+    replacement: &Session,
+) -> Result<(PathBuf, PathBuf, Vec<rollouts::Base>), String> {
+    let (id, original, target) = homes(source, replacement)?;
+    let mut bases = Vec::new();
+    let path = match source.launch.provider {
         Provider::Claude => {
             crate::agent::claude_transcript(&original, &source.launch.recipe.working_directory, id)?
         }
-        Provider::Codex => crate::agent::codex_rollout(&original, id)
-            .map_err(|error| format!("{error}; the conversation stays on its original account"))?,
+        Provider::Codex => {
+            let lineage = rollouts::lineage(&original, &target, id)
+                .and_then(|lineage| {
+                    lineage.ok_or_else(|| "The Codex thread's rollout is missing".into())
+                })
+                .map_err(rollouts::stays)?;
+            bases = lineage.bases;
+            lineage.rollout
+        }
         Provider::Omp => return Err("Omp manages its own account rotation".into()),
         Provider::Muse => return Err("Muse uses its system sign-in".into()),
         Provider::Antigravity => {
@@ -188,7 +253,7 @@ fn locate(source: &Session, replacement: &Session) -> Result<(PathBuf, PathBuf),
         .strip_prefix(&original)
         .map_err(|_| "The transcript escapes the original account home")?;
     let destination = target.join(relative);
-    Ok((path, destination))
+    Ok((path, destination, bases))
 }
 
 fn open_transcript(path: &Path) -> io::Result<fs::File> {
@@ -227,6 +292,21 @@ impl History {
             length,
             decode,
         })
+    }
+
+    /// Only its first `length` bytes, which end with a whole record.
+    fn first(mut self, length: u64) -> io::Result<Self> {
+        let mut last = [0];
+        if (1..=self.length).contains(&length) {
+            self.file.read_exact_at(&mut last, length - 1)?;
+        }
+        if last != *b"\n" {
+            return Err(io::Error::other(
+                "The history this chat was branched from doesn't reach as far as the branch",
+            ));
+        }
+        self.length = length;
+        Ok(self)
     }
 
     /// The stored bytes from `offset` on.
@@ -376,7 +456,45 @@ fn stage_transcript(source: PathBuf, destination: PathBuf, staging: Staging) -> 
         accept_extension,
         temporary,
         sidecar: None,
+        bases: Vec::new(),
+        base_length: None,
     })
+}
+
+/// Stages a copy of what a branch goes on from, unless its destination has it.
+fn stage_base(base: rollouts::Base) -> io::Result<Staged> {
+    let (history, destination) = compare_base(&base)?;
+    let temporary = match destination {
+        Destination::Complete(_) => None,
+        _ => Some(write_stage(&base.destination, &history, false)?),
+    };
+    Ok(Staged {
+        source: base.source,
+        decode: None,
+        verify_only: temporary.is_none(),
+        destination: base.destination,
+        accept_extension: true,
+        temporary,
+        sidecar: None,
+        bases: Vec::new(),
+        base_length: Some(base.length),
+    })
+}
+
+/// What `base` holds, and whether its destination has that already.
+fn compare_base(base: &rollouts::Base) -> io::Result<(History, Destination)> {
+    let history = History::open(&base.source, None)?.first(base.length)?;
+    match destination_status(open_transcript(&base.destination), &history, true)? {
+        Destination::Prefix => Err(shorter_base()),
+        destination => Ok((history, destination)),
+    }
+}
+
+/// That chat may be open there, so its file isn't replaced by a longer one.
+fn shorter_base() -> io::Error {
+    io::Error::other(
+        "The other account has only an earlier part of the chat this one was branched from",
+    )
 }
 
 /// Reuse an already complete target that uses a different encoding.
@@ -400,6 +518,8 @@ fn verify_existing_transcript(
         accept_extension: true,
         temporary: None,
         sidecar: None,
+        bases: Vec::new(),
+        base_length: None,
     })
 }
 
@@ -520,15 +640,19 @@ fn commit_transcript(
     staged: &mut Staged,
     sync_directory: impl FnOnce(&fs_safety::Root) -> io::Result<()>,
 ) -> io::Result<Publication> {
-    let history = History::open(&staged.source, staged.decode)?;
-    if let Destination::Complete(file) = destination_status(
+    let history = staged.history()?;
+    match destination_status(
         open_transcript(&staged.destination),
         &history,
         staged.accept_extension,
     )? {
-        staged.publish_sidecar()?;
-        let parent = open_read_parent(&staged.destination)?;
-        return sync_existing(file, &parent, &staged.destination, sync_directory);
+        Destination::Complete(file) => {
+            staged.publish_sidecar()?;
+            let parent = open_read_parent(&staged.destination)?;
+            return sync_existing(file, &parent, &staged.destination, sync_directory);
+        }
+        Destination::Prefix if staged.base_length.is_some() => return Err(shorter_base()),
+        Destination::Prefix | Destination::Missing => {}
     }
     if staged.verify_only {
         return Err(changed_verification_target());
@@ -562,12 +686,18 @@ fn commit_transcript(
     // Reuse a matching prefix on the held descriptor. A shortened or rewritten
     // source replaces the staged bytes on that same descriptor.
     history.copy_to(&mut file)?;
+    if staged.base_length.is_some() {
+        // Saved chats are listed by when their file last changed, and the copy
+        // isn't newer than the chat it is of.
+        file.set_modified(history.file.metadata()?.modified()?)?;
+    }
     staged.publish_sidecar()?;
     let publication = publish(
         staged.temporary.as_ref().unwrap(),
         &parent,
         &staged.destination,
         staged.accept_extension,
+        staged.base_length.is_some(),
         sync_directory,
     )?;
     staged.temporary = None;
@@ -579,6 +709,7 @@ fn publish(
     parent: &fs_safety::Root,
     destination: &Path,
     accept_extension: bool,
+    base: bool,
     sync_directory: impl FnOnce(&fs_safety::Root) -> io::Result<()>,
 ) -> io::Result<Publication> {
     let name = destination
@@ -600,6 +731,7 @@ fn publish(
         Destination::Complete(file) => {
             return sync_existing(file, parent, destination, sync_directory);
         }
+        Destination::Prefix if base => return Err(shorter_base()),
         Destination::Missing => fs_safety::rename_new_within,
         Destination::Prefix => fs_safety::rename_within,
     };
@@ -648,6 +780,7 @@ fn verify_publication(
     })
 }
 
+mod rollouts;
 mod sidecar;
 use sidecar::Sidecar;
 mod sweep;
@@ -693,6 +826,49 @@ mod tests {
         fs::remove_file(&target).unwrap();
         std::os::unix::fs::symlink(&source, &target).unwrap();
         assert!(copy_transcript(&source, &target).is_err());
+    }
+
+    #[test]
+    fn a_codex_conversation_in_several_files_is_not_copied_in_part() {
+        let id = uuid::Uuid::new_v4();
+        let directory = tempfile::tempdir().unwrap();
+        let home = directory.path().canonicalize().unwrap();
+        let sessions = home.join("sessions");
+        fs::create_dir(&sessions).unwrap();
+        let target = home.join("alternate");
+        let lineage = || rollouts::lineage(&home, &target, &id.to_string());
+        let meta = |id: uuid::Uuid, base: serde_json::Value| {
+            let payload = serde_json::json!({
+                "id": id, "history_mode": "paginated", "history_base": base
+            });
+            let meta = serde_json::json!({"type": "session_meta", "payload": payload});
+            format!("{meta}\n")
+        };
+        let rollout = sessions.join(format!("rollout-2026-11-27T10-00-00-{id}.jsonl"));
+        fs::write(&rollout, meta(id, serde_json::Value::Null)).unwrap();
+        assert!(lineage().unwrap().unwrap().bases.is_empty());
+        // Codex began this one when the person went back to an earlier message.
+        let own = uuid::Uuid::new_v4();
+        let later = rollout.with_file_name(format!("rollout-2026-11-27T11-00-00-{id}_{own}.jsonl"));
+        fs::write(&later, "").unwrap();
+        let refused = lineage().err().unwrap();
+        assert!(refused.contains("more than one file"), "{refused}");
+        fs::remove_file(&later).unwrap();
+        // A fork has a name like any other, and says what it continues. That
+        // goes along once it is there.
+        let first = meta(own, serde_json::Value::Null);
+        let base = serde_json::json!({
+            "thread_id": own, "end_ordinal_exclusive": 1, "end_byte_offset": first.len()
+        });
+        fs::write(&rollout, meta(id, base)).unwrap();
+        let refused = lineage().err().unwrap();
+        assert!(refused.contains("isn't saved on this account"), "{refused}");
+        let original = sessions.join(format!("rollout-2026-11-27T09-00-00-{own}.jsonl"));
+        fs::write(&original, &first).unwrap();
+        let bases = lineage().unwrap().unwrap().bases;
+        assert_eq!(bases.len(), 1);
+        assert_eq!(bases[0].source, original);
+        assert_eq!(bases[0].length, first.len() as u64);
     }
 
     #[test]
@@ -961,12 +1137,28 @@ mod tests {
             &parent,
             &target,
             true,
+            false,
             fs_safety::sync_directory,
         ) else {
             panic!("Divergent destination was published");
         };
         assert!(error.to_string().contains("divergent conversation history"));
         assert_eq!(fs::read(&target).unwrap(), b"another writer\n");
+
+        // What a branch goes on from never replaces a shorter copy.
+        fs::write(&target, b"original").unwrap();
+        let Err(error) = publish(
+            &temporary,
+            &parent,
+            &target,
+            true,
+            true,
+            fs_safety::sync_directory,
+        ) else {
+            panic!("A shorter base was replaced");
+        };
+        assert!(error.to_string().contains("only an earlier part"));
+        assert_eq!(fs::read(&target).unwrap(), b"original");
 
         let extension = b"original history\na later event\n";
         fs::write(&target, extension).unwrap();
@@ -977,6 +1169,7 @@ mod tests {
                 &parent,
                 &target,
                 true,
+                false,
                 fs_safety::sync_directory,
             )
             .unwrap(),
@@ -1112,7 +1305,7 @@ mod tests {
         fs::write(&target, bytes).unwrap();
         let published = identity(&fs::metadata(&target).unwrap());
 
-        let outcome = publish(&temporary, &parent, &target, false, |_| {
+        let outcome = publish(&temporary, &parent, &target, false, false, |_| {
             Err(io::Error::other("injected directory sync failure"))
         })
         .unwrap();

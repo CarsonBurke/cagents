@@ -1654,7 +1654,7 @@ fn settle_for_preparation(
         current = source.observe_policy(impact::Policy::WhenIdle)?;
     }
     for pass in 0..=LATE_TURN_PASSES {
-        if settled.preserves_consent(&current)
+        if settled.covers(&current)
             && current
                 .daemon
                 .as_ref()
@@ -1672,7 +1672,7 @@ fn settle_for_preparation(
                 )?;
             }
         }
-        if settled.preserves_consent(&current)
+        if settled.covers(&current)
             && current.daemon.as_ref().is_some_and(|daemon| {
                 daemon.ready()
                     && !daemon
@@ -1718,7 +1718,7 @@ fn settle_for_preparation(
                         .any(|item| item.disposition == impact::Disposition::Interrupted)
             }) {
                 let idle = source.observe_policy(impact::Policy::WhenIdle)?;
-                if settled.preserves_consent(&idle)
+                if settled.covers(&idle)
                     && idle
                         .daemon
                         .as_ref()
@@ -1933,26 +1933,12 @@ fn interrupt_turns(
             for item in &mut idle.sessions {
                 if interrupted.contains_key(&item.id) {
                     item.disposition = impact::Disposition::Resumes;
-                    // Stopping a turn can publish its conversation title for
-                    // the first time. Keep the saved review label and let the
-                    // ordinary consent check still verify the exact owner.
-                    if item.kind == impact::SessionKind::NativeChat
-                        && expected.labels.names.contains_key(&item.id)
-                        && let Some(now) = observed.sessions.iter().find(|now| {
-                            now.id == item.id
-                                && now.kind == item.kind
-                                && (now.disposition == impact::Disposition::Resumes
-                                    || now.settles_terminal_input())
-                        })
-                    {
-                        item.title.clone_from(&now.title);
-                    }
                 }
             }
             let mut current = preview.clone();
             current.daemon = Some(observed);
             confirmation::check_cancelled(state, job)?;
-            if !expected.preserves_consent(&current)
+            if !expected.covers(&current)
                 || current.daemon.as_ref().is_none_or(|daemon| {
                     daemon.policy != impact::Policy::WhenIdle
                         || daemon.sessions.iter().any(|item| {

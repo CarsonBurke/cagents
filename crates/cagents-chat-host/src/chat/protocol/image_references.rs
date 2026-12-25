@@ -10,6 +10,7 @@
 //! Transcripts written before captions carry a JSON
 //! `<cagents-image-reference>` marker per image, and OMP a
 //! `<cagents-image-inputs>` list; [`legacy`] still reads both.
+use crate::chat::quotation::IMAGE_LIST as LIST_HEADING;
 use crate::chat::{Attachment, ImageReference};
 use std::path::Path;
 
@@ -128,7 +129,6 @@ pub(super) fn ordered<'a>(
 /// The most images one prompt's image list captions, and so the most a
 /// provider given one is sent inline; any more go by their paths.
 pub(super) const MAX_IMAGE_LIST: usize = 128;
-const LIST_HEADING: &str = "\nImage inputs (in order):";
 const UNLABELED: &str = "Unlabeled image";
 
 pub(super) fn check_image_count(count: usize) -> Result<(), String> {

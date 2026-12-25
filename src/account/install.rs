@@ -3,7 +3,7 @@
 //! that fails hands `sh` an empty script, which succeeds. Whether the CLI is
 //! there afterwards is what decides.
 
-use crate::{agent::Provider, model::LaunchRecipe};
+use crate::{agent::Provider, login_script, model::LaunchRecipe};
 
 /// Where a provider says how to install its CLI.
 pub fn page(provider: Provider) -> &'static str {
@@ -38,8 +38,7 @@ pub fn name(provider: Provider) -> &'static str {
 }
 
 /// What `/bin/sh` runs: the command, shown first as a person would type it.
-/// It is quoted whole for the login shell, so it holds no single quote and no
-/// backslash, which shells read differently.
+/// [`login_script`] says why it holds no single quote.
 fn script(provider: Provider) -> String {
     let (name, command, page) = (name(provider), command(provider), page(provider));
     format!(
@@ -55,58 +54,29 @@ fn script(provider: Provider) -> String {
     .replace('\'', "\u{2019}")
 }
 
-/// Runs `/bin/sh` from a login shell, whose startup files know where the
-/// person keeps programs and how they reach the network.
-fn arguments(provider: Provider) -> [String; 3] {
-    let script = script(provider);
-    [
-        "-l".into(),
-        "-c".into(),
-        format!("exec /bin/sh -c '{script}'"),
-    ]
-}
-
-/// Whether `shell` takes [`arguments`] as they are meant.
-fn runs_logins(shell: &str) -> bool {
-    std::path::Path::new(shell)
-        .file_name()
-        .and_then(|name| name.to_str())
-        .is_some_and(|name| matches!(name, "bash" | "zsh" | "fish" | "ksh" | "dash" | "sh"))
-}
-
 /// Turns `shell`, the terminal a person would open, into one that installs
 /// `provider`.
-pub fn recipe(provider: Provider, mut shell: LaunchRecipe) -> LaunchRecipe {
-    if !runs_logins(&shell.program) {
-        shell.program = "/bin/sh".into();
-    }
-    shell.arguments = arguments(provider).into();
-    // An ordinary terminal here isn't a login, so startup files that attach
-    // `tmux` or start a compositor on one would do it now.
-    shell.unset_environment.extend(
-        super::probe::login_path::LOGIN_SESSION_ENVIRONMENT
-            .iter()
-            .map(|name| (*name).to_owned()),
-    );
+pub fn recipe(provider: Provider, shell: LaunchRecipe) -> LaunchRecipe {
+    let mut recipe = login_script::recipe(&script(provider), shell);
     // It would otherwise offer to start Codex there, and wait for the answer.
     if provider == Provider::Codex {
-        shell
+        recipe
             .environment
             .insert("CODEX_NON_INTERACTIVE".into(), "1".into());
     }
-    shell
+    recipe
 }
 
 /// The provider `recipe` installs, if it is one of [`recipe`]'s.
 pub fn installs(recipe: &LaunchRecipe) -> Option<Provider> {
     // Few terminals run anything but a shell or an agent, and this is asked
     // as they are drawn.
-    if recipe.arguments.len() != 3 || recipe.arguments[0] != "-l" {
+    if !login_script::runs_one(recipe) {
         return None;
     }
     Provider::ALL
         .into_iter()
-        .find(|provider| recipe.arguments == arguments(*provider))
+        .find(|provider| recipe.arguments == login_script::arguments(&script(*provider)))
 }
 
 #[cfg(test)]
@@ -126,19 +96,15 @@ mod tests {
     #[test]
     fn an_install_is_told_from_every_other_terminal() {
         for provider in Provider::ALL {
-            for shell in ["/bin/bash", "/usr/bin/fish", "/bin/zsh", "/usr/bin/nu"] {
+            for shell in ["/bin/bash", "/usr/bin/nu"] {
                 let recipe = recipe(provider, terminal(shell));
                 assert_eq!(installs(&recipe), Some(provider), "{shell}");
                 assert!(!crate::account::login::is_sign_in(&recipe));
                 assert!(!recipe.environment.contains_key("PATH"));
-                let script = recipe.arguments.last().unwrap();
-                assert!(script.contains(command(provider)));
-                assert!(!script.contains('\\'));
+                assert!(recipe.arguments[2].contains(command(provider)));
             }
-            assert!(!script(provider).contains('\''));
         }
         assert_eq!(installs(&terminal("/bin/bash")), None);
-        assert_eq!(recipe(Provider::Claude, terminal("nu")).program, "/bin/sh");
     }
 
     /// Runs what the terminal runs, with `curl` the given script or absent.

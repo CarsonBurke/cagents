@@ -40,7 +40,7 @@ mod ties;
 mod transcript;
 
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
     sync::{
         Arc, Condvar, Mutex, MutexGuard, Weak,
@@ -316,6 +316,9 @@ struct Tracked {
     /// Uncovered only because native registration failed, so registering
     /// the same plan again may restore coverage.
     watch_recoverable: bool,
+    /// The latest scan that followed a tracked directory coming into place,
+    /// which only a registration after it is sure to watch.
+    directories_scan: u64,
     hints: Arc<scan::ForgeHints>,
     forge: Forge,
     snapshot: Option<Arc<forge::Snapshot>>,
@@ -373,6 +376,7 @@ impl Tracked {
             covered: false,
             unwatched: None,
             watch_recoverable: false,
+            directories_scan: 0,
             hints: Arc::default(),
             forge: Forge::Pending,
             snapshot: None,
@@ -391,6 +395,23 @@ impl Tracked {
             read_at: None,
             conversation_watched: false,
         }
+    }
+
+    /// Whether edits to `worktree`'s files go unseen though Git's bookkeeping
+    /// is watched. While a checkout can't be planned the project keeps its
+    /// last plan, and nothing watches a worktree that came or moved since.
+    fn files_unwatched(&self, worktree: &scan::Worktree) -> bool {
+        self.unwatched
+            .as_ref()
+            .is_some_and(|unwatched| unwatched.contains(&worktree.id))
+            || self.local.as_ref().is_some_and(|local| {
+                local.plan_error.is_some()
+                    && !local
+                        .plan
+                        .iter()
+                        .flat_map(|plan| &plan.worktrees)
+                        .any(|planned| planned.id == worktree.id && planned.root == worktree.path)
+            })
     }
 
     /// Whether this project polls at the watched cadence: a window watches
@@ -552,6 +573,17 @@ impl Tracked {
                             && worktree.branch.as_deref() == Some(identity.as_str())
                     });
                 }
+                // One of several pull requests from branches of one name,
+                // whose names can't have a colon.
+                if let Some((name, number)) = branch.split_once(':')
+                    && !name.is_empty()
+                {
+                    return self.snapshot.as_ref().is_none_or(|snapshot| {
+                        snapshot.pull_requests.iter().any(|listed| {
+                            listed.number.to_string() == number && listed.state.0 == "OPEN"
+                        })
+                    });
+                }
                 let pull_requests = self
                     .snapshot
                     .iter()
@@ -601,6 +633,9 @@ struct Shared {
     tickets: BTreeMap<String, store::Ticket>,
     /// Why Linear cannot be asked about tickets cards still want.
     linear_unavailable: Option<String>,
+    /// A person refreshed the board, so tickets that couldn't be read are
+    /// tried again.
+    refresh_tickets: bool,
     stale_after_days: u16,
     /// When a CLI request last read the board. Tickets are resolved only
     /// while the board is read; a watched conversation reads its project's
@@ -730,8 +765,10 @@ impl Shared {
         let last = tracked.last_scan?;
         let worktrees = tracked.local.iter().flat_map(|local| &local.worktrees);
         match &tracked.unwatched {
-            Some(unwatched) => worktrees
-                .filter(|worktree| unwatched.contains(&worktree.id) && self.worktree_live(worktree))
+            Some(_) => worktrees
+                .filter(|worktree| {
+                    tracked.files_unwatched(worktree) && self.worktree_live(worktree)
+                })
                 .map(|worktree| worktree.status_read_at.unwrap_or(last) + ACTIVE_POLL)
                 .min(),
             None => std::iter::once(Self::list_due(tracked, last))
@@ -762,10 +799,10 @@ impl Shared {
         let worktrees = tracked.local.iter().flat_map(|local| &local.worktrees);
         Some(match &tracked.unwatched {
             // Every live worktree is due within one active poll.
-            Some(unwatched) => git_watch::Change {
+            Some(_) => git_watch::Change {
                 worktrees: worktrees
                     .filter(|worktree| {
-                        unwatched.contains(&worktree.id) && self.worktree_live(worktree)
+                        tracked.files_unwatched(worktree) && self.worktree_live(worktree)
                     })
                     .map(|worktree| worktree.id)
                     .collect(),
@@ -812,7 +849,7 @@ impl Shared {
     fn read_stale(&mut self, now: Instant) -> bool {
         let mut asked = false;
         for tracked in self.projects.values_mut() {
-            let (Some(unwatched), Some(local), Some(last)) =
+            let (Some(_), Some(local), Some(last)) =
                 (&tracked.unwatched, &tracked.local, tracked.last_scan)
             else {
                 continue;
@@ -821,7 +858,7 @@ impl Shared {
                 .worktrees
                 .iter()
                 .filter(|worktree| {
-                    unwatched.contains(&worktree.id)
+                    tracked.files_unwatched(worktree)
                         && now.saturating_duration_since(worktree.status_read_at.unwrap_or(last))
                             >= SHOWN_STALE
                 })
@@ -1009,6 +1046,8 @@ struct Inner {
     cancellation: CancellationToken,
 }
 
+pub(super) const FILE_NAME: &str = "work.sqlite3";
+
 #[derive(Clone)]
 pub(in crate::host) struct Handle(Arc<Inner>);
 
@@ -1022,8 +1061,8 @@ impl Service {
         let path = crate::instance::project_dirs()
             .ok_or("the data directory is unavailable")?
             .data_dir()
-            .join("work.sqlite3");
-        Self::start_with(host, store::Store::open(&path))
+            .join(FILE_NAME);
+        Self::start_with(host, store::Store::open_or_repair(&path))
     }
 
     fn start_with(host: &SharedHost, store: Result<store::Store, String>) -> Result<Self, String> {
@@ -1118,6 +1157,11 @@ impl Handle {
     /// drives each pass itself.
     pub(super) fn idle(host: Weak<crate::host::state::HostLock>) -> Self {
         Self::load(host, None, 7)
+    }
+
+    /// The same, for no host, that keeps what it is told at `path`.
+    pub(super) fn kept_at(path: &Path) -> Self {
+        Self::load(Weak::new(), Some(store::Store::open(path).unwrap()), 7)
     }
 }
 
@@ -1236,29 +1280,40 @@ fn open_projects(host: &SharedHost) -> Result<Vec<ModelProject>, String> {
 /// Live sessions with their directories canonicalized, so a session started
 /// through a symlink still lands on its worktree. The sessions of
 /// automations that answer permission prompts are left out: they decide for
-/// the person, and are not their work.
-fn live_sessions(host: &SharedHost) -> Vec<board::LiveSession> {
+/// the person, and are not their work. Only a `shown` one is named and says
+/// what it is doing by everything known of it, which costs far more to read.
+fn live_sessions(host: &SharedHost, shown: bool) -> Vec<board::LiveSession> {
     let live = agent_execution::live_sessions(host);
-    let standings = agent_execution::standings(host)
-        .into_iter()
-        .collect::<HashMap<_, _>>();
+    let standings: HashMap<_, _> = if shown {
+        agent_execution::standings_of(host, &live)
+            .into_iter()
+            .collect()
+    } else {
+        HashMap::new()
+    };
     let (reviewers, mut names) = agent_execution::registry(host)
         .and_then(|registry| {
             let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
-            let names: HashMap<_, _> = live
+            let names: HashMap<_, _> = if shown {
+                live.iter()
+                    .filter_map(|live| Some((live.id, live.shown_name(&registry)?)))
+                    .collect()
+            } else {
+                HashMap::new()
+            };
+            let answering = registry.prompt_answering_automations()?;
+            let reviewers: HashSet<_> = registry
+                .agents_hosting(live.iter().map(|live| live.id))?
                 .iter()
-                .filter_map(|live| Some((live.id, live.shown_name(&registry)?)))
+                .filter(|agent| {
+                    matches!(
+                        agent.origin,
+                        crate::agent_execution::Origin::Automation { id } if answering.contains(&id)
+                    )
+                })
+                .filter_map(|agent| agent.session.as_ref().map(|session| session.id()))
                 .collect();
-            let mut sessions: Vec<crate::model::TerminalId> = Vec::new();
-            for id in registry.prompt_answering_automations()? {
-                sessions.extend(
-                    registry
-                        .agents(Some(&crate::agent_execution::Origin::Automation { id }))?
-                        .iter()
-                        .filter_map(|agent| agent.session.as_ref().map(|session| session.id())),
-                );
-            }
-            Ok((sessions, names))
+            Ok((reviewers, names))
         })
         .unwrap_or_default();
     live.into_iter()
@@ -1437,6 +1492,7 @@ impl Handle {
             in_use: Arc::default(),
             tickets: BTreeMap::new(),
             linear_unavailable: None,
+            refresh_tickets: false,
             stale_after_days,
             board_read_at: None,
             watching: false,
@@ -1513,6 +1569,11 @@ impl Handle {
                 Some((repository, (at, snapshot)))
             })
             .collect()
+    }
+
+    /// Has tickets that couldn't be read tried again while the board is read.
+    pub(super) fn retry_tickets(&self) {
+        self.shared().refresh_tickets = true;
     }
 
     pub(super) fn process(&self, host: &SharedHost, request: Request) -> Result<Response, String> {
@@ -1864,7 +1925,7 @@ impl Handle {
         let linear_unavailable = shared.linear_unavailable.clone();
         let stale_after_days = shared.stale_after_days;
         drop(shared);
-        let sessions = live_sessions(host);
+        let sessions = live_sessions(host, true);
         let views = projects
             .iter()
             .map(
@@ -2200,7 +2261,19 @@ impl Handle {
                 let changed =
                     conversations::checkout_facts_changed(tracked.local.as_deref(), &local);
                 tracked.scan_error = None;
+                // Each scan tries again, and mostly fails the same way.
+                if let Some(error) = &local.plan_error
+                    && tracked
+                        .local
+                        .as_ref()
+                        .is_none_or(|before| before.plan_error.as_ref() != Some(error))
+                {
+                    tracing::warn!(%error, project = %tracked.name, "the Work board could not plan which files to watch");
+                }
                 tracked.local = Some(Arc::new(local));
+                if job.change.directories {
+                    tracked.directories_scan = job.sequence;
+                }
                 if job.full {
                     tracked.last_full_scan = tracked.last_scan;
                 }
@@ -2483,12 +2556,19 @@ impl Handle {
         // Tickets are resolved only while someone reads the board, so the
         // daemon never reaches for Linear credentials unattended.
         let wanted = {
-            let shared = self.shared();
-            shared
-                .board_being_read()
-                .then(|| (shared.wanted_tickets(), shared.tickets.clone()))
+            let mut shared = self.shared();
+            shared.board_being_read().then(|| {
+                (
+                    shared.wanted_tickets(),
+                    shared.tickets.clone(),
+                    std::mem::take(&mut shared.refresh_tickets),
+                )
+            })
         };
-        if let Some((wanted, shown)) = wanted {
+        if let Some((wanted, shown, refresh)) = wanted {
+            if refresh {
+                tickets.ask_again();
+            }
             let round = tickets::resolve(&wanted, &shown, tickets, &self.0.cancellation);
             for (reference, ticket) in &round.resolved {
                 self.store(|store| store.save_ticket(reference, ticket));
@@ -2756,7 +2836,8 @@ impl Scanner {
     /// the agent finishes. Wakes the publisher when what the board shows of
     /// the sessions changed.
     fn sample(&mut self, handle: &Handle, host: &SharedHost) {
-        let sessions = live_sessions(host);
+        let watched = handle.shared().watching;
+        let sessions = live_sessions(host, watched);
         let now = now_unix_ms();
         let mut shared = handle.shared();
         let worktrees = shared
@@ -2884,6 +2965,7 @@ impl Scanner {
                     (
                         plan,
                         tracked.scans,
+                        tracked.directories_scan,
                         !tracked.covered
                             && tracked.watch_recoverable
                             && tracked.scan_error.is_none(),
@@ -2891,12 +2973,14 @@ impl Scanner {
                 ))
             })
             .collect::<BTreeMap<_, _>>();
-        // A plan read again the same asks for the same watches: the index
-        // identity it also carries only saves its next census read.
+        // A plan read again the same asks for the same watches, unless a
+        // directory it names has come into place since: the index identity it
+        // also carries only saves its next census read.
         let unchanged = plans.len() == self.configured.len()
-            && plans.iter().all(|(id, (plan, scan, retry))| {
+            && plans.iter().all(|(id, (plan, scan, directories, retry))| {
                 self.configured.get(id).is_some_and(|configured| {
                     (Arc::ptr_eq(&configured.plan, plan) || configured.plan == *plan)
+                        && *directories <= configured.scan
                         && (!retry
                             || *scan == configured.scan
                             || configured.attempted.elapsed() < ACTIVE_POLL)
@@ -2908,11 +2992,11 @@ impl Scanner {
             // retry no faster than active polling. Coverage acknowledgements
             // and idle coordinator wakes alone must not create a registration
             // loop, and a plan that is polled by design is never retried.
-            monitor.configure(plans.values().map(|(plan, _, _)| plan.clone()).collect());
+            monitor.configure(plans.values().map(|(plan, ..)| plan.clone()).collect());
             let attempted = Instant::now();
             self.configured = plans
                 .into_iter()
-                .map(|(id, (plan, scan, _))| {
+                .map(|(id, (plan, scan, ..))| {
                     (
                         id,
                         ConfiguredWatch {
@@ -2959,6 +3043,8 @@ impl Scanner {
     }
 }
 
+#[cfg(test)]
+mod sample_tests;
 #[cfg(test)]
 mod steward_tests;
 #[cfg(test)]

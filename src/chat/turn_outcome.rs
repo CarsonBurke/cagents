@@ -36,7 +36,7 @@ impl TurnOutcome {
     /// ordinary finish, and a later notice does not.
     pub fn since(self, snapshot: &Snapshot) -> Self {
         match (self, Self::of(snapshot)) {
-            (Self::Finished, later @ (Self::Stopped | Self::Unknown)) => later,
+            (Self::Finished, later @ (Self::Stopped | Self::Failed | Self::Unknown)) => later,
             (kept, _) => kept,
         }
     }
@@ -122,6 +122,15 @@ mod tests {
     fn only_the_providers_later_account_moves_an_ordinary_finish() {
         let stopped = ended(crate::chat::TURN_INTERRUPTED);
         assert_eq!(TurnOutcome::Finished.since(&stopped), TurnOutcome::Stopped);
+        // Codex comes to rest on an error before it says the turn failed.
+        assert_eq!(
+            TurnOutcome::Finished.since(&ended(crate::chat::TURN_FAILED)),
+            TurnOutcome::Failed
+        );
+        assert_eq!(
+            TurnOutcome::Finished.since(&ended("Ready")),
+            TurnOutcome::Finished
+        );
         assert_eq!(
             TurnOutcome::Failed.since(&stopped),
             TurnOutcome::Failed,

@@ -1,4 +1,5 @@
 use super::*;
+use crate::control::tests::definition_in_help;
 use cagents::{
     agent::Provider,
     agent_execution::{self, Origin, State},
@@ -751,7 +752,7 @@ fn a_misspelled_definition_field_is_refused_where_it_was_written() {
     let read = |definition: &Value| {
         let file = tempfile::NamedTempFile::new().unwrap();
         serde_json::to_writer(&file, definition).unwrap();
-        definition_from(file.path())
+        definition_from(file.path(), |_| {})
     };
     let Ok(accepted) = read(&definition) else {
         panic!("a complete definition is accepted");
@@ -779,6 +780,62 @@ fn a_misspelled_definition_field_is_refused_where_it_was_written() {
         "{}",
         error.message
     );
+}
+
+#[test]
+fn a_new_command_may_leave_out_what_it_accepts_and_an_edit_may_not() {
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let definition = json!({
+        "name": "tidy",
+        "prompt": "Tidy up",
+        "variants": [{"provider": "claude"}],
+    });
+    serde_json::to_writer(&file, &definition).unwrap();
+    let path = file.path().to_str().unwrap();
+    let mut sent = None;
+    let _ = execute_with(
+        arguments(&["create", "--definition", path]),
+        |_| panic!("saving needs no project"),
+        |request, _| {
+            sent = Some(request);
+            Err(AppError::new("protocol", "stop here"))
+        },
+    );
+    let Some(Request::Create { definition, .. }) = sent else {
+        panic!("the definition is complete enough to send");
+    };
+    assert_eq!(definition.accepts, Accepts::Nothing);
+
+    let id = Uuid::from_u128(1).to_string();
+    let Err(error) = execute_with(
+        arguments(&["edit", &id, "--revision", "1", "--definition", path]),
+        |_| panic!("saving needs no project"),
+        |request, _| panic!("an incomplete edit was sent: {request:?}"),
+    ) else {
+        panic!("an edit that leaves out a field must be refused");
+    };
+    assert!(
+        error.message.contains("missing field `accepts`"),
+        "{}",
+        error.message
+    );
+    assert!(
+        error
+            .message
+            .ends_with("command create --help` shows a definition"),
+        "{}",
+        error.message
+    );
+}
+
+#[test]
+fn the_command_definition_in_the_help_is_accepted() {
+    let file = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(file.path(), definition_in_help(&["command", "create"])).unwrap();
+    let Ok(definition) = definition_from(file.path(), |_| {}) else {
+        panic!("the example is a definition");
+    };
+    definition.validate_template().unwrap();
 }
 
 #[test]

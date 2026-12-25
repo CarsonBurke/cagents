@@ -17,6 +17,7 @@
 //! ends the wait: each changes the row only as they last read it.
 
 use super::{
+    super::directory,
     Asked, Attempt, Continuations, FOLLOW_UP_FIRST, Kept, Lineage, MODE_NOT_SAVED, NEAR_RESET,
     Outcome, RECENT, RECHECK, RETRY, Registry, SETTINGS_ON_THE_WAY, SETTLING, SharedHost, State,
     Stop, Turn, Who,
@@ -43,6 +44,7 @@ use crate::{
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
+    path::PathBuf,
     time::Duration,
 };
 
@@ -236,7 +238,7 @@ impl Continuations {
         let snapshot = handle
             .snapshot(None)
             .ok_or("its provider is no longer running")?;
-        let point = ResumePoint::capture(session.launch.provider, &snapshot)
+        let point = ResumePoint::last_sent(session.launch.provider, &snapshot)
             .or_else(|| ResumePoint::saved(&session.launch));
         // Read after the turn's own input, which a newer turn would replace.
         if Turn::of(host, chat) != Some(stop.turn) {
@@ -545,10 +547,30 @@ impl Continuations {
             .get(&wait.lineage)
             .and_then(|followed| followed.turn)
             .filter(|known| known.instance == turn.instance);
-        if let Some(known) = known {
-            return Ok(Some(known == turn));
+        if known == Some(turn) {
+            return Ok(Some(true));
         }
         let running = availability == Availability::Running;
+        if let Some(known) = known {
+            // The provider can have begun this turn by itself, for what its
+            // background work came to.
+            let stop = Stop::new(known, wait.stopped_ms);
+            if self.wrote_since(chat, &stop)
+                || self.has_ended(chat, &known)
+                || handle
+                    .snapshot(None)
+                    .and_then(|snapshot| went_on(wait, &wait.session.launch, Some(&snapshot)))
+                    != Some(false)
+            {
+                return Ok(Some(false));
+            }
+            if running && !handle.takes_courier() {
+                return Ok(None);
+            }
+            let mut state = self.state();
+            state.waits.entry(wait.lineage).or_default().turn = Some(turn);
+            return Ok(Some(true));
+        }
         let Some(snapshot) = handle
             .snapshot(None)
             .filter(|snapshot| !snapshot.history_loading && (snapshot.ready || !running))
@@ -936,6 +958,7 @@ impl Attempt<'_> {
                 account: self.wait.on.clone(),
                 until_ms: Some(back),
                 seen_ms: back,
+                closed: Vec::new(),
             });
             if let Some(automation) = &mut self.wait.automation {
                 *automation = AutomationWait {
@@ -969,6 +992,9 @@ impl Attempt<'_> {
                 .chat_presentation()
                 .availability_and_handle(from)
                 .is_some_and(|(availability, _)| availability == Availability::Running);
+        // One that runs goes on as it is.
+        let given = (!runs).then(|| self.given_back(kept, &source));
+        let kept = given.as_ref().unwrap_or(kept);
         if !runs && !self.begin.pressed {
             match went_on(&self.wait, &source.launch, None) {
                 Some(true) => return Err(Outcome::after(After::Over).into()),
@@ -1220,14 +1246,15 @@ fn arrived_in(
 /// `None` where its history doesn't tell.
 fn went_on(wait: &LimitWait, launch: &Launch, snapshot: Option<&Snapshot>) -> Option<bool> {
     let point = wait.point.as_ref()?;
-    if snapshot.is_some_and(|snapshot| point.advanced_in(launch.provider, snapshot))
+    let live = snapshot.and_then(|snapshot| point.followed_in(launch.provider, snapshot));
+    if live == Some(true)
+        && snapshot.is_some_and(|snapshot| point.advanced_in(launch.provider, snapshot))
         || point.advanced_on_disk(launch)
     {
         return Some(true);
     }
-    let live = snapshot.and_then(|snapshot| ResumePoint::capture(launch.provider, snapshot));
     let from_disk = live.is_none();
-    if live.or_else(|| ResumePoint::saved(launch))? == *point {
+    if !live.or_else(|| ResumePoint::saved(launch).map(|last| last != *point))? {
         return Some(false);
     }
     // Another turn is the last. That is a later one, unless the history lacks
@@ -1311,6 +1338,7 @@ fn sooner_than_known(host: &SharedHost, wait: &LimitWait, here: bool) -> Result<
     let mut left = wait.still_out(host, &accounts, here, model, effort)?;
     left.insert(on.clone());
     left.extend(barred.iter().map(Account::id));
+    left.extend(waits.closed.iter().cloned());
     // Close to the reset, an agent isn't moved by an old reading alone.
     let near = waits
         .until_ms
@@ -1362,12 +1390,71 @@ pub(in crate::host) fn waits_for_usage_until(
         tracing::warn!(%lineage, %error, "cannot read whether a conversation waits for usage");
         None
     })?;
-    let at_most = if wait.automation.is_none() && wait.until_ms().is_none() {
+    holds_messages_until(&wait, now)
+}
+
+fn holds_messages_until(wait: &LimitWait, now: u64) -> Option<u64> {
+    let at_most = held_for_until(wait);
+    (goes_on_with_usage(wait, now) && now <= at_most).then_some(at_most)
+}
+
+/// The usage limit that stopped the conversation of `chat`, for a process
+/// opened since, which reports none, and when it did. `None` where messages
+/// don't wait for the conversation, until a look found no account with room,
+/// and once the usage it waits for is due back.
+pub(in crate::host) fn saved_limit(
+    registry: &Registry,
+    chat: TerminalId,
+    now: u64,
+) -> Option<(UsageLimit, u64)> {
+    let wait = registry.limit_wait_of(chat).unwrap_or_else(|error| {
+        tracing::warn!(%chat, %error, "cannot read whether a conversation waits for usage");
+        None
+    })?;
+    holds_messages_until(&wait, now)?;
+    let until = wait.waits_for.as_ref()?.until_ms;
+    if until.is_some_and(|until| until <= now) {
+        return None;
+    }
+    // Which limit it was isn't saved.
+    let mut limit = directory::usage_limit(
+        wait.session.launch.provider,
+        "Usage limit reached",
+        Some(wait.stopped_ms),
+        None,
+        now,
+    )?;
+    if let Some(until) = until {
+        directory::until_it_goes_on(&mut limit, until);
+    }
+    Some((limit, wait.stopped_ms))
+}
+
+/// Until when other work waits at most for `wait` to be over.
+fn held_for_until(wait: &LimitWait) -> u64 {
+    if wait.automation.is_none() && wait.until_ms().is_none() {
         after(wait.stopped_ms, OVERDUE)
     } else {
-        overdue_after(&wait).unwrap_or(u64::MAX)
-    };
-    (goes_on_with_usage(&wait, now) && now <= at_most).then_some(at_most)
+        overdue_after(wait).unwrap_or(u64::MAX)
+    }
+}
+
+/// The folders of the stopped conversations that go on by themselves, whether
+/// or not they have a process now, so that no other agent is started there in
+/// the meantime. Like a message, that waits no longer than a day where nobody
+/// knows when usage is back.
+pub(in crate::host) fn folders_waited_in(
+    registry: &Registry,
+    now: u64,
+) -> Result<Vec<PathBuf>, String> {
+    Ok(registry
+        .limit_waits()?
+        .into_iter()
+        .filter(|wait| {
+            wait.phase == WaitPhase::Waiting && !overdue(wait, now) && now <= held_for_until(wait)
+        })
+        .map(|wait| wait.session.launch.recipe.working_directory)
+        .collect())
 }
 
 /// The person interrupted `chat`, so it doesn't go on by itself. An agent's

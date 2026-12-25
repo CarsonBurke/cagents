@@ -261,7 +261,8 @@ impl Parked {
             .stderr(Stdio::null())
             .process_group(0)
             .env_remove(crate::instance::UI_LAUNCH_HANDSHAKE_ENV)
-            .env_remove(crate::instance::UI_LAUNCH_RECOVERY_PROGRESS_ENV);
+            .env_remove(crate::instance::UI_LAUNCH_RECOVERY_PROGRESS_ENV)
+            .env_remove(crate::instance::UI_LAUNCH_FROM_APP_ENV);
         crate::install_guard::sanitize_child_environment(&mut command);
         command.env_remove(LOCAL_PREVIOUS_CURRENT);
         if let Some(expected) = previous_current {

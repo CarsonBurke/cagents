@@ -1682,7 +1682,7 @@ mod tests {
             assert_eq!(state.selected.as_ref(), Some(&shown));
             assert_eq!(state.notice.as_deref(), Some(STILL_READ));
         }
-        drop(state.changes_read(&runtime));
+        drop(state.changes_read(card, &runtime));
         assert_eq!(state.notice.as_deref(), Some(STILL_READ));
         let other = Action::ToggleViewed(path("src/b.rs"));
         let _ = state.apply_action(card, other, &mut runtime);
@@ -1690,7 +1690,7 @@ mod tests {
 
         state.notice = Some(STILL_READ.into());
         finish_comparison(&mut runtime, "old\n", "newer\n");
-        drop(state.changes_read(&runtime));
+        drop(state.changes_read(card, &runtime));
         assert_eq!(state.notice, None);
         let _ = state.apply_action(card, toggle, &mut runtime);
         assert_eq!(state.progress().0, 2);

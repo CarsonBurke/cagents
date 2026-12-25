@@ -12,7 +12,16 @@ clipboard, and a page's file input opens the system's file dialog.
 
 A pane that hibernates, or that cagents reopens after a restart, comes
 back on the page it showed, scrolled where it was left, with its back and
-forward history.
+forward history. What was typed in the page isn't part of that, so a page the
+person has typed or pasted into stays open instead, until another document
+replaces it: a link, a reload or a form the page submits by loading its answer.
+An anchor, a route the page's own script changes to, a frame inside the page
+and a form sent by script leave it open, since the UI can't tell whether the
+text is still wanted. Only keys that change the text of a focused field count,
+so shortcuts, Enter, keys that scroll the page and the address bar don't. At
+most four pages stay open off screen for this alone, beyond the panes the
+window keeps live; past that, the one typed in longest ago hibernates and its
+text is lost. Closing the pane, a restart or a crash loses it too.
 
 A window a page opens gets a pane of its own, beside the page's, and the two
 stay connected as in any browser: a sign-in's popup reaches the page that opened
@@ -120,7 +129,11 @@ Chromium's subprocesses.
   `CAGENTS_BROWSER_SANDBOX=off` turns the pane host's sandbox off, for tests
   and native evidence of that notice.
 - Each cagents instance has its own CEF profile, `browser-cef` in its data
-  directory.
+  directory. Chromium runs one process per profile, and every window of an
+  instance starts a host of its own, so only the first window to show a page
+  can show pages. A host started later says that the profile is in use
+  (`Event::ProfileInUse`) and exits. Its window's panes keep their pages and
+  offer the system browser, and Retry once the other window is closed.
 - Chromium encrypts the profile's cookies with a key it keeps in the
   desktop keyring when the host names one (#7813). Before CEF starts, the
   host asks the session bus, within two seconds and without asking anything
@@ -254,7 +267,7 @@ Chromium's subprocesses.
     forwarding the navigation request's `User-Agent` header. That carries
     the agent profile's cookies and redirects, enforces the preview size
     limit, and checks that the bytes are a PDF before opening it in the
-    app's own viewer. A PDF inside a frame of an agent's page stays blank,
+    app's own viewer. A reload that loads puts that away and fetches again. A PDF inside a frame of an agent's page stays blank,
     and the agent itself, through DevTools, sees the viewer's empty page.
   - Clipboard text longer than 8 KB travels in a memfd, up to 32 MB.
 - CEF can't be given a browser's session history, so a reopened pane's
@@ -303,6 +316,52 @@ Chromium's subprocesses.
   when the pane is told to go elsewhere, after which the page asks nothing
   more, and with a pane that hibernates. An agent answers the dialogs of a
   pane it drives over DevTools; while it isn't connected they are dismissed.
+- The person can open an `https` server on this computer though its
+  certificate can't be verified, as a development server's own can't. The
+  same dialog asks, and names the device where the address leads to one. Only
+  `localhost`, names under it and loopback addresses are asked about: a public
+  name is refused, even one that resolves to loopback, as is a revoked or
+  broken certificate. An answer is for one name, one port and one certificate,
+  and lasts as long as the window; a changed certificate is asked about again.
+  The toolbar says **Not verified** while such a page shows. An agent's pane
+  neither asks nor uses the person's answers. Chromium would have an agent's
+  profile inherit them, so each is given a refusal of its own for every name
+  the person accepts, before Chromium has their answer.
+  Chromium records an exception for a name and a certificate on every port,
+  and in the profile, so the host keeps the list that decides. It clears
+  Chromium's when it starts and ends, and before a page opens on another port,
+  and refuses what a page loads from a port that wasn't allowed. It can't see
+  WebSockets: those reach another port of the same name if it has the very
+  certificate the person accepted. A service worker's own requests to such a
+  server are refused by Chromium, whatever the person answered. A page can
+  still open unasked over a connection that was already there, and has then run
+  its scripts. The host notices, marks it, and loads it again to ask, for which
+  it closes every connection of the person's profile, other panes' too.
+  Chromium's record holds one certificate for each name, so of two servers with
+  the same name and different certificates only the one opened last stands. The
+  other's page can load nothing more. A row under its toolbar says so and offers
+  to reload, over new connections, which asks about its certificate again. Until
+  then the page keeps the keyboard and goes on with what it has. Going to
+  another server can also clear Chromium's record of every name. The pages that
+  had one then say the same, but open again without asking. Neither page can
+  load from the other's server, and a page isn't told of a server it only loads
+  parts from. With names of their own, such as `app.localhost` and
+  `api.localhost`, two servers' certificates can stand at once.
+- A server that asks for a name and a password by HTTP's own means (Basic or
+  Digest) is refused at first, whatever asked, as CEF doesn't tell a page from
+  an image at the same address. When the page the person opened is what came
+  back refused (401), the same dialog asks them over it. It names the origin and
+  says when the answer isn't encrypted, and leaves out the server's own words.
+  Signed in, the page loads again and gets the answer; cancelled, the refusal
+  stays. So images, frames, a page's requests, proxies and agents' panes never
+  ask, and neither does a page that a form was sent to, which would be sent
+  again. What they typed is in no log or saved state. Chromium keeps it in
+  memory until the pane shows another origin or closes, its page's process
+  ends, loading the page fails or becomes a download, or a question is
+  cancelled or its answer refused, and gives it to
+  whatever loads from that origin meanwhile, in another pane too, as any
+  browser does. It can forget only everything at once, so another pane signed
+  in the same way is then asked again when it next opens a page.
 - Chromium downloads a file in the person's pane itself, so the page's
   cookies, redirects and form posts apply. The host tells the UI the file's
   suggested name and size, then waits. The UI makes a private directory in
@@ -313,7 +372,7 @@ Chromium's subprocesses.
   download finishes, the UI checks that the file is the one it named, at the
   size reported, and moves it into the Downloads folder. A strip under the
   page lists the pane's downloads, newest first, keeping the last eight that
-  ended. A running download offers Cancel; a saved one offers Open and Show
+  ended and any whose file couldn't be moved there. A running download offers Cancel; a saved one offers Open and Show
   in folder; a failed one offers Try again, which downloads its address
   again in the same pane.
   - A page's first download goes ahead, and so does one after the person
@@ -342,9 +401,11 @@ Chromium's subprocesses.
   entry, so a page with a megabyte-long address can't break the
   connection. The UI sends an address longer than 16 KB in a sealed memfd
   attached to the message, up to 2 MB, so a long saved address still
-  opens. The host dies with the UI's
-  client thread, and the UI kills its process group if it doesn't exit
-  within five seconds of being asked to stop.
+  opens. For any other page at so long an address, the pane shows and saves
+  the address of its site alone, or `about:blank` when the part reported
+  doesn't tell the site. The host dies with the UI's client thread, and the
+  UI kills its process group if it doesn't exit within five seconds of being
+  asked to stop.
 
 The approved plan had CEF initialize on a thread of the UI process. It
 runs in a separate host process instead. That way the UI's lanes never link

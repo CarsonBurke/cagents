@@ -82,6 +82,13 @@ pub(super) struct Slots {
     entered_from: Option<EnteredFrom>,
 }
 
+impl Slots {
+    /// Has the window open without them. They keep their panes.
+    pub(super) fn hide(&mut self) {
+        self.active = false;
+    }
+}
+
 /// A channel, or a worktree or folder outside every channel, that the window
 /// showed.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -796,10 +803,7 @@ impl Cagents {
         // Going to the pane waits for the focused repository's save, as
         // any open does.
         if self.focused_repository_is_saving() {
-            self.status = Some(TransientNotice::warning(
-                Raised::Asked,
-                "The focused repository is saving. Choose again when the save finishes.",
-            ));
+            self.report_command_awaits_save();
             return true;
         }
         false
