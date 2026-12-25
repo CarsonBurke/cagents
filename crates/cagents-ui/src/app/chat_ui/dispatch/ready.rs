@@ -776,6 +776,7 @@ impl Cagents {
                     restored_queue,
                     queue_cleanup,
                     self.list_chat_models(target.card),
+                    self.ask_stops_left_running(target),
                     self.ask_unconfirmed(target),
                     self.dispatch_queued(target),
                     self.show_refusal_on_reopen(target.card),

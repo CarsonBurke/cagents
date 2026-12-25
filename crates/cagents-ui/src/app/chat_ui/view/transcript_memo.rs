@@ -1082,36 +1082,49 @@ impl Runtime {
             self.thumbnails.version().hash(&mut local_hasher);
         }
         let local_prompts_hash = local_hasher.finish();
-        let closing_activity =
-            self.closing_activity(transitioning, None)
-                .and_then(|(glyph, label)| {
-                    let helpers = self.helpers_shown();
-                    let failed = if helpers {
-                        Vec::new()
-                    } else {
-                        self.snapshot.subagent_activity().failed
-                    };
-                    let has_failure = !failed.is_empty();
-                    let effective_label = if has_failure {
-                        self.conversation_status_with_failures(transitioning, false)
-                            .1
-                    } else {
-                        label
-                    };
-                    let (shown_glyph, shown_label) =
-                        self.closing_line(glyph, effective_label, has_failure, None)?;
-                    let mut hasher = crate::fingerprint::hasher();
-                    helpers.hash(&mut hasher);
-                    self.agents_beside.get().hash(&mut hasher);
-                    self.work_shown(None).hash(&mut hasher);
-                    activity_label(&self.snapshot).hash(&mut hasher);
-                    failed.len().hash(&mut hasher);
-                    for agent in &failed {
-                        (&agent.id, &agent.kind, &agent.description, &agent.detail)
-                            .hash(&mut hasher);
-                    }
-                    Some((shown_glyph, shown_label, hasher.finish()))
-                });
+        let tasks = self.task_lines();
+        let closing_activity = self
+            .closing_activity(transitioning, None)
+            .and_then(|(glyph, label)| {
+                let helpers = self.helpers_shown();
+                let failed = if helpers {
+                    Vec::new()
+                } else {
+                    self.snapshot.subagent_activity().failed
+                };
+                let has_failure = !failed.is_empty();
+                let effective_label = if has_failure {
+                    self.conversation_status_with_failures(transitioning, false)
+                        .1
+                } else {
+                    label
+                };
+                let (shown_glyph, shown_label) =
+                    self.closing_line(glyph, effective_label, has_failure, None)?;
+                let shown_label = self.words_beside(shown_label, &tasks);
+                let mut hasher = crate::fingerprint::hasher();
+                tasks.hash(&mut hasher);
+                self.snapshot.left_running.more.hash(&mut hasher);
+                helpers.hash(&mut hasher);
+                self.agents_beside.get().hash(&mut hasher);
+                self.work_shown(None).hash(&mut hasher);
+                activity_label(&self.snapshot).hash(&mut hasher);
+                failed.len().hash(&mut hasher);
+                for agent in &failed {
+                    (&agent.id, &agent.kind, &agent.description, &agent.detail).hash(&mut hasher);
+                }
+                Some((shown_glyph, shown_label, hasher.finish()))
+            })
+            // What was stopped is said even when nothing else goes on.
+            .or_else(|| {
+                (!tasks.is_empty() && !transitioning && self.settled()).then(|| {
+                    (
+                        TurnStateGlyph::Icon(Icon::Ended),
+                        String::new(),
+                        hash_value(&tasks),
+                    )
+                })
+            });
         if closing_activity.is_some() {
             specs.push(LogicalRowSpec {
                 key: 0,
@@ -2013,6 +2026,7 @@ impl Runtime {
                 })
                 .unwrap_or_else(|| widget::Space::new().into()),
             RowBuild::ClosingActivity => {
+                let tasks = self.task_lines();
                 if let Some((glyph, label)) = self.closing_activity(transitioning, None) {
                     let failure = (!self.helpers_shown())
                         .then(|| self.agent_failure_control())
@@ -2023,10 +2037,21 @@ impl Runtime {
                     } else {
                         label
                     };
-                    self.closing_row(glyph, label, failure, None)
-                        .unwrap_or_else(|| widget::Space::new().into())
-                } else {
+                    if tasks.is_empty() {
+                        self.closing_row(glyph, label, failure, None)
+                    } else {
+                        self.closing_line(glyph, label, failure.is_some(), None)
+                            .map(|(glyph, words)| {
+                                let words = self.words_beside(words, &tasks);
+                                self.closing_tasks_row(glyph, words, failure, tasks)
+                            })
+                    }
+                    .unwrap_or_else(|| widget::Space::new().into())
+                } else if tasks.is_empty() {
                     widget::Space::new().into()
+                } else {
+                    let ended = TurnStateGlyph::Icon(Icon::Ended);
+                    self.closing_tasks_row(ended, String::new(), None, tasks)
                 }
             }
         }

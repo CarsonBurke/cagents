@@ -114,6 +114,7 @@ impl Runtime {
         if self.snapshot.busy && !snapshot.busy {
             self.stopped_turn = None;
         }
+        self.task_stops.follow(&self.snapshot, &snapshot);
         let now = chat::now_ms().unwrap_or_default();
         // Details of a run that is no longer scheduled are not shown again
         // should another of its name be.

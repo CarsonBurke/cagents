@@ -2683,6 +2683,12 @@ dropped, a notice says how many. Closing the terminal deletes its output.
   while its answer waits for that, and **A background command is still
   running: npm run dev** once it has finished what you asked. A Claude Code agent in
   a terminal says only that something runs in the background.
+- In a Claude Code or Codex chat, each command left running has its own
+  **Stop** on the line that closes the chat. It ends that command alone: the
+  turn, other commands and subagents carry on. The line says when the command
+  is stopping and when it was stopped, or that it couldn't be stopped or
+  **hasn't stopped yet**. A command without a **Stop** is one its agent can't
+  stop by itself, such as a monitor.
 - A chat is marked **failed** when its turn ended in an error, and **cut off**
   when it lost work nobody asked to stop: its daemon crashed, was ended by the system or lost
   power while the agent, or a command it had started, was running. It is

@@ -2133,6 +2133,7 @@ impl Runtime {
             mode_to_remember: None,
             branch_picker: false,
             schedule_stops: Vec::new(),
+            task_stops: view::TaskStops::default(),
             stopped_turn: None,
             schedule_shown: None,
             changes: changes::State::default(),
