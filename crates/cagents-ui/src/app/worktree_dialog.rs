@@ -2948,7 +2948,7 @@ mod tests {
         assert_eq!(checked_out.field, Some(WorktreeField::Branch));
         assert_eq!(
             checked_out.message,
-            "main is already checked out at /repo, but that folder is gone. `git worktree remove /repo` frees the branch, and drops whatever was staged there."
+            "main is already checked out at /repo, but that folder is gone. `git worktree remove /repo` in the project frees the branch, and drops what only Git's record of it holds, such as staged changes or commits in its submodules."
         );
         let quoted = ValidationError::BranchCheckedOut {
             branch: "main".into(),
@@ -2957,9 +2957,9 @@ mod tests {
             record: DeadRecord::Gone,
         };
         assert!(
-            read(quoted, &typed)
-                .message
-                .contains(r"`git worktree remove '/my work/it'\''s'` frees the branch")
+            read(quoted, &typed).message.contains(
+                r"`git worktree remove '/my work/it'\''s'` in the project frees the branch"
+            )
         );
         // The place is written as elsewhere in the app, but a command is to be
         // pasted, where a quoted ~ would mean nothing.

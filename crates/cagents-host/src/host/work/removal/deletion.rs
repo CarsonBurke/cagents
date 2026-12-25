@@ -48,8 +48,9 @@ fn unkept(error: ContentError) -> String {
 }
 
 /// The same for one whose folder is gone.
-fn unkept_missing(error: ContentError) -> String {
-    format!("{error}. To discard them, run git worktree remove.")
+fn unkept_missing(repository: &Path, path: &Path, error: ContentError) -> String {
+    let remove = restore::remove_command(repository, path);
+    format!("{error}. To discard them, run {remove}.")
 }
 
 /// A linked worktree as Git lists it now.
@@ -197,7 +198,8 @@ fn refuse_losing_record(
         None => Ok((common.to_owned(), admin)),
         Some(work) => Err(format!(
             "This worktree's folder is gone, but Git still keeps {work} for it. If the folder \
-             moved, run git worktree repair in it. To discard {work}, run git worktree remove."
+             moved, run `git worktree repair` in it. To discard {work}, run {}.",
+            restore::remove_command(repository, path)
         )),
     }
 }
@@ -248,7 +250,7 @@ pub(in crate::host) fn review(
             service().refuse_losing_detached_commits(repository, &record, cancellation)?;
             let (common, admin) = refuse_losing_record(repository, path, cancellation)?;
             analysis::abandoned(repository, &common, &admin, true, cancellation)
-                .map_err(unkept_missing)?;
+                .map_err(|error| unkept_missing(repository, path, error))?;
             let content = Content::Missing {
                 branch: short_branch(&record).map(str::to_owned),
                 token: missing_token(&record),
@@ -580,7 +582,7 @@ fn delete_missing(
         return Ok(changed(WORKTREE_CHANGED));
     }
     let snapshot = keep_abandoned(repository, &common, &admin, record, cancellation)
-        .map_err(unkept_missing)?;
+        .map_err(|error| unkept_missing(repository, path, error))?;
     // Without `--force`, Git keeps a folder that comes back with changes
     // or untracked files.
     let command = branch::git_command(repository)

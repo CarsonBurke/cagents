@@ -151,6 +151,16 @@ fn moved_away_from(
     }))
 }
 
+/// What a person runs to drop Git's record of the worktree at `path`, whose
+/// folder is gone, in backquotes.
+pub(super) fn remove_command(repository: &Path, path: &Path) -> String {
+    format!(
+        "`git -C {} worktree remove -- {}`",
+        shell_word(repository),
+        shell_word(path)
+    )
+}
+
 fn shell_word(path: &Path) -> String {
     format!("'{}'", path.display().to_string().replace('\'', r"'\''"))
 }
@@ -386,9 +396,8 @@ fn ensure_free(
             Some(progress) => unfinished(repository, path, &progress)
                 .unwrap_or_else(|| cut_short(repository, path)),
             None => format!(
-                "Git still has a record of a worktree at {shown}, whose folder is gone. Run `git -C {} worktree remove -- {}` and try again",
-                shell_word(repository),
-                shell_word(path)
+                "Git still has a record of a worktree at {shown}, whose folder is gone. Run {} and try again",
+                remove_command(repository, path)
             ),
         }),
     }

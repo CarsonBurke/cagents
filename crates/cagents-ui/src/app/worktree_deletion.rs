@@ -58,7 +58,11 @@ pub(super) async fn deleted(
 /// Removes Git's record of a worktree whose folder is gone, in its turn.
 pub(super) async fn record_removed(subject: Subject) -> Result<Box<Done>, String> {
     in_turn(&DELETIONS, move || {
-        remove_record(review(&subject), |consent| delete(&subject, consent))
+        remove_record(
+            review(&subject),
+            |consent| delete(&subject, consent),
+            || project_ui::worktree_is_listed(&subject),
+        )
     })
     .await
     .unwrap_or_else(|error| Err(error.to_string()))
@@ -69,9 +73,15 @@ pub(super) async fn record_removed(subject: Subject) -> Result<Box<Done>, String
 fn remove_record(
     answer: Answer,
     delete: impl FnOnce(&Consent) -> Result<Done, Failure>,
+    is_listed: impl FnOnce() -> Result<bool, String>,
 ) -> Result<Box<Done>, String> {
     if let Some(reason) = answer.refusal() {
-        return Err(reason);
+        // Something else may have removed it since, which is all that was asked.
+        return if is_listed() == Ok(false) {
+            Ok(Box::default())
+        } else {
+            Err(reason)
+        };
     }
     let Some(review) = answer.review() else {
         return Err("Update cagents on that device, then try again.".into());

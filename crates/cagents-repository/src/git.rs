@@ -190,15 +190,15 @@ impl ValidationError {
         // Names the one worktree: `git worktree prune` would also forget others
         // whose folders are missing, such as those on a drive that isn't
         // mounted.
+        let remove = format!(
+            "`git worktree remove {path}` in the project frees the branch, and drops what only \
+             Git's record of it holds, such as staged changes or commits in its submodules"
+        );
         match record {
-            DeadRecord::Gone => format!(
-                "{place}, but that folder is gone. `git worktree remove {path}` frees the \
-                 branch, and drops whatever was staged there"
-            ),
+            DeadRecord::Gone => format!("{place}, but that folder is gone. {remove}"),
             DeadRecord::Unsure => format!(
                 "{place}, but that folder can't be found. If it is on a disk that isn't \
-                 connected, connect it. If it is gone for good, `git worktree remove {path}` \
-                 frees the branch, and drops whatever was staged there"
+                 connected, connect it. If it is gone for good, {remove}"
             ),
             DeadRecord::Locked(_) if record.clearable() => format!(
                 "{place}, but that folder can't be found, and cagents hasn't finished deleting \
@@ -214,7 +214,7 @@ impl ValidationError {
                 };
                 format!(
                     "{place}, but that folder can't be found, and {why}. If it no longer has to \
-                     be locked, run `git worktree unlock {path}`, then try again"
+                     be locked, run `git worktree unlock {path}` in the project, then try again"
                 )
             }
         }
@@ -326,6 +326,9 @@ mod tests {
         let (unsure, clearable) = told(DeadRecord::Unsure);
         assert!(!clearable);
         assert!(unsure.contains("a disk that isn't connected"), "{unsure}");
+        for lost in [&gone, &unsure] {
+            assert!(lost.contains("commits in its submodules"), "{lost}");
+        }
 
         let (locked, clearable) = told(DeadRecord::Locked(Some("on the blue disk".into())));
         assert!(!clearable);

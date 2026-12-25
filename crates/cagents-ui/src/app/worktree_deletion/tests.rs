@@ -522,18 +522,22 @@ fn only_a_record_is_removed_to_free_its_branch() {
             sessions,
         }))
     };
-    let removed = remove_record(record(Vec::new()), |consent| {
+    let listed = || Ok(true);
+    let delete = |consent: &Consent| {
         assert!(matches!(
             consent,
             Consent::Review { review, delete_branch: false } if review.token() == Some("missing")
         ));
         Ok(Done::default())
-    });
+    };
+    let removed = remove_record(record(Vec::new()), delete, listed);
     assert_eq!(removed, Ok(Box::default()));
     assert_eq!(
-        remove_record(record(Vec::new()), |_| Err(Failure::reconfirm(
-            "It changed."
-        ))),
+        remove_record(
+            record(Vec::new()),
+            |_| Err(Failure::reconfirm("It changed.")),
+            listed
+        ),
         Err("It changed.".into())
     );
 
@@ -548,9 +552,23 @@ fn only_a_record_is_removed_to_free_its_branch() {
         Answer::Refused("Git still keeps staged changes for it.".into()),
         Answer::DeviceRemovable(None),
     ] {
-        let kept = remove_record(answer, |_| panic!("nothing may be deleted"));
+        let kept = remove_record(answer, |_| panic!("nothing may be deleted"), listed);
         assert!(kept.is_err(), "{kept:?}");
     }
+
+    // A refusal counts as removed only if Git is known not to list it.
+    let refused = |listed: Result<bool, String>| {
+        remove_record(
+            Answer::Refused("Git no longer records it.".into()),
+            |_| panic!("nothing may be deleted"),
+            || listed,
+        )
+    };
+    assert_eq!(refused(Ok(false)), Ok(Box::default()));
+    assert_eq!(
+        refused(Err("No connection.".into())),
+        Err("Git no longer records it.".into())
+    );
 }
 
 /// A lost answer is a deletion only when Git no longer lists the worktree,

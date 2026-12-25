@@ -717,6 +717,12 @@ fn staged_work_outlives_a_missing_folder() {
 
         let refused = review(&fixture.host, USER, &fixture.root, &fixture.worktree).unwrap_err();
         assert!(refused.contains("staged changes"), "{refused}");
+        let discard = format!(
+            "run `git -C '{}' worktree remove -- '{}'`",
+            fixture.root.display(),
+            fixture.worktree.display()
+        );
+        assert!(refused.contains(&discard), "{refused}");
         let refused = fixture.delete(&confirmed).unwrap_err();
         assert!(refused.contains("staged changes"), "{refused}");
         assert!(fixture.registered());
