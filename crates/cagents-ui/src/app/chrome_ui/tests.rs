@@ -35,6 +35,40 @@ fn an_application_pages_tab_menu_offers_only_what_applies_to_it() {
     }
 }
 
+/// What the palette offers of the tab menu does what the menu does (#1110).
+#[test]
+fn the_palette_sends_what_the_tab_menu_sends() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    crate::app::chat_ui::tests::draft_chat(&mut app);
+    let chat = crate::app::chat_ui::tests::draft_chat(&mut app);
+    crate::app::chat_ui::tests::set_forkable(&mut app, chat, false);
+    assert_eq!(app.workspace.focused(), Some(chat));
+
+    let offered = app.palette_entries();
+    let menu = app.pane_menu_entries(chat);
+    // A chat's action is written without what it holds.
+    let written = |message: &Message| match message {
+        Message::ChatUi(chat_ui::Action::BranchPicker(target, open)) => {
+            format!("BranchPicker({target:?}, {open})")
+        }
+        message => format!("{message:?}"),
+    };
+    for wanted in ["Copy path", "Close other panes", "Fork chat…"] {
+        let in_palette = offered
+            .iter()
+            .find(|(label, ..)| label.as_str() == wanted)
+            .map(|(_, _, message)| written(message));
+        let in_menu = menu.iter().find_map(|entry| match entry {
+            widget::menu::Item::Button(label, _, action) if label.as_str() == wanted => {
+                Some(written(&widget::menu::Action::message(action)))
+            }
+            _ => None,
+        });
+        assert!(in_menu.is_some(), "the menu has {wanted}");
+        assert_eq!(in_palette, in_menu, "{wanted}");
+    }
+}
+
 /// A close that starts under a rename would have its message dropped, so the
 /// pane stays queued until the rename ends.
 #[test]
