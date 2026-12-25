@@ -472,6 +472,28 @@ pub(super) fn successors(
     Ok(latest.into_iter().chain([lineage.0]).collect())
 }
 
+/// Whether session `id` is still there, though no chat of it can be resumed:
+/// its terminal runs, a pane shows it, or nobody put its agent away.
+fn still_open(
+    host: &SharedHost,
+    registry: &Mutex<crate::host::model::Registry>,
+    id: TerminalId,
+) -> Result<bool, String> {
+    if super::live_session(host, id).is_some() {
+        return Ok(true);
+    }
+    let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+    if !registry.chat_placement(id)?.panes.is_empty() {
+        return Ok(true);
+    }
+    for agent in registry.agents_hosting([id])? {
+        if !registry.was_put_away(&agent)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Reopens the stopped conversation `handle` names, a session, lineage or
 /// agent ID or a prefix of one, and says what runs it now.
 pub(super) fn resume(
@@ -523,7 +545,7 @@ pub(super) fn resume(
             // is here is the handle itself what is wrong.
             let mut why = refused;
             let mut found = None;
-            for id in ids {
+            for &id in &ids {
                 match find(&id.to_string()) {
                     Ok(resolved) => {
                         found = Some(resolved);
@@ -536,6 +558,16 @@ pub(super) fn resume(
                         why = error;
                     }
                     Err(_) => {}
+                }
+            }
+            if found.is_none() && why.starts_with(NO_CONVERSATION) {
+                let named = handle.trim().parse().ok();
+                for id in named.into_iter().chain(ids) {
+                    if still_open(host, &registry, id)? {
+                        return Err(format!(
+                            "Session {id} is still open but has no stopped chat to resume; reopen it from its pane in the app"
+                        ));
+                    }
                 }
             }
             found.ok_or(why)?
