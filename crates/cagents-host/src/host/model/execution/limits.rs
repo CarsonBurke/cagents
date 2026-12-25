@@ -49,12 +49,10 @@ const RECURS_WITHIN_MS: u64 = 10 * 60 * 1000;
 const CONNECTION_RECURS_WITHIN_MS: u64 = 60 * 60 * 1000;
 /// How many stops in one trouble are carried on.
 const MOST_STOPS: u32 = 4;
-/// How many times in a row a provider without capacity is asked again.
-const MOST_CAPACITY_STOPS: u32 = 8;
-/// How many times in a row one that could not be reached is tried again, which
-/// is through a night. While the computer has no network at all, nothing is
-/// tried and none of these are used up.
-const MOST_CONNECTION_STOPS: u32 = 24;
+/// How many times in a row a provider that has no capacity, or can't be
+/// reached, is asked again, which is through a night. Both count alike, as one
+/// that comes back often has too little capacity at first.
+const MOST_PROVIDER_STOPS: u32 = 24;
 /// What a run says that was to carry on past a usage limit and could not,
 /// followed by why.
 pub(crate) const NOT_CARRIED_ON: &str =
@@ -144,8 +142,7 @@ impl Cause {
     fn most_stops(self) -> u32 {
         match self {
             Self::Usage | Self::SignIn => MOST_STOPS,
-            Self::Capacity => MOST_CAPACITY_STOPS,
-            Self::Connection => MOST_CONNECTION_STOPS,
+            Self::Capacity | Self::Connection => MOST_PROVIDER_STOPS,
         }
     }
 }

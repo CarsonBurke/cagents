@@ -1606,7 +1606,7 @@ what for:
   none does.
 - **Waiting for the model**: there is no capacity for the chosen model now. The
   run is tried again after a minute, then after longer waits. If there is still
-  none after several tries, the run fails and says so.
+  none after 24 tries, which take ten hours or more, the run fails and says so.
 - **Waiting for the network**: the agent lost its connection to its provider, as
   on a laptop that is offline. The run continues where it stopped, within a
   minute or so of the computer having a network again. If there is a network but
