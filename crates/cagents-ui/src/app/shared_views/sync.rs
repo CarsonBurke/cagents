@@ -3614,7 +3614,9 @@ impl Cagents {
         if let Some(operation) = operation {
             self.settle_detached_close(&scope, operation);
             if let Some(transfer) = self.shared_views.requested_transfers.remove(&operation) {
-                self.input_focus.moved_away.insert(transfer.card);
+                if self.workspace.focused() == Some(transfer.card) {
+                    self.input_focus.moved_away = Some(transfer.card);
+                }
                 if !self.pane_transfer_pending(transfer.card) {
                     self.resolve_close_kept_if(transfer.card, CloseKeptCondition::Transferring);
                 }

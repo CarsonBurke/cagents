@@ -3242,12 +3242,6 @@ impl Cagents {
             },
             |chrome| Cow::Borrowed(chrome.accessible_name(focused)),
         );
-        // A key on it may have been typed for the pane this one replaced.
-        let pressed = if self.landed_on(id) {
-            Message::Landing(super::keyboard_focus::LandingEvent::TabPressed(id))
-        } else {
-            Message::FocusCard(id)
-        };
         let title_control = widget::button::custom(
             widget::row::with_children(title_children)
                 .spacing(if compact { space::XS } else { space::S })
@@ -3265,7 +3259,7 @@ impl Cagents {
         .padding([0.0, space::XS])
         .width(Length::Fill)
         .height(Length::Fill)
-        .on_press(pressed.clone());
+        .on_press(Message::FocusCard(id));
         let tip = chrome.map_or_else(
             || {
                 Cow::Owned(match caption {
@@ -3300,11 +3294,18 @@ impl Cagents {
             Some(note) => Cow::Owned(format!("{tip}\n{note}")),
             None => tip,
         };
-        // Down goes from the tab into its pane, as Enter does.
-        let title_control =
-            crate::interaction::focused_unclaimed_key(title_control, move |event| {
-                crate::interaction::is_plain_down(event).then(|| pressed.clone())
-            });
+        // A key on it may be meant for the pane this one replaced: the tab
+        // then takes it, or Tab and Enter would act on it here. Otherwise Down
+        // goes from the tab into its pane, as Enter does.
+        let title_control = crate::interaction::focused_key(title_control, move |event| {
+            if self.typed_at_landing(id, event) {
+                Some(Message::Landing(
+                    super::keyboard_focus::LandingEvent::Typed(id),
+                ))
+            } else {
+                crate::interaction::is_plain_down(event).then_some(Message::FocusCard(id))
+            }
+        });
         let mut children = vec![tooltip(crate::reorder::handle(title_control, id), tip)];
         // In the workspace, the tab names its slot, and marks the one what
         // is opened next goes into.

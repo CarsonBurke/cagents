@@ -2121,6 +2121,20 @@ impl KeyPress {
         }
     }
 
+    /// The press of a character key with the text it types.
+    pub(in crate::app) fn typing_event(self) -> keyboard::Event {
+        let typed = match &self.modified_key {
+            keyboard::Key::Character(character) => Some(character.clone()),
+            keyboard::Key::Named(keyboard::key::Named::Space) => Some(" ".into()),
+            _ => None,
+        };
+        let mut event = self.event();
+        if let keyboard::Event::KeyPressed { text, .. } = &mut event {
+            *text = typed;
+        }
+        event
+    }
+
     pub(in crate::app) fn message(self, captured: bool) -> Message {
         Message::KeyEvent {
             event: self.event(),
@@ -15969,6 +15983,19 @@ impl<'a> Keyboard<'a> {
     /// control that took it and the one the window hears of the key by.
     pub(super) fn deliver(&mut self, key: keyboard::key::Named) -> (Vec<Message>, Message) {
         self.deliver_event(KeyPress::named(key).event())
+    }
+
+    /// As [`Self::press`], for any key press.
+    pub(super) fn press_key(&mut self, key: KeyPress) {
+        let (messages, heard) = self.deliver_event(key.event());
+        for message in messages.into_iter().chain([heard]) {
+            self.update(message);
+        }
+    }
+
+    /// Types `letter`, and answers what the control that took it published.
+    pub(super) fn deliver_letter(&mut self, letter: &str) -> (Vec<Message>, Message) {
+        self.deliver_event(KeyPress::character(letter).typing_event())
     }
 
     /// As [`Self::deliver`], for any key press.

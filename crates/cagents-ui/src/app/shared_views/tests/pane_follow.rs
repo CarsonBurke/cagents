@@ -252,43 +252,61 @@ fn beside(
     }
     drop(app.focus_workspace_card(front.id));
     drop(app.workspace.resize_viewport(1600.0));
+    // Or no terminal takes keys.
+    app.refresh_ui.focused = true;
     assert_eq!(app.workspace.order().count(), 2);
     assert_eq!(app.workspace.focused(), Some(front.id));
     (app, source, destination, front.id, next.id)
 }
 
 /// The person moves the pane in front to another channel. That is their own
-/// change, so the pane beside it has the keyboard as soon as it is in front.
+/// change, so the pane beside it has the keyboard as soon as it is in front,
+/// whichever of the registry's two answers comes first.
 #[test]
 fn a_pane_moved_from_here_gives_the_next_one_the_keyboard() {
     use crate::app::tests::Keyboard;
 
     let directory = tempfile::tempdir().unwrap();
-    for chat in [true, false] {
+    for (chat, receipt_first) in [(true, false), (true, true), (false, false), (false, true)] {
         let (mut app, source, destination, front, next) = beside(chat, directory.path());
-        let operation = uuid::Uuid::new_v4();
-        app.shared_views.requested_transfers.insert(
-            operation,
-            RequestedTransfer {
-                card: front,
-                created_channel: None,
-            },
-        );
-        let edge = transfer_edge(&app, front, source, destination, operation);
+        let operation = ask_to_move(&mut app, front, destination);
+        let mut answer = transfer_edge(&app, front, source, destination, operation);
+        if receipt_first {
+            let ModelUpdate::Changed {
+                sequence,
+                edit,
+                changes,
+            } = answer
+            else {
+                unreachable!()
+            };
+            answer = ModelUpdate::Committed {
+                receipt: crate::workspace_model::delta::EditReceipt {
+                    identity: app.workspace_model.identity,
+                    sequence,
+                    effects: changes.effects,
+                },
+                edit,
+                views: changes.views,
+            };
+        }
         let mut window = Keyboard::new(&mut app);
         window.press(cosmic::iced::keyboard::key::Named::Shift);
         let tab = window.app.card_header_widget_id(front);
         window.focus(&tab);
         let moved = window
             .app
-            .update(Message::WorkspaceModelObserved(Box::new(edge)));
+            .update(Message::WorkspaceModelObserved(Box::new(answer)));
         window.run_operations(moved);
         assert_eq!(window.app.workspace.focused(), Some(next));
-        assert!(!window.app.landed_on(next), "chat: {chat}");
+        assert!(
+            !window.app.landed_on(next),
+            "chat: {chat}, receipt first: {receipt_first}"
+        );
         assert_eq!(
             window.focused(),
             Some(window.app.card_keyboard_focus(next)),
-            "chat: {chat}"
+            "chat: {chat}, receipt first: {receipt_first}"
         );
     }
 }
@@ -298,7 +316,7 @@ fn a_pane_moved_from_here_gives_the_next_one_the_keyboard() {
 /// typing pauses, and goes to its chat or terminal then.
 #[test]
 fn a_pane_closed_elsewhere_has_the_keyboard_wait_on_the_next_tab() {
-    use crate::app::tests::Keyboard;
+    use crate::app::{keyboard_focus::LandingEvent, tests::Keyboard};
 
     let directory = tempfile::tempdir().unwrap();
     for chat in [true, false] {
@@ -316,6 +334,21 @@ fn a_pane_closed_elsewhere_has_the_keyboard_wait_on_the_next_tab() {
         assert!(window.app.landed_on(next), "chat: {chat}");
         let tab = window.app.card_header_widget_id(next);
         assert_eq!(window.focused(), Some(tab), "chat: {chat}");
+        let (messages, heard) = window.deliver_letter("x");
+        assert!(matches!(heard, Message::KeyEvent { captured: true, .. }));
+        assert!(
+            messages.iter().any(|message| matches!(
+                message,
+                Message::Landing(LandingEvent::Typed(card)) if *card == next
+            )),
+            "the tab took the letter, chat: {chat}"
+        );
+        assert!(
+            !messages
+                .iter()
+                .any(|message| matches!(message, Message::TerminalError { .. })),
+            "nothing was written to the shell"
+        );
 
         let paused = window.app.pause_typing();
         let handed_on = window.app.update(paused);
@@ -325,6 +358,71 @@ fn a_pane_closed_elsewhere_has_the_keyboard_wait_on_the_next_tab() {
             Some(window.app.card_keyboard_focus(next)),
             "chat: {chat}"
         );
+    }
+}
+
+/// This window moved a pane that wasn't in front. That says nothing about a
+/// later loss of the pane that is.
+#[test]
+fn moving_a_pane_from_behind_another_hides_no_later_loss() {
+    let directory = tempfile::tempdir().unwrap();
+    let (mut app, source, _, front, next) = beside(true, directory.path());
+    let operation = uuid::Uuid::new_v4();
+    app.shared_views.requested_transfers.insert(
+        operation,
+        RequestedTransfer {
+            card: next,
+            created_channel: None,
+        },
+    );
+    assert_eq!(app.workspace.focused(), Some(front));
+    app.acknowledge_view_edit(Scope::Channel(source), Some(operation));
+    drop(app.focus_workspace_card(next));
+    let view = &mut app.workspace_model.views[0];
+    view.revision += 1;
+    view.apply(&Change::Remove { id: next }).unwrap();
+    drop(app.reconcile_shared_views());
+    assert_eq!(app.workspace.focused(), Some(front));
+    assert!(app.landed_on(front));
+}
+
+/// The person opens a channel from the sidebar whose panes haven't been read.
+/// The first to arrive has the keyboard, as if it had been there, unless they
+/// have pressed something since.
+#[test]
+fn the_first_pane_of_a_channel_just_opened_has_the_keyboard() {
+    use crate::app::tests::Keyboard;
+
+    for pressed in [false, true] {
+        let (mut app, _, destination, [pane, _]) = two_panes(0);
+        drop(app.workspace.resize_viewport(1600.0));
+        let mut window = Keyboard::new(&mut app);
+        window.press(cosmic::iced::keyboard::key::Named::Shift);
+        let opened = window.app.navigate_to_channel(destination);
+        window.run_operations(opened);
+        assert_eq!(window.app.workspace.focused(), None);
+        window.update(Message::FocusProjectSearch);
+        if pressed {
+            window.press(cosmic::iced::keyboard::key::Named::Shift);
+        }
+        let mut arriving = pane;
+        arriving.id = CardId::new();
+        if let CardKind::Browser(browser) = &mut arriving.kind {
+            browser.id = BrowserId::new();
+        }
+        let card = arriving.id;
+        let view = &mut window.app.workspace_model.views[1];
+        view.revision += 1;
+        view.panes.push(arriving);
+        let arrived = window.app.reconcile_shared_views();
+        window.run_operations(arrived);
+        assert_eq!(window.app.workspace.focused(), Some(card));
+        let expected = if pressed {
+            crate::sidebar::search_focus_id()
+        } else {
+            window.app.card_keyboard_focus(card)
+        };
+        assert_eq!(window.focused(), Some(expected), "pressed: {pressed}");
     }
 }
 

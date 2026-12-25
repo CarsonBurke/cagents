@@ -8203,10 +8203,9 @@ fn codex_limit() -> crate::agent_execution::directory::UsageLimit {
     }
 }
 
-/// A candidate's row stops saying that its agent has no usage left as soon as
-/// that agent's chat is closed, not when something else is read.
-#[test]
-fn closing_a_chat_takes_its_usage_limit_off_its_candidate() {
+/// The Work pane in front, listing one candidate of a chat's agent, with the
+/// chat's card, target and session.
+fn listed_candidate() -> (Cagents, CardId, Target, crate::model::TerminalId) {
     use crate::{candidates as wire, candidates_ui as ui, work_ui as board};
     let (mut app, card, target) = live_app(Some("limited"));
     let session = chat_runtime(&app, card).session.id;
@@ -8263,6 +8262,15 @@ fn closing_a_chat_takes_its_usage_limit_off_its_candidate() {
         ticket,
         Ok(Some(ui::Listed::new(vec![filed], Vec::new(), None))),
     )));
+    (app, card, target, session)
+}
+
+/// A candidate's row stops saying that its agent has no usage left as soon as
+/// that agent's chat is closed, not when something else is read.
+#[test]
+fn closing_a_chat_takes_its_usage_limit_off_its_candidate() {
+    use crate::candidates_ui as ui;
+    let (mut app, card, target, session) = listed_candidate();
     // C opens the chat of an agent that can't go on, and nothing otherwise.
     let halted = |app: &Cagents| {
         app.candidates_ui.key(&keyboard::Event::KeyPressed {
@@ -8286,6 +8294,62 @@ fn closing_a_chat_takes_its_usage_limit_off_its_candidate() {
 
     app.teardown_removed_card(card);
     assert!(halted(&app).is_none());
+}
+
+/// The Work pane took the place of a pane being typed in. Its own keys would
+/// open the agent's chat on the first "c" and give it the rest of the sentence
+/// and the Enter, so none of them is asked before the typing pauses.
+#[test]
+fn typing_for_a_lost_pane_does_nothing_to_the_candidates_in_its_place() {
+    use super::super::tests::{KeyPress, Keyboard};
+    use keyboard::key::Named;
+
+    for on_tab in [true, false] {
+        let (mut app, _, target, _) = listed_candidate();
+        app.chat_runtime_mut(target).unwrap().usage_limit = Some(codex_limit());
+        app.refresh_limit_rows();
+        let work = app.workspace.focused().expect("the Work pane");
+        drop(app.workspace.resize_viewport(1600.0));
+        let draft = app.chat_composer_text(target.card);
+        let mut window = Keyboard::new(&mut app);
+        window.press(Named::Shift);
+        let landed = window
+            .app
+            .unasked_after(Some(CardId::new()), |app| app.focus_pane_keyboard(work));
+        window.run(landed);
+        let tab = window.app.card_header_widget_id(work);
+        assert!(window.app.landed_on(work));
+        assert_eq!(window.focused(), Some(tab));
+        for key in [
+            KeyPress::character("a"),
+            KeyPress::character("c"),
+            KeyPress::character("t"),
+            KeyPress::named(Named::Space),
+            KeyPress::named(Named::Enter),
+        ] {
+            if on_tab {
+                let (messages, heard) = window.deliver_event(key.typing_event());
+                for message in messages.into_iter().chain([heard]) {
+                    window.update(message);
+                }
+            } else {
+                window.update(Message::KeyEvent {
+                    event: key.typing_event(),
+                    captured: false,
+                });
+            }
+            assert_eq!(window.app.workspace.focused(), Some(work));
+            assert!(window.app.landed_on(work), "on the tab: {on_tab}");
+        }
+        assert_eq!(window.app.chat_composer_text(target.card), draft);
+        let told = window.app.notices.recent().filter(|entry| {
+            entry
+                .notice
+                .message
+                .starts_with("The pane you were typing in is gone.")
+        });
+        assert_eq!(told.count(), 1);
+    }
 }
 
 /// What waits for the next turn isn't sent to an account that has just run

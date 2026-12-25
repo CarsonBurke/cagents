@@ -2703,7 +2703,10 @@ impl Cagents {
             return self.install_slots_strip(strip, change);
         }
         self.slots_ui.installed = false;
-        self.install_strip(Self::rebuild_workspace(&scoped), offset, change)
+        let strip = Self::rebuild_workspace(&scoped);
+        self.input_focus.awaiting_pane =
+            (strip.focused().is_none() && self.shows_unasked().is_none()).then(Instant::now);
+        self.install_strip(strip, offset, change)
     }
 
     /// Replaces the strip with `strip`, scrolled to `offset` or else to its

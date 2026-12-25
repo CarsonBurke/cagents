@@ -544,12 +544,7 @@ impl Cagents {
             widget::column::with_children(rows).into()
         });
 
-        // A card that kept model focus under an open dialog would take the
-        // typing aimed at the dialog and write it into a shell, which runs
-        // what it is given. An overlay inspector additionally hides the workspace, so
-        // that shell would not even be on screen.
-        let card_focused =
-            focused && self.refresh_ui.focused && !self.pane_content_inputs_blocked(id);
+        let card_focused = self.pane_takes_keys(id, focused);
         #[cfg(not(target_os = "linux"))]
         let browser_toolbar: Option<Element<'a, Message>> = browser_session.map(|session| {
             let agent_indicator = self.browser_agent_indicator(id, session.id);
@@ -625,10 +620,7 @@ impl Cagents {
                 // answer there. A page that waits on a dialog takes none
                 // either.
                 .model_focused(
-                    card_focused
-                        && browser.typing.is_none()
-                        && browser.dialog.is_none()
-                        && !self.landed_on(id),
+                    card_focused && browser.typing.is_none() && browser.dialog.is_none(),
                 )
                 .shortcuts_focused(card_focused)
                 .on_focus(Message::PaneWidgetFocused(id))

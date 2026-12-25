@@ -1830,7 +1830,8 @@ impl Cagents {
     /// read, and any navigation already in flight, where the reader left them.
     ///
     /// `front` is the pane in front before the first pane was detached. Nobody
-    /// here asked for the one that takes its place, unless they moved it away.
+    /// here asked for the one that takes its place, unless they moved it away,
+    /// or for the first in a strip, unless they have just opened the strip.
     pub(super) fn finish_shared_viewport_projection(
         &mut self,
         front: Option<CardId>,
@@ -1848,9 +1849,18 @@ impl Cagents {
         let update = self.workspace.restore_viewport_anchor(anchor);
         // Most snapshots leave the strip and its focus alone and need no
         // viewport pass; the sweep still settles descriptors they replaced.
-        let moved_away = std::mem::take(&mut self.input_focus.moved_away);
-        let asked = front
-            .is_some_and(|card| moved_away.contains(&card) || self.pane_transfer_pending(card));
+        let moved_away = self.input_focus.moved_away.take();
+        let asked = match front {
+            Some(card) => moved_away == Some(card) || self.pane_transfer_pending(card),
+            None => {
+                self.workspace.focused().is_some()
+                    && self
+                        .input_focus
+                        .awaiting_pane
+                        .take()
+                        .is_some_and(|since| !self.input_focus.input_trace.pressed_since(since))
+            }
+        };
         let replaced = self.workspace.focused() != front;
         let viewport = if replaced && !asked {
             self.unasked_after(front, |app| {

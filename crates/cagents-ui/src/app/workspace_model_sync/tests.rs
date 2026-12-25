@@ -5520,6 +5520,29 @@ fn automation_chat_target(app: &Cagents, card: CardId) -> super::super::chat_ui:
     runtime.target
 }
 
+/// An automation's chat that nobody has opened takes the place of a pane being
+/// typed in. What was meant for that one neither opens the run nor joins its
+/// draft.
+#[test]
+fn typing_for_a_lost_pane_does_not_open_a_run_in_its_place() {
+    use super::super::tests::KeyPress;
+
+    let (mut app, _, pane, _) = mounted_automation_chat();
+    drop(app.workspace.focus(pane.id).unwrap());
+    assert!(app.automation_pane_needs_open(pane.id));
+    let draft = app.chat_composer_text(pane.id);
+    drop(app.unasked_after(Some(CardId::new()), |app| app.focus_pane_keyboard(pane.id)));
+    assert!(app.landed_on(pane.id));
+    drop(app.update(Message::KeyEvent {
+        event: KeyPress::character("x").typing_event(),
+        captured: false,
+    }));
+    assert_eq!(app.chat_composer_text(pane.id), draft);
+    assert!(app.automation_pane_needs_open(pane.id));
+    assert!(!app.shared_views.automation_interaction.protects(pane.id));
+    assert!(app.landed_on(pane.id), "the letter goes on with the typing");
+}
+
 #[test]
 fn a_background_run_stays_while_it_is_read_and_goes_once_left() {
     for closed_agent in [false, true] {
