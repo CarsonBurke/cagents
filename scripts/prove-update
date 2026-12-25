@@ -715,6 +715,37 @@ class Windows(threading.Thread):
         return round(longest * 1000.0)
 
 
+def back_since(seen):
+    """When there was a window again after the last time without one, in these looks at their titles."""
+    back = None
+    for (_, before), (at, titles) in zip(seen, seen[1:]):
+        if titles and not before:
+            back = at
+    return back
+
+
+class ChatBack(threading.Thread):
+    """Looks from the window's return on until it shows its chat again. A look reads a picture, so none is
+    taken while the service or the window is away, whose times it would change."""
+
+    def __init__(self, windows, shows_it):
+        super().__init__(daemon=True)
+        self.windows, self.shows_it = windows, shows_it
+        self.stopped = threading.Event()
+        self.after_ms = None  # how long it took at most: the look that found it is in it
+
+    def run(self):
+        while not self.stopped.wait(0.25):
+            if (back := back_since(self.windows.seen)) is None:
+                continue
+            try:
+                if self.shows_it():
+                    self.after_ms = round((time.monotonic() - back) * 1000.0)
+                    return
+            except (RuntimeError, ValueError, subprocess.SubprocessError):
+                pass  # verify_chat_in_window looks as well, and says so
+
+
 def same_title(one, other):
     """Whether two titles name the same: each version shortens long ones its own way."""
     one, other = (title.removesuffix(" — cagents") for title in (one, other))
@@ -742,7 +773,7 @@ def chat_to_open(seen):
 def chat_trouble(seen, over):
     """What is wrong with the chat in a window that shows these texts. It may still be trying unless all is `over`."""
     seen = "\n".join(seen.values())
-    if says := re.search(r"Could not reconnect.*|\bDisconnected\b" + (r"|\bReconnecting\b" if over else ""), seen):
+    if says := re.search(r"Could not reconnect.*|\bDisconnected\b" + (r"|\bReconnecting\b|\bReopen chat\b" if over else ""), seen):
         return f"says {says[0]!r}"
     return "shows nothing of it" if over and not re.search(r"Completed prompt|step-\d", seen) else None
 
@@ -1537,6 +1568,7 @@ class InstalledProof(Proof):
 
     root_is_prepared = True
     asks_itself = False  # its own command does
+    at_desktop = threading.Lock()  # one look or picture at a time
 
     def __init__(self, options):
         old, new = installed_versions(options.install, options.feed)
@@ -1652,7 +1684,9 @@ class InstalledProof(Proof):
 
     def seen(self):
         """The texts on the private desktop, each by the reference a click takes."""
-        return {text["ref"]: text["text"] for text in json.loads(self.rehearse("drive", "--json", "observe"))["runs"]}
+        with self.at_desktop:
+            return {text["ref"]: text["text"]
+                    for text in json.loads(self.rehearse("drive", "--json", "observe"))["runs"]}
 
     def before_chats(self):
         """Open a window, so that it is there when agents are started from the command line."""
@@ -1697,13 +1731,16 @@ class InstalledProof(Proof):
             if titles := self.windows.now():
                 self.shown = titles[0]
                 self.windows.start()
+                self.chat_back = ChatBack(self.windows, lambda: not chat_trouble(self.seen(), over=True))
+                self.chat_back.start()
             else:
                 self.record_failure("window_missing", "windows", "none is left before this switch",
                                     kill_index=leg["leg"])
 
     def picture(self, name, kill_index):
         try:
-            self.rehearse("shot", name)
+            with self.at_desktop:
+                self.rehearse("shot", name)
         except (RuntimeError, subprocess.SubprocessError) as error:
             self.record_failure("window_unread", "harness", str(error), kill_index=kill_index)
 
@@ -1730,8 +1767,18 @@ class InstalledProof(Proof):
         shows = self.windows.now()
         if len(shows) != 1 or not same_title(shown, shows[0]):
             self.record_failure("window_differs", "windows", f"showed {shown!r}, now {shows}", kill_index=kill_index)
+        self.wait_for_chat(kill_index)
         self.verify_chat_in_window(kill_index)
         leg["looked_at_windows_ms"] = (time.monotonic() - began) * 1000.0
+
+    def wait_for_chat(self, kill_index):
+        """The chat waits for its provider, up to 55 s. One that comes after the picture gets one of its own."""
+        if self.chat_back.is_alive() and back_since(self.windows.seen) is not None:
+            self.chat_back.join(timeout=60.0)
+            self.picture(f"chat-{kill_index}", kill_index)
+        self.chat_back.stopped.set()
+        if back_since(self.windows.seen) is not None:
+            self.legs[-1]["chat_in_window_ms"] = self.chat_back.after_ms  # None: not within that time
 
     def verify_chat_in_window(self, kill_index=None):
         """After a switch the window mustn't have given its chat up. In the end it has to be connected and show it."""
@@ -1763,6 +1810,16 @@ class InstalledProof(Proof):
         if not comes_true(lambda: not self.window_versions(watchers=True), 15.0):
             self.record_failure("watcher_stayed", "windows", "what watches a new window for its first 10 s goes on: "
                                 f"{self.window_versions(watchers=True)}")
+        self.look_at_second_window()
+
+    def look_at_second_window(self):
+        """Open another one last of all, only for its picture: whoever reads the report judges it."""
+        try:
+            self.rehearse("launch", "second")
+        except (RuntimeError, subprocess.SubprocessError) as error:
+            return self.record_failure("window_unread", "harness", f"no second window: {error}")
+        time.sleep(8.0)
+        self.picture("second-window", None)
 
     def get_ready(self, kill_index):
         """The next version is there before the turns begin, which are over sooner than a download."""
@@ -2143,7 +2200,7 @@ def tell(report):
               + (f"  wait {leg['longest_wait_ms']} ms" if "longest_wait_ms" in leg else "")
               + "".join(f"  {name.replace('_', ' ')} {leg[name]}" for name in
                         ("next_ready_ms", "press_to_serving_ms", "after_installer_ms", "update_ms", "old_ended_ms",
-                         "without_service_ms", "without_window_ms") if name in leg)
+                         "without_service_ms", "without_window_ms", "chat_in_window_ms") if name in leg)
               + (f"  {leg['flushes']['count']} flushes in {leg['flushes']['ms']} ms, "
                  f"{leg['flushes']['looks_through_processes']} looks through all processes" if "flushes" in leg else "")
               + (f"  put off {leg['put_off']} times" if "put_off" in leg else "")
