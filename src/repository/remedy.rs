@@ -74,6 +74,9 @@ fn locked_at(lines: &[String], now: SystemTime) -> Option<String> {
 /// How old `lock` is when it is an existing regular file at an absolute path
 /// that is at least [`OLD_LOCK_AGE`] old.
 fn old_lock_age(lock: &str, now: SystemTime) -> Option<String> {
+    if crate::device::is_remote() {
+        return None;
+    }
     let path = Path::new(lock);
     if !path.is_absolute() {
         return None;

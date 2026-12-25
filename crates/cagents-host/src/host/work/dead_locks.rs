@@ -460,6 +460,8 @@ fn pack_without_pruning(common: &Path, cancellation: &CancellationToken) -> io::
         .args([OsStr::new("-C"), common.as_os_str()])
         .args([
             "-c",
+            "safe.bareRepository=all",
+            "-c",
             "core.fsmonitor=false",
             "-c",
             "core.hooksPath=/dev/null",
@@ -825,7 +827,7 @@ fn is_procfs(path: &Path) -> bool {
         return false;
     }
     // SAFETY: fstatfs initialized the struct on success.
-    unsafe { stats.assume_init() }.f_type == libc::PROC_SUPER_MAGIC
+    unsafe { stats.assume_init() }.f_type as u64 == libc::PROC_SUPER_MAGIC as u64
 }
 
 #[cfg(test)]
