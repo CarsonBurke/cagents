@@ -386,12 +386,16 @@ impl RepositoryRuntime {
         }
         self.next_diff_request = self.next_diff_request.wrapping_add(1).max(1);
         let request = self.next_diff_request;
-        let cancellation = CancellationToken::new();
         let pathspec = self
             .diff_pathspec()
             .unwrap_or_else(|| identity.path.clone());
-        let held =
-            self.take_read_ahead(identity.generation, &pathspec, old_path.as_deref(), &basis);
+        // Leaving the file then ends the read this takes over.
+        let (ahead, cancellation) = self
+            .take_read_ahead(identity.generation, &pathspec, old_path.as_deref(), &basis)
+            .map_or_else(
+                || (None, CancellationToken::new()),
+                |reading| (Some(reading.answer), reading.cancellation),
+            );
         self.set_diff_state(
             basis.clone(),
             DiffState::Loading {
@@ -416,7 +420,7 @@ impl RepositoryRuntime {
             self.editor_font,
             self.diff_ignore_whitespace,
             plain_first,
-            held,
+            ahead,
             cancellation,
         )
     }

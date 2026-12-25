@@ -137,6 +137,7 @@ impl RepositoryRuntime {
             working_diff: WorkingDiffRefresh::default(),
             next_diff_request: 0,
             read_ahead: None,
+            read_ahead_waits: None,
             source_surface: SourceSurface::Editor,
             markdown_mode: MarkdownMode::Edit,
             pending_fragment: None,

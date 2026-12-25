@@ -17,8 +17,8 @@ const WORKTREE: &str = "/cagents-device-fixture/checkout";
 struct Reviewed {
     /// Each file asked for, and whether that was ahead of the person.
     asked: Arc<Mutex<Vec<(String, bool)>>>,
-    /// Adds this many bytes to each file.
-    padding: usize,
+    /// Whether what is read ahead of the person gets no answer.
+    fails_ahead: bool,
 }
 
 impl Reviewed {
@@ -27,8 +27,7 @@ impl Reviewed {
             panic!("only comparisons are read here, not {request:?}");
         };
         let name = request.path.to_string();
-        let text = format!("{name}{}", "x".repeat(self.padding));
-        self.asked.lock().unwrap().push((name, ahead));
+        self.asked.lock().unwrap().push((name.clone(), ahead));
         let side = |text: String| DiffSide::Text {
             bytes: text.len() as u64,
             text,
@@ -36,7 +35,7 @@ impl Reviewed {
         };
         RepositoryReply::Diff(DiffContent::Comparison {
             old: side("old".into()),
-            new: side(text),
+            new: side(name),
             old_label: "Base".into(),
             new_label: "Head".into(),
         })
@@ -57,7 +56,11 @@ impl DeviceFiles for Reviewed {
         request: &RepositoryRequest,
         cancel: &CancellationToken,
     ) -> Option<RepositoryReply> {
-        (!cancel.is_cancelled()).then(|| self.answer(request, true))
+        if cancel.is_cancelled() {
+            return None;
+        }
+        let answer = self.answer(request, true);
+        (!self.fails_ahead).then_some(answer)
     }
 
     fn save(&self, _: FileWriteRequest) -> Result<FileWriteOutcome, FileSaveFailure> {
@@ -188,24 +191,93 @@ async fn the_next_file_is_read_once_ahead_and_shown_without_asking_again() {
     );
 }
 
-/// The person's step neither waits for the read ahead nor shares the link
-/// with it, and its answer, should it still come, is not kept.
+/// A pane that shows a.rs and has begun to read b.rs, with that read's task
+/// and token.
+async fn reading_ahead(
+    device: &Reviewed,
+) -> (RepositoryRuntime, Task<RepositoryAction>, CancellationToken) {
+    let mut runtime = pane(device);
+    let task = step(&mut runtime, "a.rs");
+    let due = settle(&mut runtime, task).await.unwrap();
+    let ahead = runtime.read_ahead(due, next("b.rs"));
+    let reading = runtime.read_ahead.as_ref().unwrap().reading.as_ref();
+    let cancellation = reading.unwrap().cancellation.clone();
+    assert_eq!(device.asked(), asked(&[("a.rs", false)]));
+    (runtime, ahead, cancellation)
+}
+
+/// Asking again would put a second answer behind the one on its way.
 #[tokio::test]
-async fn a_step_made_before_the_next_file_is_here_ends_that_read() {
+async fn a_step_made_before_the_next_file_is_here_takes_that_read_over() {
+    let device = Reviewed::default();
+    let (mut runtime, ahead, cancellation) = reading_ahead(&device).await;
+    let task = step(&mut runtime, "b.rs");
+    assert!(runtime.read_ahead.is_none());
+    assert!(!cancellation.is_cancelled());
+    settle(&mut runtime, ahead).await;
+    settle(&mut runtime, task).await;
+    assert!(shown(&runtime));
+    assert_eq!(device.asked(), asked(&[("b.rs", true)]));
+}
+
+#[tokio::test]
+async fn a_step_to_another_file_ends_the_read() {
+    let device = Reviewed::default();
+    let (mut runtime, ahead, cancellation) = reading_ahead(&device).await;
+    let task = step(&mut runtime, "c.rs");
+    assert!(cancellation.is_cancelled());
+    settle(&mut runtime, ahead).await;
+    settle(&mut runtime, task).await;
+    assert!(shown(&runtime));
+    assert_eq!(device.asked(), asked(&[("c.rs", false)]));
+}
+
+#[tokio::test]
+async fn a_read_taken_over_ends_when_the_person_goes_on() {
+    let device = Reviewed::default();
+    let (mut runtime, ahead, cancellation) = reading_ahead(&device).await;
+    let left = step(&mut runtime, "b.rs");
+    let task = step(&mut runtime, "c.rs");
+    assert!(cancellation.is_cancelled());
+    for task in [ahead, left, task] {
+        settle(&mut runtime, task).await;
+    }
+    assert_eq!(runtime.selected_path(), Some(Path::new("c.rs")));
+    assert!(shown(&runtime));
+    assert_eq!(device.asked(), asked(&[("c.rs", false)]));
+}
+
+/// Whether the read fails or its task never ran, the step asks for itself.
+#[tokio::test]
+async fn a_read_that_gives_nothing_after_the_step_is_made_again() {
+    let device = Reviewed {
+        fails_ahead: true,
+        ..Reviewed::default()
+    };
+    let (mut runtime, ahead, _) = reading_ahead(&device).await;
+    let task = step(&mut runtime, "b.rs");
+    settle(&mut runtime, ahead).await;
+    settle(&mut runtime, task).await;
+    assert!(shown(&runtime));
+    assert_eq!(device.asked(), asked(&[("b.rs", true), ("b.rs", false)]));
+
+    let (mut runtime, ahead, _) = reading_ahead(&device).await;
+    let task = step(&mut runtime, "b.rs");
+    drop(ahead);
+    settle(&mut runtime, task).await;
+    assert!(shown(&runtime));
+    assert_eq!(device.asked(), asked(&[("b.rs", false)]));
+}
+
+#[tokio::test]
+async fn a_question_that_comes_after_the_person_has_gone_on_asks_nothing() {
     let device = Reviewed::default();
     let mut runtime = pane(&device);
     let task = step(&mut runtime, "a.rs");
     let due = settle(&mut runtime, task).await.unwrap();
-    let ahead = runtime.read_ahead(due.clone(), next("b.rs"));
-    let cancellation = runtime.read_ahead.as_ref().unwrap().cancellation.clone();
     let task = step(&mut runtime, "b.rs");
-    assert!(cancellation.is_cancelled());
-    settle(&mut runtime, ahead).await;
-    assert!(runtime.read_ahead.is_none());
     settle(&mut runtime, task).await;
-    assert_eq!(device.asked(), asked(&[("a.rs", false), ("b.rs", false)]));
-
-    // A question that comes after the person has gone on asks nothing.
+    device.asked();
     let task = runtime.read_ahead(due, next("c.rs"));
     settle(&mut runtime, task).await;
     assert!(device.asked().is_empty());
@@ -213,12 +285,7 @@ async fn a_step_made_before_the_next_file_is_here_ends_that_read() {
 
 #[tokio::test]
 async fn closing_the_pane_ends_the_read() {
-    let device = Reviewed::default();
-    let mut runtime = pane(&device);
-    let task = step(&mut runtime, "a.rs");
-    let due = settle(&mut runtime, task).await.unwrap();
-    drop(runtime.read_ahead(due, next("b.rs")));
-    let cancellation = runtime.read_ahead.as_ref().unwrap().cancellation.clone();
+    let (runtime, _ahead, cancellation) = reading_ahead(&Reviewed::default()).await;
     drop(runtime);
     assert!(cancellation.is_cancelled());
 }
@@ -240,26 +307,4 @@ async fn only_named_commits_are_read_ahead() {
         settle(&mut runtime, task).await;
     }
     assert!(device.asked().is_empty());
-}
-
-#[tokio::test]
-async fn a_large_file_is_not_held() {
-    let device = Reviewed {
-        padding: MOST_HELD,
-        ..Reviewed::default()
-    };
-    let mut runtime = pane(&device);
-    runtime.generation = 1;
-    runtime.selected = Some(RepositoryFile {
-        path: "a.rs".into(),
-        ..RepositoryFile::default()
-    });
-    runtime.source_surface = SourceSurface::Diff;
-    runtime.diff_basis = commit();
-    super::super::test_support::finish_comparison(&mut runtime, "old", "new");
-    let due = runtime.current_identity(CardId::new(), "a.rs".into());
-    let task = runtime.read_ahead(due, next("b.rs"));
-    settle(&mut runtime, task).await;
-    assert_eq!(device.asked(), asked(&[("b.rs", true)]));
-    assert!(runtime.read_ahead.as_ref().unwrap().held.is_none());
 }

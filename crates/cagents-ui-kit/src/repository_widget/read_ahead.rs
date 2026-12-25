@@ -2,8 +2,10 @@
 //!
 //! Each file of a review costs a round trip to the device. Once a comparison
 //! has been on screen for a moment, the one the next step opens is read, one
-//! at a time. It only ever saves a wait: a step made before it is here asks
-//! for the file as if nothing had been read ahead, and ends that read.
+//! at a time. A step to that file made before it is here takes the read over,
+//! since asking again would put a second answer behind what the device has
+//! already sent of the first, and asks for itself only if the read gives
+//! nothing. A step to any other file ends the read.
 //!
 //! Only comparisons of named commits are read ahead. What they show can't
 //! change, so one that matches what is asked for is right however long ago it
@@ -11,6 +13,7 @@
 //! comparisons are always read when they are opened.
 
 use super::*;
+use tokio::sync::oneshot;
 
 #[cfg(test)]
 mod tests;
@@ -18,10 +21,6 @@ mod tests;
 /// How long a comparison is on screen before the next one is read, so that
 /// going quickly through files reads only those.
 const SETTLED: Duration = Duration::from_millis(500);
-
-/// The most text, both sides together, to hold for a file that may never be
-/// opened. More is let go once it arrives.
-const MOST_HELD: usize = 4 * 1024 * 1024;
 
 /// The comparison the next step opens.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -31,19 +30,30 @@ pub struct NextComparison {
     pub basis: DiffBasis,
 }
 
-/// The one comparison being read ahead, or held, beside the file on screen.
+/// What a read ahead gives: nothing, or no answer at all, when it failed.
+pub(super) type Answer = oneshot::Receiver<Option<DiffContent>>;
+
+/// A read ahead that is under way, or whose answer is here.
+pub(super) struct Reading {
+    pub(super) answer: Answer,
+    pub(super) cancellation: CancellationToken,
+}
+
+/// The one comparison read ahead beside the file on screen.
 pub(super) struct ReadAhead {
     /// The [`AsyncIdentity::generation`] of the file on screen: one read for
     /// each file, whatever comes of it.
     beside: u64,
     next: NextComparison,
-    held: Option<DiffContent>,
-    cancellation: CancellationToken,
+    /// `None` once the step it was for has taken it over.
+    reading: Option<Reading>,
 }
 
 impl Drop for ReadAhead {
     fn drop(&mut self) {
-        self.cancellation.cancel();
+        if let Some(reading) = &self.reading {
+            reading.cancellation.cancel();
+        }
     }
 }
 
@@ -91,47 +101,49 @@ impl RepositoryRuntime {
             return Task::none();
         }
         let cancellation = CancellationToken::new();
+        let (sender, answer) = oneshot::channel();
         self.read_ahead = Some(ReadAhead {
             beside: identity.generation,
             next: next.clone(),
-            held: None,
-            cancellation: cancellation.clone(),
+            reading: Some(Reading {
+                answer,
+                cancellation: cancellation.clone(),
+            }),
         });
         let host = self.host.clone();
         let worktree = self.descriptor.worktree.clone();
-        cosmic::task::future(async move {
-            let content = tokio::task::spawn_blocking(move || {
-                host.diff_ahead(
-                    &worktree,
-                    &next.path,
-                    &next.basis,
-                    next.old_path.as_deref(),
-                    &cancellation,
-                )
-            })
-            .await
-            .ok()
-            .flatten()
-            .filter(may_be_held)
-            .map(Box::new);
-            RepositoryAction::ReadAheadLoaded { identity, content }
+        Task::future(async move {
+            let read = tokio::task::spawn_blocking(move || {
+                let content = host
+                    .diff_ahead(
+                        &worktree,
+                        &next.path,
+                        &next.basis,
+                        next.old_path.as_deref(),
+                        &cancellation,
+                    )
+                    .filter(was_read_whole);
+                // Nobody waits for it once the person has gone elsewhere.
+                let _ = sender.send(content);
+            });
+            let _ = read.await;
         })
+        .discard()
     }
 
-    pub(super) fn hold_read_ahead(
-        &mut self,
-        identity: &AsyncIdentity,
-        content: Option<Box<DiffContent>>,
-    ) {
-        if self.accepts_selected(identity)
-            && let Some(ahead) = &mut self.read_ahead
-            && ahead.beside == identity.generation
-        {
-            ahead.held = content.map(|content| *content);
-        }
+    /// Keeps the question of what to read after the file `identity` names,
+    /// which came while the person was in a dialog or another pane, until
+    /// they are back.
+    pub fn read_ahead_later(&mut self, identity: AsyncIdentity) {
+        self.read_ahead_waits = Some(identity);
     }
 
-    /// What was read ahead for the comparison now asked for. Asked for
+    /// What [`Self::read_ahead_later`] kept, once.
+    pub fn take_waiting_read_ahead(&mut self) -> Option<AsyncIdentity> {
+        self.read_ahead_waits.take()
+    }
+
+    /// The read ahead of the comparison now asked for, done or not. Asked for
     /// another file, the pane lets go of whatever else it holds, and ends a
     /// read that isn't done, which leaves the link to the person's own.
     pub(super) fn take_read_ahead(
@@ -140,26 +152,24 @@ impl RepositoryRuntime {
         path: &Path,
         old_path: Option<&Path>,
         basis: &DiffBasis,
-    ) -> Option<DiffContent> {
+    ) -> Option<Reading> {
         let mut ahead = self
             .read_ahead
             .take_if(|ahead| ahead.beside != generation)?;
         let next = &ahead.next;
         let asked =
             next.path == path && next.old_path.as_deref() == old_path && next.basis == *basis;
-        ahead.held.take().filter(|_| asked)
+        ahead.reading.take_if(|_| asked)
     }
 }
 
-/// Whether `content` is small enough, and was read whole: a side that couldn't
-/// be read may be readable by the time the file is opened.
-fn may_be_held(content: &DiffContent) -> bool {
+/// Whether both sides of `content` were read: one that couldn't be may be
+/// readable by the time the file is opened.
+fn was_read_whole(content: &DiffContent) -> bool {
     let DiffContent::Comparison { old, new, .. } = content else {
         return false;
     };
-    let text = |side: &DiffSide| side.text().map_or(0, str::len);
     [old, new]
         .iter()
         .all(|side| !matches!(side, DiffSide::Unreadable { .. }))
-        && text(old) + text(new) <= MOST_HELD
 }

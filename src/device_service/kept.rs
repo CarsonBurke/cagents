@@ -30,9 +30,6 @@ const IDLE: Duration = Duration::from_secs(60);
 /// How many wait at once: what a pane asks for together as it refreshes.
 const MOST: usize = 3;
 
-/// How long an answer nobody waits for yet may take.
-const AHEAD_WITHIN: Duration = Duration::from_secs(30);
-
 /// A sleep this long may have ended the connection without a word.
 const SLEPT: Duration = Duration::from_secs(1);
 
@@ -568,22 +565,33 @@ impl Drop for Reader {
 /// whatever reason there isn't one: it isn't asked again, and one that is lost
 /// says nothing about the device's health. The person's own reads come first:
 /// this never uses the last kept connection, and `cancel` ends it by closing
-/// its own.
+/// its own. It may take as long as theirs, since they may come to wait for it.
 pub(super) fn ahead<E>(
     kept: &Arc<Kept>,
     Read(read): Read<'_>,
     cancel: &CancellationToken,
     connect: impl FnOnce(Carries) -> Result<ControlClient, E>,
 ) -> Option<Reply> {
+    // Given up while it waited for a thread.
+    if cancel.is_cancelled() {
+        return None;
+    }
     let (place, lent) = kept.spare()?;
     let mut client = match lent {
         Some(client) => client,
-        None => connect(Carries::Reads).ok()?,
+        None => {
+            let client = connect(Carries::Reads).ok()?;
+            if cancel.is_cancelled() {
+                place.answered_now().keep(client);
+                return None;
+            }
+            client
+        }
     };
     client.expect_loss(true);
     let result = {
         let _hang_up = client.hang_up_on(cancel).ok()?;
-        client.device_read_until(read.clone(), Instant::now() + AHEAD_WITHIN)
+        client.device_read_until(read.clone(), Instant::now() + DEVICE_OPERATION_DEADLINE)
     };
     if answered(&result) && !cancel.is_cancelled() {
         client.wanted_again();

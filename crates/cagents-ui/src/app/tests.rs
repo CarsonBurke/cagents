@@ -11405,6 +11405,25 @@ mod repository_clone_navigation {
         assert_eq!(next.path, Path::new("other.txt"));
         assert_eq!(next.basis, basis);
 
+        // Due while a dialog is open, it waits for that to close.
+        let identity = crate::repository_widget::AsyncIdentity {
+            card,
+            worktree: fixture.root.clone(),
+            path: "current.txt".into(),
+            generation: 1,
+        };
+        let waits = |app: &mut Cagents| repository_runtime_mut(app, card).take_waiting_read_ahead();
+        let due = RepositoryAction::ReadAheadDue {
+            identity: identity.clone(),
+        };
+        app.device_ui.open = true;
+        drop(app.update(Message::Repository(due.clone())));
+        assert_eq!(waits(&mut app), Some(identity));
+        drop(app.update(Message::Repository(due)));
+        app.device_ui.open = false;
+        drop(app.update(Message::ChromeUi(chrome_ui::Action::ToggleProjects)));
+        assert_eq!(waits(&mut app), None);
+
         for (forward, shows, at) in [
             (true, "other.txt", "2 of 2 in commit"),
             (true, "other.txt", "2 of 2 in commit"),

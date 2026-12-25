@@ -3779,7 +3779,12 @@ impl Cagents {
         self.settle_notice_details();
         // A canonical save can arrive before the retry reply. Restore input
         // after either path retires the focused Retry save control.
-        let task = Task::batch([task, self.refocus_saved_terminal(), self.open_awaited_agent()]);
+        let task = Task::batch([
+            task,
+            self.refocus_saved_terminal(),
+            self.open_awaited_agent(),
+            self.read_waiting_comparison(),
+        ]);
         self.sync_notice_countdown();
         // Before `reconcile_notice_popup`, which owns the case of the notices
         // being open when their last entry goes.

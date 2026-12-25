@@ -125,11 +125,11 @@ impl Cagents {
         {
             return ControlFlow::Break(Task::none());
         }
-        if self.modal_is_open() && !action.allowed_while_modal() {
-            return ControlFlow::Break(Task::none());
-        }
         if let RepositoryAction::ReadAheadDue { identity } = action {
             return ControlFlow::Break(self.read_next_comparison(identity));
+        }
+        if self.modal_is_open() && !action.allowed_while_modal() {
+            return ControlFlow::Break(Task::none());
         }
         let card = action.card();
         // Past a file's last change is the next file.

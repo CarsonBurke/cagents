@@ -1347,14 +1347,25 @@ impl Cagents {
         }
     }
 
-    /// Has the pane that `identity` names, if the person is still in it, read
-    /// the comparison its next step opens.
+    fn comparing_pane(&mut self, card: CardId) -> Option<&mut RepositoryRuntime> {
+        match self.cards.get_mut(&card)? {
+            CardRuntime::Repository(runtime) => Some(runtime),
+            CardRuntime::PullRequests(pane) => Some(&mut pane.runtime),
+            _ => None,
+        }
+    }
+
+    /// Has the pane that `identity` names read the comparison its next step
+    /// opens, once the person is in it and in no dialog.
     pub(super) fn read_next_comparison(
         &mut self,
         identity: repository_widget::AsyncIdentity,
     ) -> Task<Message> {
         let card = identity.card;
-        if self.workspace.focused() != Some(card) {
+        if self.workspace.focused() != Some(card) || self.modal_is_open() {
+            if let Some(runtime) = self.comparing_pane(card) {
+                runtime.read_ahead_later(identity);
+            }
             return Task::none();
         }
         let next = match self.cards.get(&card) {
@@ -1365,12 +1376,20 @@ impl Cagents {
         let Some(next) = next else {
             return Task::none();
         };
-        let runtime = match self.cards.get_mut(&card) {
-            Some(CardRuntime::Repository(runtime)) => runtime,
-            Some(CardRuntime::PullRequests(pane)) => &mut pane.runtime,
-            _ => return Task::none(),
+        let Some(runtime) = self.comparing_pane(card) else {
+            return Task::none();
         };
         repository_task(runtime.read_ahead(identity, next))
+    }
+
+    /// [`Self::read_next_comparison`] for the pane in use, if that waited for
+    /// the person to come back to it.
+    pub(super) fn read_waiting_comparison(&mut self) -> Task<Message> {
+        self.workspace
+            .focused()
+            .and_then(|card| self.comparing_pane(card))
+            .and_then(RepositoryRuntime::take_waiting_read_ahead)
+            .map_or_else(Task::none, |identity| self.read_next_comparison(identity))
     }
 
     /// What the next step from the file `card` shows compares, where that is

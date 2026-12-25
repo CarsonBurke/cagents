@@ -881,10 +881,6 @@ pub enum RepositoryAction {
     ReadAheadDue {
         identity: AsyncIdentity,
     },
-    ReadAheadLoaded {
-        identity: AsyncIdentity,
-        content: Option<Box<DiffContent>>,
-    },
     WorkingDiffDue {
         card: CardId,
         ticket: u64,
@@ -1441,7 +1437,6 @@ impl RepositoryAction {
             | Self::DiffLoaded { identity, .. }
             | Self::DiffColored { identity, .. }
             | Self::ReadAheadDue { identity }
-            | Self::ReadAheadLoaded { identity, .. }
             | Self::WorkingDiffLoaded { identity, .. }
             | Self::DiskComparisonLoaded { identity, .. }
             | Self::DiffBasisResolved { identity, .. }
@@ -1476,7 +1471,6 @@ impl RepositoryAction {
                 | Self::DocumentReloaded { .. }
                 | Self::DiffLoaded { .. }
                 | Self::DiffColored { .. }
-                | Self::ReadAheadLoaded { .. }
                 | Self::DiffBasisResolved { .. }
                 | Self::DiffBasisRefreshed { .. }
                 | Self::SaveFinished { .. }
@@ -3648,6 +3642,9 @@ pub struct RepositoryRuntime {
     next_save_ticket: u64,
     next_diff_request: u64,
     read_ahead: Option<read_ahead::ReadAhead>,
+    /// The file whose next one is to be read once the person is back in this
+    /// pane. See [`Self::read_ahead_later`].
+    read_ahead_waits: Option<AsyncIdentity>,
     /// Identity the application gave the open buffer at the LSP boundary, or
     /// `None` while nothing is open there. Stored rather than derived: only
     /// the application, which owns the manager, can mint one.
@@ -3941,7 +3938,7 @@ fn diff_task(
     font: Font,
     ignore_whitespace: bool,
     plain_first: bool,
-    held: Option<DiffContent>,
+    ahead: Option<read_ahead::Answer>,
     cancellation: CancellationToken,
 ) -> Task<RepositoryAction> {
     use cosmic::iced::futures::{SinkExt, channel::mpsc};
@@ -3952,8 +3949,19 @@ fn diff_task(
             let requested = basis.clone();
             let path = pathspec.clone();
             let replaced = cancellation.clone();
+            let read = match ahead {
+                Some(ahead) => {
+                    let content = ahead.await.ok().flatten();
+                    if cancellation.is_cancelled() {
+                        // The person has gone on, and its slot with them.
+                        return;
+                    }
+                    content
+                }
+                None => None,
+            };
             let plain = tokio::task::spawn_blocking(move || {
-                let content = match held {
+                let content = match read {
                     Some(content) => Ok(content),
                     None => host.diff(
                         git.as_ref(),

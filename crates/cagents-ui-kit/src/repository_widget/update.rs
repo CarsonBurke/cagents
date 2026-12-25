@@ -1274,10 +1274,6 @@ impl RepositoryRuntime {
                 }
                 Task::none()
             }
-            RepositoryAction::ReadAheadLoaded { identity, content } => {
-                self.hold_read_ahead(&identity, content);
-                Task::none()
-            }
             // The application answers this one.
             RepositoryAction::ReadAheadDue { .. } => Task::none(),
             RepositoryAction::EditLines { card, edit } => {

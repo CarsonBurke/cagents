@@ -681,6 +681,31 @@ fn a_read_ahead_that_is_given_up_closes_only_its_own_connection() {
     kept.close();
 }
 
+/// Given up before it is asked, a read costs the device nothing, and what was
+/// opened for it serves the next.
+#[test]
+fn a_read_ahead_given_up_before_it_is_asked_is_not() {
+    let device = Device::new(|_, _| Does::Answer);
+    let kept = Arc::<Kept>::default();
+    device.read(&kept, "/one").unwrap();
+    let cancel = CancellationToken::new();
+    let ahead = || {
+        let operation = list("/two");
+        let read = Read::of(&operation).unwrap();
+        ahead(&kept, read, &cancel, |carries| {
+            let client = device.connect(carries);
+            cancel.cancel();
+            client
+        })
+    };
+    assert_eq!(ahead(), None);
+    assert_eq!((device.connections(), kept.held()), (2, 2));
+    assert_eq!(ahead(), None);
+    assert_eq!((device.connections(), kept.held()), (2, 2));
+    assert_eq!(device.went_on(), [0]);
+    kept.close();
+}
+
 #[test]
 fn a_connection_kept_through_a_sleep_is_not_used() {
     let now = Answered::now().unwrap();
