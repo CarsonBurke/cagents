@@ -1171,6 +1171,11 @@ To replay a late roster reply, run `evidence env touch
 chat. Records worker should appear under **Finished** after the roster arrives.
 Open it there to read its saved reply.
 
+To open a conversation Oh My Pi compacted, run `evidence env touch
+'{fixture}/home/.config/fixture-omp-compacted'` before opening a new OMP chat.
+It starts from the summary, with 248 messages in its session file: scroll up to
+"Survey the lighthouse before anything else.", or find "lighthouse".
+
 ## An offline Codex
 
 A session started with `--codex PEER`, or a `pair` given it, has a `codex` on
