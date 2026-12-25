@@ -88,11 +88,23 @@ started follow under "Other agents that stopped" when you list yours
 `agent status` names the command that goes on with one. If cagents can't say
 whether anything was cut off, both commands say so (`data.stopped_unknown`).
 
-In a terminal you opened you can also read and answer an agent you didn't start,
-one that another agent or an automation did: `agent status`, `requests` and
-`answer` take its ID, which `cagents automation run` and `cagents work steward`
-give while a run waits for you. Stop an automation's run with
-`cagents automation cancel`. An agent can answer only the agents it started.
+In a terminal you opened you can also act on an agent you didn't start, one that
+another agent or an automation did, or that a person took over: `agent status`,
+`requests`, `answer`, `interrupt` and `close` take its ID, which
+`cagents automation run` and `cagents work steward` give while a run waits for
+you. They also take the session ID `cagents ls --all` lists, of an agent or of a
+chat a person started. An agent with Full approvals can do the same from its
+session, read when it runs the command. One with limited approvals, or on a
+linked computer, acts only on the agents it started.
+
+Acting on an agent this way doesn't take it over: it keeps its owner, its run and
+its automation. A run that another agent interrupted or closed says so, and from
+which session, in its `status`. An interrupt withdraws the prompts waiting for the
+agent only for its owner; for anyone else they stay, and the first of them runs
+next. Interrupting an automation's run cancels it, and the automation starts
+again when it is next due. If its run waits and hasn't started, use
+`cagents automation cancel`. A chat no agent record is of has no runs: its
+`status` is its line in `cagents ls` and what it waits on.
 
 A run that needs something from you adds a `hint:` line to the output of
 `spawn`, `send`, `status` and `wait`, after the run's notes and before its
@@ -252,7 +264,8 @@ You can tell that nobody asked for it. Where a run went on, the conversation
 says that cagents did that by itself, at what time, and which attempt it is, and
 so does `agent status`, as the diagnostic of the run. To stop it, press Stop in
 the conversation, or run `cagents agent interrupt AGENT`, which also works before
-it has gone on. It then stays stopped, whatever happens to cagents or the
+it has gone on, and for an agent you didn't start as described
+[above](#results-and-retries). It then stays stopped, whatever happens to cagents or the
 computer.
 
 These runs don't go on by themselves:
@@ -510,7 +523,8 @@ from taking the person's decision or voice. They are:
   as the person's own;
 - operating a cagents agent from its conversation, such as interrupting it,
   which takes it over from the session that started it as the person; its
-  owner uses `cagents agent interrupt` and `cagents agent close`;
+  owner, or any agent with Full permission, uses `cagents agent interrupt`,
+  `answer` and `close`, which don't;
 - the window's own starting, resuming and handing over of conversations and
   terminals, and writing the session a pane starts or resumes, which the
   window would launch as the person's (`cagents agent spawn`, `cagents agent
@@ -523,15 +537,16 @@ from taking the person's decision or voice. They are:
 - accepting what removing a worktree from the Work board would lose.
 
 Each refusal says which, and what to do instead. Browser panes keep their own
-rules: an agent moves or closes one, directly or by closing its channel or
-project, only while its lineage controls it.
+rules: an agent moves one only while its lineage controls it. It closes one,
+directly or by closing its channel or project, while its lineage controls it or,
+with Full permission, whoever controls it.
 
 A hosted session can move a pane it controls into another channel, of any
 open project, with `cagents channel move --to CHANNEL`, or another session's
 pane by naming it (`cagents channel move SESSION --to CHANNEL`) when it has
-Full permission; a browser pane moves only while its lineage controls it, as
-`cagents browser close` would close it. It can also create the channel
-with `--new TITLE`, adding `--project PATH` to make it in another project. A
+Full permission; a browser pane moves only while its lineage controls it. It
+can also create the channel with `--new TITLE`, adding `--project PATH` to
+make it in another project. A
 terminal started with `cagents terminal spawn` has no saved pane until it is
 moved, by its ID, to the channel that is to show it. The
 move preserves its conversation, draft and tab and leaves the current channel
@@ -569,7 +584,8 @@ directly, as it controls those sessions. It does not control the panes of
 the sessions those started in turn, and a session never controls its
 parent's. The list shows who controls each pane; run by the person,
 it lists every agent's pane. `cagents browser close ID` closes one; the ID can
-be a unique prefix, and closing needs the same.
+be a unique prefix of a listed pane. Closing needs the same control, or Full
+permission, which closes any pane by its whole ID.
 
 With `--json`, `browser.open` and `browser.close` return the pane as
 `data.browser`, and `browser.list` returns the panes as `data.browsers`. Each
@@ -589,7 +605,8 @@ The person takes a pane over by clicking or typing in it, or with its Take
 over button, and gives it back with "Return to NAME". The agent gets no
 message, since a message would start a chat agent's turn. It sees the
 hand-over in `cagents browser list`, and while the person has a pane, the
-agent's close or move of it is refused with a message that says so.
+agent's close or move of it is refused with a message that says so. An agent
+with Full permission can still close it.
 
 Once no session of the lineage is left, its panes stay open and become the
 person's for good, labelled "Opened by NAME"; nothing closes them

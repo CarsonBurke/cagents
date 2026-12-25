@@ -3040,15 +3040,15 @@ pub(in crate::host) fn closed_wherever(
 }
 
 /// The move of `agent`'s conversation that is to close the agent once it
-/// arrives, for a close by its owner to wait for. One that is already over has
-/// closed it.
+/// arrives, for whoever may close it to wait for. One that is already over
+/// has closed it.
 pub(in crate::host) fn closes_on_arrival(
     host: &SharedHost,
     authority: &Authority,
     agent: AgentId,
 ) -> Option<Whereabouts> {
     let courier = host.services().mailbox()?;
-    let owner = super::origin(host, authority).ok()?;
+    let closer = super::Answerer::of(host, authority).ok()?;
     let registry = registry(host).ok()?;
     let read = || {
         registry
@@ -3057,7 +3057,7 @@ pub(in crate::host) fn closes_on_arrival(
             .agent(agent)
             .ok()
     };
-    let agent = read().filter(|agent| agent.origin == owner)?;
+    let agent = read().filter(|agent| closer.may_answer(agent))?;
     let moving = courier.continuations().closes(agent.session?.id());
     // A move closes the agent before it ends, so one missed above has.
     (moving.is_some() || read()?.closed).then_some(Whereabouts {
