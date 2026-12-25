@@ -60,22 +60,138 @@ fn session_not_here(
     }
 }
 
-/// The one session among `candidates` that `prefix` names, or why there is
-/// none, which `missing` says when nothing matches.
+/// Whether `prefix` is a session's whole ID, which names one session whatever
+/// else is saved.
+fn is_whole_id(prefix: &str) -> bool {
+    prefix.parse::<TerminalId>().is_ok()
+}
+
+/// The sessions that saved windows lead to, and whether one of the windows
+/// couldn't be read.
+#[derive(Default)]
+struct Sought {
+    candidates: Vec<(TerminalId, Destination)>,
+    unread: bool,
+}
+
+impl Sought {
+    /// Adds what `own`, this window's saved conversations, leads to.
+    fn add_own(&mut self, own: Result<Vec<crate::persistence::SavedConversation>, String>) {
+        let own = own.unwrap_or_else(|error| {
+            tracing::warn!(%error, "could not read this window's saved conversations for a session link");
+            self.unread = true;
+            Vec::new()
+        });
+        for entry in own {
+            if !entry.open
+                && !self
+                    .candidates
+                    .iter()
+                    .any(|(id, _)| *id == entry.session.id)
+            {
+                self.candidates
+                    .push((entry.session.id, Destination::Saved(Box::new(entry))));
+            }
+        }
+    }
+
+    /// Adds what the window saved at `path` leads to, when `slot` says which
+    /// one that is. It is `None` for a window that isn't to be searched.
+    fn add_window(&mut self, path: &Path, slot: Result<Option<String>, String>) {
+        let sessions = slot.and_then(|slot| {
+            let Some(slot) = slot else {
+                return Ok(Vec::new());
+            };
+            let ids = crate::persistence::read_navigable_session_ids(path)
+                .map_err(|error| error.to_string())?;
+            Ok(ids
+                .into_iter()
+                .map(|id| (id, Destination::Window(slot.clone(), id)))
+                .collect())
+        });
+        match sessions {
+            Ok(sessions) => self.candidates.extend(sessions),
+            Err(error) => {
+                tracing::warn!(database = %path.display(), %error, "could not read a saved window for a session link");
+                self.unread = true;
+            }
+        }
+    }
+
+    /// Whether no other window can change where `prefix` leads.
+    fn settles(&self, prefix: &str) -> bool {
+        is_whole_id(prefix)
+            && self
+                .candidates
+                .iter()
+                .any(|(session, _)| session.to_string() == prefix)
+    }
+}
+
+/// This window's saved conversations, or why they can't be read. It has no
+/// `store` when its database couldn't be opened, and then it may still have
+/// saved some.
+fn own_conversations(
+    store: Option<&crate::persistence::StateStore>,
+) -> Result<Vec<crate::persistence::SavedConversation>, String> {
+    store
+        .ok_or("This window's saved sessions couldn't be opened.")?
+        .saved_conversations()
+        .map_err(|error| error.to_string())
+}
+
+/// The name of the window saved at `path`, unless none is, it is `current` or
+/// it works on another computer than this window does.
+fn searched_window(path: &Path, current: &str) -> Result<Option<String>, String> {
+    // The first window is listed whether or not it was ever saved. Anything
+    // else there, as a link that leads nowhere, is for the reader to refuse.
+    if std::fs::symlink_metadata(path)
+        .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+    {
+        return Ok(None);
+    }
+    let primary = instance::window_database_path(instance::PRIMARY_WINDOW)
+        .map_err(|error| error.to_string())?;
+    let slot = if path == primary {
+        instance::PRIMARY_WINDOW
+    } else {
+        path.parent()
+            .and_then(Path::file_name)
+            .and_then(|name| name.to_str())
+            .ok_or("Invalid saved window directory.")?
+    };
+    let searched = slot != current
+        && instance::window_matches_selected_device(slot).map_err(|error| error.to_string())?;
+    Ok(searched.then(|| slot.to_owned()))
+}
+
+/// The one session among those `sought` that `prefix` names, or why there is
+/// none, which `missing` says when nothing matches and every window was read.
 fn unique_destination(
     prefix: &str,
-    candidates: Vec<(TerminalId, Destination)>,
+    sought: Sought,
     missing: impl FnOnce() -> String,
 ) -> Result<Destination, String> {
     // Saved windows can contain multiple views of the same canonical session.
     // Current-window candidates come first; ambiguity concerns distinct IDs.
     let mut seen = std::collections::HashSet::new();
-    let mut matches = candidates
+    let mut matches = sought
+        .candidates
         .into_iter()
         .filter(|(session, _)| session.to_string().starts_with(prefix))
         .filter(|(session, _)| seen.insert(*session));
     match (matches.next(), matches.next()) {
+        // Another session's ID may start the same in the window that wasn't
+        // read.
+        (Some(_), None) if sought.unread && !is_whole_id(prefix) => Err(
+            "One of your saved windows couldn't be read, so this link may lead to more than one session."
+                .into(),
+        ),
         (Some((_, destination)), None) => Ok(destination),
+        (None, _) if sought.unread => Err(
+            "That session wasn't found, but one of your saved windows couldn't be read and may hold it."
+                .into(),
+        ),
         // The prefix is the CLI's address for the session, not a name the
         // person was shown, so neither notice repeats it.
         (None, _) => Err(missing()),
@@ -214,48 +330,23 @@ impl Cagents {
         cosmic::task::future(async move {
             let sought = prefix.clone();
             let result = tokio::task::spawn_blocking(move || {
-                let mut candidates = local;
-                if let Some(store) = store {
-                    for entry in store
-                        .saved_conversations()
-                        .map_err(|error| error.to_string())?
+                let mut sought = Sought {
+                    candidates: local,
+                    unread: false,
+                };
+                if !sought.settles(&prefix) {
+                    sought.add_own(own_conversations(store.as_deref()));
+                }
+                if !sought.settles(&prefix) {
+                    for path in
+                        instance::window_database_paths().map_err(|error| error.to_string())?
                     {
-                        if !entry.open && !candidates.iter().any(|(id, _)| *id == entry.session.id)
-                        {
-                            candidates
-                                .push((entry.session.id, Destination::Saved(Box::new(entry))));
+                        if current_path.as_ref() != Some(&path) {
+                            sought.add_window(&path, searched_window(&path, &current_slot));
                         }
                     }
                 }
-                for path in instance::window_database_paths().map_err(|error| error.to_string())? {
-                    if current_path.as_ref() == Some(&path) || !path.is_file() {
-                        continue;
-                    }
-                    let slot = if path
-                        == instance::window_database_path(instance::PRIMARY_WINDOW)
-                            .map_err(|error| error.to_string())?
-                    {
-                        instance::PRIMARY_WINDOW.to_owned()
-                    } else {
-                        path.parent()
-                            .and_then(Path::file_name)
-                            .and_then(|name| name.to_str())
-                            .ok_or_else(|| "Invalid saved window directory.".to_owned())?
-                            .to_owned()
-                    };
-                    if slot == current_slot
-                        || !instance::window_matches_selected_device(&slot)
-                            .map_err(|error| error.to_string())?
-                    {
-                        continue;
-                    }
-                    for id in crate::persistence::read_navigable_session_ids(&path)
-                        .map_err(|error| error.to_string())?
-                    {
-                        candidates.push((id, Destination::Window(slot.clone(), id)));
-                    }
-                }
-                unique_destination(&prefix, candidates, || {
+                unique_destination(&prefix, sought, || {
                     session_not_here(&prefix, device.as_deref(), &open, running_sessions)
                 })
             })
@@ -408,16 +499,149 @@ pub(super) fn handoff_session_window(
 mod tests {
     use super::*;
 
+    /// What was found when every window could be read.
+    fn read(candidates: Vec<(TerminalId, Destination)>) -> Sought {
+        Sought {
+            candidates,
+            unread: false,
+        }
+    }
+
+    /// A damaged window doesn't take the others' sessions with it. A link that
+    /// may lead into it says so, and never picks one session of maybe several.
+    #[test]
+    fn a_window_that_cannot_be_read_leaves_links_to_the_others() {
+        use crate::persistence::{SnapshotBase, StateStore};
+
+        let directory = tempfile::tempdir().unwrap();
+        let damaged = directory.path().join("damaged.sqlite3");
+        std::fs::write(&damaged, "not a database ".repeat(100)).unwrap();
+        let good = directory.path().join("good.sqlite3");
+        let app = crate::app::tests::context_inspector_test_app(true);
+        let session = notification_ui::card_session(&app.durable.cards[0]).unwrap();
+        let store = StateStore::open(&good, crate::model::BootId::new("links")).unwrap();
+        store
+            .save_workspace(
+                &app.durable,
+                SnapshotBase {
+                    workspace: 0,
+                    cards: &Default::default(),
+                },
+            )
+            .unwrap();
+
+        let search = |windows: &[(&Path, &str)]| {
+            let mut sought = Sought::default();
+            for (path, slot) in windows {
+                sought.add_window(path, Ok(Some((*slot).to_owned())));
+            }
+            sought
+        };
+        let both = || search(&[(damaged.as_path(), "damaged"), (good.as_path(), "good")]);
+        let whole = session.to_string();
+        let found = unique_destination(&whole, both(), || panic!("found")).unwrap();
+        assert!(
+            matches!(&found, Destination::Window(slot, id) if slot == "good" && *id == session),
+            "{found:?}"
+        );
+        assert_eq!(
+            unique_destination(&whole[..8], both(), || panic!("found")).unwrap_err(),
+            "One of your saved windows couldn't be read, so this link may lead to more than one session."
+        );
+        let readable = search(&[(good.as_path(), "good")]);
+        assert!(unique_destination(&whole[..8], readable, || panic!("found")).is_ok());
+
+        let other = TerminalId::new().to_string();
+        assert_eq!(
+            unique_destination(&other, both(), || panic!("it may be there")).unwrap_err(),
+            "That session wasn't found, but one of your saved windows couldn't be read and may hold it."
+        );
+
+        // The same goes for a window that can't be told apart, and for what
+        // this one has saved.
+        let mut sought = read(vec![(session, Destination::Local(session))]);
+        assert!(sought.settles(&whole));
+        assert!(!sought.settles(&whole[..8]) && !sought.settles(&other));
+        sought.add_window(&good, Err("no name".into()));
+        assert!(sought.unread);
+        let mut sought = Sought::default();
+        sought.add_own(Err("locked".into()));
+        assert!(sought.unread);
+        sought = Sought::default();
+        sought.add_window(&damaged, Ok(None));
+        assert!(!sought.unread, "it isn't searched");
+    }
+
+    /// A window that couldn't open its own database may have saved another
+    /// session that the link fits, or the one that isn't found.
+    #[test]
+    fn a_window_whose_own_sessions_cannot_be_opened_counts_as_unread() {
+        assert_eq!(
+            own_conversations(None).unwrap_err(),
+            "This window's saved sessions couldn't be opened."
+        );
+        let session = TerminalId::new();
+        let search = || {
+            let mut sought = Sought::default();
+            sought.add_own(own_conversations(None));
+            sought
+                .candidates
+                .push((session, Destination::Window("other".into(), session)));
+            sought
+        };
+        let whole = session.to_string();
+        assert!(matches!(
+            unique_destination(&whole, search(), || panic!("found")),
+            Ok(Destination::Window(_, id)) if id == session
+        ));
+        assert_eq!(
+            unique_destination(&whole[..8], search(), || panic!("found")).unwrap_err(),
+            "One of your saved windows couldn't be read, so this link may lead to more than one session."
+        );
+        let other = TerminalId::new().to_string();
+        assert_eq!(
+            unique_destination(&other, search(), || panic!("it may be there")).unwrap_err(),
+            "That session wasn't found, but one of your saved windows couldn't be read and may hold it."
+        );
+    }
+
+    /// Only a window that was never saved is passed over. One whose file can't
+    /// be reached may hold the session.
+    #[test]
+    fn a_saved_window_that_leads_nowhere_counts_as_unread() {
+        let directory = tempfile::tempdir().unwrap();
+        let saved = |slot: &str| {
+            let window = directory.path().join("windows").join(slot);
+            std::fs::create_dir_all(&window).unwrap();
+            window.join("sessions.sqlite3")
+        };
+        let search = |path: &Path| {
+            let mut sought = Sought::default();
+            sought.add_window(path, searched_window(path, instance::PRIMARY_WINDOW));
+            sought
+        };
+        assert!(!search(&saved("absent")).unread);
+
+        let dangling = saved("dangling");
+        std::os::unix::fs::symlink(directory.path().join("gone"), &dangling).unwrap();
+        assert_eq!(
+            searched_window(&dangling, instance::PRIMARY_WINDOW),
+            Ok(Some("dangling".to_owned()))
+        );
+        assert!(search(&dangling).unread);
+        assert_eq!(searched_window(&dangling, "dangling"), Ok(None));
+    }
+
     #[test]
     fn multiple_saved_views_of_one_session_are_not_ambiguous() {
         let session = TerminalId::new();
         let prefix = &session.to_string()[..8];
         let destination = unique_destination(
             prefix,
-            vec![
+            read(vec![
                 (session, Destination::Local(session)),
                 (session, Destination::Window("peer".into(), session)),
-            ],
+            ]),
             || panic!("found"),
         )
         .unwrap();
@@ -501,15 +725,16 @@ mod tests {
             (second, Destination::Window("other".into(), second)),
         ];
         // The prefix is an address the person was never shown.
-        let ambiguous =
-            unique_destination("12345678", candidates.clone(), || panic!("found twice"))
-                .unwrap_err();
+        let ambiguous = unique_destination("12345678", read(candidates.clone()), || {
+            panic!("found twice")
+        })
+        .unwrap_err();
         assert!(ambiguous.contains("More than one"), "{ambiguous}");
         assert!(!ambiguous.contains("12345678"), "{ambiguous}");
         assert!(
-            matches!(unique_destination(&second.to_string(), candidates, || panic!("found")), Ok(Destination::Window(slot, id)) if slot == "other" && id == second)
+            matches!(unique_destination(&second.to_string(), read(candidates), || panic!("found")), Ok(Destination::Window(slot, id)) if slot == "other" && id == second)
         );
-        let missing = unique_destination("missing", Vec::new(), || "why".into()).unwrap_err();
+        let missing = unique_destination("missing", read(Vec::new()), || "why".into()).unwrap_err();
         assert_eq!(missing, "why");
     }
 
