@@ -2365,6 +2365,7 @@ fn client_loop(
                     typing_held = Some(Instant::now());
                 }
                 if outbox.left(untaken) == Err(Stopped) {
+                    forget_activity();
                     break;
                 }
                 if reconnect.is_exhausted() {
