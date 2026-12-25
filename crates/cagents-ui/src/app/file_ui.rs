@@ -87,13 +87,19 @@ pub(super) fn names_file(target: &str) -> bool {
         )
 }
 
-/// The path to copy of the file the link `target` is to, without the line in
-/// it: the full one, or the one the link has where its folder isn't known.
-/// `None` where it is to something else.
+/// The path to copy of the file the link `target` is to, without the line or
+/// heading in it: the full one, or the one the link has where its folder isn't
+/// known. `None` where it is to something else.
 pub(super) fn link_path(document: Option<&Path>, target: &str) -> Option<String> {
     names_file(target).then(|| match resolve_link(document, target) {
         Ok(DocumentLink::Local { path, .. }) => path.to_string_lossy().into_owned(),
-        _ => document_link::file_position(target).0.to_owned(),
+        _ => {
+            let (path, _) = document_link::file_position(target);
+            let path = path.find(['#', '?']).map_or(path, |end| &path[..end]);
+            percent_encoding::percent_decode_str(path)
+                .decode_utf8_lossy()
+                .into_owned()
+        }
     })
 }
 
@@ -1049,10 +1055,14 @@ mod tests {
             assert_eq!(link_path(chat, link).as_deref(), Some(path), "{link}");
         }
         // A subagent's chat doesn't say which folder it is in.
-        assert_eq!(
-            link_path(None, "src/lib.rs:42").as_deref(),
-            Some("src/lib.rs")
-        );
+        for (link, path) in [
+            ("src/lib.rs:42", "src/lib.rs"),
+            ("src/lib.rs#L42", "src/lib.rs"),
+            ("../notes/my%20plan.md", "../notes/my plan.md"),
+            ("a%23b.md#a%20heading", "a#b.md"),
+        ] {
+            assert_eq!(link_path(None, link).as_deref(), Some(path), "{link}");
+        }
         for link in [
             "https://example.com/a.rs",
             "mailto:person@example.com",

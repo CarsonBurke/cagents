@@ -30,7 +30,7 @@ pub use composer_popover::composer_popover;
 mod pair;
 pub use pair::{footed, with_inspector};
 mod hover_card;
-pub use hover_card::{HoverCard, place_for_anchor};
+pub use hover_card::{HoverCard, OPEN_DELAY as HOVER_CARD_DELAY, place_for_anchor};
 pub mod hover_hold;
 pub use hover_hold::hover_region;
 mod context_menu;

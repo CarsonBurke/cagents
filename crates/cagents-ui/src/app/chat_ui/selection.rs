@@ -1738,12 +1738,25 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Selection<'_> {
         // The right click a key makes to open the menu is for what has the
         // keyboard. Nothing under it hears it: a press would take the keyboard
         // from the link, and a picture there would open a menu of its own.
+        // What is there hears that the pointer left instead, which closes the
+        // card of a pull request the pointer rests on: the menu is in front of
+        // the text now, and has Escape.
         if let Some(menu) = state.menu_by_key.take()
             && cursor.position() == Some(menu.at)
         {
             match event {
                 Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right)) => {
                     state.menu_by_key = Some(menu);
+                    self.content.as_widget_mut().update(
+                        &mut tree.children[0],
+                        &Event::Mouse(mouse::Event::CursorLeft),
+                        layout,
+                        mouse::Cursor::Unavailable,
+                        renderer,
+                        clipboard,
+                        shell,
+                        viewport,
+                    );
                     return;
                 }
                 Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Right)) => {

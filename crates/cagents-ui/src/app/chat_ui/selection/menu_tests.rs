@@ -90,6 +90,22 @@ fn keyed_link(ui: &mut Ui<'_>, renderer: &cosmic::Renderer) -> Option<(Point, St
         .map(|(at, (_, link))| (at, link.to_string()))
 }
 
+/// Whether the card of [`PULL_REQUEST`] shows.
+fn shows_card(ui: &mut Ui<'_>, renderer: &cosmic::Renderer) -> bool {
+    struct Names(bool);
+    impl Operation for Names {
+        fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+            operate(self);
+        }
+        fn text(&mut self, _: Option<&widget::Id>, _: Rectangle, text: &str) {
+            self.0 |= text.contains("acme/widgets #20");
+        }
+    }
+    let mut names = Names(false);
+    ui.operate(renderer, &mut names);
+    names.0
+}
+
 /// Moves the keyboard on to the link to `address`, as Tab does.
 fn tab_to(ui: &mut Ui<'_>, renderer: &cosmic::Renderer, address: &str) -> Point {
     for _ in 0..200 {
@@ -309,6 +325,65 @@ fn a_menu_key_offers_the_focused_link_and_escape_returns_to_it() {
                 assert_eq!(asked(&messages), [(does, address.to_owned())]);
             }
         }
+    }
+}
+
+/// The card of a pull request the pointer rests on makes way for a menu a key
+/// opens, whether it shows by then or not: the menu has the first Escape.
+#[test]
+fn a_menu_key_closes_the_card_the_pointer_opened() {
+    for (on_link, card_shows) in [(true, true), (true, false), (false, true)] {
+        let mut chat = Conversation::of_links();
+        let rests = chat.with(|ui, renderer| tab_to(ui, renderer, PULL_REQUEST));
+        let start = chat.start_of("Nothing to follow").unwrap();
+        let send_at = |chat: &mut Conversation, event: Event, at: Point| {
+            chat.with(|ui, renderer| send(ui, renderer, &[event], mouse::Cursor::Available(at)));
+        };
+        let frame_at = |chat: &mut Conversation, at: Point| {
+            let now = iced::time::Instant::now();
+            let frame = Event::Window(iced::window::Event::RedrawRequested(now));
+            send_at(chat, frame, at);
+        };
+        if on_link {
+            chat.with(|ui, renderer| tab_to(ui, renderer, DOCS));
+        } else {
+            let end = Point::new(start.x + 60.0, start.y);
+            for (event, at) in [
+                (mouse::Event::ButtonPressed(mouse::Button::Left), start),
+                (mouse::Event::CursorMoved { position: end }, end),
+                (mouse::Event::ButtonReleased(mouse::Button::Left), end),
+            ] {
+                send_at(&mut chat, Event::Mouse(event), at);
+            }
+        }
+        let keyed = chat.with(|ui, renderer| keyed_link(ui, renderer));
+        assert_eq!(keyed.is_some(), on_link);
+
+        let moved = mouse::Event::CursorMoved { position: rests };
+        send_at(&mut chat, Event::Mouse(moved), rests);
+        if card_shows {
+            std::thread::sleep(crate::interaction::HOVER_CARD_DELAY);
+            frame_at(&mut chat, rests);
+            assert!(chat.with(|ui, renderer| shows_card(ui, renderer)));
+        }
+
+        send_at(&mut chat, menu_key(), rests);
+        if !card_shows {
+            std::thread::sleep(crate::interaction::HOVER_CARD_DELAY);
+        }
+        frame_at(&mut chat, rests);
+        assert!(!chat.with(|ui, renderer| shows_card(ui, renderer)));
+        let offered = if on_link { OF_LINK } else { OF_TEXT };
+        assert_eq!(chat.entries(), offered);
+
+        send_at(&mut chat, key(Named::Escape, Code::Escape), rests);
+        frame_at(&mut chat, rests);
+        assert!(chat.entries().is_empty(), "one Escape closes the menu");
+        assert_eq!(
+            chat.with(|ui, renderer| keyed_link(ui, renderer)),
+            keyed,
+            "the keyboard is where it was"
+        );
     }
 }
 
