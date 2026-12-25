@@ -66,6 +66,7 @@ impl Cagents {
             .ok()
             .and_then(|handle| handle.resumed_from())
             .cloned();
+        let provider_ended = result.as_ref().is_ok_and(|handle| handle.provider_ended());
         if !self.card_state(target.card).is_some_and(|card| {
             card.existence.is_open()
                 && match &card.kind {
@@ -455,7 +456,10 @@ impl Cagents {
                         runtime.let_go_as_unconfirmed(&mut pending);
                     }
                     let boot = runtime.session.proof.as_ref().map(|proof| &proof.boot_id);
-                    runtime.commands.keep_accepted_before_restart(boot);
+                    if provider_ended {
+                        runtime.commands.provider_ended();
+                    }
+                    runtime.commands.keep_accepted_by_a_gone_provider(boot);
                     runtime.commands.ask_all_unconfirmed_again();
                     let after = runtime.commands.reconnecting_draft_position();
                     runtime.doubt_sent_answers();
@@ -514,6 +518,9 @@ impl Cagents {
                     // chat surface comes back with it, and what waited to
                     // be sent waits again.
                     self.restore_saved_draft(target.card, &mut runtime);
+                    if provider_ended {
+                        runtime.commands.provider_ended();
+                    }
                     runtime.tool_groups_expanded = self.settings.chat_expand_tool_groups;
                     runtime.awaits_answer = activity.state.waits_on_user().then(warm::stamp);
                     runtime.show(visible);
