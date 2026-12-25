@@ -3123,26 +3123,41 @@ async fn a_staged_change_with_unsaved_edits_is_found_in_its_commit() {
     assert_eq!(runtime.diff_basis, head_change(root, "HEAD"));
 }
 
-/// The pane's own read while Git doesn't say where the change went. Returns how
-/// often it was asked.
-async fn refresh_unanswered(runtime: &mut RepositoryRuntime, card: CardId) -> usize {
+/// The pane's own read while Git is still looking for where the change went.
+/// Returns the answers it will give.
+async fn refresh_searching(runtime: &mut RepositoryRuntime, card: CardId) -> Vec<RepositoryAction> {
     let mut tasks = vec![runtime.refresh_visible(card)];
-    let mut failed = 0;
+    let mut answers = Vec::new();
     while let Some(task) = tasks.pop() {
         let Some(mut stream) = iced::runtime::task::into_stream(task) else {
             continue;
         };
         while let Some(action) = stream.next().await {
-            if let iced::runtime::Action::Output(mut action) = action {
-                if let RepositoryAction::DiffBasisRefreshed { result, .. } = &mut action {
-                    *result = Err("Git didn't answer".into());
-                    failed += 1;
+            if let iced::runtime::Action::Output(action) = action {
+                if matches!(action, RepositoryAction::DiffBasisRefreshed { .. }) {
+                    answers.push(action);
+                } else {
+                    tasks.push(runtime.update(action));
                 }
-                tasks.push(runtime.update(action));
             }
         }
     }
-    failed
+    answers
+}
+
+/// The pane's own read while Git doesn't say where the change went. Returns how
+/// often it was asked.
+async fn refresh_unanswered(runtime: &mut RepositoryRuntime, card: CardId) -> usize {
+    let answers = refresh_searching(runtime, card).await;
+    let asked = answers.len();
+    for mut answer in answers {
+        if let RepositoryAction::DiffBasisRefreshed { result, .. } = &mut answer {
+            *result = Err("Git didn't answer".into());
+        }
+        let task = runtime.update(answer);
+        settle(runtime, task).await;
+    }
+    asked
 }
 
 /// Git failing to say where the change went doesn't make it a discarded one.
@@ -3175,8 +3190,8 @@ async fn a_failed_search_for_the_change_being_read_is_tried_again() {
 }
 
 /// A commit is on screen as it was. When Git fails to say what became of it, it
-/// is searched for with the next lists, but not with each of them until `HEAD`
-/// moves.
+/// is searched for with the next lists. Then the pane says so, and asks again
+/// after a while or once `HEAD` moves.
 #[tokio::test]
 async fn a_failed_search_for_the_commit_being_read_is_tried_again() {
     let root = tempfile::tempdir().unwrap();
@@ -3192,10 +3207,146 @@ async fn a_failed_search_for_the_commit_being_read_is_tried_again() {
         assert_eq!(refresh_unanswered(&mut runtime, card).await, asked);
     }
     assert_reading(&runtime, &committed);
-    assert!(!runtime.finds_change() && !runtime.search_failed());
+    assert!(runtime.search_failed());
+    runtime.departed.as_mut().unwrap().search = Search::Failed {
+        retry_at: Instant::now(),
+    };
+    for asked in [1, 0] {
+        assert_eq!(refresh_unanswered(&mut runtime, card).await, asked);
+        assert!(runtime.search_failed());
+    }
     git(root, &["commit", "-qm", "reworded again", "--amend"]);
     refresh(&mut runtime, card).await;
     assert_reading(&runtime, &head_change(root, "HEAD"));
+    assert!(!runtime.search_failed());
+}
+
+/// `HEAD` moves on while it is searched for the change being read. What it has
+/// then is searched once that ends, with no other list read.
+#[tokio::test]
+async fn a_head_that_moves_during_a_search_is_searched_after_it() {
+    for committed in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        let (card, mut runtime) = reading_change(root, false).await;
+        if committed {
+            git(root, &["commit", "-qam", "two"]);
+            refresh(&mut runtime, card).await;
+            git(root, &["commit", "-qm", "three", "--allow-empty"]);
+        } else {
+            git(root, &["stash", "-q"]);
+        }
+        let answers = refresh_searching(&mut runtime, card).await;
+        assert_eq!(answers.len(), 1);
+
+        if committed {
+            git(root, &["reset", "-q", "--soft", "HEAD~1"]);
+            git(root, &["commit", "-qm", "two again", "--amend"]);
+        } else {
+            git(root, &["stash", "pop", "-q"]);
+            git(root, &["commit", "-qam", "two"]);
+        }
+        assert!(refresh_searching(&mut runtime, card).await.is_empty());
+        assert!(runtime.finds_change());
+        for answer in answers {
+            let task = runtime.update(answer);
+            settle(&mut runtime, task).await;
+        }
+        assert_reading(&runtime, &head_change(root, "HEAD"));
+    }
+}
+
+/// A device whose checkout is a folder here. `outdated`, its cagents is from
+/// before it could say whether `HEAD` has a commit.
+#[derive(Debug, Clone, Default)]
+struct CheckoutDevice {
+    outdated: bool,
+    /// The questions about history it was asked.
+    asked: Arc<std::sync::Mutex<Vec<&'static str>>>,
+}
+
+impl DeviceFiles for CheckoutDevice {
+    fn connect(&self) -> Result<Box<dyn crate::device_folders::DeviceSession>, String> {
+        Ok(Box::new(self.clone()))
+    }
+
+    fn save(
+        &self,
+        request: crate::repository::editor_file::FileWriteRequest,
+    ) -> Result<
+        crate::repository::editor_file::FileWriteOutcome,
+        crate::device_service::FileSaveFailure,
+    > {
+        panic!("nothing is saved to {}", request.path.display());
+    }
+}
+
+impl crate::device_folders::DeviceSession for CheckoutDevice {
+    fn entries(
+        &mut self,
+        path: &Path,
+    ) -> Result<(PathBuf, Vec<crate::device_service::Entry>), String> {
+        Err(format!("{} isn't listed", path.display()))
+    }
+
+    fn repository(
+        &mut self,
+        request: crate::repository::RepositoryRequest,
+    ) -> Result<crate::repository::RepositoryReply, String> {
+        use crate::repository::RepositoryRequest;
+
+        let question = match &request {
+            RepositoryRequest::InHistory { .. } => Some("whether HEAD has it"),
+            RepositoryRequest::History(_) => Some("a page"),
+            _ => None,
+        };
+        self.asked.lock().unwrap().extend(question);
+        if self.outdated && matches!(request, RepositoryRequest::InHistory { .. }) {
+            return Err(format!(
+                "{}: unknown variant `InHistory`",
+                crate::repository::UNREADABLE_REQUEST
+            ));
+        }
+        cagents_source_control::answer_repository(request, &CancellationToken::new())
+    }
+
+    fn lost(&self) -> bool {
+        false
+    }
+}
+
+/// A commit made on top of the one being read costs a device one question, and
+/// one from before that question still answers from its history.
+#[tokio::test]
+async fn a_device_pages_no_history_for_a_commit_head_still_has() {
+    for (outdated, asked) in [
+        (false, &["whether HEAD has it"][..]),
+        (true, &["whether HEAD has it", "a page"][..]),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        let (card, mut runtime) = reading_change(root, false).await;
+        let device = CheckoutDevice {
+            outdated,
+            ..CheckoutDevice::default()
+        };
+        runtime.set_file_host(FileHost::Device(Arc::new(device.clone())));
+        git(root, &["commit", "-qam", "two"]);
+        refresh(&mut runtime, card).await;
+        let committed = head_change(root, "HEAD");
+        assert_reading(&runtime, &committed);
+
+        device.asked.lock().unwrap().clear();
+        git(root, &["commit", "-qm", "three", "--allow-empty"]);
+        refresh(&mut runtime, card).await;
+        assert_reading(&runtime, &committed);
+        assert_eq!(*device.asked.lock().unwrap(), asked);
+
+        git(root, &["reset", "-q", "--soft", "HEAD~1"]);
+        git(root, &["commit", "-qm", "two again", "--amend"]);
+        refresh(&mut runtime, card).await;
+        assert_reading(&runtime, &head_change(root, "HEAD"));
+    }
 }
 
 /// A staged change that was edited again before all of it was committed.

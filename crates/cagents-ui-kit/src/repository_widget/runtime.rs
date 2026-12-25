@@ -1502,7 +1502,7 @@ impl RepositoryRuntime {
             old_path: old_path.clone(),
             shown,
             commit: self.commit_with_change(&previous),
-            uncommitted: !previous.is_immutable(),
+            basis: previous.clone(),
             cancellation: job.0.clone(),
         };
         let basis = previous.clone();
@@ -1560,15 +1560,18 @@ impl RepositoryRuntime {
         let stays = self.shows_diff() || previous.is_immutable();
         if result.is_err() && stays {
             // That says nothing about the change, so its rows stay.
-            if previous.is_immutable() {
-                // The next lists try again, but not without end.
-                let head = self.departed.take().and_then(|departed| departed.head);
-                if let Some(followed) = &mut self.followed {
-                    let retries = followed.failures < MAX_SEARCH_RETRIES;
-                    followed.failures = if retries { followed.failures + 1 } else { 0 };
-                    followed.head = head.filter(|_| !retries);
+            if previous.is_immutable()
+                && let Some(followed) = &mut self.followed
+            {
+                followed.head = None;
+                if followed.failures < MAX_SEARCH_RETRIES {
+                    // The next lists try again before the pane says so.
+                    followed.failures += 1;
+                    self.departed = None;
+                    return Task::none();
                 }
-            } else if let Some(departed) = &mut self.departed {
+            }
+            if let Some(departed) = &mut self.departed {
                 departed.search = Search::Failed {
                     retry_at: Instant::now() + SEARCH_RETRY,
                 };
@@ -1595,7 +1598,15 @@ impl RepositoryRuntime {
                 followed.failures = 0;
                 followed.gone = gone;
             }
-            return Task::none();
+            // `HEAD` may have moved on while it was searched.
+            return self.refresh_head_basis(identity.card);
+        }
+        if found.is_none()
+            && head != self.list_head.clone().flatten()
+            && let Some(search) = self.find_committed_change(identity.card, old_path.clone())
+        {
+            // The change may be in what `HEAD` has moved to meanwhile.
+            return search;
         }
         match result {
             Ok(ResolvedBasis::Ready(basis)) if stays => {
@@ -1661,6 +1672,17 @@ impl RepositoryRuntime {
         self.departed_change().is_some_and(|departed| {
             matches!(departed.search, Search::Failed { retry_at } if Instant::now() >= retry_at)
         })
+    }
+
+    /// Looks for the change on screen where `HEAD` is now, or again after Git
+    /// couldn't be asked. Does nothing while neither is owed.
+    pub fn recheck_change(&mut self, card: CardId) -> Task<RepositoryAction> {
+        let rebase = self.refresh_head_basis(card);
+        if self.search_due() {
+            Task::batch([rebase, self.refresh_selected_status(card)])
+        } else {
+            rebase
+        }
     }
 
     /// The comparison this pane went over to by itself, while it shows it.

@@ -2814,7 +2814,7 @@ enum Search {
     /// Stopped when it is dropped.
     Running(iced::task::Handle),
     /// Git couldn't be asked, so it is tried again once the worktree moves,
-    /// or after a while.
+    /// or for a commit once `HEAD` does, or after a while.
     Failed { retry_at: Instant },
     /// It isn't in the last commit either.
     Nothing,
@@ -2823,8 +2823,8 @@ enum Search {
 /// How long a search Git failed waits while nothing in the worktree moves.
 const SEARCH_RETRY: Duration = Duration::from_secs(60);
 
-/// How often a search for a commit that Git failed is tried again, with the
-/// lists after it, before the next `HEAD`.
+/// How often a search for a commit that Git failed is tried again with the
+/// lists after it, before the pane says so and waits [`SEARCH_RETRY`].
 const MAX_SEARCH_RETRIES: u8 = 2;
 
 /// A comparison the pane went over to because an agent staged, unstaged or
@@ -2842,7 +2842,8 @@ struct Followed {
     /// The `HEAD` whose history was last searched for the commit `basis`
     /// names. Another one may not have it, as after an amend.
     head: Option<String>,
-    /// How many searches of one `HEAD`'s history Git has failed.
+    /// How many searches Git has failed since it last answered one, up to
+    /// [`MAX_SEARCH_RETRIES`].
     failures: u8,
     /// That history has neither the commit nor what it was rewritten to, and
     /// the change isn't back in the worktree either.
@@ -4104,6 +4105,17 @@ fn has_commit(
         .map_err(|error| error.to_string())
 }
 
+/// Whether `HEAD` reaches the commit `oid`.
+fn in_history(
+    worktree: &Path,
+    oid: &Oid,
+    cancellation: &CancellationToken,
+) -> Result<bool, String> {
+    RepositoryService::system("git")
+        .in_history(worktree, oid, cancellation)
+        .map_err(|error| error.to_string())
+}
+
 /// `commit` against its first parent, which is what it was written against.
 fn commit_basis(commit: &CommitSummary) -> DiffBasis {
     DiffBasis::CommitToParent {
@@ -4133,8 +4145,8 @@ struct ChangeSearch {
     shown: Arc<DiffModel>,
     /// The commit the change was last seen in.
     commit: Option<Oid>,
-    /// Whether the rows are of a change that wasn't committed yet.
-    uncommitted: bool,
+    /// What the rows compare.
+    basis: DiffBasis,
     cancellation: CancellationToken,
 }
 
@@ -4146,6 +4158,17 @@ impl ChangeSearch {
     /// commit left it: any other edit is not this change. A discarded change is
     /// in no commit, and neither is one another branch doesn't have.
     fn run(&self) -> Result<ResolvedBasis, String> {
+        let committed = self.basis.is_immutable();
+        // `None` for a device from before the question, or a pruned commit:
+        // the pages below tell.
+        let in_history = self.commit.as_ref().and_then(|oid| {
+            self.host
+                .in_history(&self.worktree, oid, &self.cancellation)
+                .ok()
+        });
+        if committed && in_history == Some(true) {
+            return Ok(ResolvedBasis::Ready(self.basis.clone()));
+        }
         let commits = if self.commit.is_some() {
             self.commits_of(HistoryRevision::Head)?
         } else {
@@ -4173,7 +4196,7 @@ impl ChangeSearch {
                 before => before?,
             };
             if let Some(commit) = before.iter().find(|commit| commit.oid == *oid) {
-                if may_be_past(&commits, commit) {
+                if in_history.unwrap_or_else(|| may_be_past(&commits, commit)) {
                     return Ok(ResolvedBasis::Ready(commit_basis(commit)));
                 }
                 rewrites.extend(commits.iter().filter(|candidate| {
@@ -4200,15 +4223,13 @@ impl ChangeSearch {
             }
         }
         // What is on disk now says nothing of a change committed before.
-        let current = on_disk.filter(|_| self.uncommitted);
+        let current = on_disk.filter(|_| !committed);
         if let Some(last) = commits.first()
             && self.is_in(last, current)?
         {
             return Ok(ResolvedBasis::Ready(commit_basis(last)));
         }
-        if !self.uncommitted
-            && let DiffContent::Comparison { old, new, .. } = &working
-        {
+        if committed && let DiffContent::Comparison { old, new, .. } = &working {
             let [_, after] = self.shown_texts();
             if has_text(old, after) {
                 return Ok(ResolvedBasis::Ready(DiffBasis::HeadToIndex));

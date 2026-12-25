@@ -1553,6 +1553,28 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         u32::try_from(counted.checked_sub(WORK_RANGE_COMMITS)?).ok()
     }
 
+    /// Whether `HEAD` reaches `commit`, which fails for one the repository
+    /// doesn't have.
+    pub fn in_history(
+        &self,
+        worktree: &Path,
+        commit: &Oid,
+        cancellation: &CancellationToken,
+    ) -> Result<bool, RepositoryError> {
+        let command = self
+            .git_read(
+                worktree,
+                ["merge-base", "--is-ancestor", commit.as_str(), "HEAD"],
+            )
+            .env("GIT_NO_LAZY_FETCH", "1");
+        let output = self.run(&command, cancellation)?;
+        match output.exit_code {
+            Some(0) => Ok(true),
+            Some(1) => Ok(false),
+            _ => Err(git_failure(&command, output).into()),
+        }
+    }
+
     /// Where the history of two commits parted, if they have any in common.
     pub(super) fn merge_base(
         &self,

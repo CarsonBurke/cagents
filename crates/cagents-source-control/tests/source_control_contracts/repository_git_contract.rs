@@ -628,6 +628,29 @@ fn a_work_range_is_what_a_branch_adds_since_it_left_its_base() {
 }
 
 #[test]
+fn a_commit_is_in_history_only_while_head_reaches_it() {
+    let Some(fixture) = Fixture::new() else {
+        return;
+    };
+    let add = |file: &str| {
+        fixture.write(file, b"one\n");
+        fixture.git_in_work(&["add", "-A"]);
+        fixture.commit(file)
+    };
+    let first = add("first.txt");
+    let second = add("second.txt");
+    let service = fixture.service();
+    let reached =
+        |commit: &Oid| service.in_history(&fixture.work(), commit, &CancellationToken::new());
+    assert!(reached(&first).unwrap());
+    assert!(reached(&second).unwrap());
+    fixture.git_in_work(&["checkout", "--quiet", "--detach", first.as_str()]);
+    assert!(!reached(&second).unwrap());
+    // A commit the repository doesn't have is neither in it nor out of it.
+    assert!(reached(&Oid::parse("b".repeat(40)).unwrap()).is_err());
+}
+
+#[test]
 fn history_of_an_unborn_branch_is_empty() {
     let Some(fixture) = Fixture::new() else {
         return;

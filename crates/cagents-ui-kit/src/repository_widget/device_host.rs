@@ -455,6 +455,22 @@ pub(super) fn history(
     .and_then(RepositoryReply::into_history)
 }
 
+/// [`super::in_history`], asked of the device's Git.
+pub(super) fn in_history(
+    session: &mut dyn DeviceSession,
+    worktree: &Path,
+    oid: &Oid,
+) -> Result<bool, String> {
+    ask(
+        session,
+        RepositoryRequest::InHistory {
+            worktree: worktree.to_owned(),
+            commit: oid.clone(),
+        },
+    )
+    .and_then(RepositoryReply::into_in_history)
+}
+
 /// [`super::has_commit`], asked of the device's Git.
 pub(super) fn has_commit(
     session: &mut dyn DeviceSession,

@@ -761,7 +761,9 @@ impl Cagents {
         visible
     }
 
-    /// Reads the panes in view that [`Self::mark_changed_panes`] marked.
+    /// Reads the panes in view that [`Self::mark_changed_panes`] marked. The
+    /// others look again for the change on screen if that is owed, which on a
+    /// device no other tick asks for.
     pub(super) fn refresh_changed_panes(&mut self) -> Task<Message> {
         let mut tasks = Vec::new();
         let cards = &mut self.cards;
@@ -777,6 +779,14 @@ impl Cagents {
             tasks.push(repository_task(runtime.refresh_changed(card)));
             false
         });
+        for (&card, runtime) in cards.iter_mut() {
+            if let CardRuntime::Repository(runtime) = runtime
+                && workspace.stays_visible(card)
+                && !runtime.file_list_read_outstanding()
+            {
+                tasks.push(repository_task(runtime.recheck_change(card)));
+            }
+        }
         Task::batch(tasks)
     }
 
