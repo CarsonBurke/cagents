@@ -53,6 +53,23 @@ name keeps its connection: saving the same name with another host or executable
 is refused. The file holds at most 64 devices and 64 KiB, and a save that would
 exceed either is refused. Windows saving at the same time each keep their device.
 
+Once a device has connected, its ID is saved with its profile as `device_id`, and
+also in `device-bindings.json` in the same directory, so that another computer
+answering at the same address is refused. When the two files give a device
+different IDs, as after editing or syncing only one of them, that device is
+refused until they agree. It stays in the list, your other devices work as
+before, and cagents changes neither ID. Give the device the same ID in both
+files, or remove its name from both and connect to it again as a new device.
+
+A mistake in one device's entry costs only that device: a missing or unusable
+`host`, `executable` or `device_id`, or an ID in `device-bindings.json` that
+isn't one or is there twice. The device stays in the list and is refused with
+what is wrong and which file to correct, and `cagents device list` shows the
+same. Saving other devices keeps what you typed. When the mistake can't be put
+down to one device, none can be used until it is corrected: a file that can't be
+read, a name in either file that can't be used, a device without a name, or two
+devices with the same name in `devices.json`. The message says where it is.
+
 A profile can also have a `carrier`, whose `kind` says what the connection runs
 over. Without one, or with `{"kind": "ssh"}`, it is SSH to `host`. SSH is the only
 kind this version connects with: a profile a newer version saved for another kind
@@ -106,12 +123,16 @@ accounts.
 Files and Git work in a device window as they do on this computer: a file opens
 in an editor tab, which edits text up to 8 MiB, and **Source control** commits,
 pulls and pushes on the device. **Browse device files…** in the device menu
-browses any folder there, edits UTF-8 text files up to 512 KiB, and runs Git
-status, unstaged/staged diff, stage, unstage, and commit. It can also list
-worktrees and remove a clean one without forcing deletion.
+browses any folder there, in a project or not: choosing a file closes it and
+opens the file in an editor tab, and choosing an image shows it over the window.
+A linked file can't be chosen there; open the folder it points to.
+It also runs Git status, unstaged/staged diff, stage, unstage, and commit, lists
+worktrees, and removes a clean one without forcing deletion.
 
-**Open in this computer's app** in Device files copies a file of any size here,
-while this computer's disk has room, and opens it in its usual app.
+**Open in this computer's app** copies a file of any size here, while this
+computer's disk has room, and opens it in its usual app. It is in a file's menu
+in Device files, and in a tab whose file is binary, too large or damaged. A tab
+that couldn't read its file, or won't follow a link, doesn't offer it.
 A file opened in this computer's app, whether text, an image, a document or
 anything larger, saves back to the device over the version it was opened from; a
 file changed there meanwhile asks which version to keep. A device on an older
@@ -159,8 +180,7 @@ an open file, has **Changes** and **Files** read again every few seconds
 instead, and has a filter search at most its first 500 folders.
 
 If a file changes on the device while you have unsaved edits, its editor tab
-offers **Reload**, **Compare** and **Keep mine**. **Browse device files…**
-refuses the save instead, and you reload the file first. If the replacement is
+offers **Reload**, **Compare** and **Keep mine**. If the replacement is
 published but syncing its directory fails, the editor reports that the file was
 saved with unconfirmed durability. The new content becomes the saved baseline;
 the warning means crash durability could not be confirmed. File operations
@@ -494,7 +514,8 @@ agents and sessions, and the `send parent` messages its agents there send it,
 arrive in the session here as soon as they are sent, as messages from this
 computer's own sessions do: in a chat as its next prompt, or in a
 terminal through its hook or `cagents inbox`. A chat sees each marked
-`sent from build-host`. The session answers with `cagents reply`, as it would
+`sent from build-host`, and `cagents inbox` names the device before the
+sender's title. The session answers with `cagents reply`, as it would
 anything else, and its reply goes to the device at once. `cagents reply
 --wait` waits for the answer as it does between sessions here, and an agent on
 the device can wait for this session's answer while this computer is

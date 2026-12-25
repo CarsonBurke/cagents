@@ -335,7 +335,6 @@ pub enum Message {
     CancelTransientWorkClose,
     /// Closes the window whose panes and drafts couldn't be saved.
     CloseWithoutSaving,
-    ReturnToDeviceBeforeClose,
     ReturnToAutomationBeforeClose,
     DiscardAutomationAndClose(u64),
     ReturnToCommandBeforeClose,
@@ -774,6 +773,8 @@ pub enum Message {
     SubmitPullRequest,
     PullRequestCreated {
         dialog: Box<PullRequestDialog>,
+        /// Whose [`NoticeKey::PullRequestCreation`] this answers.
+        submission: uuid::Uuid,
         generation: u64,
         result: Result<PullRequestCreationOutcome, PullRequestNotSent>,
     },

@@ -2129,6 +2129,14 @@ unsaved changes, waits while you answer under its toolbar: **Enter** accepts and
 **Escape** refuses. When a page keeps asking, **Block more dialogs** refuses the
 rest until it loads again. Closing the pane doesn't ask.
 
+A page out of view for a while is unloaded to save memory, and loads again,
+scrolled where you left it, when you come back. One you have typed or pasted
+into stays loaded until it goes to another page or reloads, so a half-written
+form is still there. Ticked boxes, choices from a list and attached files alone
+don't keep a page loaded. At most four pages out of view are kept this way: with
+a fifth, the one you typed in longest ago is unloaded and its text is lost.
+Closing the pane or restarting cagents loses it too.
+
 ## Native agent chat
 
 A chat shows an agent's messages, tool activity and questions in the window,
@@ -2404,8 +2412,9 @@ chats can do.
 
 Speak messages directly into a native chat composer without sending audio off
 your machine. Speech recognition runs locally in the companion `cagents-dictate`
-helper, which starts when you dictate. The microphone stops when you do. The
-helper stays ready for two minutes, using about 900 MB of memory, and then exits.
+helper, which starts when you dictate. The microphone closes a quarter of a second
+after you stop, so that your last word isn't cut off; **Discard** closes it at once.
+The helper stays ready for two minutes, using about 900 MB of memory, and then exits.
 
 - **Start and stop:** click the microphone button beside the chat composer,
   press `Ctrl+Shift+Space` (`Cmd+Shift+Space` on macOS), or run **Dictate** from

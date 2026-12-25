@@ -1553,7 +1553,7 @@ pub(super) fn editor_surface<'a>(
             ),
         )
         .into(),
-        DocumentState::ReadOnly { path, reason } => read_only_state(path, reason),
+        DocumentState::ReadOnly { path, reason } => read_only_state(card, runtime, path, reason),
         DocumentState::Editable(document) => editable_document_view(card, runtime, document, tab),
         DocumentState::Image {
             image,
@@ -3248,7 +3248,8 @@ pub(super) fn diff_surface<'a>(
             }
             Some(DiffState::Ready(RenderedDiff::NoText(content), _)) => {
                 under_discussion(card, runtime, review, |height| {
-                    no_text_view_height(content, height)
+                    conflict_view(card, runtime, content, height)
+                        .unwrap_or_else(|| no_text_view_height(content, height))
                 })
             }
             Some(DiffState::Ready(RenderedDiff::Error(error), _)) => {
@@ -3329,6 +3330,7 @@ pub fn no_text_summary(content: &DiffContent) -> (String, String) {
             ours,
             theirs,
             worktree,
+            conflict: _,
         } => (
             "This path is conflicted".into(),
             [
@@ -3343,6 +3345,126 @@ pub fn no_text_summary(content: &DiffContent) -> (String, String) {
             .join("\n"),
         ),
     }
+}
+
+/// The two sides of a conflict and a way to keep either. `None` for one that
+/// can't be resolved from here, such as one an older device sent.
+fn conflict_view(
+    card: CardId,
+    runtime: &RepositoryRuntime,
+    content: &DiffContent,
+    height: Length,
+) -> Option<Element<'static, RepositoryAction>> {
+    let DiffContent::Unmerged {
+        ours,
+        theirs,
+        worktree,
+        conflict: Some(conflict),
+        ..
+    } = content
+    else {
+        return None;
+    };
+    let offered = runtime.can_resolve_conflict();
+    let gone = *ours == DiffSide::Absent && *theirs == DiffSide::Absent;
+    let choice = |keep, name: &str, side: &DiffSide| -> Element<'static, RepositoryAction> {
+        let (label, detail, spoken) = match side {
+            DiffSide::Absent if gone => (
+                "Delete the file",
+                "Neither side has a file here.".to_owned(),
+                "Delete the file, as both sides did".to_owned(),
+            ),
+            DiffSide::Absent if *worktree == DiffSide::Absent => (
+                "Keep it deleted",
+                "has no such file".to_owned(),
+                format!("Keep the file deleted, as in {name}"),
+            ),
+            DiffSide::Absent => (
+                "Delete the file",
+                "has no such file".to_owned(),
+                format!("Delete the file, as in {name}"),
+            ),
+            side => (
+                "Keep this version",
+                side_detail(side),
+                format!("Keep the version of {name}"),
+            ),
+        };
+        widget::row::with_children([
+            widget::column::with_children([
+                crate::design::body(name.to_owned())
+                    .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
+                    .into(),
+                crate::design::caption(detail)
+                    .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
+                    .into(),
+            ])
+            .width(Length::Fill)
+            .into(),
+            crate::ui_controls::button::secondary(label)
+                .name(spoken)
+                .on_press_maybe(offered.then(|| RepositoryAction::ResolveConflict {
+                    card,
+                    shown: Box::new(conflict.shown.clone()),
+                    keep,
+                }))
+                .into(),
+        ])
+        .align_y(Alignment::Center)
+        .spacing(space::M)
+        .into()
+    };
+    let mut rows: Vec<Element<'static, RepositoryAction>> = vec![
+        crate::design::title("This file is in conflict").into(),
+        crate::design::body(match worktree {
+            _ if gone => "Both sides deleted or renamed it.",
+            DiffSide::Text { .. } => {
+                "Keep one version, or edit the file, which has both, and then mark it resolved."
+            }
+            _ => "Choose the version to keep.",
+        })
+        .wrapping(iced::widget::text::Wrapping::Word)
+        .into(),
+    ];
+    if gone {
+        rows.push(choice(ConflictSide::Ours, "Deleted on both sides", ours));
+    } else {
+        rows.push(choice(ConflictSide::Ours, &conflict.ours, ours));
+        rows.push(choice(ConflictSide::Theirs, &conflict.theirs, theirs));
+    }
+    if [ours, theirs]
+        .iter()
+        .any(|side| matches!(side, DiffSide::Submodule { .. }))
+    {
+        rows.push(
+            crate::design::caption(
+                "Choosing a submodule's commit records it and leaves the submodule's folder as it is.",
+            )
+            .wrapping(iced::widget::text::Wrapping::Word)
+            .into(),
+        );
+    }
+    if runtime.blocks_navigation() {
+        rows.push(
+            crate::design::caption("Save or discard your edits to choose a version.")
+                .wrapping(iced::widget::text::Wrapping::Word)
+                .into(),
+        );
+    }
+    let card = widget::container(widget::column::with_children(rows).spacing(space::M))
+        .class(cosmic::theme::Container::Card)
+        .padding(space::XL)
+        .max_width(620);
+    // A short pane still reaches the buttons.
+    let card = widget::container(card)
+        .center_x(Length::Fill)
+        .padding(space::M);
+    Some(match height {
+        Length::Fill => widget::container(widget::scrollable(card).width(Length::Fill))
+            .center_y(Length::Fill)
+            .into(),
+        _ => card.into(),
+    })
 }
 
 /// The base-ref picker a branch comparison falls back to.
@@ -5573,24 +5695,46 @@ pub(super) fn read_only_detail(path: &Path, reason: &ReadOnlyReason) -> String {
     }
 }
 
-fn read_only_state(path: &Path, reason: &ReadOnlyReason) -> Element<'static, RepositoryAction> {
-    let detail = read_only_detail(path, reason);
-    information_state(
-        match reason {
-            ReadOnlyReason::Image(_)
-            | ReadOnlyReason::Oversize {
-                kind: OversizeKind::Image,
-                ..
-            } => "Image preview unavailable",
-            ReadOnlyReason::Document(_)
-            | ReadOnlyReason::Oversize {
-                kind: OversizeKind::Document,
-                ..
-            } => "Document preview unavailable",
-            _ => "Read-only file",
-        },
-        &detail,
-    )
+fn read_only_state<'a>(
+    card: CardId,
+    runtime: &RepositoryRuntime,
+    path: &Path,
+    reason: &ReadOnlyReason,
+) -> Element<'a, RepositoryAction> {
+    let title = match reason {
+        ReadOnlyReason::Image(_)
+        | ReadOnlyReason::Oversize {
+            kind: OversizeKind::Image,
+            ..
+        } => "Image preview unavailable",
+        ReadOnlyReason::Document(_)
+        | ReadOnlyReason::Oversize {
+            kind: OversizeKind::Document,
+            ..
+        } => "Document preview unavailable",
+        _ => "Read-only file",
+    };
+    let mut state = crate::ui_controls::placeholder(title)
+        .icon(Icon::Info)
+        .detail(read_only_detail(path, reason));
+    // This computer has apps for what a pane can't show, once the device's
+    // file is copied here. A link the pane wouldn't follow isn't copied.
+    if runtime.files_on_device()
+        && !matches!(
+            reason,
+            ReadOnlyReason::Symlink { .. } | ReadOnlyReason::NotRegularFile
+        )
+    {
+        state = state.action(
+            crate::ui_controls::button::secondary("Open in this computer's app").on_press(
+                RepositoryAction::OpenDeviceFileHere {
+                    card,
+                    path: runtime.descriptor.worktree.join(path),
+                },
+            ),
+        );
+    }
+    state.into()
 }
 
 /// The card while its file list is still on its way: one spinner, and no

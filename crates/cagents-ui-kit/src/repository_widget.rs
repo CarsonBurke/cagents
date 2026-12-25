@@ -105,11 +105,12 @@ use crate::{
     lsp::{LspCompletionItem, LspDocumentId, LspPosition, LspRange, LspTextEdit},
     model::{CardId, RepositoryView},
     repository::{
-        CancellationToken, ChangeArea, ChangeKind, ChangedPath, CommitSummary, ConflictKind,
-        DiffBasis, DiffContent, DiffSide, FileInventoryDigest, FileInventoryRead,
-        HISTORY_PAGE_SIZE, HistoryRequest, HistoryRevision, MAX_DIFF_SIDE_BYTES,
+        CancellationToken, ChangeArea, ChangeKind, ChangedPath, CommitSummary, Conflict,
+        ConflictKind, ConflictSide, DiffBasis, DiffContent, DiffSide, FileInventoryDigest,
+        FileInventoryRead, HISTORY_PAGE_SIZE, HistoryRequest, HistoryRevision, MAX_DIFF_SIDE_BYTES,
         MAX_FILE_INVENTORY_OUTPUT_BYTES, Oid, ProcessFailureKind, RepoPath, RepositoryError,
-        RepositoryService, RepositorySnapshot, StatusSnapshot, ValidatedRefName, WorkingFiles,
+        RepositoryService, RepositorySnapshot, ResolveConflictRequest, ShownConflict,
+        StatusSnapshot, ValidatedRefName, WorkingFiles,
     },
     ui_controls::{Icon, icon_button},
 };
@@ -999,6 +1000,12 @@ pub enum RepositoryAction {
         card: CardId,
         path: PathBuf,
     },
+    /// Opens the device's file at `path`, which the pane can't show, in this
+    /// computer's app. The application does this.
+    OpenDeviceFileHere {
+        card: CardId,
+        path: PathBuf,
+    },
     /// Reverts the newest step of the open buffer's edit history.
     Undo {
         card: CardId,
@@ -1030,6 +1037,13 @@ pub enum RepositoryAction {
         card: CardId,
         hunk: HunkRef,
         stage: bool,
+    },
+    /// Makes one side of the conflict on screen, which was `shown`, the file.
+    /// Run by the host, as [`RepositoryRuntime::conflict_resolution`] says.
+    ResolveConflict {
+        card: CardId,
+        shown: Box<ShownConflict>,
+        keep: ConflictSide,
     },
     /// [`Self::StageHunk`] for the changes among the selected lines alone;
     /// [`RepositoryRuntime::line_staging`] says what to run.
@@ -1353,6 +1367,7 @@ impl RepositoryAction {
             | Self::ReadAgain { card }
             | Self::OpenInstead { card }
             | Self::OpenInDeviceFiles { card, .. }
+            | Self::OpenDeviceFileHere { card, .. }
             | Self::Undo { card }
             | Self::Redo { card }
             | Self::BackToFiles { card }
@@ -1360,6 +1375,7 @@ impl RepositoryAction {
             | Self::CopyImage { card }
             | Self::StageSelected { card, .. }
             | Self::StageHunk { card, .. }
+            | Self::ResolveConflict { card, .. }
             | Self::StageLines { card, .. }
             | Self::RevertLines { card, .. }
             | Self::LinesRefused { card, .. }

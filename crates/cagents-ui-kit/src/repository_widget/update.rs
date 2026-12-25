@@ -207,6 +207,7 @@ impl RepositoryRuntime {
             RepositoryAction::NewTerminal { .. }
             | RepositoryAction::AskAboutLines { .. }
             | RepositoryAction::OpenInDeviceFiles { .. }
+            | RepositoryAction::OpenDeviceFileHere { .. }
             | RepositoryAction::CopyImage { .. }
             | RepositoryAction::DirectorySearchLoaded { .. } => Task::none(),
             RepositoryAction::Clipboard { card, op } => {
@@ -224,6 +225,7 @@ impl RepositoryRuntime {
             }
             RepositoryAction::StageSelected { .. }
             | RepositoryAction::StageHunk { .. }
+            | RepositoryAction::ResolveConflict { .. }
             | RepositoryAction::StageLines { .. }
             | RepositoryAction::LinesRefused { .. } => Task::none(),
             RepositoryAction::RevertLines { card, lines } => self.revert_lines(card, &lines),
