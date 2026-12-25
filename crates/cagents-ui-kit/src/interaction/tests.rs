@@ -58,6 +58,7 @@ fn a_resting_key_does_nothing_until_another_is_pressed() {
     note_answer_key(&Event::Mouse(mouse::Event::ButtonPressed(
         mouse::Button::Left,
     )));
+    super::note_pointer_press();
     rest_answer_key(second_press);
     assert_eq!(answer_key_pressed_last(), None);
     assert!(!answer_key_rests(&named(Named::Enter)));

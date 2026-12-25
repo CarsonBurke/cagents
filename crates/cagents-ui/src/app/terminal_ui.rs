@@ -711,6 +711,52 @@ mod tests {
         );
     }
 
+    /// Whether the terminal in `window` keeps `key` from its program because
+    /// it rests.
+    fn ignored(
+        window: &mut super::super::tests::Keyboard<'_>,
+        key: super::super::tests::KeyPress,
+    ) -> bool {
+        let (messages, _) = window.deliver_event(key.event());
+        messages.iter().any(|message| {
+            matches!(
+                message,
+                Message::ChatUi(crate::app::chat_ui::Action::RequestKeyIgnored)
+            )
+        })
+    }
+
+    /// A dialog can close by itself, after typing or long after another key.
+    /// An Enter or Escape on its way to it isn't for the program behind it,
+    /// which may be asking for a permission. Typing is, and ends that.
+    #[test]
+    fn a_dialog_that_closed_by_itself_leaves_no_enter_or_escape_to_the_program() {
+        use super::super::tests::{KeyPress, Keyboard, live_codex_view_app};
+        use keyboard::key::Named;
+        for before in [Named::Tab, Named::Escape] {
+            let (mut app, card, _directory) = live_codex_view_app();
+            drop(app.workspace.resize_viewport(1600.0));
+            // A terminal has the keyboard only in a window that does.
+            app.refresh_ui.focused = true;
+            let terminal = app.card_keyboard_focus(card);
+            let mut window = Keyboard::new(&mut app);
+            // Pressed in the dialog, it doesn't reach the terminal.
+            drop(window.deliver(before));
+            crate::interaction::age_answer_key_for_test(crate::app::chat_ui::SECOND_PRESS);
+            window.focus(&terminal);
+            let returned = window.app.focus_after_dialog();
+            window.run(returned);
+            assert_eq!(window.focused(), Some(terminal), "{before:?}");
+            for key in [Named::Escape, Named::Enter] {
+                assert!(ignored(&mut window, KeyPress::named(key)), "{before:?}");
+            }
+
+            for key in [KeyPress::character("x"), KeyPress::named(Named::Enter)] {
+                assert!(!ignored(&mut window, key), "{before:?}");
+            }
+        }
+    }
+
     /// The Escape that closed Find, held down or pressed twice, isn't for the
     /// program in the terminal. Any other key is, and the next Escape.
     #[test]
@@ -722,15 +768,6 @@ mod tests {
         // A terminal has the keyboard only in a window that does.
         app.refresh_ui.focused = true;
         let terminal = app.card_keyboard_focus(card);
-        let ignored = |window: &mut Keyboard<'_>, key: KeyPress| {
-            let (messages, _) = window.deliver_event(key.event());
-            messages.iter().any(|message| {
-                matches!(
-                    message,
-                    Message::ChatUi(crate::app::chat_ui::Action::RequestKeyIgnored)
-                )
-            })
-        };
         let mut window = Keyboard::new(&mut app);
         window.update(Message::TerminalFind(Action::Open(card)));
         window.focus(&input_id(card));

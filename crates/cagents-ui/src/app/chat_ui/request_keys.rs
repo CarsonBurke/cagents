@@ -1086,6 +1086,8 @@ mod tests {
     fn keys_go_to_the_first_card_that_waits() {
         let mut chat = Chat::asked(&[approval("one"), approval("two")]);
         assert_eq!(chat.answers(enter(false)), answer("one", chat::DENY));
+        let refused = chat.presses_on(chat.answer("one", chat::DENY), escape(false));
+        assert_eq!(names(&refused), ["RefuseRequest"]);
         chat.does(Action::RefuseRequest(chat.target, chat.serial("one")));
         assert_eq!(chat.answers(enter(false)), answer("two", chat::DENY));
     }
@@ -2100,27 +2102,69 @@ mod tests {
     }
 
     /// An Escape held down since it closed the suggestions stops nothing,
-    /// however long it is held.
+    /// however long it is held. Nor does one that was ignored for being
+    /// pressed twice.
     #[test]
     fn an_escape_held_since_it_closed_something_stops_nothing() {
-        let mut chat = Chat::asked(&[]);
-        chat.types("/");
+        for twice in [false, true] {
+            let mut chat = Chat::asked(&[]);
+            chat.types("/");
+            drop(chat.app.workspace.resize_viewport(1600.0));
+            let (card, composer) = (chat.card, chat.composer());
+            let mut window = Keyboard::new(&mut chat.app);
+            window.focus(&composer);
+            window.press(Named::Escape);
+            assert!(chat_runtime(window.app, card).completion().is_none());
+            if twice {
+                window.press(Named::Escape);
+            }
+
+            rested(&mut window, card);
+            let stops = |messages: &[Message]| {
+                messages
+                    .iter()
+                    .any(|message| matches!(message, Message::ChatUi(Action::Interrupt(_))))
+            };
+            let (held, _) = window.deliver_event(escape(true));
+            assert!(!stops(&held), "twice {twice}: {held:?}");
+            let (pressed, _) = window.deliver_event(escape(false));
+            assert!(stops(&pressed), "twice {twice}: {pressed:?}");
+        }
+    }
+
+    /// An Enter ignored in the Permissions popup doesn't make the key rest for
+    /// longer: tapped on and on, it would never answer.
+    #[test]
+    fn an_enter_ignored_in_the_permissions_popup_rests_no_longer_for_it() {
+        let mut chat = Chat::asked(&[approval("one")]);
+        chat.runtime_mut().request_cards.read_to_end_for_test();
+        chat.runtime_mut().permission_picker = true;
         drop(chat.app.workspace.resize_viewport(1600.0));
-        let (card, composer) = (chat.card, chat.composer());
+        let (card, request) = (chat.card, approval("one"));
+        let allow = {
+            let choice = request.actions.iter().find(|choice| choice.id == "allow");
+            view::answer_control_id(
+                chat.target,
+                chat.runtime().request_cards.get("one"),
+                choice.expect("an answer that allows it"),
+            )
+        };
         let mut window = Keyboard::new(&mut chat.app);
-        window.focus(&composer);
-        window.press(Named::Escape);
-        assert!(chat_runtime(window.app, card).completion().is_none());
+        window.focus(&allow);
+        drop(window.deliver(Named::Enter));
+        chat_runtime(window.app, card).rest_composer_keys();
+        let until = |window: &Keyboard<'_>| {
+            let rest = chat_runtime(window.app, card).composer_rests.get();
+            rest.expect("the key rests").until
+        };
+        let first = until(&window);
+        window.press(Named::Enter);
+        assert_eq!(answer_sent(&window, card), None);
+        assert!(crate::interaction::key_popover().is_some());
+        assert_eq!(until(&window), first);
 
         rested(&mut window, card);
-        let stops = |messages: &[Message]| {
-            messages
-                .iter()
-                .any(|message| matches!(message, Message::ChatUi(Action::Interrupt(_))))
-        };
-        let (held, _) = window.deliver_event(escape(true));
-        assert!(!stops(&held), "{held:?}");
-        let (pressed, _) = window.deliver_event(escape(false));
-        assert!(stops(&pressed), "{pressed:?}");
+        window.press(Named::Enter);
+        assert_eq!(answer_sent(&window, card).as_deref(), Some("allow"));
     }
 }

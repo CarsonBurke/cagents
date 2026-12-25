@@ -244,6 +244,8 @@ fn escape_in_the_composer_closes_the_image_before_interrupting() {
             );
         }
         assert!(shown(&app, target).is_none(), "busy {busy}");
+        // The next is one of its own, not the first pressed twice.
+        chat_runtime(&app, card).composer_rests.set(None);
 
         let (messages, captured) =
             key_control(app.chat_view(card), composer, key_press(Named::Escape));
@@ -1930,6 +1932,8 @@ fn enter_held_on_close_leaves_the_draft_unsent() {
     }
     assert_eq!(chat_runtime(&app, card).composer.text(), "Ship it");
     window.key(release);
+    // Pressed twice it would do nothing: this one comes later.
+    chat_runtime(&app, card).composer_rests.set(None);
     let (messages, _) = window.key(enter().event());
     assert!(
         sends(&messages),
@@ -1965,7 +1969,20 @@ fn a_key_that_closes_an_image_twice_sends_no_draft() {
                 target,
             ))));
         } else {
-            window.press(Named::Escape);
+            let next = || iced::widget::operation::focus_next().map(cosmic::Action::App);
+            let (messages, heard) = (0..16)
+                .find_map(|_| {
+                    window.run(next());
+                    let (messages, heard) = window.deliver(Named::Enter);
+                    let closes = |message: &Message| {
+                        matches!(message, Message::ChatUi(Action::CloseImage(..)))
+                    };
+                    messages.iter().any(closes).then_some((messages, heard))
+                })
+                .expect("Tab reaches Close");
+            for message in messages.into_iter().chain([heard]) {
+                window.update(message);
+            }
         }
         assert!(window.app.image_viewer(ViewerHost::Pane(target)).is_none());
         assert_eq!(window.focused(), Some(composer));
