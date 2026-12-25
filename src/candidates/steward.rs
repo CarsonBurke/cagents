@@ -1,6 +1,7 @@
 //! The steward queue: branches and pull requests the person, or an agent with
-//! Full approvals, marked for an agent to work through, softly or up to merging
-//! them. The queue only keeps them in order. What runs is an automation of the person's own, started by
+//! Full approvals, marked for an agent to work through, softly or up to
+//! merging them. The queue only keeps them in order. What runs is an
+//! automation of the person's own, started by
 //! [`When::StewardQueue`](crate::automations::When::StewardQueue) once for
 //! each item, in that item's worktree, with a prompt they wrote.
 
