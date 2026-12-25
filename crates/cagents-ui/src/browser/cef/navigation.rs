@@ -92,15 +92,18 @@ impl PaneHistory {
 
     /// Moves one entry back (`-1`) or forward (`1`). `None` when there is
     /// none that way; `Some(None)` when it moved with nothing to ask the
-    /// browser, as without one.
+    /// browser, as without one. An entry to be loaded, now or by the next
+    /// browser, is reached at the address `reach` answers for it; without
+    /// one it doesn't move.
     pub(super) fn traverse(
         &mut self,
         restore: &mut BrowserRestoreState,
         delta: isize,
+        reach: impl FnOnce(&Url) -> Option<Url>,
     ) -> Option<Option<Step>> {
         let step = match &mut self.live {
             Some(live) => {
-                let step = live.traverse(delta)?;
+                let step = live.traverse(delta, reach)?;
                 store(Some(&*live), restore);
                 match step {
                     HistoryStep::Back => Some(Step::Back),
@@ -121,8 +124,10 @@ impl PaneHistory {
                     .history_index
                     .checked_add_signed(delta)
                     .filter(|index| *index < restore.history.len())?;
+                let url = reach(&restore.history[index])?;
                 restore.history_index = index;
-                restore.url = restore.history[index].clone();
+                restore.history[index] = url.clone();
+                restore.url = url;
                 None
             }
         };
@@ -261,6 +266,15 @@ mod tests {
         history.engine_history(restore, strings(paths), current, 0);
     }
 
+    /// A step whose entry, if it has to be loaded, is reached as it is.
+    fn step(
+        history: &mut PaneHistory,
+        restore: &mut BrowserRestoreState,
+        delta: isize,
+    ) -> Option<Option<Step>> {
+        history.traverse(restore, delta, |url| Some(url.clone()))
+    }
+
     fn shown(restore: &BrowserRestoreState) -> (Vec<Url>, usize, Url) {
         (
             restore.history.clone(),
@@ -300,7 +314,7 @@ mod tests {
 
         // Back loads `b`, which the new browser doesn't hold, at its top.
         assert_eq!(
-            history.traverse(&mut restore, -1),
+            step(&mut history, &mut restore, -1),
             Some(Some(Step::Load(url("b"))))
         );
         assert_eq!(scroll_of(&restore), Scroll::default());
@@ -310,12 +324,12 @@ mod tests {
 
         // Forward returns to `c`, as a new page too.
         assert_eq!(
-            history.traverse(&mut restore, 1),
+            step(&mut history, &mut restore, 1),
             Some(Some(Step::Load(url("c"))))
         );
         report(&mut history, &mut restore, &["c", "b", "c"], 2);
         assert_eq!(shown(&restore), (urls(&["a", "b", "c"]), 2, url("c")));
-        assert_eq!(history.traverse(&mut restore, 1), None);
+        assert_eq!(step(&mut history, &mut restore, 1), None);
     }
 
     #[test]
@@ -328,16 +342,35 @@ mod tests {
             ..fresh("c")
         };
         let mut history = PaneHistory::default();
-        assert_eq!(history.traverse(&mut restore, -1), Some(None));
+        assert_eq!(step(&mut history, &mut restore, -1), Some(None));
         assert_eq!(shown(&restore), (urls(&["a", "b", "c"]), 1, url("b")));
         assert_eq!(scroll_of(&restore), Scroll::default());
         assert!(!history.navigate(&mut restore, url("d")));
         assert_eq!(shown(&restore), (urls(&["a", "b", "d"]), 2, url("d")));
-        assert_eq!(history.traverse(&mut restore, 1), None);
+        assert_eq!(step(&mut history, &mut restore, 1), None);
 
         // The next browser opens on the entry the pane moved to.
         assert_eq!(history.open(&mut restore), None);
         assert_eq!(restore.url, url("d"));
+    }
+
+    #[test]
+    fn a_pane_without_a_browser_moves_to_the_address_its_entry_is_reached_at() {
+        let mut restore = BrowserRestoreState {
+            history: urls(&["a", "b"]),
+            history_index: 1,
+            url: url("b"),
+            ..fresh("b")
+        };
+        let mut history = PaneHistory::default();
+        assert_eq!(history.traverse(&mut restore, -1, |_| None), None);
+        assert_eq!(shown(&restore), (urls(&["a", "b"]), 1, url("b")));
+        let moved = history.traverse(&mut restore, -1, |_| Some(url("moved")));
+        assert_eq!(moved, Some(None));
+        assert_eq!(shown(&restore), (urls(&["moved", "b"]), 0, url("moved")));
+        // The next browser opens there.
+        history.open(&mut restore);
+        assert_eq!(restore.url, url("moved"));
     }
 
     #[test]
@@ -382,7 +415,7 @@ mod tests {
         history.open(&mut restore);
         report(&mut history, &mut restore, &["a"], 0);
         report(&mut history, &mut restore, &["a", "b"], 1);
-        assert_eq!(history.traverse(&mut restore, -1), Some(Some(Step::Back)));
+        assert_eq!(step(&mut history, &mut restore, -1), Some(Some(Step::Back)));
         report(&mut history, &mut restore, &["a", "b"], 0);
         let long = Url::parse(&format!(
             "https://example.test/{}",
@@ -408,7 +441,7 @@ mod tests {
         history.scrolled(&mut restore, Scroll { x: 0.0, y: 900.0 });
         assert!(history.navigate(&mut restore, url("x")));
         assert_eq!(scroll_of(&restore), Scroll::default());
-        assert_eq!(history.traverse(&mut restore, -1), Some(Some(Step::Stop)));
+        assert_eq!(step(&mut history, &mut restore, -1), Some(Some(Step::Stop)));
         assert_eq!(shown(&restore), (urls(&["a"]), 0, url("a")));
         assert_eq!(scroll_of(&restore), Scroll { x: 0.0, y: 900.0 });
     }
@@ -432,6 +465,6 @@ mod tests {
             (vec![url("a"), blank, url("c")], 2, url("c"))
         );
         // Back is the browser's own, onto the entry it holds before `c`.
-        assert_eq!(history.traverse(&mut restore, -1), Some(Some(Step::Back)));
+        assert_eq!(step(&mut history, &mut restore, -1), Some(Some(Step::Back)));
     }
 }

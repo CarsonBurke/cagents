@@ -1776,7 +1776,7 @@ impl Cagents {
         };
         #[cfg(not(target_os = "linux"))]
         if let CardKind::Browser(session) = &state.kind {
-            return self.open_external_url(session.current_url.clone());
+            return self.open_saved_page(session.current_url.clone());
         }
         // A utility pane starts nothing, so a retry only reinstalls its view.
         if state.kind.is_utility() {
@@ -1882,22 +1882,26 @@ impl Cagents {
                     browser_agents::Launch::Open(profile) => profile,
                     browser_agents::Launch::Wait => return self.browser_wait_deadline(),
                 };
-                let (session, draft) = self.browser_start(card, &session, profile.as_ref());
-                match spawn_browser(
-                    BrowserStart {
-                        session: &session,
-                        draft: draft.as_ref(),
-                        window: None,
-                    },
-                    profile,
-                    self.browser_driven(card),
-                    exposure == Exposure::Visible,
-                    effective_surface_scale(
-                        self.window_geometry.scale_factor,
-                        self.settings.ui_scale,
-                    ),
-                    Some(factory),
-                ) {
+                let (mut session, draft) = self.browser_start(card, &session, profile.as_ref());
+                let (carried, reached) = Self::carry_saved_page(&mut session);
+                let started = reached.and_then(|()| {
+                    spawn_browser(
+                        BrowserStart {
+                            session: &session,
+                            draft: draft.as_ref(),
+                            window: None,
+                        },
+                        profile,
+                        self.browser_driven(card),
+                        exposure == Exposure::Visible,
+                        effective_surface_scale(
+                            self.window_geometry.scale_factor,
+                            self.settings.ui_scale,
+                        ),
+                        Some(factory),
+                    )
+                });
+                match started {
                     Ok(runtime) => {
                         self.browser_started(card);
                         self.cards
@@ -1912,7 +1916,7 @@ impl Cagents {
                         ));
                     }
                 }
-                Task::none()
+                carried
             }
             #[cfg(not(target_os = "linux"))]
             CardKind::Browser(_) => {
