@@ -950,6 +950,7 @@ impl Client {
                     .semantic(BrowserEvent::CursorChanged(Interaction::Idle));
                 // Nor does anything wait on an answer.
                 card.events.semantic(BrowserEvent::Dialog(None));
+                card.events.semantic(BrowserEvent::CutOff(false));
             }
             card.surface = None;
             if emit_loading {
@@ -1341,6 +1342,12 @@ impl Client {
             }),
             Command::StopFinding => self.send(index, |pane| Request::StopFinding { pane }),
             Command::Zoom(step) => self.send(index, |pane| Request::Zoom { pane, step }),
+            Command::SignIn { id, name, password } => self.send(index, |pane| Request::SignIn {
+                pane,
+                id,
+                name,
+                password,
+            }),
             Command::AnswerDialog {
                 id,
                 accept,
@@ -2283,7 +2290,11 @@ impl Client {
             Event::Zoomed { percent, .. } => {
                 card.events.semantic(BrowserEvent::Zoomed(percent));
             }
-            Event::Document { arrival, .. } => {
+            Event::Document {
+                arrival,
+                unverified,
+                ..
+            } => {
                 let arrival = match arrival {
                     wire::Arrival::Reload => DocumentArrival::Reload,
                     wire::Arrival::Typed => DocumentArrival::Typed,
@@ -2292,7 +2303,13 @@ impl Client {
                 };
                 card.typed = None;
                 card.with_history(|history, restore| history.document_started(restore));
-                card.events.semantic(BrowserEvent::DocumentStarted(arrival));
+                card.events.semantic(BrowserEvent::DocumentStarted {
+                    arrival,
+                    unverified,
+                });
+            }
+            Event::CutOff { cut_off, .. } => {
+                card.events.semantic(BrowserEvent::CutOff(cut_off));
             }
             Event::Scrolled { scroll, .. } => {
                 card.with_history(|history, restore| history.scrolled(restore, scroll));
@@ -3351,6 +3368,7 @@ mod tests {
             Event::Document {
                 pane: Self::PANE,
                 arrival: wire::Arrival::Other,
+                unverified: false,
             }
         }
 
@@ -4005,6 +4023,7 @@ mod tests {
             Event::Document {
                 pane,
                 arrival: wire::Arrival::Other,
+                unverified: false,
             },
             Vec::new(),
         );

@@ -473,6 +473,13 @@ there, the button is **Save and stage**. New files come after the changed ones,
 and after the last file the diff stays open. For a file with conflicts the button
 is **Mark resolved**, and in a diff opened from **Staged** it is **Unstage file**.
 
+A file in conflict shows who changed it on each side. **Keep this version** takes one
+side's whole file and marks it resolved; **Undo** in the panel brings the conflict
+back. **Resolve in the file** opens the text at its first conflict instead. Above it
+you keep one side's lines or both for the conflict the caret is in, and `Alt+J` and
+`Alt+K` go to the next and previous one. Each choice is an ordinary edit, so Undo
+takes it back. When no conflict is left, choose **Save** and then **Mark resolved**.
+
 `Alt+J` and `Alt+K` go to the next and previous change, and past a file's last or
 first change to the file after or before it. With no file open, `Alt+Down` opens
 the first one there is to review.
@@ -1175,34 +1182,36 @@ out first.
 
 ### Candidates
 
-The Work pane's fourth view is one list of the work there is to go through, in
-every open project. **Pull requests** has the open ones, drafts too, and
-**Branches** the branches with commits of their own or uncommitted changes that
-have no pull request yet. Your choice of the two is remembered. A project with
-branches and no pull request opens on its branches. The **Candidates** button at
-the top right of the tab bar, `Ctrl+Shift+K` (`Cmd+Shift+K` on macOS) and the
-command palette's **Open candidates** open the pane on the list.
+The Work pane's fourth view is one list of the work there is to go through: your
+open pull requests, drafts too, and every branch with commits of its own or
+uncommitted changes, in every open project. It opens on the pull requests, or on
+the branches of a project that has no pull request. The two buttons at the right
+above the list, each with a count, show branches that have none yet or pull
+requests; press the one that is on for both. Your choice is remembered. The
+**Candidates** button at the top right of the tab bar, `Ctrl+Shift+K`
+(`Cmd+Shift+K` on macOS) and the command palette's **Open candidates** open the
+pane on it.
 
-Under each title is what you should know first: that an agent there waits for
-you, what keeps the work from landing, such as failing checks, a merge conflict
-or changes a reviewer asked for, commits in its worktree that aren't pushed, and
-feedback you wrote and didn't send. The first sentences of its description
-follow. At the end of the row are the files and lines it changes and when it
-last changed; in a narrow pane, only when. Hover that for the rest, such as how
-its checks went and what is not committed yet. Work
-nobody touched for as long as makes a card **Stale** waits behind one line at
-the end of the list.
+Each row names the work as its card on the board does and says when it last
+changed. Beneath are the first sentence of its description, the lines it adds
+and removes, how many files it changes and how its checks went. When an agent
+there waits for you, or something keeps the work from landing, such as a failing
+check, a merge conflict or changes a reviewer asked for, that takes the
+description's place, as do commits in its worktree that its pull request lacks
+and feedback you wrote and didn't send. A branch counts its commits since it
+left the default branch; hover its marks to see how much is not committed yet,
+or that GitHub is still checking for merge conflicts. Work nobody touched for as
+long as makes a card **Stale** waits behind one line at the end of the list.
 
-A row also says when the agent was cut off, or is out of usage, and until when if
-the provider says. Usage shows only for chats this window has loaded. Press
-**Open chat**, or `C` on the row, to carry on there, or to answer an agent that
-waits for you. If there is nothing left to do, select the row and press **Mark as
-done**.
+The same place says when the agent was cut off, or is out of usage, and until
+when if the provider says. Usage shows only for chats this window has loaded.
+Press the mark at the row's agent, or `C` on the row, to open its chat and carry
+on; `C` also opens the chat of an agent that waits for you. If there is nothing
+left to do, select the row and press **Mark as done**.
 
-To have an automation look after work, press **Steward** on its row, or `S`; do
-it again to take it back while it still waits. The row then says what becomes of
-it, such as "Will be stewarded" or "Merged". Right-click the row to have it
-merged as well.
+To have an automation look after work, press `S` on its row, or right-click it;
+`S` again takes it back while it still waits. The row then says where it is in
+the [steward queue](#automations-that-work-through-the-steward-queue).
 
 A **bold title** is work you haven't opened since it last changed. To make it
 regular without opening it, select it and press **Mark as read**.
@@ -1222,12 +1231,12 @@ to the view.
 
 The filter finds rows that have every word you type in their title, description,
 project, branch, pull request number, Linear ticket or the agents working
-there. Where nothing matches, a button shows what does under the other tab or in
-your other projects.
+there. **Working** keeps only what an agent is on. Where nothing is listed, a
+button shows the work your choices leave out, or what your other projects have.
 
 An agent can file its branch for review with `cagents candidates create`, which
 gives the row a title and description of its own and a page to read them on.
-Until it has a pull request, it is under **Branches**. A worktree
+Until it has a pull request, press the branches button to list it. A worktree
 or chat whose work was filed links to that page. A selection of filed
 work can be dismissed together.
 
@@ -1778,12 +1787,11 @@ One item is taken at a time unless you raise **At once**, to at most 8. An
 item's row shows whether it is queued, running, finished, failed or needs you:
 because its run asks something, or was cut off and may have left work half done.
 One marked **Steward and merge** whose run finished without merging its pull
-request says **Stewarded, but not merged** in Candidates, or **Stewarded, but no
-pull request was found**; elsewhere, **Finished · not merged** and **Finished · no
-pull request found**. A pull request opened by another account can take half an
-hour to show. Once it merges, its work leaves the list. A run's chat closes when
-the run ends, which stops what its agent had left running. The agent may have been
-waiting for that, so the row says **Stewarded, but its background work was
+request says **Finished · not merged**, or **Finished · no pull request found** where
+GitHub was read since and none was found from its branch. One opened by another
+account can take half an hour to show. Once it merges, its work leaves the list. A
+run's chat closes when the run ends, which stops what its agent had left running. The
+agent may have been waiting for that, so the row says **Finished · background work
 stopped**. Hovering over a row whose run ended shows what was stopped and the last
 thing its agent said, or why the run failed.
 
@@ -1791,8 +1799,8 @@ Answer a run's question in its chat, or with `cagents agent requests` and `cagen
 agent answer`; other items go on meanwhile, with at most 8 runs open. An item waits
 while another agent is working in its worktree or needs you there, while one a usage
 limit stopped there is to go on by itself, and while subagents of the run before it
-are still at work. A row that waits for more than its turn says that it is held up, or
-that it waits for an automation to be on, and hovering over it says why. While an item
+are still at work. A row that waits for more than its turn says **held up**, or
+**no automation on**, and hovering over it says why. While an item
 waits you can move it or take it off the queue; while an agent works on it, choose
 **Stop its run** first. The queue is kept when cagents restarts. An item whose pull
 request merged or closed before its turn is marked finished without a run. Finished
@@ -2136,6 +2144,16 @@ A page that asks something, with a dialog of its own or before you leave it with
 unsaved changes, waits while you answer under its toolbar: **Enter** accepts and
 **Escape** refuses. When a page keeps asking, **Block more dialogs** refuses the
 rest until it loads again. Closing the pane doesn't ask.
+
+A development server on this computer with a certificate of its own opens after
+you choose **Open anyway**, once for each server until you close the window. Its
+page is marked **Not verified**. When you open another such server under the same
+name with a different certificate, the first page says that it can't load more
+and offers **Reload**. Other sites whose certificate can't be verified don't
+open.
+
+A site that asks for a user name and password before it shows anything asks under
+the toolbar too, and forgets them when you leave it.
 
 A page out of view for a while is unloaded to save memory, and loads again,
 scrolled where you left it, when you come back. One you have typed or pasted
@@ -2628,7 +2646,8 @@ A chat offers what its agent supports:
 - **Antigravity**: its models, thinking levels and modes, approvals, stop, and
   images where it accepts them. Choosing **Always proceed**, or leaving it for a
   mode that asks, restarts Antigravity on the same chat once any running turn
-  ends, and the chat keeps that choice when it is reopened.
+  ends, and the chat keeps that choice when it is reopened. If your organization
+  requires approval for something, Antigravity still asks for it.
 
 Usage and cost are what the agent reports.
 
@@ -2686,12 +2705,13 @@ path.
   and `Ctrl+End` (`Cmd+Home` and `Cmd+End` on macOS) move the chat.
 - **Ctrl+Shift+PageUp** and **Ctrl+Shift+PageDown** go to the previous and the
   next message you sent, wherever you are in the chat and with a draft in the
-  message field. Messages sent one right after another count as one. Before
-  your first message they go to the chat's start, and after your newest to its
-  end. In a subagent's transcript, which holds one request, they go to its start
-  and end. A message from before what is loaded is looked for first; the message
-  field says so when that takes a while, and dismissing the note, or scrolling,
-  leaves you where you are.
+  message field. Each press goes one message on, however quickly you press, and
+  one the other way takes the last back. Messages sent one right after another
+  count as one. Before your first message they go to the chat's start, and
+  after your newest to its end. In a subagent's transcript, which holds one
+  request, they go to its start and end. A message from before what is loaded
+  is looked for first; the message field says so when that takes a while, and
+  dismissing the note, or scrolling, leaves you where you are.
 - While an agent is working, messages you send wait in the queue above the
   composer. `Up` in an empty composer (or `Alt+Up` with a draft) takes the
   newest one back to edit, and `Ctrl+Up` (`Cmd+Up` on macOS) takes them all. Escape in the composer interrupts active
