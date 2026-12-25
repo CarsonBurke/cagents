@@ -51,12 +51,33 @@ pub fn place(accessible: &mut A11yTree, offset: Vector, clip: Option<Rectangle>)
 
 #[cfg(test)]
 mod tests {
-    use cosmic::iced::advanced::{Layout, layout, mouse, widget::Tree};
-    use cosmic::iced::{Length, Size, Vector};
+    use cosmic::iced::advanced::{Layout, Shell, clipboard, layout, mouse, renderer, widget::Tree};
+    use cosmic::iced::{Event, Length, Size, Vector};
     use cosmic::{Element, widget};
     use iced_accessibility::accesskit::{Node, NodeId, Rect, Role};
 
-    use crate::ui_controls::{accessibility_probe::headless_renderer, fade_text, split_line};
+    use crate::ui_controls::{
+        accessibility_probe::headless_renderer,
+        fade_text,
+        field::{InlineChip, TextEditor},
+        labeled_controls, pane_toolbar, split_line,
+    };
+    use crate::workspace_widget::forwarding_test::{Traverse, Visits, leaf};
+
+    /// An editor whose text is only the chip that `content` stands in for.
+    fn chip_editor<'a>(
+        text: &'a cosmic::iced::widget::text_editor::Content<cosmic::Renderer>,
+        content: Element<'a, ()>,
+    ) -> Element<'a, ()> {
+        TextEditor::new("Message", text)
+            .inline_chips(vec![InlineChip {
+                token: "[Image 1]".to_owned(),
+                label: None,
+                width: 40.0,
+                element: content,
+            }])
+            .into()
+    }
 
     fn accessible(element: &mut Element<'_, ()>, scrolled: f32) -> Vec<Node> {
         let renderer = headless_renderer();
@@ -114,7 +135,9 @@ mod tests {
     /// higher: text, pictures and what lies in a stack no less than buttons.
     #[test]
     fn everything_in_a_scrolled_area_reports_where_it_is_shown() {
+        let text = cosmic::iced::widget::text_editor::Content::with_text("[Image 1]");
         let mut element: Element<'_, ()> = widget::column::with_children([
+            chip_editor(&text, widget::button::text("Chip").on_press(()).into()),
             widget::text("Plain").into(),
             fade_text("Faded").accessible_name("Its full name").into(),
             widget::icon::from_name("go-up-symbolic").size(16).into(),
@@ -151,6 +174,97 @@ mod tests {
         for ((role, still), (_, scrolled)) in still.iter().zip(&scrolled) {
             assert_eq!(scrolled.y0, still.y0 - 30.0, "{role:?}");
             assert_eq!(scrolled.x0, still.x0, "{role:?}");
+        }
+    }
+
+    /// What a wrapper holds is told how far it is scrolled whatever it is
+    /// asked: a finger's place and a menu's are the window's, not the page's.
+    #[test]
+    fn what_a_wrapper_holds_knows_how_far_it_is_scrolled() {
+        let text = cosmic::iced::widget::text_editor::Content::with_text("[Image 1]");
+        let held = || leaf::<()>(Size::new(20.0, 10.0), Vec::new());
+        let wrapped: [(&str, bool, (Element<'_, ()>, Visits)); 5] = [
+            ("a split line", false, {
+                let (held, visits) = held();
+                (split_line(held, widget::text("End")).into(), visits)
+            }),
+            ("a pane's toolbar", true, {
+                let (held, visits) = held();
+                (pane_toolbar(widget::text("Work")).push(held).into(), visits)
+            }),
+            ("labelled controls", true, {
+                let (held, visits) = held();
+                (
+                    labeled_controls(widget::text("Name"), [held]).into(),
+                    visits,
+                )
+            }),
+            ("a covering layer", true, {
+                let (held, visits) = held();
+                (
+                    crate::interaction::covering_layer(widget::text("Under").into(), held),
+                    visits,
+                )
+            }),
+            ("a chip in an editor", true, {
+                let (held, visits) = held();
+                (chip_editor(&text, held), visits)
+            }),
+        ];
+        let mut renderer = headless_renderer();
+        let offset = Vector::new(12.0, 30.0);
+        for (wrapper, raises, (mut element, visits)) in wrapped {
+            let mut tree = Tree::new(element.as_widget());
+            let node = element.as_widget_mut().layout(
+                &mut tree,
+                &renderer,
+                &layout::Limits::new(Size::ZERO, Size::new(400.0, 400.0)),
+            );
+            let layout = Layout::new(&node).with_virtual_offset(offset);
+            let viewport = layout.bounds();
+            element
+                .as_widget_mut()
+                .operate(&mut tree, layout, &renderer, &mut Traverse);
+            element.as_widget_mut().update(
+                &mut tree,
+                &Event::Mouse(mouse::Event::CursorLeft),
+                layout,
+                mouse::Cursor::Unavailable,
+                &renderer,
+                &mut clipboard::Null,
+                &mut Shell::new(&mut Vec::new()),
+                &viewport,
+            );
+            element.as_widget().mouse_interaction(
+                &tree,
+                layout,
+                mouse::Cursor::Unavailable,
+                &viewport,
+                &renderer,
+            );
+            element.as_widget().draw(
+                &tree,
+                &mut renderer,
+                &cosmic::Theme::default(),
+                &renderer::Style::default(),
+                layout,
+                mouse::Cursor::Unavailable,
+                &viewport,
+            );
+            element
+                .as_widget_mut()
+                .overlay(&mut tree, layout, &renderer, &viewport, Vector::ZERO);
+            for kind in ["operate", "update", "mouse_interaction", "draw", "overlay"] {
+                if kind == "overlay" && !raises {
+                    continue;
+                }
+                let offsets = visits.offsets(kind);
+                assert!(!offsets.is_empty(), "{wrapper}: {kind}");
+                assert!(
+                    offsets.iter().all(|told| *told == offset),
+                    "{wrapper}: {kind} told {offsets:?}"
+                );
+            }
         }
     }
 

@@ -2777,7 +2777,11 @@ impl<Message> Widget<Message, Theme, Renderer> for Layers<'_, Message> {
         if self.front_exclusive || self.front_holds_focus {
             return self.children[1].as_widget_mut().overlay(
                 &mut tree.children[1],
-                layout.children().nth(1).expect("front layer"),
+                layout
+                    .children()
+                    .nth(1)
+                    .expect("front layer")
+                    .with_virtual_offset(layout.virtual_offset()),
                 renderer,
                 viewport,
                 translation,

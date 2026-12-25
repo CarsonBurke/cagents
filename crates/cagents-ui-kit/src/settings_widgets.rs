@@ -668,9 +668,20 @@ mod tests {
         ];
         let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
         let window = Rectangle::with_size(Size::new(400.0, 200.0));
+        // Every other one has a description, which is another widget.
+        let described = |label: &str| {
+            SWITCHES
+                .iter()
+                .skip(1)
+                .step_by(2)
+                .any(|name| *name == label)
+        };
         let mut settings: Vec<_> = SWITCHES
             .into_iter()
-            .map(|label| toggle(label, "", false, move |_| label))
+            .map(|label| {
+                let detail = if described(label) { "What it does" } else { "" };
+                toggle(label, detail, false, move |_| label)
+            })
             .collect();
         settings.push(choice(
             "Code colors",
@@ -727,7 +738,17 @@ mod tests {
                     .then(|| (node.role(), node.label().map(str::to_owned), at))
             })
             .collect();
-        assert!(controls.iter().any(|(role, ..)| *role == Role::Switch));
+        for with_description in [false, true] {
+            assert!(
+                controls.iter().any(|(role, label, _)| {
+                    *role == Role::Switch
+                        && label
+                            .as_deref()
+                            .is_some_and(|label| described(label) == with_description)
+                }),
+                "{controls:?}"
+            );
+        }
         assert!(controls.iter().any(|(role, ..)| *role == Role::ComboBox));
         for (role, label, position) in controls {
             let mut messages = Vec::new();
