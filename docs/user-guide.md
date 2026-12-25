@@ -518,8 +518,8 @@ The Source control, Files and Search views:
   A running Git command keeps its progress and blocks another command in that
   worktree until it finishes, including after leaving and returning. Files you
   stage or unstage during a push or fetch, or while others are being staged,
-  wait their turn instead. **Cancel** stops a commit, push or fetch, though not
-  yet in a worktree on another device. Cancelling a pull stops its fetch; once
+  wait their turn instead. **Cancel** stops a commit, push, pull or fetch, though
+  not yet in a worktree on another device. Cancelling a pull stops its fetch; once
   the commits have arrived, Git has ten seconds to finish joining them. After
   that it is stopped, and a rebase or merge left half done is undone, unless
   tracked files changed during a rebase, which undoing would reset. If only a
@@ -722,18 +722,23 @@ running. When GitHub hasn't said whether it can be merged, the page says that.
 
 Merging asks first. The question names the branch, the commit and everything
 that stands against it, and shows the commit message, which you can edit. Lines
-crediting an AI are left out; **Put back** adds them again. When something
-stands against it, choose **Merge anyway** as well. Commits that came after the
-page or row was read count as that too. So does a change in the last ten minutes
-while GitHub lists no checks, because some may still start. After that, the
-question says "No checks". The merge uses the way your repository offers first: a
-squash, a merge commit or a rebase.
+crediting an AI are left out; **Put back** adds them again. Closing the question
+keeps your edit until the pull request has merged, also through a restart, and
+shows it when you ask again. **Use GitHub's text** leaves it for what GitHub
+suggests. If GitHub has changed what you edited, its text shows instead and
+**Use your edit** brings yours back.
+
+When something stands against it, choose **Merge anyway** as well. Commits that
+came after the page or row was read count as that too. So does a change in the
+last ten minutes while GitHub lists no checks, because some may still start.
+After that, the question says "No checks". The merge uses the way your
+repository offers first: a squash, a merge commit or a rebase.
 
 The question reads the checks and reviews from GitHub as it opens, and again
 right before it merges. If they can't be read, it says so and merges nothing.
 When nothing stands against the merge, `Enter` merges and `Escape` cancels.
-Otherwise, or when you pressed a key before GitHub answered, the keyboard starts
-on the way out.
+Otherwise, when an earlier edit of the message is back or offered, or when you
+pressed a key before GitHub answered, the keyboard starts on **Cancel**.
 
 What you confirmed is what merges. If commits, a different base branch, a new
 failure or a new request for changes came in the meantime, nothing is merged and
@@ -3049,8 +3054,7 @@ provider image block or a file explicitly selected in the composer. For remote
 chats, local paths belong to the selected device; a matching filename
 on the UI computer does not identify the same artifact.
 Concrete remote image links open a read-only gallery on the selected device's
-bytes. Loading can be cancelled, and remote files cannot be opened in a local
-external viewer. Missing files and preview-capacity errors report the device
+bytes. Loading can be cancelled. Missing files and preview-capacity errors report the device
 and path so the producer can supply a concrete supported image.
 
 ### Copy, find and attach in a chat
@@ -3170,8 +3174,9 @@ provider keeps no queue and the chat was holding it, it is sent once the chat
 is ready, as after **Reconnect**. A chat whose provider had already stopped is
 not started again unasked, and neither is the chat of an agent started with
 `cagents agent spawn`: its pane rejoins the agent when the daemon still runs
-it, and keeps **Reconnect** otherwise. A window opened on another device does
-not reconnect its chats by itself; use **Reconnect** there.
+it, and keeps **Reconnect** otherwise. A window opened on another device
+reconnects by itself only the chats that device still runs; use **Reconnect**
+for the others.
 Transcripts use a private disk-backed cache and pageable display windows; use
 **Load earlier history** to go back and **New activity**, shown when something
 arrives below where you are reading, to jump to the latest. The cache is not a

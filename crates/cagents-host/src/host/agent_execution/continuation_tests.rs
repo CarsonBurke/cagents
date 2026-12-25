@@ -692,10 +692,19 @@ impl Limited {
     }
 
     /// Shows the window the process the conversation moved to, as its pane
-    /// does once that names it.
+    /// does once that names it. A test can learn the name before the process
+    /// is published, which the daemon refuses as something to ask again.
     fn show(&self, successor: TerminalId) {
-        let session = self.session(successor);
-        process_request(&self.host, WINDOW, ClientRequest::ChatAttach { session }).unwrap();
+        eventually("the pane showing the conversation", || {
+            let session = self.session(successor);
+            match process_request(&self.host, WINDOW, ClientRequest::ChatAttach { session }) {
+                Ok(_) => true,
+                Err(error) => {
+                    assert!(error.retryable, "{error:?}");
+                    false
+                }
+            }
+        });
     }
 }
 
@@ -2185,7 +2194,8 @@ fn an_agents_stopped_run_waits_for_what_a_person_lined_up() {
     assert_eq!(agent.chat.prompts().len(), 3, "it is asked to go on once");
 }
 
-/// The same where the limit was gone again before the stop was followed.
+/// The same where the limit was gone again before the stop was followed. A
+/// window that never sends the message doesn't leave the run waiting for good.
 #[test]
 fn a_held_run_no_limit_stops_any_more_waits_for_what_a_person_lined_up() {
     if isolated("host::agent_execution::continuation::tests::a_held_run_no_limit_stops_any_more_waits_for_what_a_person_lined_up").is_some() {
@@ -2207,8 +2217,14 @@ fn a_held_run_no_limit_stops_any_more_waits_for_what_a_person_lined_up() {
     let until = after(stopped, FOLLOW_UP_FIRST);
     assert_eq!(look(after(stopped, RETRY)), Some(until));
     assert!(agent.is_held(run));
-    look(until);
+    // The message is still lined up. The run goes on, rather than ending at
+    // the limit it was held for.
+    assert_eq!(look(until), None);
     assert!(!agent.is_held(run));
+    agent.assert_succeeded(run);
+    let prompts = agent.chat.prompts();
+    assert_eq!(prompts.len(), 3, "{prompts:?}");
+    assert!(prompts[2].contains(chat::CARRY_ON), "{prompts:?}");
 }
 
 /// A window sends what it holds at a model's limit, which another model can
