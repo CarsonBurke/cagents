@@ -450,6 +450,8 @@ JOBS = (
                        ".github/workflows/release-canary.yml")),
         Suite("qualify tested main", "tests/qualify_main.py",
               sources=(".github/workflows/qualify-main.yml",)),
+        Suite("retry unacquired macOS qualification", "tests/retry_macos_qualify.py",
+              sources=(".github/workflows/retry-macos-qualify.yml",)),
         Suite("update status", "tests/release_status.py",
               sources=("scripts/release-status", "scripts/release-metadata", "scripts/script_loader.py",
                        "scripts/release-actions", "scripts/release-github-tags.sh", "scripts/publish-release",
