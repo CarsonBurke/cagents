@@ -481,7 +481,10 @@ type into a terminal, set a conversation's permission mode and settings, stop
 or operate an agent from its conversation, manage provider accounts, attach
 files to the first message of an agent it starts, and use the daemon's other
 workspace, file and lifecycle requests. An agent it acts on this way isn't
-taken over: it keeps its owner and its owner's controls. Its permission is read
+taken over: it keeps its owner and its owner's controls. One it gives a wider
+mode or more allowed rules than a limited owner may have takes no more prompts
+or answers from that owner, whose waiting prompts end unsent, until the person
+chooses its mode or the owner has Full permission too. Its permission is read
 again on every request, so a session whose mode is lowered loses this at once.
 Each such change is written to the daemon log with the agent's lineage, and a
 request that names an authority must carry the session's own, so commands,
