@@ -48,11 +48,13 @@ pub(super) use upgrade::{
 };
 pub(super) mod codex_reconnect;
 mod console_relaunch;
+mod crashed;
 mod stopped_login;
 pub(super) use console_relaunch::{
     checkpoint as console_checkpoint, end_unpaired as end_unpaired_console, matched_cli,
     require_ended as require_console_ended,
 };
+pub(in crate::host) use crashed::{CrashResume, crash_resume};
 #[cfg(test)]
 pub(super) mod console_relaunch_tests;
 #[cfg(test)]
@@ -2344,7 +2346,7 @@ fn publication_refusal(
     proof: &HostSessionProof,
     reservation_id: TerminalId,
     reservation: &Session,
-    replacing_login: Option<&CloseTarget>,
+    replacing_failed: Option<&CloseTarget>,
 ) -> Option<ProtocolError> {
     const MESSAGE: &str = "Native startup ownership changed before attachment publication";
     let transient = state.shutting_down()
@@ -2352,7 +2354,7 @@ fn publication_refusal(
         || state.proof() != proof
         || state.chats.get(&session.id).is_some_and(|current| {
             current.handle().owns_work()
-                && !replacing_login.is_some_and(|owner| owner.replaces_completed(current))
+                && !replacing_failed.is_some_and(|owner| owner.replaces_completed(current))
         });
     if transient {
         Some(retryable_unavailable(MESSAGE))

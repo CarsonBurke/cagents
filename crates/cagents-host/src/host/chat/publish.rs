@@ -91,18 +91,16 @@ pub(super) fn start_publishing(
         return Err(error(PROJECT_NOT_CHOSEN));
     }
     let restart_launch = upgrade_restart.map(|restart| restart.launch);
-    let login_resume = direct_resume.is_some_and(|(_, resume, _)| resume.login_refusal);
-    let parked_resume =
-        direct_resume.is_some_and(|(_, resume, _)| resume.parked_settings.is_some());
-    let parked_codex_direct = parked_resume && session.launch.provider == Provider::Codex;
-    let replacing_login =
-        direct_resume.and_then(|(owner, resume, _)| resume.login_refusal.then_some(owner));
+    let restores_stopped = direct_resume.is_some_and(|(_, resume, _)| resume.restores_stopped());
+    let codex_direct = restores_stopped && session.launch.provider == Provider::Codex;
+    let crashed_resume = direct_resume.filter(|(_, resume, _)| resume.crashed());
+    let replacing_failed =
+        direct_resume.and_then(|(owner, resume, _)| resume.replaces_failed().then_some(owner));
     if let Some((original, _, _)) = direct_resume {
         original.require_current(host)?;
         direct_resume_account(&original.handle)?;
     }
-    let antigravity_policy = if (login_resume || parked_resume)
-        && session.launch.provider == Provider::Antigravity
+    let antigravity_policy = if restores_stopped && session.launch.provider == Provider::Antigravity
     {
         Some(direct_resume
                 .and_then(|(original, _, _)| original.handle.stopped_antigravity_policy())
@@ -124,7 +122,7 @@ pub(super) fn start_publishing(
             "This conversation was stopped for the update, and this start cannot continue it. Its saved files are kept; nothing was restarted.",
         ));
     }
-    if (login_resume || parked_resume || reconnect.is_some_and(|reopen| reopen.parked.is_some()))
+    if (restores_stopped || reconnect.is_some_and(|reopen| reopen.parked.is_some()))
         && super::super::agent_execution::mailbox::defers_for_update(host)
     {
         return Err(retryable_unavailable(
@@ -132,7 +130,7 @@ pub(super) fn start_publishing(
         ));
     }
     let login_registry = direct_resume
-        .filter(|(_, resume, _)| resume.login_refusal && resume.source.launch.session_id.is_none())
+        .filter(|(_, resume, _)| resume.signs_in() && resume.source.launch.session_id.is_none())
         .map(|_| super::super::agent_execution::registry(host).map_err(retryable_unavailable))
         .transpose()?;
     // One whose helper was killed leaves a record that reads as an owner.
@@ -192,7 +190,7 @@ pub(super) fn start_publishing(
         &session,
         source.as_ref(),
         retrying,
-        replacing_login,
+        replacing_failed,
     )?;
     if let Some(pane) = reconnect.and_then(|reconnect| reconnect.pane.as_ref()) {
         require_direct_resume_pane(host, pane)?;
@@ -503,7 +501,7 @@ pub(super) fn start_publishing(
     let mut resume_launch = None;
     let mut resume_environment = None;
     if let Some((original, resume, _)) = direct_resume
-        && (resume.permission_mode.is_some() || resume.login_refusal || parked_resume)
+        && (resume.permission_mode.is_some() || restores_stopped)
     {
         let mut launch = recorded_process_launch.clone();
         if let Some(mode) = &resume.permission_mode
@@ -513,12 +511,14 @@ pub(super) fn start_publishing(
                 "The stopped conversation's permission mode cannot be restored.",
             ));
         }
-        if let Some(settings) = &resume.parked_settings
-            && session.launch.provider == Provider::Antigravity
+        // A Codex thread is asked for its own as it is taken up again.
+        if let Some(settings) = resume.settings()
+            && launch.provider != Provider::Codex
         {
+            let provider = launch.provider;
             super::super::agent_execution::settings::apply_recorded_model_settings(
                 &mut launch.recipe,
-                Provider::Antigravity,
+                provider,
                 settings.model.as_deref(),
                 settings.reasoning.as_deref(),
             );
@@ -658,7 +658,7 @@ pub(super) fn start_publishing(
         }
         _ => None,
     };
-    if (reconnect.is_some() || parked_codex_direct) && owned_socket.is_none() {
+    if (reconnect.is_some() || codex_direct) && owned_socket.is_none() {
         return Err(retryable_unavailable(
             "The agent's Codex listener is still serving or cannot be restarted",
         ));
@@ -700,7 +700,7 @@ pub(super) fn start_publishing(
         && source.is_none()
         && direct_resume
             .as_ref()
-            .is_none_or(|(_, resume, _)| resume.parked_settings.is_none())
+            .is_none_or(|(_, resume, _)| resume.settings().is_none())
         && process_launch.session_id.is_some()
         && process_launch.provider != Provider::Codex
         && let Some((model, effort)) = recorded_agent_model_settings_for_resume(
@@ -717,7 +717,27 @@ pub(super) fn start_publishing(
         );
     }
     let (mut spec, mut adapter) = if let Some(owned_socket) = owned_socket {
-        chat::protocol::codex::create_with_listener_for_start(&process_launch, owned_socket)
+        if let Some((original, resume, _)) = crashed_resume {
+            // The stopped chat was admitted with a policy. Ask for it by name:
+            // Codex alone restores only some of what changed in the chat.
+            let policy = original.handle.stopped_codex_policy().ok_or_else(|| {
+                retryable_unavailable(
+                    "The stopped Codex conversation's permissions could not be verified. The draft is kept.",
+                )
+            })?;
+            let settings = resume.settings().cloned();
+            let (model, reasoning) =
+                settings.map_or((None, None), |settings| (settings.model, settings.reasoning));
+            chat::protocol::codex::create_with_listener_after_crash(
+                &process_launch,
+                owned_socket,
+                policy,
+                model,
+                reasoning,
+            )
+        } else {
+            chat::protocol::codex::create_with_listener_for_start(&process_launch, owned_socket)
+        }
     } else if source.is_some() {
         chat::protocol::create_for_terminal_handoff(&process_launch)
     } else if let Some(policy) = &antigravity_policy {
@@ -785,7 +805,7 @@ pub(super) fn start_publishing(
         (None, Some((_, opened))) => Some(Arc::new(chat::protocol::ExecutionContext::new(Some(
             opened.directory.clone(),
         )))),
-        (None, None) if remote || login_resume => Some(Arc::new(
+        (None, None) if remote || replacing_failed.is_some() => Some(Arc::new(
             chat::protocol::ExecutionContext::capture_for_start(&spec.working_directory)
                 .map_err(setup_error)?,
         )),
@@ -860,7 +880,7 @@ pub(super) fn start_publishing(
                 ));
             }
             if record.handle().owns_work()
-                && !replacing_login.is_some_and(|owner| owner.replaces_completed(record))
+                && !replacing_failed.is_some_and(|owner| owner.replaces_completed(record))
             {
                 if record.session().launch.provider != session.launch.provider
                     || record.session().launch.recipe != session.launch.recipe
@@ -906,7 +926,7 @@ pub(super) fn start_publishing(
             launch.session_id = record.handle().session_id();
             if same_conversation(&launch, &session.launch)
                 && record.handle().owns_work()
-                && !replacing_login.is_some_and(|owner| owner.replaces_completed(record))
+                && !replacing_failed.is_some_and(|owner| owner.replaces_completed(record))
             {
                 return Err(retryable_unavailable(
                     "This exact conversation already has a daemon writer or unconfirmed backend work; attach to its existing chat",
@@ -1292,7 +1312,7 @@ pub(super) fn start_publishing(
             );
         } else if let Some(context) = execution
             .as_ref()
-            .filter(|_| agent_directory.is_some() || login_resume)
+            .filter(|_| agent_directory.is_some() || replacing_failed.is_some())
         {
             managed_startup = Some(retained_actor::Startup {
                 source: startup_source.clone(),
@@ -1311,6 +1331,12 @@ pub(super) fn start_publishing(
                 }),
                 failed_close: None,
             });
+        }
+        if crashed_resume.is_some() {
+            crashed::starting(
+                &mut host.lock().unwrap_or_else(|p| p.into_inner()),
+                &requested_source,
+            );
         }
         // Capture Claude Code's sandbox.enabled state before spawning the
         // provider process and off `HostMutex<HostState>`, closing both the
@@ -1440,10 +1466,12 @@ pub(super) fn start_publishing(
                     })
                     .and_then(|()| confirm_reopened_conversation(host, &handle, &session))
                     .and_then(|()| {
-                        if parked_codex_direct {
+                        // A crashed one's own connection checked what it
+                        // reopened with against what was asked for.
+                        if codex_direct && crashed_resume.is_none() {
                             require_codex_idle_policy(&original.handle, &handle)?;
                         }
-                        if (resume.login_refusal || resume.parked_settings.is_some())
+                        if resume.restores_stopped()
                             && let Some(mode) = &resume.permission_mode
                             && handle.permission_mode().as_ref() != Some(mode)
                         {
@@ -1603,7 +1631,7 @@ pub(super) fn start_publishing(
             &proof,
             reservation_id,
             &reservation,
-            replacing_login,
+            replacing_failed,
         ) {
             let retain = state.shutting_down() && remote && !state.has_committed_upgrade();
             drop(state);
@@ -1657,7 +1685,7 @@ pub(super) fn start_publishing(
         let mut learned_login_identity = false;
         let mut accepted_login_prompt = None;
         if let Some((original, requested, retry_origin)) = direct_resume {
-            if requested.login_refusal || requested.parked_settings.is_some() {
+            if requested.restores_stopped() {
                 let Some(ServerResponse::ChatAttached { snapshot, .. }) = &response else {
                     unreachable!("direct login recovery requires a confirmed snapshot");
                 };
@@ -1671,19 +1699,18 @@ pub(super) fn start_publishing(
                     return Err(retryable_unavailable(failure));
                 }
                 if requested
-                    .parked_settings
-                    .as_ref()
+                    .settings()
                     .is_some_and(|settings| !settings.matches(snapshot))
                 {
                     drop(state);
                     drop(publication_store);
                     let _ = record.handle().close();
                     return Err(retryable_unavailable(
-                        "The provider did not confirm the paused conversation's model settings",
+                        "The provider did not confirm the stopped conversation's model settings",
                     ));
                 }
             }
-            if !requested.login_refusal
+            if !requested.restores_stopped()
                 && requested.permission_mode.is_some()
                 && original.source.terminal.is_some()
             {
@@ -1809,8 +1836,10 @@ pub(super) fn start_publishing(
             extra.push(reconnect.previous_id());
         }
         super::super::state::forget_deliberate_close_for_reopened(host, id, extra);
-        let previous_park = if parked_codex_direct {
-            direct_resume.map(|(original, _, _)| &original.source)
+        let previous_park = if codex_direct {
+            direct_resume
+                .filter(|_| crashed_resume.is_none())
+                .map(|(original, _, _)| &original.source)
         } else {
             reconnect.and_then(codex_reconnect::Reconnect::parked_previous)
         };

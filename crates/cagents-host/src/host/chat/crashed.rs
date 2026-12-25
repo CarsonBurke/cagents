@@ -1,0 +1,111 @@
+//! Reopening a chat whose provider stopped by itself while this daemon ran.
+//!
+//! The stopped chat keeps the proof that its provider is gone, the permission
+//! mode it last confirmed and its model. A chat missing any of them stays as
+//! it is, to be closed and opened again from its history.
+
+use super::{
+    DirectResume, HostState, ModelSettings, Provider, ResumeBasis, ResumeExecution, Session,
+    SharedHost, chat, direct_resume_source_matches,
+};
+
+pub(super) fn candidate(state: &HostState, source: &Session) -> Option<DirectResume> {
+    let record = state.chats.get(&source.id)?;
+    let handle = record.handle();
+    let current = record.current_session();
+    let provider = source.launch.provider;
+    if source.proof.as_ref() != Some(state.proof())
+        || !direct_resume_source_matches(&current, source)
+        || source.launch.session_id.is_none()
+        || handle.confirmed_session_id() != source.launch.session_id
+        // Its terminal could still write the conversation.
+        || source.terminal.is_some()
+        || record.paired_terminal.is_some()
+        || record.returning_terminal()
+        || !handle.is_completed()
+        || handle.provider_parked()
+        || handle.is_read_only_history()
+        || handle.is_close_only()
+        || handle.actor_identity().is_some()
+        || handle.launch_account_scope().is_err()
+        // Completion alone also covers a server that was only let go of.
+        || current.native_continuity.retains_provider()
+        // A failed sign-in reopens on its own terms.
+        || handle
+            .failure()
+            .is_none_or(|failure| chat::requires_sign_in(provider, &failure))
+    {
+        return None;
+    }
+    #[cfg(target_os = "linux")]
+    if handle.native_exit_pending() {
+        return None;
+    }
+    let permission_mode = match provider {
+        // Restarted into another mode, it can stop before it confirms that
+        // mode, and only the last confirmed one is the person's to go on with.
+        Provider::Antigravity => {
+            let policy = handle.stopped_antigravity_policy()?;
+            let confirmed = handle.permission_mode()?;
+            Some((policy.mode() == confirmed).then_some(confirmed)?)
+        }
+        Provider::Muse => Some(handle.permission_mode()?),
+        // Only Linux proves that a lost server ended.
+        Provider::Codex if cfg!(target_os = "linux") && source.owns_codex_listener() => {
+            handle.stopped_codex_policy()?;
+            None
+        }
+        _ => return None,
+    };
+    let (model, reasoning) = handle.local_model_settings()?;
+    let instance = record.execution_instance();
+    let repeated = state
+        .direct_chat_resumes
+        .get(&source.id)
+        .is_some_and(|resume| match &resume.basis {
+            ResumeBasis::Crashed { repeated, .. } => {
+                // A failed restart leaves this same stopped chat behind.
+                (*repeated && resume.execution == ResumeExecution::Stopped(instance))
+                    || (resume.execution == ResumeExecution::Reopened(instance)
+                        && !handle.ended_a_turn())
+            }
+            _ => false,
+        });
+    Some(DirectResume {
+        source: source.clone(),
+        execution: ResumeExecution::Stopped(instance),
+        permission_mode,
+        basis: ResumeBasis::Crashed {
+            settings: ModelSettings { model, reasoning },
+            repeated,
+        },
+        pane: None,
+    })
+}
+
+/// Whether `source`'s chat can be reopened where it stopped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::host) enum CrashResume {
+    Ready,
+    /// It was already started again after it stopped, and hasn't finished a
+    /// turn since. Only a person asking for it starts it once more.
+    Repeated,
+}
+
+pub(in crate::host) fn crash_resume(host: &SharedHost, source: &Session) -> Option<CrashResume> {
+    let state = host.lock().unwrap_or_else(|p| p.into_inner());
+    match candidate(&state, source)?.basis {
+        ResumeBasis::Crashed { repeated: true, .. } => Some(CrashResume::Repeated),
+        _ => Some(CrashResume::Ready),
+    }
+}
+
+/// The replacement's provider is about to start. Should it not get as far as
+/// taking the chat over, nothing starts another by itself.
+pub(super) fn starting(state: &mut HostState, source: &Session) {
+    if let Some(resume) = state.direct_chat_resumes.get_mut(&source.id)
+        && let ResumeBasis::Crashed { repeated, .. } = &mut resume.basis
+    {
+        *repeated = true;
+    }
+}

@@ -815,23 +815,21 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
-    fn parked_codex_account(test_name: &str, replace_daemon: bool) {
+    const CODEX_THREAD: &str = "72200000-1111-4111-8111-111111111111";
+
+    /// An idle Codex agent on the fixture server, in [`CODEX_THREAD`], that
+    /// has finished its first run.
+    #[cfg(target_os = "linux")]
+    fn codex_agent(
+        host: &SharedHost,
+        mut request: Submit,
+        root: &std::path::Path,
+    ) -> (chat::Session, Handle) {
         use crate::agent_execution::HostedSession;
         use std::os::unix::fs::PermissionsExt;
 
-        let exact = format!("host::chat::capacity::provider_retirement::tests::{test_name}");
-        if agent_execution::tests::isolated(&exact).is_some() {
-            return;
-        }
-        let (mut host, mut request, path) = fixture();
-        let mut host_lease = lease(&host);
-        let mut broker = notifications(&host);
-        let root = path.parent().unwrap();
         std::fs::write(root.join(".cagents-fixture-root"), "").unwrap();
         let home = root.join("home/.codex");
-        let alternate = root.join("home/alternate-codex");
-        std::fs::create_dir(&alternate).unwrap();
-        std::fs::write(alternate.join("fixture-idle-goal.json"), "null").unwrap();
         let program = root.join("bin/codex");
         let peer = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../tests/fixtures/codex-tool-rows.py");
@@ -849,7 +847,7 @@ exec /usr/bin/python3 -I "{}" "$@" 2>>"$CAGENTS_TOOL_ROWS_FIXTURE_ROOT/codex.std
         )
         .unwrap();
         std::fs::set_permissions(program, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let thread = "72200000-1111-4111-8111-111111111111";
+        let thread = CODEX_THREAD;
         std::fs::write(
             home.join("fixture-turn.json"),
             serde_json::json!({"threadId":thread,"name":"Idle Codex","items":[],"answer":"Done."})
@@ -863,15 +861,15 @@ exec /usr/bin/python3 -I "{}" "$@" 2>>"$CAGENTS_TOOL_ROWS_FIXTURE_ROOT/codex.std
             unreachable!();
         };
         spec.provider = Provider::Codex;
-        let accepted = agent_execution::submit(&host, &Authority::default(), request).unwrap();
-        let run = settled(&host, accepted.run.id);
+        let accepted = agent_execution::submit(host, &Authority::default(), request).unwrap();
+        let run = settled(host, accepted.run.id);
         assert_eq!(
             run.state,
             State::Succeeded,
             "{run:?}\n{}",
             std::fs::read_to_string(root.join("codex.stderr")).unwrap_or_default()
         );
-        let agent = agent_execution::registry(&host)
+        let agent = agent_execution::registry(host)
             .unwrap()
             .lock()
             .unwrap()
@@ -887,6 +885,130 @@ exec /usr/bin/python3 -I "{}" "$@" 2>>"$CAGENTS_TOOL_ROWS_FIXTURE_ROOT/codex.std
         };
         assert_eq!(handle.confirmed_session_id().as_deref(), Some(thread));
         super::super::require_reproducible_codex_account(&source, &handle).unwrap();
+        (source, handle)
+    }
+
+    /// A message, a press and `cagents resume` all wait for proof that the old
+    /// server is gone, and the next one must take up the same permissions.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_crashed_codex_reopens_once_its_owner_is_gone_with_the_same_permissions() {
+        use crate::daemon::holder_registry::{self as registry, Kind};
+        use crate::host::chat::{CrashResume, crash_resume};
+
+        struct Stopped(i32);
+        impl Drop for Stopped {
+            fn drop(&mut self) {
+                unsafe { libc::kill(self.0, libc::SIGKILL) };
+            }
+        }
+
+        if agent_execution::tests::isolated("host::chat::capacity::provider_retirement::tests::a_crashed_codex_reopens_once_its_owner_is_gone_with_the_same_permissions").is_some() {
+            return;
+        }
+        let (host, request, path) = fixture();
+        let host_lease = lease(&host);
+        let broker = notifications(&host);
+        let root = path.parent().unwrap();
+        let home = root.join("home/.codex");
+        let (source, handle) = codex_agent(&host, request, root);
+        let current = || host.lock().unwrap().chats[&source.id].current_session();
+        let resume = || {
+            crate::host::chat::process(
+                &host,
+                17,
+                ClientRequest::ChatResumeDirect {
+                    source: current(),
+                    execution_environment: Default::default(),
+                },
+            )
+        };
+        let resumed = || std::fs::read_to_string(home.join("fixture-resume-audit")).unwrap();
+        assert_eq!(crash_resume(&host, &current()), None);
+
+        // The server is gone, but what owned it can't say so yet.
+        let owner = registry::recovery_candidate(
+            &registry::socket(&registry::directory(Kind::Native).unwrap(), source.id),
+            Kind::Native,
+        )
+        .unwrap()
+        .unwrap();
+        let holder = Stopped(owner.holder.pid);
+        unsafe {
+            libc::kill(owner.holder.pid, libc::SIGSTOP);
+            libc::kill(owner.root.pid, libc::SIGKILL);
+        }
+        agent_execution::tests::eventually(
+            || handle.failure().is_some(),
+            "the chat did not notice that its server crashed",
+        );
+        handle.settle_lost_native_owner();
+        assert_eq!(crash_resume(&host, &current()), None);
+        assert!(resume().is_err());
+        assert_eq!(resumed(), "");
+
+        drop(holder);
+        agent_execution::tests::eventually(
+            || {
+                handle.settle_lost_native_owner();
+                crash_resume(&host, &current()) == Some(CrashResume::Ready)
+            },
+            "the crashed chat never became ready to reopen",
+        );
+
+        // The next server would let the agent do more than the last one did.
+        let permissions = home.join("fixture-permissions.json");
+        std::fs::write(
+            &permissions,
+            r#"{"approvalPolicy":"never","sandbox":{"type":"dangerFullAccess"}}"#,
+        )
+        .unwrap();
+        assert!(resume().is_err());
+        assert!(
+            host.lock().unwrap().chats[&source.id]
+                .handle()
+                .same_actor(&handle)
+        );
+        std::fs::remove_file(permissions).unwrap();
+        // That was the one start this crash allows without the person.
+        agent_execution::tests::eventually(
+            || crash_resume(&host, &current()) == Some(CrashResume::Repeated),
+            "the failed attempt was not counted",
+        );
+
+        let ServerResponse::ChatAttached { session, snapshot } = resume().unwrap() else {
+            panic!("the crashed Codex chat did not reopen");
+        };
+        assert_eq!(session.id, source.id);
+        assert!(!snapshot.exited);
+        let successor = host.lock().unwrap().chats[&source.id].handle();
+        assert!(!successor.same_actor(&handle));
+        assert_eq!(
+            successor.confirmed_session_id().as_deref(),
+            Some(CODEX_THREAD)
+        );
+        assert_eq!(resumed(), format!("{CODEX_THREAD}\n").repeat(2));
+        crate::host::finish_chat_shutdown(&host).unwrap();
+        drop(broker);
+        drop(host_lease);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn parked_codex_account(test_name: &str, replace_daemon: bool) {
+        let exact = format!("host::chat::capacity::provider_retirement::tests::{test_name}");
+        if agent_execution::tests::isolated(&exact).is_some() {
+            return;
+        }
+        let (mut host, request, path) = fixture();
+        let mut host_lease = lease(&host);
+        let mut broker = notifications(&host);
+        let root = path.parent().unwrap();
+        let home = root.join("home/.codex");
+        let alternate = root.join("home/alternate-codex");
+        std::fs::create_dir(&alternate).unwrap();
+        std::fs::write(alternate.join("fixture-idle-goal.json"), "null").unwrap();
+        let (source, handle) = codex_agent(&host, request, root);
+        let thread = CODEX_THREAD;
 
         agent_execution::tests::eventually(
             || {

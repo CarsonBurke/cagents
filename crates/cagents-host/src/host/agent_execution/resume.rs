@@ -1018,8 +1018,21 @@ fn reopen_at(
             boot: None,
         });
     }
+    let crashed = (basis != Basis::Boot)
+        .then(|| super::super::chat::crash_resume(host, source))
+        .flatten();
+    if crashed == Some(super::super::chat::CrashResume::Repeated)
+        && !matches!(basis, Basis::Explicit(_))
+    {
+        return Err(format!(
+            "{} stopped again before it finished a turn, so it was not started once more. Press Resume chat in its pane, or run `cagents resume {}`, then send the message again",
+            source.launch.provider.label(),
+            source.id
+        ));
+    }
     if basis != Basis::Boot
-        && (super::super::chat::can_resume_stopped_login(host, source)
+        && (crashed.is_some()
+            || super::super::chat::can_resume_stopped_login(host, source)
             || super::super::chat::can_resume_parked_direct(host, source))
     {
         let response = super::super::chat::resume_direct(
