@@ -1105,6 +1105,8 @@ mod tests {
         snapshot.capabilities.send_queued_now = true;
         snapshot.queued_messages = vec![chat::QueuedMessage::new("a".into(), "Next".into())];
         show_chat_snapshot_for_test(&mut chat.app, chat.card, snapshot);
+        // Opening its pane, by no press of the pointer, rested the send key.
+        chat.runtime().queue_key_rests.set(None);
         assert!(chat.runtime().can_send_now());
         chat
     }
