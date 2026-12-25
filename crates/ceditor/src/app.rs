@@ -79,6 +79,9 @@ pub struct Flags {
     pub notification_window: Option<String>,
     /// What the command line named, opened after the saved tabs.
     pub targets: Vec<crate::launch::Target>,
+    /// Whether something waits for what the command line named, so the
+    /// window closes with its last tab.
+    pub closes_with_tabs: bool,
     pub settings_path: PathBuf,
     /// Whether this editor reopens and saves the saved tabs, which only one
     /// editor at a time does.
@@ -633,6 +636,14 @@ impl Tab {
         self.attachment.document = document;
         self.runtime.set_lsp_document(document);
     }
+}
+
+/// What the language server setting does, and where the servers are chosen.
+fn language_servers_detail(settings: &Path) -> String {
+    format!(
+        "Shows errors, completions and hover help for languages whose server is installed. To choose the servers yourself, set language_servers in {}, then restart ceditor.",
+        settings.display()
+    )
 }
 
 /// The GitHub repository a worktree's remotes name, `origin` first, for the
@@ -1207,6 +1218,15 @@ impl Editor {
         {
             return Some(self.update(Message::GoToTab(index)));
         }
+        // Where other editors have a new file. Settings lists only the
+        // shortcut that can be changed.
+        if pressed.is_none()
+            && cagents::settings::parse_shortcut("Ctrl+N").is_ok_and(|chord| {
+                workspace_widget::shortcut_event_matches_unmodified(chord, event)
+            })
+        {
+            return Some(self.update(Message::NewTab));
+        }
         None
     }
 
@@ -1266,6 +1286,8 @@ pub struct Editor {
     tab_history: cagents_ui_kit::tab_history::TabHistory<CardId>,
     /// Tabs closed in this window, the latest last, for reopening.
     closed_tabs: tabs::ClosedTabs,
+    /// What closing the last tab does to the window.
+    last_tab: launched::LastTab,
     settings_reset_confirm: bool,
     settings_path: PathBuf,
     settings_open: bool,
@@ -2230,7 +2252,7 @@ impl Editor {
                     "Semantic diagnostics, completion, and hover. Off by default.",
                     vec![settings_field(
                         "Language-server assistance",
-                        "Semantic diagnostics, completion, and hover. Configure language_servers in the preferences file, then restart ceditor.",
+                        language_servers_detail(&self.settings_path),
                         widget::toggler(self.language_server_assistance)
                             .label("Enable language servers".to_owned())
                             .on_toggle(Message::LanguageServerAssistance)

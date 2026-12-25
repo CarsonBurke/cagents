@@ -2763,6 +2763,9 @@ scripts/run-ceditor-development /path/to/project   # isolated development identi
 - Open tabs, their order, and the active tab restore on launch; explicit paths
   are also opened, and a new session with no paths browses the current
   directory. `ceditor FILE:LINE` or `FILE:LINE:COLUMN` puts the caret there.
+  A path that doesn't exist is reported in the terminal and the others open; if
+  none exists, nothing opens and the command fails. Started without a terminal,
+  as from a file manager, ceditor opens and its notice names the missing path.
   When ceditor can't reopen the saved tabs safely, or can't use its settings
   folder, it says why, leaves them saved, and asks about untitled notes when it
   closes. A saved-tab list it can't make sense of is kept beside the settings
@@ -2770,16 +2773,20 @@ scripts/run-ceditor-development /path/to/project   # isolated development identi
 - While ceditor is open, running `ceditor` again, from a terminal or a file
   manager, opens its paths in that window and raises it instead of starting
   a second editor. A file or folder already open comes forward in its tab.
-  `ceditor --new-instance` opens its paths in a window of their own, which
-  doesn't reopen or save the saved tabs, takes no later launch's paths, and
-  asks about untitled notes when it closes. A tool that waits for its editor
-  to close, such as `git commit` through `EDITOR` or `GIT_EDITOR`, needs
-  `ceditor --new-instance`, since a plain `ceditor` returns once the open
-  window has the file.
+  `ceditor --wait` (`-w`, or `--new-instance`) opens its paths in a window of
+  their own and returns when that closes, which it does with its last tab. If
+  a new notice is showing by then, the window stays until you dismiss it. It
+  doesn't reopen or save the saved tabs, takes no later launch's paths,
+  and asks about unsaved files and untitled notes before it closes. A tool that
+  waits for its editor to close, such as `git commit` through `EDITOR` or
+  `GIT_EDITOR`, needs `ceditor --wait`, since a plain `ceditor` returns once the
+  open window has the file, and says so in the terminal.
 - Drag a tab title to change its saved order. Scroll the wheel while dragging
   to reach offscreen tabs; **Escape** cancels the drag.
-- **Ctrl+T** or the plus control creates an untitled note in a scratch folder
-  next to the editor settings; **Ctrl+S** then chooses where it lives.
+- **Ctrl+T**, **Ctrl+N** or the plus control creates an untitled note in a
+  scratch folder next to the editor settings; **Ctrl+S** then chooses where it
+  lives. **Ctrl+N** stops doing so once it is set to something else in Editor
+  settings.
 - **Ctrl+Shift+S** saves the active file as another file and opens it in a tab
   of its own, unsaved edits included. A file that can't be saved offers the same
   beside the reason and in the prompt when you close the tab. The first file

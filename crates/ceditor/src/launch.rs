@@ -4,7 +4,7 @@
 //! and listens on a socket beside it. A later launch hands its paths, with
 //! any `FILE:LINE` place and the desktop's activation token, to that editor
 //! and exits, so the two never restore and save the same session or keep
-//! two buffers of one file. `--new-instance` opens an editor apart from it
+//! two buffers of one file. `--new-instance`, or `--wait`, opens an editor apart from it
 //! that never takes the lease, so it neither restores nor saves the tabs,
 //! and no later launch opens anything in it: a tool waiting on it, as
 //! `EDITOR`, gets back only what it asked for.
@@ -65,6 +65,91 @@ impl Target {
             path: absolute,
             line: None,
         }
+    }
+}
+
+/// Reads each of `arguments` against `cwd`: the targets to open, and what to
+/// say in the terminal about each one that isn't there or can't be looked at.
+/// Asked before a launch hands anything over, so a mistyped name is told
+/// where it was typed, whether or not a window is already open. Without a
+/// `terminal`, as from a file manager, nobody would read that: every target
+/// opens, and the window's notice names the ones that couldn't.
+pub fn find_targets(
+    arguments: &[PathBuf],
+    cwd: &Path,
+    terminal: bool,
+) -> (Vec<Target>, Vec<String>) {
+    let mut targets = Vec::new();
+    let mut refused = Vec::new();
+    for argument in arguments {
+        let target = Target::parse(argument, cwd);
+        let reason = terminal.then(|| unopenable(argument, &target, cwd));
+        match reason.flatten() {
+            Some(reason) => refused.push(reason),
+            None => targets.push(target),
+        }
+    }
+    (targets, refused)
+}
+
+/// Why `target`, read from `argument`, can't be opened, naming it as it was
+/// typed.
+fn unopenable(argument: &Path, target: &Target, cwd: &Path) -> Option<String> {
+    let error = std::fs::metadata(&target.path).err()?;
+    // A place in a file that isn't there is told as the file. A link whose
+    // own name ends that way is there, whatever it leads to.
+    let named = match argument.to_str().map(split_line) {
+        Some((file, Some(_)))
+            if !file.is_empty() && std::fs::symlink_metadata(&target.path).is_err() =>
+        {
+            Path::new(file)
+        }
+        _ => argument,
+    };
+    let name = named.display();
+    Some(match error.kind() {
+        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory => {
+            if let Some(folder) = missing_folder(named, cwd) {
+                format!("The folder {} doesn't exist.", folder.display())
+            } else if cwd.join(named).is_symlink() {
+                format!("{name} is a link to something that doesn't exist.")
+            } else {
+                format!("{name} doesn't exist.")
+            }
+        }
+        io::ErrorKind::PermissionDenied => {
+            format!("{name} can't be opened. You don't have permission to look in its folder.")
+        }
+        _ => format!("{name} can't be opened: {error}."),
+    })
+}
+
+/// The first folder on the way to `named` that doesn't exist, counting
+/// `named` itself when a trailing slash says it is one.
+fn missing_folder<'a>(named: &'a Path, cwd: &Path) -> Option<&'a Path> {
+    let is_folder = named.as_os_str().as_bytes().ends_with(b"/");
+    named
+        .ancestors()
+        .skip(usize::from(!is_folder))
+        .filter(|folder| !folder.as_os_str().is_empty())
+        .filter(|folder| {
+            std::fs::symlink_metadata(cwd.join(folder.components().as_path()))
+                .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+        })
+        .last()
+        .map(|folder| folder.components().as_path())
+}
+
+/// What a launch that handed over `paths` says in the terminal it was typed
+/// in: otherwise it returns at once with nothing to show for it. A script or
+/// a file manager is told nothing.
+pub const fn handed_over_note(paths: bool, terminal: bool) -> Option<&'static str> {
+    if paths && terminal {
+        Some(
+            "Opened in the ceditor window that's already open. With --wait it opens in a window of its own, and the command returns when that closes.",
+        )
+    } else {
+        None
     }
 }
 
@@ -849,6 +934,133 @@ mod tests {
             Launch::Run(instance) => instance,
             Launch::Forwarded => panic!("the launch was forwarded"),
         }
+    }
+
+    #[test]
+    fn only_a_person_who_named_something_is_told_where_it_opened() {
+        assert!(handed_over_note(true, true).unwrap().contains("--wait"));
+        for (paths, terminal) in [(true, false), (false, true), (false, false)] {
+            assert_eq!(handed_over_note(paths, terminal), None);
+        }
+    }
+
+    /// What `find_targets` refuses of `arguments`, none of them opening.
+    fn refused(cwd: &Path, arguments: &[&str]) -> Vec<String> {
+        let arguments: Vec<PathBuf> = arguments.iter().map(PathBuf::from).collect();
+        let (targets, refused) = find_targets(&arguments, cwd, true);
+        assert!(targets.is_empty());
+        refused
+    }
+
+    #[test]
+    fn a_missing_path_is_told_and_the_others_still_open() {
+        let directory = tempfile::tempdir().unwrap();
+        let cwd = directory.path();
+        std::fs::write(cwd.join("app.rs"), "").unwrap();
+        std::fs::write(cwd.join("log:12"), "").unwrap();
+        std::fs::create_dir(cwd.join("src")).unwrap();
+        let arguments = ["app.rs:3", "app.sr", "log:12", "src"].map(PathBuf::from);
+        let (targets, refused) = find_targets(&arguments, cwd, true);
+        assert_eq!(refused, ["app.sr doesn't exist."]);
+        assert_eq!(
+            targets
+                .iter()
+                .map(|target| (target.path.clone(), target.line.map(|at| at.line)))
+                .collect::<Vec<_>>(),
+            [
+                (cwd.join("app.rs"), Some(3)),
+                (cwd.join("log:12"), None),
+                (cwd.join("src"), None),
+            ]
+        );
+        assert_eq!(find_targets(&[], cwd, true), (Vec::new(), Vec::new()));
+    }
+
+    /// A file manager has no terminal to read a refusal in.
+    #[test]
+    fn without_a_terminal_a_missing_path_is_left_for_the_window_to_tell() {
+        let directory = tempfile::tempdir().unwrap();
+        let cwd = directory.path();
+        std::fs::write(cwd.join("app.rs"), "").unwrap();
+        let arguments = ["gone.rs", "app.rs"].map(PathBuf::from);
+        let paths = |terminal| {
+            let (targets, refused) = find_targets(&arguments, cwd, terminal);
+            let paths: Vec<PathBuf> = targets.into_iter().map(|target| target.path).collect();
+            (paths, refused.len())
+        };
+        assert_eq!(
+            paths(false),
+            (vec![cwd.join("gone.rs"), cwd.join("app.rs")], 0)
+        );
+        assert_eq!(paths(true), (vec![cwd.join("app.rs")], 1));
+    }
+
+    #[test]
+    fn a_missing_path_is_named_as_it_was_typed_or_as_the_folder_that_is_missing() {
+        let directory = tempfile::tempdir().unwrap();
+        let cwd = directory.path();
+        std::fs::create_dir(cwd.join("src")).unwrap();
+        std::fs::write(cwd.join("app.rs"), "").unwrap();
+        let absolute = cwd.join("gone.rs").display().to_string();
+        let absolute_told = format!("{absolute} doesn't exist.");
+        for (argument, told) in [
+            ("missing.rs", "missing.rs doesn't exist."),
+            // The place isn't part of the name, but a colon can be.
+            ("missing.rs:12:3", "missing.rs doesn't exist."),
+            ("notes: today", "notes: today doesn't exist."),
+            ("src/missing.rs", "src/missing.rs doesn't exist."),
+            ("app.rs/inner", "app.rs/inner doesn't exist."),
+            ("lib/deep/a.rs", "The folder lib doesn't exist."),
+            ("src/new/a.rs:4", "The folder src/new doesn't exist."),
+            ("src/new/", "The folder src/new doesn't exist."),
+            (absolute.as_str(), absolute_told.as_str()),
+        ] {
+            assert_eq!(refused(cwd, &[argument]), [told], "{argument}");
+        }
+        assert_eq!(
+            refused(cwd, &["one", "two"]),
+            ["one doesn't exist.", "two doesn't exist."]
+        );
+    }
+
+    #[test]
+    fn a_link_that_leads_nowhere_is_told_as_a_link() {
+        let directory = tempfile::tempdir().unwrap();
+        let cwd = directory.path();
+        for link in ["link", "link:12", "folder"] {
+            std::os::unix::fs::symlink("nowhere", cwd.join(link)).unwrap();
+        }
+        for (argument, told) in [
+            ("link", "link is a link to something that doesn't exist."),
+            ("link:7", "link is a link to something that doesn't exist."),
+            (
+                "link:12",
+                "link:12 is a link to something that doesn't exist.",
+            ),
+            // The link is there, so it isn't told as a missing folder.
+            ("folder/a.rs", "folder/a.rs doesn't exist."),
+        ] {
+            assert_eq!(refused(cwd, &[argument]), [told], "{argument}");
+        }
+    }
+
+    #[test]
+    fn a_path_that_cannot_be_looked_at_is_not_called_missing() {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = tempfile::tempdir().unwrap();
+        let cwd = directory.path();
+        let locked = cwd.join("locked");
+        std::fs::create_dir(&locked).unwrap();
+        std::fs::write(locked.join("a.rs"), "").unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        // Root looks anywhere.
+        if std::fs::metadata(locked.join("a.rs")).is_err() {
+            let told =
+                "locked/a.rs can't be opened. You don't have permission to look in its folder.";
+            assert_eq!(refused(cwd, &["locked/a.rs"]), [told]);
+            assert_eq!(refused(cwd, &["locked/a.rs:3"]), [told]);
+        }
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
     }
 
     #[test]

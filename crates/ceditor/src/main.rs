@@ -11,7 +11,7 @@ mod preferences;
 
 use clap::Parser;
 use cosmic::{Core, app::cosmic::Cosmic, iced};
-use std::path::PathBuf;
+use std::{io::IsTerminal, path::PathBuf};
 
 #[cfg(feature = "development")]
 pub const APPLICATION_ID: &str = "io.github.cagents.ceditor.Development";
@@ -32,15 +32,15 @@ const DEFAULT_LOG_FILTER: &str = "cagents=info,warn";
 #[command(
     version = cagents::version(),
     about,
-    after_help = "Open existing files or folders; FILE:LINE[:COLUMN] puts the caret there. With no paths, restore saved tabs or browse the current directory. While ceditor is open, a later launch opens its paths there and raises its window instead of starting another editor.\nCtrl+T creates an untitled note; Ctrl+O opens a file; Ctrl+Shift+O opens a folder; Ctrl+S saves (or save-as for untitled notes); Ctrl+W closes a tab.\nCtrl+F finds in the open file; Ctrl+H finds and replaces; Ctrl+P opens the quick-open palette; Ctrl+Space requests language-server completions.\nSettings and language-server configuration are independent of cagents."
+    after_help = "Open existing files or folders; FILE:LINE[:COLUMN] puts the caret there. With no paths, restore saved tabs or browse the current directory. While ceditor is open, a later launch opens its paths there and raises its window instead of starting another editor.\nCtrl+T or Ctrl+N creates an untitled note; Ctrl+O opens a file; Ctrl+Shift+O opens a folder; Ctrl+S saves (or save-as for untitled notes); Ctrl+W closes a tab.\nCtrl+F finds in the open file; Ctrl+H finds and replaces; Ctrl+P opens the quick-open palette; Ctrl+Space requests language-server completions.\nSettings and language-server configuration are independent of cagents."
 )]
 struct Arguments {
     /// Existing files or directories to open, each in its own tab
     paths: Vec<PathBuf>,
-    /// Open the paths in a window of their own, which returns when it
-    /// closes, as `EDITOR` requires. It doesn't reopen or save the saved
-    /// tabs, and later launches don't open anything in it
-    #[arg(long)]
+    /// Open the paths in a window of their own and wait until it closes, as
+    /// `EDITOR` requires. It closes with its last tab, doesn't reopen or save
+    /// the saved tabs, and later launches don't open anything in it
+    #[arg(long, short = 'w', visible_alias = "wait")]
     new_instance: bool,
     /// Print the independent settings file path without opening a window
     #[arg(long)]
@@ -89,7 +89,7 @@ fn main() -> std::process::ExitCode {
         success: result.is_ok(),
     });
     match result {
-        Ok(()) => std::process::ExitCode::SUCCESS,
+        Ok(code) => code,
         Err(error) => {
             // Returning the `Result` from `main` instead would render the
             // error with `Debug`, which quotes the message and escapes its
@@ -107,7 +107,7 @@ fn settings_path() -> Result<PathBuf, Box<dyn std::error::Error>> {
         .join("settings.toml"))
 }
 
-fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
+fn run(arguments: Arguments) -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
     use std::os::unix::process::CommandExt;
     if let Some(executable) = cagents::control::staged_editor_executable()? {
         let mut command = std::process::Command::new(executable);
@@ -116,11 +116,18 @@ fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
     }
     let settings_path = settings_path()?;
     let cwd = std::env::current_dir()?;
-    let targets = arguments
-        .paths
-        .iter()
-        .map(|path| launch::Target::parse(path, &cwd))
-        .collect();
+    let terminal = std::io::stderr().is_terminal();
+    let (targets, refused) = launch::find_targets(&arguments.paths, &cwd, terminal);
+    for reason in &refused {
+        eprintln!("{PRODUCT}: {reason}");
+    }
+    if targets.is_empty() && !refused.is_empty() {
+        // Without its paths the launch would open the saved tabs, or raise
+        // the open window, as if nothing had been named. It is a mistyped
+        // name rather than a failed start, so it isn't recorded as one.
+        let _ = cagents::instance::report_ui_startup(&Err(refused.join("\n")));
+        return Ok(std::process::ExitCode::FAILURE);
+    }
     let request = launch::Request::from_environment(targets);
     let mode = if arguments.new_instance {
         launch::Mode::Apart
@@ -137,7 +144,10 @@ fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
             // A launcher waiting on the window hears it is ready: the
             // running editor has the request and raises its window.
             let _ = cagents::instance::report_ui_startup(&Ok(()));
-            return Ok(());
+            if let Some(note) = launch::handed_over_note(!request.targets.is_empty(), terminal) {
+                eprintln!("{PRODUCT}: {note}");
+            }
+            return Ok(std::process::ExitCode::SUCCESS);
         }
         launch::Launch::Run(instance) => instance,
     };
@@ -155,6 +165,7 @@ fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
     let (window_size, window_maximized) = app::opening_window(saved_window);
     let flags = app::Flags {
         notification_window: arguments.notification_window,
+        closes_with_tabs: arguments.new_instance && !request.targets.is_empty(),
         targets: request.targets,
         settings_path,
         owns_session: instance.owns_session,
@@ -209,5 +220,21 @@ fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
     })
     .run()?;
     drop(instance);
-    Ok(())
+    Ok(std::process::ExitCode::SUCCESS)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn waiting_is_asked_for_by_any_of_its_names() {
+        for flag in ["--new-instance", "--wait", "-w"] {
+            let arguments = Arguments::try_parse_from(["ceditor", flag, "a.rs"]).unwrap();
+            assert!(arguments.new_instance, "{flag}");
+            assert_eq!(arguments.paths, [PathBuf::from("a.rs")]);
+        }
+        let plain = Arguments::try_parse_from(["ceditor", "a.rs"]).unwrap();
+        assert!(!plain.new_instance);
+    }
 }

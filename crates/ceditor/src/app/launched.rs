@@ -3,7 +3,50 @@
 use super::*;
 use crate::launch::{Handoff, Target};
 
+/// What closing the last tab does to the window.
+#[derive(Debug, Default)]
+pub(super) enum LastTab {
+    /// Leaves it open and empty, as any editor's.
+    #[default]
+    Stays,
+    /// Something waits for this window, and nothing it named has opened yet.
+    Awaited,
+    /// Closes the window, which is all the waiting command waits for.
+    Closes {
+        /// What the notices said as the first tab opened. Anything added
+        /// since, such as where an edit was kept, is read first.
+        told: Option<String>,
+    },
+}
+
 impl Editor {
+    /// Whether the last tab of a window something waits for has closed, with
+    /// nothing left to ask, save or say.
+    pub(super) fn waited_tabs_done(&self) -> bool {
+        let LastTab::Closes { told } = &self.last_tab else {
+            return false;
+        };
+        self.tabs.is_empty()
+            && !self.modal_open()
+            && self.pending_save_as.is_empty()
+            && self.opening_saved_notes.is_empty()
+            && (self.notice.is_none() || self.notice == *told)
+    }
+
+    /// Closes the window as its own close control does, once an update leaves
+    /// it done; `was_done` says it already was before that update.
+    pub(super) fn close_with_last_tab(&mut self, was_done: bool) -> Task<Message> {
+        if matches!(self.last_tab, LastTab::Awaited) && !self.tabs.is_empty() {
+            self.last_tab = LastTab::Closes {
+                told: self.notice.clone(),
+            };
+        }
+        if was_done || self.exiting || !self.waited_tabs_done() {
+            return Task::none();
+        }
+        self.update(Message::CloseWindow)
+    }
+
     /// Waits for the next request a later launch hands over.
     pub(super) fn next_launch_request(&self) -> Task<Message> {
         let Some(requests) = self.launch_requests.clone() else {

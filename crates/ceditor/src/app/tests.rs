@@ -1477,6 +1477,7 @@ fn editor() -> Editor {
         history: History::default(),
         tab_history: cagents_ui_kit::tab_history::TabHistory::default(),
         closed_tabs: tabs::ClosedTabs::default(),
+        last_tab: launched::LastTab::default(),
         settings_reset_confirm: false,
         settings_path: PathBuf::new(),
         settings_open: false,
@@ -6800,6 +6801,7 @@ fn started(
         Flags {
             notification_window: None,
             targets: Vec::new(),
+            closes_with_tabs: false,
             settings_path: settings_path.to_path_buf(),
             owns_session,
             launch_requests: None,
@@ -7678,6 +7680,38 @@ fn review_chords_stay_with_the_editor_unless_a_review_is_on_screen() {
         app.handle_shortcut(&next, false).is_none(),
         "sidebar closed"
     );
+}
+
+#[test]
+fn the_language_server_setting_names_the_file_to_edit() {
+    let detail = language_servers_detail(Path::new("/home/me/.config/ceditor/settings.toml"));
+    assert!(
+        detail.contains("language_servers in /home/me/.config/ceditor/settings.toml,"),
+        "{detail}"
+    );
+}
+
+#[test]
+fn control_n_starts_a_note_unless_it_is_set_to_something_else() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = configured(&directory);
+    let chord = character_key("n", keyboard::key::Code::KeyN);
+    // As Ctrl+T does, also from a text field.
+    for (captured, notes) in [(false, 1), (true, 2)] {
+        assert!(app.handle_shortcut(&chord, captured).is_some());
+        assert_eq!(app.tabs.len(), notes);
+    }
+
+    app.shortcuts.toggle_sidebar = "Ctrl+N".into();
+    assert!(app.sidebar_open);
+    drop(app.handle_shortcut(&chord, false));
+    assert!(!app.sidebar_open);
+    assert_eq!(app.tabs.len(), 2);
+
+    app.shortcuts.toggle_sidebar = crate::preferences::EditorShortcuts::default().toggle_sidebar;
+    app.shortcuts.new_tab = "Ctrl+N".into();
+    drop(app.handle_shortcut(&chord, false));
+    assert_eq!(app.tabs.len(), 3, "one note, not one for each");
 }
 
 #[test]
@@ -9617,6 +9651,83 @@ fn save_and_close_closes_the_note_it_saves() {
     assert!(app.tabs.is_empty(), "the saved note is not reopened");
     assert_eq!(app.closing, None);
     assert!(!scratch.exists());
+}
+
+/// A window something waits for, as `--wait` opens, with the note Ctrl+T
+/// starts in it.
+fn waited_note(directory: &tempfile::TempDir) -> (Editor, CardId) {
+    let mut app = configured(directory);
+    app.last_tab = launched::LastTab::Awaited;
+    drop(app.update(Message::Dismiss));
+    assert!(!app.exiting, "nothing has opened yet");
+    drop(app.update(Message::NewTab));
+    let id = app.active.unwrap();
+    load_selected(&mut app, id);
+    (app, id)
+}
+
+#[test]
+fn a_window_opened_to_wait_closes_with_its_last_tab() {
+    let (_directory, root) = plain_folder();
+    let configuration = tempfile::tempdir().unwrap();
+    let (mut app, note) = waited_note(&configuration);
+    let file = open_real_folder(&mut app, &root, Some("a.txt"));
+    drop(app.update(Message::CloseTab(note)));
+    assert_eq!(app.tabs.len(), 1);
+    assert!(!app.exiting, "a tab is still open");
+
+    // Unsaved text is asked about first, and keeping the tab keeps the window.
+    paste(&mut app, file, "unsaved ");
+    drop(app.update(Message::CloseTab(file)));
+    assert_eq!(app.closing, Some(file));
+    drop(app.update(Message::CancelClose));
+    assert!(!app.exiting);
+    assert!(app.tab(file).is_some());
+
+    drop(app.update(Message::CloseTab(file)));
+    drop(app.update(Message::DiscardClose));
+    assert!(app.tabs.is_empty());
+    assert!(app.exiting);
+}
+
+#[test]
+fn a_window_opened_to_wait_saves_its_last_note_before_closing() {
+    let directory = tempfile::tempdir().unwrap();
+    let (mut app, id) = waited_note(&directory);
+    paste(&mut app, id, "kept\n");
+    drop(app.update(Message::CloseTab(id)));
+    // The chooser it opens is answered below.
+    drop(app.update(Message::SaveClose));
+    assert!(!app.exiting, "where to save it is still being asked");
+    let destination = directory.path().join("kept.txt");
+    let task = app.finish_save_as(id, Ok(Some(destination.clone())));
+    run_tasks(&mut app, task);
+    assert_eq!(std::fs::read_to_string(&destination).unwrap(), "kept\n");
+    assert!(app.tabs.is_empty() && app.exiting);
+}
+
+#[test]
+fn a_window_opened_to_wait_stays_until_a_new_notice_is_read() {
+    let directory = tempfile::tempdir().unwrap();
+    let (mut app, id) = waited_note(&directory);
+    app.push_notice("The older version is kept in a.old.".into());
+    drop(app.update(Message::CloseTab(id)));
+    assert!(app.tabs.is_empty());
+    assert!(!app.exiting);
+    drop(app.update(Message::Dismiss));
+    assert!(app.exiting);
+}
+
+#[test]
+fn an_ordinary_window_stays_open_without_tabs() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = configured(&directory);
+    drop(app.update(Message::NewTab));
+    let id = app.active.unwrap();
+    load_selected(&mut app, id);
+    drop(app.update(Message::CloseTab(id)));
+    assert!(app.tabs.is_empty());
+    assert!(!app.exiting);
 }
 
 /// An ordinary save over a file an agent wrote meanwhile is refused each

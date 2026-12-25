@@ -154,6 +154,11 @@ impl Application for Editor {
             history: History::default(),
             tab_history: cagents_ui_kit::tab_history::TabHistory::default(),
             closed_tabs: tabs::ClosedTabs::default(),
+            last_tab: if flags.closes_with_tabs {
+                launched::LastTab::Awaited
+            } else {
+                launched::LastTab::Stays
+            },
             settings_reset_confirm: false,
             settings_path: flags.settings_path,
             settings_open: false,
@@ -287,6 +292,7 @@ impl Application for Editor {
         self.tab_history.observe(self.active);
         let had_notices = self.has_notices();
         let previous_tabs = (self.active, self.tabs.len());
+        let was_done = self.waited_tabs_done();
         let was_refresh_visible = self.can_refresh_visible();
         let was_reviewing = self.reviewing();
         let navigation_changed = matches!(
@@ -2604,9 +2610,11 @@ impl Application for Editor {
         if self.modal_open() {
             self.clear_pending_sidebar_focus();
         }
+        let closed = self.close_with_last_tab(was_done);
         Task::batch([
             task,
             settled_copies,
+            closed,
             restored_view,
             self.keep_focus_in_emptied_notices(had_notices),
             self.notification_focus(),
