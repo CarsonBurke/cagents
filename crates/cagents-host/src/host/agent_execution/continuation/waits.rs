@@ -21,8 +21,8 @@ use super::{
     Outcome, RECENT, RECHECK, RETRY, Registry, SETTINGS_ON_THE_WAY, SETTLING, SharedHost, State,
     Stop, Turn, Who,
     account_selection::{self, AccountSelection},
-    after, conversation_of, give_up, lineage_of, mailbox, now, owed_modes, resume, runtime, sooner,
-    still_says_limit, unfinished, with_registry,
+    after, conversation_of, give_up, lineage_of, mailbox, network, now, owed_modes, resume,
+    runtime, sooner, still_says_limit, unfinished, with_registry,
 };
 use crate::{
     account::{Account, AccountId},
@@ -448,6 +448,15 @@ impl Continuations {
             Ok(reread) => reread,
             Err(at) => return Ok(Look::At(Some(at))),
         };
+        if !followed.pressed
+            && wait.waits_for.is_some()
+            && wait.waits_for_usage()
+            && !network::may_connect()
+        {
+            // It is asked once, which would be lost without a network, as
+            // where its usage came back while the computer slept.
+            return Ok(Look::At(Some(after(now, RECHECK))));
+        }
         // Only from here on does the time run out that the window has.
         if let Some((chat, _, Availability::Running, _)) = &live
             && let Some(until) = self.window_first(host, wait.lineage, *chat, limit.as_ref(), now)

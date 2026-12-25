@@ -4670,6 +4670,12 @@ fn apply_run_update(
             {
                 return Ok(held);
             }
+            if matches!(settler, Settler::Provider { .. })
+                && state != State::Succeeded
+                && let Some(cut) = limits::ended_with_computer(tx, &run, now_ms)?
+            {
+                return Ok(cut);
+            }
             let suspension = update_suspension(tx, id)?;
             // A run that was to go on past a usage limit ends as that stopped
             // it, not as an update did.

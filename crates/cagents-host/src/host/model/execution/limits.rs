@@ -24,6 +24,7 @@
 use super::{
     AWAITS_CONTINUATION, ExecutionError, Registry, Settler, advance_agent_run_in,
     continuation_forgone, decode, encode, read_agent, resumes_after_update, take_back_in,
+    update_suspension,
 };
 use crate::{
     agent::Provider,
@@ -231,11 +232,16 @@ pub(in crate::host::model) fn downgrade(tx: &Transaction<'_>) -> Result<(), Stri
 
 /// A run can be cut off rather than stopped at a limit, unless it was asked to
 /// stop first, and an agent keeps the permission mode it had.
+///
+/// The daemon before this kept neither a stop nor a mode, so a run under way
+/// may have been asked to stop, or to do less than the agent was started
+/// with. If its process is lost it ends, as it did there, rather than go on.
 pub(in crate::host::model) fn migrate_cuts(tx: &Transaction<'_>) -> Result<(), String> {
     tx.execute_batch(
         "ALTER TABLE agent_run_limits ADD COLUMN cut INTEGER NOT NULL DEFAULT 0;
          ALTER TABLE agent_policies ADD COLUMN permission_mode TEXT;
-         ALTER TABLE agent_runs ADD COLUMN stop_asked INTEGER NOT NULL DEFAULT 0;",
+         ALTER TABLE agent_runs ADD COLUMN stop_asked INTEGER NOT NULL DEFAULT 0;
+         UPDATE agent_runs SET stop_asked = 1 WHERE state IN ('running', 'waiting');",
     )
     .map_err(|error| error.to_string())
 }
@@ -639,6 +645,40 @@ pub(super) fn cut_off(
         ],
     )?;
     Ok(Some(run))
+}
+
+/// Cuts `run` off, whose provider says its turn ended short, where the
+/// computer ends the agents' processes along with this daemon: at a logout or
+/// a shutdown, one can be gone before the daemon has
+/// [cut off](Registry::cut_off_agent_runs) what is under way. `None` where its
+/// provider's word stands.
+pub(super) fn ended_with_computer(
+    tx: &Transaction<'_>,
+    run: &Run,
+    now_ms: u64,
+) -> Result<Option<Run>, ExecutionError> {
+    if !told_to_end()
+        || !matches!(run.state, State::Running | State::Waiting)
+        || update_suspension(tx, run.id)?.is_some()
+    {
+        return Ok(None);
+    }
+    cut_off(tx, run, now_ms)
+}
+
+/// Whether the computer told this daemon to end.
+fn told_to_end() -> bool {
+    #[cfg(test)]
+    if TOLD_TO_END.get() {
+        return true;
+    }
+    crate::daemon::termination_requested()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Has the registry of a test act as the computer's word to end would.
+    static TOLD_TO_END: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Whether someone asked that `run` stop, which it had not when last heard of.
