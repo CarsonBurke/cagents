@@ -2793,8 +2793,19 @@ impl Application for Cagents {
             Some(catch_up) => Task::batch([task, catch_up]),
             None => task,
         };
+        let task = match (self.dispatching == 0)
+            .then(|| self.catch_up_shown_changes())
+            .flatten()
+        {
+            Some(catch_up) => Task::batch([task, catch_up]),
+            None => task,
+        };
         let task = match self.commit_box_due() {
             Some(focus) => Task::batch([task, focus]),
+            None => task,
+        };
+        let task = match self.held_edit_due() {
+            Some(open) => Task::batch([task, open]),
             None => task,
         };
         self.explain_first_send_holds();

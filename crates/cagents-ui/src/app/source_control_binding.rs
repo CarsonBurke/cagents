@@ -45,32 +45,25 @@ impl Cagents {
             let history = self.load_pending_history();
             return Task::batch([history, self.load_deferred_files(), secondary]);
         }
-        let primary_was_reading = self.refresh_ui.source_cancel.is_some();
+        // What the worktree left behind is still owed, if it stays on screen.
+        let owed = self.refresh_ui.source_cancel.is_some()
+            || self.refresh_ui.source_missed
+            || self.refresh_ui.source_reload.owes_bound();
         self.cancel_source_read();
         crate::ui_trace::forget("changes shown");
         self.reset_device_source_poll();
-        let previous_primary = self.sidebar_model.source_control.take();
-        let Some(key) = self.sidebar_state.active_worktree().cloned() else {
-            if let Some(previous) = previous_primary {
-                self.inspector_sources.store_demoted(
-                    previous.key.clone(),
-                    previous,
-                    primary_was_reading,
-                );
-            }
+        let key = self.sidebar_state.active_worktree().cloned();
+        if let Some(previous) = self.sidebar_model.source_control.take()
+            && key.as_ref() != Some(&previous.key)
+        {
+            self.inspector_sources
+                .store_demoted(previous.key.clone(), previous, owed);
+        }
+        let Some(key) = key else {
             let secondary = self.sync_inspector_sources();
             let history = self.load_pending_history();
             return Task::batch([secondary, history]);
         };
-        if let Some(previous) = previous_primary
-            && previous.key != key
-        {
-            self.inspector_sources.store_demoted(
-                previous.key.clone(),
-                previous,
-                primary_was_reading,
-            );
-        }
         let mut promoted_ready = false;
         let primary_task =
             if let Some((mut promoted, needs_reload)) = self.inspector_sources.take_model(&key) {
@@ -86,15 +79,7 @@ impl Cagents {
                     Task::none()
                 }
             } else {
-                let mut source = if self.folder_scope(&key) {
-                    SourceControlModel::loading_folder(key.clone())
-                } else {
-                    SourceControlModel::loading(key.clone())
-                };
-                show_mutation_in(
-                    self.source_control_mutations.get(&key.canonical_path),
-                    &mut source,
-                );
+                let source = self.unread_source(&key);
                 self.sidebar_model.source_control = Some(source);
                 if !self.folder_scope(&key) {
                     crate::ui_trace::asked("changes shown");
@@ -618,7 +603,8 @@ impl Cagents {
     }
 
     /// Returns the source-control model for `worktree` from either the primary
-    /// bound panel or any open secondary inspector.
+    /// bound panel or what is loaded for the other inspectors and diffs in
+    /// view.
     pub(super) fn source_control_for_worktree(
         &self,
         worktree: &Path,
@@ -682,6 +668,7 @@ impl Cagents {
         self.cancel_source_read();
         // This read begins after every change the watcher has reported.
         self.refresh_ui.source_reload.read_started();
+        self.refresh_ui.source_missed = false;
         self.refresh_ui.device_source_watch.read_started();
         let request = self.refresh_ui.source_generation;
         let cancellation = CancellationToken::default();
