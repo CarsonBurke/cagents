@@ -16,7 +16,7 @@ const STATE_DB: &str = "state_5.sqlite";
 const METADATA_LIMIT: u64 = 1024 * 1024;
 
 // Codex appends an underscore and the immutable rollout ID on revert.
-pub(super) fn identity(path: &Path) -> Option<(Uuid, bool)> {
+pub(in crate::account::handoff) fn identity(path: &Path) -> Option<(Uuid, bool)> {
     let plain = plain_sibling(path);
     let stem = plain.file_stem()?.to_str()?.strip_prefix("rollout-")?;
     if plain.extension()? != "jsonl" {
@@ -39,7 +39,7 @@ pub(super) fn identity(path: &Path) -> Option<(Uuid, bool)> {
     Some((Uuid::parse_str(&id).ok()?, false))
 }
 
-pub(super) fn plain_sibling(path: &Path) -> PathBuf {
+pub(in crate::account::handoff) fn plain_sibling(path: &Path) -> PathBuf {
     match path
         .file_name()
         .and_then(|name| name.to_str())
@@ -51,21 +51,29 @@ pub(super) fn plain_sibling(path: &Path) -> PathBuf {
 }
 
 #[derive(Deserialize)]
-struct SessionMeta {
+pub(in crate::account::handoff) struct SessionMeta {
     id: Uuid,
-    #[serde(rename = "history_mode")]
-    _history_mode: Option<HistoryMode>,
-    history_base: Option<serde::de::IgnoredAny>,
+    pub(in crate::account::handoff) history_mode: Option<HistoryMode>,
+    /// Where in another rollout this one goes on from.
+    pub(in crate::account::handoff) history_base: Option<serde_json::Value>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
-enum HistoryMode {
+pub(in crate::account::handoff) enum HistoryMode {
     Legacy,
     Paginated,
 }
 
 pub(super) fn check_metadata(path: &Path, id: Uuid) -> Result<(), String> {
+    if metadata(path, id)?.history_base.is_some() {
+        return Err("The rollout depends on history in another rollout.".into());
+    }
+    Ok(())
+}
+
+/// What the rollout at `path` says of itself, which is thread `id`'s.
+pub(in crate::account::handoff) fn metadata(path: &Path, id: Uuid) -> Result<SessionMeta, String> {
     let file = open_transcript(path).map_err(|error| error.to_string())?;
     require_regular(&file).map_err(|error| error.to_string())?;
     if path.extension().is_some_and(|ext| ext == "zst") {
@@ -86,7 +94,7 @@ pub(super) fn decoded(file: &fs::File) -> io::Result<Box<dyn io::Read + '_>> {
     Ok(Box::new(decoder(file)?))
 }
 
-fn read_metadata(reader: impl io::Read, id: Uuid) -> Result<(), String> {
+fn read_metadata(reader: impl io::Read, id: Uuid) -> Result<SessionMeta, String> {
     #[derive(Deserialize)]
     #[serde(tag = "type", content = "payload", rename_all = "snake_case")]
     enum Record {
@@ -112,10 +120,7 @@ fn read_metadata(reader: impl io::Read, id: Uuid) -> Result<(), String> {
     if meta.id != id {
         return Err("The rollout belongs to a different thread.".into());
     }
-    if meta.history_base.is_some() {
-        return Err("The rollout depends on history in another rollout.".into());
-    }
-    Ok(())
+    Ok(meta)
 }
 
 pub(super) fn index(home: &Path) -> Result<Option<Connection>, String> {

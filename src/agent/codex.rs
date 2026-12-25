@@ -125,6 +125,28 @@ pub fn archived_rollout(home: &std::path::Path, id: &str) -> Result<PathBuf, Str
     one_rollout(found)
 }
 
+/// Every rollout file under a Codex home, live and archived, relative to it.
+/// Unlike [`rollout`] this includes compressed ones and those a thread that
+/// went back to an earlier message has besides. As Codex does, it follows no
+/// link inside the home.
+#[cfg(feature = "host")]
+pub fn rollout_files(home: &std::path::Path) -> Result<Vec<PathBuf>, String> {
+    let home = match home.canonicalize() {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        result => result.map_err(|error| format!("The Codex history is unavailable: {error}"))?,
+    };
+    let mut found = Vec::new();
+    let mut budget = ROLLOUT_SCAN;
+    for (tree, depth) in [("sessions", 4), ("archived_sessions", 1)] {
+        find_rollouts(&home.join(tree), depth, "", &mut budget, &mut found)?;
+    }
+    Ok(found
+        .iter()
+        .filter_map(|file| file.strip_prefix(&home).ok())
+        .map(PathBuf::from)
+        .collect())
+}
+
 /// The Codex home with its links resolved, or a missing history when there
 /// is none.
 #[cfg(any(feature = "ui", feature = "host"))]

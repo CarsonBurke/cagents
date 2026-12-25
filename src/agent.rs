@@ -23,6 +23,8 @@ mod codex;
 pub use codex::archived_rollout as codex_archived_rollout;
 #[cfg(any(feature = "ui", feature = "host"))]
 pub use codex::rollout as codex_rollout;
+#[cfg(feature = "host")]
+pub use codex::rollout_files as codex_rollout_files;
 pub mod antigravity;
 #[cfg(feature = "host")]
 pub use antigravity::MODES as ANTIGRAVITY_MODES;

@@ -972,6 +972,7 @@ impl Attempt<'_> {
                 account: self.wait.on.clone(),
                 until_ms: Some(back),
                 seen_ms: back,
+                closed: Vec::new(),
             });
             if let Some(automation) = &mut self.wait.automation {
                 *automation = AutomationWait {
@@ -1326,8 +1327,8 @@ fn sooner_than_known(host: &SharedHost, wait: &LimitWait, here: bool) -> Result<
         wait.lineage,
         &wait.session,
         on,
-        model,
-        effort,
+        (model, effort),
+        |other| waits.closed.contains(&other.id()),
     )
 }
 
