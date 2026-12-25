@@ -350,6 +350,8 @@ pub(in crate::host) fn delete(
                 Ok(changed(CONTENT_CHANGED))
             };
         }
+        // The review looked before it was known whether the branch goes too.
+        abandoned_in(&folder, !confirmed.delete_branch, cancellation).map_err(unkept)?;
         reservation.ensure_no_visitors(host)?;
         reservation.ensure_unclaimed(host)?;
         reservation.ensure_no_outside_processes(&windows)?;
