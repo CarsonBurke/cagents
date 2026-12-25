@@ -94,7 +94,7 @@ impl Runtime {
     pub(super) fn cut_off(&self) -> Option<CutOff> {
         let cut_off = self.cut_off.borrow().clone()?;
         if cut_off.waits() {
-            return (!self.is_draft() && self.selected_subagent.is_none() && !self.snapshot.busy)
+            return (self.selected_subagent.is_none() && self.waits_for_earlier_agent())
                 .then_some(cut_off);
         }
         (!self.is_draft()
@@ -119,10 +119,16 @@ impl Runtime {
     }
 
     /// Whether nothing can bring this chat back yet, as its earlier agent still
-    /// runs: a message would only be refused.
+    /// runs: a message would only be refused. A daemon that is gone withdraws
+    /// nothing it said, so its word doesn't stand in the way of reaching it.
     pub(super) fn waits_for_earlier_agent(&self) -> bool {
         !self.is_draft()
             && !self.snapshot.busy
+            && self.start_blocked.is_none()
+            && !matches!(
+                self.rejoin,
+                reattach::Rejoin::DaemonStopped | reattach::Rejoin::OutOfReach
+            )
             && self.cut_off.borrow().as_ref().is_some_and(CutOff::waits)
     }
 

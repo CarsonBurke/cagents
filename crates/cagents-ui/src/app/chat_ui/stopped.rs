@@ -185,9 +185,10 @@ impl Runtime {
         let saved_history = self.has_connected_saved_history(snapshot);
         let enabled = self.offer_enabled(transitioning, saved_history);
         if self.waits_for_earlier_agent() {
-            // The card above says what for, and that it goes on by itself.
+            // The card above names it, and says what happens once it ends.
             return Stopped {
-                guidance: "This chat takes messages again once its earlier agent has ended.".into(),
+                guidance: "This chat takes no messages while it waits for its earlier agent."
+                    .into(),
                 primary: None,
                 secondary: None,
                 primary_labels: &[],
@@ -518,7 +519,7 @@ impl Runtime {
         if self.waits_for_earlier_agent() {
             return Some((
                 SendRefusal::ConversationUnavailable,
-                "This chat takes messages again once its earlier agent has ended. Your message is kept."
+                "This chat takes no messages while it waits for its earlier agent. Your message is kept."
                     .into(),
             ));
         }

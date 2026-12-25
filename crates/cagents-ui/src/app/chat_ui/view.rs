@@ -3739,7 +3739,12 @@ impl Cagents {
                     .continuing
                     .set(self.chat_ui.continuing_on.contains_key(&card));
                 runtime.has_keyboard.set(self.card_holds_keyboard(card));
-                runtime.left_unfinished(self.left_unfinished(&runtime.session));
+                // A service that can't be asked can't take back that a chat
+                // waits, and then only reaching it leads on.
+                runtime.left_unfinished(self.left_unfinished(&runtime.session).filter(|fact| {
+                    fact.kind != chat::unfinished::LEFT_RUNNING
+                        || !self.card_service_unavailable(card)
+                }));
                 let reset_controls = self.chat_reset_controls(
                     runtime.session.launch.provider,
                     &runtime.session.launch.recipe,

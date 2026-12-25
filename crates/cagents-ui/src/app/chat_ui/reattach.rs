@@ -1558,6 +1558,18 @@ mod tests {
             card_state.primary,
             Some(("Reconnect", stopped::Press::Reconnect, true))
         );
+        // What the daemon said before it was gone doesn't hide the way back.
+        runtime.left_unfinished(Some(&chat::unfinished::Fact {
+            kind: chat::unfinished::LEFT_RUNNING.into(),
+            words: "waiting to go on".into(),
+            unfinished: false,
+            at_ms: None,
+            detail: Some("claude (PID 42) still runs.".into()),
+            restarted_at_ms: None,
+            pull_request: None,
+        }));
+        assert_eq!(runtime.stopped(false, false), card_state);
+        assert!(runtime.cut_off().is_none());
         // Should something else start it, the daemon answering again asks.
         drop(app.update(Message::DaemonHealth(Health::Unreachable {
             since: std::time::SystemTime::now(),

@@ -140,7 +140,7 @@ fn a_chat_that_waits_for_its_earlier_agent_names_it_and_offers_nothing() {
     // Nor does a pane that isn't connected ask for a message it can't send.
     chat_runtime_mut(&mut app, card).disconnected = true;
     let shown = visible_text(&app, card).join("\n");
-    assert!(shown.contains("takes messages again once"), "{shown}");
+    assert!(shown.contains("takes no messages while"), "{shown}");
     assert!(!shown.contains("Send a message"), "{shown}");
     assert!(!shown.contains("Reconnect"), "{shown}");
     assert!(!chat_runtime(&app, card).composer_submit_available());
