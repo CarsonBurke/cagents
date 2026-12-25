@@ -2999,7 +2999,8 @@ message box; ones that allow more can be chosen once the turn ends.
 A goal stopped by a usage limit goes on when its chat carries on by itself on
 the same account.
 A goal belongs to the account it was set on: after moving the chat to another
-account, send the whole goal again.
+account, send the whole goal again. The chat says so, with the goal, when it
+moves without one that was still unfinished.
 Goals need a Codex version that has them, and the chat says so when it doesn't.
 
 ### Files and images in an agent's answers
