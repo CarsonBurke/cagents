@@ -41,8 +41,10 @@ pub struct Here<'a> {
 pub trait Service {
     /// Who runs, if anybody does.
     fn running(&self) -> Option<Running>;
-    /// Has it get `version` ready now.
-    fn prepare(&self, version: &str) -> Result<(), Refused>;
+    /// Has it look now what is offered and what is wanted here, and get that
+    /// ready. It isn't told a version: one that was taken back must not get
+    /// around because another computer still has it.
+    fn look(&self) -> Result<(), Refused>;
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -266,7 +268,7 @@ fn prepare(ask: &Ask, here: &Here) -> Result<(), Refused> {
         return Ok(());
     }
     not_withdrawn(&install.state(), version)?;
-    here.service.prepare(version)
+    here.service.look()
 }
 
 fn go(ask: &Ask, here: &Here) -> Result<(), Refused> {
@@ -304,5 +306,10 @@ fn go(ask: &Ask, here: &Here) -> Result<(), Refused> {
             retry: true,
             reason: None,
         })?;
+    if outcome.is_ok() {
+        // It would find out by itself, only later. One that isn't there reads
+        // what is wanted when it starts.
+        let _ = here.service.look();
+    }
     outcome
 }
