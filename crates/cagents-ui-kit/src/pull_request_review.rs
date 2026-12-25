@@ -4317,8 +4317,12 @@ impl State {
         if let Some(updated) = self.updated_notice() {
             status.push(design::caption(updated).into());
         }
-        if unknown > 0 {
-            status.push(design::caption(format!("{unknown} viewed states not loaded")).into());
+        match unknown {
+            0 => {}
+            1 => status.push(design::caption("1 viewed state not loaded").into()),
+            unknown => {
+                status.push(design::caption(format!("{unknown} viewed states not loaded")).into());
+            }
         }
         match count(ViewedSync::Unlisted) {
             0 => {}

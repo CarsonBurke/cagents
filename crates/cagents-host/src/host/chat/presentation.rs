@@ -40,6 +40,22 @@ use std::{
     },
 };
 
+/// What this daemon knows of the permission mode a chat's process started in.
+/// That can be another than the launch names, as an administrator's settings can
+/// have it. Unlike one the process goes to later, it isn't kept for the next.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::host) enum StartMode {
+    /// An earlier daemon opened the process, and can have kept nothing of a
+    /// mode it was given since.
+    Unknown,
+    /// This daemon opened it, and hasn't seen one yet.
+    Unseen,
+    /// It still had this one when it was looked at last.
+    Has(String),
+    /// It was given another, or went to one by itself.
+    Left,
+}
+
 pub(in crate::host) struct ChatStream {
     pub(in crate::host) handle: Handle,
     pub(in crate::host) execution_instance: uuid::Uuid,
@@ -55,10 +71,8 @@ pub(in crate::host) struct ChatStream {
     /// Whether this attachment has already queued a `provider_ended` update
     /// for its confirmed provider exit or retirement.
     pub(in crate::host) provider_end_noted: bool,
-    /// Whether this daemon knows which permission mode the person last chose:
-    /// it opened the process, or has read the mode since. An earlier daemon
-    /// can have opened it and kept nothing of that.
-    pub(in crate::host) mode_known: bool,
+    /// The permission mode its process started in.
+    pub(in crate::host) start_mode: StartMode,
     /// Whether its process began the conversation, in a permission mode that
     /// is still to be noted.
     pub(in crate::host) starts_unnoted: bool,
@@ -92,7 +106,7 @@ impl ChatStream {
                 returning_terminal: false,
                 returning_to: None,
                 provider_end_noted: false,
-                mode_known: false,
+                start_mode: StartMode::Unknown,
                 starts_unnoted: false,
                 attention_observed: false,
                 reconciled_waiting_generation: None,

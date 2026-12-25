@@ -258,6 +258,10 @@ while [ "$#" -gt 0 ]; do
   esac
   shift
 done
+# Starts in another one, as settings above its launch can have it.
+if [ -e "$HOME/../starts-in-mode" ]; then
+  confirmed="{\"current_permission_mode\":\"$(cat "$HOME/../starts-in-mode")\"}"
+fi
 if [ -e "$HOME/../runtime-settings" ]; then
   confirmed='{"current_permission_mode":"manual","model":"launch-model","models":[{"value":"updated-model","supportedEffortLevels":["high"]}],"fast_mode_state":"off"}'
 fi
