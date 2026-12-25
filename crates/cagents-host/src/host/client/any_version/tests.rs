@@ -11,7 +11,7 @@ use crate::{
     terminal::RenderStreamFixture,
     terminal_ipc::{
         ServerEnvelope, ServerMessage, TerminalDescriptor,
-        any_version::{Ask, PREPARE, ask_on},
+        any_version::{Ask, PREPARE, UPDATE, ask_on},
     },
 };
 
@@ -58,6 +58,10 @@ fn a_client_of_any_version_learns_who_serves_and_what_runs() {
     let status = asked(&mut stream, &Ask::new(STATUS)).status.unwrap();
     assert_eq!((status.chats, status.terminals), (0, 1));
     assert!(status.serving && !status.stopping);
+    // Whoever installed this one also brings its next version.
+    assert_eq!((status.next, status.preparing), (None, None));
+    let refused = asked(&mut stream, &Ask::new(PREPARE)).refused.unwrap();
+    assert_eq!(refused.reason.as_deref(), Some(Refused::INSTALLER));
     let work = asked(&mut stream, &Ask::new(WORK)).work.unwrap();
     let [session] = work.sessions.as_slice() else {
         panic!("{work:?}");
@@ -66,10 +70,8 @@ fn a_client_of_any_version_learns_who_serves_and_what_runs() {
     assert_eq!(session.state, None);
     assert_eq!(session.directory.as_deref(), Some("/repo".as_ref()));
     // A word this service doesn't answer leaves the connection open for others.
-    for word in ["dance", PREPARE] {
-        let answer = asked(&mut stream, &Ask::new(word));
-        assert_eq!(answer.unsupported.as_deref(), Some(word));
-    }
+    let answer = asked(&mut stream, &Ask::new("dance"));
+    assert_eq!(answer.unsupported.as_deref(), Some("dance"));
     let nowhere = asked(&mut stream, &Ask::new(UPDATE)).refused.unwrap();
     assert!(!nowhere.retry, "{nowhere:?}");
     // Only a version on trial goes because one of its windows crashed.
@@ -242,6 +244,8 @@ fn an_agents_program_learns_who_serves_and_nothing_else() {
     assert!(ask(STATUS, false).status.is_some());
     assert!(ask(WORK, true).refused.is_some());
     assert!(ask(STOP, true).refused.is_some());
+    let refused = ask(PREPARE, true).refused.unwrap();
+    assert_eq!(refused.reason.as_deref(), Some(Refused::CALLER));
     assert!(!host.lock().unwrap().is_shutting_down());
 }
 

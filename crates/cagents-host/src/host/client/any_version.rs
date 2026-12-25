@@ -20,6 +20,7 @@ use crate::{
     host::{
         agent_execution::{Live, everything_live, registry},
         chat::capacity::is_handed_work,
+        next_version,
         state::{ClientId, SharedHost},
     },
     model::TerminalId,
@@ -28,8 +29,8 @@ use crate::{
         ClientRequest, PROTOCOL_VERSION, ProtocolError, ProtocolErrorCode, SHUTDOWN_VERSION,
         ServerResponse, ShutdownOperation, ShutdownOutcome, ShutdownState, StartupState,
         any_version::{
-            Accepted, Answer, Asked, HELLO, Hello, Refused, STATUS, STOP, Session, Status, UPDATE,
-            UpdateFailed, WINDOW_FAILED, WORK, Work, read_ask, write_any_version,
+            Accepted, Answer, Asked, HELLO, Hello, PREPARE, Refused, STATUS, STOP, Session, Status,
+            UPDATE, UpdateFailed, WINDOW_FAILED, WORK, Work, read_ask, write_any_version,
         },
     },
 };
@@ -38,7 +39,7 @@ use crate::{
 const PATIENCE: Duration = Duration::from_secs(5);
 
 /// What this service can be asked.
-const ASKS: [&str; 6] = [HELLO, STATUS, WORK, STOP, UPDATE, WINDOW_FAILED];
+const ASKS: [&str; 7] = [HELLO, STATUS, WORK, STOP, PREPARE, UPDATE, WINDOW_FAILED];
 
 /// More than any person has open, and what one answer surely holds.
 const MOST_SESSIONS: usize = 1000;
@@ -81,11 +82,18 @@ pub(super) fn serve<F: FnOnce() -> Peer>(
                 hello: Some(hello(host)),
                 ..none
             },
-            STATUS => Answer {
-                status: Some(status(host)),
-                ..none
-            },
-            WORK | STOP | UPDATE | WINDOW_FAILED if peer.requires_session_authority => Answer {
+            STATUS => {
+                let mut status = status(host);
+                if let Some(handle) = host.services().next_version() {
+                    status.next = handle.next();
+                    status.preparing = handle.preparing();
+                }
+                Answer {
+                    status: Some(status),
+                    ..none
+                }
+            }
+            WORK | STOP | PREPARE | UPDATE | WINDOW_FAILED if peer.requires_session_authority => Answer {
                 refused: Some(Refused::because(
                     Refused::CALLER,
                     "An agent's own programs can't ask for this; use the cagents command",
@@ -95,6 +103,16 @@ pub(super) fn serve<F: FnOnce() -> Peer>(
             WORK => Answer {
                 work: Some(work(host)),
                 ..none
+            },
+            PREPARE => match prepare(host, ask.version.as_deref()) {
+                Ok(()) => Answer {
+                    prepare: Some(Accepted { accepted: true }),
+                    ..none
+                },
+                Err(refused) => Answer {
+                    refused: Some(refused),
+                    ..none
+                },
             },
             STOP => match stop(host, client, stream, ask.anyway) {
                 Ok(()) => return,
@@ -179,6 +197,28 @@ fn tree_of(program: PathBuf) -> Option<PathBuf> {
     Some(bin.parent()?.to_owned())
 }
 
+/// Gets the newest version ready, or `version` first.
+fn prepare(host: &SharedHost, version: Option<&str>) -> Result<(), Refused> {
+    let refused = |why: String| Refused {
+        why,
+        retry: !serving(host),
+        reason: None,
+    };
+    match host.services().next_version() {
+        Some(handle) => handle.ask(version).map_err(refused),
+        None if next_version::updates_itself() => Err(refused(
+            "This cagents can't get a new version ready at the moment".into(),
+        )),
+        None => Err(Refused::because(
+            Refused::INSTALLER,
+            "This cagents wasn't installed by its own installer, so it can't get a new version \
+             itself",
+        )),
+    }
+}
+
+/// What a stop needs to know. A question for the status also gets what is to
+/// come after this version, which has to be read from the disk.
 fn status(host: &SharedHost) -> Status {
     let (returning, startup_trouble) = match host.startup_state() {
         StartupState::Ready => (0, None),
