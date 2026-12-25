@@ -413,17 +413,26 @@ cmd_feed() {
         tmp_curl=$(mktemp "$bin/.curl.XXXXXX")
         { printf '#!/bin/bash\ngithub=https://github.com/%s/releases/\n' "$repo"; cat <<'CURL'
 # Allow only published release downloads for this repository on github.com.
+previous=
 for argument do
     case $argument in
-        *..*|-K|--config|--config=*) refused=1 ;;
+        *..*|-K*|--config|--config=*|--url|--url=*|--next|--parallel) refused=1 ;;
         "$github"*[%?#]*) refused=1 ;;
         "$github"*) ;;
-        *://*) refused=1 ;;
+        *:*|*/*) refused=1 ;;
+        -*|*=*) ;;
+        *)
+            case $previous in
+                --max-time|--connect-timeout|--max-filesize|--max-redirs|--retry|--retry-delay|--user-agent|-A|-m) ;;
+                *) refused=1 ;;
+            esac
+            ;;
     esac
     if [ -n "${refused-}" ]; then
         echo "curl: (7) the canary reads only $github: $argument" >&2
         exit 7
     fi
+    previous=$argument
 done
 exec /usr/bin/curl "$@"
 CURL

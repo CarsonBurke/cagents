@@ -218,6 +218,17 @@ class ClassificationAndVersionTreeTests(unittest.TestCase):
         self.assertTrue(canary.version_matches_tree("/tmp/x/versions/0.2.20-deadbeef/bin/cagentsd", "0.2.20"))
         self.assertFalse(canary.version_matches_tree("/tmp/x/versions/0.2.19/bin/cagents-ui", "0.2.20"))
 
+    def test_linux_window_leases_match_slot_locks_and_ignore_update_fences(self):
+        with tempfile.TemporaryDirectory(prefix="canary-rt-") as tmp:
+            rt = Path(tmp)
+            (rt / "cagents-ui.lock.primary").touch()
+            (rt / "cagents-ui.lock.update").touch()
+            (rt / "cagents-ui.lock-startup-notice").touch()
+            (rt / "cagents").mkdir()
+            (rt / "cagents/cagentsd.lock").touch()
+            found = [p.name for p in canary.linux_window_leases(rt)]
+            self.assertEqual(found, ["cagents-ui.lock.primary"])
+
 
 AUTHORITY = ("CAGENTS_AGENT_AUTHORITY", "CAGENTS_AGENT_TOKEN", "CAGENTS_SESSION_TOKEN")
 
@@ -237,19 +248,21 @@ class RehearseFeedGithubAndWorkflowTests(unittest.TestCase):
                 capture_output=True,
             )
             self.assertFalse((root / "feed").exists())
-            blocked = subprocess.run(
-                [str(root / "bin/curl"), "https://example.invalid/evil"],
-                capture_output=True,
-                text=True,
-            )
-            self.assertEqual(blocked.returncode, 7)
-            self.assertIn("reads only https://github.com/CarsonBurke/cagents/releases/", blocked.stderr)
-            traversal = subprocess.run(
-                [str(root / "bin/curl"), "https://github.com/CarsonBurke/cagents/releases/../archive/main.zip"],
-                capture_output=True,
-                text=True,
-            )
-            self.assertEqual(traversal.returncode, 7)
+            for bad_args in (
+                ["https://example.invalid/evil"],
+                ["https://github.com/CarsonBurke/cagents/releases/../archive/main.zip"],
+                ["-K/tmp/curl-config"],
+                ["--url=https://example.invalid/evil"],
+                ["example.invalid"],
+            ):
+                with self.subTest(bad_args=bad_args):
+                    blocked = subprocess.run(
+                        [str(root / "bin/curl"), *bad_args],
+                        capture_output=True,
+                        text=True,
+                    )
+                    self.assertEqual(blocked.returncode, 7)
+                    self.assertIn("reads only https://github.com/CarsonBurke/cagents/releases/", blocked.stderr)
 
     def test_workflow_matches_ship_contract_and_has_no_secrets(self):
         text = WORKFLOW.read_text(encoding="utf-8")

@@ -56,7 +56,7 @@ jobs:
           python3 scripts/release-canary run \
             --version "$CANARY_VERSION" \
             --from-version "$CANARY_FROM_VERSION" \
-            --wait-minutes "$CANARY_WAIT_MINUTES" \
+            --wait-minutes "${CANARY_WAIT_MINUTES:-20}" \
             --runner ubuntu-24.04 \
             --output-dir "$RUNNER_TEMP/canary-logs" \
             --part-file "$RUNNER_TEMP/part/part.json"
@@ -121,7 +121,7 @@ jobs:
           python3 scripts/release-canary run \
             --version "$CANARY_VERSION" \
             --from-version "$CANARY_FROM_VERSION" \
-            --wait-minutes "$CANARY_WAIT_MINUTES" \
+            --wait-minutes "${CANARY_WAIT_MINUTES:-20}" \
             --runner "$CANARY_RUNNER" \
             --output-dir "$RUNNER_TEMP/canary-logs" \
             --part-file "$RUNNER_TEMP/part/part.json"

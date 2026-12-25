@@ -348,6 +348,20 @@ def find_ui_processes(root: Path, version: str | None = None) -> list[dict]:
     return found
 
 
+def linux_window_leases(runtime_dir: Path) -> list[Path]:
+    """Return active per-slot or legacy UI window lease lock files in XDG_RUNTIME_DIR."""
+    if not runtime_dir.is_dir():
+        return []
+    leases = []
+    for path in runtime_dir.glob("cagents-ui.lock*"):
+        name = path.name
+        if name.endswith(".update") or "-startup-notice" in name:
+            continue
+        if name == "cagents-ui.lock" or name.startswith("cagents-ui.lock."):
+            leases.append(path)
+    return sorted(leases)
+
+
 def macos_windows_for_pid(pid: int) -> list[tuple[int, str]]:
     script = """
 import CoreGraphics
@@ -551,13 +565,35 @@ class CanarySession:
         self.display_env["ICED_BACKEND"] = "tiny-skia"
         self.log(f"started headless weston ({wayland_socket})")
 
+    def install_claude_fixture_hooks(self) -> None:
+        """Install torture-restart's fixture-work/fixture-steer hooks so chat-composer-claude.sh
+        handles [torture-prompt: ...] directives deterministically."""
+        assert self.root is not None
+        claude_cfg = self.root / "home/.claude"
+        claude_cfg.mkdir(mode=0o700, parents=True, exist_ok=True)
+        for filename in ("fixture-turns.jsonl", "fixture-launches"):
+            path = claude_cfg / filename
+            path.touch(mode=0o600)
+        (claude_cfg / "fixture-auth-status.json").write_text(
+            json.dumps({"loggedIn": True, "email": "canary@example.invalid", "subscriptionType": "max"}),
+            encoding="utf-8",
+        )
+        interpreter = os.path.realpath(sys.executable)
+        torture_path = str(SCRIPTS_DIR / "torture-restart")
+        for hook_name, subcmd in (("fixture-work", "_work"), ("fixture-steer", "_steer")):
+            hook = claude_cfg / hook_name
+            hook.write_text(
+                f"#!/bin/sh\nexec {shlex.quote(interpreter)} -I -B {shlex.quote(torture_path)} {subcmd} \"$@\"\n",
+                encoding="utf-8",
+            )
+            os.chmod(hook, 0o755)
+        (self.root / "ledger.jsonl").touch(mode=0o600)
+
     def open_initial_window(self) -> None:
         assert self.root is not None and self.from_version is not None
         if self.args.no_window:
             self.log("skipping window launch (--no-window)")
             return
-        if self.target == "x86_64-unknown-linux-gnu":
-            self.start_linux_display()
         prefix = platform_install_prefix(self.root, self.target)
         ui_bin = prefix / "current/bin/cagents-ui"
         if not ui_bin.exists():
@@ -575,6 +611,7 @@ class CanarySession:
         ui_log.close()
         deadline = time.monotonic() + 35.0
         window_id = None
+        ready = False
         while time.monotonic() < deadline:
             if self.ui_proc.poll() is not None:
                 raise CanaryError("not run", f"initial cagents-ui exited early ({self.ui_proc.returncode})")
@@ -582,16 +619,19 @@ class CanarySession:
                 wins = macos_windows_for_pid(self.ui_proc.pid)
                 if wins:
                     window_id = wins[0][0]
+                    ready = True
                     break
             else:
-                leases = list((self.root / "rt/cagents").glob("cagents-ui*.lock"))
-                if leases and find_ui_processes(self.root, self.from_version):
+                if linux_window_leases(self.root / "rt") and find_ui_processes(self.root, self.from_version):
                     time.sleep(2.0)
                     if self.ui_proc.poll() is None:
+                        ready = True
                         break
             time.sleep(0.5)
         if self.ui_proc.poll() is not None:
             raise CanaryError("not run", f"initial cagents-ui exited before ready ({self.ui_proc.returncode})")
+        if not ready:
+            raise CanaryError("not run", f"initial {self.from_version} cagents-ui never became ready within 35s")
         if self.target == "aarch64-apple-darwin":
             if window_id is None:
                 raise CanaryError("not run", "initial macOS cagents-ui never showed an on-screen window")
@@ -648,6 +688,7 @@ class CanarySession:
         t_install = time.monotonic()
         self.root = Path(torture.make_private_root("c"))
         self.rehearse("init")
+        self.install_claude_fixture_hooks()
         self.rehearse("feed", "--github", self.repository)
         self.rehearse("install", str(self.dl_dir), self.from_version, str(self.dl_dir / installer))
         self.timings_ms["install_from"] = round((time.monotonic() - t_install) * 1000.0, 1)
@@ -656,8 +697,10 @@ class CanarySession:
         if rc != 0 or f"cagents {self.from_version}" not in out_ver:
             raise CanaryError("not run", f"installed CLI version mismatch: rc={rc} out={out_ver!r} err={err_ver!r}")
 
-        # 3. Start daemon, open window, seed live terminal + offline fixture chat.
+        # 3. Start display (Linux), daemon, open window, seed live terminal + offline fixture chat.
         t_seed = time.monotonic()
+        if not self.args.no_window and self.target == "x86_64-unknown-linux-gnu":
+            self.start_linux_display()
         rc, out, _, err = self.cli("daemon", "start", timeout=90.0)
         if rc != 0 or not out or not out.get("ok"):
             raise CanaryError("not run", f"from_version daemon start failed: rc={rc} {err.strip()[-400:]}")
@@ -668,6 +711,9 @@ class CanarySession:
         self.open_initial_window()
 
         project = self.root / "home/src/alpha"
+        rc, open_out, _, err = self.cli("project", "open", str(project), timeout=30.0)
+        if rc != 0 or not open_out or not open_out.get("ok"):
+            raise CanaryError("not run", f"project open failed on {self.from_version}: {err.strip()[-400:]}")
         term_counter = self.root / "term-counter.txt"
         term_script = (
             f'i=1; while true; do printf "CANARY_TERM_%d\\n" "$i"; '
@@ -721,15 +767,17 @@ class CanarySession:
             "Canary active turn [torture-prompt: canary-active steps=2 sleep=2.0]",
             timeout=30.0,
         )
-        active_accepted = rc == 0 and bool(active_out and active_out.get("ok"))
+        if rc != 0 or not active_out or not active_out.get("ok"):
+            raise CanaryError("not run", f"failed to enqueue active prompt before upgrade: {err.strip()[-400:]}")
         rc, queued_out, _, err = self.cli(
             "agent", "send", "canary-chat",
             "--idempotency-key", "ik-canary-queued",
             "Canary queued turn [torture-prompt: canary-queued steps=1 sleep=0.2]",
             timeout=30.0,
         )
-        queued_accepted = rc == 0 and bool(queued_out and queued_out.get("ok"))
-        self.log(f"pre-upgrade prompts accepted: active={active_accepted} queued={queued_accepted}")
+        if rc != 0 or not queued_out or not queued_out.get("ok"):
+            raise CanaryError("not run", f"failed to enqueue queued prompt before upgrade: {err.strip()[-400:]}")
+        self.log("enqueued active and queued prompts before upgrade")
         count_before = int(term_counter.read_text(encoding="utf-8").strip())
 
         # 6. Trigger the real upgrade straight from GitHub by naming VERSION.
@@ -829,14 +877,12 @@ class CanarySession:
         if rc != 0 or len(matching_chats) != 1:
             raise CanaryError("failed", f"chat canary-chat missing or doubled after upgrade (found {len(matching_chats)})")
 
-        if active_accepted:
-            replies = self.wait_for_transcript_token(chat_id, "canary-active", timeout=45.0)
-            if replies != 1:
-                raise CanaryError("failed", f"active prompt reply count after upgrade is {replies}, expected 1")
-        if queued_accepted:
-            replies = self.wait_for_transcript_token(chat_id, "canary-queued", timeout=45.0)
-            if replies != 1:
-                raise CanaryError("failed", f"queued prompt reply count after upgrade is {replies}, expected 1")
+        replies = self.wait_for_transcript_token(chat_id, "canary-active", timeout=45.0)
+        if replies != 1:
+            raise CanaryError("failed", f"active prompt reply count after upgrade is {replies}, expected 1")
+        replies = self.wait_for_transcript_token(chat_id, "canary-queued", timeout=45.0)
+        if replies != 1:
+            raise CanaryError("failed", f"queued prompt reply count after upgrade is {replies}, expected 1")
 
         rc, after_out, _, err = self.cli(
             "agent", "send", "canary-chat",
@@ -854,6 +900,7 @@ class CanarySession:
             deadline = time.monotonic() + 45.0
             new_ui = []
             macos_win_id = None
+            linux_ready = False
             while time.monotonic() < deadline:
                 new_ui = find_ui_processes(self.root, self.version)
                 if new_ui:
@@ -865,8 +912,12 @@ class CanarySession:
                                 break
                         if macos_win_id is not None:
                             break
-                    else:
-                        break
+                    elif linux_window_leases(self.root / "rt"):
+                        time.sleep(2.0)
+                        new_ui = find_ui_processes(self.root, self.version)
+                        if new_ui and linux_window_leases(self.root / "rt"):
+                            linux_ready = True
+                            break
                 time.sleep(0.5)
             if not new_ui:
                 raise CanaryError("failed", f"no cagents-ui running version {self.version} returned within 45s")
@@ -875,6 +926,8 @@ class CanarySession:
                     raise CanaryError("failed", f"cagents-ui {self.version} is running but showed no macOS window")
                 if capture_macos_window(macos_win_id, self.output_dir / "after-window.png"):
                     self.log(f"captured after-window.png (window {macos_win_id})")
+            elif not linux_ready:
+                raise CanaryError("failed", f"cagents-ui {self.version} never held its window lease cleanly")
             # Allow the old window's 10s watcher grace period to finish.
             deadline = time.monotonic() + 20.0
             while find_ui_processes(self.root, self.from_version) and time.monotonic() < deadline:
@@ -890,6 +943,16 @@ class CanarySession:
         return "passed", f"upgraded {self.from_version} -> {self.version} and verified daemon, terminal, chat, and window"
 
     def cleanup(self) -> None:
+        for proc in (self.ui_proc, self.weston_proc, self.dbus_proc):
+            if proc is not None and proc.poll() is None:
+                try:
+                    proc.terminate()
+                    proc.wait(timeout=5.0)
+                except (OSError, subprocess.TimeoutExpired):
+                    try:
+                        proc.kill()
+                    except OSError:
+                        pass
         if self.root is not None:
             logs_src = self.root / "logs"
             if logs_src.is_dir():
@@ -909,16 +972,6 @@ class CanarySession:
                 pass
             if not self.args.keep:
                 shutil.rmtree(self.root, ignore_errors=True)
-        for proc in (self.ui_proc, self.weston_proc, self.dbus_proc):
-            if proc is not None and proc.poll() is None:
-                try:
-                    proc.terminate()
-                    proc.wait(timeout=5.0)
-                except (OSError, subprocess.TimeoutExpired):
-                    try:
-                        proc.kill()
-                    except OSError:
-                        pass
         if self.dl_dir is not None and not self.args.keep:
             shutil.rmtree(self.dl_dir, ignore_errors=True)
 
