@@ -3123,12 +3123,16 @@ impl Cagents {
         // The keyboard asked for this on the channel's own row, which is on
         // its way out, so it goes on to the row beside it. Leaving the channel
         // that is shown takes it to the one shown instead.
-        let next_row = (requested_here
-            && successor.is_none()
-            && !crate::interaction::pointer_pressed_last())
-        .then(|| self.sidebar_row_beside(started.iter().map(|(id, ..)| *id)))
-        .flatten()
-        .map(|next| sidebar::hand_on_from_channels(started.iter().map(|(id, ..)| *id), next));
+        let next_row = if requested_here && successor.is_none() {
+            let leaving = started
+                .iter()
+                .map(|(id, ..)| sidebar::SelectionRow::Channel(*id))
+                .collect::<Vec<_>>();
+            let beside = self.sidebar_row_beside(&leaving);
+            Self::hand_on_from_sidebar_rows(leaving, beside)
+        } else {
+            Task::none()
+        };
         self.refresh_sidebar_channels();
         let leave = match successor {
             Some((project_id, successor)) if requested_here => {
@@ -3159,7 +3163,7 @@ impl Cagents {
         for id in closing {
             tasks.push(self.close_deleted_channel_sessions(id));
         }
-        tasks.extend(next_row.map(|task| task.map(cosmic::Action::App)));
+        tasks.push(next_row);
         Task::batch(tasks)
     }
 

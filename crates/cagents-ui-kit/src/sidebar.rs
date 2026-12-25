@@ -4937,11 +4937,11 @@ pub fn reveal<T: Send + 'static>(id: Id) -> cosmic::iced::Task<T> {
     reveal_navigation_row(id, false)
 }
 
-/// Focuses and reveals the row `next` as the rows of the channels `leaving`
-/// go, while one of them has the keyboard or nothing does any more. A control
-/// elsewhere that has it by then, such as the message being typed, keeps it.
-pub fn hand_on_from_channels<T: Send + 'static>(
-    leaving: impl IntoIterator<Item = ChannelId>,
+/// Focuses and reveals the row `next` as the rows `leaving` go, while one of
+/// them has the keyboard or nothing does any more. A control elsewhere that
+/// has it by then, such as the message being typed, keeps it.
+pub fn hand_on_from_rows<T: Send + 'static>(
+    leaving: impl IntoIterator<Item = SelectionRow>,
     next: SelectionRow,
 ) -> cosmic::iced::Task<T> {
     use cosmic::iced::advanced::widget::{Operation, operation};
@@ -4984,11 +4984,15 @@ pub fn hand_on_from_channels<T: Send + 'static>(
         // close.
         leaving: leaving
             .into_iter()
-            .flat_map(|id| {
-                [
-                    selection_row_focus_id(SelectionRow::Channel(id)),
-                    entity_id("channel.delete", id),
-                ]
+            .flat_map(|row| {
+                let delete = match row {
+                    SelectionRow::Channel(id) => Some(entity_id("channel.delete", id)),
+                    SelectionRow::Worktree(project, id) => {
+                        Some(worktree_row_id("worktree.delete", project, id))
+                    }
+                    SelectionRow::Project(_) | SelectionRow::Card(_) => None,
+                };
+                std::iter::once(selection_row_focus_id(row)).chain(delete)
             })
             .collect(),
         next: selection_row_focus_id(next),

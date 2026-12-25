@@ -1,7 +1,7 @@
 //! Confirm one explicit group action, then reuse each row's existing lifecycle.
 use super::*;
 use crate::{
-    model::{ChannelId, WorktreeId},
+    model::WorktreeId,
     sidebar::{SelectionIntent, SelectionRow},
 };
 
@@ -106,7 +106,10 @@ pub(in crate::app) mod tests {
             })
             .collect();
         assert_eq!(channels.len(), 3);
-        let beside = |ids: &[ChannelId]| app.sidebar_row_beside(ids.iter().copied());
+        let beside = |ids: &[ChannelId]| {
+            let leaving: Vec<_> = ids.iter().copied().map(SelectionRow::Channel).collect();
+            app.sidebar_row_beside(&leaving)
+        };
         assert_eq!(
             beside(&channels[..1]),
             Some(SelectionRow::Channel(channels[1])),
@@ -148,8 +151,10 @@ pub(in crate::app) mod tests {
             let holds = holder.map_or_else(Task::none, |id| {
                 iced::widget::operation::focus(id.clone()).map(cosmic::Action::App)
             });
-            let task = holds
-                .chain(sidebar::hand_on_from_channels([leaving], next).map(cosmic::Action::App));
+            let task = holds.chain(
+                sidebar::hand_on_from_rows([SelectionRow::Channel(leaving)], next)
+                    .map(cosmic::Action::App),
+            );
             assert_eq!(
                 super::super::tests::focused_element(
                     widget::column::with_children(Vec::from(controls)).into(),
@@ -1061,27 +1066,51 @@ impl Cagents {
             .map(|project| sidebar::selection_row_focus_id(*project))
     }
 
-    /// The row the keyboard goes on to as the rows of `channels` leave the
+    /// The row the keyboard goes on to as the rows `leaving` leave the
     /// sidebar: the one after them, or else the one before.
-    pub(super) fn sidebar_row_beside(
-        &self,
-        channels: impl Iterator<Item = ChannelId>,
-    ) -> Option<SelectionRow> {
-        let leaving: Vec<ChannelId> = channels.collect();
-        let stays = |row: &&SelectionRow| match **row {
-            SelectionRow::Channel(id) => !leaving.contains(&id) && !self.channel_ui.is_deleting(id),
-            SelectionRow::Card(_) => false,
-            SelectionRow::Project(_) | SelectionRow::Worktree(..) => true,
+    pub(super) fn sidebar_row_beside(&self, leaving: &[SelectionRow]) -> Option<SelectionRow> {
+        let stays = |row: &&SelectionRow| {
+            !leaving.contains(*row)
+                && match **row {
+                    SelectionRow::Channel(id) => !self.channel_ui.is_deleting(id),
+                    SelectionRow::Card(_) => false,
+                    SelectionRow::Project(_) | SelectionRow::Worktree(..) => true,
+                }
         };
         let rows = self.visible_sidebar_rows();
-        let first = rows
-            .iter()
-            .position(|row| matches!(row, SelectionRow::Channel(id) if leaving.contains(id)))?;
+        let first = rows.iter().position(|row| leaving.contains(row))?;
         rows[first..]
             .iter()
             .find(stays)
             .or_else(|| rows[..first].iter().rev().find(stays))
             .copied()
+    }
+
+    /// The rows that leave the sidebar with `project`: its heading and those
+    /// listed under it.
+    pub(super) fn sidebar_rows_of_project(&self, project: ProjectId) -> Vec<SelectionRow> {
+        let heading = SelectionRow::Project(project);
+        let mut rows = self
+            .visible_sidebar_rows()
+            .into_iter()
+            .skip_while(|row| *row != heading);
+        rows.next()
+            .into_iter()
+            .chain(rows.take_while(|row| !matches!(row, SelectionRow::Project(_))))
+            .collect()
+    }
+
+    /// Takes the keyboard on to `next`, the row beside `leaving`, as those rows
+    /// go; see [`sidebar::hand_on_from_rows`]. A reader on the pointer had no
+    /// keyboard there to lose.
+    pub(super) fn hand_on_from_sidebar_rows(
+        leaving: impl IntoIterator<Item = SelectionRow>,
+        next: Option<SelectionRow>,
+    ) -> Task<Message> {
+        next.filter(|_| !crate::interaction::pointer_pressed_last())
+            .map_or_else(Task::none, |next| {
+                sidebar::hand_on_from_rows(leaving, next).map(cosmic::Action::App)
+            })
     }
 
     pub(super) fn select_sidebar_rows(&mut self, row: SelectionRow, intent: SelectionIntent) {
@@ -1386,6 +1415,13 @@ impl Cagents {
         }
         let mut tasks = Vec::new();
         let mut started = false;
+        // Channels hand the keyboard on themselves, and a project does once it
+        // has gone.
+        let worktrees = dialog
+            .worktrees()
+            .map(|(project, worktree, _)| SelectionRow::Worktree(project, worktree))
+            .collect::<Vec<_>>();
+        let beside = self.sidebar_row_beside(&worktrees);
         for target in dialog.targets {
             tasks.push(match target.row {
                 SelectionRow::Channel(id) => self.delete_channel(id),
@@ -1417,8 +1453,18 @@ impl Cagents {
             }
         }
         self.sidebar_state.clear_row_selection();
+        let next = if self.modal_is_open() {
+            Task::none()
+        } else {
+            Self::hand_on_from_sidebar_rows(
+                worktrees.into_iter().filter(|row| {
+                    matches!(row, SelectionRow::Worktree(_, id) if self.project_ui.is_deleting(*id))
+                }),
+                beside,
+            )
+        };
         // First, so a deletion that asks something keeps the keyboard.
-        Task::batch([self.focus_after_dialog(), Task::batch(tasks)])
+        Task::batch([self.focus_after_dialog().chain(next), Task::batch(tasks)])
     }
 
     /// Whether a selected worktree's review is still due or refused, so there

@@ -3450,6 +3450,82 @@ fn retry_after_a_worktree_identity_refusal_requires_confirmation() {
     assert!(!said(&app), "the refusal outlived the second try");
 }
 
+/// The row beside it takes the keyboard from the row of a worktree that goes,
+/// and nothing takes it from someone who has left that row.
+#[test]
+fn a_deleted_worktree_hands_the_keyboard_to_the_row_beside_it() {
+    use super::super::tests::Keyboard;
+    use crate::sidebar::SelectionRow;
+    let repository = PathBuf::from("/repo");
+    let linked = SidebarWorktree::from_durable(
+        WorktreeId::new(),
+        repository.join("worktrees/feature"),
+        None,
+    );
+    let primary = SidebarWorktree::from_durable(WorktreeId::new(), repository.clone(), None);
+    for left in [false, true] {
+        let (mut app, _directory, project) = deletable_app(&repository, &linked, &primary);
+        app.sidebar_state
+            .set_sidebar_worktrees(settings::SidebarWorktrees::Expanded);
+        let row = SelectionRow::Worktree(project, linked.id);
+        let beside = app.sidebar_row_beside(&[row]).expect("the project stays");
+        let target = app.project_target(project, Some(linked.id)).unwrap();
+        let mut window = Keyboard::new(&mut app);
+        window.press(keyboard::key::Named::Shift);
+        window.focus(&sidebar::selection_row_focus_id(row));
+        if left {
+            window.update(Message::FocusProjectSearch);
+        }
+        let consent = Answer::clean().consent(false).unwrap();
+        let (deletion, next) = window.app.delete_worktree_from_its_row(target, consent);
+        drop(deletion);
+        window.run(next);
+        let expected = if left {
+            sidebar::search_focus_id()
+        } else {
+            sidebar::selection_row_focus_id(beside)
+        };
+        assert_eq!(window.focused(), Some(expected), "left: {left}");
+    }
+}
+
+/// A removed project's heading is there until its sessions have closed. Then
+/// the next project's has the keyboard, or with none left the toolbar.
+#[test]
+fn a_removed_project_hands_the_keyboard_to_the_next() {
+    use super::super::tests::Keyboard;
+    let mut app = super::super::tests::context_inspector_test_app(false);
+    let [first, second] =
+        ["octocat", "hubot"].map(|repository| add_avatar_project(&mut app, repository));
+    let heading =
+        |project| sidebar::selection_row_focus_id(crate::sidebar::SelectionRow::Project(project));
+    let mut window = Keyboard::new(&mut app);
+    window.press(keyboard::key::Named::Shift);
+    window.focus(&heading(first));
+    for (removed, expected) in [
+        (first, heading(second)),
+        (second, widget::Id::new(TOOLBAR_FOCUS_ID)),
+    ] {
+        let repository = window
+            .app
+            .sidebar_model
+            .project(removed)
+            .unwrap()
+            .repository
+            .clone();
+        window
+            .app
+            .project_ui
+            .closing
+            .insert(removed, repository.clone());
+        window.app.project_ui.close_requested_here.insert(removed);
+        let closure = ProjectSessionClosure::for_roots(vec![repository]);
+        let finished = window.app.finish_closed_project(removed, closure);
+        window.run(finished);
+        assert_eq!(window.focused(), Some(expected));
+    }
+}
+
 /// The refusal may be all that says where the unsaved work went, which another
 /// try doesn't change.
 #[test]
