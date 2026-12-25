@@ -2873,14 +2873,20 @@ struct Departed {
 }
 
 /// Looking for a [`Departed`] change in what is committed.
-#[derive(Clone, Copy, PartialEq, Eq)]
 enum Search {
-    Running,
-    /// Git couldn't be asked, so it is tried again with the next status.
-    Failed,
+    Running(
+        #[expect(dead_code, reason = "held only to stop the search when dropped")]
+        iced::task::Handle,
+    ),
+    /// Git couldn't be asked, so it is tried again once the worktree moves,
+    /// or after a while.
+    Failed { retry_at: Instant },
     /// It isn't in the last commit either.
     Nothing,
 }
+
+/// How long a search Git failed waits while nothing in the worktree moves.
+const SEARCH_RETRY: Duration = Duration::from_secs(60);
 
 /// How often a search for a commit that Git failed is tried again, with the
 /// lists after it, before the next `HEAD`.
@@ -3001,10 +3007,10 @@ struct WorkingDiffJob {
     cancellation: CancellationToken,
 }
 
-/// The outstanding file-list read, cancelled when it is dropped.
-struct FileListReadJob(CancellationToken);
+/// A read's cancellation, which happens when what waits for it is dropped.
+struct CancelOnDrop(CancellationToken);
 
-impl Drop for FileListReadJob {
+impl Drop for CancelOnDrop {
     fn drop(&mut self) {
         self.0.cancel();
     }
@@ -3187,6 +3193,22 @@ struct FileViewportAnchors {
     /// basis must not apply them.
     diff_basis: Option<DiffBasis>,
     diff: [Option<DiffViewportAnchor>; 2],
+    /// What `diff` can be found again by once the rows it names are others.
+    left_line: Option<LeftLine>,
+}
+
+/// The line at the top of a comparison the reader left, to find it by when
+/// the file has changed by the time they return.
+#[derive(Debug, Clone, Copy)]
+struct LeftLine {
+    /// [`DiffModel::rows_digest`] of the comparison its row was counted in.
+    rows: u64,
+    /// One-based new-side source line.
+    line: u32,
+    /// Digests of that line and those after it, zero for a blank one.
+    lines: [u64; 8],
+    /// Whether a fold hid it.
+    folded: bool,
 }
 
 impl FileViewportAnchors {
@@ -3198,9 +3220,25 @@ impl FileViewportAnchors {
         }
     }
 
+    /// Keeps the diff anchors for `basis` when it is the comparison they belong
+    /// to, or a later version of it whose rows [`LeftLine`] finds them in.
+    fn carry_diff_to(&mut self, basis: &DiffBasis) {
+        let found_again = self.left_line.is_some()
+            && self
+                .diff_basis
+                .as_ref()
+                .is_some_and(|left| diff_viewport::is_new_version(left, basis));
+        if found_again {
+            self.diff_basis = Some(basis.clone());
+        } else {
+            self.retain_diff_for_basis(basis);
+        }
+    }
+
     fn clear_diff(&mut self) {
         self.diff_basis = None;
         self.diff = [None; 2];
+        self.left_line = None;
     }
 }
 
@@ -3510,7 +3548,7 @@ pub struct RepositoryRuntime {
     /// it, the card gives up on a file it could not open, or the card is
     /// closed. A read the card no longer wants for any other reason finishes
     /// and is discarded by [`RepositoryRuntime::accepts_file_list`].
-    file_list_read: Option<FileListReadJob>,
+    file_list_read: Option<CancelOnDrop>,
     /// Where the worker leaves the digest of the read in flight, tagged with
     /// the generation that asked for it. Committed into
     /// [`RepositoryRuntime::file_list_digest`] only once the matching list
@@ -4162,9 +4200,10 @@ fn resolve_basis(worktree: &Path, choice: CommittedChoice) -> Result<ResolvedBas
                 },
             })
         }
-        CommittedChoice::LastCommit => {
-            read_history(worktree, HistoryRevision::Head, None).map(|page| last_commit(&page))
-        }
+        CommittedChoice::LastCommit => service
+            .last_commit(worktree, None, &cancellation)
+            .map(|commit| last_commit(commit.as_ref()))
+            .map_err(|error| error.to_string()),
     }
 }
 
@@ -4174,6 +4213,7 @@ fn read_history(
     worktree: &Path,
     revision: HistoryRevision,
     path: Option<RepoPath>,
+    cancellation: &CancellationToken,
 ) -> Result<Vec<CommitSummary>, String> {
     RepositoryService::system("git")
         .history(
@@ -4183,17 +4223,21 @@ fn read_history(
                 page: 0,
                 path,
             },
-            &CancellationToken::new(),
+            cancellation,
         )
         .map_err(|error| error.to_string())
 }
 
 /// Whether the repository still has the commit `oid`: a range names none that
 /// is missing.
-fn has_commit(worktree: &Path, oid: &Oid) -> Result<bool, String> {
+fn has_commit(
+    worktree: &Path,
+    oid: &Oid,
+    cancellation: &CancellationToken,
+) -> Result<bool, String> {
     let commit = HistoryRevision::Object { oid: oid.clone() };
     RepositoryService::system("git")
-        .work_range(worktree, &commit, &commit, &CancellationToken::new())
+        .work_range(worktree, &commit, &commit, cancellation)
         .map(|range| range.is_some())
         .map_err(|error| error.to_string())
 }
@@ -4206,9 +4250,9 @@ fn commit_basis(commit: &CommitSummary) -> DiffBasis {
     }
 }
 
-/// The newest commit of a page of history.
-fn last_commit(page: &[CommitSummary]) -> ResolvedBasis {
-    page.first().map_or(ResolvedBasis::NoCommit, |commit| {
+/// What the last commit changed, if there is one.
+fn last_commit(commit: Option<&CommitSummary>) -> ResolvedBasis {
+    commit.map_or(ResolvedBasis::NoCommit, |commit| {
         ResolvedBasis::Ready(commit_basis(commit))
     })
 }
@@ -4229,6 +4273,7 @@ struct ChangeSearch {
     commit: Option<Oid>,
     /// Whether the rows are of a change that wasn't committed yet.
     uncommitted: bool,
+    cancellation: CancellationToken,
 }
 
 impl ChangeSearch {
@@ -4239,22 +4284,30 @@ impl ChangeSearch {
     /// commit left it: any other edit is not this change. A discarded change is
     /// in no commit, and neither is one another branch doesn't have.
     fn run(&self) -> Result<ResolvedBasis, String> {
-        let commits = self
-            .host
-            .commits_of(&self.worktree, HistoryRevision::Head, &self.path)?;
+        let commits = if self.commit.is_some() {
+            self.commits_of(HistoryRevision::Head)?
+        } else {
+            // Git walks on through all of history to fill a page.
+            self.host
+                .last_commit_of(&self.worktree, &self.path, &self.cancellation)?
+                .into_iter()
+                .collect()
+        };
         let mut rewrites = Vec::<&CommitSummary>::new();
         if let Some(oid) = &self.commit {
             if let Some(commit) = commits.iter().find(|commit| commit.oid == *oid) {
                 return Ok(ResolvedBasis::Ready(commit_basis(commit)));
             }
-            let before = match self.host.commits_of(
-                &self.worktree,
-                HistoryRevision::Object { oid: oid.clone() },
-                &self.path,
-            ) {
+            let before = match self.commits_of(HistoryRevision::Object { oid: oid.clone() }) {
                 // Git has pruned the commit, as it may one that no history
                 // has. Only the text can tell where the change is.
-                Err(_) if !self.host.has_commit(&self.worktree, oid)? => Vec::new(),
+                Err(_)
+                    if !self
+                        .host
+                        .has_commit(&self.worktree, oid, &self.cancellation)? =>
+                {
+                    Vec::new()
+                }
                 before => before?,
             };
             if let Some(commit) = before.iter().find(|commit| commit.oid == *oid) {
@@ -4319,6 +4372,11 @@ impl ChangeSearch {
         ))
     }
 
+    fn commits_of(&self, revision: HistoryRevision) -> Result<Vec<CommitSummary>, String> {
+        self.host
+            .commits_of(&self.worktree, revision, &self.path, &self.cancellation)
+    }
+
     fn compare(&self, basis: &DiffBasis, old_path: Option<&Path>) -> Result<DiffContent, String> {
         self.host.diff(
             self.git.as_ref(),
@@ -4326,7 +4384,7 @@ impl ChangeSearch {
             &self.path,
             basis,
             old_path,
-            &CancellationToken::new(),
+            &self.cancellation,
         )
     }
 
