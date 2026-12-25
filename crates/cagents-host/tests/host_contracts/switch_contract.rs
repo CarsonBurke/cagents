@@ -12,7 +12,10 @@ use cagents::{
 use std::{
     collections::BTreeMap,
     fs,
-    os::unix::{fs::PermissionsExt, net::UnixStream},
+    os::unix::{
+        fs::{PermissionsExt, symlink},
+        net::UnixStream,
+    },
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -24,21 +27,44 @@ use std::{
 
 const LOOK_AGAIN: Duration = Duration::from_millis(20);
 
-/// The folder of a version, beside the program under test so that a link to it
-/// is enough. Darwin tells a process only one of its program's names, so there
-/// each version has a file of its own.
-struct Version(tempfile::TempDir);
+/// A version that waits in an installation where another one is selected. It is
+/// beside the program under test so that a link to that is enough. Darwin tells
+/// a process only one of its program's names, so there each version has a file
+/// of its own.
+struct Version {
+    installation: tempfile::TempDir,
+    tree: PathBuf,
+}
 
 impl Version {
     fn new(fill: impl FnOnce(&Path)) -> Self {
         let beside = crate::cli::cagentsd().parent().unwrap();
-        let tree = tempfile::Builder::new()
+        let installation = tempfile::Builder::new()
             .prefix("switch-contract-")
             .tempdir_in(beside.canonicalize().unwrap())
             .unwrap();
-        fs::create_dir(tree.path().join("bin")).unwrap();
-        fill(&tree.path().join("bin/cagentsd"));
-        Self(tree)
+        let root = installation.path();
+        fs::write(root.join(".cagents-install-root"), "cagents install root\n").unwrap();
+        for program in [
+            "versions/one/bin/cagents",
+            "versions/one/bin/cagentsd",
+            "versions/two/bin/cagents",
+        ] {
+            let program = root.join(program);
+            fs::create_dir_all(program.parent().unwrap()).unwrap();
+            fs::write(&program, "").unwrap();
+            fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        fs::set_permissions(root.join("versions"), fs::Permissions::from_mode(0o700)).unwrap();
+        symlink("versions/one", root.join("current")).unwrap();
+        let tree = root.join("versions/two");
+        fill(&tree.join("bin/cagentsd"));
+        Self { installation, tree }
+    }
+
+    /// What `link` in the installation leads to.
+    fn linked(&self, link: &str) -> Option<PathBuf> {
+        fs::read_link(self.installation.path().join(link)).ok()
     }
 
     fn that_works() -> Self {
@@ -60,7 +86,7 @@ impl Version {
     }
 
     fn tree(&self) -> &Path {
-        self.0.path()
+        &self.tree
     }
 }
 
@@ -252,12 +278,14 @@ fn another_version_takes_the_place_of_a_running_one() {
     let status = service.status();
     assert_eq!((status.updating, status.update_failed), (None, None));
 
-    // Once it is kept, it has a supervisor of its own version, which brings
-    // that version back.
+    // Once it is kept, it is what starts from now on, and has a supervisor of
+    // its own version, which brings that version back.
     let own = service.eventually("supervisor of its own", || {
         Some(service.supervisor()).filter(|now| *now != supervisor)
     });
     assert_eq!(service.hello().pid, second);
+    assert_eq!(version.linked("current"), Some("versions/two".into()));
+    assert_eq!(version.linked("previous"), Some("versions/one".into()));
     kill_and_see_it_gone(second);
     service.served_by_another_than(second);
     assert_eq!(service.hello().tree.as_deref(), Some(version.tree()));
@@ -282,6 +310,7 @@ fn a_version_that_ends_in_its_trial_leaves_the_one_before() {
     assert_eq!(service.hello().tree, None);
     let why = service.failure(version.tree());
     assert!(why.starts_with("it ended"), "{why}");
+    assert_eq!(version.linked("current"), Some("versions/one".into()));
     assert_eq!(identity(&service.socket()), socket);
     echo.says_back(&service, "after");
     echo.shows(&service, "heard before");

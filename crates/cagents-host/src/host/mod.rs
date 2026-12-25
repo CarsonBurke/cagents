@@ -36,6 +36,7 @@ mod fixture_hold;
 mod fixture_startup_recovery;
 #[cfg(test)]
 mod fixture_test;
+mod kept;
 mod lifecycle;
 mod lock;
 mod model;
@@ -2414,7 +2415,7 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
                 let host = Arc::clone(&host);
                 move || parting::let_go(&host)
             }),
-            kept: Box::new(|| tracing::info!("this version stays")),
+            kept: Box::new(kept::stays),
         },
     );
     if let Some(expected) = expected
