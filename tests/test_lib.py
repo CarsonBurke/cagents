@@ -688,7 +688,7 @@ class TestLib(unittest.TestCase):
                  "shared-ui": ["--locked", "--no-default-features", "--package", "cagents", "--package", "cagents-os", "--package", "cagents-ids", "--package", "cagents-repository",
                                "--package", "cagents-ui", "--package", "cagents-ui-accounts", "--package", "cagents-ui-composer", "--package", "cagents-ui-kit", "--package", "cagents-terminal-client", "--package", "cagents-work-client", "--package", "cagents-ui-terminal",
                                "--package", "cagents-ui-settings", "--package", "cagents-ui-transcript", "--package", "cagents-git-watch", "--package", "cagents-source-control", "--package", "cagents-conversation-history", "--package", "cagents-fixture-workspace", "--package", "cagents-window-store",
-                               "--package", "cagents-browser-import", "--package", "cagents-iced-contracts", "--package", "cagents-cosmic-text-contracts", "--features", "cagents/ui"]}
+                               "--package", "cagents-browser-import", "--package", "cagents-iced-contracts", "--package", "cagents-cosmic-text-contracts", "--package", "iced_wgpu", "--features", "cagents/ui"]}
         lanes["shared-cli"] = lanes["terminal-client"] = lanes["os"] = lanes["cli"]
         lanes["shared-host"] = lanes["chat-host"] = lanes["terminal-host"] = lanes["host"]
         lanes["storage-host"] = lanes["os-host"] = lanes["host"]

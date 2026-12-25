@@ -367,7 +367,7 @@ impl Store {
         Ok(checkpoint)
     }
 
-    pub(super) fn expand_terminal_history(
+    pub fn expand_terminal_history(
         &self,
         mut checkpoint: Checkpoint,
     ) -> Result<Checkpoint, String> {

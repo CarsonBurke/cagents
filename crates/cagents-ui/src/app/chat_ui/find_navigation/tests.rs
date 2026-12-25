@@ -73,6 +73,18 @@ fn runtime(body: &str) -> (Cagents, Target, Arc<ClientHandle>) {
         .insert(target.card, CardRuntime::Chat(Box::new(runtime)));
     (app, target, handle)
 }
+/// A chat opened at something said in it goes there, with the matches put
+/// away as after Enter.
+#[test]
+fn finding_the_first_match_goes_to_it_and_lists_nothing() {
+    let (mut app, target, _handle) = runtime("before the needle and after");
+    let task = app.find_first(target, "needle".into());
+    drop(finish_raw_find_for_test(&mut app, target, task));
+    let runtime = app.chat_runtime(target).unwrap();
+    assert_eq!(runtime.find.as_deref(), Some("needle"));
+    assert!(lands_on_for_test(runtime, "source"));
+    assert!(runtime.find_navigation.list == List::Taken);
+}
 fn finish_highlight(app: &mut Cagents, target: Target, id: u64) {
     use iced::futures::StreamExt;
     let executor = tokio::runtime::Builder::new_current_thread()
@@ -569,6 +581,48 @@ fn find_opens_the_compact_cli_spawn_before_revealing_its_prompt() {
     let (groups, _, _, _) = raw_scan(&input, "NEEDLE", &|| true).unwrap();
     assert!(groups[0].1[0].expand);
     assert_eq!(groups[0].1[0].parts, vec!["spawn#prompt-0"]);
+}
+
+/// The reason a refused launch gives is drawn in its call, not as a result:
+/// a match there opens the call. An agent's own answer opens as the result.
+#[test]
+fn find_opens_the_call_for_a_refused_launchs_reason() {
+    for (status, part) in [
+        (chat::ToolStatus::Failed, "launch#call"),
+        (chat::ToolStatus::Succeeded, "launch#result"),
+    ] {
+        let item = Arc::new(chat::Item {
+            id: "launch".into(),
+            role: chat::Role::Assistant,
+            content: ItemContent::Tool {
+                name: "Agent".into(),
+                input: r#"{"description":"Audit","prompt":"Audit it."}"#.into(),
+                output: "Agent type 'reviewer' not found".into(),
+                status,
+            },
+            at: None,
+            started_at: None,
+        });
+        let input = RawInput {
+            query: "reviewer".into(),
+            provider: Provider::Claude,
+            labels: Arc::default(),
+            directory: std::path::PathBuf::new(),
+            home: None,
+            metadata: metadata_capacity(),
+            groups: vec![(
+                "group".into(),
+                vec![RawItem {
+                    item,
+                    raw_disclosure: true,
+                    tools: Vec::new(),
+                    report: None,
+                }],
+            )],
+        };
+        let (groups, _, _, _) = raw_scan(&input, "reviewer", &|| true).unwrap();
+        assert_eq!(groups[0].1[0].parts, [part], "{status:?}");
+    }
 }
 
 /// #8210: a match in one of several messages opens that message alone,
