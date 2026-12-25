@@ -514,6 +514,22 @@ fn a_failed_read_blames_the_connection_or_access_only_when_it_is_that() {
             false,
             true,
         ),
+        ("gh: Not Found (HTTP 404)", false, true),
+        (
+            "gh: Resource protected by organization SAML enforcement.",
+            false,
+            true,
+        ),
+        (
+            "gh: Your token has not been granted the required scopes to execute this query.",
+            false,
+            true,
+        ),
+        (
+            "gh: GraphQL: Could not resolve to a PullRequest with the number of 7.",
+            false,
+            false,
+        ),
         ("gh: HTTP 502: 502 Bad Gateway", false, false),
         ("gh: process timed out after 30s", false, false),
         ("read: connection reset by peer", false, false),

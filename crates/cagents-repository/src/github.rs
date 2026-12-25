@@ -1584,6 +1584,11 @@ fn is_access_refusal(reason: &str) -> bool {
             "could not resolve to a repository",
             "http 403",
             "error: 403",
+            // GitHub's REST answer for a repository this account can't see.
+            // Only reads of a whole repository are asked about here.
+            "http 404",
+            "saml enforcement",
+            "required scopes",
         ]
         .iter()
         .any(|said| lower.contains(said))
