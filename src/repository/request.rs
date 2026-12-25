@@ -290,8 +290,10 @@ pub struct KeptDiscards {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StrandedDiscard {
     pub saved: SavedDiscard,
-    /// The one copy, or the folder that holds them all.
-    pub copies: PathBuf,
+    /// The folder that holds its copies.
+    pub folder: PathBuf,
+    /// What the copy of each of the saved paths is called there.
+    pub copies: Vec<String>,
 }
 
 /// What a discard or its undo did, and the copies still kept.
@@ -798,7 +800,8 @@ mod tests {
                         recovery: "discard-2".into(),
                         paths: vec![path.clone()],
                     },
-                    copies: "/srv/.saved/discard-2/0".into(),
+                    folder: "/srv/.saved/discard-2".into(),
+                    copies: vec!["0".into()],
                 }],
             }),
             RepositoryReply::DiscardDismissed,

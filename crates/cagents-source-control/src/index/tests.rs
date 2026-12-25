@@ -1741,11 +1741,20 @@ fn a_discard_is_not_undone_in_a_checkout_made_again_at_its_path() {
     let [stranded] = kept.stranded.as_slice() else {
         panic!("expected one discard, got {kept:?}");
     };
-    // Those that had been deleted left nothing to go and get.
+    assert_eq!(stranded.folder, saved_beside(&worktree, &recovery));
+    // Those that had been deleted left nothing to go and get, and each of the
+    // others is named with its own copy.
     let mut names = stranded.saved.paths.clone();
     names.sort();
     assert_eq!(names, [path("link"), path("modified"), path("new/file")]);
-    assert_eq!(stranded.copies, saved_beside(&worktree, &recovery));
+    for (saved, copy) in stranded.saved.paths.iter().zip(&stranded.copies) {
+        let copy = stranded.folder.join(copy);
+        match saved.as_path().to_str().unwrap() {
+            "link" => assert_eq!(fs::read_link(copy).unwrap(), Path::new("elsewhere")),
+            "modified" => assert_eq!(fs::read(copy).unwrap(), b"an hour of work\n"),
+            _ => assert_eq!(fs::read(copy).unwrap(), b"untracked\n"),
+        }
+    }
 
     let refused = index
         .restore_discarded(&worktree, None, &recovery, &cancel)
@@ -1755,11 +1764,11 @@ fn a_discard_is_not_undone_in_a_checkout_made_again_at_its_path() {
     };
     let said = failure.to_string();
     assert!(
-        said.contains(&stranded.copies.display().to_string()),
+        said.contains(&stranded.folder.display().to_string()),
         "{said}"
     );
     assert_eq!(fs::read(worktree.join("modified")).unwrap(), b"committed\n");
-    assert!(stranded.copies.join("original-paths").exists());
+    assert!(stranded.folder.join("original-paths").exists());
 
     index.dismiss_discard(&worktree, None, &recovery).unwrap();
     assert_eq!(
@@ -1768,6 +1777,8 @@ fn a_discard_is_not_undone_in_a_checkout_made_again_at_its_path() {
     );
 }
 
+/// The filesystem of the temporary folder has to keep when a folder was made:
+/// without that nothing tells that the moved one is the same.
 #[test]
 fn a_discard_in_a_moved_checkout_is_undone_once_it_is_moved_back() {
     let fixture = tempfile::tempdir().unwrap();
@@ -1790,10 +1801,13 @@ fn a_discard_in_a_moved_checkout_is_undone_once_it_is_moved_back() {
     fs::rename(&worktree, &moved).unwrap();
     let kept = index.kept_discards(&moved).unwrap();
     assert!(kept.undoable.is_empty(), "{kept:?}");
+    let [stranded] = kept.stranded.as_slice() else {
+        panic!("expected one discard, got {kept:?}");
+    };
+    assert_eq!(stranded.copies.len(), 1);
     assert_eq!(
-        fs::read(&kept.stranded[0].copies).unwrap(),
-        b"unsaved\n",
-        "one copy is named itself"
+        fs::read(stranded.folder.join(&stranded.copies[0])).unwrap(),
+        b"unsaved\n"
     );
 
     fs::rename(&moved, &worktree).unwrap();
@@ -1809,6 +1823,56 @@ fn a_discard_in_a_moved_checkout_is_undone_once_it_is_moved_back() {
         .unwrap();
     assert_eq!(undone.recovery, None, "{undone:?}");
     assert_eq!(fs::read(worktree.join("draft")).unwrap(), b"unsaved\n");
+}
+
+/// A damaged record hides only itself, and one due to be cleared is no longer
+/// brought up, though it can still be put back.
+#[test]
+fn a_damaged_or_expired_discard_is_not_offered_and_hides_no_other() {
+    let fixture = tempfile::tempdir().unwrap();
+    let worktree = fixture.path().join("checkout");
+    fs::create_dir(&worktree).unwrap();
+    git(&worktree, &["init", "-q"]);
+    let service = service();
+    let index = Index::new(&service);
+    let cancel = CancellationToken::new();
+    let discard = |name: &str| {
+        fs::write(worktree.join(name), name).unwrap();
+        let request = DiscardRequest {
+            worktree: worktree.clone(),
+            tracked: Vec::new(),
+            untracked: vec![path(name)],
+            confirmed: true,
+        };
+        undoable(index.discard_undoably(&request, &cancel).unwrap())
+    };
+    let (damaged, old, recent) = (discard("damaged"), discard("old"), discard("recent"));
+    fs::write(
+        saved_beside(&worktree, &damaged).join("original-paths"),
+        "cut sh",
+    )
+    .unwrap();
+    let eight_days = std::time::Duration::from_secs(8 * 24 * 60 * 60);
+    fs::File::open(saved_beside(&worktree, &old))
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() - eight_days)
+        .unwrap();
+
+    let named = |saved: Vec<SavedDiscard>| -> Vec<String> {
+        saved.into_iter().map(|saved| saved.recovery).collect()
+    };
+    let kept = index.kept_discards(&worktree).unwrap();
+    assert!(kept.stranded.is_empty(), "{kept:?}");
+    assert_eq!(named(kept.undoable), std::slice::from_ref(&recent));
+    assert_eq!(
+        named(index.saved_discards(&worktree).unwrap()),
+        [recent, old.clone()]
+    );
+    let undone = index
+        .restore_discarded(&worktree, None, &old, &cancel)
+        .unwrap();
+    assert_eq!(undone.recovery, None, "{undone:?}");
+    assert_eq!(fs::read(worktree.join("old")).unwrap(), b"old");
 }
 
 /// Git calls some of its own files changed the moment it writes them: one

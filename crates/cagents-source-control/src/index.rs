@@ -1156,29 +1156,29 @@ impl<'repository, E: ProcessExecutor> Index<'repository, E> {
         let checkout = DiscardCheckout::open(worktree, None).map_err(io::Error::other)?;
         Ok(listed_discards(&checkout)?
             .into_iter()
-            .filter(|listed| listed.stranded.is_none())
+            .filter(|listed| listed.here)
             .map(|listed| listed.saved)
             .collect())
     }
 
-    /// Lists the discards nobody has undone or dismissed, latest first, with
-    /// those that seem to be this checkout's but can't be put back into it.
+    /// Lists the discards nobody has undone or dismissed and that aren't due
+    /// to be cleared, latest first, with those that seem to be this checkout's
+    /// but can't be put back into it.
     pub fn kept_discards(&self, worktree: &Path) -> io::Result<KeptDiscards> {
         let checkout = DiscardCheckout::open(worktree, None).map_err(io::Error::other)?;
         let mut kept = KeptDiscards::default();
         for listed in listed_discards(&checkout)? {
-            let Listed {
-                saved,
-                dismissed: false,
-                stranded,
-                ..
-            } = listed
-            else {
+            if !listed.offered {
                 continue;
-            };
-            match stranded {
-                Some(copies) => kept.stranded.push(StrandedDiscard { saved, copies }),
-                None => kept.undoable.push(saved),
+            }
+            if listed.here {
+                kept.undoable.push(listed.saved);
+            } else {
+                kept.stranded.push(StrandedDiscard {
+                    saved: listed.saved,
+                    folder: listed.folder,
+                    copies: listed.slots,
+                });
             }
         }
         Ok(kept)
@@ -1225,16 +1225,16 @@ impl<'repository, E: ProcessExecutor> Index<'repository, E> {
             }
         }
         let Some((store, batch, paths)) = selected else {
-            let copies = listed_discards(&checkout)
-                .map_err(io_error)?
+            // This only words the refusal, so a failure must not replace it.
+            let stranded = listed_discards(&checkout)
+                .unwrap_or_default()
                 .into_iter()
-                .find(|listed| listed.saved.recovery == id)
-                .and_then(|listed| listed.stranded);
-            let reason = match copies {
-                Some(copies) => format!(
+                .find(|listed| !listed.here && listed.saved.recovery == id);
+            let reason = match stranded {
+                Some(listed) => format!(
                     "this folder may have been moved or replaced since the discard; what it \
-                     saved is kept at {}",
-                    copies.display()
+                     saved is kept in {}",
+                    listed.folder.display()
                 ),
                 None => "nothing is left to put back: the files were already restored, or their \
                          saved copies have been cleared"

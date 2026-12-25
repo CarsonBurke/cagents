@@ -18742,7 +18742,8 @@ fn a_new_window_offers_the_discards_kept_from_before_it() {
             ],
             stranded: vec![StrandedDiscard {
                 saved: saved("0", &["notes.txt"]),
-                copies: "/srv/.saved/discard-0/0".into(),
+                folder: "/srv/.saved/discard-0".into(),
+                copies: vec!["0".into()],
             }],
         },
     );
@@ -18771,6 +18772,31 @@ fn a_new_window_offers_the_discards_kept_from_before_it() {
     });
     assert!(state.stranded_discard(&key).is_none());
     assert!(!notices(&state).concat().contains("notes.txt"));
+
+    // A file that had been deleted has no copy, so the numbers can skip.
+    let strand = |names: &[&str], copies: &[&str]| KeptDiscards {
+        undoable: Vec::new(),
+        stranded: vec![StrandedDiscard {
+            saved: saved("4", names),
+            folder: "/srv/.saved/discard-4".into(),
+            copies: copies.iter().map(|&copy| copy.to_owned()).collect(),
+        }],
+    };
+    state.offer_kept_discards(&key, strand(&["a.rs", "src/b.rs"], &["1", "3"]));
+    let few = notices(&state).concat();
+    assert!(
+        few.contains("/srv/.saved/discard-4: 1 is a.rs, 3 is src/b.rs"),
+        "{few}"
+    );
+    state.offer_kept_discards(
+        &key,
+        strand(&["a", "b", "c", "d", "e"], &["0", "1", "2", "3", "5"]),
+    );
+    let many = notices(&state).concat();
+    assert!(
+        many.contains("original-paths after the first two"),
+        "{many}"
+    );
 }
 
 #[test]

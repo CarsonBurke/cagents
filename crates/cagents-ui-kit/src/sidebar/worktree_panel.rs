@@ -820,6 +820,9 @@ fn discarded_files(discard: &SavedDiscard) -> String {
     }
 }
 
+/// How many copies [`stranded_discard_notice`] names one by one.
+const NAMED_COPIES: usize = 4;
+
 /// Says where the copies of a discard are that can't be undone here.
 fn stranded_discard_notice<'a>(
     stranded: &StrandedDiscard,
@@ -828,14 +831,23 @@ fn stranded_discard_notice<'a>(
     scope: PanelScope,
 ) -> Element<'a, SidebarAction> {
     let files = discarded_files(&stranded.saved);
-    let copies = stranded.copies.display();
-    let kept = if stranded.saved.paths.len() == 1 {
-        format!("A copy is kept at {copies}")
-    } else {
-        format!(
-            "Numbered copies are kept in {copies}, where the file original-paths has their names \
-             in the same order"
-        )
+    let folder = stranded.folder.display();
+    let kept = match stranded.copies.as_slice() {
+        [copy] => format!("A copy is kept at {}", stranded.folder.join(copy).display()),
+        copies if copies.len() <= NAMED_COPIES => {
+            let named = copies
+                .iter()
+                .zip(&stranded.saved.paths)
+                .map(|(copy, path)| format!("{copy} is {}", path.as_path().display()))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("Copies are kept in {folder}: {named}")
+        }
+        // The record starts with what identifies the worktree and its path.
+        _ => format!(
+            "Copies are kept in {folder}, numbered from 0 in the order of the entries in its \
+             original-paths after the first two"
+        ),
     };
     widget::row::with_children(vec![
         widget::selectable_text(format!(

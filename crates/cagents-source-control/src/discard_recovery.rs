@@ -187,7 +187,7 @@ impl Store {
         for id in self.batches()? {
             let batch = self.batch(&id)?;
             let modified = batch.metadata()?.modified()?;
-            if modified.elapsed().is_ok_and(|elapsed| elapsed >= RETENTION) {
+            if expired(modified) {
                 // One that can't go must not stop every later discard.
                 let _ = remove_batch(&self.directory, &batch);
                 continue;
@@ -241,34 +241,46 @@ impl Store {
     pub(super) fn list(&self, checkout: &Root) -> io::Result<Vec<Listed>> {
         let mut listed = Vec::new();
         for id in self.batches()? {
-            let batch = self.batch(&id)?;
-            let Some(Retained { here, mut paths }) = Retained::read(&batch, checkout)? else {
-                continue;
-            };
-            if !here {
-                // Of a file that was deleted there is no copy to point to.
-                paths.retain(|(slot, _)| {
-                    fs_safety::metadata_beneath(&batch, Path::new(slot)).is_ok()
-                });
+            match self.look_at(&id, checkout) {
+                Ok(found) => listed.extend(found),
+                // A damaged one must not hide the others.
+                Err(error) => {
+                    tracing::warn!(batch = ?id, %error, "skipped an unreadable saved discard");
+                }
             }
-            if paths.is_empty() {
-                continue;
-            }
-            let stranded = (!here).then(|| match paths.as_slice() {
-                [(slot, _)] => batch.path().join(slot),
-                _ => batch.path().to_path_buf(),
-            });
-            listed.push(Listed {
-                changed: batch.metadata()?.modified()?,
-                dismissed: fs_safety::metadata_beneath(&batch, Path::new(DISMISSED)).is_ok(),
-                stranded,
-                saved: SavedDiscard {
-                    recovery: id.into_string().expect("validated ASCII batch ID"),
-                    paths: paths.into_iter().map(|(_, path)| path).collect(),
-                },
-            });
         }
         Ok(listed)
+    }
+
+    fn look_at(&self, id: &OsStr, checkout: &Root) -> io::Result<Option<Listed>> {
+        let batch = self.batch(id)?;
+        let Some(Retained { here, mut paths }) = Retained::read(&batch, checkout)? else {
+            return Ok(None);
+        };
+        if !here {
+            // Of a file that was deleted there is no copy to point to.
+            paths.retain(|(slot, _)| fs_safety::metadata_beneath(&batch, Path::new(slot)).is_ok());
+        }
+        if paths.is_empty() {
+            return Ok(None);
+        }
+        let changed = batch.metadata()?.modified()?;
+        let dismissed = fs_safety::metadata_beneath(&batch, Path::new(DISMISSED)).is_ok();
+        let (slots, paths) = paths
+            .into_iter()
+            .map(|(slot, path)| (slot.to_string_lossy().into_owned(), path))
+            .unzip();
+        Ok(Some(Listed {
+            changed,
+            offered: !dismissed && !expired(changed),
+            here,
+            folder: batch.path().to_path_buf(),
+            slots,
+            saved: SavedDiscard {
+                recovery: id.to_string_lossy().into_owned(),
+                paths,
+            },
+        }))
     }
 
     /// Marks the batch `id` names, if this store has it. That moves and
@@ -339,9 +351,19 @@ impl Store {
 pub(super) struct Listed {
     pub(super) changed: SystemTime,
     pub(super) saved: SavedDiscard,
-    pub(super) dismissed: bool,
-    /// Where its copies are, when they can't be put back into this checkout.
-    pub(super) stranded: Option<PathBuf>,
+    /// Whether to bring it up unasked: it is neither dismissed nor due to go.
+    pub(super) offered: bool,
+    /// Whether it can be put back into this checkout.
+    pub(super) here: bool,
+    /// Where its copies are.
+    pub(super) folder: PathBuf,
+    /// What the copy of each of its paths is called there.
+    pub(super) slots: Vec<String>,
+}
+
+/// Whether a batch that last changed then goes with the next discard.
+fn expired(changed: SystemTime) -> bool {
+    changed.elapsed().is_ok_and(|elapsed| elapsed >= RETENTION)
 }
 
 pub(super) struct Batch {
@@ -1170,7 +1192,8 @@ fn is_batch_id(name: &OsStr) -> bool {
 /// nothing to that and can be another one after a reboot. An inode number can
 /// be used again, though, for a folder made after this one was deleted, and
 /// the time the folder was made tells those apart where the filesystem keeps
-/// it. Where it doesn't, the device has to be the same as well.
+/// it. A record without that time needs the same device as well, and a folder
+/// that isn't known to be younger than the record.
 #[derive(Clone, Copy)]
 struct FolderStamp {
     device: u64,
@@ -1221,12 +1244,16 @@ impl FolderStamp {
         })
     }
 
-    /// Whether this record's folder is the one `now` describes.
-    fn names(self, now: Self) -> bool {
+    /// Whether this folder, recorded with a file made at `recorded`, is the
+    /// one `now` describes.
+    fn names(self, now: Self, recorded: Option<u128>) -> bool {
         self.inode == now.inode
-            && match self.born {
-                Some(_) => self.born == now.born,
-                None => self.device == now.device,
+            && match (self.born, now.born) {
+                (Some(born), now) => now == Some(born),
+                (None, None) => self.device == now.device,
+                (None, Some(born)) => {
+                    self.device == now.device && recorded.is_some_and(|recorded| born <= recorded)
+                }
             }
     }
 }
@@ -1278,7 +1305,10 @@ impl Retained {
             return Ok(None);
         };
         let same_path = fields.next().map(OsStr::from_bytes) == Some(checkout.path().as_os_str());
-        let same_folder = folder.names(FolderStamp::of(&checkout.metadata()?));
+        let same_folder = folder.names(
+            FolderStamp::of(&checkout.metadata()?),
+            FolderStamp::of(&marker).born,
+        );
         // Without its time, a folder at another path may only have been given
         // the same inode number.
         if !same_path && !(same_folder && folder.born.is_some()) {
@@ -1541,21 +1571,25 @@ mod tests {
         };
         let another = FolderStamp { inode: 8, ..made };
         let recorded = FolderStamp::decode(made.encode().as_bytes()).unwrap();
-        assert!(recorded.names(made));
-        assert!(recorded.names(rebooted));
-        assert!(!recorded.names(recreated));
-        assert!(!recorded.names(another));
+        let then = made.born;
+        assert!(recorded.names(made, then));
+        assert!(recorded.names(rebooted, then));
+        assert!(!recorded.names(recreated, then));
+        assert!(!recorded.names(another, then));
 
         // Records from before the time was kept, and from filesystems that
         // don't keep it.
         let unborn = FolderStamp { born: None, ..made };
-        assert!(!recorded.names(unborn));
+        assert!(!recorded.names(unborn, then));
         let recorded = FolderStamp::decode(b"cagents-discard-v1 40 7").unwrap();
         assert_eq!(unborn.encode(), "cagents-discard-v1 40 7");
-        assert!(recorded.names(made));
-        assert!(recorded.names(unborn));
-        assert!(!recorded.names(rebooted));
-        assert!(!recorded.names(another));
+        assert!(recorded.names(made, then));
+        assert!(recorded.names(unborn, None));
+        assert!(!recorded.names(rebooted, then));
+        assert!(!recorded.names(another, then));
+        // One made after the record can't be the one it was made for.
+        assert!(!recorded.names(recreated, then));
+        assert!(!recorded.names(made, None));
 
         for damaged in ["", "cagents-discard-v2 40 7", "cagents-discard-v1 40 7 1"] {
             assert!(
@@ -1591,7 +1625,7 @@ mod tests {
         let [listed] = listed.as_slice() else {
             panic!("expected the one discard");
         };
-        assert!(listed.dismissed);
+        assert!(listed.here && !listed.offered);
         assert_eq!(listed.changed, saved);
         assert_eq!(fs::read(kept.join("0")).unwrap(), b"unsaved");
         store
