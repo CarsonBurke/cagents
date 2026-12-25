@@ -94,6 +94,37 @@ fn an_unloaded_codex_child_does_not_count_as_live_mobile_work() {
 }
 
 #[test]
+fn a_plan_is_put_away_as_on_the_desktop() {
+    use chat::PlanState::{Active, Done};
+    let mut snapshot = snapshot(Vec::new());
+    let mut steps = |states: &[chat::PlanState], turn, busy| {
+        snapshot.plan = states
+            .iter()
+            .map(|status| chat::PlanStep {
+                text: "Fix it".into(),
+                status: *status,
+            })
+            .collect();
+        snapshot.plan_turn = Some(1);
+        snapshot.turn_generation = turn;
+        snapshot.busy = busy;
+        conversation_state(&snapshot).plan.len()
+    };
+    assert_eq!(steps(&[Done, Done], 1, false), 2, "through its own turn");
+    assert_eq!(
+        steps(&[Done, Done], 2, true),
+        0,
+        "finished before this turn"
+    );
+    assert_eq!(steps(&[Done, Active], 2, true), 2, "may be taken up again");
+    assert_eq!(steps(&[Done, Active], 2, false), 0, "wasn't taken up");
+
+    // A plan whose turn isn't known shows.
+    snapshot.plan_turn = None;
+    assert_eq!(conversation_state(&snapshot).plan.len(), 2);
+}
+
+#[test]
 fn a_watch_starts_with_everything_and_then_streams_text_as_appends() {
     let mut mirror = Mirror::new(cagents::agent::Provider::Claude, place(), true);
     let first = mirror
@@ -176,6 +207,58 @@ fn an_expired_claude_login_says_where_to_sign_in_without_terminal_commands() {
         panic!("a report")
     };
     assert_eq!(body, "Claude sign-in expired.");
+}
+
+#[test]
+fn a_claude_failure_reads_the_same_in_its_item_and_the_error() {
+    use cagents::agent::Provider;
+    let shown = |code: &str, words: &str| {
+        let mut said = text("failed", words);
+        assert!(chat::failure::mark_provider_error(
+            Provider::Claude,
+            &mut said
+        ));
+        let mut mirror = Mirror::new(Provider::Claude, place(), true);
+        // The item comes first; the publication with the error shares it.
+        let before = snapshot(vec![said]);
+        mirror.update("s", &before, true).unwrap();
+        let mut failed = before.clone();
+        failed.generation += 1;
+        failed.error = Some(chat::failure::claude_error_report(code, words));
+        let update = mirror.update("s", &failed, false).unwrap();
+        // A phone that starts following now is told the same.
+        let whole = mirror.update("s", &failed, true).unwrap();
+        let api::ItemBody::Delivery { body, .. } = &whole.items[0].body else {
+            panic!("a report")
+        };
+        assert_eq!(update.state.error, whole.state.error);
+        (body.clone(), whole.state.error.unwrap(), update.items.len())
+    };
+    let limit = "You've hit your limit";
+    assert_eq!(
+        shown("rate_limit", limit),
+        (limit.into(), limit.into(), 0),
+        "the code isn't for reading"
+    );
+    // Only the code says that this key came from the environment, or that
+    // these words refuse a login at all.
+    for (code, words, summary) in [
+        (
+            "authentication_failed",
+            "Something new about this login",
+            "Claude sign-in is no longer valid.",
+        ),
+        (
+            "external_authentication_failed",
+            "Failed to authenticate. API Error: 401 Invalid authentication credentials",
+            "Claude refused the key or token it was given.",
+        ),
+    ] {
+        let (body, error, sent) = shown(code, words);
+        assert_eq!(body, summary);
+        assert!(error.starts_with(summary), "{error}");
+        assert_eq!(sent, 1, "the item is worded again");
+    }
 }
 
 #[test]
@@ -664,6 +747,19 @@ fn what_an_agent_left_running_is_said_beside_a_state_every_phone_knows() {
         ..Default::default()
     };
     assert_eq!(says(&snapshot), (api::Activity::Idle, None));
+    // A phone that knows more states is told which this is.
+    snapshot = chat::Snapshot {
+        ready: true,
+        left_running: Tasks::new([Task::new(None, "npm run dev", true)]),
+        ..Default::default()
+    };
+    let standing = |snapshot: &chat::Snapshot| conversation_state(snapshot).standing;
+    assert_eq!(standing(&snapshot), Some(api::Standing::LeftRunning));
+    snapshot.busy = true;
+    snapshot.detail = chat::WAITING_ON_BACKGROUND_WORK.into();
+    assert_eq!(standing(&snapshot), Some(api::Standing::Background));
+    snapshot.detail = "Working".into();
+    assert_eq!(standing(&snapshot), None);
     // One that finished and runs again by itself says that.
     let scheduled = background(ActivityState::Scheduled, Some(&Background::default()));
     assert_eq!(scheduled.as_deref(), Some("Runs again by itself"));
@@ -1615,4 +1711,184 @@ fn text_still_arriving_keeps_what_was_told_of_its_pictures() {
     let pictures = &another.items[0].pictures;
     assert!(pictures[0].unavailable.is_none());
     assert!(pictures[1].unavailable.is_some());
+}
+
+/// What `activity` alone would hide: each row as the desktop says it, and
+/// `activity` as it was for a phone from before.
+#[test]
+fn a_phone_is_told_what_an_agent_is_really_doing() {
+    use cagents::agent::standing::{Failure, Standing};
+    let id = TerminalId::new();
+    let member = |state, standing, failure: Option<&str>| directory::Member {
+        session: directory::Entry {
+            id,
+            surface: directory::Surface::Chat,
+            provider: Some(Provider::Claude),
+            title: None,
+            channel: None,
+            view_scope: None,
+            channel_repository: None,
+            lineage_channel: None,
+            state,
+            directory: None,
+            worktree: None,
+            project: None,
+            project_name: None,
+            delegation: None,
+            relation: directory::Relation::Peer,
+            lineage: Lineage(id),
+        },
+        exited: false,
+        failure: failure.map(Into::into),
+        active_at: None,
+        limit: None,
+        account: None,
+        cache: None,
+        context: None,
+        request: None,
+        background: None,
+        standing,
+    };
+    let told = |member: &directory::Member| {
+        let session = session(member, &mut unnamed);
+        (session.activity, session.standing, session.failure)
+    };
+    use ActivityState as Does;
+    let refused = Some("Usage limit reached");
+    for (state, standing, failure, activity, word) in [
+        // Its subagents work on.
+        (
+            Does::Working,
+            Standing::Limited,
+            refused,
+            api::Activity::Working,
+            api::Standing::Limited,
+        ),
+        (
+            Does::Working,
+            Standing::Stopping,
+            None,
+            api::Activity::Working,
+            api::Standing::Stopping,
+        ),
+        (
+            Does::Idle,
+            Standing::Starting,
+            None,
+            api::Activity::Idle,
+            api::Standing::Starting,
+        ),
+        (
+            Does::Idle,
+            Standing::Failed(Failure::Failed),
+            Some("Exited with 1"),
+            api::Activity::Idle,
+            api::Standing::Failed,
+        ),
+        (
+            Does::Idle,
+            Standing::Failed(Failure::Crashed),
+            None,
+            api::Activity::Idle,
+            api::Standing::Crashed,
+        ),
+        (
+            Does::Idle,
+            Standing::Failed(Failure::CutOff),
+            None,
+            api::Activity::Idle,
+            api::Standing::CutOff,
+        ),
+        (
+            Does::Unknown,
+            Standing::NotConnected,
+            None,
+            api::Activity::Unknown,
+            api::Standing::NotConnected,
+        ),
+        (
+            Does::Background,
+            Standing::Background,
+            None,
+            api::Activity::Working,
+            api::Standing::Background,
+        ),
+        (
+            Does::LeftRunning,
+            Standing::Background,
+            None,
+            api::Activity::Idle,
+            api::Standing::LeftRunning,
+        ),
+        (
+            Does::Scheduled,
+            Standing::Idle,
+            None,
+            api::Activity::Idle,
+            api::Standing::Scheduled,
+        ),
+    ] {
+        assert_eq!(
+            told(&member(state, Some(standing), failure)),
+            (activity, Some(word), failure.map(Into::into)),
+            "{standing:?}"
+        );
+    }
+
+    // What `activity` says is all there is to say, and a daemon that can't
+    // tell changes nothing.
+    for state in [Does::Working, Does::Idle, Does::Unknown] {
+        assert_eq!(told(&member(state, None, None)).1, None);
+    }
+    assert_eq!(
+        told(&member(Does::Idle, None, refused)),
+        (api::Activity::Idle, None, refused.map(Into::into))
+    );
+    // The person comes first, and an exit is said by itself.
+    let asks = member(Does::Approval, Some(Standing::Limited), refused);
+    assert_eq!(told(&asks).1, None);
+    let mut gone = member(Does::Idle, Some(Standing::NotRunning), refused);
+    gone.exited = true;
+    assert_eq!(told(&gone).1, None);
+    // The person settled this failure on the computer.
+    let settled = member(Does::Idle, Some(Standing::Idle), Some("Exited with 1"));
+    assert_eq!(told(&settled), (api::Activity::Idle, None, None));
+    // Nobody could have settled an automation's.
+    let mut automated = settled;
+    automated.session.delegation = Some(directory::Delegation {
+        agent: AgentId::new(),
+        owner: directory::Owner::Automation(uuid::Uuid::new_v4()),
+        run: None,
+        run_state: None,
+    });
+    assert_eq!(told(&automated).2, Some("Exited with 1".into()));
+    // Why the daemon lost its connection says nothing of the agent.
+    let lost = member(
+        Does::Unknown,
+        Some(Standing::NotConnected),
+        Some("Broken pipe"),
+    );
+    assert_eq!(
+        told(&lost),
+        (
+            api::Activity::Unknown,
+            Some(api::Standing::NotConnected),
+            None
+        )
+    );
+}
+
+#[test]
+fn a_conversation_says_that_it_starts_or_stops() {
+    let mut snapshot = chat::Snapshot::default();
+    let standing = |snapshot: &chat::Snapshot| conversation_state(snapshot).standing;
+    assert_eq!(standing(&snapshot), Some(api::Standing::Starting));
+    snapshot.error = Some("Claude could not start".into());
+    assert_eq!(standing(&snapshot), None);
+    snapshot.error = None;
+    snapshot.ready = true;
+    assert_eq!(standing(&snapshot), None);
+    snapshot.busy = true;
+    snapshot.detail = chat::TURN_STOPPING.into();
+    assert_eq!(standing(&snapshot), Some(api::Standing::Stopping));
 }

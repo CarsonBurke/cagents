@@ -10,6 +10,7 @@ mod ignored_worktree_files;
 #[path = "../tests/support/isolated_git.rs"]
 mod isolated_git;
 mod managed_worktrees;
+mod missing_worktree;
 pub use ignored_worktree_files::{default_disposable_ignored_directories, ignored_beyond};
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
@@ -41,6 +42,8 @@ use parse::{
 };
 mod remedy;
 pub use remedy::git_remedy;
+#[cfg(any(feature = "ui", feature = "host"))]
+pub use remedy::{bring_over_command, force_push_command, upstream_log_command};
 mod service;
 pub use service::GitQuery;
 mod worktree_journal;
@@ -52,7 +55,6 @@ use worktree_journal::worktree_lease;
 pub use worktree_journal::{
     RemovedWorktree, WorktreeOperationReport, WorktreeOperationState, WorktreeProgress,
     WorktreeProgressEvent, WorktreeProgressStage, release_deleted_worktree_creations,
-    release_vanished_worktree_creations,
 };
 use worktree_journal::{
     WorktreeJournal, canonical_future_path, canonical_managed_directory,
@@ -66,6 +68,7 @@ pub use private_index::{IndexCopy, PrivateIndexes};
 mod stale_worktree_lock;
 #[cfg(feature = "ui")]
 pub use stale_worktree_lock::WorktreeLockStatus;
+mod stashed_work;
 mod worktree_setup_intent;
 pub use worktree_setup_intent::{WorktreeSetupIntent, WorktreeSetupPlan};
 mod worktree_preview;
@@ -92,6 +95,7 @@ mod discard_checkout;
 pub use discard_checkout::DiscardCheckout;
 #[cfg(feature = "host")]
 pub use discard_checkout::check_checkout_location;
+mod base_refresh;
 mod push_preview;
 pub use push_preview::{PushPreview, RemoteBranch, submodules_unpushed};
 mod mention_files;
@@ -109,7 +113,7 @@ pub use request::{
     Discarded, GitHubRead, RepositoryReply, RepositoryRequest, SavedDiscard, Stash,
     UNREADABLE_REQUEST, predates_request,
 };
-pub use review::{PullRequestGit, ReviewAnswer, ReviewFailure, ReviewOperation};
+pub use review::{PictureBytes, PullRequestGit, ReviewAnswer, ReviewFailure, ReviewOperation};
 mod pr_checkout;
 mod pr_creation;
 #[cfg(any(test, feature = "test-support"))]
@@ -1343,6 +1347,17 @@ pub struct IndexPaths {
     pub gitlinks: bool,
 }
 
+/// Commits an upstream has that its branch never had, against the copies the
+/// branch has of them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpstreamOthers {
+    /// Those without a copy, oldest first.
+    pub missing: Vec<Oid>,
+    /// Whether any other counts as copied only because a commit of the branch
+    /// says so, as `git cherry-pick -x` writes. Its changes may differ.
+    pub noted: bool,
+}
+
 /// Everything the source-control surfaces need about one worktree in one shot.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RepositorySnapshot {
@@ -1362,6 +1377,11 @@ pub struct RepositorySnapshot {
     /// brings them back.
     #[serde(default)]
     pub upstream_replaced: u64,
+    /// The commits the upstream has beside those. `None` where that wasn't
+    /// read, or where they are not a few plain commits to bring over one by
+    /// one.
+    #[serde(default)]
+    pub upstream_others: Option<UpstreamOthers>,
     /// What the checked-out branch was started from, where that says more
     /// about its changes than the default branch does.
     #[serde(default)]
@@ -2288,6 +2308,12 @@ pub struct MutationLocks(Registry);
 /// The service is constructed per call, so the registry lives for the process.
 static PULL_REQUEST_FETCH_LOCKS: LazyLock<MutationLocks> = LazyLock::new(MutationLocks::new);
 
+/// Fetches of tracking branches running in this process. Two of one
+/// repository would update the same ones, and Git fails the one that comes
+/// second.
+#[doc(hidden)]
+pub static REMOTE_FETCHES: LazyLock<MutationLocks> = LazyLock::new(MutationLocks::new);
+
 impl MutationLocks {
     pub fn new() -> Self {
         Self::default()
@@ -2316,11 +2342,34 @@ impl MutationLocks {
         common_dir: &Path,
         cancellation: &CancellationToken,
     ) -> Option<MutationGuard> {
-        /// How soon a waiter notices that it was cancelled.
-        const RECHECK: std::time::Duration = std::time::Duration::from_millis(50);
+        self.lock_until(common_dir, None, cancellation)
+    }
+
+    /// [`Self::lock_unless_cancelled`], waiting no longer than `limit`.
+    pub fn lock_within(
+        &self,
+        common_dir: &Path,
+        limit: Duration,
+        cancellation: &CancellationToken,
+    ) -> Option<MutationGuard> {
+        self.lock_until(common_dir, Some(Instant::now() + limit), cancellation)
+    }
+
+    fn lock_until(
+        &self,
+        common_dir: &Path,
+        deadline: Option<Instant>,
+        cancellation: &CancellationToken,
+    ) -> Option<MutationGuard> {
+        /// How soon a waiter notices that it was cancelled, or is late.
+        const RECHECK: Duration = Duration::from_millis(50);
+        let given_up = || {
+            cancellation.is_cancelled()
+                || deadline.is_some_and(|deadline| Instant::now() >= deadline)
+        };
         let waiter = self.waiter(common_dir);
         let mut held = waiter.entry.lock();
-        while *held && !cancellation.is_cancelled() {
+        while *held && !given_up() {
             held = waiter
                 .entry
                 .released
@@ -2789,6 +2838,9 @@ pub struct RepositoryService<E = SystemProcessExecutor> {
     indexes: Option<Arc<PrivateIndexes>>,
     /// See [`RepositoryService::waits_for_hooks`].
     waits_for_hooks: bool,
+    /// See [`RepositoryService::with_shell_tools`]. Asked for each command, as
+    /// the shell may answer after a long-lived service was made.
+    tool_path: fn() -> Option<OsString>,
     /// Whether a directory given to a read may itself be the repository's Git
     /// directory; see [`RepositoryService::discover_file_worktree_root`].
     accepts_git_directories: bool,

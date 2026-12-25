@@ -11,6 +11,7 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor, wait
 import contextlib
 import fcntl
+from functools import partial
 import json
 import os
 from pathlib import Path
@@ -23,6 +24,7 @@ import subprocess
 import sys
 import time
 import tomllib
+from urllib.parse import quote
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import cargo_warnings
@@ -129,12 +131,16 @@ TEST_PASS_COOLDOWN = 60 * 60
 TEST_PASS_YIELD_LIMIT = 2 * 60 * 60
 # Cargo exits 101 when a test fails or the code does not compile. Any other
 # status, such as the disk guard's refusal or a kill, says nothing about the
-# commit, so it leaves no verdict and the lane is tested again.
+# commit, so it leaves no verdict and the lane is checked or tested again.
 CODE_FAILURE = 101
 DEFERRED = 124
 # A busy build host gets two chances to run the pass opportunistically.
 # Subsequent attempts join the ordinary queue and keep idle scheduling.
 MAX_BUILD_DEFERRALS = 2
+# How long a bisection waits for a build host that refuses even a commit it had
+# an answer for, as when its disk is full, before it passes over commits instead.
+# One limit serves all of its lanes, as one fault can stop several.
+BISECT_WAIT_LIMIT = 4 * 60 * 60
 MAIN_FETCH_INTERVAL = 120
 # Main is checked at the commits GitHub's Rust runs test, so that both can vouch
 # for the same one. A commit older than this doesn't wait for a run any longer.
@@ -372,25 +378,51 @@ class GitHubNotificationError(RuntimeError):
     """A report already has its own retry path."""
 
 
-def github(state_path, state, *args):
-    result = subprocess.run(["gh", *args, "--repo", state["github_repository"]], text=True,
-                            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    if result.returncode:
-        # Do not retry into a shared rate limit. Ask for its actual reset once.
-        if "rate limit" in result.stderr.lower():
-            limits = run("gh", "api", "rate_limit", stdout=subprocess.PIPE)
-            resources = json.loads(limits.stdout)["resources"]
-            resets = [entry["reset"] for entry in resources.values()
-                      if entry.get("remaining") == 0]
-            state["retry_after"] = max([time.time() + 120, *resets])
+def github(state_path, state, method, path, /, **fields):
+    """GitHub's answer to a request, to the repository where PATH starts with `issues`. It goes over REST, whose quota
+    is apart from GraphQL's, which `gh issue` spends and which a busy day uses up."""
+    if path.startswith("issues"):
+        path = f"repos/{state['github_repository']}/{path}"
+    try:
+        status, _, body = github_runs.ask(path, "--method", method, *(["--input", "-"] if fields else []),
+                                          input=json.dumps(fields).encode(), limited=120)
+    except github_runs.Refused as error:
+        # Do not retry into a shared rate limit. The answer says when the one it met ends.
+        if error.retry_at:
+            state["retry_after"] = max(time.time() + 120, error.retry_at)
             save(state_path, state)
-        raise GitHubNotificationError(result.stderr.strip())
-    return result.stdout.strip()
+        raise GitHubNotificationError(f"{method} {error} {error.body[:500]}".strip()) from error
+    if not 200 <= status < 300:
+        raise GitHubNotificationError(f"{method} {path}: HTTP {status} {body[:500]}".strip())
+    return json.loads(body)
+
+
+def issue_titled(state_path, state, title):
+    """The number of the newest issue this account opened with `title`, open or closed, or None."""
+    query = quote(f'repo:{state["github_repository"]} is:issue author:@me in:title "{title}"')
+    found = github(state_path, state, "GET", f"search/issues?q={query}&sort=created&order=desc&per_page=100")
+    return next((item["number"] for item in found["items"] if item["title"] == title), None)
 
 
 def failed_lanes(result):
-    warnings = result.get("warnings", {})
-    return [lane for lane, status in result["lanes"].items() if status or warnings.get(lane)]
+    warnings, unanswered = result.get("warnings", {}), unjudged(result["lanes"])
+    return [lane for lane, status in result["lanes"].items() if lane not in unanswered and (status or warnings.get(lane))]
+
+
+def unjudged(statuses):
+    """Those of a check's lanes whose status says nothing about the commit.
+    scripts/check-lane-isolation exits 1 for what it finds."""
+    return {lane: status for lane, status in statuses.items()
+            if status not in (0, 1 if lane == ISOLATION else CODE_FAILURE)}
+
+
+def stopped_checks(lanes):
+    """The error that ends a tick in which these LANES were stopped outside the code. It
+    says the same each time, as the issue on it is edited when it changes."""
+    ended = ", ".join(f"{lane} with status {status}" for lane, status in lanes.items())
+    return RuntimeError(f"checks ended without an answer about main's code: {ended}. The disk may be full, or the build may "
+                        "have been killed. Later ticks try again. The newest log of each lane, logs/*-LANE.log in the "
+                        "sentinel's state directory, says why.")
 
 
 def checkout_changes(checkout):
@@ -420,7 +452,8 @@ def interrupted_checkout(checkout, sha, dirty):
 def is_non_rust_path(path):
     if not path or path.startswith("/") or ".." in Path(path).parts:
         return False
-    return path in NON_RUST_FILES or path.startswith(NON_RUST_PREFIXES)
+    # A test in src/settings/file.rs compiles this page in.
+    return path != "docs/configuration.md" and (path in NON_RUST_FILES or path.startswith(NON_RUST_PREFIXES))
 
 
 def tree_diff_only_non_rust(repository, base_sha, target_sha):
@@ -504,13 +537,15 @@ def checkout_commit(repository, sha, name="main-build-sentinel"):
             raise RuntimeError(f"sentinel checkout is dirty: {checkout}\n" + "\n".join(dirty))
         git(checkout, "checkout", "--detach", "--no-overwrite-ignore", sha)
     else:
-        git(repository, "worktree", "add", "--detach", str(checkout), sha)
+        # Forced, in case it was deleted without telling Git.
+        git(repository, "worktree", "add", "--force", "--detach", str(checkout), sha)
     return checkout
 
 
 def check_commit(repository, directory, sha, lanes, completed=None, *, yielding=True):
     """Checks out `sha` in the sentinel's worktree and checks each of `lanes`
-    the commit has; returns their exit statuses and warning counts."""
+    the commit has, up to one that is deferred; returns their exit statuses
+    and warning counts."""
     checkout = checkout_commit(repository, sha)
     (directory / "logs").mkdir(exist_ok=True)
     statuses, warnings = completed if completed is not None else ({}, {})
@@ -564,31 +599,52 @@ def bisect(repository, directory, state):
     commits = search["commits"]
     # For each lane, commits[good] passes it and commits[bad] fails it; -1 is
     # the last passing commit. A commit's other lanes are not checked.
+    # One that gave no answer while commits[bad] still does is not tried again:
+    # its own scripts may be what stops it. Without either, the search waits, up
+    # to a limit that all lanes share. Each commit passed over leaves fewer to
+    # try, so it always ends.
     for lane, bounds in search["lanes"].items():
-        while bounds["bad"] - bounds["good"] > 1:
-            middle = (bounds["good"] + bounds["bad"]) // 2
+        skipped = bounds.setdefault("skipped", [])
+        while left := [index for index in range(bounds["good"] + 1, bounds["bad"]) if index not in skipped]:
+            middle = min(left, key=lambda index: abs(index - (bounds["good"] + bounds["bad"]) // 2))
             options = ({"yielding": False} if bounds.get("deferrals", 0) >= MAX_BUILD_DEFERRALS else {})
             statuses, warnings = check_commit(repository, directory, commits[middle], [lane], **options)
             if DEFERRED in statuses.values():
                 bounds["deferrals"] = min(MAX_BUILD_DEFERRALS, bounds.get("deferrals", 0) + 1)
                 save(path, state)
                 return
+            if stopped := unjudged(statuses):
+                since = search.setdefault("stopped_since", time.time())
+                # Saved first, so an interrupted check doesn't start the wait over.
+                save(path, state)
+                if time.time() - since >= BISECT_WAIT_LIMIT:
+                    skipped.append(middle)
+                # It doesn't give way to other builds: a deferral would read as no answer.
+                elif not unjudged(check_commit(repository, directory, commits[bounds["bad"]], [lane], yielding=False)[0]):
+                    skipped.append(middle)
+                    del search["stopped_since"]
+                save(path, state)
+                raise stopped_checks(stopped)
             fails = failed_lanes({"lanes": statuses, "warnings": warnings})
             bounds["bad" if fails else "good"] = middle
             save(path, state)
     if state.get("issue"):
         found = {}
         for lane, bounds in search["lanes"].items():
-            found.setdefault(commits[bounds["bad"]], []).append(lane)
-        lines = [f"- `{sha}` ({git(repository, 'show', '-s', '--format=%s', sha)}): "
-                 f"{', '.join(lanes)}" for sha, lanes in found.items()]
+            found.setdefault((bounds["good"], bounds["bad"]), []).append(lane)
+        lines = []
+        for (good, bad), lanes in found.items():
+            subject = git(repository, "show", "-s", "--format=%s", commits[bad])
+            unknown = ", ".join(f"`{sha}`" for sha in commits[good + 1:bad])
+            lines.append(f"- `{commits[bad]}` ({subject}): {', '.join(lanes)}"
+                         + (f"; or a commit before it whose check gave no answer: {unknown}" if unknown else ""))
         repeated = (f"\n\nNot searched apart from the shipped lane that also fails: "
                     f"{', '.join(search['repeated'])}." if search.get("repeated") else "")
         # Persisted first, so a failed call retries the comment, not the checks.
         state["retry_after"] = time.time() + 120
         save(path, state)
-        github(path, state, "issue", "comment", str(state["issue"]), "--body",
-               f"Bisected the {len(commits)} first-parent commits after `{search['after']}`, the "
+        github(path, state, "POST", f"issues/{state['issue']}/comments",
+               body=f"Bisected the {len(commits)} first-parent commits after `{search['after']}`, the "
                "last that passed. The earliest commit at which each failing lane fails:\n\n"
                + "\n".join(lines) + repeated + "\n\nA lane that broke, was fixed and broke again in this "
                "range, or failed for a reason outside the code, can point earlier than the break "
@@ -598,12 +654,30 @@ def bisect(repository, directory, state):
     save(path, state)
 
 
+def shown_log(directory, sha, lane, status):
+    """The log that says why LANE failed at SHA. One that compiled failed on its
+    warnings, which the vendored dependencies' could crowd out of the whole log."""
+    return directory / "logs" / f"{sha}-{lane}{'' if status else '-warnings'}.log"
+
+
+def likely_commits(repository, sha, lanes, passed):
+    """The commits most likely to have broken main at `sha`, as a code block: each of
+    `lanes` with its log and whether only warnings fail it, `passed` with the last
+    commit each passed at."""
+    searches = []
+    for lane, (log, warned) in lanes.items():
+        with contextlib.suppress(FileNotFoundError):
+            searches += [(passed(lane), search) for search in github_runs.log_searches(log.read_text(errors="replace"), warned)]
+    lines = "\n".join(github_runs.suspects(repository, sha, searches)).replace("```", "'''")
+    return f"```text\n{lines}\n```\n\n" if lines else ""
+
+
 def report(repository, directory, state):
     """Persist each successful report step; a failed API call never loses a result."""
     pending = state["pending"]
 
-    def gh(*args):
-        return github(directory / "state.json", state, *args)
+    def gh(method, path, **fields):
+        return github(directory / "state.json", state, method, path, **fields)
 
     warnings = pending.get("warnings", {})
     failed = failed_lanes(pending)
@@ -612,33 +686,33 @@ def report(repository, directory, state):
             # Agents read an open issue as a broken main, so a recovered one
             # closes, and its body no longer describes the failure. Each step
             # is kept, so a retry after a failed call repeats no comment.
-            issue = str(state["issue"])
+            issue = f"issues/{state['issue']}"
             if state.get("build_recovery") != pending["sha"]:
-                body_file = directory / "issue.md"
-                body_file.write_text(f"Main builds at `{pending['sha']}` on fw16 in every lane.\n")
-                gh("issue", "edit", issue, "--body-file", str(body_file))
-                gh("issue", "comment", issue, "--body",
-                   f"Recovered at `{pending['sha']}`: build checks passed on fw16 in every lane, "
+                body = f"Main builds at `{pending['sha']}` on fw16 in every lane.\n"
+                (directory / "issue.md").write_text(body)
+                gh("PATCH", issue, body=body)
+                gh("POST", f"{issue}/comments",
+                   body=f"Recovered at `{pending['sha']}`: build checks passed on fw16 in every lane, "
                    "without warnings from the workspace's crates.")
                 state["build_recovery"] = pending["sha"]
                 save(directory / "state.json", state)
-            gh("issue", "close", issue)
+            gh("PATCH", issue, state="closed")
         state["failing"] = False
         state.pop("build_recovery", None)
         return
     if not state.get("issue"):
-        matches = json.loads(gh("issue", "list", "--state", "all", "--author", "@me", "--search",
-                                f'"{TITLE}" in:title', "--json", "number,title"))
-        matches = [item for item in matches if item["title"] == TITLE]
-        if matches:
-            state["issue"] = matches[0]["number"]
+        if number := issue_titled(directory / "state.json", state, TITLE):
+            state["issue"] = number
             save(directory / "state.json", state)
     sha = pending["sha"]
     details = git(repository, "show", "-s", "--format=%H%n%P%n%s", sha)
     body = (f"Main fails its Rust build check at `{sha}` on fw16: a lane does not compile, "
             "the workspace's own crates print compiler or Clippy warnings, or a lane resolves "
             "another lane's dependency graph. Vendored dependencies' warnings do not count.\n\n"
-            f"Last passing commit: `{state.get('last_good', 'none recorded')}`.\n\n"
+            + likely_commits(repository, sha, {lane: (shown_log(directory, sha, lane, pending["lanes"][lane]), not pending["lanes"][lane])
+                                               for lane in failed},
+                             lambda lane: state.get("lane_passed", {}).get(lane, state.get("last_good")))
+            + f"Last passing commit: `{state.get('last_good', 'none recorded')}`.\n\n"
             f"Commit, parents and subject:\n```text\n{details}\n```\n\n"
             "GitHub's Rust workflow lints the CLI, editor, UI and host lanes. Checks here use "
             "`scripts/cargo-gate clippy --locked --no-default-features` in separate lanes for the "
@@ -653,26 +727,23 @@ def report(repository, directory, state):
             "isolation lane is `scripts/check-lane-isolation`, which compiles nothing.\n\n")
     for lane, status in pending["lanes"].items():
         count = warnings.get(lane, 0)
-        body += f"- {lane}: exit {status}" + (f", {count} warning{'s' * (count != 1)}" if count else "") + "\n"
+        body += (f"- {lane}: exit {status}" + (f", {count} warning{'s' * (count != 1)}" if count else "")
+                 + (", which says nothing about the code" if lane in unjudged(pending["lanes"]) else "") + "\n")
     body += failure_diagnostics(directory, sha, pending, failed, ISSUE_BODY_LIMIT - len(body))
-    body_file = directory / "issue.md"
-    body_file.write_text(body)
+    (directory / "issue.md").write_text(body)
     if not state.get("issue"):
-        url = gh("issue", "create", "--title", TITLE, "--body-file", str(body_file))
-        state["issue"] = int(url.rsplit("/", 1)[1])
+        state["issue"] = gh("POST", "issues", title=TITLE, body=body)["number"]
         save(directory / "state.json", state)
     else:
-        gh("issue", "edit", str(state["issue"]), "--body-file", str(body_file))
-        # Reopen is idempotent, including when the issue is already open.
-        gh("issue", "reopen", str(state["issue"]))
+        # Also when it is open already.
+        gh("PATCH", f"issues/{state['issue']}", body=body, state="open")
     state["failing"] = True
 
 
 def repeats_shipped_lane(lane, statuses):
     """Whether a `-tests` lane stopped on its shipped lane's break: both
     stopped, rather than one only warning, so they report the same error."""
-    shipped = MACOS_TEST_LANES.get(lane)
-    return bool(shipped and statuses.get(shipped) and statuses.get(lane))
+    return statuses.get(MACOS_TEST_LANES.get(lane)) == statuses.get(lane) == CODE_FAILURE
 
 
 def failure_diagnostics(directory, sha, pending, failed, room):
@@ -688,10 +759,7 @@ def failure_diagnostics(directory, sha, pending, failed, room):
                            f"`{log}`.\n", "")
             continue
         heads[lane] = (f"\n{lane} diagnostics (tail; complete log on fw16 at `{log}`):\n```text\n", "\n```\n")
-        # A lane that compiled failed on its warnings, which the vendored
-        # dependencies' could crowd out of the log's tail.
-        shown = log if pending["lanes"][lane] else directory / "logs" / f"{sha}-{lane}-warnings.log"
-        tails[lane] = shown.read_text(errors="replace")[-DIAGNOSTICS_TAIL:].replace("```", "'''")
+        tails[lane] = shown_log(directory, sha, lane, pending["lanes"][lane]).read_text(errors="replace")[-DIAGNOSTICS_TAIL:].replace("```", "'''")
     room -= sum(len(head) + len(foot) for head, foot in heads.values())
     ordered = sorted(tails, key=lambda lane: len(tails[lane]))
     for index, lane in enumerate(ordered):
@@ -1186,10 +1254,11 @@ def failure_excerpt(text, limit=EXCERPT_CHARACTERS):
     return excerpt
 
 
-def report_tests(directory, state, verdict):
-    """Keeps one issue on main's failing tests, as `report` does for checks."""
-    def gh(*args):
-        return github(directory / "state.json", state, *args)
+def report_tests(directory, state, verdict, likely=""):
+    """Keeps one issue on main's failing tests, as `report` does for checks.
+    `likely` is what `likely_commits` says of them."""
+    def gh(method, path, **fields):
+        return github(directory / "state.json", state, method, path, **fields)
 
     sha = verdict["sha"]
     if verdict["passed"]:
@@ -1197,25 +1266,21 @@ def report_tests(directory, state, verdict):
             # scripts/land-pr refuses PRs into the lanes the body lists, so it
             # lists none once they pass. Each step is kept, so a retry after a
             # failed call repeats no comment.
-            issue = str(state["test_issue"])
+            issue = f"issues/{state['test_issue']}"
             if state.get("test_recovery") != sha:
-                body_file = directory / "test-issue.md"
-                body_file.write_text(f"Main's tests pass at `{sha}` in every lane.\n")
-                gh("issue", "edit", issue, "--body-file", str(body_file))
-                gh("issue", "comment", issue, "--body",
-                   f"Recovered at `{sha}`: every test lane passed.")
+                body = f"Main's tests pass at `{sha}` in every lane.\n"
+                (directory / "test-issue.md").write_text(body)
+                gh("PATCH", issue, body=body)
+                gh("POST", f"{issue}/comments", body=f"Recovered at `{sha}`: every test lane passed.")
                 state["test_recovery"] = sha
                 save(directory / "state.json", state)
-            gh("issue", "close", issue)
+            gh("PATCH", issue, state="closed")
         state["tests_failing"] = False
         state.pop("test_recovery", None)
         return
     if not state.get("test_issue"):
-        matches = json.loads(gh("issue", "list", "--state", "all", "--author", "@me", "--search",
-                                f'"{TEST_TITLE}" in:title', "--json", "number,title"))
-        matches = [item for item in matches if item["title"] == TEST_TITLE]
-        if matches:
-            state["test_issue"] = matches[0]["number"]
+        if number := issue_titled(directory / "state.json", state, TEST_TITLE):
+            state["test_issue"] = number
             save(directory / "state.json", state)
     body = (f"Main's tests fail at `{sha}` on fw16. No release can be cut from a commit "
             "whose tests have not passed.\n\n"
@@ -1226,6 +1291,8 @@ def report_tests(directory, state, verdict):
         if markers := entry.get("stray_git_markers"):
             paths = ", ".join(f"`{marker}`" for marker in markers)
             body += f"  A stray .git marker may be the cause for this lane ({paths}).\n"
+    # Below the lanes, which scripts/gh-test-sentinel reads up to the first code block.
+    body += f"\n{likely}" if likely else ""
     for lane, entry in verdict["lanes"].items():
         if not entry["status"]:
             continue
@@ -1240,15 +1307,12 @@ def report_tests(directory, state, verdict):
             continue
         excerpt = failure_excerpt(output).replace("```", "'''")
         body += f"(complete log on fw16 at `{log}`):\n```text\n{excerpt}\n```\n"
-    body_file = directory / "test-issue.md"
-    body_file.write_text(body)
+    (directory / "test-issue.md").write_text(body)
     if not state.get("test_issue"):
-        url = gh("issue", "create", "--title", TEST_TITLE, "--body-file", str(body_file))
-        state["test_issue"] = int(url.rsplit("/", 1)[1])
+        state["test_issue"] = gh("POST", "issues", title=TEST_TITLE, body=body)["number"]
         save(directory / "state.json", state)
     else:
-        gh("issue", "edit", str(state["test_issue"]), "--body-file", str(body_file))
-        gh("issue", "reopen", str(state["test_issue"]))
+        gh("PATCH", f"issues/{state['test_issue']}", body=body, state="open")
     state["tests_failing"] = True
 
 
@@ -1318,7 +1382,7 @@ def test_main(repository, directory, state, overdue):
     save(path, state)
 
 
-def report_pending_tests(directory, state):
+def report_pending_tests(repository, directory, state):
     """Retry a failed notification using the recorded verdict."""
     if not state.get("tests_pending"):
         return
@@ -1331,8 +1395,13 @@ def report_pending_tests(directory, state):
         return
     state["retry_after"] = time.time() + 120
     save(path, state)
-    report_tests(directory, state, verdict)
+    sha, passed = verdict["sha"], state.get("tests_lane_passed", {})
+    failed = {lane: (directory / "logs" / f"{sha}-test-{lane}.log", False)
+              for lane, entry in verdict["lanes"].items() if entry["status"]}
+    report_tests(directory, state, verdict,
+                 likely_commits(repository, sha, failed, lambda lane: passed.get(lane, state.get("tests_last_good"))))
     state.pop("retry_after", None)
+    state["tests_lane_passed"] = passed | {lane: sha for lane in verdict["lanes"] if lane not in failed}
     if verdict["passed"]:
         state["tests_last_good"] = verdict["sha"]
     state["tested"] = state.pop("tests_pending")
@@ -1580,11 +1649,13 @@ def dispatch_release_qualification(repository, directory, state):
     print(f"main-build-sentinel: dispatched release qualification for {sha[:12]}", flush=True)
 
 
-def report_incident(directory, github_repository, name, title, opening, recovery, detail, *, locked=False):
+def report_incident(directory, github_repository, name, title, opening, recovery, detail, *, found=None, remark=None, returned=None, locked=False):
     """Keeps the issue `title` on what stopped something other than main's
     code, apart from the lane verdicts and even if state.json is unreadable:
-    open with `detail` while there is one, closed with `recovery` after. The
-    caller may have the state `locked` already."""
+    open with `detail` while there is one, closed with `recovery` after. What was
+    `found` failing is keyed by what makes it the same later: `remark` writes
+    one comment on whatever turns up while the issue is open, or has
+    `returned` since it was seen, as an edit notifies nobody. The caller may have the state `locked` already."""
     path = directory / name
     try:
         if detail is None and not path.exists():
@@ -1602,11 +1673,24 @@ def report_incident(directory, github_repository, name, title, opening, recovery
             if detail is not None:
                 # An error after a recovery was announced is a new incident,
                 # even if the call that closes the issue has yet to succeed.
+                if not incident.get("error") or incident.get("recovered"):
+                    incident.pop("seen", None)
                 if detail != incident.get("error") or incident.get("recovered"):
                     incident.update(error=detail, reported=False)
                     incident.pop("recovered", None)
                     save(path, incident)
-            if not incident.get("error") or (detail is not None and incident["reported"]):
+            # An issue an earlier sentinel opened has had what is found by now.
+            failing_at = {same: entry["sha"] for same, entry in (found or {}).items()}
+            if found is not None and incident.get("reported") and "seen" not in incident:
+                incident["seen"] = failing_at
+                save(path, incident)
+            seen = incident.get("seen", failing_at)
+            new = {same: entry for same, entry in (found or {}).items() if same not in seen or returned(seen[same], entry)}
+            still = seen | {same: at for same, at in failing_at.items() if same not in new}
+            if still != seen:
+                incident["seen"] = still
+                save(path, incident)
+            if not incident.get("error") or (detail is not None and incident["reported"] and not new):
                 return
 
             now = time.time()
@@ -1626,37 +1710,35 @@ def report_incident(directory, github_repository, name, title, opening, recovery
             if detail is None:
                 body += f"\n\n{recovery}"
             if not incident["reported"]:
-                if not incident.get("issue"):
-                    matches = json.loads(github(path, incident, "issue", "list", "--state", "all", "--author", "@me", "--search",
-                                                f'"{title}" in:title', "--json", "number,title"))
-                    for item in matches:
-                        if item["title"] == title:
-                            incident["issue"] = item["number"]
-                            save(path, incident)
-                            break
+                if not incident.get("issue") and (number := issue_titled(path, incident, title)):
+                    incident["issue"] = number
+                    save(path, incident)
                 if incident.get("issue"):
-                    issue = str(incident["issue"])
-                    github(path, incident, "issue", "edit", issue, "--body", body)
-                    github(path, incident, "issue", "reopen", issue)
+                    github(path, incident, "PATCH", f"issues/{incident['issue']}", body=body, state="open")
                 else:
-                    url = github(path, incident, "issue", "create", "--title", title, "--body", body)
-                    incident["issue"] = int(url.rsplit("/", 1)[1])
+                    incident["issue"] = github(path, incident, "POST", "issues", title=title, body=body)["number"]
                 incident["reported"] = True
+                if found is not None:
+                    incident.setdefault("seen", failing_at)
                 # A body written after the recovery already says so.
                 if detail is None:
                     incident["recovered"] = True
                 save(path, incident)
+            if new:
+                github(path, incident, "POST", f"issues/{incident['issue']}/comments", body=remark(new))
+                incident["seen"] |= failing_at
             if detail is None:
                 # As for a build failure, a recovered issue closes, and each
                 # step is kept so a retry repeats no comment.
-                issue = str(incident["issue"])
+                issue = f"issues/{incident['issue']}"
                 if not incident.get("recovered"):
-                    github(path, incident, "issue", "edit", issue, "--body", body)
-                    github(path, incident, "issue", "comment", issue, "--body", recovery)
+                    github(path, incident, "PATCH", issue, body=body)
+                    github(path, incident, "POST", f"{issue}/comments", body=recovery)
                     incident["recovered"] = True
                     save(path, incident)
-                github(path, incident, "issue", "close", issue)
+                github(path, incident, "PATCH", issue, state="closed")
                 del incident["error"], incident["reported"], incident["recovered"]
+                incident.pop("seen", None)
             incident.pop("retry_after", None)
             save(path, incident)
     except Exception as notification_error:
@@ -1717,6 +1799,21 @@ def report_prebuild(repository, directory, github_repository):
                     "fw16's release bundles need no attention any more.", problem)
 
 
+def failing_lanes(said):
+    """The lanes failing by what is SAID of a workflow, as scripts/gh-test-sentinel reads
+    them: where the run it names has yet to judge one, with the commit it failed at.
+    One that only warns is listed so that it holds no landing."""
+    lines = []
+    for lane, at in github_runs.last_failures(said).items():
+        lines.append(f"\n- {lane}: failed")
+        if at and at != said.get("sha"):
+            lines.append(f"\n  at `{at}`; no finished run has judged it since")
+        if lane in said.get("unbuilt", []):
+            lines.append("\n  its tests did not compile")
+    lines += [f"\n- {lane}: warnings only" for lane in said.get("warned", [])]
+    return "".join(lines)
+
+
 def report_github_runs(repository, directory, github_repository, *, locked=False):
     """Keeps an issue on each GitHub workflow whose newest run on main failed."""
     try:
@@ -1730,10 +1827,11 @@ def report_github_runs(repository, directory, github_repository, *, locked=False
         said = {}
     for path, title in github_runs.TITLES.items():
         if entry := said.get(path):
-            # scripts/gh-test-sentinel reads the lanes, which only an unrepaired failure lists.
-            red = "".join(f"\n- {lane}: failed" for lane in entry.get("lanes", [])) if entry["detail"] else ""
+            red = failing_lanes(entry) if entry["detail"] else ""
             report_incident(directory, github_repository, f"github-run-{Path(path).stem}.json", title,
-                            entry.get("opening", "") + (f"\n{red}" if red else ""), entry.get("recovery", ""), entry["detail"], locked=locked)
+                            entry.get("opening", "") + (f"\n{red}" if red else ""), entry.get("recovery", ""), entry["detail"],
+                            found=entry.get("found") if entry["detail"] else None, remark=partial(github_runs.remark, repository),
+                            returned=partial(github_runs.returned, repository), locked=locked)
     report_incident(directory, github_repository, "github-quiet.json", github_runs.QUIET_TITLE,
                     "Nobody has said for hours whether main works.", "GitHub's runs on main have an answer again.",
                     github_runs.quiet(repository, directory), locked=locked)
@@ -1800,6 +1898,16 @@ def forget_moved_lanes(state):
         state.pop("bisect")
 
 
+def keep_answers(state, sha, statuses, warnings, reported):
+    """Keeps the answers a check of SHA has so far, so that a later tick runs only the
+    other lanes, and which of the failures among them were REPORTED."""
+    unanswered = unjudged(statuses)
+    state["background_checks"] = {
+        "sha": sha, "lanes": {lane: status for lane, status in statuses.items() if lane not in unanswered},
+        "warnings": {lane: count for lane, count in warnings.items() if lane not in unanswered},
+        "stopped": any(status != DEFERRED for status in unanswered.values()), "reported": reported}
+
+
 def tick_locked(repository, directory, github_repository):
     directory.mkdir(parents=True, exist_ok=True)
     with (directory / "lock").open("a") as lock:
@@ -1823,8 +1931,11 @@ def tick_locked(repository, directory, github_repository):
         busy = (state.get("pending") or state.get("bisect") or state.get("tests_pending") or checking)
         if not main_fetch_due(state) and not busy:
             return
-        # A check yet to run a lane moves on to the newest commit.
-        if not busy or (busy is checking and not checking.get("lanes") and main_fetch_due(state)):
+        # A check yet to run a lane moves on to the newest commit. So does one
+        # stopped outside the code, whatever else waits: what stops it may be in
+        # the commit's own scripts, which only a later commit mends.
+        if not busy or (main_fetch_due(state) and not state.get("pending") and (
+                checking.get("stopped") or (busy is checking and not checking.get("lanes")))):
             queue_tip(repository, directory, state)
         while state.get("pending") or state.get("queue"):
             if not state.get("pending"):
@@ -1849,25 +1960,27 @@ def tick_locked(repository, directory, github_repository):
                     # Nothing else compiles main as it ships or for macOS, so
                     # this takes its place in the queue at once.
                     statuses, warnings = check_commit(repository, directory, sha, CHECKS, yielding=False, **options)
+                reported = progress.get("reported", []) if completed else []
                 if DEFERRED in statuses.values():
-                    deferred = [lane for lane, status in statuses.items() if status == DEFERRED]
-                    for lane in deferred:
-                        del statuses[lane]
-                        warnings.pop(lane, None)
-                    state["background_checks"] = {
-                        "sha": sha, "lanes": statuses, "warnings": warnings,
-                    }
+                    keep_answers(state, sha, statuses, warnings, reported)
                     save(path, state)
                     return
                 state.pop("background_checks", None)
-                state["pending"] = {"sha": sha, "lanes": statuses, "warnings": warnings}
+                state["pending"] = {"sha": sha, "lanes": statuses, "warnings": warnings, "reported": reported}
                 save(path, state)
-            state["retry_after"] = time.time() + 120
-            save(path, state)
-            report(repository, directory, state)
-            state.pop("retry_after", None)
+            unanswered = unjudged(state["pending"]["lanes"])
+            # Without every lane's answer only a failure can be told, and once.
+            if not unanswered or set(failed_lanes(state["pending"])) - set(state["pending"].get("reported", [])):
+                state["retry_after"] = time.time() + 120
+                save(path, state)
+                report(repository, directory, state)
+                state.pop("retry_after", None)
             pending = state.pop("pending")
             failed = failed_lanes(pending)
+            if unanswered:
+                keep_answers(state, pending["sha"], pending["lanes"], pending["warnings"], failed)
+                save(path, state)
+                raise stopped_checks(unanswered)
             between = state.pop("between", [])
             # Only a break since a passing commit has a first failing commit.
             # A passing commit that did not run a Darwin lane, such as one
@@ -1884,6 +1997,7 @@ def tick_locked(repository, directory, github_repository):
                                              for lane in bisectable if lane not in repeated},
                                    "repeated": repeated}
             state["checked"] = pending["sha"]
+            state["lane_passed"] = state.get("lane_passed", {}) | {lane: pending["sha"] for lane in pending["lanes"] if lane not in failed}
             if not any(status for lane, status in pending["lanes"].items() if lane not in NOT_COMPILE_GATES):
                 state["compiled"] = pending["sha"]
                 state["compiled_commits"] = [*(sha for sha in state["compiled_commits"] if sha != pending["sha"]),
@@ -1904,7 +2018,7 @@ def tick_locked(repository, directory, github_repository):
         # A GitHub notification failure still leaves the exact cache build
         # available while the saved verdict waits for a retry.
         try:
-            report_pending_tests(directory, state)
+            report_pending_tests(repository, directory, state)
         finally:
             # A newer tip is checked before either. Evidence comes first, as a
             # test pass, run a lane a tick over hours, would keep it waiting.
@@ -1917,7 +2031,7 @@ def tick_locked(repository, directory, github_repository):
             except Exception as error:
                 print(f"main-build-sentinel: native-evidence build failed: {error!r}", flush=True)
         test_main(repository, directory, state, overdue)
-        report_pending_tests(directory, state)
+        report_pending_tests(repository, directory, state)
         dispatch_release_qualification(repository, directory, state)
         return True
 
@@ -1977,8 +2091,8 @@ def newest_watcher(repository):
                     pass  # Run main as last fetched; git said why.
             tip = git(repository, "rev-parse", "--verify", "origin/main^{commit}")
             if not (runner / ".git").exists():
-                git(repository, "worktree", "prune")
-                git(repository, "worktree", "add", "--quiet", "--detach", str(runner), tip)
+                # Forced, in case it was deleted without telling Git.
+                git(repository, "worktree", "add", "--quiet", "--force", "--detach", str(runner), tip)
             elif git(runner, "rev-parse", "HEAD") != tip:
                 git(runner, "checkout", "--quiet", "--force", "--detach", tip)
             # Not atomic: another run may take the lock between these and move

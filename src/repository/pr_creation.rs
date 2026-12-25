@@ -279,7 +279,6 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         &self,
         request: &CreateWorktreeRequest,
         consent: &PrWorktreeCreationConsent,
-        lease: &fs::File,
         cancellation: &CancellationToken,
     ) -> Result<(), RepositoryError> {
         let endpoint = self.reviewed_pr_creation_endpoint(request, consent, cancellation)?;
@@ -306,15 +305,18 @@ impl<E: ProcessExecutor> RepositoryService<E> {
             (commit.clone(), commit)
         } else {
             let tracking = consent.remote_ref();
+            // Forced, as the remote's own refspec is: a rewritten branch
+            // replaces the copy of what it was.
             (
-                format!("{}:{tracking}", consent.head_branch.full_ref()),
+                format!("+{}:{tracking}", consent.head_branch.full_ref()),
                 tracking,
             )
         };
         // Carry the captured raw endpoint in environment config. Git applies
         // ordinary URL rewrites once; a delayed remote.name.url change cannot
         // redirect this fetch. Credentials never enter argv or failure logs.
-        let mut command = self
+        // Like `refresh_base`, it doesn't hand on the operation's lease.
+        let command = self
             .git_mutation(
                 &request.repository,
                 [
@@ -336,7 +338,6 @@ impl<E: ProcessExecutor> RepositoryService<E> {
             )
             .env(format!("GIT_CONFIG_VALUE_{count}"), endpoint)
             .env("GIT_NO_REPLACE_OBJECTS", "1");
-        command.inherited_lease = Some(inherited_worktree_lease(lease)?);
         let output = self.executor.execute(&command, cancellation);
         match output {
             Ok(output) if output.success => {}

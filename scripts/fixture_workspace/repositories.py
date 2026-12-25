@@ -6,7 +6,6 @@ the system's configuration.
 """
 
 import os
-import shutil
 import subprocess
 
 from fixture_home import require_fixture_home
@@ -118,8 +117,3 @@ def dirty(path):
         file.write("\n// TODO: handle the empty cart before totals.\n")
     with open(os.path.join(path, "notes.md"), "w") as file:
         file.write("Scratch notes, not committed.\n")
-
-
-def remove_tree(path):
-    if os.path.lexists(path):
-        shutil.rmtree(path)

@@ -30,8 +30,10 @@ pub(super) fn schedule_phrase(pattern: &SchedulePattern) -> String {
     }
 }
 
+/// `checkout` is the main checkout of the project `automation` runs in.
 pub(super) fn launch_description<'a>(
     automation: &'a Automation,
+    checkout: &std::path::Path,
     mut accounts: impl Iterator<Item = &'a AccountChoice>,
     calendar: &Calendar,
     now: bool,
@@ -46,7 +48,6 @@ pub(super) fn launch_description<'a>(
             }),
     };
     let agent = &definition.agent;
-    let checkout = crate::workspace_model::primary_checkout(&agent.target.repository);
     let directory = crate::ui_controls::display_path(&agent.target.directory);
     let place = if checkout == agent.target.directory {
         directory
@@ -226,7 +227,6 @@ pub(super) fn folder_name(path: &std::path::Path) -> String {
         .into_owned()
 }
 
-/// What the header's progress says a command in flight is doing.
 /// What was read of why the system paused an automation; see
 /// [`State::pause_cause`].
 #[derive(Clone, Copy, Debug)]
@@ -253,13 +253,17 @@ pub(super) fn last_system_pause(
     })
 }
 
+/// What the header's progress says a command in flight is doing.
 pub(super) fn progress_label(pending: Pending) -> &'static str {
     match pending {
         Pending::List { .. } => "Loading automations…",
         Pending::Show { .. } => "Loading automation…",
         Pending::Reload => "Loading automation…",
         Pending::Save | Pending::Resave => "Saving automation…",
-        Pending::Mutate => "Updating automation…",
+        Pending::Mutate
+        | Pending::CheckFolder(_)
+        | Pending::SaveFolder(_)
+        | Pending::ResumeFolder(_) => "Updating automation…",
         Pending::History { .. } => "Loading run history…",
         Pending::Lifecycle { .. } => "Loading lifecycle…",
         Pending::ViewRun | Pending::RefreshRun { background: false } => "Loading run…",

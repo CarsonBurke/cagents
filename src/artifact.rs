@@ -66,6 +66,17 @@ pub struct Record {
     pub created_ms: u64,
 }
 
+impl Record {
+    /// Whether this is the record of the page `shown` names. A card reads
+    /// its size back from a label, which rounds it.
+    pub fn describes(&self, shown: &Shown) -> bool {
+        self.id == shown.id
+            && self.title == shown.title
+            && (self.bytes == shown.bytes
+                || read_size_label(&size_label(self.bytes)) == Some(shown.bytes))
+    }
+}
+
 /// This instance's page directory.
 pub fn store_directory() -> Option<PathBuf> {
     crate::instance::project_dirs().map(|dirs| dirs.data_dir().join(STORE_DIRECTORY))

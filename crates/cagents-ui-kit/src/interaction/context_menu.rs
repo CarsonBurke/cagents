@@ -20,12 +20,7 @@ use iced_accessibility::{
 pub(super) fn surface<'a, Message: Clone + 'static>(
     menu: Vec<widget::menu::Tree<Message>>,
 ) -> Element<'a, Message> {
-    let items = menu.len();
-    let width = menu
-        .iter()
-        .map(widget::menu::Tree::preferred_width)
-        .max()
-        .unwrap_or(240);
+    let shape = MenuShape::of(&menu);
     Element::new(MenuSurface {
         native: widget::context_menu(
             cosmic::iced::widget::Space::new()
@@ -33,8 +28,7 @@ pub(super) fn surface<'a, Message: Clone + 'static>(
                 .height(Length::Fill),
             Some(menu),
         ),
-        items,
-        width,
+        shape,
         builder: None,
         footprint: layout::Node::new(Size::ZERO),
     })
@@ -43,28 +37,61 @@ pub(super) fn surface<'a, Message: Clone + 'static>(
 pub(super) fn lazy_surface<'a, Message: Clone + 'static>(
     builder: impl Fn() -> Vec<widget::menu::Tree<Message>> + 'a,
 ) -> Element<'a, Message> {
-    Element::new(MenuSurface {
+    Element::new(built_on_opening(builder))
+}
+
+pub(super) fn built_on_opening<'a, Message: Clone + 'static>(
+    builder: impl Fn() -> Vec<widget::menu::Tree<Message>> + 'a,
+) -> MenuSurface<'a, Message> {
+    MenuSurface {
         native: widget::context_menu(
             cosmic::iced::widget::Space::new()
                 .width(Length::Fill)
                 .height(Length::Fill),
             Some(Vec::new()),
         ),
-        items: 0,
-        width: 240,
+        shape: MenuShape::of::<Message>(&[]),
         builder: Some(Box::new(builder)),
         footprint: layout::Node::new(Size::ZERO),
-    })
+    }
 }
 
-/// The shape used when the native widget last measured this flat menu.
+/// What the geometry of a menu depends on.
 ///
-/// Native `MenuState` stores positions and sizes for the open list. A changed
-/// item count or preferred label width invalidates that retained geometry.
+/// Native `MenuState` stores positions and sizes for each open list. A changed
+/// item count, in the menu or in one inside it, or a changed preferred label
+/// width invalidates that retained geometry.
+#[derive(Clone, PartialEq)]
+struct MenuShape {
+    items: usize,
+    width: u16,
+    /// How many items each item's own menu holds, depth first.
+    submenus: Vec<usize>,
+}
+
+impl MenuShape {
+    fn of<Message: Clone + 'static>(menu: &[widget::menu::Tree<Message>]) -> Self {
+        let mut submenus = Vec::new();
+        for item in menu {
+            item.child_counts(&mut submenus);
+        }
+        Self {
+            items: menu.len(),
+            width: menu
+                .iter()
+                .map(widget::menu::Tree::preferred_width)
+                .max()
+                .unwrap_or(240),
+            submenus,
+        }
+    }
+}
+
+/// The shape used when the native widget last measured this menu.
+///
 /// Keep the click in window space as well, to size the popup's anchor.
 struct MenuItems {
-    count: usize,
-    width: u16,
+    shape: MenuShape,
     anchor: Point,
     open: bool,
     /// What the runtime last moved this surface's overlay by: minus every
@@ -72,10 +99,9 @@ struct MenuItems {
     translation: Vector,
 }
 
-struct MenuSurface<'a, Message> {
+pub(super) struct MenuSurface<'a, Message> {
     native: widget::ContextMenu<'a, Message>,
-    items: usize,
-    width: u16,
+    shape: MenuShape,
     builder: Option<Box<dyn Fn() -> Vec<widget::menu::Tree<Message>> + 'a>>,
     footprint: layout::Node,
 }
@@ -84,12 +110,7 @@ impl<Message: Clone + 'static> MenuSurface<'_, Message> {
     fn build_menu(&mut self) {
         if let Some(builder) = &self.builder {
             let menu = builder();
-            self.items = menu.len();
-            self.width = menu
-                .iter()
-                .map(widget::menu::Tree::preferred_width)
-                .max()
-                .unwrap_or(240);
+            self.shape = MenuShape::of(&menu);
             self.native = widget::context_menu(
                 cosmic::iced::widget::Space::new()
                     .width(Length::Fill)
@@ -98,12 +119,23 @@ impl<Message: Clone + 'static> MenuSurface<'_, Message> {
             );
         }
     }
+    /// Whether the menu would have anything in it now.
+    pub(super) fn offers(&self) -> bool {
+        self.builder
+            .as_ref()
+            .is_none_or(|builder| !builder().is_empty())
+    }
     /// Whether the native menu is open, from the native state itself.
     ///
     /// `LocalState` is private to libcosmic, but its `overlay` returns a menu
     /// exactly when that state is open, and building one has no side effects.
-    fn menu_open(&mut self, tree: &mut Tree, renderer: &Renderer, viewport: &Rectangle) -> bool {
-        if self.builder.is_some() && self.items == 0 {
+    pub(super) fn menu_open(
+        &mut self,
+        tree: &mut Tree,
+        renderer: &Renderer,
+        viewport: &Rectangle,
+    ) -> bool {
+        if self.builder.is_some() && self.shape.items == 0 {
             return false;
         }
         let footprint = layout::Node::new(Size::ZERO);
@@ -141,8 +173,7 @@ impl<Message: Clone + 'static> Widget<Message, Theme, Renderer> for MenuSurface<
 
     fn state(&self) -> tree::State {
         tree::State::new(MenuItems {
-            count: self.items,
-            width: self.width,
+            shape: self.shape.clone(),
             anchor: Point::ORIGIN,
             open: false,
             translation: Vector::ZERO,
@@ -175,9 +206,10 @@ impl<Message: Clone + 'static> Widget<Message, Theme, Renderer> for MenuSurface<
         // an open menu that silently restructures under the pointer is a
         // mis-click waiting to happen either way.
         let measured = tree.state.downcast_mut::<MenuItems>();
-        let remeasured = measured.count != self.items || measured.width != self.width;
-        measured.count = self.items;
-        measured.width = self.width;
+        let remeasured = measured.shape != self.shape;
+        if remeasured {
+            measured.shape = self.shape.clone();
+        }
         if remeasured || tree.children.is_empty() {
             measured.open = false;
             tree.children = vec![self.native_tree()];
@@ -298,8 +330,7 @@ impl<Message: Clone + 'static> Widget<Message, Theme, Renderer> for MenuSurface<
             // Built for what the press before this may have selected.
             if self.builder.is_some() {
                 self.build_menu();
-                tree.state.downcast_mut::<MenuItems>().count = self.items;
-                tree.state.downcast_mut::<MenuItems>().width = self.width;
+                tree.state.downcast_mut::<MenuItems>().shape = self.shape.clone();
                 tree.children = vec![self.native_tree()];
             }
             self.native.diff(&mut tree.children[0]);
@@ -421,7 +452,7 @@ impl<Message: Clone + 'static> Widget<Message, Theme, Renderer> for MenuSurface<
         translation: Vector,
     ) -> Option<overlay::Element<'a, Message, Theme, Renderer>> {
         tree.state.downcast_mut::<MenuItems>().translation = translation;
-        if self.builder.is_some() && self.items == 0 {
+        if self.builder.is_some() && self.shape.items == 0 {
             return None;
         }
         // The anchor is already a window-space point, which is the space the
@@ -437,7 +468,7 @@ impl<Message: Clone + 'static> Widget<Message, Theme, Renderer> for MenuSurface<
         // keep the popup inside the window, including clicks near its center
         // where neither side of a point anchor has enough room.
         let anchor = tree.state.downcast_ref::<MenuItems>().anchor;
-        let menu_width = f32::from(self.width).min(viewport.width);
+        let menu_width = f32::from(self.shape.width).min(viewport.width);
         // A scrollable may supply only its clipped viewport. Its right edge
         // is in window space just like the anchor; its width alone is not.
         let right = viewport.x + viewport.width;
@@ -472,8 +503,8 @@ impl<Message: Clone + 'static> Widget<Message, Theme, Renderer> for MenuSurface<
             let measured = tree.state.downcast_mut::<MenuItems>();
             measured.open = false;
             if self.builder.is_some() {
-                measured.count = 0;
-                self.items = 0;
+                measured.shape.items = 0;
+                self.shape.items = 0;
             }
         }
         native.map(|inner| {
@@ -567,6 +598,14 @@ impl<Message> overlay::Overlay<Message, Theme, Renderer> for PointerAwareMenu<'_
         clipboard: &mut dyn Clipboard,
         shell: &mut Shell<'_, Message>,
     ) {
+        // The menu takes its presses before the window can note them.
+        if matches!(
+            event,
+            Event::Mouse(mouse::Event::ButtonPressed(_))
+                | Event::Touch(cosmic::iced::touch::Event::FingerPressed { .. })
+        ) {
+            super::note_pointer_press();
+        }
         // Touch coordinates belong to the finger, independently of the last
         // mouse position. Native menu buttons use this cursor for hit tests.
         let cursor = match event {

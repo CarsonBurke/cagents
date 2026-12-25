@@ -1,4 +1,5 @@
 use super::*;
+use cagents_os::credentials::lines_without_credentials;
 use std::os::unix::ffi::OsStringExt;
 
 mod lfs;
@@ -102,7 +103,8 @@ fn require_complete(output: ProcessOutput) -> Result<ProcessOutput, RepositoryEr
     if output.stderr.is_empty() {
         Ok(output)
     } else {
-        Err(discard_io(String::from_utf8_lossy(&output.stderr).trim()).into())
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        Err(discard_io(lines_without_credentials(stderr.trim())).into())
     }
 }
 
