@@ -1033,20 +1033,7 @@ impl<E: ProcessExecutor> RepositoryService<E> {
                     }
                     return Err(error);
                 }
-                let mut advance = checking_out(self.git_mutation(
-                    &journal.request.destination,
-                    [
-                        // Maintenance would outlive the merge and hold the lease.
-                        "-c",
-                        "maintenance.auto=false",
-                        "-c",
-                        "gc.auto=0",
-                        "merge",
-                        "--ff-only",
-                        "--no-edit",
-                        oid.as_str(),
-                    ],
-                ));
+                let mut advance = self.advance_command(&journal.request.destination, &oid);
                 advance.inherited_lease = Some(inherited_worktree_lease(&lease)?);
                 self.run_checked(&advance, cancellation)?;
             }
@@ -1439,13 +1426,31 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         }
     }
 
+    /// Moves the branch checked out in `worktree` forward to `oid`.
+    pub(super) fn advance_command(&self, worktree: &Path, oid: &str) -> CommandSpec {
+        checking_out(self.git_mutation(
+            worktree,
+            [
+                // Maintenance would outlive the merge and hold the lease.
+                "-c",
+                "maintenance.auto=false",
+                "-c",
+                "gc.auto=0",
+                "merge",
+                "--ff-only",
+                "--no-edit",
+                oid,
+            ],
+        ))
+    }
+
     /// Refuses a branch that is about to move forward while a worktree has it
     /// checked out or is rebasing it. The fetch may have taken long enough for
     /// that to begin since the creation did. Git itself refuses most of these
     /// when it adds the worktree, but not a branch that a rebase of another
     /// one moves with it, nor any when it replaces a missing worktree.
     /// `made` is whether the creation's own worktree has the branch already.
-    fn refuse_branch_in_use(
+    pub(super) fn refuse_branch_in_use(
         &self,
         request: &CreateWorktreeRequest,
         common_dir: &Path,

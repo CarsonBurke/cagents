@@ -3702,7 +3702,10 @@ fn interrupted_checkout(gate: &'static str) -> (Fixture, CreateWorktreeRequest, 
         &fixture.root,
         &["branch", "reviewed", fixture.original.as_str()],
     );
-    let head = fixture.advance(|producer| fs::write(producer.join("file"), "pushed\n").unwrap());
+    let head = fixture.advance(|producer| {
+        fs::write(producer.join("file"), "pushed\n").unwrap();
+        fs::write(producer.join("added"), "pushed too\n").unwrap();
+    });
     fixture.intercept(move |command| {
         assert!(
             !command.arguments.iter().any(|argument| argument == gate),
@@ -3716,6 +3719,29 @@ fn interrupted_checkout(gate: &'static str) -> (Fixture, CreateWorktreeRequest, 
     fixture.executor = Arc::new(NativeExecutor::default());
     fixture.service = RepositoryService::new("git", fixture.executor.clone());
     (fixture, request, head, store)
+}
+
+/// Makes the creation look as it does once the computer has restarted, on a
+/// filesystem that then gets another device number.
+#[cfg(feature = "ui")]
+fn restart(fixture: &Fixture, request: &CreateWorktreeRequest, store: &StateStore) {
+    let lease = fixture.root.join(format!(
+        ".git/cagents-operation-{}.lease",
+        request.operation_id
+    ));
+    let boot = crate::model::current_boot_id().unwrap();
+    assert_eq!(fs::read_to_string(&lease).unwrap(), format!("{boot}\n"));
+    fs::write(&lease, "an earlier boot\n").unwrap();
+    let operation = store
+        .journaled_worktree_operation(request.operation_id)
+        .unwrap()
+        .unwrap();
+    let mut payload = operation.payload.clone();
+    let device = payload["lease_identity"][0].as_u64().unwrap();
+    payload["lease_identity"][0] = (device + 1).into();
+    store
+        .update_operation(operation.id, &operation.payload, &payload, operation.status)
+        .unwrap();
 }
 
 #[cfg(feature = "ui")]
@@ -3741,19 +3767,45 @@ fn a_pr_checkout_interrupted_before_its_worktree_can_be_repeated() {
     )) {
         return;
     }
-    let (fixture, mut request, head, store) = interrupted_checkout("add");
-    request.operation_id = OperationId::new();
-    let consent = reviewed_head(&head, true);
-    let report = create_reviewed(&fixture, &request, &consent, &store);
-    assert_eq!(report.state, WorktreeOperationState::LeaseConflict);
+    for (gate, restarted) in [("fetch", true), ("add", false), ("add", true)] {
+        let (fixture, mut request, head, store) = interrupted_checkout(gate);
+        if restarted {
+            restart(&fixture, &request, &store);
+        }
+        request.operation_id = OperationId::new();
+        let consent = reviewed_head(&head, true);
+        let report = create_reviewed(&fixture, &request, &consent, &store);
+        assert_eq!(report.state, WorktreeOperationState::LeaseConflict);
 
+        assert_eq!(release_interrupted(&fixture, &store), None);
+        let report = create_reviewed(&fixture, &request, &consent, &store);
+        assert_eq!(report.state, WorktreeOperationState::Created, "{report:?}");
+        assert_eq!(
+            git_text(&request.destination, &["rev-parse", "HEAD"]),
+            head.as_str()
+        );
+    }
+}
+
+#[test]
+#[cfg(feature = "ui")]
+fn a_folder_that_an_interrupted_pr_checkout_never_made_is_not_in_its_way() {
+    if isolated_fixture_case(concat!(
+        module_path!(),
+        "::a_folder_that_an_interrupted_pr_checkout_never_made_is_not_in_its_way"
+    )) {
+        return;
+    }
+    let (fixture, request, _, store) = interrupted_checkout("fetch");
+    fs::create_dir_all(&request.destination).unwrap();
+    fs::write(request.destination.join("notes"), "theirs\n").unwrap();
     assert_eq!(release_interrupted(&fixture, &store), None);
-    let report = create_reviewed(&fixture, &request, &consent, &store);
-    assert_eq!(report.state, WorktreeOperationState::Created, "{report:?}");
-    assert_eq!(
-        git_text(&request.destination, &["rev-parse", "HEAD"]),
-        head.as_str()
-    );
+    let operation = store
+        .journaled_worktree_operation(request.operation_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(operation.status, PendingOperationStatus::RolledBack);
+    assert!(request.destination.join("notes").exists());
 }
 
 #[test]
@@ -3766,6 +3818,7 @@ fn a_pr_checkout_interrupted_before_its_branch_moved_can_be_opened() {
         return;
     }
     let (fixture, request, head, store) = interrupted_checkout("merge");
+    restart(&fixture, &request, &store);
     let existing = ExistingPrCheckoutRequest {
         worktree: request.destination.clone(),
         branch: request.branch.clone(),
@@ -3798,8 +3851,69 @@ fn a_pr_checkout_interrupted_before_its_branch_moved_can_be_opened() {
     assert_eq!(report.state, WorktreeOperationState::Created, "{report:?}");
 }
 
+/// Git that is told to stop removes its lock on the index, but not the files
+/// it has already written.
+#[test]
+#[cfg(feature = "ui")]
+fn a_pr_checkout_interrupted_while_its_branch_moved_is_finished() {
+    if isolated_fixture_case(concat!(
+        module_path!(),
+        "::a_pr_checkout_interrupted_while_its_branch_moved_is_finished"
+    )) {
+        return;
+    }
+    for cut_short in [false, true] {
+        let (fixture, request, head, store) = interrupted_checkout("merge");
+        let destination = &request.destination;
+        let written = if cut_short { "pus" } else { "pushed\n" };
+        fs::write(destination.join("file"), written).unwrap();
+        fs::write(destination.join("notes"), "theirs\n").unwrap();
+        if cut_short {
+            let kept = release_interrupted(&fixture, &store).unwrap();
+            assert!(kept.contains(destination.to_str().unwrap()), "{kept}");
+            assert!(kept.contains(": file."), "{kept}");
+            assert_eq!(fs::read(destination.join("file")).unwrap(), b"pus");
+            assert_eq!(
+                git_text(destination, &["rev-parse", "HEAD"]),
+                fixture.original.as_str()
+            );
+            let elsewhere = fixture.temporary.path().join("moved");
+            fs::rename(destination.join("file"), elsewhere).unwrap();
+        }
+        assert_eq!(release_interrupted(&fixture, &store), None);
+        assert_eq!(
+            git_text(destination, &["rev-parse", "reviewed"]),
+            head.as_str()
+        );
+        assert_eq!(fs::read(destination.join("file")).unwrap(), b"pushed\n");
+        assert_eq!(
+            fs::read(destination.join("added")).unwrap(),
+            b"pushed too\n"
+        );
+        assert_eq!(
+            git_text(destination, &["status", "--porcelain"]),
+            "?? notes"
+        );
+    }
+}
+
+#[test]
+#[cfg(feature = "ui")]
+fn an_interrupted_pr_checkout_whose_folder_is_gone_says_so() {
+    if isolated_fixture_case(concat!(
+        module_path!(),
+        "::an_interrupted_pr_checkout_whose_folder_is_gone_says_so"
+    )) {
+        return;
+    }
+    let (fixture, request, _, store) = interrupted_checkout("merge");
+    fs::remove_dir_all(&request.destination).unwrap();
+    let kept = release_interrupted(&fixture, &store).unwrap();
+    assert!(kept.contains("is gone"), "{kept}");
+}
+
 /// What a person, a hook or a stopped Git left stays, and so does the lock
-/// unless the worktree is complete and nobody is creating it any more.
+/// while any of it could be half of the update.
 #[test]
 #[cfg(feature = "ui")]
 fn an_interrupted_pr_checkout_keeps_everything_in_its_folder() {
@@ -3841,17 +3955,13 @@ fn an_interrupted_pr_checkout_keeps_everything_in_its_folder() {
         drop(running);
         let place = destination.to_str().unwrap();
         match case {
-            "running" | "unfinished" => {
+            "their work" | "running" | "unfinished" => {
                 let kept = kept.unwrap();
                 assert!(kept.contains(place), "{case}: {kept}");
             }
             _ => assert_eq!(kept, None, "{case}"),
         }
-        assert_eq!(
-            admin.join("locked").exists(),
-            case != "their work",
-            "{case}"
-        );
+        assert!(admin.join("locked").exists(), "{case}");
         assert_eq!(
             fs::read(destination.join("file")).unwrap(),
             b"their edit\n",

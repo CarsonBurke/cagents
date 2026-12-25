@@ -19,6 +19,37 @@ struct StaleLock {
     admin: fs_safety::Root,
 }
 
+/// A file that differs between two commits, with its mode and object in each
+/// that has it.
+struct UpdatedFile {
+    path: RepoPath,
+    old: Option<(u32, String)>,
+    new: Option<(u32, String)>,
+}
+
+/// Reads `git diff-tree -z --raw`: `:<modes> <objects> <status>` and a path.
+fn parse_updated_files(output: &[u8]) -> Option<Vec<UpdatedFile>> {
+    let mut fields = output.split(|byte| *byte == 0);
+    let mut files = Vec::new();
+    while let (Some(entry), Some(path)) = (fields.next(), fields.next()) {
+        let mut columns = std::str::from_utf8(entry)
+            .ok()?
+            .strip_prefix(':')?
+            .split(' ');
+        let mut mode = || u32::from_str_radix(columns.next()?, 8).ok();
+        let modes = (mode()?, mode()?);
+        let mut oid = || columns.next().filter(|oid| is_hex_oid(oid));
+        let oids = (oid()?, oid()?);
+        let side = |mode: u32, oid: &str| (mode != 0).then(|| (mode, oid.to_owned()));
+        files.push(UpdatedFile {
+            path: RepoPath::from_bytes(path).ok()?,
+            old: side(modes.0, oids.0),
+            new: side(modes.1, oids.1),
+        });
+    }
+    Some(files)
+}
+
 impl<E: ProcessExecutor> RepositoryService<E> {
     /// Classifies a local worktree lock against the store that owns the creation
     /// journal. A missing record or unavailable ownership evidence is unknown.
@@ -260,9 +291,9 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         // Moving the branch forward in one of two would leave the other
         // showing the difference as its own changes.
         let reference = lock.journal.request.branch.full_ref();
-        if let Some(other) = self
-            .list_worktrees(repository, cancellation)?
-            .into_iter()
+        let listed = self.list_worktrees(repository, cancellation)?;
+        if let Some(other) = listed
+            .iter()
             .find(|other| other.path != path && other.branch.as_deref() == Some(reference.as_str()))
         {
             return Ok(Some(format!(
@@ -272,6 +303,17 @@ impl<E: ProcessExecutor> RepositoryService<E> {
                 lock.journal.request.branch.as_str(),
                 other.path.display()
             )));
+        }
+        // Git that was told to stop while it moved the branch forward leaves
+        // the files it had already written, and no lock on the index.
+        if let (Some(from), Some(to)) = (&lock.journal.existing_branch_oid, &lock.journal.base_oid)
+            && from != to
+            && listed
+                .iter()
+                .any(|record| record.path == path && record.head_oid.as_ref() == Some(from))
+            && let Some(kept) = self.finish_interrupted_update(&lock, from, to, cancellation)?
+        {
+            return Ok(Some(kept));
         }
         if let Some(consent) = &lock.journal.pr_checkout
             && consent.tracks_remote()
@@ -316,6 +358,186 @@ impl<E: ProcessExecutor> RepositoryService<E> {
             tracing::warn!(operation = %id, %error, "could not record an interrupted checkout as over");
         }
         Ok(None)
+    }
+
+    /// Finishes moving the branch of an interrupted checkout from commit
+    /// `from` to `to` if Git had begun to write the files. Answers why it
+    /// can't, if a file that the update changes holds anything but what it has
+    /// in one of the two: half of a file and a person's work look the same.
+    ///
+    /// Only files that are complete in `to` are staged, so Git takes them for
+    /// done and itself refuses to replace any that changes meanwhile.
+    fn finish_interrupted_update(
+        &self,
+        lock: &StaleLock,
+        from: &str,
+        to: &str,
+        cancellation: &CancellationToken,
+    ) -> Result<Option<String>, RepositoryError> {
+        let request = &lock.journal.request;
+        let worktree = &request.destination;
+        let place = worktree.display();
+        let listed = self.run_checked(
+            &self
+                .git_read(
+                    worktree,
+                    ["diff-tree", "-r", "-z", "--raw", "--no-renames", from, to],
+                )
+                .env("GIT_NO_LAZY_FETCH", "1"),
+            cancellation,
+        )?;
+        let files =
+            parse_updated_files(&listed.stdout).ok_or_else(|| RepositoryError::InvalidOutput {
+                field: "diff-tree",
+                reason: "a changed file isn't as Git lists them".into(),
+            })?;
+        // Where a folder makes way for a file, Git takes that file for
+        // somebody's own as long as the old commit is checked out.
+        let folders = files
+            .iter()
+            .filter(|file| file.new.is_none())
+            .flat_map(|file| file.path.as_path().ancestors().skip(1))
+            .collect::<HashSet<_>>();
+        let mut begun = false;
+        let mut unknown = Vec::new();
+        let mut present = Vec::new();
+        for file in &files {
+            let path = file.path.as_path();
+            match fs::symlink_metadata(worktree.join(path)) {
+                Ok(metadata) if metadata.is_dir() => {
+                    let submodule = [&file.old, &file.new]
+                        .into_iter()
+                        .flatten()
+                        .any(|(mode, _)| *mode == GITLINK_MODE);
+                    if submodule {
+                        continue;
+                    }
+                    if file.new.is_none() || folders.contains(path) {
+                        begun |= file.old.is_some();
+                    } else {
+                        unknown.push(&file.path);
+                    }
+                }
+                Ok(metadata) => present.push((file, metadata)),
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                    ) =>
+                {
+                    begun |= file.old.is_some();
+                }
+                Err(_) => unknown.push(&file.path),
+            }
+        }
+        let mut done = Vec::new();
+        let contents = self.updated_file_contents(worktree, &present, cancellation)?;
+        for ((file, _), content) in present.iter().zip(contents) {
+            if content.is_some() && content == file.new && !folders.contains(file.path.as_path()) {
+                done.push(file.path.clone());
+            } else if content.is_none() || content != file.old {
+                unknown.push(&file.path);
+            }
+        }
+        if !unknown.is_empty() {
+            let named = unknown
+                .iter()
+                .take(3)
+                .map(|path| path.display())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let more = match unknown.len().saturating_sub(3) {
+                0 => String::new(),
+                more => format!(" and {more} more"),
+            };
+            return Ok(Some(format!(
+                "The checkout at {place} stopped before its files were updated to the pull \
+                 request, and it can't be told whether these are part of that or your own changes: \
+                 {named}{more}. Everything was kept. Move them out of that folder, then check the \
+                 pull request out again."
+            )));
+        }
+        if !begun && done.is_empty() {
+            return Ok(None);
+        }
+        let finished = (|| -> Result<(), RepositoryError> {
+            self.refuse_branch_in_use(request, &lock.journal.common_dir, true, cancellation)?;
+            if !done.is_empty() {
+                let mut stage = self.stage_command(worktree, &done)?.without_timeout();
+                stage.inherited_lease = Some(inherited_worktree_lease(&lock.lease)?);
+                self.run_checked(&stage, cancellation)?;
+            }
+            let mut advance = self.advance_command(worktree, to);
+            advance.inherited_lease = Some(inherited_worktree_lease(&lock.lease)?);
+            self.run_checked(&advance, cancellation)?;
+            Ok(())
+        })();
+        match finished {
+            Ok(()) => Ok(None),
+            Err(error) if cancellation.is_cancelled() => Err(error),
+            Err(error) => Ok(Some(format!(
+                "The checkout at {place} stopped before its files were updated to the pull \
+                 request, and that couldn't be finished, so everything was kept: {error}"
+            ))),
+        }
+    }
+
+    /// The mode and object that Git would record for each of these files, or
+    /// `None` for what it can't be asked about.
+    fn updated_file_contents(
+        &self,
+        worktree: &Path,
+        files: &[(&UpdatedFile, fs::Metadata)],
+        cancellation: &CancellationToken,
+    ) -> Result<Vec<Option<(u32, String)>>, RepositoryError> {
+        use std::os::unix::{ffi::OsStrExt, fs::PermissionsExt};
+
+        // Git reads one path a line, and one that begins with a quote as
+        // quoted.
+        let listable = |file: &UpdatedFile, metadata: &fs::Metadata| {
+            let path = file.path.as_bytes();
+            metadata.is_file() && !path.contains(&b'\n') && !path.starts_with(b"\"")
+        };
+        let mut input = Vec::new();
+        for (file, _) in files
+            .iter()
+            .filter(|(file, metadata)| listable(file, metadata))
+        {
+            input.extend_from_slice(file.path.as_bytes());
+            input.push(b'\n');
+        }
+        let hash = |argument: &str, input: Vec<u8>| -> Result<String, RepositoryError> {
+            let command = self
+                .git_literal_mutation(worktree, ["hash-object", argument])
+                .stdin(input)
+                .without_timeout();
+            let output = self.run_checked(&command, cancellation)?;
+            Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+        };
+        let hashed = if input.is_empty() {
+            String::new()
+        } else {
+            hash("--stdin-paths", input)?
+        };
+        let mut hashed = hashed.lines();
+        files
+            .iter()
+            .map(|(file, metadata)| -> Result<_, RepositoryError> {
+                if metadata.is_symlink() {
+                    let Ok(target) = fs::read_link(worktree.join(file.path.as_path())) else {
+                        return Ok(None);
+                    };
+                    let oid = hash("--stdin", target.as_os_str().as_bytes().to_vec())?;
+                    return Ok(Some((0o120_000, oid.trim_end().to_owned())));
+                }
+                if !listable(file, metadata) {
+                    return Ok(None);
+                }
+                let executable = metadata.permissions().mode() & 0o100 != 0;
+                let mode = if executable { 0o100_755 } else { 0o100_644 };
+                Ok(hashed.next().map(|oid| (mode, oid.to_owned())))
+            })
+            .collect()
     }
 
     /// The lock of a creation that is proved to be over, whose worktree is as
