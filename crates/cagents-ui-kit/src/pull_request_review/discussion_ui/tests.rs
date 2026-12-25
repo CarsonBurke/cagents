@@ -559,7 +559,7 @@ fn a_fenced_reanchor_receipt_can_finish_while_an_unrelated_modal_is_open() {
     let callback = crate::pull_request_review::Action::Discussion(Action::Reanchored {
         generation: state.generation,
         composer_revision: state.discussion.composer_revision,
-        context: state.context.clone().unwrap(),
+        context: Box::new(state.context.clone().unwrap()),
         result: Ok(mapped.clone()),
         away: false,
     });
@@ -587,7 +587,7 @@ fn late_reanchor_cannot_retarget_a_replacement_reply() {
     drop(state.update_discussion(Action::Reanchored {
         generation: state.generation,
         composer_revision,
-        context,
+        context: Box::new(context),
         result: Ok(anchor()),
         away: false,
     }));
@@ -612,7 +612,7 @@ fn selecting_another_gutter_anchor_invalidates_an_inflight_mapping() {
     drop(state.update_discussion(Action::Reanchored {
         generation: state.generation,
         composer_revision,
-        context,
+        context: Box::new(context),
         result: Ok(anchor()),
         away: false,
     }));
@@ -639,7 +639,7 @@ fn same_draft_mapping_preserves_text_typed_while_git_runs() {
     drop(state.update_discussion(Action::Reanchored {
         generation: state.generation,
         composer_revision,
-        context,
+        context: Box::new(context),
         result: Ok(mapped.clone()),
         away: false,
     }));
@@ -1559,7 +1559,7 @@ fn putting_a_moved_comment_on_the_latest_changes_goes_to_it() {
     let answered = state.update_discussion(Action::Reanchored {
         generation: state.generation,
         composer_revision: state.discussion.composer_revision,
-        context: state.context.clone().unwrap(),
+        context: Box::new(state.context.clone().unwrap()),
         result: Ok(anchor()),
         away: false,
     });
@@ -1586,7 +1586,7 @@ fn putting_a_moved_comment_on_the_latest_changes_goes_to_it() {
     let answer = Action::Reanchored {
         generation: state.generation,
         composer_revision: state.discussion.composer_revision,
-        context: state.context.clone().unwrap(),
+        context: Box::new(state.context.clone().unwrap()),
         result: Ok(anchor()),
         away: false,
     };
