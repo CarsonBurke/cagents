@@ -116,10 +116,7 @@ enum Stage {
         drew: Option<Instant>,
     },
     /// It wants to be shown, with a picture later than these or soon with the last it drew.
-    Showing {
-        before: u32,
-        soon: Option<Instant>,
-    },
+    Showing { before: u32, soon: Option<Instant> },
 }
 
 #[derive(Debug)]

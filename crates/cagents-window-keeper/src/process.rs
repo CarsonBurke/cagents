@@ -202,10 +202,7 @@ pub(crate) fn wait(on: &[(RawFd, bool, bool)], timeout: Option<std::time::Durati
 /// Becomes the program, without a keeper. Returns only if that fails.
 pub(crate) fn become_program(start: &Start) -> io::Error {
     let _ = hear_signals(false);
-    command(start)
-        .env_remove(KEEPER)
-        .env(NO_KEEPER, "1")
-        .exec()
+    command(start).env_remove(KEEPER).env(NO_KEEPER, "1").exec()
 }
 
 fn command(start: &Start) -> Command {

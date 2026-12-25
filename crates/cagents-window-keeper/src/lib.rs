@@ -72,11 +72,7 @@ const TO_RECONNECT: Duration = Duration::from_secs(5);
 /// # Safety
 ///
 /// This process has no other thread.
-pub unsafe fn run(
-    program: OsString,
-    arguments: Vec<OsString>,
-    once: &[&str],
-) -> io::Result<i32> {
+pub unsafe fn run(program: OsString, arguments: Vec<OsString>, once: &[&str]) -> io::Result<i32> {
     let start = first(program, arguments);
     let inherited = process::inherited();
     let display = connect()?;

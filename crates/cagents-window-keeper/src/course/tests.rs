@@ -9,7 +9,8 @@ use std::{
 use serde_json::{Value, json};
 
 use super::{
-    Course, Do, Ended, Id, LAST_PICTURE, Sight, Start, TO_GONE, TO_READY, TO_SHOW, UNASKED,
+    Course, Do, Ended, Id, LAST_PICTURE, Sight, Start, TO_GONE, TO_READY, TO_SETTLE, TO_SHOW,
+    UNASKED,
 };
 
 const CRASH: Ended = Ended {
@@ -44,7 +45,16 @@ fn start(program: &str, arguments: &[&str]) -> Start {
     Start {
         program: program.into(),
         arguments: arguments.iter().map(Into::into).collect(),
+        tried: None,
     }
+}
+
+/// The old program once more, told what it needn't try again.
+fn comes_back() -> Do {
+    Do::Start(Start {
+        tried: Some("41".into()),
+        ..start("old", &["--window", "primary"])
+    })
 }
 
 fn say(course: &mut Course, id: Id, word: Value, now: Instant) -> Vec<Do> {
@@ -60,7 +70,12 @@ fn asked(now: Instant) -> (Course, View) {
     );
     assert_eq!(course.started(1, now), []);
     assert_eq!(
-        say(&mut course, 1, json!({"window": {"slot": "primary"}}), now),
+        say(
+            &mut course,
+            1,
+            json!({"window": {"slot": "primary", "follows": 41}}),
+            now
+        ),
         []
     );
     let replace = json!({"replace": {"program": "new", "arguments": ["--take-over"]}});
@@ -86,14 +101,15 @@ fn given(now: Instant) -> (Course, View) {
     (course, view)
 }
 
-fn stay(why: &str) -> [Do; 2] {
-    [Do::Say(1, json!({"stay": {"why": why}})), Do::LetThrough]
+fn stay() -> [Do; 2] {
+    [Do::Say(1, json!({"stay": true})), Do::LetThrough]
 }
 
 #[test]
 fn one_program_follows_another() {
     let now = Instant::now();
     let (mut course, mut view) = given(now);
+    assert_eq!(course.turn(&view, now), []);
     assert_eq!(say(&mut course, 2, json!({"show": true}), now), []);
     assert_eq!(course.turn(&view, now), []);
     // The picture with what the old one said last.
@@ -104,13 +120,37 @@ fn one_program_follows_another() {
     );
     assert_eq!(course.ended(1, CLOSED, &view, now), []);
     assert_eq!(course.next_turn(), None);
+    // It is no news to it that it has the window.
+    assert_eq!(say(&mut course, 2, json!({"show": true}), now), []);
     assert_eq!(course.ended(2, CLOSED, &view, now), [Do::End(0)]);
+}
+
+#[test]
+fn a_new_program_that_crashes_right_away_is_followed_by_the_old_one() {
+    let shown = |now| {
+        let (mut course, mut view) = given(now);
+        course.turn(&view, now);
+        view.pictures.insert(2, 2);
+        say(&mut course, 2, json!({"show": true}), now);
+        assert_eq!(course.turn(&view, now)[0], Do::Show(2));
+        course.ended(1, CLOSED, &view, now);
+        (course, view)
+    };
+    let now = Instant::now();
+    let (mut course, view) = shown(now);
+    assert_eq!(course.ended(2, CRASH, &view, now), [comes_back()]);
+    // Later that is a crash like any other.
+    let (mut course, view) = shown(now);
+    let again = start("new", &["--take-over"]);
+    let later = now + TO_SETTLE;
+    assert_eq!(course.ended(2, CRASH, &view, later), [Do::Start(again)]);
 }
 
 #[test]
 fn the_last_picture_is_shown_if_no_other_comes() {
     let now = Instant::now();
     let (mut course, view) = given(now);
+    course.turn(&view, now);
     say(&mut course, 2, json!({"show": true}), now);
     assert_eq!(course.turn(&view, now), []);
     let then = course.next_turn().unwrap();
@@ -144,13 +184,10 @@ fn a_drag_or_a_half_typed_word_is_waited_for_but_not_for_ever() {
 }
 
 #[test]
-fn a_new_program_that_fails_leaves_everything_as_it_was() {
+fn before_the_old_program_lets_go_it_hears_of_no_failure() {
     let now = Instant::now();
     let (mut course, view) = asked(now);
-    assert_eq!(
-        course.ended(2, CRASH, &view, now),
-        stay("the new program ended")
-    );
+    assert_eq!(course.ended(2, CRASH, &view, now), []);
     // And another one can be asked for.
     let replace = json!({"replace": {"program": "new"}});
     assert_eq!(
@@ -159,8 +196,7 @@ fn a_new_program_that_fails_leaves_everything_as_it_was() {
     );
     course.started(3, now);
     let cant = say(&mut course, 3, json!({"cant": "no fonts"}), now);
-    assert_eq!(cant[0], Do::Kill(3));
-    assert_eq!(cant[1..], stay("no fonts"));
+    assert_eq!(cant, [Do::Kill(3)]);
     assert_eq!(course.ended(3, CRASH, &view, now), []);
 
     say(&mut course, 1, json!({"replace": {"program": "new"}}), now);
@@ -168,20 +204,14 @@ fn a_new_program_that_fails_leaves_everything_as_it_was() {
     let late = course.next_turn().unwrap();
     assert_eq!(late, now + TO_READY);
     assert_eq!(course.turn(&view, late), [Do::Kill(4)]);
-    assert_eq!(
-        course.ended(4, CRASH, &view, late),
-        stay("the new program ended")
-    );
+    assert_eq!(course.ended(4, CRASH, &view, late), []);
 }
 
 #[test]
 fn a_new_program_that_dies_with_the_window_in_hand_gives_it_back() {
     let now = Instant::now();
     let (mut course, view) = given(now);
-    assert_eq!(
-        course.ended(2, CRASH, &view, now),
-        stay("the new program ended")
-    );
+    assert_eq!(course.ended(2, CRASH, &view, now), stay());
     // The old one goes on, and can still crash and be started again.
     let again = Do::Start(start("old", &["--window", "primary"]));
     assert_eq!(course.ended(1, CRASH, &view, now), [again]);
@@ -207,8 +237,7 @@ fn when_both_are_gone_the_old_program_is_started_again() {
     let now = Instant::now();
     let (mut course, view) = given(now);
     assert_eq!(course.ended(1, CLOSED, &view, now), []);
-    let again = start("old", &["--window", "primary"]);
-    assert_eq!(course.ended(2, CRASH, &view, now), [Do::Start(again)]);
+    assert_eq!(course.ended(2, CRASH, &view, now), [comes_back()]);
 }
 
 #[test]
@@ -218,7 +247,8 @@ fn a_crashed_program_is_started_again_but_not_for_ever() {
     let mut course = Course::default();
     course.begin(start("old", &["--open", "x"]));
     course.started(1, now);
-    let window = json!({"window": {"slot": "2", "arguments": ["--window", "2", "--debug"]}});
+    let arguments = ["--window", "2", "--debug"];
+    let window = json!({"window": {"slot": "2", "arguments": arguments}});
     say(&mut course, 1, window, now);
     let again = || Do::Start(start("old", &["--window", "2", "--debug"]));
     assert_eq!(course.ended(1, CRASH, &view, now), [again()]);
