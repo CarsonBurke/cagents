@@ -721,6 +721,25 @@ impl Cagents {
         Task::none()
     }
 
+    /// Lets this computer's worktrees be deleted while the window shows
+    /// another computer, except while it still needs a file from here. Every
+    /// update asks, since one that attaches a file may project nothing.
+    pub(super) fn sync_device_protections(&mut self) {
+        if crate::device::is_remote() {
+            let holds = self.holds_local_files();
+            report_protection_error(self.worktree_protections.sync_device(holds));
+        }
+    }
+
+    /// Whether a window that shows another computer uses files of this one:
+    /// ones on their way to a chat or a terminal there or kept to be sent
+    /// again, or panes of this computer's own.
+    pub(super) fn holds_local_files(&self) -> bool {
+        self.chats_owe_device()
+            || !self.terminal_ui.transfers.is_empty()
+            || !self.shows_one_device()
+    }
+
     fn apply_worktree_protection_paths(&mut self, paths: BTreeSet<PathBuf>) {
         report_protection_error(self.worktree_protections.sync(paths));
     }

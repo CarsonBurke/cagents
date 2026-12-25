@@ -85,7 +85,7 @@ impl Handle {
         removal: &Removal,
         care: Care<'_>,
     ) -> Result<Removed, String> {
-        use crate::worktree_cleanup::{FencedTarget, WindowPolicy, remove_fenced, survey_unless};
+        use crate::worktree_cleanup::{FencedTarget, remove_fenced, survey_unless};
         let request = &subject.request;
         let cancellation = match care {
             Care::Accepted => &self.0.cancellation,
@@ -126,8 +126,7 @@ impl Handle {
         let mut checked = Err(CHANGED.into());
         let removed = remove_fenced(
             target,
-            WindowPolicy::AllowNone,
-            |_| reservation.ensure_unoccupied(host),
+            || reservation.ensure_unoccupied(host),
             || {
                 // The reservation, not control admission, keeps sessions out,
                 // and holds off a daemon upgrade or shutdown until it is over.

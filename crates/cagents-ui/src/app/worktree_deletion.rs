@@ -237,6 +237,8 @@ pub struct Done {
 pub(super) enum BranchOutcome {
     #[default]
     Kept,
+    /// It had none, or its device is too old to say whether it had.
+    Unstated,
     Deleted,
     /// Why it was kept although its deletion was confirmed.
     DeletionFailed(String),
@@ -251,6 +253,9 @@ enum Held {
     Changes,
     /// Commits no branch holds, with any uncommitted changes.
     Work,
+    /// Unsaved work that no snapshot can hold. A snapshot was made all the
+    /// same: of commits it had moved away from, or by an older daemon.
+    Remainder,
     /// Only commits it had moved away from; nothing in it was unsaved.
     MovedAwayFrom,
 }
@@ -268,28 +273,28 @@ pub(super) struct Saved {
 
 impl Saved {
     pub(super) fn from_review(review: &Review, refname: Option<String>) -> Option<Self> {
-        let unsaved = review
-            .inspection()
-            .filter(|inspection| inspection.snapshot_keeps_work());
-        let held = match unsaved.map(|inspection| &inspection.verdict) {
+        let inspection = review.inspection();
+        let keeps_work = inspection.is_some_and(|inspection| inspection.snapshot_keeps_work());
+        let held = match inspection.map(|inspection| &inspection.verdict) {
             Some(Verdict::Unsaved {
                 unreachable: true, ..
-            }) => Held::Work,
-            Some(_) => Held::Changes,
-            // No review names these, so only a snapshot tells of them.
-            None if refname.is_some() => Held::MovedAwayFrom,
-            None => return None,
+            }) if keeps_work => Held::Work,
+            Some(_) if keeps_work => Held::Changes,
+            // No review promised these, so only a snapshot tells of them.
+            _ if refname.is_none() => return None,
+            Some(Verdict::Unsaved { .. }) => Held::Remainder,
+            _ => Held::MovedAwayFrom,
         };
         Some(Self {
             held,
-            ignored: review.inspection().and_then(left_out),
+            ignored: inspection.and_then(left_out),
             refname,
         })
     }
 
-    /// Whether any of it was unsaved work.
+    /// Whether it surely has unsaved work.
     pub(super) fn unsaved(&self) -> bool {
-        self.held != Held::MovedAwayFrom
+        matches!(self.held, Held::Changes | Held::Work)
     }
 }
 
@@ -431,7 +436,10 @@ fn delete_on_older_device(
         .as_deref()
         .ok_or_else(|| Failure::reconfirm(WORKTREE_CHANGED))?;
     project_ui::delete_device_worktree(subject, main, identity.cloned(), remove, is_listed)
-        .map(|()| Done::default())
+        .map(|()| Done {
+            branch: BranchOutcome::Unstated,
+            ..Done::default()
+        })
         .map_err(|reason| {
             // A device daemon may word it as an older release did.
             if is_worktree_changed(&reason) {
@@ -460,6 +468,15 @@ fn delete_reviewed(
         discard: review.loses_content(),
         delete_branch,
     }));
+    let branch = match &review.content {
+        Content::Inspected(inspection) => &inspection.branch,
+        Content::Missing { branch, .. } => branch,
+    };
+    let not_deleted = if branch.is_some() {
+        BranchOutcome::Kept
+    } else {
+        BranchOutcome::Unstated
+    };
     match ask(request) {
         Ok(Some(Reply::Deleted(deleted))) => Ok(Done {
             worktree: deleted.worktree,
@@ -467,7 +484,7 @@ fn delete_reviewed(
             branch: match (deleted.deleted_branch, deleted.branch_error) {
                 (Some(_), _) => BranchOutcome::Deleted,
                 (None, Some(error)) => BranchOutcome::DeletionFailed(error),
-                (None, None) => BranchOutcome::Kept,
+                (None, None) => not_deleted,
             },
         }),
         Ok(Some(Reply::Changed { reason })) => Err(Failure::reconfirm(reason)),
@@ -479,7 +496,7 @@ fn delete_reviewed(
             branch: if delete_branch {
                 BranchOutcome::Unknown
             } else {
-                BranchOutcome::Kept
+                not_deleted
             },
             ..Done::default()
         }),
@@ -976,7 +993,7 @@ pub(super) fn report(
         BranchOutcome::Unknown => Some(format!(
             "Deleted worktree {label}, but cagents couldn't confirm that its branch was too."
         )),
-        BranchOutcome::Kept | BranchOutcome::Deleted => None,
+        BranchOutcome::Kept | BranchOutcome::Unstated | BranchOutcome::Deleted => None,
     };
     if let Some(problem) = problem {
         return with_retrieval(TransientNotice::warning(Raised::Asked, problem), saved);
@@ -984,7 +1001,9 @@ pub(super) fn report(
     let deleted = if earlier.is_empty() {
         match latest.branch {
             BranchOutcome::Deleted => format!("Deleted worktree {label} and its branch."),
-            _ if saved.is_empty() => format!("Deleted worktree {label}; branch kept."),
+            BranchOutcome::Kept if saved.is_empty() => {
+                format!("Deleted worktree {label}; branch kept.")
+            }
             _ => format!("Deleted worktree {label}."),
         }
     } else {
@@ -994,7 +1013,12 @@ pub(super) fn report(
         let branches = all()
             .filter(|gone| gone.branch == BranchOutcome::Deleted)
             .count();
-        let unknown = all().any(|gone| gone.branch == BranchOutcome::Unknown);
+        let kept = all().all(|gone| {
+            matches!(
+                gone.branch,
+                BranchOutcome::Kept | BranchOutcome::DeletionFailed(_)
+            )
+        });
         if branches == n {
             format!("Deleted {n} worktrees and their branches: {names}.")
         } else if branches > 0 {
@@ -1002,7 +1026,7 @@ pub(super) fn report(
                 "Deleted {n} worktrees: {names}. {} deleted too.",
                 count(branches, "branch was", "branches were")
             )
-        } else if saved.is_empty() && !unknown {
+        } else if saved.is_empty() && kept {
             format!("Deleted {n} worktrees: {names}; branches kept.")
         } else {
             format!("Deleted {n} worktrees: {names}.")
@@ -1021,6 +1045,10 @@ pub(super) fn report(
             let kept = match one.held {
                 Held::Changes => format!("Unsaved changes{from} are"),
                 Held::Work => format!("Unsaved work{from} is"),
+                Held::Remainder => {
+                    let whose = if alone { "it" } else { label.as_str() };
+                    format!("What Git could save of {whose} is")
+                }
                 Held::MovedAwayFrom => {
                     let whose = if alone { "it" } else { label.as_str() };
                     format!("Commits {whose} had moved away from are")
@@ -1031,7 +1059,12 @@ pub(super) fn report(
         several => {
             let n = several.len();
             let unsaved = several.iter().filter(|(_, saved)| saved.unsaved()).count();
-            let kept = if unsaved == n {
+            let kept = if several
+                .iter()
+                .any(|(_, saved)| saved.held == Held::Remainder)
+            {
+                format!("What Git could save of {n} of them is")
+            } else if unsaved == n {
                 format!("Unsaved work from {n} of them is")
             } else if unsaved == 0 {
                 format!("Commits {n} of them had moved away from are")
@@ -1071,7 +1104,7 @@ pub(super) fn with_retrieval(
         |device| format!("cagents --device={}", device.name),
     );
     let details = [
-        lines("To bring a worktree back with its work, run:", &|saved| {
+        lines("To bring a worktree back, run:", &|saved| {
             let refname = saved.refname.as_ref()?;
             let name = refname.rsplit('/').next().unwrap_or(refname);
             Some(format!("{program} work restore {name}"))

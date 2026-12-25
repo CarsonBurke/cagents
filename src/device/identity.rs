@@ -319,29 +319,32 @@ pub(crate) fn local_handshake(stream: &UnixStream) -> Option<LocalHandshake> {
     (peer.as_pathname()? == local).then_some(LocalHandshake(()))
 }
 
+#[cfg(any(feature = "host", feature = "ui"))]
+const SAVED_ID: &str = "device-id";
+
+/// The ID the daemon that keeps its state in `data` reports.
+#[cfg(any(feature = "host", feature = "ui"))]
+pub(crate) fn read_saved(data: &std::path::Path) -> io::Result<DeviceId> {
+    use std::io::Read;
+    let file = crate::secure_file::open_existing_private_file_readonly(&data.join(SAVED_ID))?;
+    let mut text = String::new();
+    file.take(38).read_to_string(&mut text)?;
+    if text.len() > 37 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "device-id is too long",
+        ));
+    }
+    text.trim()
+        .parse()
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+}
+
 #[cfg(feature = "host")]
 #[doc(hidden)]
 pub fn load_or_create(data: &std::path::Path) -> io::Result<DeviceId> {
-    use std::{
-        fs,
-        io::{Read, Write},
-    };
-    let path = data.join("device-id");
-    let read = || {
-        let file = crate::secure_file::open_existing_private_file_readonly(&path)?;
-        let mut text = String::new();
-        file.take(38).read_to_string(&mut text)?;
-        if text.len() > 37 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "device-id is too long",
-            ));
-        }
-        text.trim()
-            .parse()
-            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
-    };
-    match read() {
+    use std::{fs, io::Write};
+    match read_saved(data) {
         Ok(id) => return Ok(id),
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(error),
@@ -351,12 +354,12 @@ pub fn load_or_create(data: &std::path::Path) -> io::Result<DeviceId> {
     let mut file = tempfile::NamedTempFile::new_in(data)?;
     writeln!(file, "{id}")?;
     file.as_file().sync_all()?;
-    match file.persist_noclobber(&path) {
+    match file.persist_noclobber(data.join(SAVED_ID)) {
         Ok(_) => {
             fs::File::open(data)?.sync_all()?;
             Ok(id)
         }
-        Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => read(),
+        Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => read_saved(data),
         Err(error) => Err(error.error),
     }
 }
