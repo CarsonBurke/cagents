@@ -101,6 +101,10 @@ impl Service {
     }
 
     pub fn start_with(configure: impl FnOnce(&mut Command)) -> Self {
+        Self::start_from(crate::cli::cagentsd(), configure)
+    }
+
+    pub fn start_from(program: &Path, configure: impl FnOnce(&mut Command)) -> Self {
         let fixture = PrivateHostFixture::new_unstarted(crate::host_fixture::Options {
             daemon_environment: DEFAULT_CLI_ENVIRONMENT,
             cli_environment: DEFAULT_CLI_ENVIRONMENT,
@@ -108,7 +112,7 @@ impl Service {
             command_timeout: SOON,
             close_timeout: SOON,
         });
-        let mut daemon = Self::daemon(&fixture);
+        let mut daemon = Self::daemon_from(&fixture, program);
         configure(&mut daemon);
         let first = daemon.spawn().unwrap();
         let service = Self { fixture, first };
@@ -118,13 +122,16 @@ impl Service {
     }
 
     fn daemon(fixture: &PrivateHostFixture) -> Command {
+        Self::daemon_from(fixture, crate::cli::cagentsd())
+    }
+
+    fn daemon_from(fixture: &PrivateHostFixture, program: &Path) -> Command {
         let log = fs::OpenOptions::new()
             .create(true)
             .append(true)
             .open(fixture.root.path().join("daemon.log"))
             .unwrap();
-        let mut command =
-            DEFAULT_CLI_ENVIRONMENT.command(fixture.root.path(), crate::cli::cagentsd());
+        let mut command = DEFAULT_CLI_ENVIRONMENT.command(fixture.root.path(), program);
         command
             .env(SUPERVISOR_ENV, "on")
             // Nobody is there, so that no test asks for the real releases.
