@@ -19,25 +19,31 @@ pub struct Lent<'a> {
     left: Contents,
 }
 
-/// What a later save here takes for granted about the database.
+/// What this process takes for granted about the database: its saves are
+/// numbered from the one before, and a worktree being made or a chat being
+/// taken up elsewhere finds its row as it left it.
 #[derive(Debug, PartialEq, Eq)]
 struct Contents(String);
 
 impl Contents {
     fn of(connection: &Connection) -> Result<Self> {
         let mut contents = String::new();
-        for table in [
-            "workspaces",
-            "cards",
-            "projects",
-            "worktrees",
-            "terminal_recipes",
-            "transcript_metadata",
-            "browser_restore",
+        for (table, generation) in [
+            ("workspaces", "generation"),
+            ("cards", "generation"),
+            ("projects", "generation"),
+            ("worktrees", "generation"),
+            ("terminal_recipes", "generation"),
+            ("transcript_metadata", "generation"),
+            ("browser_restore", "generation"),
+            ("pending_operations", "base_generation"),
         ] {
+            // Not every write counts the generation up, but each says when.
             let of_table: String = connection.query_row(
                 &format!(
-                    "SELECT count(*) || ' ' || coalesce(sum(generation), 0) || ' ' FROM {table}"
+                    "SELECT count(*) || ' ' || coalesce(sum({generation}), 0) || ' ' ||
+                        coalesce(sum(updated_at_unix_ms), 0) || ' '
+                     FROM {table}"
                 ),
                 [],
                 |row| row.get(0),
@@ -52,19 +58,27 @@ impl StateStore {
     /// Closes the database as [`Self::shutdown`] does, but for folding its log
     /// into it: the program that opens it next reads the log instead of
     /// waiting for the disk.
+    ///
+    /// What the window's writer still has to save must be saved before. As it
+    /// waits for the database too, nobody can wait for it while this lasts.
     pub fn lend(&self) -> Result<Lent<'_>> {
         let mut inner = self.lock_inner()?;
         ensure_open(&inner)?;
-        mark_clean_shutdown(&mut inner.connection)?;
-        let left = Contents::of(&inner.connection)?;
-        inner
-            .connection
-            .set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
         let nothing = Connection::open_in_memory()?;
-        let connection = std::mem::replace(&mut inner.connection, nothing);
-        if let Err((connection, error)) = connection.close() {
-            inner.connection = connection;
-            return Err(error.into());
+        let left = Contents::of(&inner.connection)?;
+        let closes = keep_log(&inner.connection, true)
+            .and_then(|()| mark_clean_shutdown(&mut inner.connection));
+        let closed = closes.and_then(|()| {
+            let connection = std::mem::replace(&mut inner.connection, nothing);
+            connection.close().map_err(|(connection, error)| {
+                inner.connection = connection;
+                error.into()
+            })
+        });
+        if let Err(error) = closed {
+            keep_log(&inner.connection, false)?;
+            mark_running(&mut inner.connection)?;
+            return Err(error);
         }
         inner.closed = true;
         Ok(Lent {
@@ -75,10 +89,24 @@ impl StateStore {
     }
 }
 
+/// Whether closing `connection` leaves the database's log as it is.
+fn keep_log(connection: &Connection, keep: bool) -> Result<()> {
+    connection.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, keep)?;
+    Ok(())
+}
+
+/// An end from here on is a crash.
+fn mark_running(connection: &mut Connection) -> Result<()> {
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    set_metadata(&transaction, "clean_shutdown", "0")?;
+    transaction.commit()?;
+    Ok(())
+}
+
 impl Lent<'_> {
-    /// Opens the database again. False, and it stays closed, if another
-    /// program changed what this one's saves build on: only opening the window
-    /// anew can go on from there.
+    /// Opens the database again. False if another program changed what this
+    /// one builds on. The store then stays closed, as it does after an error:
+    /// only opening the window anew can go on from there.
     pub fn take_back(mut self) -> Result<bool> {
         let path = &self.store.path;
         enforce_private_database(path)?;
@@ -94,10 +122,7 @@ impl Lent<'_> {
         if Contents::of(&connection)? != self.left {
             return Ok(false);
         }
-        // An end from here on is a crash again.
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        set_metadata(&transaction, "clean_shutdown", "0")?;
-        transaction.commit()?;
+        mark_running(&mut connection)?;
         self.inner.connection = connection;
         self.inner.closed = false;
         Ok(true)
@@ -183,6 +208,42 @@ mod tests {
             store.load_window_view(),
             Err(super::super::StoreError::Closed)
         ));
+    }
+
+    /// Some writes leave the generation of what they change alone.
+    #[test]
+    fn a_store_in_which_another_program_went_on_with_something_stays_closed() {
+        for change in [
+            "UPDATE cards SET content_json = '{}', content_hash = NULL, updated_at_unix_ms = 2",
+            "UPDATE pending_operations SET payload_json = '{}', updated_at_unix_ms = 2",
+            "DELETE FROM pending_operations",
+        ] {
+            let directory = crate::test_fixture::tempdir().unwrap();
+            let store = open(directory.path());
+            let execute = |store: &StateStore, sql| {
+                let inner = store.lock_inner().unwrap();
+                inner.connection.execute_batch(sql).unwrap();
+            };
+            execute(
+                &store,
+                "INSERT INTO workspaces
+                    (workspace_id, generation, schema_version, existence_json, updated_at_unix_ms)
+                    VALUES ('window', 1, 1, '{}', 1);
+                 INSERT INTO cards
+                    (card_id, workspace_id, ordinal, generation, title, width_fraction,
+                     existence_json, kind_tag, content_json, updated_at_unix_ms, content_hash)
+                    VALUES ('chat', 'window', 0, 1, '', 1.0, '{}', 'chat', '[]', 1, 7);
+                 INSERT INTO pending_operations
+                    (operation_id, entity_kind, entity_id, action, base_generation, payload_json,
+                     status, created_at_unix_ms, updated_at_unix_ms)
+                    VALUES ('make', 'worktree', 'new', 'create', 0, '[]', 'pending', 1, 1);",
+            );
+            let lent = store.lend().unwrap();
+            let other = open(directory.path());
+            execute(&other, change);
+            drop(other);
+            assert!(!lent.take_back().unwrap(), "{change}");
+        }
     }
 
     #[test]
