@@ -419,39 +419,41 @@ impl Cagents {
             matches!(card.kind, CardKind::Terminal(_))
                 && !self.chrome_ui.terminal_ordinals.contains_key(&card.id)
         }) {
+            // A long-lived workspace has a terminal here for each one ever
+            // closed, so their folders are looked up in one index.
+            let terminals: Vec<(CardId, Option<u32>, PathBuf)> = {
+                let roots = self.lazy_worktree_roots();
+                self.durable
+                    .cards
+                    .iter()
+                    .filter_map(|card| {
+                        let ordinal = self.chrome_ui.terminal_ordinals.get(&card.id).copied();
+                        if ordinal.is_none() && !matches!(card.kind, CardKind::Terminal(_)) {
+                            return None;
+                        }
+                        let scope = self
+                            .unchanneled_card_worktree_indexed(card, &roots)
+                            .map(Path::to_owned)
+                            .unwrap_or_default();
+                        Some((card.id, ordinal, scope))
+                    })
+                    .collect()
+            };
+            let next_ordinals = &mut self.chrome_ui.terminal_next_ordinals;
             // Moved worktrees keep their pane numbers. Seed the counters from
             // the current scopes before assigning numbers in saved order.
-            for card in &self.durable.cards {
-                if let Some(ordinal) = self.chrome_ui.terminal_ordinals.get(&card.id).copied() {
-                    let scope = self
-                        .unchanneled_card_worktree(card)
-                        .unwrap_or_else(|| Path::new(""))
-                        .to_owned();
-                    let next = self
-                        .chrome_ui
-                        .terminal_next_ordinals
-                        .entry(scope)
-                        .or_default();
+            for (_, ordinal, scope) in &terminals {
+                if let Some(ordinal) = *ordinal {
+                    let next = next_ordinals.entry(scope.clone()).or_default();
                     *next = (*next).max(ordinal);
                 }
             }
-            for card in &self.durable.cards {
-                if !matches!(card.kind, CardKind::Terminal(_))
-                    || self.chrome_ui.terminal_ordinals.contains_key(&card.id)
-                {
-                    continue;
+            for (card, ordinal, scope) in terminals {
+                if ordinal.is_none() {
+                    let next = next_ordinals.entry(scope).or_default();
+                    *next += 1;
+                    self.chrome_ui.terminal_ordinals.insert(card, *next);
                 }
-                let scope = self
-                    .unchanneled_card_worktree(card)
-                    .unwrap_or_else(|| Path::new(""))
-                    .to_owned();
-                let next = self
-                    .chrome_ui
-                    .terminal_next_ordinals
-                    .entry(scope)
-                    .or_default();
-                *next += 1;
-                self.chrome_ui.terminal_ordinals.insert(card.id, *next);
             }
         }
         // Closed cards keep their numbers until they leave the saved list.
