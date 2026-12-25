@@ -573,7 +573,8 @@ impl Runtime {
     /// of its own, the work under way: a thought still streaming, or a step
     /// still running. The transcript shows one activity indicator, and it
     /// belongs there; otherwise the closing line carries it. A coordination
-    /// card states its own runs in words, so the closing line spins for it.
+    /// card states its own runs in words, so the closing line spins for it, as
+    /// it does for a command being written that has no row yet.
     pub(super) fn work_shown(&self, selected: Option<&chat::Subagent>) -> bool {
         match selected {
             Some(agent) => agent
@@ -585,6 +586,7 @@ impl Runtime {
                 snapshot.busy
                     && !snapshot.has_later
                     && !self.says_sending()
+                    && !self.turns.last().is_some_and(|turn| turn.writing)
                     && snapshot
                         .items
                         .last()
