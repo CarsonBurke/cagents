@@ -3382,6 +3382,18 @@ impl Cagents {
                             return Err(crate::control::ControlError::Connect(error).to_string());
                         }
                     }
+                    // A person asked for this chat, so a stopped service on
+                    // this computer starts for it, as for any other chat.
+                    Err(crate::control::ControlError::Connect(error))
+                        if !direct_history
+                            && local.is_some()
+                            && matches!(
+                                error.kind(),
+                                std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+                            ) =>
+                    {
+                        connect_local(&socket)?
+                    }
                     Err(error) => return Err(error.to_string()),
                 };
                 let source_id = source.id;

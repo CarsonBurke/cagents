@@ -2859,6 +2859,55 @@ fn direct_history_resume_starts_an_ordinary_successor_when_the_local_daemon_is_s
     }
 }
 
+/// Reopening a chat whose agent the service may still hold starts a stopped
+/// service on this computer. A device's service isn't this one's to start.
+#[test]
+fn a_kept_chat_reopened_while_the_local_service_is_stopped_starts_it() {
+    for local in [true, false] {
+        let directory = tempfile::tempdir().unwrap();
+        let paths = crate::daemon::RuntimePaths {
+            directory: directory.path().into(),
+            socket: directory.path().join("daemon.sock"),
+            lock: directory.path().join("cagentsd.lock"),
+        };
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        drop(app.resume_saved_conversation(retained(directory.path())));
+        let (card, _) = reopening(&app);
+        assert!(!app.resume_ui.reopening[&card].direct_history);
+
+        let (asked, started) = std::sync::mpsc::channel();
+        let expected = paths.socket.clone();
+        let task = app.prepare_reopening_at(
+            card,
+            move || Ok((paths.socket.clone(), local.then_some(paths))),
+            move |socket| {
+                asked.send(socket.to_path_buf()).unwrap();
+                Err("The service did not start".into())
+            },
+        );
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut output = iced::runtime::task::into_stream(task).unwrap();
+        let message = runtime.block_on(async {
+            tokio::time::timeout(Duration::from_secs(10), output.next())
+                .await
+                .unwrap()
+                .unwrap()
+        });
+        let iced::runtime::Action::Output(cosmic::Action::App(Message::ResumeConversation(action))) =
+            message
+        else {
+            panic!("expected the result of the preparation");
+        };
+        drop(app.update_resume(action));
+        assert_eq!(started.try_recv().ok(), local.then_some(expected));
+        assert!(app.reopen_failed(card));
+        assert!(!app.chat_start_began(card));
+    }
+}
+
 #[test]
 fn direct_history_reads_the_exact_receipt_from_a_same_boot_successor() {
     use crate::terminal::ipc::{
