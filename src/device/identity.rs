@@ -60,6 +60,24 @@ pub(super) struct Binding {
     mirrored: AtomicBool,
 }
 
+/// A device's ID as this process knows it; see [`Binding::known`].
+#[derive(Clone, Copy)]
+pub(super) struct KnownId {
+    id: DeviceId,
+    /// The bindings file held it too, where a version from before device IDs
+    /// leaves it.
+    mirrored: bool,
+}
+
+impl KnownId {
+    /// Whether the profile, now saved with `saved`, is still of this device.
+    /// An ID gone from the profile alone was dropped by such a version; one
+    /// gone from both went with the device it was for.
+    pub(super) fn still_saved_as(self, saved: Option<DeviceId>) -> bool {
+        saved.map_or(!self.mirrored, |saved| saved == self.id)
+    }
+}
+
 impl Binding {
     #[cfg(test)]
     pub(super) fn new(configuration: PathBuf, id: Option<DeviceId>) -> Self {
@@ -80,6 +98,13 @@ impl Binding {
 
     pub(super) fn expected(&self) -> Option<DeviceId> {
         self.id.get().copied()
+    }
+
+    pub(super) fn known(&self) -> Option<KnownId> {
+        self.expected().map(|id| KnownId {
+            id,
+            mirrored: self.mirrored.load(Ordering::Acquire),
+        })
     }
 
     /// The saved device ID, consulting configuration if this process has not

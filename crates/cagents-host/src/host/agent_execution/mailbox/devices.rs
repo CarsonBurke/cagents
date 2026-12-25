@@ -1376,6 +1376,64 @@ mod tests {
         drop(running);
     }
 
+    /// A device's name can come to mean another computer while this daemon
+    /// runs. Its relay and replies go where the name points now.
+    #[test]
+    fn a_device_saved_again_for_another_computer_is_reached_there() {
+        const NAME: &str = "host::agent_execution::mailbox::devices::tests::a_device_saved_again_for_another_computer_is_reached_there";
+        if isolated(NAME).is_some() {
+            return;
+        }
+        // An SSH that writes down where it was sent, and reaches nothing.
+        let root = std::path::PathBuf::from(std::env::var_os("CAGENTS_EXECUTION_FIXTURE").unwrap());
+        let (ssh, sent) = (root.join("bin/ssh"), root.join("sent"));
+        std::fs::write(
+            &ssh,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nexit 255\n",
+                sent.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&ssh, std::os::unix::fs::PermissionsExt::from_mode(0o700))
+            .unwrap();
+        let trust = trust::trust_path().unwrap();
+        let link_to = |host: &str| {
+            crate::device::save(crate::device::Device {
+                name: "desktop".into(),
+                host: host.into(),
+                executable: "cagents".into(),
+            })
+            .unwrap();
+            let (peer, key) = (uuid::Uuid::nil(), LinkKey::generate().unwrap());
+            let link = LinkId::of(peer, &key);
+            let request = Request::SaveLink {
+                device: "desktop".into(),
+                peer,
+                key,
+                agents_allowed: true,
+            };
+            trust::process_at(&trust, request).unwrap();
+            link
+        };
+        let reach = |link| {
+            let reached = connect("desktop", Some(link), Instant::now() + REQUEST, |_| Ok(()));
+            assert!(reached.is_err());
+            std::fs::read_to_string(&sent).unwrap()
+        };
+
+        let sent_first = reach(link_to("first.invalid"));
+        assert!(sent_first.contains("first.invalid"), "{sent_first}");
+        assert!(!sent_first.contains("second.invalid"), "{sent_first}");
+
+        // The person takes the device out of the file and saves its name for
+        // another computer.
+        let configuration = crate::device::configuration_path().unwrap();
+        std::fs::write(&configuration, r#"{"devices":[]}"#).unwrap();
+        let sent_second = reach(link_to("second.invalid"));
+        assert!(sent_second.contains("second.invalid"), "{sent_second}");
+    }
+
     /// What a connection gives counts only while the link it was proved by
     /// stands, also when that changes as the answer is awaited.
     #[test]
