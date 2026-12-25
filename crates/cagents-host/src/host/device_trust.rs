@@ -79,6 +79,12 @@ impl SharedPeers {
         self.lock().relays(client)
     }
 
+    /// Whether `client` is a linked computer's connection of either kind.
+    pub(in crate::host) fn linked(&self, client: ClientId) -> bool {
+        let peers = self.lock();
+        peers.connections.contains_key(&client) || peers.relays.contains_key(&client)
+    }
+
     pub(in crate::host) fn issued_to(&self, token: &str, client: ClientId) -> bool {
         self.lock().issued_to(token, client)
     }
@@ -129,9 +135,10 @@ impl Capability {
 }
 
 /// What a connection that relays a linked computer's mail may do: relay for
-/// that peer, and nothing else, until it closes or the peer is forgotten or
-/// re-keyed. Unlike a session's, it vouches for no one's ceiling, so nothing
-/// it holds can grow stale while it stays open.
+/// that peer, be told which sessions run here, and nothing else, until it
+/// closes or the peer is forgotten or re-keyed. Unlike a session's, it
+/// vouches for no one's ceiling, so nothing it holds can grow stale while it
+/// stays open.
 struct RelayCapability {
     peer: uuid::Uuid,
     revoked: bool,

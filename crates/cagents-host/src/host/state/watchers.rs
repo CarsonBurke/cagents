@@ -23,6 +23,7 @@ use crate::{
     host::{
         delivery::{DeliveryQueue, Outbound, publish},
         lock::{LeafMutex, LeafWatchSet, rank},
+        model::MailPosted,
     },
     model::{HostSessionProof, TerminalId},
     terminal_ipc::{
@@ -58,15 +59,20 @@ struct WatchersInner {
 pub(in crate::host) struct SharedWatchers {
     proof: Arc<HostSessionProof>,
     inner: Arc<LeafMutex<WatchersInner>>,
+    /// Told of changes to the sessions too, for the linked computers this
+    /// one lists them to.
+    posted: Arc<MailPosted>,
 }
 
 impl SharedWatchers {
     pub(in crate::host) fn new(
         proof: Arc<HostSessionProof>,
         leaf_watch: Arc<LeafWatchSet>,
+        posted: Arc<MailPosted>,
     ) -> Self {
         Self {
             proof,
+            posted,
             inner: Arc::new(LeafMutex::watched(
                 "watchers",
                 rank::WATCHERS,
@@ -397,6 +403,7 @@ impl SharedWatchers {
 
     pub(in crate::host) fn mobile_sessions_changed(&self) {
         self.mobile_changed(MobileWatch::Sessions);
+        self.posted.notify_sessions();
     }
 
     pub(in crate::host) fn mobile_chat_ended(&self, id: TerminalId) {
@@ -407,6 +414,8 @@ impl SharedWatchers {
         inner
             .mobile_watchers
             .retain(|_, watch| watch.topic != topic);
+        drop(inner);
+        self.posted.notify_sessions();
     }
 
     pub(in crate::host) fn notifications_changed(&self) {

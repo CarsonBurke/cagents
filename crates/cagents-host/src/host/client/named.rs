@@ -86,9 +86,13 @@ pub(super) fn serve(
         return false;
     }
     let capability = frame.capability().filter(|&name| negotiated.contains(name));
-    // A connection that relays a linked computer's mail may do nothing else.
-    if capability != Some(crate::device_trust::Relay::CAPABILITY) && host.peers().relays(client_id)
-    {
+    // A connection that relays a linked computer's mail may do nothing else
+    // but wait for that mail and for changes to the sessions here at once.
+    let relays = [
+        crate::device_trust::Relay::CAPABILITY,
+        crate::device_trust::RelayWatch::CAPABILITY,
+    ];
+    if !capability.is_some_and(|name| relays.contains(&name)) && host.peers().relays(client_id) {
         return push_error(
             delivery,
             host,
@@ -177,6 +181,12 @@ fn dispatch(
     match capability {
         Some(crate::device_trust::RelayStatuses::CAPABILITY) => {
             device::relay_statuses(host, client_id, frame, proof)
+        }
+        Some(crate::device_trust::RelayWatch::CAPABILITY) => {
+            device::relay_watch(host, client_id, frame, proof)
+        }
+        Some(crate::device_trust::Elsewhere::CAPABILITY) => {
+            device::elsewhere(host, client_id, frame, proof)
         }
         Some(UpdateInterruptionImpact::CAPABILITY) => {
             device::update_interruption(host, client_id, frame, proof)

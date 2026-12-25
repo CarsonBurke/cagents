@@ -15,21 +15,27 @@
 //! A connection that fails is made again after a pause that grows while the
 //! device stays out of reach, and at once when a session here reaches the
 //! device or its link changes.
+//!
+//! The same connection keeps the list of the sessions running on the device,
+//! which `cagents ls --all` shows; see [`crate::device_trust::RelayWatch`].
+//! It is held by the relay alone, so it goes when a person takes the device
+//! from the agents here or removes its link, and is never saved.
 
 use super::{AcceptanceError, Delivery, Message, Party, Sent, State};
 use crate::{
     agent_execution::{
-        Lineage,
+        Authority, Lineage, Origin,
         mailbox::{MAX_MESSAGE_BYTES, MAX_PENDING, MAX_WAIT_MS},
     },
     control::{ControlClient, ControlError, Hangup},
     device_trust::{
-        DeviceRelayStatus, RELAY_WATCH, Relay, RelayReply, RelayState, RelayedMail, SECRET_BYTES,
-        peer_lineage,
+        DeviceRelayStatus, DeviceSessions, ElsewhereRow, RELAY_WATCH, Relay, RelayDirectory,
+        RelayReply, RelayState, RelayWatch, RelayedMail, RowOwner, SECRET_BYTES, peer_lineage,
+        plain_line,
     },
     host::{SharedHost, agent_execution::SharedRegistry, device_trust as trust, state::HostLock},
     model::{MessageId, TerminalId},
-    terminal_ipc::{ProtocolError, ProtocolErrorCode},
+    terminal_ipc::{ProtocolError, ProtocolErrorCode, capabilities::Capability},
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -52,72 +58,10 @@ const TITLE_CHARS: usize = 256;
 /// The most of a relay failure reason kept for status reporting.
 const REASON_CHARS: usize = 256;
 
-/// Strips ANSI escapes and control characters from a relay failure reason,
-/// collapses runs of whitespace to single spaces, and caps length so an
-/// untrusted peer or multiline SSH banner cannot bloat IPC status frames.
+/// A relay failure's reason in one plain, short line, so an untrusted peer or
+/// a multiline SSH banner cannot bloat what reports it.
 fn sanitize_reason(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len().min(REASON_CHARS));
-    let mut chars = raw.chars().peekable();
-    let mut count = 0usize;
-    let mut pending_space = false;
-    let mut truncated = false;
-
-    while let Some(ch) = chars.next() {
-        if ch == '\x1b' {
-            match chars.peek().copied() {
-                Some('[') => {
-                    chars.next();
-                    for next in chars.by_ref() {
-                        if ('@'..='~').contains(&next) {
-                            break;
-                        }
-                    }
-                }
-                Some(']') => {
-                    chars.next();
-                    while let Some(next) = chars.next() {
-                        if next == '\x07' {
-                            break;
-                        }
-                        if next == '\x1b' && chars.peek() == Some(&'\\') {
-                            chars.next();
-                            break;
-                        }
-                    }
-                }
-                _ => {}
-            }
-            continue;
-        }
-        if ch.is_control() || ch.is_whitespace() {
-            if !out.is_empty() {
-                pending_space = true;
-            }
-            continue;
-        }
-        if pending_space {
-            if count + 1 >= REASON_CHARS {
-                truncated = true;
-                break;
-            }
-            out.push(' ');
-            count += 1;
-            pending_space = false;
-        }
-        if count >= REASON_CHARS {
-            truncated = true;
-            break;
-        }
-        out.push(ch);
-        count += 1;
-    }
-    if truncated {
-        while out.ends_with(' ') {
-            out.pop();
-        }
-        out.push('…');
-    }
-    out
+    plain_line(raw, REASON_CHARS)
 }
 
 /// A relay for each device this computer's sessions may use.
@@ -146,6 +90,17 @@ struct Control {
     changed: Condvar,
 }
 
+/// What a relay holds of the sessions on its device.
+#[derive(Clone, Default)]
+enum Held {
+    /// The device has not listed them over this relay yet.
+    #[default]
+    Awaited,
+    /// The device relays mail but predates listing its sessions.
+    Unsupported,
+    Listed(Arc<RelayDirectory>),
+}
+
 struct ControlState {
     stopped: bool,
     kicked: bool,
@@ -156,6 +111,9 @@ struct ControlState {
     full: BTreeSet<Lineage>,
     /// Current relay link state reported to `cagents device list` and the UI.
     relay_state: RelayState,
+    /// Kept while the connection is made again at once, and dropped with the
+    /// relay or once the device is out of reach.
+    directory: Held,
 }
 
 impl Default for ControlState {
@@ -166,6 +124,7 @@ impl Default for ControlState {
             hangup: None,
             full: BTreeSet::new(),
             relay_state: RelayState::Connecting,
+            directory: Held::Awaited,
         }
     }
 }
@@ -179,6 +138,7 @@ impl Control {
         let mut state = self.state();
         state.stopped = true;
         state.full.clear();
+        state.directory = Held::Awaited;
         if let Some(hangup) = &state.hangup {
             hangup.hang_up();
         }
@@ -200,6 +160,23 @@ impl Control {
 
     fn set_relay_state(&self, relay_state: RelayState) {
         self.state().relay_state = relay_state;
+    }
+
+    /// Keeps what the device said of its sessions, unless the relay stopped:
+    /// an answer already on its way then is not shown to anyone.
+    fn set_directory(&self, directory: Held) {
+        let mut state = self.state();
+        if !state.stopped {
+            state.directory = directory;
+        }
+    }
+
+    /// The digest of the list held, which the device compares with its own.
+    fn seen(&self) -> Option<[u8; 32]> {
+        match &self.state().directory {
+            Held::Listed(directory) => Some(directory.digest),
+            Held::Awaited | Held::Unsupported => None,
+        }
     }
 
     fn set_full(&self, full: BTreeSet<Lineage>) {
@@ -246,6 +223,7 @@ impl Control {
             return true;
         }
         state.relay_state = next_state;
+        state.directory = Held::Awaited;
         let (mut state, _) = self
             .changed
             .wait_timeout_while(state, pause, |state| !state.stopped && !state.kicked)
@@ -391,6 +369,26 @@ impl Relays {
                 (!control.stopped).then(|| DeviceRelayStatus {
                     device: device.clone(),
                     state: control.relay_state.clone(),
+                })
+            })
+            .collect()
+    }
+
+    /// The state of each active relay, by its device, and what it holds of
+    /// the device's sessions.
+    fn directories(&self) -> Vec<(String, RelayState, Held)> {
+        let state = self.state();
+        state
+            .watchers
+            .iter()
+            .filter_map(|(device, watcher)| {
+                let control = watcher.control.state();
+                (!control.stopped && !watcher.thread.is_finished()).then(|| {
+                    (
+                        device.clone(),
+                        control.relay_state.clone(),
+                        control.directory.clone(),
+                    )
                 })
             })
             .collect()
@@ -608,21 +606,36 @@ fn carry(
         // and `control.set_full`. Lock order: `registry` -> `ControlState`.
         control.set_full(full);
     }
-    let watch = Relay::Watch {
-        refused: refused.iter().copied().collect(),
-    };
     // Longer than the device holds a watch, so only a lost connection runs
     // out of time.
-    let mail = client.relay(watch, Instant::now() + RELAY_WATCH + REQUEST);
-    // Clear `full` as soon as `Watch` returns so local delivery cannot hang up
-    // the socket mid-`Acknowledge`; the next `carry` re-populates `full` under
-    // `registry` before blocking in `Watch` again.
+    let deadline = Instant::now() + RELAY_WATCH + REQUEST;
+    let waiting = refused.iter().copied().collect();
+    let answer = if client.supports(Capability::DeviceRelayDirectory) {
+        let watch = RelayWatch {
+            refused: waiting,
+            seen: control.seen(),
+        };
+        client
+            .relay_watch(watch, deadline)
+            .map(|news| news.map(|news| (RelayReply::Mail(news.mail), news.directory)))
+    } else {
+        control.set_directory(Held::Unsupported);
+        client
+            .relay(Relay::Watch { refused: waiting }, deadline)
+            .map(|reply| reply.map(|reply| (reply, None)))
+    };
+    // Clear `full` as soon as the watch returns so local delivery cannot hang
+    // up the socket mid-`Acknowledge`; the next `carry` re-populates `full`
+    // under `registry` before blocking in a watch again.
     control.set_full(BTreeSet::new());
-    let mail = match mail? {
-        Some(RelayReply::Mail(mail)) => mail,
+    let (mail, directory) = match answer? {
+        Some((RelayReply::Mail(mail), directory)) => (mail, directory),
         Some(_) => return Err(Failure::Failed("the device answered out of turn".into())),
         None => return Err(Failure::Unsupported),
     };
+    if let Some(directory) = directory {
+        control.set_directory(Held::Listed(Arc::new(directory.received())));
+    }
     if mail.is_empty() {
         return Ok(());
     }
@@ -921,6 +934,90 @@ pub(in crate::host) fn relay_statuses(host: &SharedHost) -> Vec<DeviceRelayStatu
         .unwrap_or_default()
 }
 
+/// The sessions on each device a person allows sessions here to use, for the
+/// session or person `authority` names.
+pub(in crate::host) fn elsewhere(
+    host: &SharedHost,
+    authority: &Authority,
+) -> Result<Vec<DeviceSessions>, String> {
+    let (origin, _) = super::caller(host, authority)?;
+    let caller = match origin {
+        Origin::Child { parent } => Some(parent),
+        Origin::User | Origin::Browser | Origin::Automation { .. } => None,
+    };
+    let Some(courier) = super::courier_handle(host) else {
+        return Ok(Vec::new());
+    };
+    let held = courier.0.devices.directories();
+    if held.is_empty() {
+        return Ok(Vec::new());
+    }
+    // A relay ends just after its link changes; the link is what counts.
+    let allowed = trust::allowed_devices()?;
+    listed(held, &allowed, caller, &courier.0.registry)
+}
+
+/// What `held` says of the sessions on the `allowed` devices, as `caller` is
+/// told it. A session this computer knows as its own is left out: no device
+/// speaks for one.
+fn listed(
+    held: Vec<(String, RelayState, Held)>,
+    allowed: &[String],
+    caller: Option<Lineage>,
+    registry: &SharedRegistry,
+) -> Result<Vec<DeviceSessions>, String> {
+    let mut devices = Vec::new();
+    for (device, state, directory) in held {
+        if !allowed.contains(&device) {
+            continue;
+        }
+        let none = |state| DeviceSessions {
+            device: device.clone(),
+            state,
+            rows: Vec::new(),
+            left_out: 0,
+        };
+        let directory = match (state, directory) {
+            // Kept while a relay just asked to connect again does.
+            (RelayState::Connected | RelayState::Connecting, Held::Listed(directory)) => directory,
+            (RelayState::Connected, Held::Unsupported) => {
+                devices.push(none(RelayState::NeedsUpdate));
+                continue;
+            }
+            (RelayState::Connected, Held::Awaited) => {
+                devices.push(none(RelayState::Connecting));
+                continue;
+            }
+            (state, _) => {
+                devices.push(none(state));
+                continue;
+            }
+        };
+        let mut rows = Vec::with_capacity(directory.rows.len());
+        {
+            let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+            for row in &directory.rows {
+                if registry.lineage_recorded(row.session)?
+                    || registry.lineage_recorded(row.lineage.0)?
+                {
+                    continue;
+                }
+                let yours = matches!(row.owner, RowOwner::Yours(owner) if Some(owner) == caller);
+                rows.push(ElsewhereRow {
+                    row: row.clone(),
+                    yours,
+                });
+            }
+        }
+        devices.push(DeviceSessions {
+            rows,
+            left_out: directory.left_out,
+            ..none(RelayState::Connected)
+        });
+    }
+    Ok(devices)
+}
+
 /// Relays mail from each device a person allows sessions here to use, as
 /// after a link changed.
 pub(in crate::host) fn links_changed(host: &SharedHost) {
@@ -964,7 +1061,7 @@ mod tests {
     use super::*;
     use crate::{
         agent_execution::mailbox::Reach,
-        device_trust::{LinkKey, Request},
+        device_trust::{DirectoryRow, LinkKey, Request, RowState},
         host::{
             agent_execution::tests::{fixture, isolated},
             client::serve_fixture_user,
@@ -1213,6 +1310,35 @@ mod tests {
             )
             .is_ok()
         );
+        // With no mail left, the device lists its sessions, of which it has
+        // none now; one that predates that still gives its mail.
+        assert!(matches!(control.state().directory, Held::Awaited));
+        let mut carried = |client: &mut ControlClient| {
+            carry(
+                "desktop",
+                link,
+                client,
+                &mut refused,
+                &control,
+                &host,
+                &local,
+            )
+            .is_ok()
+        };
+        assert!(carried(&mut client));
+        let digest = RelayDirectory::of(Vec::new()).digest;
+        assert_eq!(control.seen(), Some(digest));
+        client.forget_capability(Capability::DeviceRelayDirectory);
+        let later = mail(there, linked, None, "Merged");
+        device_registry
+            .lock()
+            .unwrap()
+            .post_message(&later)
+            .unwrap();
+        assert!(carried(&mut client));
+        assert!(matches!(control.state().directory, Held::Unsupported));
+        assert!(local.lock().unwrap().message(later.id).unwrap().is_some());
+
         let local = local.lock().unwrap();
         let held = local.message(answer_back.id).unwrap().expect("kept here");
         assert_eq!(held.state, State::Pending);
@@ -1235,6 +1361,190 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    fn refused_with<T: std::fmt::Debug>(answer: Result<T, ControlError>) {
+        let error = answer.unwrap_err();
+        assert!(
+            matches!(
+                error,
+                ControlError::Remote {
+                    code: ProtocolErrorCode::PermissionDenied,
+                    ..
+                }
+            ),
+            "{error}"
+        );
+    }
+
+    /// This computer's links are for its own sessions: a linked computer
+    /// learns nothing of the devices behind it, and its relay, which may
+    /// list the sessions here, does nothing more.
+    #[test]
+    fn only_this_computers_own_connections_list_its_devices_sessions() {
+        const NAME: &str = "host::agent_execution::mailbox::devices::tests::only_this_computers_own_connections_list_its_devices_sessions";
+        if isolated(NAME).is_some() {
+            return;
+        }
+        let (host, _, _) = fixture();
+        let trust = trust::trust_path().unwrap();
+        let (peer, key) = (uuid::Uuid::new_v4(), LinkKey::generate().unwrap());
+        for request in [
+            Request::RegisterPeer {
+                peer,
+                label: "laptop".into(),
+                key: key.clone(),
+            },
+            Request::SaveLink {
+                device: "desktop".into(),
+                peer,
+                key,
+                agents_allowed: true,
+            },
+        ] {
+            trust::process_at(&trust, request).unwrap();
+        }
+        let watch = || RelayWatch {
+            refused: Vec::new(),
+            seen: None,
+        };
+        let soon = || Instant::now() + REQUEST;
+
+        let mut person = device_connection(&host, 81);
+        assert_eq!(
+            person.elsewhere(Authority::default()).unwrap(),
+            Some(Vec::new())
+        );
+        // A connection that proved nothing is told of no session.
+        refused_with(person.relay_watch(watch(), soon()));
+        person.forget_capability(Capability::DeviceElsewhere);
+        assert_eq!(person.elsewhere(Authority::default()).unwrap(), None);
+        // Nor is one with a linked session's capability told of any device.
+        let mut stranger = device_connection(&host, 82);
+        refused_with(stranger.elsewhere(Authority::session("peer-0".into())));
+
+        let (mut linked, _) = relay(&host, 83);
+        let news = linked.relay_watch(watch(), soon()).unwrap().unwrap();
+        assert_eq!(news.directory, Some(RelayDirectory::of(Vec::new())));
+        refused_with(linked.elsewhere(Authority::default()));
+        refused_with(linked.device_relay_statuses());
+    }
+
+    fn row(session: TerminalId, owner: RowOwner) -> DirectoryRow {
+        DirectoryRow {
+            session,
+            lineage: Lineage(session),
+            agent: None,
+            run: None,
+            name: None,
+            provider: Some("claude".into()),
+            title: Some("Fix login".into()),
+            project: None,
+            terminal: false,
+            state: RowState::Working,
+            owner,
+        }
+    }
+
+    fn holding(rows: Vec<DirectoryRow>) -> Held {
+        Held::Listed(Arc::new(RelayDirectory::of(rows)))
+    }
+
+    /// Taking a device from the agents here ends its relay, and the list
+    /// goes with it, even one that was on its way.
+    #[test]
+    fn a_devices_sessions_go_with_its_relay() {
+        let listed = || holding(vec![row(TerminalId::new(), RowOwner::Person)]);
+        let control = Control::default();
+        control.set_directory(listed());
+        // Connecting again at once keeps them.
+        control.kick();
+        assert!(control.seen().is_some());
+        control.state().kicked = false;
+        // A device out of reach may have started and ended any since.
+        assert!(control.pause_in_state(
+            Duration::ZERO,
+            RelayState::BackingOff {
+                reason: "timeout".into()
+            }
+        ));
+        assert_eq!(control.seen(), None);
+
+        control.set_directory(listed());
+        control.stop();
+        assert_eq!(control.seen(), None);
+        control.set_directory(listed());
+        assert_eq!(control.seen(), None, "a late answer is dropped");
+    }
+
+    #[test]
+    fn a_devices_sessions_are_told_of_only_while_agents_may_use_it() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut registry = Registry::at(&directory.path().join("registry.sqlite3")).unwrap();
+        let (caller, other) = (Lineage(TerminalId::new()), Lineage(TerminalId::new()));
+        // This computer knows this session as one of its own.
+        let local = registry.reserve_terminal_ids().unwrap()[0];
+        let registry: SharedRegistry = Arc::new(Mutex::new(registry));
+        let (mine, anothers, persons) = (TerminalId::new(), TerminalId::new(), TerminalId::new());
+        let held = || {
+            let rows = vec![
+                row(mine, RowOwner::Yours(caller)),
+                row(anothers, RowOwner::Yours(other)),
+                row(persons, RowOwner::Person),
+                row(local, RowOwner::Person),
+                DirectoryRow {
+                    lineage: Lineage(local),
+                    ..row(TerminalId::new(), RowOwner::Person)
+                },
+            ];
+            vec![
+                (
+                    "denied".to_owned(),
+                    RelayState::Connected,
+                    holding(rows.clone()),
+                ),
+                ("desktop".to_owned(), RelayState::Connected, holding(rows)),
+                ("early".to_owned(), RelayState::Connected, Held::Awaited),
+                (
+                    "lab".to_owned(),
+                    RelayState::BackingOff {
+                        reason: "timeout".into(),
+                    },
+                    Held::Awaited,
+                ),
+                ("older".to_owned(), RelayState::Connected, Held::Unsupported),
+            ]
+        };
+        let allowed = ["desktop", "early", "lab", "older"].map(str::to_owned);
+        let told = listed(held(), &allowed, Some(caller), &registry).unwrap();
+        assert_eq!(
+            told.iter()
+                .map(|device| (device.device.as_str(), device.state.clone()))
+                .collect::<Vec<_>>(),
+            [
+                ("desktop", RelayState::Connected),
+                ("early", RelayState::Connecting),
+                (
+                    "lab",
+                    RelayState::BackingOff {
+                        reason: "timeout".into()
+                    }
+                ),
+                ("older", RelayState::NeedsUpdate),
+            ]
+        );
+        assert_eq!(
+            told[0]
+                .rows
+                .iter()
+                .map(|row| (row.row.session, row.yours))
+                .collect::<Vec<_>>(),
+            [(mine, true), (anothers, false), (persons, false)]
+        );
+        // A person owns no agent's agents, and denied devices list nothing.
+        let told = listed(held(), &allowed, None, &registry).unwrap();
+        assert!(told[0].rows.iter().all(|row| !row.yours));
+        assert!(listed(held(), &[], None, &registry).unwrap().is_empty());
     }
 
     #[test]

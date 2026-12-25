@@ -70,6 +70,60 @@ pub(super) fn relay(
     reply::<crate::device_trust::Relay>(frame, proof, relayed, Vec::new())
 }
 
+/// Waits, as [`relay`]'s watch does, for mail and changes to the sessions
+/// here.
+pub(super) fn relay_watch(
+    host: &SharedHost,
+    client_id: ClientId,
+    frame: &NamedEnvelope,
+    proof: &HostSessionProof,
+) -> Result<(NamedEnvelope, Vec<ServerMessage>), ProtocolError> {
+    use crate::device_trust::{Relay, RelayWatch};
+    let request = payload::<RelayWatch>(frame)?;
+    // Only waits and reads, so it is admitted as the watch it extends.
+    let watch = Relay::Watch {
+        refused: Vec::new(),
+    };
+    crate::host::recovery_admission::admit_relay(host, &watch)?;
+    let news = crate::host::agent_execution::mailbox::relay::serve_watch(host, client_id, request)?;
+    reply::<RelayWatch>(frame, proof, news, Vec::new())
+}
+
+/// The sessions on the devices agents here may use, for this computer's own
+/// sessions and person. A linked computer's session is refused: the links
+/// here are not for it to see through.
+pub(super) fn elsewhere(
+    host: &SharedHost,
+    client_id: ClientId,
+    frame: &NamedEnvelope,
+    proof: &HostSessionProof,
+) -> Result<(NamedEnvelope, Vec<ServerMessage>), ProtocolError> {
+    use crate::agent_execution::{Operation, directory::Scope};
+    let crate::device_trust::Elsewhere { authority } = payload(frame)?;
+    // Its connection says so even where it presents no capability.
+    if crate::host::device_trust::is_peer_capability(&authority) || host.peers().linked(client_id) {
+        return Err(ProtocolError::new(
+            ProtocolErrorCode::PermissionDenied,
+            "Only this computer's own sessions can list its devices' sessions",
+            false,
+        ));
+    }
+    let gate = control_gate(host);
+    let _shared = gate.shared();
+    // Admitted as a listing of the sessions here is.
+    admit_shared_request(
+        host,
+        client_id,
+        &ClientRequest::Agent {
+            authority: authority.clone(),
+            operation: Operation::SessionsWithPlacement(Scope::All),
+        },
+    )?;
+    let sessions = crate::host::agent_execution::mailbox::elsewhere(host, &authority)
+        .map_err(|error| super::super::agent_acceptance_refusal(error.into()))?;
+    reply::<crate::device_trust::Elsewhere>(frame, proof, sessions, Vec::new())
+}
+
 /// Admits an operation on the device file `path` in `root` for as long as the
 /// answer is held. Reads and fenced saves of a file both use the baseline
 /// Device file admission; the versioned operation itself runs only under it.

@@ -2296,8 +2296,12 @@ impl HostState {
     pub(crate) fn new(proof: HostSessionProof) -> Self {
         let leaf_watch = super::lock::LeafWatchSet::new();
         let proof = Arc::new(proof);
-        let watchers_state =
-            watchers::SharedWatchers::new(Arc::clone(&proof), Arc::clone(&leaf_watch));
+        let mail_posted = Arc::<super::model::MailPosted>::default();
+        let watchers_state = watchers::SharedWatchers::new(
+            Arc::clone(&proof),
+            Arc::clone(&leaf_watch),
+            Arc::clone(&mail_posted),
+        );
         let presentation = presentation::SharedPresentation::new(
             Arc::clone(&proof),
             watchers_state.clone(),
@@ -2360,7 +2364,7 @@ impl HostState {
             services: services::ServiceHandles::default(),
             rollouts: Arc::default(),
             device_stats: Default::default(),
-            mail_posted: Arc::default(),
+            mail_posted,
             execution: execution::ExecutionCoordination::default(),
             idle_adoptions: BTreeMap::new(),
             chat_work_instances: BTreeMap::new(),

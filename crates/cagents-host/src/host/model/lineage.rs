@@ -31,11 +31,10 @@ impl ResumePreparation<'_> {
 }
 
 pub(super) fn lineage_recorded_in(db: &Connection, id: TerminalId) -> Result<bool, String> {
-    db.query_row(
+    db.prepare_cached(
         "SELECT EXISTS(SELECT 1 FROM session_lineages WHERE session_id = ?1 OR lineage = ?1)",
-        [id.to_string()],
-        |row| row.get(0),
     )
+    .and_then(|mut statement| statement.query_row([id.to_string()], |row| row.get(0)))
     .map_err(|error| error.to_string())
 }
 

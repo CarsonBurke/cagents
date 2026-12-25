@@ -276,31 +276,62 @@ impl ToSql for Recipient {
 /// Counts the messages left through a registry and the connections opened
 /// from it, so a thread can wait for the next without holding the registry.
 /// Anything else that should end such a wait, such as a peer being
-/// forgotten or the daemon stopping, notifies it too.
+/// forgotten or the daemon stopping, notifies it too. Changes to the live
+/// sessions are counted apart, for a relay that lists them.
 #[derive(Default)]
 pub(crate) struct MailPosted {
-    generation: std::sync::Mutex<u64>,
+    generations: std::sync::Mutex<Generations>,
     changed: std::sync::Condvar,
 }
 
+/// How many notifications there have been of each kind.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Generations {
+    pub(crate) mail: u64,
+    pub(crate) sessions: u64,
+}
+
 impl MailPosted {
+    fn locked(&self) -> std::sync::MutexGuard<'_, Generations> {
+        self.generations.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
     pub(crate) fn notify(&self) {
-        *self.generation.lock().unwrap_or_else(|p| p.into_inner()) += 1;
+        self.locked().mail += 1;
         self.changed.notify_all();
     }
 
-    /// How many notifications there have been.
-    pub(crate) fn generation(&self) -> u64 {
-        *self.generation.lock().unwrap_or_else(|p| p.into_inner())
+    /// A session started, ended or changed what a listing says of it.
+    pub(crate) fn notify_sessions(&self) {
+        self.locked().sessions += 1;
+        self.changed.notify_all();
     }
 
-    /// Waits until a notification after `seen`, or `deadline`.
+    /// How many notifications of mail there have been.
+    pub(crate) fn generation(&self) -> u64 {
+        self.locked().mail
+    }
+
+    pub(crate) fn generations(&self) -> Generations {
+        *self.locked()
+    }
+
+    /// Waits until a notification of mail after `seen`, or `deadline`.
     pub(crate) fn wait_past(&self, seen: u64, deadline: std::time::Instant) {
-        let generation = self.generation.lock().unwrap_or_else(|p| p.into_inner());
+        self.wait_while(deadline, |now| now.mail == seen);
+    }
+
+    /// Waits until a notification of either kind after `seen`, or
+    /// `deadline`.
+    pub(crate) fn wait_past_either(&self, seen: Generations, deadline: std::time::Instant) {
+        self.wait_while(deadline, |now| now == seen);
+    }
+
+    fn wait_while(&self, deadline: std::time::Instant, unchanged: impl Fn(Generations) -> bool) {
         let timeout = deadline.saturating_duration_since(std::time::Instant::now());
         drop(
             self.changed
-                .wait_timeout_while(generation, timeout, |generation| *generation == seen)
+                .wait_timeout_while(self.locked(), timeout, |now| unchanged(*now))
                 .unwrap_or_else(|p| p.into_inner()),
         );
     }

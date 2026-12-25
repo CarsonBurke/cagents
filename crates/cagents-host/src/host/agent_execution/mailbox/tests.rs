@@ -2853,3 +2853,121 @@ fn mail_for_a_linked_computers_session_reaches_it_while_that_computer_relays() {
     assert_eq!(relayed.reach, Reach::Inbox);
     assert!(relayed.message.wait_until_ms.is_some());
 }
+
+/// A linked computer is told of the sessions here over the relay it proved,
+/// after any mail, and no more once it is forgotten, even while it waits.
+#[test]
+fn a_linked_computer_lists_the_sessions_here_until_it_is_forgotten() {
+    use crate::{
+        device_trust::{LinkKey, Relay, RelayWatch, Request, RowOwner, peer_lineage, relay_proof},
+        host::device_trust,
+        terminal_ipc::ProtocolErrorCode,
+    };
+
+    let fixture = Delivering::new(&[]);
+    let host = &fixture.host;
+    host.services()
+        .set_execution_registry(Some(fixture.registry.clone()));
+    let trust = fixture._directory.path().join("device-trust.json");
+    let (peer, key) = (uuid::Uuid::new_v4(), LinkKey::generate().unwrap());
+    device_trust::process_at(
+        &trust,
+        Request::RegisterPeer {
+            peer,
+            label: "laptop".into(),
+            key: key.clone(),
+        },
+    )
+    .unwrap();
+    let client = 71;
+    let _delivery = host.lock().unwrap().register_client(client);
+    let watch = |refused: Vec<Lineage>, seen| {
+        relay::serve_watch(host, client, RelayWatch { refused, seen })
+    };
+    let unproved = watch(Vec::new(), None).unwrap_err();
+    assert_eq!(unproved.code, ProtocolErrorCode::PermissionDenied);
+
+    let nonce = device_trust::challenge(host, client).unwrap();
+    relay::serve_at(
+        &trust,
+        host,
+        client,
+        Relay::Authenticate {
+            peer,
+            proof: relay_proof(&key, &nonce, peer),
+        },
+    )
+    .unwrap();
+
+    // Mail goes first, and does not wait for the list.
+    let laptop = Lineage(TerminalId::new());
+    let linked = peer_lineage(peer, laptop);
+    {
+        let mut store = fixture.registry.lock().unwrap();
+        store.note_peer_lineage(peer, laptop, linked, 1).unwrap();
+        let party = |lineage| Party {
+            lineage: Some(lineage),
+            session: None,
+            title: None,
+            device: None,
+        };
+        store
+            .post_message(&Message {
+                id: MessageId::new(),
+                from: party(Lineage(TerminalId::new())),
+                to: party(linked),
+                reply_to: None,
+                body: "Merged".into(),
+                wait_until_ms: None,
+                state: State::Pending,
+                created_ms: super::super::now(),
+            })
+            .unwrap();
+    }
+    let news = watch(Vec::new(), None).unwrap();
+    assert_eq!(news.mail.len(), 1);
+    assert_eq!(news.directory, None);
+
+    let news = watch(vec![laptop], None).unwrap();
+    assert!(news.mail.is_empty());
+    let directory = news.directory.expect("it holds no list yet");
+    let [row] = directory.rows.as_slice() else {
+        panic!("one session runs here: {directory:?}");
+    };
+    assert_eq!(row.session, fixture.session);
+    assert_eq!(row.owner, RowOwner::Person);
+    assert_eq!(directory.left_out, 0);
+
+    // The list it holds is current, so this one waits.
+    std::thread::scope(|scope| {
+        let waiting = scope.spawn(|| watch(vec![laptop], Some(directory.digest)));
+        device_trust::process_with(host, &trust, Request::ForgetPeer { peer }).unwrap();
+        let ended = waiting.join().unwrap().unwrap_err();
+        assert_eq!(ended.code, ProtocolErrorCode::PermissionDenied);
+    });
+    let forgotten = watch(vec![laptop], None).unwrap_err();
+    assert_eq!(forgotten.code, ProtocolErrorCode::PermissionDenied);
+    fixture.actor.close();
+}
+
+/// A computer waiting only for mail is not woken by the sessions, and one
+/// that lists them is by either.
+#[test]
+fn changes_to_the_sessions_are_counted_apart_from_mail() {
+    let posted = crate::host::model::MailPosted::default();
+    let before = posted.generations();
+    posted.notify_sessions();
+    let sessions = posted.generations();
+    assert_eq!(sessions.mail, before.mail);
+    assert_ne!(sessions.sessions, before.sessions);
+    let started = Instant::now();
+    posted.wait_past(before.mail, started + Duration::from_millis(20));
+    assert!(started.elapsed() >= Duration::from_millis(20));
+    // Already past what was seen, so neither waits.
+    let far = Instant::now() + Duration::from_secs(60);
+    posted.wait_past_either(before, far);
+    posted.notify();
+    posted.wait_past_either(sessions, far);
+    posted.wait_past(before.mail, far);
+    assert!(started.elapsed() < Duration::from_secs(30));
+}
