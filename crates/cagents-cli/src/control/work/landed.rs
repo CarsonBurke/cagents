@@ -46,6 +46,14 @@ struct Unremoved {
     ends: bool,
 }
 
+/// How a completed removal was invoked, so its follow-up commands name the
+/// same program and project.
+#[derive(Clone, Copy)]
+struct Ran<'a> {
+    program: &'a str,
+    project: Option<&'a str>,
+}
+
 /// The landed worktrees among `items` that the daemon is asked about, the
 /// rest of the landed ones with why they stay. `shell` is this command's own
 /// working directory, which would refuse the removal of a worktree it is in.
@@ -150,6 +158,10 @@ pub(super) fn remove(
     context: &ServiceRequestContext,
 ) -> Result<CommandOutput, AppError> {
     let mut daemon = Daemon::connect_to_remove(&arguments, context)?;
+    let named = arguments
+        .project
+        .as_ref()
+        .map(|project| project.display().to_string());
     let scope = match daemon.scope(arguments.project)? {
         Scope::All => {
             return Err(AppError::new(
@@ -207,9 +219,23 @@ pub(super) fn remove(
                 super::super::format::plain(&plan.item)
             );
         }
-        remove_planned(plan, scope.clone(), arguments.delete_branch, context)
+        remove_planned(
+            plan,
+            scope.clone(),
+            named.as_deref(),
+            arguments.delete_branch,
+            context,
+        )
     });
-    let output = output(&sorted, &cleared, Some(&program), progress);
+    let output = output(
+        &sorted,
+        &cleared,
+        Some(Ran {
+            program: &program,
+            project: named.as_deref(),
+        }),
+        progress,
+    );
     if cleared.failed.is_empty() {
         return Ok(output);
     }
@@ -265,6 +291,7 @@ fn removal(plan: &RemovalPlan, scope: Scope, delete_branch: bool) -> Option<Remo
 fn remove_planned(
     plan: &RemovalPlan,
     scope: Scope,
+    project: Option<&str>,
     delete_branch: bool,
     context: &ServiceRequestContext,
 ) -> Result<Removed, Unremoved> {
@@ -283,7 +310,7 @@ fn remove_planned(
             true,
             AppError::new("work", "Unexpected Work board response"),
         )),
-        Err(error) => Err(failed(ends(&error), unanswered(error))),
+        Err(error) => Err(failed(ends(&error), unanswered(error, project))),
     }
 }
 
@@ -304,7 +331,12 @@ fn of_one_worktree(code: ProtocolErrorCode) -> bool {
 
 /// The plan, or with `ran`, what the removal did. `explained` says that the
 /// plan was already shown.
-fn output(sorted: &Sorted, cleared: &Cleared, ran: Option<&str>, explained: bool) -> CommandOutput {
+fn output(
+    sorted: &Sorted,
+    cleared: &Cleared,
+    ran: Option<Ran<'_>>,
+    explained: bool,
+) -> CommandOutput {
     CommandOutput {
         command: "work.rm",
         data: json!({
@@ -315,7 +347,7 @@ fn output(sorted: &Sorted, cleared: &Cleared, ran: Option<&str>, explained: bool
             "untried": cleared.untried,
         }),
         human: match ran {
-            Some(program) => cleared_human(sorted, cleared, program, explained),
+            Some(ran) => cleared_human(sorted, cleared, ran, explained),
             None => sorted_human(sorted),
         },
     }
@@ -374,7 +406,9 @@ fn kept_human(heading: &str, kept: &[Kept]) -> Option<String> {
     })
 }
 
-fn cleared_human(sorted: &Sorted, cleared: &Cleared, program: &str, explained: bool) -> String {
+fn cleared_human(sorted: &Sorted, cleared: &Cleared, ran: Ran<'_>, explained: bool) -> String {
+    let program = ran.program;
+    let project = ran.project.map(format_project).unwrap_or_default();
     let branches = cleared
         .removed
         .iter()
@@ -411,7 +445,7 @@ fn cleared_human(sorted: &Sorted, cleared: &Cleared, program: &str, explained: b
         .count();
     if saved > 0 {
         sections.push(format!(
-            "Commits that {} had moved away from are kept. `{program} work snapshots` lists where.",
+            "Commits that {} had moved away from are kept. `{program} work snapshots{project}` lists where.",
             worktrees(saved)
         ));
     }
@@ -422,7 +456,7 @@ fn cleared_human(sorted: &Sorted, cleared: &Cleared, program: &str, explained: b
             more => format!("\n{more} more weren't tried."),
         };
         sections.push(format!(
-            "{failed}{untried}\nRun `{program} work rm --landed --dry-run` to see what is left."
+            "{failed}{untried}\nRun `{program} work rm --landed{project} --dry-run` to see what is left."
         ));
     }
     if !sorted.kept.is_empty() {

@@ -129,9 +129,9 @@ impl Install {
 
     /// The version to go back to from the one that runs: the selected one
     /// until `running` has proven itself, then the one before it. Never one
-    /// that did not work here, nor one further back in its place: `running`
-    /// was not tried out together with that. One that was taken back worked
-    /// here, so it still is a way back.
+    /// that did not work here, nor one further back in its place while
+    /// `running` is new: they were not tried out together. One that was taken
+    /// back worked here, so it still is a way back.
     pub fn before(&self, running: &Tree) -> Result<Option<Tree>> {
         let before = match self.linked(CURRENT)? {
             Some(current) if current.name() == running.name() => self.previous()?,
@@ -377,7 +377,8 @@ impl Install {
     /// Where the next `name` is made, under the lock, cleared of what an
     /// earlier attempt left.
     fn temporary(&self, name: &str) -> Result<PathBuf> {
-        let new = self.prefix.join(format!(".{name}.new"));
+        let file = name.rsplit('/').next().unwrap_or(name);
+        let new = self.prefix.join(format!(".{file}.new"));
         match fs::remove_file(&new) {
             Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error).at(&new),
             _ => Ok(new),

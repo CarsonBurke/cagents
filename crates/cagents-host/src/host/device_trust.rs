@@ -910,22 +910,14 @@ pub(in crate::host) fn authenticate_relay_at(
     Ok(())
 }
 
-/// The label the person's link gave the linked computer `peer`, by which
-/// messages from its sessions name it.
-pub(in crate::host) fn peer_label_at(path: &Path, peer: uuid::Uuid) -> Option<String> {
-    let _store = STORE.lock().unwrap_or_else(|p| p.into_inner());
-    Store::load(path)
-        .ok()?
-        .peer(peer)
-        .map(|stored| stored.label.clone())
-        .filter(|label| !label.is_empty())
-}
-
 /// What messages here call the linked computer `peer`: the label the
 /// person's link gave it or, where there is none to read, another computer.
 /// Nothing a sender says of itself changes it.
-fn computer_at(path: &Path, peer: uuid::Uuid) -> String {
-    peer_label_at(path, peer)
+pub(in crate::host) fn computer_at(path: &Path, peer: uuid::Uuid) -> String {
+    let _store = STORE.lock().unwrap_or_else(|p| p.into_inner());
+    Store::load(path)
+        .ok()
+        .and_then(|store| store.peer(peer).map(|stored| stored.label.clone()))
         .filter(|label| label.chars().any(char::is_alphanumeric))
         .unwrap_or_else(|| ANOTHER_COMPUTER.to_owned())
 }
