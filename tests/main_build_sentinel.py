@@ -169,7 +169,7 @@ if Path('broken-' + lane).exists():
                         "cagents-git-watch", "cagents-source-control", "cagents-conversation-history",
                         "cagents-fixture-workspace", "cagents-window-store", "cagents-browser-import",
                         "cagents-iced-contracts", "cagents-cosmic-text-contracts", "cagents-mobile-api",
-                        "ghostty-vt-sys"):
+                        "ghostty-vt-sys", "iced_wgpu"):
             manifest = self.origin / "crates" / package / "Cargo.toml"
             manifest.parent.mkdir(parents=True)
             manifest.write_text(f'[package]\nname = "{package}"\n')
@@ -2376,6 +2376,13 @@ if Path('warning-' + lane).exists():
         status(RuntimeError("third"))
         self.assertEqual(status(SENTINEL_COMMENT_FAIL="1"), ["edit", "comment"])
         self.assertEqual(status(), ["edit", "comment", "close"])
+        # Nor is one posted before the watcher stopped again, over the same error or another.
+        for error in ("fourth", "fifth"):
+            with self.subTest(error=error):
+                status(RuntimeError("fourth"))
+                self.assertEqual(status(SENTINEL_COMMENT_POSTED=""), ["edit", "comment"])
+                status(RuntimeError(error))
+                self.assertEqual(status(), ["edit", "comment", "close"])
 
     def test_an_answer_cut_short_is_a_report_that_failed(self):
         self.commit("broken", broken="ui")
