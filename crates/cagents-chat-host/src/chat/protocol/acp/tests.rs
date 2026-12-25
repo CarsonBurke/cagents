@@ -6282,6 +6282,120 @@ fn muse_modes_are_offered_in_the_order_of_claude_s_equivalents() {
     );
 }
 
+/// Muse has running everything unasked as a mode of the session, so it is set
+/// like the others, in the process that runs.
+#[test]
+fn every_mode_muse_offers_can_be_chosen_in_an_open_conversation() {
+    let mut acp = Acp {
+        cwd: "/work/project".into(),
+        ..Acp::new(&muse::PROFILE)
+    };
+    let initialize = acp.initialize().unwrap();
+    let opened = acp
+        .receive(reply(only_write(&initialize), muse_initialize()))
+        .unwrap();
+    acp.receive(reply(only_write(&opened), muse_new())).unwrap();
+    assert_eq!(mode_choices(&acp), ["auto", "bypassPermissions"]);
+
+    for (mode, own) in [("bypassPermissions", "allowAll"), ("auto", "onRequest")] {
+        let step = acp
+            .command(Command::SetPermissionMode { mode: mode.into() })
+            .unwrap();
+        let request = only_write(&step).clone();
+        assert_eq!(request["method"], "session/set_config_option");
+        assert_eq!(
+            (&request["params"]["configId"], &request["params"]["value"]),
+            (&json!("mode"), &json!(own))
+        );
+        let mut options = muse_new()["configOptions"].clone();
+        options[0]["currentValue"] = json!(own);
+        let step = acp
+            .receive(reply(&request, json!({"configOptions": options})))
+            .unwrap();
+        assert!(
+            step.events
+                .contains(&Event::PermissionMode(Some(mode.into()))),
+            "{:?}",
+            step.events
+        );
+        assert!(acp.stage == Stage::Ready);
+    }
+
+    // One this session doesn't list is still refused.
+    let error = acp
+        .command(Command::SetPermissionMode {
+            mode: "dontAsk".into(),
+        })
+        .unwrap_err();
+    assert!(error.contains("does not offer the mode"), "{error}");
+}
+
+/// A choice Muse refuses, or answers without making, is told as an error, and
+/// the conversation goes on in the mode it had.
+#[test]
+fn a_mode_muse_does_not_take_is_told_and_leaves_the_one_in_force() {
+    let mut acp = Acp {
+        cwd: "/work/project".into(),
+        ..Acp::new(&muse::PROFILE)
+    };
+    let initialize = acp.initialize().unwrap();
+    let opened = acp
+        .receive(reply(only_write(&initialize), muse_initialize()))
+        .unwrap();
+    acp.receive(reply(only_write(&opened), muse_new())).unwrap();
+
+    let unchanged = json!({"configOptions": muse_new()["configOptions"]});
+    for (refuses, told) in [
+        (
+            true,
+            "Muse did not change its mode to \"allowAll\": Not allowed here",
+        ),
+        (false, "Muse did not confirm permission mode \"allowAll\"."),
+    ] {
+        let step = acp
+            .command(Command::SetPermissionMode {
+                mode: "bypassPermissions".into(),
+            })
+            .unwrap();
+        // Asked for is not in force.
+        assert!(
+            !step
+                .events
+                .iter()
+                .any(|event| matches!(event, Event::PermissionMode(_))),
+            "{:?}",
+            step.events
+        );
+        let request = only_write(&step);
+        let answer = if refuses {
+            refusal(request, -32602, "Not allowed here")
+        } else {
+            reply(request, unchanged.clone())
+        };
+        let step = acp.receive(answer).unwrap();
+        let errors: Vec<_> = step
+            .events
+            .iter()
+            .filter_map(|event| match event {
+                Event::Error { message, fatal } => Some((message.as_str(), *fatal)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(errors, [(told, false)]);
+        assert!(
+            !step.events.iter().any(|event| matches!(
+                event,
+                Event::PermissionMode(Some(mode)) if mode == "bypassPermissions"
+            )),
+            "{:?}",
+            step.events
+        );
+        assert_eq!(acp.config.current_mode(), Some("onRequest"));
+        assert!(acp.stage == Stage::Ready);
+        assert!(acp.accepts_turn().is_ok());
+    }
+}
+
 // Antigravity 1.5.17's subagents, in the frames it sent for one started
 // alone, two started together and one stopped mid-command.
 const CHILD: &str = "8b1b5963-48e3-438e-8d6f-318ff25b3c04";
