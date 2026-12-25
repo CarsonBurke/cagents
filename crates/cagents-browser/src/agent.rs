@@ -10,9 +10,14 @@
 //! Downloads folder, under [`DOWNLOADS_FOLDER`], unless the agent chose
 //! another folder through DevTools.
 
-use std::path::{Path, PathBuf};
+use std::{
+    collections::{HashMap, HashSet},
+    path::{Path, PathBuf},
+};
 
 use serde::{Deserialize, Serialize};
+
+use crate::panes::ClientId;
 
 /// The longest profile key the host accepts.
 const MAX_PROFILE: usize = 64;
@@ -239,14 +244,18 @@ pub fn web_origin(url: &str) -> Option<String> {
 }
 
 /// The host's releases of agent profiles: when a released profile's request
-/// context may go. The UI releases a profile once it holds no pane in it;
-/// the context stays [`Releases::GRACE_MS`] longer, so a crashed page that is
-/// retried, or an agent that closes its page and opens the next, keeps its
-/// sign-ins.
+/// context may go. A window releases a profile once it holds no pane in it.
+/// Once every window that opened one there has, the context stays
+/// [`Releases::GRACE_MS`] longer, so a crashed page that is retried, or an
+/// agent that closes its page and opens the next, keeps its sign-ins.
 #[derive(Debug, Default)]
 pub struct Releases {
-    /// Each released profile, by the generation of its latest release.
-    pending: std::collections::HashMap<Profile, u64>,
+    /// The windows that opened a pane in each profile and haven't released
+    /// it since.
+    holders: HashMap<Profile, HashSet<ClientId>>,
+    /// Each profile no window holds any more, by the generation of its
+    /// latest release.
+    pending: HashMap<Profile, u64>,
     last: u64,
 }
 
@@ -265,15 +274,44 @@ impl Releases {
     /// How long a released profile's context outlives its last pane.
     pub const GRACE_MS: i64 = 5 * 60 * 1000;
 
-    /// The UI released `profile`; answers the generation its timer carries.
-    pub fn release(&mut self, profile: &Profile) -> u64 {
+    /// `client` released `profile`; answers the generation its timer
+    /// carries, or none while another window holds it.
+    pub fn release(&mut self, client: ClientId, profile: &Profile) -> Option<u64> {
+        if let Some(holders) = self.holders.get_mut(profile) {
+            holders.remove(&client);
+            if !holders.is_empty() {
+                return None;
+            }
+            self.holders.remove(profile);
+        }
         self.last += 1;
         self.pending.insert(profile.clone(), self.last);
-        self.last
+        Some(self.last)
     }
 
-    /// A pane opened in `profile`, which keeps it.
-    pub fn reopened(&mut self, profile: &Profile) {
+    /// `client` left, which releases every profile it held; answers those no
+    /// other window holds, as [`Releases::release`] does.
+    pub fn leave(&mut self, client: ClientId) -> Vec<(Profile, u64)> {
+        let held: Vec<Profile> = self
+            .holders
+            .iter()
+            .filter(|(_, holders)| holders.contains(&client))
+            .map(|(profile, _)| profile.clone())
+            .collect();
+        held.into_iter()
+            .filter_map(|profile| {
+                let generation = self.release(client, &profile)?;
+                Some((profile, generation))
+            })
+            .collect()
+    }
+
+    /// `client` opened a pane in `profile`, which keeps it.
+    pub fn opened(&mut self, client: ClientId, profile: &Profile) {
+        self.holders
+            .entry(profile.clone())
+            .or_default()
+            .insert(client);
         self.pending.remove(profile);
     }
 
@@ -294,6 +332,9 @@ impl Releases {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const ONE: ClientId = ClientId::STARTER;
+    const OTHER: ClientId = ClientId(1);
 
     #[test]
     fn a_download_never_replaces_a_file() {
@@ -526,18 +567,18 @@ mod tests {
         let mut releases = Releases::default();
 
         // Unused at the end of its grace: it goes, once.
-        let first = releases.release(&profile);
+        let first = releases.release(ONE, &profile).unwrap();
         assert_eq!(releases.due(&profile, first, false), Due::Forget);
         assert_eq!(releases.due(&profile, first, false), Due::Stale);
 
         // A pane opened in it since keeps it.
-        let reopened = releases.release(&profile);
-        releases.reopened(&profile);
+        let reopened = releases.release(ONE, &profile).unwrap();
+        releases.opened(ONE, &profile);
         assert_eq!(releases.due(&profile, reopened, false), Due::Stale);
 
         // Released again: only the latest release's timer counts.
-        let earlier = releases.release(&profile);
-        let later = releases.release(&profile);
+        let earlier = releases.release(ONE, &profile).unwrap();
+        let later = releases.release(ONE, &profile).unwrap();
         assert_eq!(releases.due(&profile, earlier, false), Due::Stale);
 
         // A pane still running in it waits another grace, then it goes.
@@ -545,9 +586,35 @@ mod tests {
         assert_eq!(releases.due(&profile, later, false), Due::Forget);
 
         // Profiles keep their own releases.
-        let a = releases.release(&profile);
-        let b = releases.release(&other);
+        let a = releases.release(ONE, &profile).unwrap();
+        let b = releases.release(ONE, &other).unwrap();
         assert_eq!(releases.due(&other, b, false), Due::Forget);
         assert_eq!(releases.due(&profile, a, false), Due::Forget);
+    }
+
+    #[test]
+    fn a_profile_two_windows_hold_goes_only_once_both_let_go() {
+        let shared = Profile::new("a").unwrap();
+        let own = Profile::new("b").unwrap();
+        let mut releases = Releases::default();
+        releases.opened(ONE, &shared);
+        // Two panes of one window's there are one hold.
+        releases.opened(ONE, &shared);
+        releases.opened(OTHER, &shared);
+        releases.opened(OTHER, &own);
+
+        assert_eq!(releases.release(ONE, &shared), None);
+        // Again, as a window that holds none may.
+        assert_eq!(releases.release(ONE, &shared), None);
+
+        // The other leaves without a word.
+        let mut left = releases.leave(OTHER);
+        left.sort_by(|(one, _), (other, _)| one.as_str().cmp(other.as_str()));
+        let [(first, generation), (second, _)] = &left[..] else {
+            panic!("{left:?}");
+        };
+        assert_eq!((first, second), (&shared, &own));
+        assert_eq!(releases.due(&shared, *generation, false), Due::Forget);
+        assert!(releases.leave(OTHER).is_empty());
     }
 }

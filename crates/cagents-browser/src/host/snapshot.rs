@@ -29,10 +29,13 @@ use std::{
 
 use base64::Engine as _;
 use cagents_browser::{
+    panes::ClientId,
     protocol::{self as wire, Event, Request, Size, SnapshotOutcome, SnapshotView},
     snapshot as policy, transport,
 };
 use cef::*;
+
+use crate::clients;
 
 /// Whether this process is the snapshot host, or one of its subprocesses,
 /// which inherit [`wire::ROLE_ENV`].
@@ -168,7 +171,8 @@ pub fn handle(request: Option<Request>, page: Option<Vec<u8>>) {
     match request {
         None => quit(),
         Some(Request::Hello { protocol, .. }) => {
-            crate::host::send(
+            clients::send_to(
+                ClientId::STARTER,
                 Event::Ready {
                     protocol: wire::PROTOCOL_VERSION,
                     engine: crate::host::engine_version(),
@@ -182,7 +186,9 @@ pub fn handle(request: Option<Request>, page: Option<Vec<u8>>) {
                 quit();
             }
         }
-        Some(Request::Ping { serial }) => crate::host::send(Event::Pong { serial }, Vec::new()),
+        Some(Request::Ping { serial }) => {
+            clients::send_to(ClientId::STARTER, Event::Pong { serial }, Vec::new())
+        }
         Some(Request::Snapshot { job, view }) => match page.filter(|page| !page.is_empty()) {
             Some(page) => enqueue(job, page, view),
             None => answer(job, failed("The page couldn't be read", true)),
@@ -200,7 +206,11 @@ fn failed(reason: &str, page: bool) -> SnapshotOutcome {
 }
 
 fn answer(job: u64, outcome: SnapshotOutcome) {
-    crate::host::send(Event::Snapshot { job, outcome }, Vec::new());
+    clients::send_to(
+        ClientId::STARTER,
+        Event::Snapshot { job, outcome },
+        Vec::new(),
+    );
 }
 
 fn enqueue(job: u64, page: Vec<u8>, view: SnapshotView) {
@@ -526,7 +536,8 @@ fn answered(serial: u64, id: i32, success: bool, result: &[u8]) {
             match transport::sealed_bytes("cagents-page-snapshot", &image) {
                 Ok(fd) => {
                     let size = Size::new(width, height);
-                    crate::host::send(
+                    clients::send_to(
+                        ClientId::STARTER,
                         Event::Snapshot {
                             job,
                             outcome: SnapshotOutcome::Drawn { size },

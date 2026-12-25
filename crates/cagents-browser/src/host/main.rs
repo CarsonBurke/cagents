@@ -8,6 +8,7 @@
 //! on the loop's thread.
 
 mod client;
+mod clients;
 mod devtools;
 mod downloads;
 mod host;
@@ -27,6 +28,7 @@ use std::{
 
 use cagents_browser::{
     keyring::{self, PasswordStore},
+    panes::ClientId,
     profile_state::ProfileState,
     protocol::{self as wire, Request},
     sandbox,
@@ -220,7 +222,9 @@ fn run(args: &Args, app: &mut App, channel: &Arc<Channel>) -> Result<(), NotStar
             Some(why) => wire::Sandbox::Off { why, notify },
         });
     }
-    let writer = host::start(channel.clone());
+    let client = ClientId::STARTER;
+    clients::connect(client, channel.clone())
+        .map_err(|error| format!("start the event writer: {error}"))?;
     let requests = channel.clone();
     let reader = std::thread::Builder::new()
         .name("cagents-browser-requests".into())
@@ -228,17 +232,17 @@ fn run(args: &Args, app: &mut App, channel: &Arc<Channel>) -> Result<(), NotStar
             if snapshots {
                 read_snapshot_requests(&requests);
             } else {
-                read_requests(&requests);
+                read_requests(&requests, client);
             }
         })
         .map_err(|error| error.to_string())?;
     run_message_loop();
     host::stop();
     shutdown();
-    host::finish(writer);
     // The loop also ends on the host's own account, as when the UI speaks
-    // another protocol; closing the socket ends the reader and tells the UI.
-    let _ = channel.shutdown();
+    // another protocol; this shuts the socket, which ends the reader and
+    // tells the UI.
+    clients::finish();
     let _ = reader.join();
     Ok(())
 }
@@ -354,12 +358,12 @@ fn runtime_directory() -> PathBuf {
 
 /// The request with the text it carries in a memfd, if it does, or with
 /// the cookies it carries set aside.
-fn with_attachment(received: Received<Request>) -> Option<Request> {
+fn with_attachment(client: ClientId, received: Received<Request>) -> Option<Request> {
     let Received { mut message, fds } = received;
     // An import's cookies are read here, off the message loop, and kept
     // apart from the request, which never holds a value.
     if let Request::ImportCookies { job } = message {
-        import::receive(job, fds.first());
+        import::receive(import::Job { client, id: job }, fds.first());
         return Some(message);
     }
     let Some(fd) = fds.first() else {
@@ -402,14 +406,14 @@ fn with_attachment(received: Received<Request>) -> Option<Request> {
     Some(message)
 }
 
-/// Hands each request to the message loop, and the end of the stream as a
-/// request to close everything.
-fn read_requests(channel: &Channel) {
+/// Hands each of `client`'s requests to the message loop, and the end of the
+/// stream as its leaving.
+fn read_requests(channel: &Channel, client: ClientId) {
     loop {
         match channel.recv::<Request>() {
             Ok(Some(received)) => {
-                if let Some(request) = with_attachment(received) {
-                    host::post(Some(request));
+                if let Some(request) = with_attachment(client, received) {
+                    host::post(client, Some(request));
                 }
             }
             Ok(None) => break,
@@ -422,7 +426,7 @@ fn read_requests(channel: &Channel) {
             }
         }
     }
-    host::post(None);
+    host::post(client, None);
 }
 
 /// Hands each request to the snapshot host's loop, with the page a

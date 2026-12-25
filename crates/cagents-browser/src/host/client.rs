@@ -8,7 +8,8 @@ use std::{
 use cagents_browser::{
     agent,
     keyring::PasswordStore,
-    protocol::{self as wire, Event, PaneId, Request},
+    panes::{ClientId, Event, PaneId, Request},
+    protocol as wire,
 };
 use cef::*;
 
@@ -132,7 +133,8 @@ pub fn app() -> App {
 
 #[derive(Clone)]
 struct HostTask {
-    request: Option<Request>,
+    /// Handles a client's request, or its leaving.
+    request: Option<(ClientId, Option<Request>)>,
     quit: bool,
     /// Releases a pane's keys held for a paste, at the hold's generation.
     release: Option<(PaneId, u64)>,
@@ -175,17 +177,17 @@ wrap_task! {
                 if let Some(browser) = browser.host() {
                     browser.close_browser(1);
                 }
-            } else {
-                host::handle(self.task.request.clone());
+            } else if let Some((client, request)) = &self.task.request {
+                host::handle(*client, request.clone());
             }
         }
     }
 }
 
-/// A request for the message loop, or `None` for the UI closing its end.
-pub fn task(request: Option<Request>) -> Task {
+/// A request of `client`'s for the message loop, or `None` for its leaving.
+pub fn task(client: ClientId, request: Option<Request>) -> Task {
     TaskBuilder::new(HostTask {
-        request,
+        request: Some((client, request)),
         quit: false,
         release: None,
         forget: None,
@@ -501,7 +503,7 @@ fn cursor(cursor: CursorType) -> wire::Cursor {
 /// Asks for the pane an agent's page wants opened, or refuses it. The daemon
 /// decides where an agent's new window opens.
 fn agent_popup(
-    pane: wire::PaneId,
+    pane: PaneId,
     url: Option<String>,
     background: bool,
     opener: Option<&str>,

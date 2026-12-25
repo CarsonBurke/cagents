@@ -18,7 +18,10 @@ use std::sync::{
     atomic::{AtomicI32, Ordering},
 };
 
-use cagents_browser::protocol::{self as wire, Event, PaneId};
+use cagents_browser::{
+    panes::{Event, PaneId},
+    protocol as wire,
+};
 use cef::*;
 
 /// Whether the UI gave this host a DevTools pipe. Read once, before CEF
@@ -78,7 +81,7 @@ wrap_dev_tools_message_observer! {
             let target = (success == 1).then_some(result).flatten().and_then(target_id);
             match target {
                 Some(target) => crate::host::send(Event::Target { pane, target }, Vec::new()),
-                None => eprintln!("cagents-browser: could not tell which DevTools target pane {} is", pane.0),
+                None => eprintln!("cagents-browser: could not tell which DevTools target pane {pane} is"),
             }
             crate::host::target_known(pane);
         }
@@ -173,7 +176,7 @@ wrap_dev_tools_message_observer! {
                 let result = result.map(String::from_utf8_lossy).unwrap_or_default();
                 eprintln!(
                     "cagents-browser: pane {} could not forget what its agent left: {result}",
-                    self.forget.pane.0
+                    self.forget.pane
                 );
             }
             crate::host::forgot(self.forget.pane, message_id);
@@ -251,8 +254,7 @@ fn run(pane: PaneId, mut steps: Vec<Step>, then: Then) {
         browser.execute_dev_tools_method(id, Some(&CefString::from(method)), Some(&mut params));
     if sent != id {
         eprintln!(
-            "cagents-browser: pane {} could not ask {method} to forget what its agent left",
-            pane.0
+            "cagents-browser: pane {pane} could not ask {method} to forget what its agent left"
         );
         crate::host::forgot(pane, id);
     }
@@ -286,8 +288,7 @@ wrap_dev_tools_message_observer! {
                     post_task(ThreadId::UI, Some(&mut task));
                 }
                 Some(Heard::Refused(error)) => eprintln!(
-                    "cagents-browser: pane {} could not keep service workers from the person: {error}",
-                    pane.0
+                    "cagents-browser: pane {pane} could not keep service workers from the person: {error}"
                 ),
                 None => {}
             }
@@ -382,10 +383,7 @@ pub fn guard_workers(pane: PaneId, browser: &BrowserHost, guard: bool) -> Option
     let mut observer = GuardBuilder::new(Guarded(pane));
     let registration = browser.add_dev_tools_message_observer(Some(&mut observer));
     if registration.is_none() {
-        eprintln!(
-            "cagents-browser: pane {} can't hold the frames and workers of its pages",
-            pane.0
-        );
+        eprintln!("cagents-browser: pane {pane} can't hold the frames and workers of its pages");
     }
     // Attaching holds what starts until the guard lets it run, so only a
     // guard that hears of it attaches.
@@ -435,8 +433,7 @@ fn call(
     }
     if browser.send_dev_tools_message(Some(message.to_string().as_bytes())) != 1 {
         eprintln!(
-            "cagents-browser: pane {} could not ask {method} to keep service workers from the person",
-            pane.0
+            "cagents-browser: pane {pane} could not ask {method} to keep service workers from the person"
         );
     }
 }

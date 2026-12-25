@@ -24,7 +24,8 @@ use std::{
 
 use cagents_browser::{
     agent,
-    protocol::{Event, PaneId, PdfFetchState},
+    panes::{Event, PaneId},
+    protocol::PdfFetchState,
 };
 use cef::*;
 

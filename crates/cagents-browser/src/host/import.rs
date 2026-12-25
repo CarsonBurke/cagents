@@ -30,12 +30,20 @@ use std::{
 use cagents_browser::{
     cookies::{self, Cookie as Imported, SameSite},
     keyring::PasswordStore,
+    panes::ClientId,
     profile_state::ProfileState,
     protocol::{Event, ImportOffer, ImportOutcome},
 };
 use cef::*;
 
-use crate::host;
+use crate::clients;
+
+/// An import, by the client that asked for it and the number it goes by there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Job {
+    pub client: ClientId,
+    pub id: u64,
+}
 
 /// The person's profile, as the pane host chose its store.
 struct Profile {
@@ -64,19 +72,19 @@ pub fn set_profile(
     });
 }
 
-/// Asks the UI to offer the import and/or show the one-time no-keyring notice,
-/// if the profile wants either.
-pub fn offer() {
+/// Asks `client` to offer the import and/or show the one-time no-keyring
+/// notice, if the profile wants either.
+pub fn offer(client: ClientId) {
     let Some(profile) = PROFILE.get() else { return };
     let reason = *profile
         .offer
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     if let Some(reason) = reason {
-        host::send(Event::OfferImport { reason }, Vec::new());
+        clients::send_to(client, Event::OfferImport { reason }, Vec::new());
     }
     if profile.basic_notice.swap(false, Ordering::AcqRel) {
-        host::send(Event::CookiesWithoutKeyring, Vec::new());
+        clients::send_to(client, Event::CookiesWithoutKeyring, Vec::new());
     }
 }
 
@@ -102,10 +110,10 @@ pub fn offered() {
 
 /// Cookies the reader thread took from an import's memfd, by job, until the
 /// message loop takes them.
-static RECEIVED: Mutex<Option<HashMap<u64, io::Result<Vec<Imported>>>>> = Mutex::new(None);
+static RECEIVED: Mutex<Option<HashMap<Job, io::Result<Vec<Imported>>>>> = Mutex::new(None);
 
 /// Reads import `job`'s cookies from its memfd, off the message loop.
-pub fn receive(job: u64, fd: Option<&std::os::fd::OwnedFd>) {
+pub fn receive(job: Job, fd: Option<&std::os::fd::OwnedFd>) {
     let cookies = fd
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "no cookies were attached"))
         .and_then(cookies::attached);
@@ -120,7 +128,7 @@ pub fn receive(job: u64, fd: Option<&std::os::fd::OwnedFd>) {
 const CHUNK: usize = 256;
 
 struct Import {
-    job: u64,
+    job: Job,
     manager: CookieManager,
     waiting: VecDeque<Imported>,
     /// Cookies set whose answers haven't come.
@@ -135,11 +143,18 @@ thread_local! {
     static IMPORT: RefCell<Option<Import>> = const { RefCell::new(None) };
 }
 
-fn answer(job: u64, outcome: ImportOutcome) {
-    host::send(Event::CookiesImported { job, outcome }, Vec::new());
+fn answer(job: Job, outcome: ImportOutcome) {
+    clients::send_to(
+        job.client,
+        Event::CookiesImported {
+            job: job.id,
+            outcome,
+        },
+        Vec::new(),
+    );
 }
 
-fn failed(job: u64, reason: &str) {
+fn failed(job: Job, reason: &str) {
     answer(
         job,
         ImportOutcome::Failed {
@@ -149,7 +164,7 @@ fn failed(job: u64, reason: &str) {
 }
 
 /// Starts import `job`, with the cookies [`receive`] took for it.
-pub fn start(job: u64) {
+pub fn start(job: Job) {
     let cookies = RECEIVED
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -158,7 +173,10 @@ pub fn start(job: u64) {
     let cookies = match cookies {
         Some(Ok(cookies)) => cookies,
         Some(Err(error)) => {
-            eprintln!("cagents-browser: could not read import {job}'s cookies: {error}");
+            eprintln!(
+                "cagents-browser: could not read import {}'s cookies: {error}",
+                job.id
+            );
             return failed(job, "The browser couldn't read the cookies to import.");
         }
         None => return failed(job, "The browser received no cookies to import."),
@@ -185,7 +203,7 @@ pub fn start(job: u64) {
 
 /// Stops import `job` and answers at once with the cookies Chromium has
 /// confirmed so far; it may still set those it was handed.
-pub fn cancel(job: u64) {
+pub fn cancel(job: Job) {
     let running = IMPORT.with_borrow_mut(|import| {
         let import = import.as_mut().filter(|import| import.job == job)?;
         import.cancelled = true;
@@ -198,12 +216,12 @@ pub fn cancel(job: u64) {
 }
 
 /// Import `job`, the one running, if it is.
-fn running<T>(job: u64, f: impl FnOnce(&mut Import) -> T) -> Option<T> {
+fn running<T>(job: Job, f: impl FnOnce(&mut Import) -> T) -> Option<T> {
     IMPORT.with_borrow_mut(|import| import.as_mut().filter(|import| import.job == job).map(f))
 }
 
 /// Sets import `job`'s next chunk of cookies.
-fn step(job: u64) {
+fn step(job: Job) {
     let Some((manager, chunk)) = running(job, |import| {
         let take = import.waiting.len().min(CHUNK);
         (
@@ -231,7 +249,7 @@ fn step(job: u64) {
 }
 
 /// One of import `job`'s cookies was answered.
-fn completed(job: u64, host: String, success: bool) {
+fn completed(job: Job, host: String, success: bool) {
     let answered = running(job, |import| {
         import.pending = import.pending.saturating_sub(1);
         if success {
@@ -248,7 +266,7 @@ fn completed(job: u64, host: String, success: bool) {
 
 /// Once import `job`'s chunk is answered, sets the next on a later turn of
 /// the loop, or finishes.
-fn advance(job: u64) {
+fn advance(job: Job) {
     match running(job, |import| {
         (import.pending == 0).then_some(!import.waiting.is_empty())
     }) {
@@ -332,7 +350,7 @@ fn cef_cookie(imported: &Imported) -> (CefString, Cookie) {
 
 wrap_set_cookie_callback! {
     struct SetCookieDone {
-        job: u64,
+        job: Job,
         host: String,
     }
 
@@ -345,7 +363,7 @@ wrap_set_cookie_callback! {
 
 wrap_completion_callback! {
     struct Flushed {
-        job: u64,
+        job: Job,
         outcome: ImportOutcome,
     }
 
@@ -358,7 +376,7 @@ wrap_completion_callback! {
 
 wrap_task! {
     struct StepTask {
-        job: u64,
+        job: Job,
     }
 
     impl Task {

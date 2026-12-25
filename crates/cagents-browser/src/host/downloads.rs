@@ -18,7 +18,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-use cagents_browser::protocol::{DownloadDecision, DownloadState, Event, MAX_DOWNLOADS, PaneId};
+use cagents_browser::{
+    panes::{Event, PaneId},
+    protocol::{DownloadDecision, DownloadState, MAX_DOWNLOADS},
+};
 use cef::*;
 
 use crate::host;
@@ -132,10 +135,11 @@ pub fn before(
         if host::is_retiring(pane) {
             return Action::Cancel(callback);
         }
-        // Enforce `MAX_DOWNLOADS` across all of the person's panes (including
-        // retired panes finishing downloads) so the cap matches the window's
-        // single download strip (#8120).
-        if downloads.len() >= MAX_DOWNLOADS {
+        // Enforce `MAX_DOWNLOADS` across all of the window's panes (including
+        // retired panes finishing downloads) so the cap matches its single
+        // download strip (#8120).
+        let window = downloads.keys().filter(|(of, _)| of.client == pane.client);
+        if window.count() >= MAX_DOWNLOADS {
             return Action::Refuse(callback);
         }
         downloads.insert(
