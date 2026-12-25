@@ -21638,7 +21638,7 @@ fn non_floor_read_only_snapshot_renders_without_index_reads_or_writer_permission
         for _ in 0..100 {
             assert!(runtime.has_connected_saved_history(&runtime.snapshot));
             assert_eq!(
-                runtime.composer_action_rows(false),
+                runtime.composer_action_rows(false, false),
                 vec![(ComposerRow::Attach, true)]
             );
             assert!(!runtime.composer_available(false));
@@ -23275,7 +23275,7 @@ fn a_parked_chat_offers_its_composer_and_pane_actions() {
     // Verify enabled controls and zero "Press Resume conversation above" refusals at rest.
     let (app, card, target) = parked_claude_chat();
     let runtime = chat_runtime(&app, card);
-    let rows = runtime.composer_action_rows(false);
+    let rows = runtime.composer_action_rows(false, false);
     for expected in [
         ComposerRow::Attach,
         ComposerRow::Plan,
@@ -23288,7 +23288,7 @@ fn a_parked_chat_offers_its_composer_and_pane_actions() {
             "expected {expected:?} enabled while parked, got {rows:?}"
         );
     }
-    assert!(runtime.can_fork(false));
+    assert!(runtime.can_fork(false, false));
     assert!(
         runtime
             .names_matching(side_question::COMMAND, true)
@@ -36097,7 +36097,7 @@ fn composer_actions_navigate_dismiss_and_ignore_stale_targets() {
     snapshot.capabilities.compact = true;
     // The menu lists its rows in a fixed order; opening it focuses the
     // first one that can be pressed.
-    let rows = |app: &Cagents| chat_runtime(app, card).composer_action_rows(false);
+    let rows = |app: &Cagents| chat_runtime(app, card).composer_action_rows(false, false);
     assert_eq!(
         rows(&app),
         [(ComposerRow::Fork, true), (ComposerRow::Compact, true)]
@@ -36120,7 +36120,7 @@ fn composer_actions_navigate_dismiss_and_ignore_stale_targets() {
     );
     assert!(
         chat_runtime(&app, card)
-            .composer_action_rows(true)
+            .composer_action_rows(true, false)
             .iter()
             .all(|(_, enabled)| !enabled)
     );
@@ -36197,7 +36197,7 @@ fn composer_menu_names_commands_and_skills_into_the_draft() {
     }];
     let entries = |app: &Cagents| {
         chat_runtime(app, card)
-            .composer_menu(false)
+            .composer_menu(false, false)
             .into_iter()
             .map(|(entry, enabled)| {
                 let label = match entry {
@@ -36348,7 +36348,7 @@ fn composer_menu_names_commands_and_skills_into_the_draft() {
 #[test]
 fn composer_menu_plan_row_enters_and_leaves_plan_mode() {
     let (mut app, card, target) = live_app_for(Provider::Claude, Some("composer-plan"));
-    let rows = |app: &Cagents| chat_runtime(app, card).composer_action_rows(false);
+    let rows = |app: &Cagents| chat_runtime(app, card).composer_action_rows(false, false);
     // Providers without a plan mode have no row for it.
     assert!(!rows(&app).iter().any(|(row, _)| *row == ComposerRow::Plan));
 
@@ -44551,7 +44551,7 @@ fn fork_is_offered_on_the_terms_its_press_is_taken() {
     snapshot.capabilities.branch = true;
     let fork = |app: &Cagents| {
         chat_runtime(app, card)
-            .composer_action_rows(false)
+            .composer_action_rows(false, false)
             .into_iter()
             .find(|(row, _)| *row == ComposerRow::Fork)
             .map(|(_, enabled)| enabled)
@@ -44562,7 +44562,7 @@ fn fork_is_offered_on_the_terms_its_press_is_taken() {
     let runtime = chat_runtime(&app, card);
     assert!(runtime.branch_picker);
     assert!(!runtime.commands.is_idle(), "the fork points are asked for");
-    assert!(!runtime.can_fork(false));
+    assert!(!runtime.can_fork(false, false));
     assert_eq!(fork(&app), Some(false));
     assert_eq!(app.chat_fork_target(card), None);
 }

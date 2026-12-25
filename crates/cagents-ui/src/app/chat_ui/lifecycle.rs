@@ -2715,13 +2715,12 @@ impl Cagents {
     }
 
     pub(in crate::app) fn chat_fork_target(&self, card: CardId) -> Option<Target> {
-        if self.workspace_holds_chat_start(card) {
-            return None;
-        }
         let Some(CardRuntime::Chat(runtime)) = self.cards.get(&card) else {
             return None;
         };
-        (!self.chat_start_pending(card) && runtime.can_fork(false)).then_some(runtime.target)
+        let waiting_for_workspace = self.workspace_holds_chat_start(card);
+        (!self.chat_start_pending(card) && runtime.can_fork(false, waiting_for_workspace))
+            .then_some(runtime.target)
     }
 
     pub(in crate::app) fn chat_changes_target(&self, card: CardId) -> Option<Target> {
