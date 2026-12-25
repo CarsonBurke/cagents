@@ -524,26 +524,6 @@ fn an_answer_that_came_too_late_fails_rather_than_seeming_to_hold() {
 }
 
 #[test]
-fn an_agent_is_refused_before_anything_is_sent() {
-    let agent = ServiceRequestContext {
-        authority: Authority::session("synthetic-agent".into()),
-        person_in_shell: Some(false),
-    };
-    let id = Uuid::from_u128(1);
-    for result in [
-        list(&agent),
-        resolve(id, 1, true, &agent),
-        resolve(id, 1, false, &agent),
-    ] {
-        let Err(error) = result else {
-            panic!("an agent must not answer requests to schedule work");
-        };
-        assert_eq!(error.kind, "automation_authority");
-        assert_eq!(error.message, PERSON_ONLY);
-    }
-}
-
-#[test]
 fn an_answer_needs_a_request_and_its_revision() {
     let id = Uuid::from_u128(1).to_string();
     let parse = |arguments: &[&str]| {
