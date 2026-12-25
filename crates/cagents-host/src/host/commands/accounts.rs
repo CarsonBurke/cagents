@@ -229,7 +229,7 @@ fn stop(accounts: &AccountSelection, spec: &Spec, account: &Account) -> Option<A
             .stopped_when_read(account, model, effort)
             .map(|cause| match cause {
                 Cause::SignIn => AdmissionBlock::LoginNeeded,
-                Cause::Usage | Cause::Capacity => out(),
+                Cause::Usage | Cause::Capacity | Cause::Connection => out(),
             }),
     }
 }
@@ -253,6 +253,8 @@ pub(super) fn select(
         forecast,
     } = select_from(definition, target, ceiling, override_account, &accounts)?;
     let account = accounts.select(&spec).map_err(RunError::Unavailable)?;
+    crate::host::account_lifecycle::admit_agent(host, &account)
+        .map_err(|error| RunError::Unavailable(error.message))?;
     let reservation = routing.reserve(
         &account,
         accounts.proposal().autonomous,

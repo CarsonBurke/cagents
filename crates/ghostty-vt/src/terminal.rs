@@ -103,6 +103,49 @@ impl<'cb> Terminal<'cb> {
         unsafe { ffi::ghostty_terminal_vt_write(self.as_raw(), data.as_ptr(), data.len()) }
     }
 
+    /// Whether the input so far ended between sequences and characters,
+    /// rather than partway through one.
+    pub fn at_ground(&self) -> Result<bool> {
+        self.get(Data::VT_GROUND)
+    }
+
+    /// Keeps up to `bytes` of an unfinished sequence for
+    /// [`Self::unfinished_input`], starting with the next write.
+    pub fn keep_unfinished_input(&mut self, bytes: usize) -> Result<()> {
+        self.set(Opt::CONTINUATION_MAX_BYTES, &bytes)
+    }
+
+    /// The bytes that bring another terminal's parser to where this one is
+    /// partway through a sequence or a character, without repeating anything
+    /// it already did. Empty between them. An invalid value when they were
+    /// not kept, or are longer than [`Self::keep_unfinished_input`] allowed.
+    pub fn unfinished_input(&self) -> Result<Vec<u8>> {
+        let copy = |buf: &mut [u8]| {
+            let mut len = 0;
+            // SAFETY: the terminal is live and `buf` is writable for its
+            // length.
+            let result = unsafe {
+                ffi::ghostty_terminal_continuation_buf(
+                    self.as_raw(),
+                    buf.as_mut_ptr(),
+                    buf.len(),
+                    &raw mut len,
+                )
+            };
+            from_result_with_len(result, len)
+        };
+        let mut unfinished = vec![0; 256];
+        let length = match copy(&mut unfinished) {
+            Err(Error::OutOfSpace { required }) => {
+                unfinished.resize(required, 0);
+                copy(&mut unfinished)?
+            }
+            result => result?,
+        };
+        unfinished.truncate(length);
+        Ok(unfinished)
+    }
+
     /// Resizes the grid, reflowing wrapped lines. The cell size in pixels
     /// answers size reports.
     pub fn resize(
@@ -813,6 +856,55 @@ mod tests {
         terminal.vt_write(b"\x1b]2;two\x07");
         assert_eq!(*titles.borrow(), ["one", "two"]);
         assert_eq!(*replies.borrow(), b"\x1b[0n");
+    }
+
+    #[test]
+    fn a_reference_moves_only_to_columns_known_to_be_in_its_row() {
+        use crate::error::Error;
+        let mut terminal = terminal(1 << 20);
+        terminal.vt_write(b"abcdefgh\r\nijklmnop");
+        let at = |x| {
+            terminal
+                .grid_ref(Point::Screen(PointCoordinate { x, y: 1 }))
+                .unwrap()
+        };
+        let last = at(7);
+        for column in 0..8 {
+            assert_eq!(
+                last.at_column(column).unwrap().cell().unwrap(),
+                at(column).cell().unwrap()
+            );
+        }
+        assert!(matches!(at(3).at_column(4), Err(Error::InvalidValue)));
+    }
+
+    #[test]
+    fn unfinished_input_brings_another_parser_to_the_same_place() {
+        let mut original = terminal(0);
+        original.keep_unfinished_input(1024).unwrap();
+        let title = format!("\x1b]2;{}", "t".repeat(500));
+        let cases: [(&[u8], &[u8]); 4] = [
+            (b"\x1b[3", b"1m"),
+            (b"\x1b", b"[1m"),
+            (&"界".as_bytes()[..2], &"界".as_bytes()[2..]),
+            (title.as_bytes(), b"\x07"),
+        ];
+        for (unfinished, rest) in cases {
+            original.vt_write(b"text");
+            assert!(original.at_ground().unwrap());
+            assert!(original.unfinished_input().unwrap().is_empty());
+            // A sequence can arrive a byte at a time.
+            for byte in unfinished {
+                original.vt_write(std::slice::from_ref(byte));
+            }
+            assert!(!original.at_ground().unwrap());
+            assert_eq!(original.unfinished_input().unwrap(), unfinished);
+            original.vt_write(rest);
+        }
+        original.vt_write(b"\x1b]2;");
+        original.vt_write(&[b't'; 2048]);
+        assert_eq!(original.unfinished_input(), Err(Error::InvalidValue));
+        assert_eq!(terminal(0).unfinished_input(), Err(Error::InvalidValue));
     }
 
     #[test]

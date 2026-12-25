@@ -414,6 +414,30 @@ fn pictures_stand_above_the_message_in_the_box_and_in_it_in_a_pane() {
     assert_eq!(prompt.text().trim_end(), "[Image 2]\nIn the box");
 }
 
+/// The key that closed a dialog over the box, pressed twice, sends nothing
+/// from it.
+#[test]
+fn a_key_that_closes_a_dialog_over_the_box_twice_sends_no_draft() {
+    let storage = tempfile::tempdir().unwrap();
+    let (mut app, _, card) = in_a_chat();
+    open_session_at(&mut app, storage.path().join("box.sqlite3"), "box-test");
+    let origin = app.card_keyboard_focus(card);
+    let mut window = Window::new(&mut app);
+    window.focus(&origin);
+    press(&mut window, [shortcut()]);
+    settle_clipboard(window.app, None);
+    write(&mut window, "Half a message");
+    let back = window.app.focus_after_dialog();
+    window.run(back);
+    assert_eq!(window.focused(), Some(composer(window.app)));
+    press(&mut window, [named(Named::Enter)]);
+    assert_eq!(text(window.app), "Half a message");
+
+    shown(window.app).composer_rests.set(None);
+    press(&mut window, [named(Named::Enter)]);
+    assert!(!window.app.quick_chat.is_shown(), "it is sent");
+}
+
 #[test]
 fn a_picture_opened_in_the_box_closes_with_it() {
     let (mut app, ..) = in_a_chat();
@@ -679,6 +703,13 @@ fn a_chat_refused_for_want_of_an_account_comes_back_to_the_box() {
     let (mut app, ..) = in_a_chat_with(Provider::Codex);
     let _ = app.account_ui.add_managed_fixture(Provider::Codex, 105);
     open_session_at(&mut app, storage.path().join("box.sqlite3"), "box-test");
+    drop(app.open_quick_chat());
+    let target = shown(&app).target;
+    drop(app.update(Message::ChatUi(Action::PermissionMode(
+        target,
+        "readOnly".into(),
+    ))));
+    assert!(shown(&app).draft_mode_chosen);
     let (card, _) = send(&mut app);
     let target = chat_runtime(&app, card).target;
     let receipt = app.chat_ui.capacity_routes[&target].receipt.clone();
@@ -691,6 +722,10 @@ fn a_chat_refused_for_want_of_an_account_comes_back_to_the_box() {
         },
     ))));
     comes_back(&mut app, card, "No account has usage left.");
+    assert!(
+        shown(&app).draft_mode_chosen,
+        "with the permissions picked for it"
+    );
 }
 
 #[test]

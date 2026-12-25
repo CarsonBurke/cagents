@@ -391,7 +391,11 @@ impl UpgradeSnapshot {
 
     pub fn stop(&mut self) -> Result<(), String> {
         self.family
-            .kill(std::time::Instant::now() + std::time::Duration::from_secs(10))
+            .kill(std::time::Instant::now() + std::time::Duration::from_secs(10))?;
+        if self.family.has_unstoppable() {
+            return Err("Could not close a terminal process of another user".into());
+        }
+        Ok(())
     }
 }
 

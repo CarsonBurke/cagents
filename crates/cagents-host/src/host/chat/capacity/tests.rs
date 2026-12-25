@@ -1152,8 +1152,8 @@ fn update_review_blocks_a_pending_return_after_the_provider_stops() {
     let (_directory, source, handle) = completed_writer(&host);
     assert!(!handle.owns_work());
     let mut state = host.lock().unwrap();
-    // The replacement failed after the provider closed. The original
-    // record still owns the pending handoff and its retry.
+    // The provider closed and its terminal is still starting, or may still
+    // run, so the original record owns the pending handoff.
     state
         .chats
         .get_mut(&source.id)
