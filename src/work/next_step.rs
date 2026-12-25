@@ -5,7 +5,7 @@
 //! and the phone say the same of it.
 
 use super::{
-    CheckOutcome, Checks, Item, PullRequest, PullRequestState, Review, checks_may_start,
+    CheckOutcome, Checks, Item, PullRequest, PullRequestState, Review, Session, checks_may_start,
     holders::{Contributor, SendBack, Standing},
 };
 use crate::agent_execution::directory::UsageLimit;
@@ -90,16 +90,15 @@ pub fn next_step(
         item.sessions
             .iter()
             .filter(|session| session.provider.is_some())
-            .map(|session| session.state)
     };
     // One that moved on to another conversation says nothing of this work.
     let holder = holder.filter(|holder| !holder.moved_on);
     let holder_is = |standing| holder.is_some_and(|holder| holder.state == standing);
-    if agents().any(|state| state.waits_on_user()) || holder_is(Standing::Waiting) {
+    if agents().any(|session| session.state.waits_on_user()) || holder_is(Standing::Waiting) {
         return Some(NextStep::NeedsYou(Need::Answer));
     }
     // Something an agent left running, such as a server, holds nothing up.
-    if agents().any(|state| state.goes_on())
+    if agents().any(Session::at_work)
         || holder.is_some_and(|holder| holder.state.at_work())
         || holder_is(Standing::Background)
     {
@@ -278,7 +277,7 @@ mod tests {
         agent::{ActivityState, Provider},
         agent_execution::Lineage,
         model::TerminalId,
-        work::{Head, HeadComparison, ItemKey, Read, Relation, Session},
+        work::{Head, HeadComparison, ItemKey, Read, Relation},
     };
 
     const NOW: u64 = 1_800_000_000_000;
@@ -545,6 +544,20 @@ mod tests {
             ..holder(Standing::Waiting)
         };
         assert_eq!(next_step(&ready(), Some(&moved_on), None, NOW), READY);
+
+        // One a usage limit stopped goes on once there is usage again, though
+        // subagents of its still work.
+        let mut limited = ready();
+        limited.sessions = vec![Session {
+            standing: Some(crate::agent::standing::Standing::Limited),
+            ..agent(ActivityState::Working)
+        }];
+        assert_eq!(
+            next_step(&limited, Some(&holder(Standing::Limited)), None, NOW),
+            Some(NextStep::UnderWay(Going::Limited(None)))
+        );
+        limited.sessions[0].state = ActivityState::Approval;
+        assert_eq!(alone(&limited), answer);
 
         // A shell says nothing of the work.
         let mut shell = ready();

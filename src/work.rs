@@ -93,6 +93,12 @@ impl Session {
         })
     }
 
+    /// Whether it is at work, as far as anyone can tell. One that a usage limit
+    /// stopped isn't, though subagents of its may go on.
+    pub fn at_work(&self) -> bool {
+        self.state.goes_on() && self.standing != Some(Standing::Limited)
+    }
+
     /// The same as the command line names it. A terminal where no agent has
     /// been observed has nothing to name.
     pub fn shown(&self) -> Option<Shown> {
