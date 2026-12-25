@@ -780,7 +780,7 @@ pub enum Message {
         result: Result<PullRequestCreationOutcome, PullRequestNotSent>,
     },
     RestorePullRequestDialog {
-        dialog: PullRequestDialog,
+        dialog: Box<PullRequestDialog>,
         generation: u64,
     },
     CancelDialog,

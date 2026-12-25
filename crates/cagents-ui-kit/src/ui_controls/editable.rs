@@ -843,6 +843,107 @@ mod tests {
         }
     }
 
+    /// What the form editor of `content` answers to `event` with the pointer
+    /// at `x`, once `content` has done it.
+    fn point_in_editor(
+        content: &mut widget::text_editor::Content<Renderer>,
+        tree: &mut Tree,
+        x: f32,
+        event: Event,
+    ) -> Vec<widget::text_editor::Action> {
+        let mut primary = PrimarySelection(String::new());
+        let actions = {
+            let mut editor = TextEditor::new("Message", &*content).on_action(|action| action);
+            point(&mut editor, tree, &mut primary, x, event)
+        };
+        for action in &actions {
+            content.perform(action.clone());
+        }
+        actions
+    }
+
+    fn editor_tree(content: &widget::text_editor::Content<Renderer>) -> Tree {
+        let editor = TextEditor::new("Message", content).on_action(|action| action);
+        Tree::new(&editor as &dyn Widget<widget::text_editor::Action, Theme, Renderer>)
+    }
+
+    #[test]
+    fn the_first_click_after_a_right_click_places_the_caret() {
+        use widget::text_editor::{Action, Content};
+
+        let mut content = Content::with_text("one line");
+        let mut tree = editor_tree(&content);
+        let right = pressed(mouse::Button::Right);
+        assert!(point_in_editor(&mut content, &mut tree, 1.0, right).is_empty());
+        let left = pressed(mouse::Button::Left);
+        let actions = point_in_editor(&mut content, &mut tree, 390.0, left);
+        assert!(matches!(actions[..], [Action::Click(_)]), "{actions:?}");
+        assert_eq!(content.cursor().position.column, "one line".len());
+    }
+
+    #[test]
+    fn shift_and_a_click_extend_the_selection_in_a_text_editor() {
+        use cosmic::iced::keyboard::{self, Modifiers};
+        use widget::text_editor::{Action, Content};
+
+        let (start, end) = (1.0, 390.0);
+        let modified = |held| Event::Keyboard(keyboard::Event::ModifiersChanged(held));
+        let released = || Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left));
+        let mut content = Content::with_text("one line");
+        let mut tree = editor_tree(&content);
+        let mut send = |x, event| {
+            let actions = point_in_editor(&mut content, &mut tree, x, event);
+            (actions, content.selection())
+        };
+
+        send(start, pressed(mouse::Button::Left));
+        send(start, released());
+        send(start, modified(Modifiers::SHIFT));
+        // The second press soon after the first is no double click.
+        for _ in 0..2 {
+            let (actions, selected) = send(end, pressed(mouse::Button::Left));
+            assert!(matches!(actions[..], [Action::Drag(_)]), "{actions:?}");
+            assert_eq!(selected.as_deref(), Some("one line"));
+            send(end, released());
+        }
+
+        // Held, it goes on as a drag.
+        send(end, pressed(mouse::Button::Left));
+        assert_eq!(send(start, moved(start)).1, None);
+        assert_eq!(send(end, moved(end)).1.as_deref(), Some("one line"));
+        send(end, released());
+
+        send(end, modified(Modifiers::empty()));
+        let (actions, selected) = send(end, pressed(mouse::Button::Left));
+        assert!(matches!(actions[..], [Action::Click(_)]), "{actions:?}");
+        assert_eq!(selected, None);
+    }
+
+    /// Every point of a word selects it, its outer letters' outer halves too,
+    /// where the caret lands on the word's edge.
+    #[test]
+    fn a_double_click_takes_only_the_word_under_it() {
+        use widget::text_editor::{Action, Content};
+
+        let mut carets = std::collections::BTreeSet::new();
+        for x in (1..90).step_by(2).map(|x| x as f32) {
+            let mut content = Content::with_text("foo bar");
+            let mut tree = editor_tree(&content);
+            // A press too late to be the second of a double click is a first.
+            let doubled = (0..20).any(|_| {
+                let press = pressed(mouse::Button::Left);
+                let actions = point_in_editor(&mut content, &mut tree, x, press);
+                matches!(actions[..], [Action::SelectWord])
+            });
+            assert!(doubled, "at {x}");
+            let caret = content.cursor().position.column;
+            let word = if caret <= 3 { "foo" } else { "bar" };
+            assert_eq!(content.selection().as_deref(), Some(word), "at {caret}");
+            carets.insert(caret);
+        }
+        assert!(carets.contains(&3) && carets.contains(&4), "{carets:?}");
+    }
+
     #[test]
     fn text_editor_drops_a_pending_paste_when_content_is_replaced() {
         use cosmic::iced::{

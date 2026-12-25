@@ -1463,12 +1463,24 @@ impl Cagents {
             .shared_project_recovery
             .reserve_read(project_id)
             .map(|request| (path.clone(), request));
+        // A main checkout kept apart from its Git directory may be named by
+        // nothing there, so a read of the project starts from the one known.
+        let checkout = self
+            .sidebar_model
+            .project(project_id)
+            .filter(|project| project.is_relocated() && project.repository == path)
+            .and_then(|project| project.primary.clone());
         // Shared adoption publishes the local checkout even when GitHub is
         // slow. The ordinary focused refresh reads its pull requests later.
         let read_github = shared.is_none();
         cosmic::task::future(async move {
             let read_cancel = cancellation.clone();
             let read = move || {
+                let path = checkout
+                    .filter(|checkout| {
+                        crate::project_location::is_primary_checkout(checkout, &path)
+                    })
+                    .unwrap_or(path);
                 load_project(
                     &path,
                     Some(project_id),
@@ -2654,6 +2666,7 @@ mod tests {
                     kind: ProjectKind::Git,
                 },
                 repository: None,
+                primary: None,
                 worktrees: Vec::new(),
                 canonical_paths: HashMap::new(),
                 github: availability(),

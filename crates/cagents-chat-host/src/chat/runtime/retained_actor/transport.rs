@@ -924,6 +924,22 @@ impl RemoteActor {
         remote.launch_account_scope = scope;
         actor
     }
+    /// The helper opens the frames of mail and of what cagents itself sends,
+    /// as an installed one does. Only before the proxy is shared.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(in crate::chat::runtime) fn fixture_opens_frames(&mut self) {
+        let remote = Arc::get_mut(&mut self.0).expect("the fixture proxy is unshared");
+        let record = &mut remote.identity.record;
+        let build = record
+            .build
+            .get_or_insert_with(|| registry::BuildIdentity::current(Kind::Native));
+        for capability in [
+            crate::agent_execution::mailbox::EVIDENCE_CAPABILITY,
+            crate::agent_execution::mailbox::CAGENTS_FRAMES_CAPABILITY,
+        ] {
+            build.capabilities.push(capability.into());
+        }
+    }
     /// A fixture proxy whose helper socket is `socket`. The in-process peer
     /// authenticates, because the fixture names this process as its holder.
     #[cfg(any(test, feature = "test-support"))]

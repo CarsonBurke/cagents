@@ -21,14 +21,47 @@ impl Application for Editor {
         // place that happens: doing it again from a navigation-state save went
         // through the shared settings writer, which migrated settings.toml as
         // a side effect of reading it.
-        let (settings, mut notice, settings_writable) = match settings::load(&flags.settings_path) {
-            Ok(settings) => (settings, None, true),
-            Err(error) => (AppSettings::default(), Some(error.to_string()), false),
+        let mut notice = None;
+        let mut owns_session = flags.owns_session;
+        let (settings, settings_writable) = match settings::load(&flags.settings_path) {
+            Ok(settings) => (settings, true),
+            Err(error) => {
+                // Settings that don't parse leave their folder fit to keep
+                // the tabs in. A path that was refused does not.
+                let refused = matches!(
+                    error,
+                    settings::SettingsError::Io(_) | settings::SettingsError::DirectoryUnavailable
+                );
+                add_notice(&mut notice, error.to_string());
+                if refused && owns_session {
+                    owns_session = false;
+                    add_notice(
+                        &mut notice,
+                        "Until this is fixed, ceditor doesn't reopen or save tabs. The tabs already saved are kept.".into(),
+                    );
+                }
+                (AppSettings::default(), false)
+            }
         };
-        let owns_session = flags.owns_session;
         let mut saved_session = crate::preferences::load_session(&flags.settings_path)
             .unwrap_or_else(|error| {
-                notice = Some(error);
+                add_notice(&mut notice, error.to_string());
+                if owns_session {
+                    let kept = matches!(error, crate::preferences::SessionError::Invalid(_))
+                        .then(|| crate::preferences::set_aside_session(&flags.settings_path).ok())
+                        .flatten();
+                    owns_session = kept.is_some();
+                    add_notice(
+                        &mut notice,
+                        match kept {
+                            Some(kept) => format!(
+                                "The saved tabs couldn't be reopened. The file that lists them is kept as {}.",
+                                kept.display()
+                            ),
+                            None => "The saved tabs couldn't be reopened. The file that lists them is left as it is, so tabs opened in this window won't be saved.".into(),
+                        },
+                    );
+                }
                 crate::preferences::Session::default()
             });
         if !owns_session {
@@ -38,29 +71,21 @@ impl Application for Editor {
             saved_session.paths.clear();
             saved_session.languages.clear();
             saved_session.active = None;
-        } else if settings_writable
-            && let Some(directory) = untitled_directory(&flags.settings_path)
-        {
+        } else if let Some(directory) = untitled_directory(&flags.settings_path) {
             migrate_untitled_names(&directory, &mut saved_session.paths);
         }
         if let Some(launch_notice) = flags.launch_notice {
-            notice = Some(match notice.take() {
-                Some(previous) => format!("{previous}\n{launch_notice}"),
-                None => launch_notice,
-            });
+            add_notice(&mut notice, launch_notice);
         }
         let language_server_assistance =
             crate::preferences::load_language_server_assistance(&flags.settings_path)
                 .unwrap_or_else(|error| {
-                    notice = Some(error);
+                    add_notice(&mut notice, error);
                     false
                 });
         let shortcuts =
             crate::preferences::load_shortcuts(&flags.settings_path).unwrap_or_else(|error| {
-                notice = Some(match notice.take() {
-                    Some(previous) => format!("{previous}\n{error}"),
-                    None => error,
-                });
+                add_notice(&mut notice, error);
                 crate::preferences::EditorShortcuts::default()
             });
         let shortcut_draft = shortcuts.clone();
@@ -74,13 +99,10 @@ impl Application for Editor {
                     language: None,
                     view: None,
                 }),
-                Err(error) => {
-                    let error = format!("Could not open the current directory: {error}");
-                    notice = Some(match notice {
-                        Some(previous) => format!("{previous}\n{error}"),
-                        None => error,
-                    });
-                }
+                Err(error) => add_notice(
+                    &mut notice,
+                    format!("Could not open the current directory: {error}"),
+                ),
             }
         }
         let protection_paths = startup_paths
@@ -88,10 +110,20 @@ impl Application for Editor {
             .map(|start| start.path.clone())
             .chain(targets.iter().map(|target| target.path.clone()))
             .collect::<Vec<_>>();
-        if let Err(error) =
-            cagents::worktree_cleanup::complete_standalone_editor_protection(&protection_paths)
-        {
-            notice = Some(format!("Cannot safely open editor folders yet: {error}"));
+        if let Err(error) = (flags.protect_folders)(&protection_paths) {
+            add_notice(
+                &mut notice,
+                format!(
+                    "No tabs were opened, because ceditor couldn't protect their folders from worktree cleanup: {error}"
+                ),
+            );
+            if owns_session {
+                owns_session = false;
+                add_notice(
+                    &mut notice,
+                    "The saved tabs are kept and reopen next time. Tabs opened in this window won't be saved.".into(),
+                );
+            }
             startup_paths.clear();
             targets.clear();
         }
@@ -180,11 +212,11 @@ impl Application for Editor {
                 if flags.notification_window.is_some()
                     && let Err(error) = observer.start()
                 {
-                    app.notice = Some(error);
+                    app.push_notice(error);
                 }
                 app.notifications.observer = observer;
             }
-            Err(error) => app.notice = Some(format!("Review activation unavailable: {error}")),
+            Err(error) => app.push_notice(format!("Review activation unavailable: {error}")),
         }
         let mut tasks = vec![
             app.notifications
@@ -196,6 +228,10 @@ impl Application for Editor {
             app.lsp_next(),
             app.load_checkout_journal(),
         ];
+        if !cagents::device::is_remote() {
+            // So that the first commit needn't wait for it.
+            std::thread::spawn(cagents::account::probe::ask_shell);
+        }
         tasks.push(app.sync_window_title());
         tasks.push(app.next_launch_request());
         // What the command line named opens after the saved tabs, beside
@@ -745,7 +781,7 @@ impl Application for Editor {
                     }
                     task
                 }
-                Message::SaveClose => {
+                action @ (Message::SaveClose | Message::OverwriteClose) => {
                     let Some(card) = self.closing.filter(|id| {
                         self.tab(*id)
                             .is_some_and(|tab| tab.runtime.can_save() || self.saves_as(tab))
@@ -776,7 +812,7 @@ impl Application for Editor {
                     self.close_confirmed = true;
                     self.update(Message::Repository(RepositoryAction::Save {
                         card,
-                        overwrite: false,
+                        overwrite: matches!(action, Message::OverwriteClose),
                     }))
                 }
                 Message::DiscardClose => {
@@ -1271,6 +1307,20 @@ impl Application for Editor {
                             })
                         {
                             tasks.push(self.request_close(id));
+                        } else if self.close_confirmed
+                            && self.closing == Some(id)
+                            && self.tab(id).is_some_and(|tab| {
+                                !tab.runtime.is_saving() && tab.runtime.blocks_navigation()
+                            })
+                        {
+                            // The save was refused or failed: ask afresh.
+                            self.close_confirmed = false;
+                            if let Some(focus) = self.close_prompt_focus(id) {
+                                tasks.push(
+                                    iced::widget::operation::focus(widget::Id::new(focus))
+                                        .map(cosmic::Action::App),
+                                );
+                            }
                         } else if self.closing.is_none() {
                             if let Some(tab) = self.tab_mut(id) {
                                 tasks.push(repository_task(tab.runtime.refresh_visible(id)));
@@ -1522,7 +1572,7 @@ impl Application for Editor {
                                     cagents::repository::selection_pathspecs(&request.tracked);
                                 paths.extend(request.untracked.iter().cloned());
                                 let result = tokio::task::spawn_blocking(move || {
-                                    Index::new(&RepositoryService::system("git"))
+                                    Index::new(&changing_git())
                                         .discard_undoably(&request, &CancellationToken::default())
                                 })
                                 .await
@@ -1615,7 +1665,7 @@ impl Application for Editor {
                             cosmic::task::future(async move {
                                 let submitted = message.clone();
                                 let result = tokio::task::spawn_blocking(move || {
-                                    let service = RepositoryService::system("git");
+                                    let service = changing_git();
                                     HistoryMutations::new(&service).commit_shown(
                                         &CommitRequest { worktree, message },
                                         amend,
@@ -1662,7 +1712,7 @@ impl Application for Editor {
                             };
                             cosmic::task::future(async move {
                                 let result = tokio::task::spawn_blocking(move || {
-                                    RepositoryService::system("git").push(
+                                    changing_git().push(
                                         &PushRequest {
                                             worktree,
                                             branch,
@@ -2903,6 +2953,13 @@ impl Application for Editor {
             let tab = self.tab(id)?;
             let untitled_note = self.tab_is_untitled(tab) && self.untitled_has_content(id);
             let deleted = tab.deleted && tab.runtime.blocks_navigation();
+            let overwrites = self.closing_overwrites(tab);
+            let newer = tab.runtime.newer_on_disk().filter(|_| overwrites);
+            let notice: Option<std::borrow::Cow<'_, str>> = match (newer, tab.runtime.save_error())
+            {
+                (Some(newer), Some(error)) => Some(format!("{newer} {error}").into()),
+                (newer, error) => newer.or(error).map(Into::into),
+            };
             let ready =
                 !tab.runtime.blocks_navigation() && tab.mutation.is_none() && !untitled_note;
             let mut controls = vec![
@@ -2936,10 +2993,20 @@ impl Application for Editor {
                         } else if deleted {
                             "Save as…"
                         } else {
-                            "Save and close"
+                            tab.runtime.closing_save().label()
                         })
-                        .id(widget::Id::new("ceditor.close.save"))
-                        .on_press(Message::SaveClose)
+                        // Its own control, so that a second Enter meant for
+                        // Save doesn't press what takes its place.
+                        .id(widget::Id::new(if overwrites {
+                            "ceditor.close.overwrite"
+                        } else {
+                            "ceditor.close.save"
+                        }))
+                        .on_press(if overwrites {
+                            Message::OverwriteClose
+                        } else {
+                            Message::SaveClose
+                        })
                         .into(),
                     );
                 }
@@ -2953,11 +3020,13 @@ impl Application for Editor {
                             "Keep your unsaved edits?"
                         } else if ready {
                             "Close tab?"
+                        } else if overwrites {
+                            "Overwrite the file on disk?"
                         } else {
                             "Finish saving before closing"
                         })
                         .into(),
-                        widget::text::body(tab.runtime.save_error().unwrap_or(
+                        widget::text::body(notice.unwrap_or_else(|| {
                             if tab.mutation.is_some() {
                                 "A Git operation is still running."
                             } else if untitled_note {
@@ -2968,8 +3037,9 @@ impl Application for Editor {
                                 "The tab is ready to close."
                             } else {
                                 "This file has unsaved changes or an unfinished save."
-                            },
-                        ))
+                            }
+                            .into()
+                        }))
                         .into(),
                         widget::row::with_children(controls).spacing(8).into(),
                     ])

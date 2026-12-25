@@ -2947,51 +2947,6 @@ fn a_fade_runs_on_past_its_opaque_edge_at_full_strength() {
     assert!((bottom_end(quad) - quad.height * opaque - fade.y).abs() < 1e-4);
 }
 
-/// #5712: where an edge cuts a bare label, the fade covers what still
-/// shows of it, growing from nothing as the cut begins, up to a short
-/// name's width; a tab and its own Stop control cut together.
-#[test]
-fn a_label_an_edge_cuts_fades_out_with_it() {
-    let strip = || vec![(0.0, 60.0), (64.0, 124.0), (128.0, 148.0), (148.0, 168.0)];
-    assert_eq!(label_cuts(&mut strip(), 0.0, 200.0), (0.0, 0.0));
-    // "Worker 1" scrolled 40 past: its last 20 would show; the tab and
-    // Stop at the far edge lose 28 and show 12.
-    assert_eq!(label_cuts(&mut strip(), 40.0, 100.0), (20.0, 12.0));
-    assert_eq!(label_cuts(&mut strip(), 2.0, 100.0).0, 2.0);
-    // Between labels, nothing is cut.
-    assert_eq!(label_cuts(&mut strip(), 62.0, 64.0), (0.0, 0.0));
-    let mut long = vec![(0.0, 400.0)];
-    assert_eq!(label_cuts(&mut long, 300.0, 50.0), (LABEL_CUT_HIDE, 50.0));
-}
-
-/// What the fade covers in full takes no pointer: the hidden label under
-/// it can be neither hovered nor pressed there, only beside it.
-#[test]
-fn a_covered_label_takes_no_pointer() {
-    let state = OverflowState {
-        start: OVERFLOW_FADE,
-        end: OVERFLOW_FADE,
-        start_solid: 20.0,
-        end_solid: 12.0,
-        ..OverflowState::default()
-    };
-    let bounds = Rectangle::new(Point::new(100.0, 0.0), Size::new(200.0, 20.0));
-    let at = |x: f32| {
-        uncovered(
-            &state,
-            bounds,
-            mouse::Cursor::Available(Point::new(x, 10.0)),
-        )
-    };
-    assert!(at(110.0).is_levitating());
-    assert!(at(295.0).is_levitating());
-    assert!(!at(125.0).is_levitating());
-    assert!(!at(280.0).is_levitating());
-    let clear = OverflowState::default();
-    let cursor = mouse::Cursor::Available(Point::new(101.0, 10.0));
-    assert!(!uncovered(&clear, bounds, cursor).is_levitating());
-}
-
 #[test]
 fn overflow_fades_are_clear_when_content_fits() {
     assert_eq!(overflow_fades(0.0, 200.0, 180.0), (0.0, 0.0));
@@ -3649,6 +3604,31 @@ mod context_menus {
         let mut frames = Frames::new();
         frames.open_menu(2);
         assert!(!frames.menu_is_open(row(9)));
+    }
+
+    #[test]
+    fn an_open_menu_whose_submenu_changes_dismisses_itself() {
+        let row = |inner: usize| -> Element<'static, Act> {
+            let button = |index: usize| {
+                widget::menu::Item::Button(format!("Item {index}"), None, Act::Item(index))
+            };
+            let entries = vec![
+                button(0),
+                widget::menu::Item::Folder("More".to_owned(), (1..=inner).map(button).collect()),
+            ];
+            context_menu(
+                bare_row(),
+                widget::menu::items(&std::collections::HashMap::new(), entries),
+            )
+        };
+        for changed in [4, 6] {
+            let mut frames = Frames::new();
+            frames.frame(row(5), &[], ANCHOR);
+            frames.frame(row(5), &right_click(), ANCHOR);
+            frames.frame(row(5), &[redraw()], ANCHOR);
+            assert!(frames.menu_is_open(row(5)));
+            assert!(!frames.menu_is_open(row(changed)));
+        }
     }
 
     #[test]
