@@ -2067,18 +2067,21 @@ impl RowStatus {
 
 /// How a run stands, as a row's status. The agent that runs it is known
 /// here only by its ID, an address rather than a name, so it is not said.
+///
+/// The state is the one the command printed, and nothing updates it: a run
+/// it left accepted may have finished since, so the row says what stays true.
 fn run_status(run: &Run) -> RowStatus {
-    let Some(state) = run.state else {
-        return RowStatus::plain("Launch accepted", disclosure::Mark::Pending);
-    };
-    let mut status = match state {
-        State::Failed => RowStatus::error(state_phrase(state)).quiet(),
-        State::Interrupted => RowStatus::warning(state_phrase(state)),
-        State::Cancelled => RowStatus::warning(state_phrase(state)),
-        State::Running => RowStatus::live(state_phrase(state)).quiet(),
-        State::Accepted => RowStatus::plain(state_phrase(state), disclosure::Mark::Pending),
-        State::Waiting => RowStatus::live(state_phrase(state)),
-        State::Succeeded => {
+    let mut status = match run.state {
+        None | Some(State::Accepted) => {
+            RowStatus::plain("Launch accepted", disclosure::Mark::Pending)
+        }
+        Some(state @ State::Failed) => RowStatus::error(state_phrase(state)).quiet(),
+        Some(state @ (State::Interrupted | State::Cancelled)) => {
+            RowStatus::warning(state_phrase(state))
+        }
+        Some(state @ State::Running) => RowStatus::live(state_phrase(state)).quiet(),
+        Some(state @ State::Waiting) => RowStatus::live(state_phrase(state)),
+        Some(state @ State::Succeeded) => {
             RowStatus::plain(state_phrase(state), disclosure::Mark::Finished).quiet()
         }
     };

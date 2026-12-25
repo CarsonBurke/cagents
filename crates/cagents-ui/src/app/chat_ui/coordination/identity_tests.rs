@@ -985,12 +985,24 @@ fn a_delivered_message_is_marked_as_a_finished_step_and_a_queued_one_says_so() {
     let queued = received(Arrival::WhenIdle).trailing(None);
     assert_eq!(queued.detail.as_deref(), Some("queued"));
     assert_eq!(queued.mark, Some(disclosure::Mark::Pending));
-    // So does an agent's run that hasn't begun, which may wait for hours.
+}
+
+/// A start's output keeps the state its run had then. The run may have
+/// finished since, so a row never says it is still queued.
+#[test]
+fn a_run_its_command_left_accepted_reads_as_one_with_no_state() {
     let accepted = run_status(&Run {
         state: Some(State::Accepted),
         ..Run::default()
     });
-    assert_eq!(accepted.trailing(None), queued);
+    let unknown = run_status(&Run::default());
+    assert_eq!(accepted.told(), "Launch accepted");
+    assert_eq!(accepted.told(), unknown.told());
+    assert_eq!(accepted.trailing(None), unknown.trailing(None));
+    assert_eq!(
+        accepted.trailing(None).mark,
+        Some(disclosure::Mark::Pending)
+    );
 }
 
 /// #8210: every state a row tells in words also has a mark, or is a
