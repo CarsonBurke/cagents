@@ -1042,6 +1042,11 @@ impl Cagents {
                 entry.disposition
             } {
                 Disposition::Pending => "Checking for the existing terminal…",
+                Disposition::Dormant
+                    if crate::upgrade::is_worktree_setup_recipe(&entry.source.launch) =>
+                {
+                    "Not connected. Reconnect checks for the original terminal. cagents starts a worktree's setup commands only once. To run them again, open a new terminal and enter `cagents work setup run .`"
+                }
                 // The disabled relaunch says why only to assistive technology.
                 Disposition::Dormant if entry.show_relaunch && relaunch_plan.is_err() => {
                     "Not connected. Reconnect checks for the original terminal. cagents can't restart this agent, because its saved command may reopen a chat the agent has since left."

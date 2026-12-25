@@ -914,7 +914,10 @@ impl Cagents {
                                 crate::ui_controls::button::secondary(retry_label)
                                     .id(card_control_id(id, "retry"))
                                     .name(format!("{retry_label} {}", labels.type_label))
-                                    .disabled_reason(terminal_failure::RETRY_UNAVAILABLE)
+                                    .disabled_reason(
+                                        self.terminal_retry_refusal(id)
+                                            .unwrap_or(terminal_failure::RETRY_UNAVAILABLE),
+                                    )
                                     .into(),
                             ] } else {
                                 let mut controls = Vec::new();

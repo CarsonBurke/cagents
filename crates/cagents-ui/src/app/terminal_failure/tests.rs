@@ -1869,3 +1869,88 @@ fn a_disconnected_console_says_its_agent_still_runs_and_why() {
     let shown = labels(&app);
     assert!(says(&shown, "the second reason"), "{shown:?}");
 }
+/// The daemon starts a worktree's setup commands once. A pane whose terminal
+/// didn't open, was lost or has ended names the command that runs them, and
+/// never offers to run the saved one again.
+#[test]
+fn setup_terminals_name_the_command_that_runs_them_again() {
+    let (mut app, card, _) = app_and_session();
+    let recipe = crate::worktree_setup::launch_recipe("/repo-feature".into(), "npm ci".into());
+    let CardKind::Terminal(session) = &mut app.card_state_mut(card).unwrap().kind else {
+        unreachable!()
+    };
+    session.launch = recipe.clone();
+    session.continuity = TerminalContinuity::RelaunchAvailable {
+        recipe: recipe.clone(),
+        last_exit: None,
+    };
+
+    // An older daemon's refusal, and a start that failed halfway.
+    for reason in [
+        "Worktree setup was interrupted; review and explicitly resume it instead of replaying its saved recipe",
+        "terminal worker failed to start",
+    ] {
+        app.fail_terminal_creation(card, reason, true);
+        let Some(CardRuntime::Failed(failure)) = app.cards.get(&card) else {
+            unreachable!()
+        };
+        assert_eq!(
+            failure.creation_guidance(),
+            Some(SETUP_NOT_STARTED_GUIDANCE)
+        );
+        // Retry can still attach to a start that went on, or start one whose
+        // commands are trusted again.
+        assert_eq!(rendered_button(&app, card, "Retry"), Some((true, None)));
+        assert_eq!(
+            rendered_button(&app, card, "Open new terminal"),
+            Some((true, None))
+        );
+    }
+    // This daemon's own reason already names it.
+    app.fail_terminal_creation(
+        card,
+        "The setup commands didn't start. Enter `cagents work setup run .`",
+        true,
+    );
+    let Some(CardRuntime::Failed(failure)) = app.cards.get(&card) else {
+        unreachable!()
+    };
+    assert_eq!(failure.creation_guidance(), None);
+    // The copied details don't quote that reason, so they name it too.
+    let details = app.terminal_details(card).unwrap();
+    assert_eq!(details.code, SETUP_NOT_STARTED);
+    assert_eq!(details.consequence, SETUP_NOT_STARTED_GUIDANCE);
+
+    // Its daemon is gone, so nothing says how far it got.
+    app.fail_runtime(card, TERMINAL_NOT_HOSTED.into());
+    assert_eq!(
+        app.terminal_details(card).unwrap().consequence,
+        SETUP_RUNS_ONCE
+    );
+    assert_eq!(
+        rendered_button(&app, card, "Retry"),
+        Some((false, Some(SETUP_RUNS_ONCE.to_owned())))
+    );
+    assert_eq!(
+        rendered_button(&app, card, "Open new terminal"),
+        Some((true, None))
+    );
+
+    // It ended, however it went.
+    let CardKind::Terminal(session) = &mut app.card_state_mut(card).unwrap().kind else {
+        unreachable!()
+    };
+    session.continuity = TerminalContinuity::RelaunchAvailable {
+        recipe,
+        last_exit: Some(crate::model::TerminalExit {
+            code: Some(1),
+            signal: None,
+            occurred_at_unix_ms: 1,
+        }),
+    };
+    let ended = session.clone();
+    assert!(super::super::fresh_terminal_relaunch(&ended).is_err());
+    let relaunch = app.terminal_relaunch(card, &ended);
+    assert_eq!(relaunch.label(), "Open new terminal");
+    assert_eq!(relaunch.explanation(&ended), SETUP_RUNS_ONCE);
+}

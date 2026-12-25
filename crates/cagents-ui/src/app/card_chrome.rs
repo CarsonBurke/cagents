@@ -1316,7 +1316,12 @@ impl Cagents {
             Some(CardKind::Terminal(session)) if account::login::is_codex_browser(&session.launch)
         ) && account::login::callback_failed(reason))
         .then(|| self.browser_sign_in_busy(card));
-        let failure = terminal_failure::creation_failure(reason, login_busy);
+        let setup = matches!(
+            self.card_state(card).map(|state| &state.kind),
+            Some(CardKind::Terminal(session))
+                if crate::upgrade::is_worktree_setup_recipe(&session.launch)
+        );
+        let failure = terminal_failure::creation_failure(reason, login_busy, setup);
         self.sidebar_state.clear_agent_activity(card);
         self.mark_runtime_failed(card, failure.message().to_owned());
         self.cards.insert(card, CardRuntime::Failed(failure));

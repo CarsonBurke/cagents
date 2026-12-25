@@ -801,8 +801,7 @@ impl Cagents {
                     self.status = Some(notice);
                 }
                 if let Some(command) = prepared.command {
-                    return self
-                        .add_terminal_recipe(worktree_setup_launch_recipe(worktree, command));
+                    return open_setup_terminal(worktree, command);
                 }
                 Task::none()
             }
@@ -817,6 +816,39 @@ impl Cagents {
                 Task::none()
             }
         }
+    }
+
+    /// Opens the setup terminal under the ID reserved for it, or says how to
+    /// run the commands without it.
+    pub(super) fn finish_setup_terminal_reservation(
+        &mut self,
+        recipe: LaunchRecipe,
+        id: Result<TerminalId, String>,
+    ) -> Task<Message> {
+        let error = match id {
+            Ok(id) => {
+                let mut opened = false;
+                let task = self.add_terminal_recipe_as(recipe, |_| {
+                    opened = true;
+                    id
+                });
+                if opened {
+                    return task;
+                }
+                // Why no pane could open here, which this notice gives.
+                self.status.take().map(TransientNotice::into_text)
+            }
+            Err(error) => Some(error),
+        };
+        let mut notice = TransientNotice::warning(
+            Raised::Asked,
+            "The worktree's setup commands didn't start. To run them, open a terminal in the worktree and enter `cagents work setup run .`",
+        );
+        if let Some(error) = error {
+            notice = notice.with_cause(error);
+        }
+        self.status = Some(notice);
+        Task::none()
     }
 
     /// Resolves the dialog's request, keeping it open until Git answers.
@@ -1431,33 +1463,34 @@ fn load_worktree_refs_task(
     })
 }
 
-/// Builds the canonical setup terminal recipe marked with
-/// `CAGENTS_WORKTREE_SETUP=1` so upgrade/recovery never replays it automatically.
-pub(super) fn worktree_setup_launch_recipe(
-    working_directory: PathBuf,
-    command: String,
-) -> LaunchRecipe {
-    let mut environment = BTreeMap::new();
-    environment.insert("CAGENTS_WORKTREE_SETUP".to_owned(), "1".to_owned());
-    let unset_environment = [
-        "GIT_DIR",
-        "GIT_WORK_TREE",
-        "GIT_INDEX_FILE",
-        "GIT_COMMON_DIR",
-        "GIT_OBJECT_DIRECTORY",
-        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-        "GIT_PREFIX",
-    ]
-    .into_iter()
-    .map(str::to_owned)
-    .collect();
-    LaunchRecipe {
-        program: "/bin/sh".to_owned(),
-        arguments: vec!["-c".to_owned(), command],
-        working_directory,
-        environment,
-        unset_environment,
-    }
+/// Opens the terminal that runs the setup `command` in `worktree`, once the
+/// daemon that will run it has reserved its ID. A daemon starts setup commands
+/// only under an ID it reserved itself and hasn't used, so the pool's, which
+/// can be empty or an earlier daemon's, won't do.
+pub(super) fn open_setup_terminal(worktree: PathBuf, command: String) -> Task<Message> {
+    let recipe = Box::new(crate::worktree_setup::launch_recipe(worktree, command));
+    cosmic::task::future(async move {
+        let id = tokio::task::spawn_blocking(reserve_setup_terminal)
+            .await
+            .map_err(|error| error.to_string())
+            .and_then(|reserved| reserved);
+        Message::SetupTerminalReserved { recipe, id }
+    })
+}
+
+/// An ID for a setup terminal, reserved by the daemon of the device the window
+/// shows, which is where its worktrees are made.
+fn reserve_setup_terminal() -> Result<TerminalId, String> {
+    crate::terminal::connect_ready_daemon_at(
+        crate::device::registry().primary(),
+        crate::notifications::Application::Cagents,
+    )
+    .map_err(|error| error.to_string())?
+    .client
+    .reserve_terminal_ids()
+    .map_err(|error| error.to_string())?
+    .pop()
+    .ok_or_else(|| "The background service reserved no terminal.".to_owned())
 }
 
 /// What setup did besides starting its terminal, when it did anything or
@@ -3535,12 +3568,64 @@ mod tests {
         assert!(dialog.setup_intent().is_none());
         assert!(fixture.app.worktree_dialog_view().is_some());
 
-        let recipe = worktree_setup_launch_recipe(
+        let recipe = crate::worktree_setup::launch_recipe(
             PathBuf::from("/tmp/worktree"),
             "mise trust && npm ci".into(),
         );
         assert!(crate::upgrade::is_worktree_setup_recipe(&recipe));
         assert_eq!(recipe.program, "/bin/sh");
         assert_eq!(recipe.arguments, vec!["-c", "mise trust && npm ci"]);
+    }
+
+    /// The daemon starts setup commands only under the ID it just reserved
+    /// for them, never one from the pool.
+    #[test]
+    fn setup_commands_open_in_the_terminal_reserved_for_them() {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let pooled = TerminalId::new();
+        app.terminal_ids
+            .reserved(crate::device::DeviceKey::Primary, vec![pooled]);
+        let reserved = TerminalId::new();
+        let recipe = crate::worktree_setup::launch_recipe("/elsewhere".into(), "npm ci".into());
+        drop(app.update(Message::SetupTerminalReserved {
+            recipe: Box::new(recipe.clone()),
+            id: Ok(reserved),
+        }));
+
+        let opened = app.workspace.focused().unwrap();
+        let CardKind::Terminal(session) = &app.card_state(opened).unwrap().kind else {
+            panic!("setup opens in a terminal");
+        };
+        assert_eq!(session.id, reserved);
+        assert_eq!(session.launch, recipe);
+        assert_eq!(app.new_terminal_id(), pooled);
+    }
+
+    /// Without a daemon to reserve an ID, or a workspace to open the terminal
+    /// in, no pane opens and the notice names the command that runs them.
+    #[test]
+    fn setup_commands_without_a_reserved_terminal_say_how_to_run_them() {
+        for (held, id) in [
+            (false, Err("the device can't be reached".to_owned())),
+            (true, Ok(TerminalId::new())),
+        ] {
+            let mut app = crate::app::tests::context_inspector_test_app(false);
+            if held {
+                app.set_workspace_reopening(Some(
+                    crate::app::shared_views::WorkspaceReopening::Unverified,
+                ));
+            }
+            let cards = app.durable.cards.len();
+            drop(app.update(Message::SetupTerminalReserved {
+                recipe: Box::new(crate::worktree_setup::launch_recipe(
+                    "/elsewhere".into(),
+                    "npm ci".into(),
+                )),
+                id,
+            }));
+            assert_eq!(app.durable.cards.len(), cards);
+            let notice = &app.notices.entries.back().expect("a notice").notice;
+            assert!(notice.message.contains("cagents work setup run ."));
+        }
     }
 }

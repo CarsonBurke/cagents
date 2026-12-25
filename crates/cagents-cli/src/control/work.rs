@@ -539,25 +539,13 @@ fn setup(
                     ),
                 });
             };
-            let mut command = std::process::Command::new("/bin/sh");
-            command.arg("-c").arg(recipe).current_dir(&worktree);
-            for key in [
-                "GIT_DIR",
-                "GIT_WORK_TREE",
-                "GIT_INDEX_FILE",
-                "GIT_COMMON_DIR",
-                "GIT_OBJECT_DIRECTORY",
-                "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-                "GIT_PREFIX",
-            ] {
-                command.env_remove(key);
-            }
-            let output = command.output().map_err(|error| {
-                AppError::new(
-                    "work_setup_failed",
-                    format!("Failed to launch worktree setup command: {error}"),
-                )
-            })?;
+            let output =
+                run_setup_commands(recipe, &worktree, !human_output()).map_err(|error| {
+                    AppError::new(
+                        "work_setup_failed",
+                        format!("Failed to launch worktree setup command: {error}"),
+                    )
+                })?;
             let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
             let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
             let exit_code = output.status.code();
@@ -578,16 +566,6 @@ fn setup(
                 };
                 return Err(AppError::new("work_setup_failed", message));
             }
-            let mut lines = vec![format!(
-                "Completed worktree setup in {} ({} copied, {} skipped, {} missing)",
-                worktree.display(),
-                prepared.copied.len(),
-                prepared.skipped_paths.len(),
-                prepared.missing_patterns.len()
-            )];
-            if !stdout.trim().is_empty() {
-                lines.push(stdout.trim_end().to_owned());
-            }
             Ok(CommandOutput {
                 command: "work.setup.run",
                 data: json!({
@@ -601,10 +579,49 @@ fn setup(
                     "stderr": stderr,
                     "prepared": prepared,
                 }),
-                human: lines.join("\n"),
+                human: format!(
+                    "Completed worktree setup in {} ({} copied, {} skipped, {} missing)",
+                    worktree.display(),
+                    prepared.copied.len(),
+                    prepared.skipped_paths.len(),
+                    prepared.missing_patterns.len()
+                ),
             })
         }
     }
+}
+
+/// Runs the prepared setup `recipe` in `worktree`. Its output is the caller's
+/// own, and so is a terminal's input, as in the app's setup terminal, unless
+/// `captured` for `--json`, which prints one result at the end.
+fn run_setup_commands(
+    recipe: &str,
+    worktree: &Path,
+    captured: bool,
+) -> std::io::Result<std::process::Output> {
+    use std::{io::IsTerminal as _, process::Stdio};
+    let mut command = std::process::Command::new("/bin/sh");
+    command.arg("-c").arg(recipe).current_dir(worktree);
+    for key in [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_COMMON_DIR",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_PREFIX",
+    ] {
+        command.env_remove(key);
+    }
+    if !captured {
+        // An agent's shell can hold an open input that never says anything, and
+        // a script's may be its own list: only somebody at a terminal answers.
+        if std::io::stdin().is_terminal() {
+            command.stdin(Stdio::inherit());
+        }
+        command.stdout(Stdio::inherit()).stderr(Stdio::inherit());
+    }
+    command.output()
 }
 
 fn remove(

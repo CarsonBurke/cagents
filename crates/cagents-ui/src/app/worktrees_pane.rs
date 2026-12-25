@@ -426,10 +426,7 @@ mod tests {
             vec![],
         ));
         let card = app.durable.cards[0].id;
-        let recipe = super::super::worktree_dialog::worktree_setup_launch_recipe(
-            "/repo-feature".into(),
-            "npm ci".into(),
-        );
+        let recipe = crate::worktree_setup::launch_recipe("/repo-feature".into(), "npm ci".into());
         let ended = |code| TerminalContinuity::RelaunchAvailable {
             recipe: recipe.clone(),
             last_exit: Some(terminal_exit(code, None)),
