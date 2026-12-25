@@ -1343,6 +1343,10 @@ pub(super) struct State {
     filed_turn: filed_turn::State,
     /// The session links being looked for, by the ID or start of one in them.
     session_links_sought: HashSet<String>,
+    /// The chat this window opened for a pull request when no open chat worked
+    /// on it, so further quotes and questions for that pull request return to
+    /// the same chat while it stays open and accepts messages.
+    pull_request_chats: HashMap<ask_about_pull_request::PullRequestChatKey, CardId>,
 }
 impl Default for State {
     fn default() -> Self {
@@ -1428,6 +1432,7 @@ impl Default for State {
             dictation: dictation::Shared::default(),
             filed_turn: filed_turn::State::default(),
             session_links_sought: HashSet::new(),
+            pull_request_chats: HashMap::new(),
         }
     }
 }
@@ -1506,6 +1511,7 @@ impl State {
             move_notes,
             start_first,
             choosing_continue,
+            pull_request_chats,
             // Handled by `chat_forget`, `forget_saved_chat_draft`, and the
             // phase/abandonment transition in `chat_discard`:
             phases: _,
@@ -1596,6 +1602,7 @@ impl State {
         move_notes.remove(&card);
         start_first.remove(&card);
         choosing_continue.remove(&card);
+        pull_request_chats.retain(|_, remembered| *remembered != card);
     }
 
     #[cfg(test)]
