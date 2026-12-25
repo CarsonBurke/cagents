@@ -211,6 +211,13 @@ pub(crate) fn write_protected(root: &Root, relative_path: &Path) -> bool {
         .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().readonly())
 }
 
+/// Whether the save target has other names. Replacing one of them changes the
+/// file's version under a save of another, so they are saved one by one.
+pub(crate) fn hard_linked(root: &Root, relative_path: &Path) -> bool {
+    fs_safety::metadata_beneath(root, relative_path)
+        .is_ok_and(|metadata| metadata.is_file() && metadata.nlink() > 1)
+}
+
 /// The hash of what is at `relative_path` now, unless it is no file the
 /// editor would open.
 pub(crate) fn content_hash(root: &Root, relative_path: &Path) -> Option<blake3::Hash> {

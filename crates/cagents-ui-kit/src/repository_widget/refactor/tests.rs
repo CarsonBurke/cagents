@@ -464,6 +464,31 @@ async fn a_save_in_another_pane_follows_the_files_being_written() {
     assert!(!notes.is_dirty() && notes.save_error().is_none());
 }
 
+/// Changes each of `paths` beneath `root` from "one" to "two".
+fn writer<'a>(root: &Path, paths: impl IntoIterator<Item = &'a str>) -> Writer {
+    Writer {
+        files: OtherFiles {
+            root: Arc::new(crate::editor::open_read_root(root).unwrap()),
+            changes: paths
+                .into_iter()
+                .map(|path| FileChange {
+                    path: path.into(),
+                    before: "one".into(),
+                    after: "two".into(),
+                })
+                .collect(),
+        },
+        own: None,
+        window: Default::default(),
+        scope: root.to_owned(),
+        known: vec![root.to_owned()],
+    }
+}
+
+fn entries(path: &Path) -> usize {
+    std::fs::read_dir(path).unwrap().count()
+}
+
 #[test]
 fn files_already_written_are_put_back_when_a_later_one_refuses() {
     if isolated_test(
@@ -475,27 +500,104 @@ fn files_already_written_are_put_back_when_a_later_one_refuses() {
     let root = directory.path();
     std::fs::write(root.join("a"), "one").unwrap();
     std::fs::write(root.join("b"), "changed since").unwrap();
-    let change = |path: &str| FileChange {
-        path: path.into(),
-        before: "one".into(),
-        after: "two".into(),
+    // One whose folder is gone has no room, which isn't the reason here.
+    for paths in [["a", "b"].as_slice(), &["gone/c", "a", "b"]] {
+        assert_eq!(
+            writer(root, paths.iter().copied()).write(false),
+            Err("b has changed since. No other file was changed.".into())
+        );
+        assert_eq!(read(root, "a"), "one");
+        assert_eq!(read(root, "b"), "changed since");
+    }
+}
+
+/// Replacing one name of a file changes it under a save of another name.
+#[test]
+fn names_of_one_file_are_written_one_by_one() {
+    if isolated_test("repository_widget::refactor::tests::names_of_one_file_are_written_one_by_one")
+    {
+        return;
+    }
+    let outside = tempfile::tempdir().unwrap();
+    let root = &outside.path().join("project");
+    std::fs::create_dir(root).unwrap();
+    std::fs::write(root.join("a"), "one").unwrap();
+    std::fs::hard_link(root.join("a"), root.join("b")).unwrap();
+    std::fs::write(root.join("c"), "changed since").unwrap();
+    let names = ["a", "b", "c"];
+    let writer = writer(root, names);
+    let all_hold = |text: &str| {
+        for name in names {
+            assert_eq!(read(root, name), text, "{name}");
+        }
     };
-    let writer = Writer {
-        files: OtherFiles {
-            root: Arc::new(crate::editor::open_read_root(root).unwrap()),
-            changes: Arc::from([change("a"), change("b")]),
-        },
-        own: None,
-        window: Default::default(),
-        scope: root.to_owned(),
-        known: vec![root.to_owned()],
-    };
+    let linked = || retained_save::hard_linked(&writer.files.root, Path::new("a"));
+
+    // They come after the others, so a refusal among those leaves them be.
     assert_eq!(
         writer.write(false),
-        Err("b has changed since. No other file was changed.".into())
+        Err("c has changed since. No other file was changed.".into())
     );
-    assert_eq!(read(root, "a"), "one");
-    assert_eq!(read(root, "b"), "changed since");
+    assert!(linked());
+    std::fs::write(root.join("c"), "one").unwrap();
+    all_hold("one");
+
+    assert_eq!(writer.write(false), Ok(()));
+    all_hold("two");
+    assert!(!linked());
+    assert_eq!(writer.write(true), Ok(()));
+    all_hold("one");
+    assert!(!crate::operation_recovery::is_pending_shared(
+        &writer.window
+    ));
+    assert_eq!((entries(outside.path()), entries(root)), (1, 3));
+}
+
+/// Many files are written several at a time, in shared folders and apart, and
+/// still all of them or none, with nothing left beside them.
+#[test]
+fn many_files_are_written_together_or_not_at_all() {
+    if isolated_test(
+        "repository_widget::refactor::tests::many_files_are_written_together_or_not_at_all",
+    ) {
+        return;
+    }
+    let outside = tempfile::tempdir().unwrap();
+    let root = &outside.path().join("project");
+    let names: Vec<String> = (0..60).map(|n| format!("d{}/f{n}", n % 4)).collect();
+    for name in &names {
+        let path = root.join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, "one").unwrap();
+    }
+    let writer = writer(root, names.iter().map(String::as_str));
+    let all_hold = |text: &str| {
+        for name in &names {
+            assert_eq!(read(root, name), text, "{name}");
+        }
+    };
+    assert_eq!(writer.write(false), Ok(()));
+    all_hold("two");
+    assert_eq!(writer.write(true), Ok(()));
+    all_hold("one");
+
+    std::fs::write(root.join(&names[40]), "changed since").unwrap();
+    assert_eq!(
+        writer.write(false),
+        Err(format!(
+            "{} has changed since. No other file was changed.",
+            names[40]
+        ))
+    );
+    assert_eq!(read(root, &names[40]), "changed since");
+    std::fs::write(root.join(&names[40]), "one").unwrap();
+    all_hold("one");
+
+    assert_eq!(entries(outside.path()), 1);
+    assert_eq!(entries(root), 4);
+    for folder in 0..4 {
+        assert_eq!(entries(&root.join(format!("d{folder}"))), 15);
+    }
 }
 
 #[test]

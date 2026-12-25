@@ -8,6 +8,7 @@ use crate::editor::retained_save;
 use crate::lsp::{
     LspCodeAction, LspCoordinates, LspDiagnostic, LspError, LspFileText, LspWorkspaceEdit,
 };
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 /// A step of renaming a symbol or taking a fix.
 #[derive(Debug, Clone)]
@@ -1294,6 +1295,45 @@ impl FileChange {
     }
 }
 
+/// How many files are written at once. Most of writing one is waiting for the
+/// disk to have it, which it does for several in about the time of one. Each
+/// holds some ten of the 128 descriptors all saves share, and saves elsewhere
+/// need theirs meanwhile.
+const MAX_WRITERS: usize = 6;
+
+/// Whether the files after one that can't be written still are.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OnRefusal {
+    Stop,
+    GoOn,
+}
+
+/// Keeps the other writers from going on to more files once one panics.
+struct StopOnPanic<'a>(&'a AtomicBool);
+
+impl Drop for StopOnPanic<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Why a file wasn't written, in words.
+enum Unwritten {
+    /// No place for its recovery copy, so nothing was touched.
+    NoRoom(String),
+    Refused(String),
+}
+
+impl Unwritten {
+    fn problem(&self) -> &str {
+        match self {
+            Self::NoRoom(problem) | Self::Refused(problem) => problem,
+        }
+    }
+}
+
 /// Writes the files of a change the way an ordinary save writes one: each
 /// only while it holds the text it is changed from, up to the moment it is
 /// replaced.
@@ -1312,28 +1352,40 @@ impl Writer {
             own.check()
                 .map_err(|problem| format!("{problem} No other file was changed."))?;
         }
-        let changes = &self.files.changes;
-        for (index, change) in changes.iter().enumerate() {
-            if let Err(problem) = self.write_one(change, back) {
-                // A write may fail after its text is in place.
-                let landed = retained_save::content_hash(&self.files.root, &change.path)
-                    == Some(blake3::hash(change.sides(back).1.as_bytes()));
-                let written = &changes[..index + usize::from(landed)];
-                return Err(self.put_back(written, back, problem));
-            }
+        let changes: Vec<&FileChange> = self.files.changes.iter().collect();
+        let written = self.write_each(&changes, back, OnRefusal::Stop);
+        // What had no room isn't tried again after a refusal, which is then
+        // the reason.
+        if let Some(problem) = written
+            .iter()
+            .filter_map(|(_, result)| result.as_ref().err())
+            .min_by_key(|unwritten| matches!(unwritten, Unwritten::NoRoom(_)))
+            .map(Unwritten::problem)
+        {
+            // A write may fail after its text is in place.
+            let landed = |change: &FileChange| {
+                retained_save::content_hash(&self.files.root, &change.path)
+                    == Some(blake3::hash(change.sides(back).1.as_bytes()))
+            };
+            let landed: Vec<&FileChange> = written
+                .iter()
+                .filter(|(change, result)| result.is_ok() || landed(change))
+                .map(|(change, _)| *change)
+                .collect();
+            return Err(self.put_back(&landed, back, problem));
         }
         match self.own.as_ref().map_or(Ok(()), OwnFile::check) {
             Ok(()) => Ok(()),
-            Err(problem) => Err(self.put_back(changes, back, problem)),
+            Err(problem) => Err(self.put_back(&changes, back, &problem)),
         }
     }
 
-    fn put_back(&self, written: &[FileChange], back: bool, problem: String) -> String {
-        let stuck: Vec<String> = written
-            .iter()
-            .rev()
-            .filter(|change| self.write_one(change, !back).is_err())
-            .map(|change| change.path.display().to_string())
+    fn put_back(&self, written: &[&FileChange], back: bool, problem: &str) -> String {
+        let stuck: Vec<String> = self
+            .write_each(written, !back, OnRefusal::GoOn)
+            .into_iter()
+            .filter(|(_, result)| result.is_err())
+            .map(|(change, _)| change.path.display().to_string())
             .collect();
         if stuck.is_empty() {
             format!("{problem} No other file was changed.")
@@ -1345,13 +1397,80 @@ impl Writer {
         }
     }
 
-    fn write_one(&self, change: &FileChange, back: bool) -> Result<(), String> {
+    /// Writes files several at a time, each by itself as safe as a save, and
+    /// says in their order what became of those it came to.
+    fn write_each<'a>(
+        &self,
+        changes: &[&'a FileChange],
+        back: bool,
+        on_refusal: OnRefusal,
+    ) -> Vec<(&'a FileChange, Result<(), Unwritten>)> {
+        let next = AtomicUsize::new(0);
+        let refused = AtomicBool::new(false);
+        let stopped = || on_refusal == OnRefusal::Stop && refused.load(Ordering::Relaxed);
+        let write = |change: &FileChange| {
+            let result = self.write_one(change, back);
+            if matches!(result, Err(Unwritten::Refused(_))) {
+                refused.store(true, Ordering::Relaxed);
+            }
+            result
+        };
+        let work = || {
+            let _stop = StopOnPanic(&refused);
+            let mut done = Vec::new();
+            while !stopped() {
+                let index = next.fetch_add(1, Ordering::Relaxed);
+                let Some(change) = changes.get(index) else {
+                    break;
+                };
+                // Its other name may be among the files too. Looked up now, as
+                // links come and go between a change and its undo.
+                let linked = retained_save::hard_linked(&self.files.root, &change.path);
+                done.push((index, (!linked).then(|| write(change))));
+            }
+            done
+        };
+        let mut done = std::thread::scope(|scope| {
+            // This thread writes too, so one that can't start is only slower.
+            let others: Vec<_> = (1..MAX_WRITERS.min(changes.len()))
+                .filter_map(|_| {
+                    std::thread::Builder::new()
+                        .name("change-files".into())
+                        .spawn_scoped(scope, work)
+                        .ok()
+                })
+                .collect();
+            let mut done = work();
+            for other in others {
+                match other.join() {
+                    Ok(more) => done.extend(more),
+                    Err(panic) => std::panic::resume_unwind(panic),
+                }
+            }
+            done
+        });
+        done.sort_unstable_by_key(|(index, _)| *index);
+        done.into_iter()
+            .filter_map(|(index, result)| {
+                let change = changes[index];
+                // It was left for now, or there may have been no room for it
+                // beside the others.
+                let result = match result {
+                    None | Some(Err(Unwritten::NoRoom(_))) if !stopped() => Some(write(change)),
+                    result => result,
+                };
+                Some((change, result?))
+            })
+            .collect()
+    }
+
+    fn write_one(&self, change: &FileChange, back: bool) -> Result<(), Unwritten> {
         use crate::filesystem_recovery_context::FilesystemRecoveryContext;
         let root = &self.files.root;
         let name = change.path.display();
         let (from, to) = change.sides(back);
         if retained_save::write_protected(root, &change.path) {
-            return Err(format!("{name} is read-only."));
+            return Err(Unwritten::Refused(format!("{name} is read-only.")));
         }
         // What couldn't be cleaned up after stays in the window's custody, as
         // after a save.
@@ -1364,10 +1483,14 @@ impl Writer {
         };
         let context = FilesystemRecoveryContext::acquire_for_save(root, &change.path, &self.known)
             .map_err(|error| {
-                if let Some(authority) = error.authority {
-                    retain(authority);
+                let problem = format!("{name}: {}.", error.message);
+                match error.authority {
+                    Some(authority) => {
+                        retain(authority);
+                        Unwritten::Refused(problem)
+                    }
+                    None => Unwritten::NoRoom(problem),
                 }
-                format!("{name}: {}.", error.message)
             })?;
         let written = retained_save::save_file_at(
             root,
@@ -1387,8 +1510,10 @@ impl Writer {
         }
         match written.as_ref().map(|outcome| outcome.outcome()) {
             Ok(SaveOutcome::Saved { .. }) => Ok(()),
-            Ok(SaveOutcome::Conflict { .. }) => Err(format!("{name} has changed since.")),
-            Err(error) => Err(format!("{name}: {error}")),
+            Ok(SaveOutcome::Conflict { .. }) => {
+                Err(Unwritten::Refused(format!("{name} has changed since.")))
+            }
+            Err(error) => Err(Unwritten::Refused(format!("{name}: {error}"))),
         }
     }
 }
