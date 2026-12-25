@@ -668,7 +668,7 @@ fn a_lock_is_only_abandoned_once_its_record_is_gone() {
     let made = fixture.repository.join("made");
     let removal = fixture.attempt(&made);
     let (id, reason) = (removal.id, removal.reason());
-    let unfinished = Some(Progress::Unfinished(removal.aside()));
+    let unfinished = Some(Progress::Unmade(removal.aside()));
     let progress = || underway(&fixture.repository, &made, &reason);
     assert_eq!(progress(), Some(Progress::Running));
     drop(removal);
@@ -859,4 +859,65 @@ fn a_decided_removal_is_told_from_one_that_is_undone() {
     );
     fixture.recover();
     fixture.assert_gone();
+}
+
+#[test]
+fn a_folder_that_cannot_go_back_keeps_its_record_unless_it_was_to_go() {
+    isolated!("a_folder_that_cannot_go_back_keeps_its_record_unless_it_was_to_go");
+    let fixture = Fixture::new();
+    for decided in [false, true] {
+        let checkout = Root::open(&fixture.worktree).unwrap();
+        let admin = Root::open(&fixture.common.join("worktrees/linked")).unwrap();
+        let mut removal = Removal::begin(&fixture.common, &checkout, &admin, &[]).unwrap();
+        removal.set_aside().unwrap();
+        if decided {
+            removal.decide().unwrap();
+        }
+        let (id, aside) = (removal.id, removal.aside());
+        let record = records(&fixture.common).join(id.to_string());
+        // Nothing more can be written to it, nor can the folder go back.
+        removal.file = File::open(&record).unwrap();
+        fs::create_dir(&fixture.worktree).unwrap();
+        fs::write(fixture.worktree.join("later.txt"), "later").unwrap();
+        let told = removal.put_back("stopped");
+        assert!(told.contains(aside.to_str().unwrap()), "{told}");
+        assert_eq!(record.exists(), !decided);
+        assert!(aside.join("notes.txt").exists());
+        fs::remove_dir_all(&fixture.worktree).unwrap();
+        if !decided {
+            resume(&fixture.common, id).unwrap();
+            fixture.assert_whole();
+        }
+    }
+}
+
+#[test]
+fn a_failed_rename_is_only_believed_if_it_was_answered() {
+    for code in [libc::EIO, libc::ETIMEDOUT, libc::ESTALE] {
+        assert!(is_unanswered(&io::Error::from_raw_os_error(code)));
+    }
+    for code in [libc::EXDEV, libc::EBUSY, libc::EACCES] {
+        assert!(!is_unanswered(&io::Error::from_raw_os_error(code)));
+    }
+}
+
+#[test]
+fn a_lock_that_cannot_be_read_is_named_and_leaves_no_records() {
+    isolated!("a_lock_that_cannot_be_read_is_named_and_leaves_no_records");
+    let fixture = Fixture::new();
+    fixture.git(&["worktree", "lock", "--reason", "mine", "linked"]);
+    let mark = fixture.common.join("worktrees/linked/locked");
+    fs::set_permissions(&mark, fs::Permissions::from_mode(0)).unwrap();
+    let made = fixture.repository.join("made");
+    for _ in 0..2 {
+        let error = make_whole(
+            &fixture.repository,
+            &made,
+            |_| panic!("it couldn't be told apart"),
+            |_| panic!("there is nothing to fill"),
+        )
+        .unwrap_err();
+        assert!(error.contains(mark.to_str().unwrap()), "{error}");
+        assert!(!made.exists() && fixture.settled());
+    }
 }

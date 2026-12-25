@@ -428,6 +428,17 @@ fn a_folder_that_cannot_go_back_is_said_to_be_safe() {
         assert!(!error.contains("If you deleted"), "{error}");
         assert!(aside.join("kept").exists());
     }
+    // One that was being made may lack files, which are in the snapshot.
+    git(&["worktree", "unlock", "../feature tree"]);
+    let making = format!("cagents is restoring this worktree ({id})");
+    git(&["worktree", "lock", "--reason", &making, "../feature tree"]);
+    let error = fixture.restore(&snapshot).unwrap_err();
+    assert!(error.contains("still in the snapshot"), "{error}");
+    assert!(error.ends_with("try again"), "{error}");
+    assert!(
+        !error.contains("safe") && !error.contains("mv --"),
+        "{error}"
+    );
     std::fs::rename(&aside, &fixture.worktree).unwrap();
     git(&["worktree", "unlock", "../feature tree"]);
     let error = fixture.restore(&snapshot).unwrap_err();

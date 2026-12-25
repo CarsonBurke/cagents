@@ -170,6 +170,9 @@ pub(super) struct Removal {
     undecided: u64,
     /// Whether the record ends in [`UNCHECKED`].
     unchecked: bool,
+    /// Whether the record says that the files go, or may, as writing that was
+    /// begun.
+    decided: bool,
     common: PathBuf,
     parent: Root,
     name: OsString,
@@ -203,6 +206,23 @@ fn is_unsupported(error: &io::Error) -> bool {
     error.raw_os_error().is_some_and(|code| {
         [libc::EINVAL, libc::ENOSYS, libc::ENOTSUP, libc::EOPNOTSUPP].contains(&code)
     })
+}
+
+/// Whether `error` leaves open what became of the call, as one that got lost on
+/// its way to a server or back does.
+fn is_unanswered(error: &io::Error) -> bool {
+    matches!(
+        error.raw_os_error(),
+        Some(
+            libc::EIO
+                | libc::ETIMEDOUT
+                | libc::ESTALE
+                | libc::EINTR
+                | libc::ENOTCONN
+                | libc::ECONNABORTED
+                | libc::EHOSTDOWN
+        )
+    )
 }
 
 /// The result of waiting until something is on the disk. A file system that
@@ -340,6 +360,7 @@ impl Removal {
             file,
             undecided,
             unchecked: decision == UNCHECKED,
+            decided: false,
             common: common.to_owned(),
             parent,
             name,
@@ -362,9 +383,9 @@ impl Removal {
             // Another daemon would take a running one for one cut short.
             Err(error) if is_unsupported(&error) || error.raw_os_error() == Some(libc::ENOLCK) => {
                 return Err(io::Error::other(if being_made {
-                    "cagents can't restore worktrees safely on this file system. Make the worktree with `git worktree add`, then put that work into it with `git stash apply --index`"
+                    "cagents can't restore worktrees safely on this file system"
                 } else {
-                    "cagents can't delete worktrees safely on this file system. Use `git worktree remove`"
+                    "cagents can't delete worktrees safely on this file system, and saved nothing of this one. Before you use `git worktree remove`, put commits that are on no branch on one with `git branch NAME COMMIT`, and move ignored files that you need elsewhere, as Git deletes those too"
                 }));
             }
             Err(error) => return Err(error),
@@ -397,8 +418,10 @@ impl Removal {
             self.keep = self.let_go().is_err();
             return Err(refused(&error));
         }
+        // By then, nobody answers from memory any more.
+        leave(self.id);
         Err(format!(
-            "It isn't certain whether the worktree's folder was taken away: {error}. If it isn't {}, it is {}, and cagents puts it back once it can reach it. None of its files were deleted.",
+            "It isn't certain whether the worktree's folder was taken away: {error}. If it isn't {}, it is {}. cagents looks again in a few minutes and puts it back. None of its files were deleted.",
             self.place().display(),
             self.aside().display()
         ))
@@ -410,13 +433,14 @@ impl Removal {
     }
 
     /// Gives the folder its hidden name. An error comes with where it is then.
-    fn hide(&self) -> Result<(), (fs_safety::ResolveError, Whereabouts)> {
+    fn hide(&self) -> Result<(), (io::Error, Whereabouts)> {
         let place = self.place();
         let folder = |metadata: &fs::Metadata| (metadata.dev(), Made::of(metadata));
         let before = look(&place).ok().flatten().as_ref().map(folder);
         // Nothing can be replaced: the name is this record's own and free.
         // Some network file systems refuse a rename that is told not to.
-        let Err(error) = fs_safety::rename_within(&self.parent, &self.name, &hidden(self.id))
+        let Err(error) =
+            fs_safety::rename_within_or_errno(&self.parent, &self.name, &hidden(self.id))
         else {
             return Ok(());
         };
@@ -429,6 +453,8 @@ impl Removal {
         let at_hidden = look(&self.aside()).ok().map(|there| there.is_some());
         match whereabouts(at_place, at_hidden) {
             Whereabouts::Moved => Ok(()),
+            // The looks may show what this computer remembers from before.
+            Whereabouts::Kept if is_unanswered(&error) => Err((error, Whereabouts::Unknown)),
             whereabouts => Err((error, whereabouts)),
         }
     }
@@ -444,7 +470,14 @@ impl Removal {
         }
         // Were this written after the folder is back, a power loss in between
         // could bring back the decision to delete it alone.
-        let undecided = self.undecide();
+        let undecided = match self.undecide() {
+            // Such a record never lets files go, so it may stay as it is.
+            Err(error) if !self.decided => {
+                tracing::debug!(%error, "the record of a worktree being made was left as it is");
+                Ok(())
+            }
+            undecided => undecided,
+        };
         let (place, error) = match self.return_folder() {
             // The record has to outlast what it says.
             Ok(()) => match sync_directory(&self.parent) {
@@ -599,6 +632,7 @@ impl Removal {
     fn mark_decided(&mut self) -> io::Result<()> {
         // Where the folder is has to be known for as long as its files go.
         sync_directory(&self.parent)?;
+        self.decided = true;
         self.file.seek(io::SeekFrom::Start(self.undecided))?;
         self.file.write_all(DECIDED)?;
         synced(self.file.sync_all())?;
@@ -607,8 +641,14 @@ impl Removal {
     }
 
     fn undecide(&mut self) -> io::Result<()> {
+        if !self.decided && !self.unchecked {
+            return Ok(());
+        }
         self.file.set_len(self.undecided)?;
-        synced(self.file.sync_all())
+        synced(self.file.sync_all())?;
+        self.decided = false;
+        self.unchecked = false;
+        Ok(())
     }
 
     /// Deletes the files behind the caller's back, one worktree at a time.
@@ -998,6 +1038,9 @@ pub fn make_whole(
     };
     // Until it is whole, it is a worktree on its way out.
     let mut removal = Removal::write(&common, path, record, UNCHECKED).map_err(text)?;
+    // Were a lock unreadable only once there is something to find, every try
+    // would leave some behind.
+    removal.adopt().map_err(text)?;
     removal.keep = true;
     let taken = make(removal.reason().trim_end())
         .and_then(|()| removal.adopt().map_err(text))
@@ -1034,11 +1077,14 @@ pub fn make_whole(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Progress {
     Running,
-    /// Its record is still there, so [`recover`] has yet to end it. The
-    /// worktree's folder may be this one, which only the record knows.
+    /// Its record is still there, so [`recover`] has yet to end the removal.
+    /// The worktree's folder may be this one, which only the record knows.
     Unfinished(PathBuf),
     /// The same, but it was decided that the files in that folder go.
     Decided(PathBuf),
+    /// As [`Self::Unfinished`], but the worktree was being made there, and may
+    /// lack files.
+    Unmade(PathBuf),
     /// Without a record nothing will ever take the lock back.
     Abandoned,
 }
@@ -1053,7 +1099,12 @@ pub fn underway(project: &Path, path: &Path, reason: &str) -> Option<Progress> {
     }
     let id = uuid::Uuid::try_parse(id).ok()?;
     let folder = path.with_file_name(hidden(id));
-    let unfinished = Progress::Unfinished(folder.clone());
+    let being_made = doing == MADE;
+    let unfinished = if being_made {
+        Progress::Unmade(folder.clone())
+    } else {
+        Progress::Unfinished(folder.clone())
+    };
     let Some(common) = crate::project_location::common_directory(project) else {
         return Some(unfinished);
     };
@@ -1074,7 +1125,8 @@ pub fn underway(project: &Path, path: &Path, reason: &str) -> Option<Progress> {
         return Some(Progress::Running);
     }
     let mut text = Vec::new();
-    let decided = (&record).take(RECORD_LIMIT).read_to_end(&mut text).is_ok()
+    let decided = !being_made
+        && (&record).take(RECORD_LIMIT).read_to_end(&mut text).is_ok()
         && text
             .strip_suffix(DECIDED)
             .is_some_and(|line| line.ends_with(b"\n"));
@@ -1153,18 +1205,20 @@ fn resume(common: &Path, id: uuid::Uuid) -> io::Result<()> {
     }
     let path = PathBuf::from(OsString::from_vec(record.path.clone()));
     let (parent, place) = place(&path)?;
+    let decision = &text[end + 1..];
     let removal = Removal {
         id,
         record,
         file,
         undecided: end as u64 + 1,
-        unchecked: &text[end + 1..] == UNCHECKED,
+        unchecked: decision == UNCHECKED,
+        decided: !decision.is_empty() && decision != UNCHECKED,
         common: common.to_owned(),
         parent,
         name: place,
         keep: true,
     };
-    if removal.unchecked || &text[end + 1..] == DECIDED {
+    if removal.unchecked || decision == DECIDED {
         removal.finish(&path)
     } else {
         removal.undo(&path)
@@ -1211,7 +1265,10 @@ impl Removal {
             let admin = entry?.path();
             let mark = admin.join("locked");
             let ours = self.is_mark(&mark).unwrap_or_else(|error| {
-                unread = Err(error);
+                unread = Err(io::Error::new(
+                    error.kind(),
+                    format!("{} can't be read: {error}", mark.display()),
+                ));
                 false
             });
             if ours {
@@ -1241,7 +1298,7 @@ impl Removal {
             if !is_free(&self.stored()) || !self.is_known()? || !self.is_back(path)? {
                 return Ok(());
             }
-            self.hide().map_err(|(error, _)| io::Error::other(error))?;
+            self.hide().map_err(|(error, _)| error)?;
         }
         // Nobody can reach it by its path any more, so this stays true.
         if !is_empty_worktree(&self.aside())? {

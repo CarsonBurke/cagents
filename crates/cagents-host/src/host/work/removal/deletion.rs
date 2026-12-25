@@ -19,7 +19,7 @@ use crate::{
     },
     repository::{RepositoryService, WorktreeRecord, refuse_nested_worktrees},
     worktree_cleanup::{
-        FencedTarget, Progress, WORKTREE_CHANGED, WRITTEN_MEANWHILE, recover_now, remove_confirmed,
+        FencedTarget, WORKTREE_CHANGED, WRITTEN_MEANWHILE, recover_now, remove_confirmed,
         running_windows, survey, underway,
     },
     worktree_content::{self, Verdict},
@@ -100,29 +100,15 @@ fn locate(
         if record.lock.locked {
             let reason = record.lock.reason.as_deref();
             // As for a restore, asking again tries again.
-            if reason.is_some_and(|reason| {
-                matches!(
-                    underway(repository, path, reason),
-                    Some(Progress::Unfinished(_) | Progress::Decided(_))
-                )
-            }) {
+            if reason.is_some_and(|reason| underway(repository, path, reason).is_some()) {
                 recover_now(repository);
             }
-            return Err(
-                match restore::progress(repository, path, reason, cancellation)? {
-                    Some(Progress::Running) => restore::right_now(path),
-                    // Unlocked, it could no longer be put back.
-                    Some(Progress::Unfinished(folder)) => {
-                        restore::unfinished(repository, path, &folder, false)
-                    }
-                    Some(Progress::Decided(folder)) => {
-                        restore::unfinished(repository, path, &folder, true)
-                    }
-                    Some(Progress::Abandoned) | None => {
-                        "This worktree is locked. Unlock it with git worktree unlock first.".into()
-                    }
-                },
-            );
+            // One that can still be put back couldn't be once it is unlocked.
+            return Err(restore::progress(repository, path, reason, cancellation)?
+                .and_then(|progress| restore::unfinished(repository, path, &progress))
+                .unwrap_or_else(|| {
+                    "This worktree is locked. Unlock it with git worktree unlock first.".into()
+                }));
         }
         refuse_nested_worktrees(path, &records)?;
     }
