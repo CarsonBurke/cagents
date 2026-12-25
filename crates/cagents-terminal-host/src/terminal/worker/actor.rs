@@ -29,6 +29,11 @@ impl Worker {
             max_scrollback: config.max_scrollback_bytes,
         })
         .map_err(|error| format!("create Ghostty terminal: {error}"))?;
+        // What a handover needs to continue a sequence its last read cut in
+        // two. An image or a copied text can be longer than is worth keeping.
+        terminal
+            .keep_unfinished_input(64 << 10)
+            .map_err(|error| format!("configure terminal parser: {error}"))?;
         apply_theme(&mut terminal, config.theme)
             .map_err(|error| format!("configure terminal theme: {error}"))?;
         let scrollback_compression = scrollback_compression::IdleCompression::new(&terminal);
@@ -1797,6 +1802,11 @@ impl Worker {
                         .map_err(InputHandoffRefusal::refused)
                     })
                     .and_then(|(active, family)| {
+                        if family.has_unstoppable() {
+                            return Err(InputHandoffRefusal::refused(
+                                "Terminal runs a command as another user",
+                            ));
+                        }
                         self.checkpointable(active, |agent| family.only_agent_tree(agent))
                             .map_err(InputHandoffRefusal::refused)?;
                         Ok(UpgradeSnapshot {
@@ -1993,9 +2003,6 @@ impl Worker {
                     .among_kept(pruned)
                     .ok_or_else(search::unavailable)
                     .and_then(|selection| search::selected_text(&self.terminal, selection));
-                if result.is_err() {
-                    self.set_agent_activity(None);
-                }
                 self.emit(TerminalEvent::ClipboardText { request, result });
             }
             Command::Reveal => self.reveal(),
@@ -3236,11 +3243,32 @@ impl Worker {
                     .unwrap_or_else(|p| p.into_inner())
                     .cleanup_sealed = true;
                 self.checked_close_started = true;
-                return CheckedClose::Finished(match family.kill(deadline) {
-                    Ok(()) => {
+                let left = family
+                    .kill(deadline)
+                    .and_then(|()| family.left_running(deadline));
+                return CheckedClose::Finished(match left {
+                    Ok(processes) if processes.is_empty() => {
                         self.checked_shutdown = true;
                         self.holder.prove_cleanup();
                         TerminalCloseResult::Closed
+                    }
+                    Ok(processes) => {
+                        // The root is gone and all else was killed, so this is
+                        // now a terminal whose root exited and left jobs. Its
+                        // cleanup waits for their pins.
+                        self.child.record_pinned_family(family.pinned_jobs());
+                        self.checked_close_started = false;
+                        let mut order = self
+                            .published
+                            .input_order
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner());
+                        order.cleanup_sealed = false;
+                        order.handoff = false;
+                        TerminalCloseResult::Unconfirmed {
+                            reason: close_processes::left_reason(&processes),
+                            processes,
+                        }
                     }
                     Err(detail) => TerminalCloseResult::Unknown(detail),
                 });
