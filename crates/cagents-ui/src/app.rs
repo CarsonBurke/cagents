@@ -84,6 +84,7 @@ mod card_chrome;
 mod card_helpers;
 mod card_runtime;
 mod card_views;
+mod carried_state;
 mod chat_activity;
 mod file_navigation;
 mod file_search;
@@ -612,6 +613,8 @@ pub struct Cagents {
     /// What each conversation's pull requests were last listed as, which
     /// labels its chats until an inspector lists it again.
     pull_request_memory: pull_request_ui::PullRequestMemory,
+    /// What this window's next process puts back first.
+    carried: carried_state::State,
     sidebar_state: SidebarState,
     active_workspace: Option<PathBuf>,
     read_only_history_workspace: Option<PathBuf>,
@@ -1045,6 +1048,7 @@ impl Cagents {
                 bootstrap: Self::fixture_bootstrap(),
                 window_view: None,
                 pull_request_memory: Default::default(),
+                carried: Default::default(),
             });
         }
         let strict = first_frame_probe || instance::ui_launch_handshake_requested();
@@ -1093,11 +1097,17 @@ impl Cagents {
         } else {
             Default::default()
         };
+        let carried = bootstrap
+            .session
+            .as_ref()
+            .map(|session| carried_state::State::open(session.database_path()))
+            .unwrap_or_default();
         Ok(Startup {
             first_frame_probe,
             bootstrap,
             window_view,
             pull_request_memory,
+            carried,
         })
     }
 
@@ -1825,6 +1835,7 @@ impl Application for Cagents {
                 ),
             pull_request_inspector: pull_request_ui::State::default(),
             pull_request_memory: startup.pull_request_memory,
+            carried: startup.carried,
             active_workspace: None,
             read_only_history_workspace: None,
             worktree_focus: HashMap::new(),
@@ -2013,6 +2024,7 @@ impl Application for Cagents {
             return (app, Task::batch([chrome, protections]));
         }
         let scope = app.restore_window_view(window_view, scope_project);
+        let carried = app.restore_carried();
         // Closed/exited replacements can still owe a lost durable acknowledgement.
         for card in &app.durable.cards {
             let terminal = match &card.kind {
@@ -2029,6 +2041,7 @@ impl Application for Cagents {
         app.start_notifications();
         let mut tasks = vec![
             scope,
+            carried,
             worktree_owners,
             app.sync_worktree_protections(),
             app.commit_terminal_handoffs(),
@@ -2738,6 +2751,7 @@ impl Application for Cagents {
         self.sync_refresh_reconciliation_deadline();
         self.attention_scope_changed = enclosing_scope_changed;
         self.note_shell();
+        self.carry_changes();
         key_filter::publish(self.key_interest());
         if key_arrived {
             // After the publish, so the filter reads this key's effect.

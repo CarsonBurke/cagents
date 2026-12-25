@@ -222,6 +222,11 @@ const KNOWN_WINDOW_DB_FILES: &[&str] = &[
     "sessions.sqlite3-shm",
     "sessions.sqlite3-journal",
     OPENING_MARK_FILE,
+    // What the window carries to its next process; see `Carried` in
+    // `cagents-window-store`.
+    "carried.sqlite3",
+    "carried.sqlite3-wal",
+    "carried.sqlite3-shm",
 ];
 /// What a window that ended as it opened leaves. It holds nothing.
 const OPENING_MARK_FILE: &str = "sessions.sqlite3.opening";
