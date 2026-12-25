@@ -18916,10 +18916,7 @@ fn a_discard_offers_undo_until_its_files_are_back() {
     );
     assert!(offered(&state, &source).contains(&undo_action));
     assert!(said(&state, &source).contains(&"Resolved d.rs.".to_owned()));
-    state.offer_discard_undo(&key, undo("fourth", &["e.rs"]));
-    state.forget_resolved_conflicts(&key);
-    assert!(said(&state, &source).contains(&"Discarded e.rs.".to_owned()));
-    state.apply(&dismiss("fourth"));
+    state.apply(&dismiss("third"));
     assert!(state.discard_undo(&key).is_none());
 }
 

@@ -1233,14 +1233,19 @@ impl<'repository, E: ProcessExecutor> Index<'repository, E> {
                     .map_err(|error| error.to_string())
                     .and_then(|()| index_lock.check())
                     .and_then(|()| match &conflict {
-                        Some(record) => self.reopen_conflict(
-                            &checkout,
-                            record,
-                            left.get(&slot).map(String::as_str),
-                            &path,
-                            &mut index_lock,
-                            cancellation,
-                        ),
+                        Some(record) => self
+                            .reopen_conflict(
+                                &checkout,
+                                record,
+                                left.get(&slot).map(String::as_str),
+                                &path,
+                                &mut index_lock,
+                                cancellation,
+                            )
+                            .map_err(|reason| match record.file {
+                                true => discard_recovery::still_kept(&batch, &slot, &reason),
+                                false => reason,
+                            }),
                         None => Ok(()),
                     })
                     .and_then(|()| {

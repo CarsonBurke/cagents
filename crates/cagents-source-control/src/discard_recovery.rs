@@ -394,8 +394,8 @@ impl Quota {
 fn past_limit() -> io::Error {
     io::Error::other(format!(
         "one discard can save at most {} MB in {MAX_FILES} files for undo, and this would pass \
-         that storage limit; discard fewer files, or use git restore in a terminal, which can't \
-         be undone",
+         that storage limit; take fewer files at once, or use Git in a terminal, which can't be \
+         undone",
         MAX_BYTES / (1024 * 1024)
     ))
 }
@@ -621,6 +621,8 @@ impl Batch {
     ) -> io::Result<()> {
         let slot = OsString::from(position.to_string());
         move_into_place(&self.directory, &slot, checkout, path)?;
+        // The file is back whether or not the disk says so.
+        let _ = sync_restored(&self.directory, checkout, std::slice::from_ref(path));
         self.kept = false;
         Ok(())
     }
@@ -1114,6 +1116,18 @@ fn newer_kept(batch: &Root, aside: &OsStr, remedy: &str) -> io::Error {
     ))
 }
 
+/// `reason`, with where the saved file is, for one that can't be put back any
+/// more.
+pub(super) fn still_kept(batch: &Root, slot: &OsStr, reason: &str) -> String {
+    match fs_safety::metadata_beneath(batch, Path::new(slot)) {
+        Ok(_) => format!(
+            "{reason}. The file as it was is kept in {}; copy it from there if you need it",
+            batch.path().join(slot).display()
+        ),
+        Err(_) => reason.to_owned(),
+    }
+}
+
 fn return_file(batch: &Root, slot: &OsStr, checkout: &Root, path: &RepoPath) -> io::Result<()> {
     touch(batch, slot);
     move_into_place(batch, slot, checkout, path)
@@ -1574,9 +1588,11 @@ mod tests {
         let paths = (0..=MAX_FILES)
             .map(|number| RepoPath::parse(number.to_string()).unwrap())
             .collect::<Vec<_>>();
-        let refused = encode_manifest(&checkout, &paths).unwrap_err().to_string();
-        assert!(refused.contains("discard fewer files"), "{refused}");
-        assert!(encode_manifest(&checkout, &paths[1..]).is_ok());
+        let refused = encode_manifest(FORMAT, &checkout, &paths)
+            .unwrap_err()
+            .to_string();
+        assert!(refused.contains("take fewer files"), "{refused}");
+        assert!(encode_manifest(FORMAT, &checkout, &paths[1..]).is_ok());
     }
 
     #[test]

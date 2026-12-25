@@ -769,6 +769,7 @@ fn discard_undo_offer<'a>(
         ("Discarded", "Undo discard")
     };
     let said = match undo.paths.as_slice() {
+        [] if undo.conflict => "A file in conflict was replaced.".to_owned(),
         [] => "Some files were discarded.".to_owned(),
         [path] => format!(
             "{done} {}.",

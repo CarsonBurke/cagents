@@ -1952,17 +1952,6 @@ impl SidebarState {
         undos.push(undo);
     }
 
-    /// Withdraws the offers to open resolved conflicts again, once the merge
-    /// they belong to is over or at another step.
-    pub fn forget_resolved_conflicts(&mut self, key: &ActiveWorktreeKey) {
-        if let Some(undos) = self.discard_undos.get_mut(key) {
-            undos.retain(|undo| !undo.conflict);
-            if undos.is_empty() {
-                self.discard_undos.remove(key);
-            }
-        }
-    }
-
     /// Records what undoing the discard `recovery` names put back. What it
     /// refused stays on offer while its copies are kept.
     pub fn settle_discard_undo(

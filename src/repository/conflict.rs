@@ -118,7 +118,7 @@ impl<E: ProcessExecutor> RepositoryService<E> {
             return Ok(None);
         }
         self.conflict_state(root, path, &stages, false, cancellation)
-            .map(|(shown, _)| Some(shown))
+            .map(|(shown, ..)| Some(shown))
     }
 
     /// What `path` is staged as, and [`Self::shown_conflict`] as it would be
@@ -130,7 +130,7 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         cancellation: &CancellationToken,
     ) -> Result<(Option<IndexVersion>, ShownConflict), RepositoryError> {
         let stages = self.index_entries(root.path(), path, cancellation)?;
-        let (shown, _) = self.conflict_state(root, path, &stages, false, cancellation)?;
+        let (shown, ..) = self.conflict_state(root, path, &stages, false, cancellation)?;
         Ok((version(&stages, 0), shown))
     }
 
@@ -144,32 +144,37 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         stages: &[IndexEntry],
         cancellation: &CancellationToken,
     ) -> Result<Conflict, RepositoryError> {
-        let (shown, operation) = self.conflict_state(root, path, stages, true, cancellation)?;
+        let (shown, operation, incoming) =
+            self.conflict_state(root, path, stages, true, cancellation)?;
         let worktree = root.path();
-        let (ours, theirs) = match operation.as_ref().map(|operation| operation.kind) {
+        let rebasing = shown.operation == Some(OperationKind::Rebase);
+        let kind = incoming
+            .as_ref()
+            .map_or(shown.operation, |(kind, _)| Some(*kind));
+        let commit = match &incoming {
+            Some((_, commit)) => Some(self.commit_name(worktree, commit, cancellation)?),
+            None => None,
+        };
+        let (ours, theirs) = match kind {
             Some(OperationKind::Rebase) => (
                 format!("{} (new base)", self.rebased_onto(worktree, cancellation)?),
-                self.commit_name(worktree, "REBASE_HEAD", cancellation)?
-                    .map_or_else(
-                        || "Your commit".to_owned(),
-                        |name| format!("{name} (your commit)"),
-                    ),
+                commit.map_or_else(
+                    || "Your commit".to_owned(),
+                    |name| format!("{name} (your commit)"),
+                ),
             ),
             kind => {
                 let theirs = match kind {
                     Some(OperationKind::Merge) => operation
+                        // A rebase repeats the merge's own old message.
+                        .filter(|_| !rebasing)
                         .and_then(|operation| merged_name(operation.message.as_deref()?))
-                        .map_or_else(
-                            || self.commit_name(worktree, "MERGE_HEAD", cancellation),
-                            |name| Ok(Some(name)),
-                        )?
+                        .or(commit)
                         .map(|name| format!("{name} (being merged)")),
-                    Some(OperationKind::CherryPick) => self
-                        .commit_name(worktree, "CHERRY_PICK_HEAD", cancellation)?
-                        .map(|name| format!("{name} (being picked)")),
-                    Some(OperationKind::Revert) => self
-                        .commit_name(worktree, "REVERT_HEAD", cancellation)?
-                        .map(|name| format!("Without {name}")),
+                    Some(OperationKind::CherryPick) => {
+                        commit.map(|name| format!("{name} (being picked)"))
+                    }
+                    Some(OperationKind::Revert) => commit.map(|name| format!("Without {name}")),
                     Some(OperationKind::Rebase) | None => None,
                 };
                 let ours = match self.symbolic_head(worktree, cancellation)? {
@@ -178,7 +183,9 @@ impl<E: ProcessExecutor> RepositoryService<E> {
                 };
                 (
                     ours,
-                    theirs.unwrap_or_else(|| "The incoming version".to_owned()),
+                    // With no operation it can be the person's own changes, put
+                    // back by a stash or `git checkout -m`.
+                    theirs.unwrap_or_else(|| "The other version".to_owned()),
                 )
             }
         };
@@ -196,15 +203,27 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         stages: &[IndexEntry],
         read_message: bool,
         cancellation: &CancellationToken,
-    ) -> Result<(ShownConflict, Option<InProgressOperation>), RepositoryError> {
+    ) -> Result<
+        (
+            ShownConflict,
+            Option<InProgressOperation>,
+            Option<(OperationKind, Oid)>,
+        ),
+        RepositoryError,
+    > {
         let worktree = root.path();
         let head = self.resolve_head(worktree, cancellation)?;
         let operation = self.operation_state(worktree, read_message, cancellation)?;
-        let applying = self.applying(
-            worktree,
-            operation.as_ref().map(|operation| operation.kind),
-            cancellation,
-        )?;
+        let incoming = match &operation {
+            Some(operation) => self.incoming(worktree, operation.kind, cancellation)?,
+            None => None,
+        };
+        let applying = match (&operation, &incoming) {
+            (Some(_), incoming) => incoming
+                .as_ref()
+                .map(|(_, commit)| commit.as_str().to_owned()),
+            (None, _) => self.applied_patch(worktree, cancellation)?,
+        };
         let file = fingerprint(root, path.as_path())
             .map_err(|error| ValidationError::Io(format!("{path}: {error}")))?;
         let shown = ShownConflict {
@@ -217,38 +236,63 @@ impl<E: ProcessExecutor> RepositoryService<E> {
             progress: operation.as_ref().and_then(|operation| operation.progress),
             applying,
         };
-        Ok((shown, operation))
+        Ok((shown, operation, incoming))
     }
 
-    /// What tells this step from another of the same operation.
-    fn applying(
+    /// The commit whose changes met the conflict, and what brought it in. That
+    /// can be a merge or a pick inside a rebase: one the rebase makes again,
+    /// or one made by hand where it stopped.
+    fn incoming(
         &self,
         worktree: &Path,
-        operation: Option<OperationKind>,
+        operation: OperationKind,
+        cancellation: &CancellationToken,
+    ) -> Result<Option<(OperationKind, Oid)>, RepositoryError> {
+        let commit = |revision| self.resolve_optional_revision(worktree, revision, cancellation);
+        let of = |revision| {
+            Ok::<_, RepositoryError>(commit(revision)?.map(|commit| (operation, commit)))
+        };
+        match operation {
+            OperationKind::Merge => of("MERGE_HEAD"),
+            OperationKind::CherryPick => of("CHERRY_PICK_HEAD"),
+            OperationKind::Revert => of("REVERT_HEAD"),
+            OperationKind::Rebase => {
+                if let Some(merged) = commit("MERGE_HEAD")? {
+                    return Ok(Some((OperationKind::Merge, merged)));
+                }
+                let rebased = commit("REBASE_HEAD")?;
+                for (kind, revision) in [
+                    (OperationKind::CherryPick, "CHERRY_PICK_HEAD"),
+                    (OperationKind::Revert, "REVERT_HEAD"),
+                ] {
+                    // A rebase picks its own commits this way too.
+                    if let Some(picked) = commit(revision)?
+                        && Some(&picked) != rebased.as_ref()
+                    {
+                        return Ok(Some((kind, picked)));
+                    }
+                }
+                Ok(rebased.map(|commit| (operation, commit)))
+            }
+        }
+    }
+
+    /// The patch `git am` stopped at, which leaves no commit behind.
+    fn applied_patch(
+        &self,
+        worktree: &Path,
         cancellation: &CancellationToken,
     ) -> Result<Option<String>, RepositoryError> {
-        let revision = match operation {
-            Some(OperationKind::Merge) => "MERGE_HEAD",
-            Some(OperationKind::Rebase) => "REBASE_HEAD",
-            Some(OperationKind::CherryPick) => "CHERRY_PICK_HEAD",
-            Some(OperationKind::Revert) => "REVERT_HEAD",
-            None => {
-                let command =
-                    self.git_read(worktree, ["rev-parse", "--git-path", "rebase-apply/patch"]);
-                let output = self.run_checked(&command, cancellation)?;
-                let patch = output.stdout.strip_suffix(b"\n").unwrap_or(&output.stdout);
-                return Ok(fs::File::open(worktree.join(bytes_to_path(patch)))
-                    .and_then(|patch| {
-                        let mut hasher = blake3::Hasher::new();
-                        hasher.update_reader(patch)?;
-                        Ok(format!("patch:{}", hasher.finalize()))
-                    })
-                    .ok());
-            }
-        };
-        Ok(self
-            .resolve_optional_revision(worktree, revision, cancellation)?
-            .map(|commit| commit.as_str().to_owned()))
+        let command = self.git_read(worktree, ["rev-parse", "--git-path", "rebase-apply/patch"]);
+        let output = self.run_checked(&command, cancellation)?;
+        let patch = output.stdout.strip_suffix(b"\n").unwrap_or(&output.stdout);
+        Ok(fs::File::open(worktree.join(bytes_to_path(patch)))
+            .and_then(|patch| {
+                let mut hasher = blake3::Hasher::new();
+                hasher.update_reader(patch)?;
+                Ok(format!("patch:{}", hasher.finalize()))
+            })
+            .ok())
     }
 
     /// The branch a rebase puts its commits on, or its commit when no branch,
@@ -296,21 +340,16 @@ impl<E: ProcessExecutor> RepositoryService<E> {
                 return Ok(name.to_owned());
             }
         }
-        Ok(self
-            .commit_name(worktree, onto.as_str(), cancellation)?
-            .unwrap_or_else(|| onto.short().to_owned()))
+        self.commit_name(worktree, &onto, cancellation)
     }
 
     /// A commit's short ID and subject.
     fn commit_name(
         &self,
         worktree: &Path,
-        revision: &str,
+        oid: &Oid,
         cancellation: &CancellationToken,
-    ) -> Result<Option<String>, RepositoryError> {
-        let Some(oid) = self.resolve_optional_revision(worktree, revision, cancellation)? else {
-            return Ok(None);
-        };
+    ) -> Result<String, RepositoryError> {
         let command = self.git_read(
             worktree,
             [
@@ -324,11 +363,9 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         );
         let output = self.run_checked(&command, cancellation)?;
         let subject = String::from_utf8_lossy(&output.stdout);
-        Ok(Some(
-            format!("{} {}", oid.short(), subject.trim())
-                .trim_end()
-                .to_owned(),
-        ))
+        Ok(format!("{} {}", oid.short(), subject.trim())
+            .trim_end()
+            .to_owned())
     }
 }
 

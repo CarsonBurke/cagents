@@ -2340,7 +2340,7 @@ impl Editor {
         cosmic::task::future(async move {
             let paths = vec![request.path.clone()];
             let result = tokio::task::spawn_blocking(move || {
-                Index::new(&RepositoryService::system("git"))
+                Index::new(&changing_git())
                     .resolve_conflict(&request, &CancellationToken::default())
             })
             .await

@@ -1,7 +1,7 @@
 use super::*;
 use crate::index::tests::{after_git, undoable};
 use cagents::repository::{
-    ConflictSide, DiffBasis, DiffContent, DiffRequest,
+    Conflict, ConflictSide, DiffBasis, DiffContent, DiffRequest,
     test_fixture::git::{git, git_output, path, service},
 };
 use std::{os::unix::fs::PermissionsExt, path::PathBuf};
@@ -116,7 +116,15 @@ fn undo_refused(worktree: &Path, recovery: &str, reason: &str) {
         "{undone:?}"
     );
     assert!(undone.outcome.applied_paths().is_empty(), "{undone:?}");
-    // The markers and what was edited in them are still to be had.
+    // The markers and what was edited in them are still to be had, and it says
+    // where.
+    let said = format!("{:?}", undone.outcome);
+    let (_, kept) = said.split_once("is kept in ").expect(&said);
+    let (kept, _) = kept.split_once("; copy").unwrap();
+    assert!(
+        fs::read_to_string(kept).unwrap().contains("<<<<<<<"),
+        "{said}"
+    );
     assert_eq!(undone.recovery.as_deref(), Some(recovery));
     assert_eq!(index.saved_discards(worktree).unwrap().len(), 1);
 }
@@ -264,6 +272,23 @@ fn either_side_of_every_kind_of_conflict_is_kept_and_put_back() {
     assert!(index.saved_discards(&worktree).unwrap().is_empty());
 }
 
+/// The conflict of `file` as its comparison shows it.
+fn named(worktree: &Path) -> Conflict {
+    let request = DiffRequest {
+        worktree: worktree.to_path_buf(),
+        basis: DiffBasis::IndexToWorktree,
+        path: path("file"),
+        old_path: None,
+    };
+    match service().diff(&request, &cancel()).unwrap() {
+        DiffContent::Unmerged {
+            conflict: Some(conflict),
+            ..
+        } => *conflict,
+        shown => panic!("{shown:?}"),
+    }
+}
+
 /// Git's "ours" is the other branch during a rebase, so what a side is called
 /// has to say whose it is.
 #[test]
@@ -273,25 +298,7 @@ fn a_rebase_names_its_sides_by_what_they_are() {
     git(&worktree, &["checkout", "-q", "topic"]);
     stop_at_conflict(&worktree, &["rebase", "main"]);
 
-    let service = service();
-    let shown = service
-        .diff(
-            &DiffRequest {
-                worktree: worktree.clone(),
-                basis: DiffBasis::IndexToWorktree,
-                path: path("file"),
-                old_path: None,
-            },
-            &cancel(),
-        )
-        .unwrap();
-    let DiffContent::Unmerged {
-        conflict: Some(conflict),
-        ..
-    } = shown
-    else {
-        panic!("{shown:?}");
-    };
+    let conflict = named(&worktree);
     assert_eq!(conflict.ours, "main (new base)");
     assert!(
         conflict.theirs.ends_with(" theirs (your commit)"),
@@ -305,11 +312,40 @@ fn a_rebase_names_its_sides_by_what_they_are() {
         keep: Theirs,
     };
     undoable(
-        Index::new(&service)
+        Index::new(&service())
             .resolve_conflict(&request, &cancel())
             .unwrap(),
     );
     assert_eq!(fs::read(worktree.join("file")).unwrap(), b"theirs\n");
+}
+
+/// What a person merges or picks where a rebase stopped is not the commit the
+/// rebase is at, and neither is the branch a merge it makes again brings in.
+#[test]
+fn a_merge_or_pick_inside_a_rebase_is_named_for_what_it_brings_in() {
+    for (command, brought) in [
+        ("merge", " theirs (being merged)"),
+        ("cherry-pick", " theirs (being picked)"),
+    ] {
+        let fixture = tempfile::tempdir().unwrap();
+        let worktree = conflicted_file(fixture.path());
+        // Stops at `main`'s own last commit, with nothing in conflict.
+        let editor = "sequence.editor=sed -i.old s/^pick/edit/";
+        git(&worktree, &["-c", editor, "rebase", "-q", "-i", "HEAD~1"]);
+        stop_at_conflict(&worktree, &[command, "topic"]);
+        let conflict = named(&worktree);
+        assert_eq!(conflict.ours, "The current commit");
+        assert!(conflict.theirs.ends_with(brought), "{}", conflict.theirs);
+        let recovery = undoable(
+            Index::new(&service())
+                .resolve_conflict(&choice(&worktree, "file", Ours), &cancel())
+                .unwrap(),
+        );
+        assert_eq!(fs::read(worktree.join("file")).unwrap(), b"ours\n");
+        // Ending it leaves `HEAD` and the rebase's step as they were.
+        git(&worktree, &["reset", "-q", "--hard"]);
+        undo_refused(&worktree, &recovery, "moved on since");
+    }
 }
 
 #[test]
