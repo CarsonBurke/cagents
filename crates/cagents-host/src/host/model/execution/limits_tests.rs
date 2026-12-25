@@ -710,6 +710,39 @@ fn a_run_cut_off_with_its_daemon_goes_on_as_the_same_run() {
     }
 }
 
+/// At a logout or a shutdown a provider can end a moment before the daemon has
+/// cut its run off, and says that the turn failed. The run goes on all the
+/// same, unless someone had asked it to stop.
+#[test]
+fn a_run_whose_provider_ends_before_its_daemon_goes_on() {
+    for (state, asked) in [
+        (State::Failed, false),
+        (State::Interrupted, false),
+        (State::Cancelled, false),
+        (State::Cancelled, true),
+    ] {
+        let (mut registry, _directory, spawn) = fixture();
+        let (run, queued) = at_work(&mut registry, &spawn);
+        if asked {
+            let chat = chat(&registry, run);
+            registry.ask_agent_to_stop(chat, true).unwrap();
+        }
+        TOLD_TO_END.set(true);
+        report(&mut registry, run, state, ResultSummary::default(), 5);
+        TOLD_TO_END.set(false);
+        if asked {
+            assert_eq!(registry.agent_run(run).unwrap().state, state);
+        } else {
+            assert_cut(&registry, run, queued);
+        }
+    }
+    // Its own failure, with nothing ending the daemon, stays one.
+    let (mut registry, _directory, spawn) = fixture();
+    let (run, _queued) = at_work(&mut registry, &spawn);
+    report(&mut registry, run, State::Failed, Default::default(), 5);
+    assert_eq!(registry.agent_run(run).unwrap().state, State::Failed);
+}
+
 /// Cuts `run` off, and adds `turn`, which its transcript has of the turn it
 /// was in, as the next daemon does before it asks the run to go on.
 fn cut_and_read(registry: &mut Registry, run: RunId, now_ms: u64, turn: Option<ResultSummary>) {

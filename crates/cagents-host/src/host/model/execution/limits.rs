@@ -24,6 +24,7 @@
 use super::{
     AWAITS_CONTINUATION, ExecutionError, Registry, Settler, advance_agent_run_in,
     continuation_forgone, decode, encode, read_agent, resumes_after_update, take_back_in,
+    update_suspension,
 };
 use crate::{
     agent::Provider,
@@ -639,6 +640,40 @@ pub(super) fn cut_off(
         ],
     )?;
     Ok(Some(run))
+}
+
+/// Cuts `run` off, whose provider says its turn ended short, where the
+/// computer ends the agents' processes along with this daemon: at a logout or
+/// a shutdown, one can be gone before the daemon has
+/// [cut off](Registry::cut_off_agent_runs) what is under way. `None` where its
+/// provider's word stands.
+pub(super) fn ended_with_computer(
+    tx: &Transaction<'_>,
+    run: &Run,
+    now_ms: u64,
+) -> Result<Option<Run>, ExecutionError> {
+    if !told_to_end()
+        || !matches!(run.state, State::Running | State::Waiting)
+        || update_suspension(tx, run.id)?.is_some()
+    {
+        return Ok(None);
+    }
+    cut_off(tx, run, now_ms)
+}
+
+/// Whether the computer told this daemon to end.
+fn told_to_end() -> bool {
+    #[cfg(test)]
+    if TOLD_TO_END.get() {
+        return true;
+    }
+    crate::daemon::termination_requested()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Has the registry of a test act as the computer's word to end would.
+    static TOLD_TO_END: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Whether someone asked that `run` stop, which it had not when last heard of.
