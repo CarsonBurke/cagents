@@ -2690,6 +2690,14 @@ when something arrives below where you are reading, to jump to the latest.
   mouse-aware terminal applications. Empty rows and right-side padding do not
   start selections.
 
+On a Mac, what Option does in a terminal depends on the keyboard layout. On
+**ABC**, **U.S.** and **U.S. International** it is Alt, so Option+B goes back a
+word in most shells. On every other layout, **ABC – Extended** and
+**U.S. International – PC** included, it types that layout's further characters,
+such as `{` or `@` on a German one. With an arrow key or Backspace it is Alt on
+every layout. This holds for terminals on your other devices too, whatever
+system they run. In a window on Linux, Alt is always Alt.
+
 A program that rings the bell or asks for a notification (OSC 9 or OSC 777)
 marks its pane as having something new until you look at it.
 
