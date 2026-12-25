@@ -168,7 +168,7 @@ class DecisionSheetState internal constructor(selected: String?) {
     private val sending = mutableStateMapOf<String, String>()
 
     /** The requests as they last waited, which says of one that is gone what its fields were. */
-    private val asked = HashMap<String, PendingRequest>()
+    private val asked = LinkedHashMap<String, PendingRequest>()
     private var waiting = emptySet<String>()
 
     /** The requests this phone answered, whose words went with the answer. */

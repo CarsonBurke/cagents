@@ -4,7 +4,10 @@ import androidx.compose.runtime.snapshots.Snapshot
 import androidx.compose.ui.text.input.TextFieldValue
 import dev.cagents.mobile.android.data.DraftStore
 import dev.cagents.mobile.android.data.Drafts
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceUntilIdle
@@ -34,16 +37,23 @@ class LeftAnswersTest {
         advanceUntilIdle()
     }
 
-    private fun TestScope.drafts(): OpenChatDrafts {
-        val kept = Drafts(DraftStore(dir), backgroundScope, known = { it == DESK }, writer = StandardTestDispatcher(testScheduler))
-        return OpenChatDrafts(backgroundScope) { computer, session, scope -> ChatDraft(OutgoingMessages(), kept, computer, session, scope) }
+    /** Runs [test] with a scope that lasts as long as the app. */
+    private fun withApp(test: suspend TestScope.(CoroutineScope) -> Unit) = runTest {
+        val app = CoroutineScope(coroutineContext + Job())
+        test(app)
+        app.cancel()
+    }
+
+    private fun TestScope.drafts(app: CoroutineScope): OpenChatDrafts {
+        val kept = Drafts(DraftStore(dir), app, known = { it == DESK }, writer = StandardTestDispatcher(testScheduler))
+        return OpenChatDrafts(app) { computer, session, scope -> ChatDraft(OutgoingMessages(), kept, computer, session, scope) }
     }
 
     private fun kept() = DraftStore(dir).load(DESK, S)?.text
 
     @Test
-    fun itGoesToAnEmptyMessageBoxAlsoWhenNoScreenShowsIt() = runTest {
-        val left = LeftAnswers(backgroundScope, drafts(), { DESK }) { said += it }
+    fun itGoesToAnEmptyMessageBoxAlsoWhenNoScreenShowsIt() = withApp { app ->
+        val left = LeftAnswers(app, drafts(app), { DESK }) { said += it }
         left.leave(S, "Not before Monday")
         settle()
         assertEquals("Not before Monday", kept())
@@ -52,9 +62,9 @@ class LeftAnswersTest {
     }
 
     @Test
-    fun itWaitsBesideAMessageBeingWrittenUntilItIsAdded() = runTest {
-        val drafts = drafts()
-        val left = LeftAnswers(backgroundScope, drafts, { DESK }) { said += it }
+    fun itWaitsBesideAMessageBeingWrittenUntilItIsAdded() = withApp { app ->
+        val drafts = drafts(app)
+        val left = LeftAnswers(app, drafts, { DESK }) { said += it }
         val box = drafts.open(DESK, S)
         settle()
         box.input = TextFieldValue("Look at the log")
@@ -71,9 +81,9 @@ class LeftAnswersTest {
     }
 
     @Test
-    fun itFollowsAChatToItsNewId() = runTest {
-        val drafts = drafts()
-        val left = LeftAnswers(backgroundScope, drafts, { DESK }) { said += it }
+    fun itFollowsAChatToItsNewId() = withApp { app ->
+        val drafts = drafts(app)
+        val left = LeftAnswers(app, drafts, { DESK }) { said += it }
         drafts.open(DESK, "old").also { settle(); it.input = TextFieldValue("A draft") }
         left.leave("old", "Not before Monday")
         settle()
