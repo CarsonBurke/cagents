@@ -20,12 +20,16 @@ HANG_GUARD = 60
 # with the real rsync after mapping HOST:PATH to FAKE_HOME/PATH.
 FAKE_SSH = f'''#!{sys.executable}
 import json, os, subprocess, sys
+# As ssh does with what it inherits.
+os.closerange(3, 256)
 args = sys.argv[1:]
 while args and args[0] == "-o":
     args = args[2:]
 host, command = args[0], args[1:]
 with open(os.environ["FAKE_RECORD"], "a") as out:
     out.write(json.dumps({{"tool": "ssh", "host": host, "command": command}}) + "\\n")
+if hold := os.environ.get("FAKE_SSH_HOLD"):
+    open(hold).read()
 home = os.environ["FAKE_HOME"]
 env = {{**os.environ, "HOME": home}}
 sys.exit(subprocess.run(command, cwd=home, env=env, shell=len(command) == 1).returncode)
@@ -194,6 +198,25 @@ class GradleRemoteTest(unittest.TestCase):
         lock = self.remote_mobile().parent / ".lock"
         subprocess.run(["flock", "--timeout", str(HANG_GUARD / 4), str(lock), "true"], check=True)
         self.assertNotIn("finished", self.gradle_record.read_text())
+
+    def test_a_connection_keeps_the_checkouts_lock_after_the_command_is_killed(self):
+        hold = self.temp / "hold"
+        os.mkfifo(hold)
+        release = hold.open("r+b", buffering=0)
+        run = subprocess.Popen([str(self.checkout / "scripts/gradle-remote"), ":a"],
+                               env={**self.env, "FAKE_SSH_HOLD": str(hold)},
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.addCleanup(run.wait)
+        self.addCleanup(run.kill)
+        self.addCleanup(release.close)
+        self.wait_until(self.record.exists, "it never connected")
+        run.kill()
+        run.wait(timeout=HANG_GUARD)
+        mobile = str(self.checkout / "mobile")
+        self.assertEqual(subprocess.run(["flock", "-n", mobile, "true"]).returncode, 1,
+                         "another run could change the sources that connection still uses")
+        release.close()
+        subprocess.run(["flock", "--timeout", str(HANG_GUARD / 4), mobile, "true"], check=True)
 
     def test_copies_only_the_debug_keystore_supplied_by_the_fixture(self):
         keystore = self.temp / "fixture-debug.keystore"
