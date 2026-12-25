@@ -11,11 +11,13 @@
 use super::{
     SharedRegistry,
     account_selection::{self, AccountSelection, Routing},
-    starter_ceiling, starting,
+    running_ceiling, starting,
 };
 use crate::{
     account::{Account, routing::Hold},
-    agent_execution::{Agent, MAX_PARENT_DEPTH, Origin, Run, STARTED_ON, Spec},
+    agent_execution::{
+        Agent, MAX_PARENT_DEPTH, Origin, Run, STARTED_ON, Spec, permission::KeepsSandbox,
+    },
     host::{account_lifecycle, model::Cause, state::SharedHost},
 };
 use std::sync::Arc;
@@ -112,8 +114,8 @@ fn keeps_permissions(host: &SharedHost, agent: &Agent, account: &Account) -> Res
                 return Ok(false);
             };
             // One that keeps its starter's sandbox never waits.
-            starter_ceiling(host, *parent, MAX_PARENT_DEPTH)?.is_some_and(|ceiling| {
-                !ceiling.requires_sandbox(spec.provider)
+            running_ceiling(host, *parent, MAX_PARENT_DEPTH)?.is_some_and(|ceiling| {
+                ceiling.keeps_sandbox() == KeepsSandbox::No
                     && ceiling
                         .child(spec.provider, Some(mode))
                         .is_ok_and(|admitted| admitted == mode)

@@ -1,0 +1,23 @@
+{
+  "client": {
+    "Container": "cagents::terminal::ipc::named::WorkspaceSequence"
+  },
+  "server": {
+    "Container": "cagents::terminal::ipc::named::WorkspaceSequenceReply"
+  },
+  "containers": {
+    "cagents::terminal::ipc::named::WorkspaceSequence": "UnitStruct",
+    "cagents::terminal::ipc::named::WorkspaceSequenceReply": {
+      "Struct": [
+        [
+          "identity",
+          "Bytes"
+        ],
+        [
+          "sequence",
+          "U64"
+        ]
+      ]
+    }
+  }
+}

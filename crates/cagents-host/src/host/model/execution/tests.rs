@@ -5,7 +5,7 @@ use crate::{
     account::Account,
     agent::Provider,
     agent_execution::{
-        AcceptanceError, Destination, MAX_CHILDREN, Spec, Surface, Target,
+        AcceptanceError, Destination, Spec, Surface, Target,
         concurrency::{self, Holder, LimitReached},
     },
     model::ProjectKind,
@@ -853,7 +853,7 @@ fn unstarted_automation_close_requires_exact_failed_dispatch_and_no_custody() {
     }
 }
 
-fn source() -> HostedSession {
+pub(super) fn source() -> HostedSession {
     HostedSession::Chat(crate::chat::Session {
         native_continuity: Default::default(),
         id: crate::model::TerminalId::new(),
@@ -883,7 +883,8 @@ fn source() -> HostedSession {
 fn removed_completed_previous_boot_execution_archives_without_borrowing_cleanup_authority() {
     use crate::daemon::holder_registry::{Kind, Process, Record};
     use crate::workspace_model::views::{Pane, Scope};
-    for case in 0..13 {
+    for case in 0..14 {
+        let archives = matches!(case, 0 | 8 | 11 | 13);
         let (mut registry, directory, request) = fixture();
         let accepted = registry.submit_agent(&Origin::User, &request, 1).unwrap();
         let emptied = super::super::views::EmptiedView::plant(&mut registry);
@@ -949,7 +950,7 @@ fn removed_completed_previous_boot_execution_archives_without_borrowing_cleanup_
             root: Process { pid: 43, start: 2 },
         };
         let mut pending = current.clone();
-        if case >= 11 {
+        if matches!(case, 11 | 12) {
             pending.native_continuity = crate::chat::NativeContinuity::ReconnectOnly;
         }
         registry
@@ -1002,7 +1003,7 @@ fn removed_completed_previous_boot_execution_archives_without_borrowing_cleanup_
                 )
                 .unwrap();
         }
-        if case == 8 || case >= 11 {
+        if matches!(case, 8 | 11 | 12) {
             registry
                 .fresh_agent_authority(&HostedSession::Chat(pending.clone()))
                 .unwrap();
@@ -1026,6 +1027,30 @@ fn removed_completed_previous_boot_execution_archives_without_borrowing_cleanup_
                 .execute(
                     "UPDATE native_actor_ownerships SET actor=?1 WHERE actor=?2",
                     params![uuid::Uuid::new_v4().to_string(), other_actor.to_string()],
+                )
+                .unwrap();
+        }
+        if case == 13 {
+            let mut later = owner.clone();
+            later.terminal = crate::model::TerminalId::new();
+            let mut later_source = current.clone();
+            later_source.id = later.terminal;
+            let later_actor = uuid::Uuid::new_v4();
+            registry
+                .register_pending_native_actor_ownership(
+                    later_actor,
+                    &later,
+                    &later_source,
+                    Err("unit fixture has no account authority"),
+                )
+                .unwrap();
+            registry
+                .db
+                .execute(
+                    r#"UPDATE native_actor_ownerships
+                       SET ownership=replace(ownership,'"provider":"Claude"','"provider":"Later"')
+                       WHERE actor=?1"#,
+                    [later_actor.to_string()],
                 )
                 .unwrap();
         }
@@ -1065,12 +1090,12 @@ fn removed_completed_previous_boot_execution_archives_without_borrowing_cleanup_
             ),
             _ => assert_eq!(
                 result.unwrap_or_else(|error| panic!("case {case}: {error}")),
-                case == 0 || case == 8 || case == 11,
+                archives,
                 "case {case}"
             ),
         }
         let mut expected = before.clone();
-        expected.closed = case == 0 || case == 8 || case == 11;
+        expected.closed = archives;
         assert_eq!(
             registry.agent(accepted.agent.id).unwrap(),
             expected,
@@ -1081,7 +1106,11 @@ fn removed_completed_previous_boot_execution_archives_without_borrowing_cleanup_
             registry
                 .retained_agent_authority_source(current.id)
                 .unwrap(),
-            if case == 0 { None } else { authority }
+            if matches!(case, 0 | 13) {
+                None
+            } else {
+                authority
+            }
         );
         assert_eq!(
             registry.native_actor_ownership(actor).unwrap().as_ref(),
@@ -1370,6 +1399,7 @@ fn startup_preserves_only_exact_helper_proven_run_and_session_pairs() {
                 &Retained {
                     runs: vec![(run, retained.clone())],
                     actors: vec![retained],
+                    ..Retained::default()
                 },
             )
             .unwrap();
@@ -2292,6 +2322,171 @@ fn a_free_slot_goes_to_the_person_and_then_to_the_least_busy_caller() {
         .map(|run| run.id)
         .collect();
     assert_eq!(waiting, [&person[..], &[others], &agents].concat());
+}
+
+/// A later release can save an agent, a run or a run's state that this one has
+/// no word for. What it can't read stays queued, with what the same agent has
+/// behind it, and hides no other agent.
+#[test]
+fn what_cannot_be_read_keeps_its_queue_and_hides_no_other_agent() {
+    let (mut registry, _directory, request) = fixture();
+    let [readable, agent, run, state] = ["readable", "agent", "run", "state"].map(|key| {
+        let request = Submit {
+            idempotency_key: key.into(),
+            ..request.clone()
+        };
+        registry.submit_agent(&Origin::User, &request, 1).unwrap()
+    });
+    let held = [&agent, &run, &state].map(|first| {
+        let next = follow_up(first.agent.id, &format!("behind {}", first.run.id));
+        let next = registry.submit_agent(&Origin::User, &next, 2).unwrap();
+        (first.run.id, next.run.id)
+    });
+    for (change, id) in [
+        (
+            "UPDATE agents SET record = json_set(record, '$.spec.provider', 'Later') WHERE id = ?1",
+            agent.agent.id.to_string(),
+        ),
+        (
+            "UPDATE agent_runs SET record = json_set(record, '$.state', 'Later') WHERE id = ?1",
+            run.run.id.to_string(),
+        ),
+        (
+            "UPDATE agent_runs SET state = 'later', record = json_set(record, '$.state', 'Later')
+             WHERE id = ?1",
+            state.run.id.to_string(),
+        ),
+    ] {
+        assert_eq!(registry.db.execute(change, [id]).unwrap(), 1);
+    }
+
+    let listed: Vec<_> = registry
+        .agents(None)
+        .unwrap()
+        .into_iter()
+        .map(|agent| agent.id)
+        .collect();
+    assert_eq!(listed, [state.agent.id, run.agent.id, readable.agent.id]);
+    let queued: Vec<_> = registry
+        .queued_agent_runs()
+        .unwrap()
+        .into_iter()
+        .map(|queued| queued.run.id)
+        .collect();
+    assert_eq!(queued, [readable.run.id]);
+    for (first, behind) in held {
+        assert_eq!(registry.run_ahead_of(behind).unwrap(), Some(first));
+        assert!(registry.agent_run_is_queued(behind).unwrap());
+    }
+}
+
+/// Work in a state only a later release has a word for counts as under way until
+/// it is over, so that nobody closes its chat without being asked.
+#[test]
+fn a_run_in_an_unknown_state_is_under_way_until_it_is_over() {
+    let (mut registry, _directory, request) = fixture();
+    let accepted = registry.submit_agent(&Origin::User, &request, 1).unwrap();
+    let (agent, run) = (accepted.agent.id, accepted.run.id);
+    for (finished, told) in [("null", Some((run, State::Running))), ("5", None)] {
+        let change = format!(
+            "UPDATE agent_runs SET state = 'later',
+                 record = json_set(record, '$.state', 'Later', '$.finished_ms', {finished})
+             WHERE id = ?1"
+        );
+        let changed = registry.db.execute(&change, [run.to_string()]).unwrap();
+        assert_eq!(changed, 1);
+        assert_eq!(registry.latest_agent_run_state(agent).unwrap(), told);
+        assert_eq!(registry.standing_agent_run_state(agent).unwrap(), told);
+    }
+}
+
+/// What an agent was sent and this version can't read doesn't keep its process
+/// from being told of as gone. The run is left for the release that reads it.
+#[test]
+fn a_process_ends_with_a_run_that_cannot_be_read() {
+    let (mut registry, _directory, request) = fixture();
+    let (accepted, source) = agent_in_a_turn(&mut registry, &request);
+    let behind = follow_up(accepted.agent.id, "behind");
+    let behind = registry.submit_agent(&Origin::User, &behind, 3).unwrap();
+    let change = "UPDATE agent_runs SET record = json_set(record, '$.state', 'Later')
+                  WHERE id = ?1";
+    let run = accepted.run.id.to_string();
+    assert_eq!(registry.db.execute(change, [&run]).unwrap(), 1);
+    registry.settle_lost_agent_runs(&source, 4).unwrap();
+    assert!(registry.stop_agent_process(&source, 5).unwrap());
+    assert!(registry.agent_process_ended(accepted.agent.id).unwrap());
+    let state: String = registry
+        .db
+        .query_row(
+            "SELECT state FROM agent_runs WHERE id = ?1",
+            [&run],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(state, "running");
+    assert!(registry.agent_run_is_queued(behind.run.id).unwrap());
+    assert_eq!(
+        registry.run_ahead_of(behind.run.id).unwrap(),
+        Some(accepted.run.id)
+    );
+}
+
+/// Where an agent runs is recognised by what this version knows of it. A later
+/// release may have saved more, and another run of the daemon is still another
+/// place.
+#[test]
+fn a_place_a_later_release_saved_is_given_up_like_any_other() {
+    let (mut registry, _directory, request) = fixture();
+    let (accepted, source) = agent_in_a_turn(&mut registry, &request);
+    let agent = accepted.agent.id;
+    registry
+        .db
+        .execute(
+            "INSERT OR REPLACE INTO agent_launches(agent, session_id, source) VALUES (?1, ?2, ?3)",
+            params![
+                agent.to_string(),
+                source.id().to_string(),
+                encode(&source).unwrap()
+            ],
+        )
+        .unwrap();
+    for table in ["agent_launches", "agent_authorities"] {
+        let changed = registry
+            .db
+            .execute(
+                &format!("UPDATE {table} SET source = json_set(source, '$.Chat.later', 1)"),
+                [],
+            )
+            .unwrap();
+        assert_eq!(changed, 1);
+    }
+    let kept = |registry: &Registry| {
+        ["agent_launches", "agent_authorities"].map(|table| {
+            registry
+                .db
+                .query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+                    row.get::<_, i64>(0)
+                })
+                .unwrap()
+        })
+    };
+
+    let mut elsewhere = source.clone();
+    if let HostedSession::Chat(chat) = &mut elsewhere {
+        chat.proof.as_mut().unwrap().host_incarnation =
+            crate::model::HostIncarnation::new("another");
+    }
+    registry
+        .clear_quiescent_agent_launch(agent, &elsewhere)
+        .unwrap();
+    registry.retire_agent_authority(&elsewhere).unwrap();
+    assert_eq!(kept(&registry), [1, 1]);
+
+    registry
+        .clear_quiescent_agent_launch(agent, &source)
+        .unwrap();
+    registry.retire_agent_authority(&source).unwrap();
+    assert_eq!(kept(&registry), [0, 0]);
 }
 
 #[test]
@@ -3400,7 +3595,7 @@ fn an_agent_is_found_by_its_conversation_before_and_after_it_started() {
 /// Reopened from the provider's own history, a conversation has a session
 /// that nothing links to the agent it was started for.
 #[test]
-fn an_agent_another_started_is_found_by_its_providers_conversation() {
+fn an_open_agent_another_started_is_found_by_its_providers_conversation() {
     use crate::model::{CardId, CardKind, TerminalContinuity, TerminalSession};
 
     enum Kept {
@@ -3459,7 +3654,10 @@ fn an_agent_another_started_is_found_by_its_providers_conversation() {
             .bind_agent(accepted.agent.id, None, session)
             .unwrap();
         if matches!(kept, Kept::Pane) {
-            assert_eq!(registry.agent_started_with(&conversation).unwrap(), None);
+            assert_eq!(
+                registry.open_agent_started_with(&conversation).unwrap(),
+                None
+            );
             terminal.resume_hint = Some(format!("claude --resume {conversation}"));
             registry
                 .apply(&ModelEdit::SeedView {
@@ -3481,13 +3679,31 @@ fn an_agent_another_started_is_found_by_its_providers_conversation() {
         assert_eq!(registry.agent_of_session(TerminalId::new()).unwrap(), None);
         assert_eq!(
             registry
-                .agent_started_with(&conversation.to_uppercase())
+                .open_agent_started_with(&conversation.to_uppercase())
                 .unwrap()
                 .map(|agent| agent.id),
             found.then_some(accepted.agent.id)
         );
-        assert_eq!(registry.agent_started_with("another").unwrap(), None);
-        assert_eq!(registry.agent_started_with("").unwrap(), None);
+        assert_eq!(registry.open_agent_started_with("another").unwrap(), None);
+        assert_eq!(registry.open_agent_started_with("").unwrap(), None);
+        let had_it = |registry: &Registry| {
+            registry
+                .open_or_closed_agent_started_with(&conversation)
+                .unwrap()
+                .map(|agent| agent.id)
+        };
+        assert_eq!(had_it(&registry), found.then_some(accepted.agent.id));
+        // Once it is closed the conversation is no open agent's.
+        if matches!(kept, Kept::Chat | Kept::Command) {
+            let run = registry.agent_run(accepted.run.id).unwrap();
+            registry.cancel_agent_run_at_close(&run, 3).unwrap();
+            registry.close_agent(&origin, accepted.agent.id).unwrap();
+            assert_eq!(
+                registry.open_agent_started_with(&conversation).unwrap(),
+                None
+            );
+            assert_eq!(had_it(&registry), found.then_some(accepted.agent.id));
+        }
     }
 }
 
@@ -3661,6 +3877,24 @@ fn an_unsent_queue_proves_update_readiness_only_after_a_confirmed_outcome() {
             assert!(registry.agent_queues_ready_for_update().unwrap().is_empty());
         } else {
             assert!(ready.is_empty());
+            // Its owner has looked at what it did and sent more work.
+            let continued = registry
+                .submit_agent_with_spec(
+                    &Origin::User,
+                    &Submit {
+                        idempotency_key: "after-looking".into(),
+                        ..followup
+                    },
+                    Selection::default(),
+                    Some(first.run.id),
+                    5,
+                )
+                .unwrap();
+            assert_eq!(continued.run.state, State::Accepted);
+            assert_eq!(
+                registry.agent_queues_ready_for_update().unwrap(),
+                BTreeSet::from([session.id()])
+            );
         }
     }
 }
@@ -4010,6 +4244,11 @@ fn owned_codex() -> crate::chat::Session {
     codex
 }
 
+/// Where this daemon allocates [`owned_codex`]'s listener.
+fn fixture_listeners() -> CodexListenerRoots {
+    CodexListenerRoots::at("/run/fixture".into())
+}
+
 fn with_thread(source: &crate::chat::Session, thread: &str) -> crate::chat::Session {
     let mut named = source.clone();
     named.launch.session_id = Some(thread.into());
@@ -4107,7 +4346,7 @@ fn abandoned_checkpoint_identities_reach_only_chats_still_showing_their_process(
         })
         .collect();
 
-    let saved = registry.save_checkpoint_identities(&checkpoint);
+    let saved = registry.save_checkpoint_identities(&checkpoint, &fixture_listeners());
     assert_eq!(
         saved,
         IdentityWriteback {
@@ -4134,13 +4373,115 @@ fn abandoned_checkpoint_identities_reach_only_chats_still_showing_their_process(
     assert_eq!(shown(reset_chat.id), Some(reset_draft));
     // Every later start reads the same archive and changes nothing.
     assert_eq!(
-        registry.save_checkpoint_identities(&checkpoint),
+        registry.save_checkpoint_identities(&checkpoint, &fixture_listeners()),
         IdentityWriteback {
             written: Vec::new(),
             unrecoverable: vec![drafted.id, reset_chat.id],
             failed: Vec::new(),
         }
     );
+}
+
+/// A hint only an abandoned update recorded reaches the pane still showing that
+/// terminal's process, and never replaces what the pane learned since.
+#[test]
+fn checkpoint_hints_reach_only_panes_still_showing_their_process() {
+    use crate::{
+        model::{CardId, CardKind, TerminalContinuity, TerminalSession},
+        workspace_model::views::{Pane, Scope},
+    };
+    let (mut registry, _directory, request) = fixture();
+    let accepted = registry.submit_agent(&Origin::User, &request, 1).unwrap();
+    let issued_by = |name: &str| TerminalContinuity::DetachedSameBoot {
+        host_session_id: crate::model::HostSessionId::new(name),
+        boot_id: crate::model::BootId::new("earlier-boot"),
+        host_incarnation: crate::model::HostIncarnation::new(name),
+    };
+    let terminal = |hint: Option<&str>| TerminalSession {
+        owned_codex_listener: None,
+        recovery_origin: None,
+        predecessor: None,
+        id: TerminalId::new(),
+        launch: crate::model::LaunchRecipe::shell("/work".into()).unwrap(),
+        transcript_path: None,
+        resume_hint: hint.map(str::to_owned),
+        continuity: issued_by("source"),
+    };
+    let recorded = |shown: &TerminalSession| TerminalSession {
+        resume_hint: Some("recorded".into()),
+        ..shown.clone()
+    };
+    let unlearned = terminal(None);
+    let older = terminal(None);
+    let learned = terminal(Some("learned"));
+    let mut replaced = terminal(None);
+    let replaced_source = recorded(&replaced);
+    replaced.continuity = issued_by("later");
+    let closed = terminal(None);
+    // The update before this one issued what the pane still shows.
+    let mut carried_again = recorded(&older);
+    carried_again.continuity = issued_by("later");
+    registry
+        .apply(&ModelEdit::SeedView {
+            scope: Scope::Channel(accepted.agent.channel().unwrap()),
+            panes: [&unlearned, &older, &learned, &replaced]
+                .into_iter()
+                .map(|session| Pane {
+                    id: CardId::new(),
+                    title: "Terminal".into(),
+                    user_title: None,
+                    agent_title: None,
+                    width_fraction: 0.25,
+                    pending_terminal_start: false,
+                    kind: CardKind::Terminal(session.clone()),
+                    scope: None,
+                })
+                .collect(),
+            closed: vec![],
+        })
+        .unwrap();
+    let hint = |registry: &Registry, id: TerminalId| {
+        registry
+            .model()
+            .unwrap()
+            .views
+            .into_iter()
+            .flat_map(|view| view.panes)
+            .find_map(|pane| match pane.kind {
+                CardKind::Terminal(session) if session.id == id => Some(session.resume_hint),
+                _ => None,
+            })
+            .unwrap()
+    };
+
+    let unlearned_source = recorded(&unlearned);
+    let learned_source = recorded(&learned);
+    let none: &[TerminalSession] = &[];
+    for (source, previous, ended, changed) in [
+        (&unlearned_source, none, false, true),
+        (&unlearned_source, none, false, false),
+        (&carried_again, std::slice::from_ref(&older), false, true),
+        (&learned_source, none, false, false),
+        (&replaced_source, none, true, false),
+        (&recorded(&closed), none, true, false),
+    ] {
+        assert_eq!(
+            registry.save_checkpoint_hint(source, previous, ended),
+            Ok(changed)
+        );
+    }
+    assert_eq!(hint(&registry, unlearned.id).as_deref(), Some("recorded"));
+    assert_eq!(hint(&registry, older.id).as_deref(), Some("recorded"));
+    assert_eq!(hint(&registry, learned.id).as_deref(), Some("learned"));
+    assert_eq!(hint(&registry, replaced.id), None);
+
+    // The hint read as the daemon stopped for an update is the later one, if
+    // nothing has run since.
+    assert_eq!(
+        registry.save_checkpoint_hint(&learned_source, none, true),
+        Ok(true)
+    );
+    assert_eq!(hint(&registry, learned.id).as_deref(), Some("recorded"));
 }
 
 /// A Codex agent bound to an owned listener before its provider names the
@@ -4159,12 +4500,20 @@ fn unnamed_codex_agent(
     request: &mut Submit,
     key: &str,
 ) -> UnnamedCodexAgent {
+    bound_codex_agent(registry, request, key, owned_codex())
+}
+
+fn bound_codex_agent(
+    registry: &mut Registry,
+    request: &mut Submit,
+    key: &str,
+    unnamed: crate::chat::Session,
+) -> UnnamedCodexAgent {
     if let Destination::New(spec) = &mut request.destination {
         spec.provider = Provider::Codex;
     }
     request.idempotency_key = key.into();
     let accepted = registry.submit_agent(&Origin::User, request, 1).unwrap();
-    let unnamed = owned_codex();
     registry
         .bind_agent(
             accepted.agent.id,
@@ -4183,6 +4532,290 @@ fn unnamed_codex_agent(
         scope: crate::workspace_model::views::Scope::Channel(accepted.agent.channel().unwrap()),
         unnamed,
         named,
+    }
+}
+
+/// Replaying an update issues its chats new capabilities before their agents
+/// move on. Starts that then failed must not cost the chats the IDs that only
+/// the checkpoint has, and a conversation started since must not get them.
+#[test]
+fn refused_starts_do_not_keep_a_chat_from_its_checkpoints_conversation() {
+    use crate::upgrade::handoff;
+    let (mut registry, _directory, mut request) = fixture();
+    let issue = |registry: &mut Registry, chat: &crate::chat::Session| {
+        let mut started = chat.clone();
+        started.proof.as_mut().unwrap().host_incarnation =
+            crate::model::HostIncarnation::new(uuid::Uuid::new_v4().to_string());
+        let started = HostedSession::Chat(started);
+        registry.fresh_agent_authority(&started).unwrap();
+        started
+    };
+    let agents: Vec<_> = ["replayed", "elsewhere", "unnamed", "moved-on"]
+        .into_iter()
+        .map(|key| unnamed_codex_agent(&mut registry, &mut request, key))
+        .collect();
+    let thread = || uuid::Uuid::new_v4().to_string();
+    let threads: Vec<_> = agents.iter().map(|_| thread()).collect();
+    let mut shown: Vec<_> = agents.iter().map(|agent| agent.unnamed.clone()).collect();
+    // This card has a conversation that its agent doesn't know of.
+    shown[3] = with_thread(&shown[3], &thread());
+    for (agent, chat) in agents.iter().zip(&shown) {
+        registry
+            .apply(&ModelEdit::SeedView {
+                scope: agent.scope.clone(),
+                panes: vec![chat_pane(agent.pane, chat)],
+                closed: vec![],
+            })
+            .unwrap();
+    }
+    let mut issued = Vec::new();
+    for _start in 0..3 {
+        issued = agents
+            .iter()
+            .zip(&threads)
+            .map(|(agent, thread)| issue(&mut registry, &with_thread(&agent.unnamed, thread)))
+            .collect();
+    }
+    // Since then, one chat went on in another conversation, and one in a
+    // conversation whose ID nothing recorded.
+    issued[1] = issue(&mut registry, &with_thread(&agents[1].unnamed, &thread()));
+    issued[2] = issue(&mut registry, &agents[2].unnamed);
+
+    let checkpoint: Vec<_> = agents
+        .iter()
+        .zip(&threads)
+        .map(|(agent, thread)| handoff::Chat {
+            source: agent.unnamed.clone(),
+            previous_sources: Vec::new(),
+            launch: with_thread(&agent.unnamed, thread).launch,
+        })
+        .collect();
+    let refused: Vec<_> = agents[1..].iter().map(|agent| agent.unnamed.id).collect();
+    for written in [vec![agents[0].unnamed.id], Vec::new()] {
+        assert_eq!(
+            registry.save_checkpoint_identities(&checkpoint, &fixture_listeners()),
+            IdentityWriteback {
+                written,
+                unrecoverable: refused.clone(),
+                failed: Vec::new(),
+            }
+        );
+        let learned = with_thread(&agents[0].unnamed, &threads[0]);
+        assert_eq!(
+            registry.agent(agents[0].agent).unwrap().session,
+            Some(HostedSession::Chat(learned.clone()))
+        );
+        assert_eq!(
+            saved_chat_pane(&registry, agents[0].pane),
+            (learned, Some(threads[0].clone()))
+        );
+        for ((agent, shown), issued) in agents.iter().zip(&shown).zip(&issued).skip(1) {
+            let bound = HostedSession::Chat(agent.unnamed.clone());
+            assert_eq!(registry.agent(agent.agent).unwrap().session, Some(bound));
+            assert_eq!(saved_chat_pane(&registry, agent.pane).0, *shown);
+            let source = registry.retained_agent_authority_source(agent.unnamed.id);
+            assert_eq!(source.unwrap().as_ref(), Some(issued));
+        }
+    }
+}
+
+/// A replay also rewrites a paired terminal's continuity and a legacy Codex
+/// chat's listener. Only what it would have written for this very chat is its
+/// own; every other capability stays, and the chat is reported.
+#[test]
+fn only_the_replays_own_terminal_and_listener_changes_return_a_chat() {
+    use crate::{
+        chat::Session,
+        model::{HostIncarnation, HostSessionProof, TerminalContinuity, TerminalSession},
+        upgrade::handoff,
+    };
+    let (mut registry, _directory, mut request) = fixture();
+    let paired = || {
+        let mut chat = owned_codex();
+        let proof = chat.proof.clone().unwrap();
+        chat.terminal = Some(Box::new(TerminalSession {
+            owned_codex_listener: None,
+            recovery_origin: None,
+            predecessor: None,
+            id: chat.id,
+            launch: chat.launch.recipe.clone(),
+            transcript_path: None,
+            resume_hint: None,
+            continuity: hosted_by(&proof),
+        }));
+        chat
+    };
+    // As issued before a listener was recorded beside its recipe.
+    let legacy_at = |root: &str| {
+        let mut chat = owned_codex();
+        chat.owned_codex_listener = None;
+        chat.launch.recipe.arguments = vec![
+            "--remote".into(),
+            format!("unix://{root}/cagents-codex-{}/control.sock", chat.id),
+        ];
+        chat
+    };
+    let new_proof = |chat: &Session| HostSessionProof {
+        host_incarnation: HostIncarnation::new(uuid::Uuid::new_v4().to_string()),
+        ..chat.proof.clone().unwrap()
+    };
+    let relaunch = |chat: &Session| TerminalContinuity::RelaunchAvailable {
+        recipe: chat.launch.terminal_recipe().unwrap(),
+        last_exit: None,
+    };
+    let claim = |chat: &mut Session, root: &str, allocator: &HostSessionProof| {
+        assert!(chat.claim_owned_codex_listener(std::path::Path::new(root), allocator));
+    };
+    // `started` arrives as the checkpoint's chat in the new daemon.
+    type Start<'a> = &'a dyn Fn(&mut Session, &HostSessionProof);
+    let thread = || uuid::Uuid::new_v4().to_string();
+    let cases: [(&str, Session, bool, Start<'_>); 11] = [
+        ("terminal to relaunch", paired(), true, &|started, _| {
+            started.terminal.as_mut().unwrap().continuity = relaunch(started);
+        }),
+        (
+            "terminal the new daemon runs",
+            paired(),
+            true,
+            &|started, proof| {
+                started.terminal.as_mut().unwrap().continuity = hosted_by(proof);
+            },
+        ),
+        (
+            "claimed listener",
+            legacy_at("/run/fixture"),
+            true,
+            &|started, proof| {
+                claim(started, "/run/fixture", proof);
+            },
+        ),
+        ("another terminal", paired(), false, &|started, _| {
+            let continuity = relaunch(started);
+            let terminal = started.terminal.as_mut().unwrap();
+            terminal.id = TerminalId::new();
+            terminal.continuity = continuity;
+        }),
+        (
+            "terminal of another daemon",
+            paired(),
+            false,
+            &|started, _| {
+                let another = new_proof(started);
+                started.terminal.as_mut().unwrap().continuity = hosted_by(&another);
+            },
+        ),
+        (
+            "terminal of another conversation",
+            paired(),
+            false,
+            &|started, _| {
+                let continuity = relaunch(&with_thread(started, &thread()));
+                started.terminal.as_mut().unwrap().continuity = continuity;
+            },
+        ),
+        ("terminal left as it was", paired(), false, &|_, _| {}),
+        (
+            "listener never claimed",
+            legacy_at("/run/fixture"),
+            false,
+            &|_, _| {},
+        ),
+        (
+            "listener elsewhere",
+            legacy_at("/run/elsewhere"),
+            false,
+            &|started, proof| {
+                claim(started, "/run/elsewhere", proof);
+            },
+        ),
+        (
+            "listener of another daemon",
+            legacy_at("/run/fixture"),
+            false,
+            &|started, _| {
+                let another = new_proof(started);
+                claim(started, "/run/fixture", &another);
+            },
+        ),
+        (
+            "conversation started since",
+            paired(),
+            false,
+            &|started, _| {
+                started.launch.session_id = Some(thread());
+                started.terminal.as_mut().unwrap().continuity = relaunch(started);
+            },
+        ),
+    ];
+
+    let mut chats = Vec::new();
+    for (name, source, returns, start) in cases {
+        let agent = bound_codex_agent(&mut registry, &mut request, name, source);
+        registry
+            .apply(&ModelEdit::SeedView {
+                scope: agent.scope.clone(),
+                panes: vec![chat_pane(agent.pane, &agent.unnamed)],
+                closed: vec![],
+            })
+            .unwrap();
+        let learned = with_thread(&agent.unnamed, &thread());
+        let mut started = learned.clone();
+        let proof = new_proof(&agent.unnamed);
+        started.proof = Some(proof.clone());
+        start(&mut started, &proof);
+        let started = HostedSession::Chat(started);
+        registry.fresh_agent_authority(&started).unwrap();
+        chats.push((name, returns, agent, learned, started));
+    }
+    let checkpoint: Vec<_> = chats
+        .iter()
+        .map(|(_, _, agent, learned, _)| handoff::Chat {
+            source: agent.unnamed.clone(),
+            previous_sources: Vec::new(),
+            launch: learned.launch.clone(),
+        })
+        .collect();
+    let ids = |returned: bool| -> Vec<_> {
+        chats
+            .iter()
+            .filter(|(_, returns, ..)| *returns == returned)
+            .map(|(_, _, agent, ..)| agent.unnamed.id)
+            .collect()
+    };
+    for written in [ids(true), Vec::new()] {
+        assert_eq!(
+            registry.save_checkpoint_identities(&checkpoint, &fixture_listeners()),
+            IdentityWriteback {
+                written,
+                unrecoverable: ids(false),
+                failed: Vec::new(),
+            }
+        );
+        for (name, returns, agent, learned, started) in &chats {
+            let expected = if *returns { learned } else { &agent.unnamed };
+            assert_eq!(
+                registry.agent(agent.agent).unwrap().session,
+                Some(HostedSession::Chat(expected.clone())),
+                "{name}"
+            );
+            assert_eq!(
+                saved_chat_pane(&registry, agent.pane).0,
+                *expected,
+                "{name}"
+            );
+            if !returns {
+                let issued = registry.retained_agent_authority_source(agent.unnamed.id);
+                assert_eq!(issued.unwrap().as_ref(), Some(started), "{name}");
+            }
+        }
+    }
+}
+
+fn hosted_by(proof: &crate::model::HostSessionProof) -> crate::model::TerminalContinuity {
+    crate::model::TerminalContinuity::DetachedSameBoot {
+        host_session_id: proof.host_session_id.clone(),
+        boot_id: proof.boot_id.clone(),
+        host_incarnation: proof.host_incarnation.clone(),
     }
 }
 
@@ -4422,6 +5055,77 @@ fn late_identity_confirmation_keeps_a_stopped_agent_stopped() {
         .unwrap()
     );
     assert!(registry.agent_process_ended(codex.agent).unwrap());
+}
+
+/// 0.2.19 saves no name for an Oh My Pi conversation that no window shows, but
+/// tells it to the update that kills it.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_agent_is_given_the_name_a_killed_daemon_kept_to_itself() {
+    use crate::{
+        chat::{NativeContinuity, Session},
+        model::CardId,
+        update::EndedName,
+        workspace_model::views::Scope,
+    };
+    let bound = |chat: &Session| {
+        let (mut registry, directory, request) = fixture();
+        let accepted = registry.submit_agent(&Origin::User, &request, 1).unwrap();
+        let (agent, source) = (accepted.agent.id, HostedSession::Chat(chat.clone()));
+        registry.bind_agent(agent, None, source.clone()).unwrap();
+        registry.register_agent_authority(&source).unwrap();
+        let pane = CardId::from_uuid(agent.as_uuid());
+        registry
+            .apply(&ModelEdit::SeedView {
+                scope: Scope::Channel(accepted.agent.channel().unwrap()),
+                panes: vec![chat_pane(pane, chat)],
+                closed: vec![],
+            })
+            .unwrap();
+        (registry, directory, agent, pane)
+    };
+    let HostedSession::Chat(mut unnamed) = source() else {
+        unreachable!()
+    };
+    unnamed.launch.provider = Provider::Omp;
+    unnamed.launch.session_id = None;
+    let (first, later) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+    let ended = |chat, provider, conversation: uuid::Uuid| EndedName {
+        chat,
+        provider,
+        conversation: conversation.to_string(),
+    };
+    let known = ended(unnamed.id, Provider::Omp, first);
+
+    let (mut registry, _directory, agent, pane) = bound(&unnamed);
+    let saved = |registry: &Registry| registry.agent(agent).unwrap().session;
+    for other in [
+        ended(TerminalId::new(), Provider::Omp, first),
+        ended(unnamed.id, Provider::Claude, first),
+    ] {
+        assert!(!registry.name_ended_conversation(&other).unwrap());
+    }
+    assert_eq!(saved(&registry), Some(HostedSession::Chat(unnamed.clone())));
+    let mut named = unnamed.clone();
+    named.launch.session_id = Some(first.to_string());
+    assert!(registry.name_ended_conversation(&known).unwrap());
+    // One that is saved stays.
+    let later = ended(unnamed.id, Provider::Omp, later);
+    assert!(!registry.name_ended_conversation(&later).unwrap());
+    assert_eq!(saved(&registry), Some(HostedSession::Chat(named.clone())));
+    // A window opens the chat from its pane.
+    assert_eq!(
+        saved_chat_pane(&registry, pane),
+        (named, Some(first.to_string()))
+    );
+
+    // A helper that lives on is known by what it was started with.
+    unnamed.native_continuity = NativeContinuity::RetainedClaudeActor { protocol: 2 };
+    let (mut registry, _directory, agent, pane) = bound(&unnamed);
+    assert!(!registry.name_ended_conversation(&known).unwrap());
+    let kept = registry.agent(agent).unwrap().session;
+    assert_eq!(kept, Some(HostedSession::Chat(unnamed.clone())));
+    assert_eq!(saved_chat_pane(&registry, pane), (unnamed, None));
 }
 
 /// A Claude conversation can be cleared or replaced under the same process,
@@ -5461,14 +6165,36 @@ fn acceptance_is_durable_and_retries_do_not_create_another_channel_or_run() {
 
 #[test]
 fn committed_dispatch_claim_is_once_only_and_restart_never_reauthorizes_it() {
-    let (mut registry, directory, request) = fixture();
+    let old_proof = HostSessionProof {
+        host_session_id: HostSessionId::new("host"),
+        boot_id: BootId::new("boot"),
+        host_incarnation: HostIncarnation::new("old"),
+    };
+    let new_proof = HostSessionProof {
+        host_session_id: HostSessionId::new("host"),
+        boot_id: BootId::new("boot"),
+        host_incarnation: HostIncarnation::new("new"),
+    };
+
+    // 1. Legacy unmarked claim fails closed on restart and never reauthorizes.
+    let (mut registry, directory, mut request) = fixture();
     let accepted = registry.submit_agent(&Origin::User, &request, 10).unwrap();
     assert!(registry.claim_agent_dispatch(&accepted, 11).unwrap());
     assert!(!registry.claim_agent_dispatch(&accepted, 12).unwrap());
     drop(registry);
     let mut registry = Registry::at(&directory.path().join("model.sqlite3")).unwrap();
     assert!(!registry.claim_agent_dispatch(&accepted, 13).unwrap());
-    registry.interrupt_unproven_agent_runs(14).unwrap();
+    registry
+        .interrupt_unproven_agent_runs_except(
+            14,
+            &Retained {
+                current_proof: Some(new_proof.clone()),
+                allow_claim_recovery: true,
+                holder_scan_ok: true,
+                ..Retained::default()
+            },
+        )
+        .unwrap();
     assert_eq!(
         registry.agent_run(accepted.run.id).unwrap().state,
         State::Interrupted
@@ -5477,6 +6203,155 @@ fn committed_dispatch_claim_is_once_only_and_restart_never_reauthorizes_it() {
     let retry = registry.submit_agent(&Origin::User, &request, 16).unwrap();
     assert!(!retry.created);
     assert!(!registry.claim_agent_dispatch(&retry, 17).unwrap());
+
+    // 2. Staged PreLaunch claim (before mark_agent_launch_spawning) retracts on
+    //    restart to UNSENT, and stale CAS calls with the old claim are blocked.
+    request.idempotency_key = "staged-pre-launch".into();
+    let staged = registry.submit_agent(&Origin::User, &request, 20).unwrap();
+    let mut stale_claim = registry
+        .claim_agent_dispatch_staged(&staged, &old_proof, 21)
+        .unwrap()
+        .expect("staged claim");
+    assert_eq!(stale_claim.stage, ClaimStage::PreLaunch);
+    assert_eq!(stale_claim.session_id, None);
+    assert!(
+        registry
+            .claim_agent_dispatch_staged(&staged, &old_proof, 22)
+            .unwrap()
+            .is_none()
+    );
+    registry
+        .interrupt_unproven_agent_runs_except(
+            23,
+            &Retained {
+                current_proof: Some(new_proof.clone()),
+                allow_claim_recovery: true,
+                holder_scan_ok: true,
+                ..Retained::default()
+            },
+        )
+        .unwrap();
+    let retracted = registry.agent_run(staged.run.id).unwrap();
+    assert_eq!(retracted.state, State::Accepted);
+    assert_eq!(retracted.revision, staged.run.revision + 1);
+    assert!(registry.agent_run_is_queued(staged.run.id).unwrap());
+    // Double-start guard: stale PreLaunchClaim cannot reserve or advance.
+    let stale_session = source();
+    assert_eq!(
+        registry
+            .reserve_agent_launch_for_claim(
+                staged.agent.id,
+                staged.run.id,
+                &mut stale_claim,
+                &stale_session,
+            )
+            .unwrap(),
+        ClaimCas::Superseded
+    );
+    stale_claim.session_id = Some(stale_session.id());
+    assert_eq!(
+        registry
+            .mark_agent_launch_spawning(staged.agent.id, staged.run.id, &mut stale_claim)
+            .unwrap(),
+        ClaimCas::Superseded
+    );
+
+    // 3. Past mark_agent_launch_spawning, with a helper on disk that nobody
+    //    adopted: restart fails closed.
+    let refreshed = Accepted {
+        agent: registry.agent(staged.agent.id).unwrap(),
+        run: retracted,
+        created: true,
+    };
+    let mut spawning_claim = registry
+        .claim_agent_dispatch_staged(&refreshed, &old_proof, 30)
+        .unwrap()
+        .expect("re-claimed");
+    let mut spawning_session = source();
+    if let HostedSession::Chat(chat) = &mut spawning_session {
+        chat.proof = Some(old_proof.clone());
+    }
+    assert_eq!(
+        registry
+            .reserve_agent_launch_for_claim(
+                refreshed.agent.id,
+                refreshed.run.id,
+                &mut spawning_claim,
+                &spawning_session,
+            )
+            .unwrap(),
+        ClaimCas::Applied
+    );
+    assert_eq!(
+        registry
+            .mark_agent_launch_spawning(refreshed.agent.id, refreshed.run.id, &mut spawning_claim,)
+            .unwrap(),
+        ClaimCas::Applied
+    );
+    assert_eq!(spawning_claim.stage, ClaimStage::Spawning);
+    registry
+        .interrupt_unproven_agent_runs_except(
+            31,
+            &Retained {
+                current_proof: Some(new_proof.clone()),
+                allow_claim_recovery: true,
+                holder_scan_ok: true,
+                occupied_sessions: BTreeSet::from([spawning_session.id()]),
+                ..Retained::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        registry.agent_run(refreshed.run.id).unwrap().state,
+        State::Interrupted
+    );
+    assert!(!registry.agent_run_is_queued(refreshed.run.id).unwrap());
+
+    // 4. Past commit_agent_send: restart fails closed even with an adopted chat.
+    request.idempotency_key = "past-commit-send".into();
+    let sent = registry.submit_agent(&Origin::User, &request, 40).unwrap();
+    let mut bound_session = source();
+    if let HostedSession::Chat(chat) = &mut bound_session {
+        chat.proof = Some(old_proof.clone());
+    }
+    registry
+        .bind_agent(sent.agent.id, None, bound_session.clone())
+        .unwrap();
+    let bound_accepted = Accepted {
+        agent: registry.agent(sent.agent.id).unwrap(),
+        run: sent.run,
+        created: true,
+    };
+    let send_claim = registry
+        .claim_agent_dispatch_staged(&bound_accepted, &old_proof, 41)
+        .unwrap()
+        .expect("pre-send claim");
+    assert_eq!(send_claim.stage, ClaimStage::PreSend);
+    assert_eq!(
+        registry
+            .commit_agent_send(bound_accepted.run.id, &send_claim)
+            .unwrap(),
+        ClaimCas::Applied
+    );
+    registry
+        .interrupt_unproven_agent_runs_except(
+            42,
+            &Retained {
+                current_proof: Some(new_proof),
+                allow_claim_recovery: true,
+                adopted_chats: vec![AdoptedChat {
+                    session: bound_session,
+                    actor: None,
+                }],
+                holder_scan_ok: true,
+                ..Retained::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        registry.agent_run(bound_accepted.run.id).unwrap().state,
+        State::Interrupted
+    );
 }
 
 #[test]
@@ -5621,45 +6496,21 @@ fn user_retains_100_completed_conversations_with_names_ownership_and_retries() {
     assert_eq!(registry.agents(Some(&origin)).unwrap().len(), 100);
 }
 
+/// Slots bound what runs at once. Agents whose work is done stay open for
+/// their owner to go back to, however many there are.
 #[test]
-fn child_keeps_64_open_conversation_limit_after_completion() {
+fn finished_agents_left_open_never_stop_their_starter_from_starting_another() {
     let (mut registry, _directory, mut request) = fixture();
     let origin = capacity_child_origin(&mut registry);
-    let mut last = None;
-    for index in 0..MAX_CHILDREN {
+    for index in 0..70 {
         request.idempotency_key = format!("delegated-{index}");
         let accepted = registry.submit_agent(&origin, &request, 10).unwrap();
+        assert!(accepted.created);
         finish_capacity_run(&mut registry, &accepted);
-        last = Some(accepted.agent.id);
     }
-    let retry = registry.submit_agent(&origin, &request, 40).unwrap();
-    assert!(!retry.created);
-    assert_eq!(Some(retry.agent.id), last);
-    let before = registry.model().unwrap();
-    request.idempotency_key = "delegated-over-limit".into();
-    assert!(
-        registry
-            .submit_agent(&origin, &request, 41)
-            .unwrap_err()
-            .to_string()
-            .contains("child limit")
-    );
-    assert_eq!(registry.agents(Some(&origin)).unwrap().len(), MAX_CHILDREN);
-    assert_eq!(registry.model().unwrap(), before);
-    assert!(
-        registry
-            .agents(Some(&origin))
-            .unwrap()
-            .iter()
-            .all(|agent| !agent.closed)
-    );
-    // A full delegated scope does not consume the user's open quota.
-    assert!(
-        registry
-            .submit_agent(&Origin::User, &request, 42)
-            .unwrap()
-            .created
-    );
+    let agents = registry.agents(Some(&origin)).unwrap();
+    assert_eq!(agents.len(), 70);
+    assert!(agents.iter().all(|agent| !agent.closed));
 }
 
 #[test]
@@ -5684,7 +6535,7 @@ fn any_one_caller_may_have_every_slot_with_uncertain_or_active_runs() {
                 state: [
                     State::Accepted,
                     State::Running,
-                    State::Waiting,
+                    State::Running, // Asked something and was answered.
                     State::Interrupted,
                 ][index % 4],
             });
@@ -5702,12 +6553,18 @@ fn any_one_caller_may_have_every_slot_with_uncertain_or_active_runs() {
                         )
                         .unwrap();
                     if index % 4 == 2 {
-                        registry
+                        let asked = registry
                             .update_agent_run(run.id, run.revision, Update::Waiting, 12)
+                            .unwrap();
+                        registry
+                            .update_agent_run(run.id, asked.revision, Update::Resumed, 13)
                             .unwrap();
                     }
                 }
                 _ => {
+                    registry
+                        .bind_agent(accepted.agent.id, None, source_since_boot())
+                        .unwrap();
                     registry
                         .update_agent_run(
                             accepted.run.id,
@@ -5747,6 +6604,858 @@ fn any_one_caller_may_have_every_slot_with_uncertain_or_active_runs() {
         assert_eq!(registry.model().unwrap(), before);
         assert_eq!(registry.agents(Some(&origin)).unwrap().len(), limit);
     }
+}
+
+/// A process this start of the computer issued, which may still run.
+fn source_since_boot() -> HostedSession {
+    let mut session = source();
+    let HostedSession::Chat(chat) = &mut session else {
+        unreachable!()
+    };
+    chat.proof.as_mut().unwrap().boot_id = crate::model::current_boot_id().unwrap();
+    session
+}
+
+/// Agents whose provider waits for an answer hold no slot, so a message still
+/// starts their idle owner. The answered runs go on at once, and nothing else
+/// starts until the count is below the limit again.
+#[test]
+fn agents_stopped_on_a_question_leave_their_slots_to_a_message_for_their_owner() {
+    let (mut registry, _directory, mut request) = fixture();
+    registry.use_concurrency(concurrency::Setting::fixed(2));
+    let (owner, source) = agent_in_a_turn(&mut registry, &request);
+    let run = registry.agent_run(owner.run.id).unwrap();
+    registry
+        .update_agent_run(
+            run.id,
+            run.revision,
+            Update::Finished {
+                state: State::Succeeded,
+                result: Default::default(),
+            },
+            2,
+        )
+        .unwrap();
+
+    let asking: Vec<_> = (0..2)
+        .map(|index| {
+            request.idempotency_key = format!("asking-{index}");
+            let accepted = registry.submit_agent(&Origin::User, &request, 3).unwrap();
+            let started = Update::Started {
+                provider_key: format!("asking-{index}"),
+            };
+            registry
+                .update_agent_run(accepted.run.id, accepted.run.revision, started, 4)
+                .unwrap()
+        })
+        .collect();
+    let message = pending_message(&mut registry, &source, "They ask you", 5);
+    assert!(matches!(
+        hand_message(&mut registry, &owner.agent, &source, &message, 6),
+        MessageHandoff::NoSlot
+    ));
+
+    let asked: Vec<_> = asking
+        .iter()
+        .map(|run| {
+            registry
+                .update_agent_run(run.id, run.revision, Update::Waiting, 7)
+                .unwrap()
+        })
+        .collect();
+    assert!(matches!(
+        hand_message(&mut registry, &owner.agent, &source, &message, 8),
+        MessageHandoff::Accepted(_)
+    ));
+    for run in &asked {
+        let run = registry
+            .update_agent_run(run.id, run.revision, Update::Resumed, 9)
+            .unwrap();
+        assert_eq!(run.state, State::Running);
+    }
+
+    request.idempotency_key = "one-more".into();
+    let AcceptanceError::LimitReached(refusal) = registry
+        .submit_agent(&Origin::User, &request, 10)
+        .unwrap_err()
+    else {
+        panic!("answered runs hold their slots again");
+    };
+    assert_eq!((refusal.running, refusal.limit), (3, 2));
+}
+
+/// With every slot taken, a message whose sender waits for the answer still
+/// starts its idle recipient, after what was sent to it earlier. Once nobody
+/// waits any more, messages wait for a slot again.
+#[test]
+fn a_question_reaches_its_recipient_while_every_slot_is_taken() {
+    let (mut registry, _directory, mut request) = fixture();
+    registry.use_concurrency(concurrency::Setting::fixed(1));
+    let (asked, source) = agent_in_a_turn(&mut registry, &request);
+    let run = registry.agent_run(asked.run.id).unwrap();
+    registry
+        .update_agent_run(
+            run.id,
+            run.revision,
+            Update::Finished {
+                state: State::Succeeded,
+                result: Default::default(),
+            },
+            2,
+        )
+        .unwrap();
+    request.idempotency_key = "asker".into();
+    registry.submit_agent(&Origin::User, &request, 3).unwrap();
+
+    let report = pending_message(&mut registry, &source, "When you can", 4);
+    let question = crate::agent_execution::mailbox::Message {
+        id: crate::model::MessageId::new(),
+        body: "Which one?".into(),
+        wait_until_ms: Some(100),
+        created_ms: 5,
+        ..report.clone()
+    };
+    registry.post_message(&question).unwrap();
+
+    assert!(matches!(
+        hand_message(&mut registry, &asked.agent, &source, &report, 100),
+        MessageHandoff::NoSlot
+    ));
+    assert!(matches!(
+        hand_message(&mut registry, &asked.agent, &source, &question, 6),
+        MessageHandoff::Behind
+    ));
+    assert!(matches!(
+        hand_message(&mut registry, &asked.agent, &source, &report, 7),
+        MessageHandoff::Accepted(_)
+    ));
+    assert!(matches!(
+        hand_message(&mut registry, &asked.agent, &source, &question, 8),
+        MessageHandoff::Accepted(_)
+    ));
+}
+
+/// `count` agents of one caller, each cut off in the process `session` makes.
+fn cut_off_agents(
+    registry: &mut Registry,
+    request: &Submit,
+    count: usize,
+    session: impl Fn() -> HostedSession,
+) -> Vec<Accepted> {
+    let agents: Vec<_> = (0..count)
+        .map(|index| {
+            let request = Submit {
+                idempotency_key: format!("cut-off-{index}"),
+                ..request.clone()
+            };
+            let accepted = registry.submit_agent(&Origin::User, &request, 1).unwrap();
+            assert!(registry.claim_agent_dispatch(&accepted, 2).unwrap());
+            registry
+                .bind_agent(accepted.agent.id, None, session())
+                .unwrap();
+            accepted
+        })
+        .collect();
+    registry.interrupt_unproven_agent_runs(3).unwrap();
+    for agent in &agents {
+        assert_eq!(
+            registry.agent_run(agent.run.id).unwrap().state,
+            State::Interrupted
+        );
+    }
+    agents
+}
+
+/// Agents cut off before the computer last started left no process, so they
+/// keep no slot from a new one. Nothing is sent to them again until their
+/// owner says so, and that takes a slot like any other run.
+#[test]
+fn agents_cut_off_before_a_restart_of_the_computer_hold_no_slot() {
+    let (mut registry, _directory, mut request) = fixture();
+    registry.use_concurrency(concurrency::Setting::fixed(20));
+    let cut_off = cut_off_agents(&mut registry, &request, 20, source);
+
+    request.idempotency_key = "after-restart".into();
+    let first = registry.submit_agent(&Origin::User, &request, 10).unwrap();
+    assert!(first.created);
+    for agent in &cut_off {
+        let id = agent.agent.id;
+        assert!(registry.agent_has_unverified_run(id).unwrap());
+        let refused = registry
+            .submit_agent(&Origin::User, &follow_up(id, &format!("plain-{id}")), 11)
+            .unwrap_err()
+            .to_string();
+        assert!(refused.contains(&agent.run.id.to_string()), "{refused}");
+    }
+
+    let go_on = |registry: &mut Registry, cut: &Accepted| {
+        registry.submit_agent_with_spec(
+            &Origin::User,
+            &follow_up(cut.agent.id, &format!("go-on-{}", cut.agent.id)),
+            Selection::default(),
+            Some(cut.run.id),
+            12,
+        )
+    };
+    for cut in &cut_off[..19] {
+        go_on(&mut registry, cut).unwrap();
+    }
+    let AcceptanceError::LimitReached(refusal) = go_on(&mut registry, &cut_off[19]).unwrap_err()
+    else {
+        panic!("continuing one that holds no slot goes past the limit");
+    };
+    assert_eq!((refusal.running, refusal.limit), (20, 20));
+    finish_capacity_run(&mut registry, &first);
+    go_on(&mut registry, &cut_off[19]).unwrap();
+}
+
+/// A run cut off since the computer started may still have its process. It
+/// keeps its slot until that process is proved to have stopped, and doesn't
+/// take one again when the conversation runs again.
+#[test]
+fn a_cut_off_run_keeps_its_slot_until_its_process_is_gone() {
+    for in_another in [true, false] {
+        let (mut registry, _directory, mut request) = fixture();
+        registry.use_concurrency(concurrency::Setting::fixed(1));
+        let cut_off = cut_off_agents(&mut registry, &request, 1, source_since_boot);
+        let id = cut_off[0].agent.id;
+        request.idempotency_key = "another".into();
+        let AcceptanceError::LimitReached(refusal) = registry
+            .submit_agent(&Origin::User, &request, 10)
+            .unwrap_err()
+        else {
+            panic!("its process may still run");
+        };
+        assert_eq!(refusal.holders[0].run, cut_off[0].run.id);
+
+        let previous = registry.agent(id).unwrap().session.unwrap();
+        assert!(registry.stop_agent_process(&previous, 11).unwrap());
+        let another = registry.submit_agent(&Origin::User, &request, 12).unwrap();
+        finish_capacity_run(&mut registry, &another);
+
+        let HostedSession::Chat(previous) = previous else {
+            unreachable!()
+        };
+        if in_another {
+            let mut successor = previous.clone();
+            successor.proof.as_mut().unwrap().host_incarnation =
+                crate::model::HostIncarnation::new("reopened");
+            assert!(
+                registry
+                    .adopt_successor(&previous, &successor, None)
+                    .unwrap()
+            );
+        } else {
+            assert!(registry.agent_process_runs_again(id, &previous).unwrap());
+        }
+        assert!(!registry.agent_process_ended(id).unwrap());
+        assert!(registry.agent_has_unverified_run(id).unwrap());
+        request.idempotency_key = "after-reopening".into();
+        assert!(
+            registry
+                .submit_agent(&Origin::User, &request, 40)
+                .unwrap()
+                .created
+        );
+    }
+}
+
+/// Terminal continuities with an observed end (`Exited`, `RelaunchAvailable`
+/// with `last_exit: Some(_)`, and `Failed`) hold no interrupted concurrency
+/// slot even in the same kernel boot; `RelaunchAvailable { last_exit: None }`
+/// carries neither exit proof nor boot ID and fails closed, while `Live` and
+/// `DetachedSameBoot` hold a slot until reboot.
+#[test]
+fn non_live_terminal_continuities_hold_no_interrupted_slot_while_live_ones_do() {
+    use crate::model::{
+        BootId, HostIncarnation, HostSessionId, LaunchRecipe, RuntimeError, TerminalContinuity,
+        TerminalExit, TerminalId, TerminalSession,
+    };
+
+    let current_boot = crate::model::current_boot_id().unwrap();
+    let earlier_boot = BootId::new("earlier-boot");
+    assert_ne!(current_boot, earlier_boot);
+
+    let recipe = || LaunchRecipe {
+        program: "claude".into(),
+        arguments: Vec::new(),
+        working_directory: "/fixture".into(),
+        environment: Default::default(),
+        unset_environment: Default::default(),
+    };
+    let terminal_session = |continuity| TerminalSession {
+        id: TerminalId::new(),
+        owned_codex_listener: None,
+        recovery_origin: None,
+        predecessor: None,
+        launch: recipe(),
+        transcript_path: None,
+        resume_hint: None,
+        continuity,
+    };
+    let terminal = |continuity| HostedSession::Terminal(terminal_session(continuity));
+
+    let (mut registry, _directory, mut request) = fixture();
+    registry.use_concurrency(concurrency::Setting::fixed(1));
+
+    let proved_ended = [
+        TerminalContinuity::Exited {
+            last_exit: TerminalExit {
+                code: Some(0),
+                signal: None,
+                occurred_at_unix_ms: 1,
+            },
+        },
+        TerminalContinuity::RelaunchAvailable {
+            recipe: recipe(),
+            last_exit: Some(TerminalExit {
+                code: Some(0),
+                signal: None,
+                occurred_at_unix_ms: 2,
+            }),
+        },
+        TerminalContinuity::Failed {
+            typed_error: RuntimeError {
+                code: "spawn_failed".into(),
+                message: "failed to spawn".into(),
+            },
+            retryable: true,
+        },
+    ];
+    for (index, continuity) in proved_ended.into_iter().enumerate() {
+        let session = terminal_session(continuity);
+        assert!(terminal_session_gone(&session, None));
+        assert!(terminal_session_gone(&session, Some(&current_boot)));
+
+        request.idempotency_key = format!("non-live-{index}");
+        let accepted = registry.submit_agent(&Origin::User, &request, 10).unwrap();
+        assert!(registry.claim_agent_dispatch(&accepted, 11).unwrap());
+        registry
+            .bind_agent(accepted.agent.id, None, HostedSession::Terminal(session))
+            .unwrap();
+        registry.interrupt_unproven_agent_runs(12).unwrap();
+        assert!(
+            registry
+                .agent_has_unverified_run(accepted.agent.id)
+                .unwrap()
+        );
+
+        request.idempotency_key = format!("probe-after-non-live-{index}");
+        let next = registry.submit_agent(&Origin::User, &request, 13).unwrap();
+        assert!(next.created);
+        finish_capacity_run(&mut registry, &next);
+    }
+
+    // `RelaunchAvailable { last_exit: None }` has neither exit proof nor boot
+    // ID and must fail closed both with and without a current boot ID.
+    {
+        let unconfirmed = terminal_session(TerminalContinuity::RelaunchAvailable {
+            recipe: recipe(),
+            last_exit: None,
+        });
+        assert!(!terminal_session_gone(&unconfirmed, None));
+        assert!(!terminal_session_gone(&unconfirmed, Some(&current_boot)));
+
+        let (mut registry, _directory, mut request) = fixture();
+        registry.use_concurrency(concurrency::Setting::fixed(1));
+        request.idempotency_key = "relaunch-without-exit".into();
+        let accepted = registry.submit_agent(&Origin::User, &request, 15).unwrap();
+        assert!(registry.claim_agent_dispatch(&accepted, 16).unwrap());
+        registry
+            .bind_agent(
+                accepted.agent.id,
+                None,
+                HostedSession::Terminal(unconfirmed),
+            )
+            .unwrap();
+        registry.interrupt_unproven_agent_runs(17).unwrap();
+
+        request.idempotency_key = "blocked-by-relaunch-without-exit".into();
+        let AcceptanceError::LimitReached(refusal) = registry
+            .submit_agent(&Origin::User, &request, 18)
+            .unwrap_err()
+        else {
+            panic!("RelaunchAvailable without last_exit must keep its slot");
+        };
+        assert_eq!(refusal.holders[0].run, accepted.run.id);
+    }
+
+    let live_variants = |boot_id: BootId| {
+        [
+            TerminalContinuity::Live {
+                host_session_id: HostSessionId::new("host"),
+                boot_id: boot_id.clone(),
+                host_incarnation: HostIncarnation::new("inc-1"),
+            },
+            TerminalContinuity::DetachedSameBoot {
+                host_session_id: HostSessionId::new("host"),
+                boot_id,
+                host_incarnation: HostIncarnation::new("inc-1"),
+            },
+        ]
+    };
+    for (index, continuity) in live_variants(current_boot).into_iter().enumerate() {
+        let (mut registry, _directory, mut request) = fixture();
+        registry.use_concurrency(concurrency::Setting::fixed(1));
+        request.idempotency_key = format!("same-boot-live-{index}");
+        let accepted = registry.submit_agent(&Origin::User, &request, 20).unwrap();
+        assert!(registry.claim_agent_dispatch(&accepted, 21).unwrap());
+        registry
+            .bind_agent(accepted.agent.id, None, terminal(continuity))
+            .unwrap();
+        registry.interrupt_unproven_agent_runs(22).unwrap();
+
+        request.idempotency_key = format!("blocked-by-live-{index}");
+        let AcceptanceError::LimitReached(refusal) = registry
+            .submit_agent(&Origin::User, &request, 23)
+            .unwrap_err()
+        else {
+            panic!("same-boot live/detached terminal must hold its slot");
+        };
+        assert_eq!(refusal.holders[0].run, accepted.run.id);
+    }
+
+    for (index, continuity) in live_variants(earlier_boot).into_iter().enumerate() {
+        let (mut registry, _directory, mut request) = fixture();
+        registry.use_concurrency(concurrency::Setting::fixed(1));
+        request.idempotency_key = format!("earlier-boot-live-{index}");
+        let accepted = registry.submit_agent(&Origin::User, &request, 30).unwrap();
+        assert!(registry.claim_agent_dispatch(&accepted, 31).unwrap());
+        registry
+            .bind_agent(accepted.agent.id, None, terminal(continuity))
+            .unwrap();
+        registry.interrupt_unproven_agent_runs(32).unwrap();
+
+        request.idempotency_key = format!("freed-after-reboot-{index}");
+        let next = registry.submit_agent(&Origin::User, &request, 33).unwrap();
+        assert!(next.created);
+        finish_capacity_run(&mut registry, &next);
+    }
+}
+
+/// An earlier-boot chat whose paired terminal, attached console, or owned
+/// Codex listener still belongs to the current boot (or carries an incomplete
+/// allocator proof) must keep its interrupted slot; once those are exited or
+/// from an earlier boot, the slot is freed.
+#[test]
+fn cross_boot_chat_with_same_boot_terminal_console_or_codex_listener_keeps_slot() {
+    use crate::chat::OwnedCodexListener;
+    use crate::model::{
+        BootId, HostIncarnation, HostSessionId, HostSessionProof, LaunchRecipe, TerminalContinuity,
+        TerminalExit, TerminalId, TerminalSession,
+    };
+
+    let current_boot = crate::model::current_boot_id().unwrap();
+    let earlier_boot = BootId::new("boot");
+    assert_ne!(current_boot, earlier_boot);
+
+    let make_recipe = || LaunchRecipe {
+        program: "claude".into(),
+        arguments: Vec::new(),
+        working_directory: "/fixture".into(),
+        environment: Default::default(),
+        unset_environment: Default::default(),
+    };
+    let make_terminal = |id: TerminalId, continuity: TerminalContinuity| TerminalSession {
+        id,
+        owned_codex_listener: None,
+        recovery_origin: None,
+        predecessor: None,
+        launch: make_recipe(),
+        transcript_path: None,
+        resume_hint: None,
+        continuity,
+    };
+    let relaunch_without_exit = || TerminalContinuity::RelaunchAvailable {
+        recipe: make_recipe(),
+        last_exit: None,
+    };
+    let live_in_current = TerminalContinuity::Live {
+        host_session_id: HostSessionId::new("host"),
+        boot_id: current_boot.clone(),
+        host_incarnation: HostIncarnation::new("cur"),
+    };
+    let exited = TerminalContinuity::Exited {
+        last_exit: TerminalExit {
+            code: Some(0),
+            signal: None,
+            occurred_at_unix_ms: 1,
+        },
+    };
+    let current_proof = HostSessionProof {
+        host_session_id: HostSessionId::new("host"),
+        boot_id: current_boot,
+        host_incarnation: HostIncarnation::new("cur"),
+    };
+    let incomplete_proof = HostSessionProof {
+        host_session_id: HostSessionId::new(""),
+        boot_id: earlier_boot.clone(),
+        host_incarnation: HostIncarnation::new("old"),
+    };
+    let earlier_proof = HostSessionProof {
+        host_session_id: HostSessionId::new("host"),
+        boot_id: earlier_boot,
+        host_incarnation: HostIncarnation::new("old"),
+    };
+
+    // 1. Earlier-boot chat with live same-boot paired terminal keeps slot.
+    {
+        let (mut registry, _directory, mut request) = fixture();
+        registry.use_concurrency(concurrency::Setting::fixed(1));
+        let HostedSession::Chat(mut chat) = source() else {
+            unreachable!()
+        };
+        chat.terminal = Some(Box::new(make_terminal(
+            TerminalId::new(),
+            live_in_current.clone(),
+        )));
+        let cut = cut_off_agents(&mut registry, &request, 1, || {
+            HostedSession::Chat(chat.clone())
+        });
+        request.idempotency_key = "probe-paired-live".into();
+        let AcceptanceError::LimitReached(refusal) = registry
+            .submit_agent(&Origin::User, &request, 10)
+            .unwrap_err()
+        else {
+            panic!("same-boot live paired terminal must keep the slot");
+        };
+        assert_eq!(refusal.holders[0].run, cut[0].run.id);
+    }
+
+    // 2. Earlier-boot chat with exited paired terminal frees slot.
+    {
+        let (mut registry, _directory, mut request) = fixture();
+        registry.use_concurrency(concurrency::Setting::fixed(1));
+        let HostedSession::Chat(mut chat) = source() else {
+            unreachable!()
+        };
+        chat.terminal = Some(Box::new(make_terminal(TerminalId::new(), exited)));
+        let _ = cut_off_agents(&mut registry, &request, 1, || {
+            HostedSession::Chat(chat.clone())
+        });
+        request.idempotency_key = "probe-paired-exited".into();
+        assert!(
+            registry
+                .submit_agent(&Origin::User, &request, 10)
+                .unwrap()
+                .created
+        );
+    }
+
+    // 2b. Earlier-boot chat with embedded `RelaunchAvailable { last_exit: None }`
+    // paired terminal frees slot after reboot (its enclosing chat carries the
+    // earlier-boot proof).
+    {
+        let (mut registry, _directory, mut request) = fixture();
+        registry.use_concurrency(concurrency::Setting::fixed(1));
+        let HostedSession::Chat(mut chat) = source() else {
+            unreachable!()
+        };
+        chat.terminal = Some(Box::new(make_terminal(
+            TerminalId::new(),
+            relaunch_without_exit(),
+        )));
+        let _ = cut_off_agents(&mut registry, &request, 1, || {
+            HostedSession::Chat(chat.clone())
+        });
+        request.idempotency_key = "probe-paired-relaunch-without-exit".into();
+        assert!(
+            registry
+                .submit_agent(&Origin::User, &request, 10)
+                .unwrap()
+                .created
+        );
+    }
+
+    // 3. Earlier-boot chat with live same-boot agent console keeps slot.
+    {
+        let (mut registry, _directory, mut request) = fixture();
+        registry.use_concurrency(concurrency::Setting::fixed(1));
+        let hosted = source();
+        let console = make_terminal(hosted.id(), live_in_current);
+        let accepted = registry.submit_agent(&Origin::User, &request, 1).unwrap();
+        assert!(registry.claim_agent_dispatch(&accepted, 2).unwrap());
+        registry
+            .bind_agent(accepted.agent.id, None, hosted.clone())
+            .unwrap();
+        registry
+            .bind_agent_console(accepted.agent.id, &hosted, console)
+            .unwrap();
+        registry.interrupt_unproven_agent_runs(3).unwrap();
+
+        request.idempotency_key = "probe-console-live".into();
+        let AcceptanceError::LimitReached(refusal) = registry
+            .submit_agent(&Origin::User, &request, 10)
+            .unwrap_err()
+        else {
+            panic!("same-boot live console must keep the slot");
+        };
+        assert_eq!(refusal.holders[0].run, accepted.run.id);
+    }
+
+    // 3b. Earlier-boot chat with `agent.console` in `RelaunchAvailable { last_exit: None }`
+    // keeps slot (console is independent of chat's boot proof and fails closed).
+    {
+        let (mut registry, _directory, mut request) = fixture();
+        registry.use_concurrency(concurrency::Setting::fixed(1));
+        let hosted = source();
+        let console = make_terminal(hosted.id(), relaunch_without_exit());
+        let accepted = registry.submit_agent(&Origin::User, &request, 1).unwrap();
+        assert!(registry.claim_agent_dispatch(&accepted, 2).unwrap());
+        registry
+            .bind_agent(accepted.agent.id, None, hosted.clone())
+            .unwrap();
+        registry
+            .bind_agent_console(accepted.agent.id, &hosted, console)
+            .unwrap();
+        registry.interrupt_unproven_agent_runs(3).unwrap();
+
+        request.idempotency_key = "probe-console-relaunch-without-exit".into();
+        let AcceptanceError::LimitReached(refusal) = registry
+            .submit_agent(&Origin::User, &request, 10)
+            .unwrap_err()
+        else {
+            panic!("agent.console in RelaunchAvailable without last_exit must keep the slot");
+        };
+        assert_eq!(refusal.holders[0].run, accepted.run.id);
+    }
+
+    // 4. Earlier-boot chat with same-boot or incomplete Codex listener keeps
+    // slot; earlier-boot Codex listener frees it.
+    for (index, (allocator, should_hold)) in [
+        (current_proof, true),
+        (incomplete_proof, true),
+        (earlier_proof, false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (mut registry, _directory, mut request) = fixture();
+        registry.use_concurrency(concurrency::Setting::fixed(1));
+        let HostedSession::Chat(mut chat) = source() else {
+            unreachable!()
+        };
+        chat.owned_codex_listener = Some(OwnedCodexListener {
+            socket: "/tmp/codex.sock".into(),
+            allocator,
+        });
+        let cut = cut_off_agents(&mut registry, &request, 1, || {
+            HostedSession::Chat(chat.clone())
+        });
+        request.idempotency_key = format!("probe-listener-{index}");
+        let result = registry.submit_agent(&Origin::User, &request, 10);
+        if should_hold {
+            let AcceptanceError::LimitReached(refusal) = result.unwrap_err() else {
+                panic!("same-boot or incomplete Codex listener must keep the slot");
+            };
+            assert_eq!(refusal.holders[0].run, cut[0].run.id);
+        } else {
+            assert!(result.unwrap().created);
+        }
+    }
+}
+
+/// A provider that exits mid-turn (leaving an interrupted run) or is later
+/// noted gone via `note_interrupted_process_gone` frees its concurrency slot
+/// in the same boot without recording full attachment teardown (`process_end`),
+/// while keeping the interrupted record, queued follow-ups, and continuation
+/// semantics intact. A live provider whose run was interrupted keeps its slot
+/// until its exact process is confirmed gone.
+#[test]
+fn mid_turn_provider_exit_and_note_interrupted_process_gone_free_same_boot_slots() {
+    let chat_in_current = || {
+        let HostedSession::Chat(chat) = source_since_boot() else {
+            unreachable!()
+        };
+        chat
+    };
+
+    let (mut registry, _directory, mut request) = fixture();
+    registry.use_concurrency(concurrency::Setting::fixed(1));
+
+    // 1. Mid-turn direct provider exit (`provider_ended = true`) frees the
+    // slot atomically while keeping `process_end` unset and queued runs intact.
+    request.idempotency_key = "mid-turn-exit".into();
+    let exited = registry.submit_agent(&Origin::User, &request, 10).unwrap();
+    let queued = registry
+        .submit_agent(
+            &Origin::User,
+            &follow_up(exited.agent.id, "queued-behind-exit"),
+            11,
+        )
+        .unwrap();
+    assert!(registry.claim_agent_dispatch(&exited, 12).unwrap());
+    let exited_chat = chat_in_current();
+    registry
+        .bind_agent(
+            exited.agent.id,
+            None,
+            HostedSession::Chat(exited_chat.clone()),
+        )
+        .unwrap();
+    assert_eq!(
+        registry
+            .record_native_agent_run_with_provider_end(
+                &exited_chat,
+                exited.run.id,
+                &Update::Started {
+                    provider_key: "turn-1".into(),
+                },
+                13,
+                false,
+            )
+            .unwrap(),
+        (true, false)
+    );
+    assert_eq!(
+        registry
+            .record_native_agent_run_with_provider_end(
+                &exited_chat,
+                exited.run.id,
+                &Update::Finished {
+                    state: State::Interrupted,
+                    result: crate::agent_execution::ResultSummary {
+                        diagnostic: Some(
+                            "The provider exited before reporting this prompt's final result"
+                                .into(),
+                        ),
+                        ..Default::default()
+                    },
+                },
+                14,
+                true,
+            )
+            .unwrap(),
+        (true, true)
+    );
+    assert!(!registry.agent_process_ended(exited.agent.id).unwrap());
+    assert!(registry.agent_has_unverified_run(exited.agent.id).unwrap());
+    assert_eq!(
+        registry.agent_run(queued.run.id).unwrap().state,
+        State::Accepted
+    );
+
+    // Another caller immediately gets the freed slot; continuing the exited
+    // interrupted agent while full is refused and leaves its queue untouched.
+    request.idempotency_key = "taker".into();
+    let taker = registry.submit_agent(&Origin::User, &request, 15).unwrap();
+    assert!(taker.created);
+    let continue_exited = follow_up(exited.agent.id, "go-on-after-exit");
+    assert!(matches!(
+        registry.submit_agent_with_spec(
+            &Origin::User,
+            &continue_exited,
+            Selection::default(),
+            Some(exited.run.id),
+            16,
+        ),
+        Err(AcceptanceError::LimitReached(_))
+    ));
+    assert_eq!(
+        registry.agent_run(queued.run.id).unwrap().state,
+        State::Accepted
+    );
+
+    finish_capacity_run(&mut registry, &taker);
+    let continued = registry
+        .submit_agent_with_spec(
+            &Origin::User,
+            &continue_exited,
+            Selection::default(),
+            Some(exited.run.id),
+            17,
+        )
+        .unwrap();
+    assert!(continued.created);
+    assert_eq!(
+        registry.agent_run(queued.run.id).unwrap().state,
+        State::Failed
+    );
+    finish_capacity_run(&mut registry, &continued);
+
+    // 2. Interruption while provider still runs (`provider_ended = false`)
+    // keeps the slot until `note_interrupted_process_gone` records the exact
+    // process exit; mismatched proofs and repeat calls are no-ops.
+    request.idempotency_key = "live-interrupted".into();
+    let live = registry.submit_agent(&Origin::User, &request, 20).unwrap();
+    assert!(registry.claim_agent_dispatch(&live, 21).unwrap());
+    let live_chat = chat_in_current();
+    registry
+        .bind_agent(live.agent.id, None, HostedSession::Chat(live_chat.clone()))
+        .unwrap();
+    assert_eq!(
+        registry
+            .record_native_agent_run_with_provider_end(
+                &live_chat,
+                live.run.id,
+                &Update::Started {
+                    provider_key: "turn-2".into(),
+                },
+                22,
+                false,
+            )
+            .unwrap(),
+        (true, false)
+    );
+    assert_eq!(
+        registry
+            .record_native_agent_run_with_provider_end(
+                &live_chat,
+                live.run.id,
+                &Update::Finished {
+                    state: State::Interrupted,
+                    result: crate::agent_execution::ResultSummary {
+                        diagnostic: Some("Turn interrupted while provider still runs".into()),
+                        ..Default::default()
+                    },
+                },
+                23,
+                false,
+            )
+            .unwrap(),
+        (true, false)
+    );
+    request.idempotency_key = "blocked-while-live".into();
+    let AcceptanceError::LimitReached(refusal) = registry
+        .submit_agent(&Origin::User, &request, 24)
+        .unwrap_err()
+    else {
+        panic!("interrupted run with live provider must keep its slot");
+    };
+    assert_eq!(refusal.holders[0].run, live.run.id);
+
+    let mut wrong_chat = live_chat.clone();
+    wrong_chat.proof.as_mut().unwrap().host_incarnation =
+        crate::model::HostIncarnation::new("other-incarnation");
+    assert!(
+        !registry
+            .note_interrupted_process_gone(&HostedSession::Chat(wrong_chat))
+            .unwrap()
+    );
+    assert!(matches!(
+        registry.submit_agent(&Origin::User, &request, 25),
+        Err(AcceptanceError::LimitReached(_))
+    ));
+
+    assert!(
+        registry
+            .note_interrupted_process_gone(&HostedSession::Chat(live_chat.clone()))
+            .unwrap()
+    );
+    assert!(
+        !registry
+            .note_interrupted_process_gone(&HostedSession::Chat(live_chat))
+            .unwrap(),
+        "second call must be an idempotent no-op"
+    );
+    assert!(!registry.agent_process_ended(live.agent.id).unwrap());
+    assert!(registry.agent_has_unverified_run(live.agent.id).unwrap());
+    assert!(
+        registry
+            .submit_agent(&Origin::User, &request, 26)
+            .unwrap()
+            .created
+    );
 }
 
 #[test]
@@ -5800,8 +7509,7 @@ fn the_run_limit_spans_user_child_and_automation_origins() {
 }
 
 /// An agent whose run was interrupted stands at that run, though a
-/// prompt queued behind it is later: the interrupted run keeps its slot
-/// and the agent waits for an acknowledgment. This is what
+/// prompt queued behind it is later: the agent waits for an acknowledgment. This is what
 /// `agent close --interrupted` looks for.
 #[test]
 fn an_interrupted_run_is_where_its_agent_stands_despite_a_later_queued_run() {
@@ -5926,6 +7634,7 @@ fn a_run_whose_retained_helper_was_not_adopted_is_not_sent_again() {
         let adoption = Retained {
             runs: Vec::new(),
             actors: if adopted { vec![retained] } else { Vec::new() },
+            ..Retained::default()
         };
         registry
             .interrupt_unproven_agent_runs_except(14, &adoption)
@@ -6690,6 +8399,8 @@ fn continuation_replaces_the_uncertain_slot_and_keeps_the_old_run() {
         .submit_agent(&Origin::User, &follow_up(agent, "before-restart"), 11)
         .unwrap();
     assert!(registry.claim_agent_dispatch(&head, 12).unwrap());
+    let pending = source_since_boot();
+    registry.reserve_agent_launch(agent, &pending).unwrap();
     registry.interrupt_unproven_agent_runs(13).unwrap();
     let interrupted = registry.agent_run(head.run.id).unwrap();
     for index in 1..concurrency::DEFAULT_TOTAL {
@@ -6720,7 +8431,7 @@ fn continuation_replaces_the_uncertain_slot_and_keeps_the_old_run() {
         refuse.contains("interrupted without proof of its outcome"),
         "{refuse}"
     );
-    assert!(refuse.contains(&format!("--acknowledge-interrupted {}", interrupted.id)));
+    assert!(refuse.contains(&interrupted.id.to_string()), "{refuse}");
 
     let submit = |registry: &mut Registry, origin: &Origin, acknowledges| {
         registry.submit_agent_with_spec(
@@ -6740,8 +8451,6 @@ fn continuation_replaces_the_uncertain_slot_and_keeps_the_old_run() {
     );
     assert!(submit(&mut registry, &Origin::User, queued.run.id).is_err());
 
-    let pending = source();
-    registry.reserve_agent_launch(agent, &pending).unwrap();
     assert!(
         submit(&mut registry, &Origin::User, interrupted.id)
             .unwrap_err()
@@ -6749,9 +8458,12 @@ fn continuation_replaces_the_uncertain_slot_and_keeps_the_old_run() {
             .contains("unresolved provider launch")
     );
     assert_eq!(registry.standing_agent_run(agent).unwrap(), interrupted);
-    registry
-        .clear_quiescent_agent_launch(agent, &pending)
-        .unwrap();
+    registry.bind_agent(agent, None, pending).unwrap();
+    let refuse = registry
+        .submit_agent(&Origin::User, &request, 15)
+        .unwrap_err()
+        .to_string();
+    assert!(refuse.contains(&interrupted.id.to_string()), "{refuse}");
 
     // Both a discarded queued run and the slot transfer wait for the
     // continuation to commit successfully.
@@ -6811,7 +8523,9 @@ fn continuation_replaces_the_uncertain_slot_and_keeps_the_old_run() {
     let retry = submit(&mut registry, &Origin::User, interrupted.id).unwrap();
     assert!(!retry.created);
     assert_eq!(retry.run, accepted.run);
-    assert!(registry.submit_agent(&Origin::User, &request, 18).is_err());
+    let unnamed = registry.submit_agent(&Origin::User, &request, 18).unwrap();
+    assert!(!unnamed.created);
+    assert_eq!(unnamed.run, accepted.run);
 
     finish_capacity_run(&mut registry, &accepted);
     assert!(
@@ -6824,6 +8538,42 @@ fn continuation_replaces_the_uncertain_slot_and_keeps_the_old_run() {
         .submit_agent(&Origin::User, &follow_up(agent, "ordinary"), 32)
         .unwrap_err();
     assert!(matches!(next, AcceptanceError::LimitReached(_)));
+}
+
+/// Continuing past a run that ended without proof of its outcome ends what
+/// waited behind it. A message among that goes back to wait, so its run
+/// doesn't ask for it to be sent again.
+#[test]
+fn a_message_behind_a_cut_off_run_says_it_still_arrives() {
+    use crate::agent_execution::mailbox::State as Mail;
+    let (mut registry, _directory, spawn) = fixture();
+    let head = registry.submit_agent(&Origin::User, &spawn, 1).unwrap();
+    let agent = head.agent.id;
+    // Claimed and never confirmed started, it can't go on by itself.
+    assert!(registry.claim_agent_dispatch(&head, 2).unwrap());
+    let source = source();
+    registry.bind_agent(agent, None, source.clone()).unwrap();
+    registry.register_agent_authority(&source).unwrap();
+    let (message, queued) = message_run(&mut registry, &head.agent, &source, 3);
+    assert_eq!(message_state(&registry, &message), Mail::Delivered);
+    registry.interrupt_unproven_agent_runs(4).unwrap();
+
+    registry
+        .submit_agent_with_spec(
+            &Origin::User,
+            &follow_up(agent, "continue"),
+            Selection::default(),
+            Some(head.run.id),
+            5,
+        )
+        .unwrap();
+    let run = registry.agent_run(queued.run.id).unwrap();
+    assert_eq!(run.state, State::Failed);
+    assert_eq!(
+        run.result.diagnostic.as_deref(),
+        Some(UNVERIFIED_BEHIND_MESSAGE)
+    );
+    assert_eq!(message_state(&registry, &message), Mail::Pending);
 }
 
 #[test]
@@ -6856,11 +8606,15 @@ fn an_old_acknowledgment_cannot_clear_a_new_interruption() {
         ..follow_up.clone()
     };
     let stale = continue_run(&mut registry, &different, first.run.id).unwrap_err();
-    assert!(
-        stale
-            .to_string()
-            .contains(&format!("--acknowledge-interrupted {}", second.run.id))
-    );
+    assert!(stale.to_string().contains(&second.run.id.to_string()));
+    // A retry that names no run finds what was accepted; one that names
+    // another run asks for something else.
+    let unnamed = registry
+        .previous_agent_acceptance(&Origin::User, &follow_up)
+        .unwrap()
+        .unwrap();
+    assert_eq!(unnamed.run.id, second.run.id);
+    assert!(continue_run(&mut registry, &follow_up, second.run.id).is_err());
     let third = continue_run(&mut registry, &different, second.run.id).unwrap();
     drop(registry);
     let db = directory.path().join("model.sqlite3");
@@ -6929,61 +8683,43 @@ fn a_configured_limit_replaces_the_default_in_every_connection() {
 }
 
 #[test]
-fn competing_transactions_preserve_child_and_user_run_boundaries() {
-    for child_limit in [true, false] {
-        let (mut registry, _directory, mut request) = fixture();
-        let origin = if child_limit {
-            capacity_child_origin(&mut registry)
-        } else {
-            Origin::User
-        };
-        let count = if child_limit {
-            MAX_CHILDREN - 1
-        } else {
-            concurrency::DEFAULT_TOTAL - 1
-        };
-        for index in 0..count {
-            request.idempotency_key = format!("before-race-{index}");
-            let accepted = registry.submit_agent(&origin, &request, 10).unwrap();
-            if child_limit {
-                finish_capacity_run(&mut registry, &accepted);
-            }
-        }
-        let before = registry.model().unwrap();
-        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
-        let mut workers = Vec::new();
-        for index in 0..2 {
-            let mut connection = registry.execution_connection().unwrap();
-            let mut request = request.clone();
-            request.idempotency_key = format!("race-{index}");
-            let origin = origin.clone();
-            let barrier = barrier.clone();
-            workers.push(std::thread::spawn(move || {
-                barrier.wait();
-                connection.submit_agent(&origin, &request, 40)
-            }));
-        }
-        let results = workers
-            .into_iter()
-            .map(|worker| worker.join())
-            .collect::<Vec<_>>();
-        let results = results.into_iter().map(Result::unwrap).collect::<Vec<_>>();
-        assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 1);
-        let rejected = results
-            .iter()
-            .find_map(|result| result.as_ref().err())
-            .unwrap();
-        assert!(rejected.to_string().contains(if child_limit {
-            "child limit"
-        } else {
-            "concurrency limit"
-        }));
-        assert_eq!(registry.agents(Some(&origin)).unwrap().len(), count + 1);
-        assert_eq!(
-            registry.model().unwrap().channels.len(),
-            before.channels.len() + 1
-        );
+fn competing_transactions_take_the_last_slot_once() {
+    let (mut registry, _directory, mut request) = fixture();
+    let origin = Origin::User;
+    let count = concurrency::DEFAULT_TOTAL - 1;
+    for index in 0..count {
+        request.idempotency_key = format!("before-race-{index}");
+        registry.submit_agent(&origin, &request, 10).unwrap();
     }
+    let before = registry.model().unwrap();
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+    let mut workers = Vec::new();
+    for index in 0..2 {
+        let mut connection = registry.execution_connection().unwrap();
+        let mut request = request.clone();
+        request.idempotency_key = format!("race-{index}");
+        let origin = origin.clone();
+        let barrier = barrier.clone();
+        workers.push(std::thread::spawn(move || {
+            barrier.wait();
+            connection.submit_agent(&origin, &request, 40)
+        }));
+    }
+    let results = workers
+        .into_iter()
+        .map(|worker| worker.join().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 1);
+    let rejected = results
+        .iter()
+        .find_map(|result| result.as_ref().err())
+        .unwrap();
+    assert!(rejected.to_string().contains("concurrency limit"));
+    assert_eq!(registry.agents(Some(&origin)).unwrap().len(), count + 1);
+    assert_eq!(
+        registry.model().unwrap().channels.len(),
+        before.channels.len() + 1
+    );
 }
 
 #[test]
@@ -7557,6 +9293,62 @@ fn conversations_ran_names_open_panes_and_dates_agents() {
     );
 }
 
+/// Every place a Claude chat may have run in is found, however many agents
+/// came after it, and also where the project is closed or has no agent.
+#[test]
+fn claude_directories_reach_past_the_newest_agents() {
+    use crate::workspace_model::views::Scope;
+    let (mut registry, directory, mut request) = fixture();
+    let project = directory.path().to_owned();
+    let old = project.join("old");
+    std::fs::create_dir(&old).unwrap();
+    let Destination::New(spec) = &mut request.destination else {
+        unreachable!()
+    };
+    spec.target.directory = old.clone();
+    let accepted = registry.submit_agent(&Origin::User, &request, 1).unwrap();
+    registry
+        .db
+        .execute(
+            "WITH RECURSIVE newer(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM newer WHERE n < 1100)
+             INSERT INTO agents(id, origin, record, closed)
+             SELECT 'newer-' || n, origin,
+                 json_set(record, '$.spec.target.directory', iif(n % 2, '/newer', '/codex'),
+                     '$.spec.provider', iif(n % 2, 'Claude', 'Codex')), 1
+             FROM newer, agents",
+            [],
+        )
+        .unwrap();
+    let closed = directory.path().join("closed");
+    std::fs::create_dir(&closed).unwrap();
+    registry
+        .apply(&ModelEdit::OpenProject {
+            repository: closed.clone(),
+            name: "Closed".into(),
+            kind: ProjectKind::Folder,
+        })
+        .unwrap();
+    registry
+        .apply(&ModelEdit::CloseProject {
+            repository: closed.clone(),
+        })
+        .unwrap();
+    let HostedSession::Chat(open) = source() else {
+        unreachable!()
+    };
+    registry
+        .apply(&ModelEdit::SeedView {
+            scope: Scope::Channel(accepted.agent.channel().unwrap()),
+            panes: vec![chat_pane(crate::model::CardId::new(), &open)],
+            closed: vec![],
+        })
+        .unwrap();
+    assert_eq!(
+        registry.claude_directories().unwrap(),
+        BTreeSet::from([project, old, closed, "/newer".into(), "/fixture".into()])
+    );
+}
+
 /// `request` as one that goes on with `conversation` from the provider's
 /// history, under `key`.
 fn going_on(request: &Submit, conversation: &str, key: &str) -> Submit {
@@ -7798,4 +9590,2314 @@ fn an_agent_whose_first_launch_failed_still_goes_on_with_its_conversation() {
     registry
         .reserve_agent_launch(accepted.agent.id, &source())
         .unwrap();
+}
+
+#[test]
+fn pre_launch_with_reserved_launch_and_authority_retracts_cleanly_and_blocks_stale_cas() {
+    let (mut registry, _directory, request) = fixture();
+    let old_proof = HostSessionProof {
+        host_session_id: HostSessionId::new("host"),
+        boot_id: BootId::new("boot"),
+        host_incarnation: HostIncarnation::new("old"),
+    };
+    let new_proof = HostSessionProof {
+        host_session_id: HostSessionId::new("host"),
+        boot_id: BootId::new("boot"),
+        host_incarnation: HostIncarnation::new("new"),
+    };
+    let accepted = registry.submit_agent(&Origin::User, &request, 10).unwrap();
+    let mut claim = registry
+        .claim_agent_dispatch_staged(&accepted, &old_proof, 11)
+        .unwrap()
+        .expect("staged claim");
+    let mut launch = source();
+    if let HostedSession::Chat(chat) = &mut launch {
+        chat.proof = Some(old_proof.clone());
+    }
+    assert_eq!(
+        registry
+            .reserve_agent_launch_for_claim(
+                accepted.agent.id,
+                accepted.run.id,
+                &mut claim,
+                &launch,
+            )
+            .unwrap(),
+        ClaimCas::Applied
+    );
+    assert_eq!(claim.stage, ClaimStage::PreLaunch);
+    assert_eq!(claim.session_id, Some(launch.id()));
+    let authority = registry.fresh_agent_authority(&launch).unwrap();
+    assert!(
+        registry
+            .checked_agent_authority_source(&authority)
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(
+        registry.session_lineage(launch.id()).unwrap(),
+        Some(Lineage(launch.id()))
+    );
+
+    registry
+        .interrupt_unproven_agent_runs_except(
+            20,
+            &Retained {
+                current_proof: Some(new_proof.clone()),
+                allow_claim_recovery: true,
+                holder_scan_ok: true,
+                ..Retained::default()
+            },
+        )
+        .unwrap();
+
+    let run = registry.agent_run(accepted.run.id).unwrap();
+    assert_eq!(run.state, State::Accepted);
+    assert_eq!(run.revision, accepted.run.revision + 1);
+    assert!(registry.agent_run_is_queued(accepted.run.id).unwrap());
+    assert!(
+        registry
+            .pending_agent_launch(accepted.agent.id)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        registry.checked_agent_authority_source(&authority).is_err(),
+        "stale pre-launch authority must be retired"
+    );
+    assert_eq!(
+        registry.session_lineage(launch.id()).unwrap(),
+        Some(Lineage(launch.id())),
+        "session_lineages must be preserved"
+    );
+    assert_eq!(
+        registry
+            .mark_agent_launch_spawning(accepted.agent.id, accepted.run.id, &mut claim)
+            .unwrap(),
+        ClaimCas::Superseded
+    );
+
+    let reclaimed = Accepted {
+        agent: registry.agent(accepted.agent.id).unwrap(),
+        run,
+        created: true,
+    };
+    let next_claim = registry
+        .claim_agent_dispatch_staged(&reclaimed, &new_proof, 25)
+        .unwrap()
+        .expect("new daemon can claim retracted run");
+    assert_eq!(next_claim.stage, ClaimStage::PreLaunch);
+    assert_eq!(next_claim.session_id, None);
+}
+
+#[test]
+fn pre_launch_refuses_retraction_when_disk_holder_or_ownership_exists_or_scan_failed() {
+    let old_proof = HostSessionProof {
+        host_session_id: HostSessionId::new("host"),
+        boot_id: BootId::new("boot"),
+        host_incarnation: HostIncarnation::new("old"),
+    };
+    let new_proof = HostSessionProof {
+        host_session_id: HostSessionId::new("host"),
+        boot_id: BootId::new("boot"),
+        host_incarnation: HostIncarnation::new("new"),
+    };
+    let prepare = |registry: &mut Registry, request: &Submit, key: &str| {
+        let mut req = request.clone();
+        req.idempotency_key = key.into();
+        let accepted = registry.submit_agent(&Origin::User, &req, 10).unwrap();
+        let mut claim = registry
+            .claim_agent_dispatch_staged(&accepted, &old_proof, 11)
+            .unwrap()
+            .unwrap();
+        let mut launch = source();
+        if let HostedSession::Chat(chat) = &mut launch {
+            chat.proof = Some(old_proof.clone());
+            chat.native_continuity =
+                crate::chat::NativeContinuity::RetainedClaudeActor { protocol: 2 };
+            chat.launch.session_id = None;
+        }
+        assert_eq!(
+            registry
+                .reserve_agent_launch_for_claim(
+                    accepted.agent.id,
+                    accepted.run.id,
+                    &mut claim,
+                    &launch,
+                )
+                .unwrap(),
+            ClaimCas::Applied
+        );
+        (accepted, launch)
+    };
+
+    // Case A: holder_scan_ok == false -> fail closed.
+    {
+        let (mut registry, _dir, request) = fixture();
+        let (accepted, _launch) = prepare(&mut registry, &request, "scan-failed");
+        registry
+            .interrupt_unproven_agent_runs_except(
+                20,
+                &Retained {
+                    current_proof: Some(new_proof.clone()),
+                    allow_claim_recovery: true,
+                    holder_scan_ok: false,
+                    ..Retained::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            registry.agent_run(accepted.run.id).unwrap().state,
+            State::Interrupted
+        );
+        assert!(
+            registry
+                .pending_agent_launch(accepted.agent.id)
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    // Case B: session ID present in occupied_sessions (raw disk holder or memory) -> fail closed.
+    {
+        let (mut registry, _dir, request) = fixture();
+        let (accepted, launch) = prepare(&mut registry, &request, "disk-holder");
+        let mut occupied = BTreeSet::new();
+        occupied.insert(launch.id());
+        registry
+            .interrupt_unproven_agent_runs_except(
+                20,
+                &Retained {
+                    current_proof: Some(new_proof.clone()),
+                    allow_claim_recovery: true,
+                    occupied_sessions: occupied,
+                    holder_scan_ok: true,
+                    ..Retained::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            registry.agent_run(accepted.run.id).unwrap().state,
+            State::Interrupted
+        );
+        assert!(
+            registry
+                .pending_agent_launch(accepted.agent.id)
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    // Case C: native_actor_ownerships row exists for allocation -> fail closed.
+    {
+        let (mut registry, _dir, request) = fixture();
+        let (accepted, launch) = prepare(&mut registry, &request, "ownership-exists");
+        let HostedSession::Chat(chat) = &launch else {
+            unreachable!()
+        };
+        let owner = crate::daemon::holder_registry::Record {
+            version: 4,
+            build: None,
+            kind: crate::daemon::holder_registry::Kind::Native,
+            application: crate::instance::APPLICATION_ID.into(),
+            boot: old_proof.boot_id.clone(),
+            terminal: chat.id,
+            holder: crate::daemon::holder_registry::Process { pid: 42, start: 1 },
+            root: crate::daemon::holder_registry::Process { pid: 43, start: 2 },
+        };
+        registry
+            .register_native_actor_ownership(Uuid::new_v4(), &owner, chat, Err("fixture"))
+            .unwrap();
+        registry
+            .interrupt_unproven_agent_runs_except(
+                20,
+                &Retained {
+                    current_proof: Some(new_proof.clone()),
+                    allow_claim_recovery: true,
+                    holder_scan_ok: true,
+                    ..Retained::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            registry.agent_run(accepted.run.id).unwrap().state,
+            State::Interrupted
+        );
+        assert!(
+            registry
+                .pending_agent_launch(accepted.agent.id)
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    // Case D: allow_claim_recovery == false -> fail closed even without launch row.
+    {
+        let (mut registry, _dir, request) = fixture();
+        let accepted = registry.submit_agent(&Origin::User, &request, 10).unwrap();
+        let _claim = registry
+            .claim_agent_dispatch_staged(&accepted, &old_proof, 11)
+            .unwrap()
+            .unwrap();
+        registry
+            .interrupt_unproven_agent_runs_except(
+                20,
+                &Retained {
+                    current_proof: Some(new_proof),
+                    allow_claim_recovery: false,
+                    holder_scan_ok: true,
+                    ..Retained::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            registry.agent_run(accepted.run.id).unwrap().state,
+            State::Interrupted
+        );
+    }
+}
+
+#[test]
+fn spawning_binds_an_adopted_helper_and_starts_anew_only_where_none_is_left() {
+    let old_proof = HostSessionProof {
+        host_session_id: HostSessionId::new("host"),
+        boot_id: BootId::new("boot"),
+        host_incarnation: HostIncarnation::new("old"),
+    };
+    let new_proof = HostSessionProof {
+        host_session_id: HostSessionId::new("host"),
+        boot_id: BootId::new("boot"),
+        host_incarnation: HostIncarnation::new("new"),
+    };
+
+    // Case 1: Claude retained actor adopted after AGENT_DISPATCH_AFTER_SPAWN_BEFORE_BIND.
+    {
+        let (mut registry, _dir, request) = fixture();
+        let accepted = registry.submit_agent(&Origin::User, &request, 10).unwrap();
+        let mut claim = registry
+            .claim_agent_dispatch_staged(&accepted, &old_proof, 11)
+            .unwrap()
+            .unwrap();
+        let mut old_launch = source();
+        if let HostedSession::Chat(chat) = &mut old_launch {
+            chat.proof = Some(old_proof.clone());
+            chat.native_continuity =
+                crate::chat::NativeContinuity::RetainedClaudeActor { protocol: 2 };
+            chat.launch.session_id = None;
+        }
+        assert_eq!(
+            registry
+                .reserve_agent_launch_for_claim(
+                    accepted.agent.id,
+                    accepted.run.id,
+                    &mut claim,
+                    &old_launch,
+                )
+                .unwrap(),
+            ClaimCas::Applied
+        );
+        assert_eq!(
+            registry
+                .mark_agent_launch_spawning(accepted.agent.id, accepted.run.id, &mut claim)
+                .unwrap(),
+            ClaimCas::Applied
+        );
+        let mut adopted = old_launch.clone();
+        if let HostedSession::Chat(chat) = &mut adopted {
+            chat.proof = Some(new_proof.clone());
+            chat.launch.session_id = Some(Uuid::new_v4().to_string());
+        }
+        registry
+            .adopt_authenticated_agent_session(&[old_launch], &adopted)
+            .unwrap();
+        let HostedSession::Chat(adopted_chat) = &adopted else {
+            unreachable!()
+        };
+        let owner = crate::daemon::holder_registry::Record {
+            version: 4,
+            build: None,
+            kind: crate::daemon::holder_registry::Kind::Native,
+            application: crate::instance::APPLICATION_ID.into(),
+            boot: new_proof.boot_id.clone(),
+            terminal: adopted_chat.id,
+            holder: crate::daemon::holder_registry::Process { pid: 50, start: 1 },
+            root: crate::daemon::holder_registry::Process { pid: 51, start: 2 },
+        };
+        let actor_id = Uuid::new_v4();
+        registry
+            .register_native_actor_ownership(actor_id, &owner, adopted_chat, Err("fixture"))
+            .unwrap();
+
+        registry
+            .interrupt_unproven_agent_runs_except(
+                20,
+                &Retained {
+                    current_proof: Some(new_proof.clone()),
+                    allow_claim_recovery: true,
+                    adopted_chats: vec![AdoptedChat {
+                        session: adopted.clone(),
+                        actor: Some(actor_id),
+                    }],
+                    holder_scan_ok: true,
+                    ..Retained::default()
+                },
+            )
+            .unwrap();
+
+        let agent = registry.agent(accepted.agent.id).unwrap();
+        assert_eq!(agent.session, Some(adopted.clone()));
+        assert!(
+            registry
+                .pending_agent_launch(accepted.agent.id)
+                .unwrap()
+                .is_none()
+        );
+        let run = registry.agent_run(accepted.run.id).unwrap();
+        assert_eq!(run.state, State::Accepted);
+        assert_eq!(run.revision, accepted.run.revision + 1);
+        assert!(registry.agent_run_is_queued(accepted.run.id).unwrap());
+        assert_eq!(
+            registry
+                .bind_agent_for_claim(accepted.agent.id, accepted.run.id, &mut claim, adopted)
+                .unwrap(),
+            ClaimCas::Superseded
+        );
+    }
+
+    // Case 2: Codex chat adopted after spawn before bind (no native_actor_ownerships row).
+    {
+        let (mut registry, _dir, mut request) = fixture();
+        if let Destination::New(spec) = &mut request.destination {
+            spec.provider = Provider::Codex;
+        }
+        let accepted = registry.submit_agent(&Origin::User, &request, 10).unwrap();
+        let mut claim = registry
+            .claim_agent_dispatch_staged(&accepted, &old_proof, 11)
+            .unwrap()
+            .unwrap();
+        let mut old_launch = source();
+        if let HostedSession::Chat(chat) = &mut old_launch {
+            chat.launch.provider = Provider::Codex;
+            chat.launch.recipe.program = "codex".into();
+            chat.proof = Some(old_proof.clone());
+            chat.native_continuity = crate::chat::NativeContinuity::Durable {
+                provider_version: "0.1".into(),
+            };
+        }
+        assert_eq!(
+            registry
+                .reserve_agent_launch_for_claim(
+                    accepted.agent.id,
+                    accepted.run.id,
+                    &mut claim,
+                    &old_launch,
+                )
+                .unwrap(),
+            ClaimCas::Applied
+        );
+        assert_eq!(
+            registry
+                .mark_agent_launch_spawning(accepted.agent.id, accepted.run.id, &mut claim)
+                .unwrap(),
+            ClaimCas::Applied
+        );
+        let mut adopted = old_launch.clone();
+        if let HostedSession::Chat(chat) = &mut adopted {
+            chat.proof = Some(new_proof.clone());
+        }
+        registry
+            .adopt_authenticated_agent_session(&[old_launch], &adopted)
+            .unwrap();
+
+        registry
+            .interrupt_unproven_agent_runs_except(
+                20,
+                &Retained {
+                    current_proof: Some(new_proof.clone()),
+                    allow_claim_recovery: true,
+                    adopted_chats: vec![AdoptedChat {
+                        session: adopted.clone(),
+                        actor: None,
+                    }],
+                    holder_scan_ok: true,
+                    ..Retained::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            registry.agent(accepted.agent.id).unwrap().session,
+            Some(adopted)
+        );
+        assert!(registry.agent_run_is_queued(accepted.run.id).unwrap());
+    }
+
+    // Case 2b (P2-1): Pending ownership or mismatched actor UUID fails closed.
+    for pending in [true, false] {
+        let (mut registry, _dir, request) = fixture();
+        let accepted = registry.submit_agent(&Origin::User, &request, 10).unwrap();
+        let mut claim = registry
+            .claim_agent_dispatch_staged(&accepted, &old_proof, 11)
+            .unwrap()
+            .unwrap();
+        let mut old_launch = source();
+        if let HostedSession::Chat(chat) = &mut old_launch {
+            chat.proof = Some(old_proof.clone());
+            chat.native_continuity =
+                crate::chat::NativeContinuity::RetainedClaudeActor { protocol: 2 };
+            chat.launch.session_id = None;
+        }
+        assert_eq!(
+            registry
+                .reserve_agent_launch_for_claim(
+                    accepted.agent.id,
+                    accepted.run.id,
+                    &mut claim,
+                    &old_launch,
+                )
+                .unwrap(),
+            ClaimCas::Applied
+        );
+        assert_eq!(
+            registry
+                .mark_agent_launch_spawning(accepted.agent.id, accepted.run.id, &mut claim)
+                .unwrap(),
+            ClaimCas::Applied
+        );
+        let mut adopted = old_launch.clone();
+        if let HostedSession::Chat(chat) = &mut adopted {
+            chat.proof = Some(new_proof.clone());
+        }
+        registry
+            .adopt_authenticated_agent_session(&[old_launch], &adopted)
+            .unwrap();
+        let HostedSession::Chat(adopted_chat) = &adopted else {
+            unreachable!()
+        };
+        let owner = crate::daemon::holder_registry::Record {
+            version: 4,
+            build: None,
+            kind: crate::daemon::holder_registry::Kind::Native,
+            application: crate::instance::APPLICATION_ID.into(),
+            boot: new_proof.boot_id.clone(),
+            terminal: adopted_chat.id,
+            holder: crate::daemon::holder_registry::Process { pid: 60, start: 1 },
+            root: crate::daemon::holder_registry::Process { pid: 61, start: 2 },
+        };
+        let registered_actor = Uuid::new_v4();
+        let advertised_actor = if pending {
+            registry
+                .register_pending_native_actor_ownership(
+                    registered_actor,
+                    &owner,
+                    adopted_chat,
+                    Err("fixture"),
+                )
+                .unwrap();
+            registered_actor
+        } else {
+            registry
+                .register_native_actor_ownership(
+                    registered_actor,
+                    &owner,
+                    adopted_chat,
+                    Err("fixture"),
+                )
+                .unwrap();
+            Uuid::new_v4()
+        };
+        registry
+            .interrupt_unproven_agent_runs_except(
+                20,
+                &Retained {
+                    current_proof: Some(new_proof.clone()),
+                    allow_claim_recovery: true,
+                    adopted_chats: vec![AdoptedChat {
+                        session: adopted,
+                        actor: Some(advertised_actor),
+                    }],
+                    holder_scan_ok: true,
+                    ..Retained::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            registry.agent_run(accepted.run.id).unwrap().state,
+            State::Interrupted
+        );
+        assert!(registry.agent(accepted.agent.id).unwrap().session.is_none());
+    }
+
+    // Case 3: With no helper adopted, the run goes back to its queue where
+    // nothing is left of the launch. It stays Interrupted, and its launch
+    // recorded, where a helper may be left or Codex can't say.
+    for (left, provider, goes_on) in [
+        ("nothing", Provider::Claude, true),
+        ("a helper on disk", Provider::Claude, false),
+        ("a helper on its way back", Provider::Claude, false),
+        ("an unreadable folder", Provider::Claude, false),
+        ("an owned helper", Provider::Claude, false),
+        ("nothing", Provider::Codex, false),
+    ] {
+        let (mut registry, _dir, mut request) = fixture();
+        if let Destination::New(spec) = &mut request.destination {
+            spec.provider = provider;
+        }
+        let accepted = registry.submit_agent(&Origin::User, &request, 10).unwrap();
+        let mut claim = registry
+            .claim_agent_dispatch_staged(&accepted, &old_proof, 11)
+            .unwrap()
+            .unwrap();
+        let mut old_launch = source();
+        if let HostedSession::Chat(chat) = &mut old_launch {
+            chat.launch.provider = provider;
+            chat.proof = Some(old_proof.clone());
+        }
+        assert_eq!(
+            registry
+                .reserve_agent_launch_for_claim(
+                    accepted.agent.id,
+                    accepted.run.id,
+                    &mut claim,
+                    &old_launch,
+                )
+                .unwrap(),
+            ClaimCas::Applied
+        );
+        assert_eq!(
+            registry
+                .mark_agent_launch_spawning(accepted.agent.id, accepted.run.id, &mut claim)
+                .unwrap(),
+            ClaimCas::Applied
+        );
+        let mut retained = Retained {
+            current_proof: Some(new_proof.clone()),
+            allow_claim_recovery: true,
+            holder_scan_ok: left != "an unreadable folder",
+            ..Retained::default()
+        };
+        let launched = BTreeSet::from([old_launch.id()]);
+        match left {
+            "a helper on disk" => retained.occupied_sessions = launched,
+            "a helper on its way back" => retained.returning = launched,
+            "an owned helper" => {
+                let HostedSession::Chat(mut chat) = old_launch.clone() else {
+                    unreachable!()
+                };
+                chat.native_continuity =
+                    crate::chat::NativeContinuity::RetainedClaudeActor { protocol: 2 };
+                let owner = crate::daemon::holder_registry::Record {
+                    version: 4,
+                    build: None,
+                    kind: crate::daemon::holder_registry::Kind::Native,
+                    application: crate::instance::APPLICATION_ID.into(),
+                    boot: old_proof.boot_id.clone(),
+                    terminal: chat.id,
+                    holder: crate::daemon::holder_registry::Process { pid: 50, start: 1 },
+                    root: crate::daemon::holder_registry::Process { pid: 51, start: 2 },
+                };
+                registry
+                    .register_pending_native_actor_ownership(
+                        Uuid::new_v4(),
+                        &owner,
+                        &chat,
+                        Err("fixture"),
+                    )
+                    .unwrap();
+            }
+            _ => {}
+        }
+        registry
+            .interrupt_unproven_agent_runs_except(20, &retained)
+            .unwrap();
+        let run = registry.agent_run(accepted.run.id).unwrap();
+        let expected = if goes_on {
+            State::Accepted
+        } else {
+            State::Interrupted
+        };
+        assert_eq!(run.state, expected, "{left}, {provider:?}");
+        assert_eq!(
+            registry.agent_run_is_queued(accepted.run.id).unwrap(),
+            goes_on,
+            "{left}, {provider:?}"
+        );
+        assert!(registry.agent(accepted.agent.id).unwrap().session.is_none());
+        assert_eq!(
+            registry
+                .pending_agent_launch(accepted.agent.id)
+                .unwrap()
+                .is_none(),
+            goes_on,
+            "{left}, {provider:?}"
+        );
+        // The daemon that ended can't go on with a run that was taken back.
+        assert_eq!(
+            registry
+                .bind_agent_for_claim(accepted.agent.id, accepted.run.id, &mut claim, old_launch)
+                .unwrap(),
+            ClaimCas::Superseded
+        );
+    }
+
+    // Case 4: Bad placement (deleted channel) falls through to Interrupted
+    // instead of returning Err and aborting startup for sibling agents.
+    {
+        let (mut registry, _dir, mut request) = fixture();
+        if let Destination::New(spec) = &mut request.destination {
+            spec.provider = Provider::Codex;
+        }
+        let bad = registry.submit_agent(&Origin::User, &request, 10).unwrap();
+        let mut bad_claim = registry
+            .claim_agent_dispatch_staged(&bad, &old_proof, 11)
+            .unwrap()
+            .unwrap();
+        let mut bad_launch = source();
+        if let HostedSession::Chat(chat) = &mut bad_launch {
+            chat.launch.provider = Provider::Codex;
+            chat.launch.recipe.program = "codex".into();
+            chat.proof = Some(old_proof.clone());
+        }
+        assert_eq!(
+            registry
+                .reserve_agent_launch_for_claim(
+                    bad.agent.id,
+                    bad.run.id,
+                    &mut bad_claim,
+                    &bad_launch,
+                )
+                .unwrap(),
+            ClaimCas::Applied
+        );
+        assert_eq!(
+            registry
+                .mark_agent_launch_spawning(bad.agent.id, bad.run.id, &mut bad_claim)
+                .unwrap(),
+            ClaimCas::Applied
+        );
+        let mut bad_adopted = bad_launch.clone();
+        if let HostedSession::Chat(chat) = &mut bad_adopted {
+            chat.proof = Some(new_proof.clone());
+        }
+        registry
+            .adopt_authenticated_agent_session(&[bad_launch], &bad_adopted)
+            .unwrap();
+        let removed_channel = bad.agent.channel().unwrap();
+        registry
+            .apply(&ModelEdit::DeleteChannel {
+                id: removed_channel,
+            })
+            .unwrap();
+
+        // Sibling healthy PreLaunch agent in the same registry still recovers.
+        request.idempotency_key = "healthy-sibling".into();
+        let healthy = registry.submit_agent(&Origin::User, &request, 12).unwrap();
+        let _healthy_claim = registry
+            .claim_agent_dispatch_staged(&healthy, &old_proof, 13)
+            .unwrap()
+            .unwrap();
+
+        registry
+            .interrupt_unproven_agent_runs_except(
+                20,
+                &Retained {
+                    current_proof: Some(new_proof),
+                    allow_claim_recovery: true,
+                    adopted_chats: vec![AdoptedChat {
+                        session: bad_adopted,
+                        actor: None,
+                    }],
+                    holder_scan_ok: true,
+                    ..Retained::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            registry.agent_run(bad.run.id).unwrap().state,
+            State::Interrupted
+        );
+        assert!(registry.agent(bad.agent.id).unwrap().session.is_none());
+        assert!(
+            registry
+                .pending_agent_launch(bad.agent.id)
+                .unwrap()
+                .is_some()
+        );
+        assert!(registry.agent_run_is_queued(healthy.run.id).unwrap());
+    }
+}
+
+#[test]
+fn pre_send_retracts_on_adopted_helper_and_fails_closed_on_same_boot_dead_provider_or_after_commit_send()
+ {
+    let old_proof = HostSessionProof {
+        host_session_id: HostSessionId::new("host"),
+        boot_id: BootId::new("boot-1"),
+        host_incarnation: HostIncarnation::new("old"),
+    };
+    let same_boot_new_proof = HostSessionProof {
+        host_session_id: HostSessionId::new("host"),
+        boot_id: BootId::new("boot-1"),
+        host_incarnation: HostIncarnation::new("new"),
+    };
+    let reboot_proof = HostSessionProof {
+        host_session_id: HostSessionId::new("host"),
+        boot_id: BootId::new("boot-2"),
+        host_incarnation: HostIncarnation::new("after-reboot"),
+    };
+
+    let (mut registry, _dir, request) = fixture();
+    let initial = registry.submit_agent(&Origin::User, &request, 10).unwrap();
+    let mut session = source();
+    if let HostedSession::Chat(chat) = &mut session {
+        chat.proof = Some(old_proof.clone());
+    }
+    registry
+        .bind_agent(initial.agent.id, None, session.clone())
+        .unwrap();
+    let started = registry
+        .update_agent_run(
+            initial.run.id,
+            initial.run.revision,
+            Update::Started {
+                provider_key: "first-turn".into(),
+            },
+            11,
+        )
+        .unwrap();
+    registry
+        .update_agent_run(
+            started.id,
+            started.revision,
+            Update::Finished {
+                state: State::Succeeded,
+                result: ResultSummary::default(),
+            },
+            12,
+        )
+        .unwrap();
+
+    // 1. Existing-chat `agent send` with adopted helper retracts cleanly.
+    let send = registry
+        .submit_agent(&Origin::User, &follow_up(initial.agent.id, "send-1"), 20)
+        .unwrap();
+    let send_claim = registry
+        .claim_agent_dispatch_staged(&send, &old_proof, 21)
+        .unwrap()
+        .expect("pre-send claim");
+    assert_eq!(send_claim.stage, ClaimStage::PreSend);
+    assert_eq!(send_claim.session_id, Some(session.id()));
+    let mut adopted_same_boot = session.clone();
+    if let HostedSession::Chat(chat) = &mut adopted_same_boot {
+        chat.proof = Some(same_boot_new_proof.clone());
+    }
+    registry
+        .interrupt_unproven_agent_runs_except(
+            22,
+            &Retained {
+                current_proof: Some(same_boot_new_proof.clone()),
+                allow_claim_recovery: true,
+                adopted_chats: vec![AdoptedChat {
+                    session: adopted_same_boot.clone(),
+                    actor: None,
+                }],
+                holder_scan_ok: true,
+                ..Retained::default()
+            },
+        )
+        .unwrap();
+    assert!(registry.agent_run_is_queued(send.run.id).unwrap());
+
+    // P0-4: stale claim cannot release newer daemon's claim, and legacy
+    // release_agent_dispatch strips $.pre_launch_claim cleanly.
+    let send_reloaded = Accepted {
+        agent: registry.agent(initial.agent.id).unwrap(),
+        run: registry.agent_run(send.run.id).unwrap(),
+        created: true,
+    };
+    let next_claim = registry
+        .claim_agent_dispatch_staged(&send_reloaded, &same_boot_new_proof, 23)
+        .unwrap()
+        .expect("re-claimed by new daemon");
+    assert!(
+        !registry
+            .release_agent_dispatch_for_claim(send.run.id, Some(&send_claim))
+            .unwrap()
+    );
+    assert!(!registry.agent_run_is_queued(send.run.id).unwrap());
+    assert!(registry.release_agent_dispatch(send.run.id).unwrap());
+    assert!(registry.agent_run_is_queued(send.run.id).unwrap());
+    // Legacy claim after release must stay unmarked and fail closed on restart.
+    assert!(registry.claim_agent_dispatch(&send_reloaded, 24).unwrap());
+    assert_eq!(
+        registry
+            .validate_pre_send_claim(send.run.id, &next_claim)
+            .unwrap(),
+        ClaimCas::Superseded
+    );
+    // Finish send-1 so mailbox run can be tested next.
+    let finished_send = registry
+        .update_agent_run(
+            send_reloaded.run.id,
+            send_reloaded.run.revision,
+            Update::Finished {
+                state: State::Cancelled,
+                result: ResultSummary::default(),
+            },
+            25,
+        )
+        .unwrap();
+    assert_eq!(finished_send.state, State::Cancelled);
+
+    // 2. Existing-chat `mailbox::to_agent` message run retracts when helper is adopted.
+    let agent = registry.agent(initial.agent.id).unwrap();
+    let (_mail, mail_accepted) = message_run(&mut registry, &agent, &session, 30);
+    let _mail_claim = registry
+        .claim_agent_dispatch_staged(&mail_accepted, &old_proof, 31)
+        .unwrap()
+        .expect("pre-send mail claim");
+    registry
+        .interrupt_unproven_agent_runs_except(
+            32,
+            &Retained {
+                current_proof: Some(same_boot_new_proof.clone()),
+                allow_claim_recovery: true,
+                adopted_chats: vec![AdoptedChat {
+                    session: adopted_same_boot.clone(),
+                    actor: None,
+                }],
+                holder_scan_ok: true,
+                ..Retained::default()
+            },
+        )
+        .unwrap();
+    assert!(registry.agent_run_is_queued(mail_accepted.run.id).unwrap());
+
+    // 3. Cross-boot resumable (different boot_id, session_id present, no console) retracts.
+    let mail_reloaded = Accepted {
+        agent: registry.agent(initial.agent.id).unwrap(),
+        run: registry.agent_run(mail_accepted.run.id).unwrap(),
+        created: true,
+    };
+    let _cross_boot_claim = registry
+        .claim_agent_dispatch_staged(&mail_reloaded, &old_proof, 33)
+        .unwrap()
+        .unwrap();
+    registry
+        .interrupt_unproven_agent_runs_except(
+            34,
+            &Retained {
+                current_proof: Some(reboot_proof),
+                allow_claim_recovery: true,
+                holder_scan_ok: true,
+                ..Retained::default()
+            },
+        )
+        .unwrap();
+    assert!(registry.agent_run_is_queued(mail_accepted.run.id).unwrap());
+
+    // 4. P0-1: Same-boot dead provider (NOT in adopted_chats) fails closed to Interrupted.
+    let mail_same_boot = Accepted {
+        agent: registry.agent(initial.agent.id).unwrap(),
+        run: registry.agent_run(mail_accepted.run.id).unwrap(),
+        created: true,
+    };
+    let _dead_claim = registry
+        .claim_agent_dispatch_staged(&mail_same_boot, &old_proof, 35)
+        .unwrap()
+        .unwrap();
+    registry
+        .interrupt_unproven_agent_runs_except(
+            36,
+            &Retained {
+                current_proof: Some(same_boot_new_proof.clone()),
+                allow_claim_recovery: true,
+                adopted_chats: Vec::new(),
+                holder_scan_ok: true,
+                ..Retained::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        registry.agent_run(mail_accepted.run.id).unwrap().state,
+        State::Interrupted
+    );
+
+    // 5. After commit_agent_send, restart fails closed even when helper is adopted.
+    let after_commit = registry
+        .submit_agent_with_spec(
+            &Origin::User,
+            &follow_up(initial.agent.id, "after-commit"),
+            Selection::default(),
+            Some(mail_accepted.run.id),
+            40,
+        )
+        .unwrap();
+    let commit_claim = registry
+        .claim_agent_dispatch_staged(&after_commit, &old_proof, 41)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        registry
+            .commit_agent_send(after_commit.run.id, &commit_claim)
+            .unwrap(),
+        ClaimCas::Applied
+    );
+    registry
+        .interrupt_unproven_agent_runs_except(
+            42,
+            &Retained {
+                current_proof: Some(same_boot_new_proof),
+                allow_claim_recovery: true,
+                adopted_chats: vec![AdoptedChat {
+                    session: adopted_same_boot,
+                    actor: None,
+                }],
+                holder_scan_ok: true,
+                ..Retained::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        registry.agent_run(after_commit.run.id).unwrap().state,
+        State::Interrupted
+    );
+}
+
+#[test]
+fn a_schedules_run_cut_before_its_chat_began_goes_on_and_keeps_the_schedule_on() {
+    let (mut registry, _directory, request) = fixture();
+    let Destination::New(spec) = request.destination else {
+        unreachable!()
+    };
+    let definition = serde_json::from_value(serde_json::json!({
+        "name": "Pre-launch recovery fixture",
+        "prompt": "Fixture prompt",
+        "agent": spec,
+        "schedule": {"pattern": {"daily": {"hour": 9, "minute": 0}}, "timezone": "UTC"},
+        "session_mode": "fresh",
+        "precheck": null
+    }))
+    .unwrap();
+    let automation = registry
+        .create_automation(
+            definition,
+            100,
+            crate::automations::DirectoryIdentity {
+                device: 1,
+                inode: 1,
+            },
+        )
+        .unwrap();
+    let enabled = registry
+        .set_automation_enabled(
+            automation.id,
+            automation.revision,
+            Some(crate::automations::Occurrence {
+                due_ms: 300,
+                local: "fixture".into(),
+            }),
+            true,
+            150,
+        )
+        .unwrap();
+    let claimed = registry
+        .claim_automation(
+            enabled.id,
+            enabled.execution_revision,
+            None,
+            crate::automations::Trigger::Manual {
+                request: Uuid::new_v4(),
+            },
+            None,
+            true,
+            None,
+            200,
+        )
+        .unwrap();
+    let mut accepted = claimed.accepted.expect("accepted automation run");
+    let old_proof = HostSessionProof {
+        host_session_id: HostSessionId::new("host"),
+        boot_id: BootId::new("boot"),
+        host_incarnation: HostIncarnation::new("old"),
+    };
+    let new_proof = HostSessionProof {
+        host_session_id: HostSessionId::new("host"),
+        boot_id: BootId::new("boot"),
+        host_incarnation: HostIncarnation::new("new"),
+    };
+    for (spawning, at) in [(false, 210), (true, 230)] {
+        let mut claim = registry
+            .claim_agent_dispatch_staged(&accepted, &old_proof, at)
+            .unwrap()
+            .expect("staged automation claim");
+        if spawning {
+            let mut launch = source();
+            if let HostedSession::Chat(chat) = &mut launch {
+                chat.proof = Some(old_proof.clone());
+            }
+            let (agent, run) = (accepted.agent.id, accepted.run.id);
+            assert_eq!(
+                registry
+                    .reserve_agent_launch_for_claim(agent, run, &mut claim, &launch)
+                    .unwrap(),
+                ClaimCas::Applied
+            );
+            assert_eq!(
+                registry
+                    .mark_agent_launch_spawning(agent, run, &mut claim)
+                    .unwrap(),
+                ClaimCas::Applied
+            );
+        }
+
+        registry
+            .interrupt_unproven_agent_runs_except(
+                at + 10,
+                &Retained {
+                    current_proof: Some(new_proof.clone()),
+                    allow_claim_recovery: true,
+                    holder_scan_ok: true,
+                    ..Retained::default()
+                },
+            )
+            .unwrap();
+        let reconciled = registry
+            .reconcile_automation_run(accepted.run.id, at + 15)
+            .unwrap()
+            .expect("firing reconciled");
+        assert_eq!(reconciled.state, crate::automations::FiringState::Accepted);
+        assert_eq!(reconciled.waits_for(), None);
+        assert!(registry.agent_run_is_queued(accepted.run.id).unwrap());
+
+        let saved = registry.automation(automation.id).unwrap();
+        assert!(saved.enabled);
+        assert_eq!(saved.blocked, None);
+        assert_eq!(saved.active_firing, Some(claimed.firing.id));
+        assert!(
+            registry
+                .unsent_automation_run(&reconciled)
+                .unwrap()
+                .is_some()
+        );
+        accepted.run = registry.agent_run(accepted.run.id).unwrap();
+    }
+}
+
+#[test]
+fn stale_dispatcher_cannot_clobber_retracted_run_via_take_back_or_failure() {
+    let (mut registry, _directory, request) = fixture();
+    let Destination::New(spec) = request.destination else {
+        unreachable!()
+    };
+    let definition = serde_json::from_value(serde_json::json!({
+        "name": "Stale dispatcher guard fixture",
+        "prompt": "Fixture prompt",
+        "agent": spec,
+        "schedule": {"pattern": {"daily": {"hour": 9, "minute": 0}}, "timezone": "UTC"},
+        "session_mode": "fresh",
+        "precheck": null
+    }))
+    .unwrap();
+    let automation = registry
+        .create_automation(
+            definition,
+            100,
+            crate::automations::DirectoryIdentity {
+                device: 1,
+                inode: 1,
+            },
+        )
+        .unwrap();
+    let enabled = registry
+        .set_automation_enabled(
+            automation.id,
+            automation.revision,
+            Some(crate::automations::Occurrence {
+                due_ms: 300,
+                local: "fixture".into(),
+            }),
+            true,
+            150,
+        )
+        .unwrap();
+    let claimed = registry
+        .claim_automation(
+            enabled.id,
+            enabled.execution_revision,
+            None,
+            crate::automations::Trigger::Manual {
+                request: Uuid::new_v4(),
+            },
+            None,
+            true,
+            None,
+            200,
+        )
+        .unwrap();
+    let accepted = claimed.accepted.expect("accepted automation run");
+    let old_proof = HostSessionProof {
+        host_session_id: HostSessionId::new("host"),
+        boot_id: BootId::new("boot"),
+        host_incarnation: HostIncarnation::new("old"),
+    };
+    let new_proof = HostSessionProof {
+        host_session_id: HostSessionId::new("host"),
+        boot_id: BootId::new("boot"),
+        host_incarnation: HostIncarnation::new("new"),
+    };
+    let mut stale_claim = registry
+        .claim_agent_dispatch_staged(&accepted, &old_proof, 210)
+        .unwrap()
+        .expect("old daemon claim");
+    let stale_expected = Some((stale_claim.revision, Some(stale_claim.claim_id)));
+
+    // Restart retracts and new daemon claims the same run at revision + 1.
+    registry
+        .interrupt_unproven_agent_runs_except(
+            220,
+            &Retained {
+                current_proof: Some(new_proof.clone()),
+                allow_claim_recovery: true,
+                holder_scan_ok: true,
+                ..Retained::default()
+            },
+        )
+        .unwrap();
+    let reclaimed = Accepted {
+        agent: registry.agent(accepted.agent.id).unwrap(),
+        run: registry.agent_run(accepted.run.id).unwrap(),
+        created: true,
+    };
+    let mut fresh_claim = registry
+        .claim_agent_dispatch_staged(&reclaimed, &new_proof, 230)
+        .unwrap()
+        .expect("new daemon claim");
+
+    // Stale daemon attempts take_back, expected-check, failure update, release,
+    // and launch reservation; every single one is refused without mutation.
+    assert!(
+        !registry
+            .take_back_unsent_automation_run(&accepted.run, "stale error", stale_expected)
+            .unwrap()
+    );
+    assert!(
+        !registry
+            .run_matches_expected(
+                accepted.run.id,
+                stale_claim.revision,
+                Some(stale_claim.claim_id),
+            )
+            .unwrap()
+    );
+    assert!(
+        registry
+            .update_agent_run(
+                accepted.run.id,
+                stale_claim.revision,
+                Update::Finished {
+                    state: State::Failed,
+                    result: ResultSummary::default(),
+                },
+                240,
+            )
+            .is_err()
+    );
+    assert!(
+        !registry
+            .release_agent_dispatch_for_claim(accepted.run.id, Some(&stale_claim))
+            .unwrap()
+    );
+    assert_eq!(
+        registry
+            .reserve_agent_launch_for_claim(
+                accepted.agent.id,
+                accepted.run.id,
+                &mut stale_claim,
+                &source(),
+            )
+            .unwrap(),
+        ClaimCas::Superseded
+    );
+
+    // The new daemon's claim remains intact and usable.
+    assert!(!registry.agent_run_is_queued(accepted.run.id).unwrap());
+    assert!(
+        registry
+            .run_matches_expected(
+                accepted.run.id,
+                fresh_claim.revision,
+                Some(fresh_claim.claim_id),
+            )
+            .unwrap()
+    );
+    let mut fresh_launch = source();
+    if let HostedSession::Chat(chat) = &mut fresh_launch {
+        chat.proof = Some(new_proof);
+    }
+    assert_eq!(
+        registry
+            .reserve_agent_launch_for_claim(
+                accepted.agent.id,
+                accepted.run.id,
+                &mut fresh_claim,
+                &fresh_launch,
+            )
+            .unwrap(),
+        ClaimCas::Applied
+    );
+}
+
+#[test]
+fn malformed_request_json_does_not_wedge_startup_recovery() {
+    let (mut registry, _directory, mut request) = fixture();
+    let old_proof = HostSessionProof {
+        host_session_id: HostSessionId::new("host"),
+        boot_id: BootId::new("boot"),
+        host_incarnation: HostIncarnation::new("old"),
+    };
+    let new_proof = HostSessionProof {
+        host_session_id: HostSessionId::new("host"),
+        boot_id: BootId::new("boot"),
+        host_incarnation: HostIncarnation::new("new"),
+    };
+
+    // Row 1: claimed accepted run with corrupted non-JSON request payload.
+    request.idempotency_key = "corrupted-request".into();
+    let corrupted = registry.submit_agent(&Origin::User, &request, 10).unwrap();
+    assert!(registry.claim_agent_dispatch(&corrupted, 11).unwrap());
+    registry
+        .db
+        .execute(
+            "UPDATE agent_runs SET request = 'not-json{' WHERE id = ?1",
+            [corrupted.run.id.to_string()],
+        )
+        .unwrap();
+
+    // Row 2: healthy staged PreLaunch run in the same store.
+    request.idempotency_key = "healthy-staged".into();
+    let healthy = registry.submit_agent(&Origin::User, &request, 12).unwrap();
+    let _claim = registry
+        .claim_agent_dispatch_staged(&healthy, &old_proof, 13)
+        .unwrap()
+        .expect("staged claim");
+
+    // Row 3: staged PreLaunch run held for a newer version (#10962) must stay untouched by C7.
+    request.idempotency_key = "held-for-newer".into();
+    let held = registry.submit_agent(&Origin::User, &request, 14).unwrap();
+    let _held_claim = registry
+        .claim_agent_dispatch_staged(&held, &old_proof, 15)
+        .unwrap()
+        .expect("staged held claim");
+    registry.hold_for_newer(&held.run.id.to_string());
+
+    registry
+        .interrupt_unproven_agent_runs_except(
+            20,
+            &Retained {
+                current_proof: Some(new_proof),
+                allow_claim_recovery: true,
+                holder_scan_ok: true,
+                ..Retained::default()
+            },
+        )
+        .unwrap();
+
+    assert_eq!(
+        registry.agent_run(corrupted.run.id).unwrap().state,
+        State::Interrupted
+    );
+    assert!(registry.agent_run_is_queued(healthy.run.id).unwrap());
+    assert_eq!(
+        registry.agent_run(held.run.id).unwrap().state,
+        State::Interrupted
+    );
+}
+
+#[test]
+fn needs_stop_chat_process_matches_stop_agent_process_conditions() {
+    use crate::{
+        chat::NativeContinuity,
+        model::{CardId, CardKind, HostIncarnation},
+        workspace_model::views::Pane,
+    };
+
+    let (mut registry, _directory, request) = fixture();
+    let HostedSession::Chat(chat) = source() else {
+        unreachable!();
+    };
+
+    // Unrelated chat with no authority, launch, or agent is already a no-op.
+    assert!(!registry.needs_stop_chat_process(&chat).unwrap());
+
+    // An agent_authorities row requires stop_agent_process until cleared.
+    registry
+        .fresh_agent_authority(&HostedSession::Chat(chat.clone()))
+        .unwrap();
+    assert!(registry.needs_stop_chat_process(&chat).unwrap());
+    assert!(
+        !registry
+            .stop_agent_process(&HostedSession::Chat(chat.clone()), 1)
+            .unwrap()
+    );
+    assert!(!registry.needs_stop_chat_process(&chat).unwrap());
+
+    // A pending agent_launches reservation requires stop_agent_process.
+    let accepted = registry.submit_agent(&Origin::User, &request, 2).unwrap();
+    registry
+        .reserve_agent_launch(accepted.agent.id, &HostedSession::Chat(chat.clone()))
+        .unwrap();
+    assert!(registry.needs_stop_chat_process(&chat).unwrap());
+
+    // Bound open agent without $.process_end requires stop_agent_process.
+    registry
+        .bind_agent(accepted.agent.id, None, HostedSession::Chat(chat.clone()))
+        .unwrap();
+    assert!(registry.needs_stop_chat_process(&chat).unwrap());
+
+    // A superseded or different process proof for the same ID is a no-op.
+    let mut superseded = chat.clone();
+    superseded.proof.as_mut().unwrap().host_incarnation = HostIncarnation::new("superseded");
+    assert!(!registry.needs_stop_chat_process(&superseded).unwrap());
+
+    // Once stopped with no active runs and no pane missing identity, it is a no-op.
+    registry
+        .update_agent_run(
+            accepted.run.id,
+            accepted.run.revision,
+            Update::Started {
+                provider_key: "turn-1".into(),
+            },
+            3,
+        )
+        .unwrap();
+    assert!(
+        registry
+            .stop_agent_process(&HostedSession::Chat(chat.clone()), 4)
+            .unwrap()
+    );
+    assert!(!registry.needs_stop_chat_process(&chat).unwrap());
+    assert!(
+        !registry
+            .stop_agent_process(&HostedSession::Chat(chat.clone()), 5)
+            .unwrap()
+    );
+
+    // A closed agent is a no-op.
+    registry
+        .close_agent(&Origin::User, accepted.agent.id)
+        .unwrap();
+    assert!(!registry.needs_stop_chat_process(&chat).unwrap());
+
+    // If a saved automation pane still lacks provider_session while bound has one,
+    // stop still needs to run even after $.process_end is already recorded.
+    let auto_origin = Origin::Automation {
+        id: uuid::Uuid::new_v4(),
+    };
+    let auto_request = Submit {
+        idempotency_key: "auto-request".into(),
+        ..request.clone()
+    };
+    let auto = registry
+        .submit_agent(&auto_origin, &auto_request, 6)
+        .unwrap();
+    let HostedSession::Chat(mut auto_chat) = source() else {
+        unreachable!();
+    };
+    auto_chat.native_continuity = NativeContinuity::RetainedClaudeActor { protocol: 2 };
+    registry
+        .bind_agent(auto.agent.id, None, HostedSession::Chat(auto_chat.clone()))
+        .unwrap();
+    let auto_running = registry
+        .update_agent_run(
+            auto.run.id,
+            auto.run.revision,
+            Update::Started {
+                provider_key: "auto-turn".into(),
+            },
+            7,
+        )
+        .unwrap();
+    registry
+        .update_agent_run(
+            auto.run.id,
+            auto_running.revision,
+            Update::Finished {
+                state: State::Succeeded,
+                result: ResultSummary::default(),
+            },
+            8,
+        )
+        .unwrap();
+    // Seed the unnamed pane before $.process_end is set so keep_confirmed_chat_identities
+    // leaves provider_session NULL.
+    let mut unnamed = auto_chat.clone();
+    unnamed.launch.session_id = None;
+    let pane_id = CardId::from_uuid(auto.agent.id.as_uuid());
+    registry
+        .apply(&ModelEdit::SeedView {
+            scope: auto.agent.placement.clone(),
+            panes: vec![Pane {
+                id: pane_id,
+                title: "Automation".into(),
+                user_title: None,
+                agent_title: None,
+                pending_terminal_start: false,
+                width_fraction: 0.5,
+                scope: None,
+                kind: CardKind::Chat(unnamed),
+            }],
+            closed: vec![],
+        })
+        .unwrap();
+    registry
+        .db
+        .execute(
+            "UPDATE agents SET record = json_set(record, '$.process_end', ?2) WHERE id = ?1",
+            params![auto.agent.id.to_string(), auto_chat.id.to_string()],
+        )
+        .unwrap();
+    assert!(registry.needs_stop_chat_process(&auto_chat).unwrap());
+    assert!(
+        registry
+            .stop_agent_process(&HostedSession::Chat(auto_chat.clone()), 9)
+            .unwrap()
+    );
+    assert!(!registry.needs_stop_chat_process(&auto_chat).unwrap());
+
+    // Even when $.process_end is already set, an unsettled active run still requires stopping.
+    let second_request = Submit {
+        idempotency_key: "second-request".into(),
+        ..request
+    };
+    let second = registry
+        .submit_agent(&Origin::User, &second_request, 10)
+        .unwrap();
+    let HostedSession::Chat(second_chat) = source() else {
+        unreachable!();
+    };
+    registry
+        .bind_agent(
+            second.agent.id,
+            None,
+            HostedSession::Chat(second_chat.clone()),
+        )
+        .unwrap();
+    let running = registry
+        .update_agent_run(
+            second.run.id,
+            second.run.revision,
+            Update::Started {
+                provider_key: "turn-2".into(),
+            },
+            11,
+        )
+        .unwrap();
+    registry
+        .db
+        .execute(
+            "UPDATE agents SET record = json_set(record, '$.process_end', ?2) WHERE id = ?1",
+            params![second.agent.id.to_string(), second_chat.id.to_string()],
+        )
+        .unwrap();
+    assert!(registry.needs_stop_chat_process(&second_chat).unwrap());
+    registry
+        .update_agent_run(
+            second.run.id,
+            running.revision,
+            Update::Finished {
+                state: State::Succeeded,
+                result: ResultSummary::default(),
+            },
+            12,
+        )
+        .unwrap();
+    assert!(!registry.needs_stop_chat_process(&second_chat).unwrap());
+}
+
+#[test]
+fn adopt_and_register_native_actor_commits_atomically_and_rolls_back_on_ownership_trigger() {
+    use crate::{
+        account::scope::LaunchAccountScope,
+        chat::NativeContinuity,
+        daemon::holder_registry::{Kind, Process, Record},
+        model::{CardId, CardKind, HostIncarnation, HostSessionId, HostSessionProof},
+        workspace_model::views::Pane,
+    };
+    use std::os::unix::fs::MetadataExt;
+
+    let (mut registry, directory, request) = fixture();
+    let accepted = registry.submit_agent(&Origin::User, &request, 1).unwrap();
+    let HostedSession::Chat(mut old_chat) = source() else {
+        unreachable!();
+    };
+    old_chat.native_continuity = NativeContinuity::RetainedClaudeActor { protocol: 2 };
+    let old_proof = old_chat.proof.clone().unwrap();
+    let old_hosted = HostedSession::Chat(old_chat.clone());
+    registry.fresh_agent_authority(&old_hosted).unwrap();
+    registry
+        .bind_agent(accepted.agent.id, None, old_hosted.clone())
+        .unwrap();
+    let pane_id = CardId::from_uuid(accepted.agent.id.as_uuid());
+    registry
+        .apply(&ModelEdit::SeedView {
+            scope: accepted.agent.placement.clone(),
+            panes: vec![Pane {
+                id: pane_id,
+                title: "Chat".into(),
+                user_title: None,
+                agent_title: None,
+                pending_terminal_start: false,
+                width_fraction: 0.5,
+                scope: None,
+                kind: CardKind::Chat(old_chat.clone()),
+            }],
+            closed: vec![],
+        })
+        .unwrap();
+
+    let actor = uuid::Uuid::new_v4();
+    let owner = Record {
+        version: 4,
+        build: None,
+        kind: Kind::Native,
+        application: crate::instance::APPLICATION_ID.into(),
+        boot: old_proof.boot_id.clone(),
+        terminal: old_chat.id,
+        holder: Process { pid: 42, start: 1 },
+        root: Process { pid: 43, start: 2 },
+    };
+    let canonical_home = directory.path().canonicalize().unwrap();
+    let metadata = std::fs::metadata(&canonical_home).unwrap();
+    let scope = LaunchAccountScope {
+        provider: Provider::Claude,
+        canonical_home,
+        device: metadata.dev(),
+        inode: metadata.ino(),
+        registered_id: None,
+        purge_ids: Vec::new(),
+    };
+    registry
+        .register_pending_native_actor_ownership(actor, &owner, &old_chat, Ok(&scope))
+        .unwrap();
+
+    let mut next_chat = old_chat.clone();
+    next_chat.proof = Some(HostSessionProof {
+        host_session_id: HostSessionId::new("next-host"),
+        boot_id: old_proof.boot_id,
+        host_incarnation: HostIncarnation::new("next-incarnation"),
+    });
+    let next_hosted = HostedSession::Chat(next_chat.clone());
+    let prepared = super::super::PreparedNativeActorOwnership::prepare_installed(
+        actor,
+        &owner,
+        &next_chat,
+        Ok(&scope),
+    )
+    .unwrap();
+    let seq_before: i64 = registry
+        .db
+        .query_row("SELECT sequence FROM metadata WHERE key = 0", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+
+    // A failure during native_actor_ownerships promotion must roll back
+    // agents, agent_authorities, panes, and metadata.sequence atomically.
+    registry
+        .db
+        .execute_batch(
+            "CREATE TRIGGER reject_ownership_promotion BEFORE UPDATE ON native_actor_ownerships
+             BEGIN
+                 SELECT RAISE(ABORT, 'injected ownership promotion failure');
+             END;",
+        )
+        .unwrap();
+    let error = registry
+        .adopt_and_register_native_actor(std::slice::from_ref(&old_hosted), false, None, &prepared)
+        .unwrap_err();
+    assert!(
+        error.contains("injected ownership promotion failure"),
+        "{error}"
+    );
+    assert_eq!(
+        registry.agent(accepted.agent.id).unwrap().session,
+        Some(old_hosted.clone())
+    );
+    assert_eq!(
+        registry
+            .retained_agent_authority_source(old_chat.id)
+            .unwrap(),
+        Some(old_hosted.clone())
+    );
+    assert_eq!(
+        registry
+            .pane_view(pane_id)
+            .unwrap()
+            .unwrap()
+            .panes
+            .into_iter()
+            .find(|pane| pane.id == pane_id)
+            .unwrap()
+            .kind,
+        CardKind::Chat(old_chat.clone())
+    );
+    let pending = registry.native_actor_ownership(actor).unwrap().unwrap();
+    assert!(pending.is_pending());
+    assert_eq!(pending.source(), &old_chat);
+    let seq_after_rollback: i64 = registry
+        .db
+        .query_row("SELECT sequence FROM metadata WHERE key = 0", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(seq_after_rollback, seq_before);
+
+    // Dropping the trigger lets all four tables commit together in one transaction.
+    registry
+        .db
+        .execute_batch("DROP TRIGGER reject_ownership_promotion;")
+        .unwrap();
+    assert!(
+        registry
+            .adopt_and_register_native_actor(
+                std::slice::from_ref(&old_hosted),
+                false,
+                None,
+                &prepared,
+            )
+            .unwrap()
+    );
+    assert_eq!(
+        registry.agent(accepted.agent.id).unwrap().session,
+        Some(next_hosted.clone())
+    );
+    assert_eq!(
+        registry
+            .retained_agent_authority_source(old_chat.id)
+            .unwrap(),
+        Some(next_hosted)
+    );
+    assert_eq!(
+        registry
+            .pane_view(pane_id)
+            .unwrap()
+            .unwrap()
+            .panes
+            .into_iter()
+            .find(|pane| pane.id == pane_id)
+            .unwrap()
+            .kind,
+        CardKind::Chat(next_chat.clone())
+    );
+    let installed = registry.native_actor_ownership(actor).unwrap().unwrap();
+    assert!(!installed.is_pending());
+    assert_eq!(installed.source(), &next_chat);
+    let seq_after_commit: i64 = registry
+        .db
+        .query_row("SELECT sequence FROM metadata WHERE key = 0", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(seq_after_commit, seq_before + 1);
+}
+
+#[test]
+fn drop_waiting_run_atomically_records_local_and_cross_device_removal_replies() {
+    use super::super::mailbox::{MailPosted, removal_reply_id};
+    use crate::{
+        agent_execution::{
+            Lineage,
+            mailbox::{Inbox, MAX_PENDING, Message, Party, State as Delivery},
+        },
+        model::MessageId,
+    };
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let (mut registry, _directory, spawn) = fixture();
+    let posted = std::sync::Arc::new(MailPosted::default());
+    registry.share_mail_posted(posted.clone());
+    let (head, hosted) = agent_in_a_turn(&mut registry, &spawn);
+    let agent = head.agent.id;
+    let recipient = Lineage(hosted.id());
+
+    let party = |lineage| Party {
+        lineage: Some(lineage),
+        session: None,
+        title: None,
+        device: None,
+    };
+    let queue_message = |registry: &mut Registry, msg: &Message, device: Option<&str>, now: u64| {
+        match device {
+            Some(device) => {
+                registry.keep_carried_message(msg, device).unwrap();
+            }
+            None => {
+                registry.post_message(msg).unwrap();
+            }
+        }
+        match hand_message(registry, &head.agent, &hosted, msg, now) {
+            MessageHandoff::Accepted(accepted) => accepted.run.id,
+            other => panic!("expected queued message run, got {other:?}"),
+        }
+    };
+
+    // 1. Local sender whose inbox is ALREADY full at `MAX_PENDING`:
+    // `drop_waiting_run` atomically cancels the run, marks the original read,
+    // bypasses `MAX_PENDING` to post the deterministic `Party::cagents()` reply,
+    // updates `mailbox_attention_heads`, and bumps `mail_posted`.
+    let sender = Lineage(TerminalId::new());
+    for i in 0..MAX_PENDING as u64 {
+        registry
+            .post_message(&Message {
+                id: MessageId::new(),
+                from: Party::user(),
+                to: party(sender),
+                reply_to: None,
+                body: format!("fill {i}"),
+                wait_until_ms: None,
+                state: Delivery::Pending,
+                created_ms: 10 + i,
+            })
+            .unwrap();
+    }
+    let local_orig = Message {
+        id: MessageId::new(),
+        from: party(sender),
+        to: party(recipient),
+        reply_to: None,
+        body: "please check auth".into(),
+        wait_until_ms: None,
+        state: Delivery::Pending,
+        created_ms: 100,
+    };
+    let local_run = queue_message(&mut registry, &local_orig, None, 101);
+    let gen_before = posted.generations().mail;
+    let outcome = registry
+        .drop_waiting_run(
+            agent,
+            local_run,
+            false,
+            "Removed",
+            "Worker",
+            Some("Worker"),
+            Some(hosted.id()),
+            102,
+        )
+        .unwrap()
+        .expect("waiting run removed");
+    assert_eq!(outcome.cross_device_reply, None);
+    assert_eq!(posted.generations().mail, gen_before + 1);
+    assert_eq!(
+        registry.message(local_orig.id).unwrap().unwrap().state,
+        Delivery::Read
+    );
+    let reply_id = removal_reply_id(local_orig.id);
+    let reply = registry
+        .message(reply_id)
+        .unwrap()
+        .expect("deterministic removal reply committed atomically");
+    assert!(reply.from.is_cagents());
+    assert_eq!(reply.to.lineage, Some(sender));
+    assert_eq!(reply.reply_to, Some(local_orig.id));
+    assert_eq!(reply.state, Delivery::Pending);
+    assert!(reply.body.contains("Worker's chat"), "{}", reply.body);
+    let head_id: String = registry
+        .db
+        .query_row(
+            "SELECT message FROM mailbox_attention_heads WHERE lineage = ?1",
+            [sender.to_string()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(head_id, reply_id.to_string());
+
+    // 2. Non-awaited user message and `Party::cagents()` message emit no reply.
+    let unawaited_user = Message {
+        id: MessageId::new(),
+        from: Party::user(),
+        to: party(recipient),
+        reply_to: None,
+        body: "no wait".into(),
+        wait_until_ms: None,
+        state: Delivery::Pending,
+        created_ms: 110,
+    };
+    let user_run = queue_message(&mut registry, &unawaited_user, None, 111);
+    let gen_before = posted.generations().mail;
+    let outcome = registry
+        .drop_waiting_run(
+            agent,
+            user_run,
+            false,
+            "Removed",
+            "Worker",
+            Some("Worker"),
+            Some(hosted.id()),
+            112,
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(outcome.cross_device_reply, None);
+    assert_eq!(posted.generations().mail, gen_before);
+    assert!(
+        registry
+            .message(removal_reply_id(unawaited_user.id))
+            .unwrap()
+            .is_none()
+    );
+    let cagents_msg = Message {
+        id: MessageId::new(),
+        from: Party::cagents(),
+        to: party(recipient),
+        reply_to: None,
+        body: "system note".into(),
+        wait_until_ms: Some(500),
+        state: Delivery::Pending,
+        created_ms: 115,
+    };
+    let cagents_run = queue_message(&mut registry, &cagents_msg, None, 116);
+    let gen_before = posted.generations().mail;
+    let outcome = registry
+        .drop_waiting_run(
+            agent,
+            cagents_run,
+            false,
+            "Removed",
+            "Worker",
+            Some("Worker"),
+            Some(hosted.id()),
+            117,
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(outcome.cross_device_reply, None);
+    assert_eq!(posted.generations().mail, gen_before);
+    assert!(
+        registry
+            .message(removal_reply_id(cagents_msg.id))
+            .unwrap()
+            .is_none()
+    );
+
+    // 3. Awaited user message DOES emit a reply to `recipient_lineage = NULL`.
+    let awaited_user = Message {
+        id: MessageId::new(),
+        from: Party::user(),
+        to: party(recipient),
+        reply_to: None,
+        body: "waiting for reply".into(),
+        wait_until_ms: Some(500),
+        state: Delivery::Pending,
+        created_ms: 120,
+    };
+    let awaited_run = queue_message(&mut registry, &awaited_user, None, 121);
+    let gen_before = posted.generations().mail;
+    registry
+        .drop_waiting_run(
+            agent,
+            awaited_run,
+            false,
+            "Removed",
+            "Worker",
+            Some("Worker"),
+            Some(hosted.id()),
+            122,
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(posted.generations().mail, gen_before + 1);
+    let user_replies = registry
+        .peek_messages(
+            None,
+            &Inbox {
+                all: false,
+                replies_to: Some(awaited_user.id),
+            },
+        )
+        .unwrap();
+    assert_eq!(user_replies.len(), 1);
+    assert_eq!(user_replies[0].id, removal_reply_id(awaited_user.id));
+
+    // 4. Cross-device carried message persists a durable `removed-device-reply:v1:`
+    // blob on the `state = 'read'` original row, survives claim recovery, and
+    // returns `cross_device_reply = Some("desktop")`.
+    let remote_sender = Party {
+        lineage: Some(Lineage(TerminalId::new())),
+        session: None,
+        title: Some("Remote".into()),
+        device: Some("desktop".into()),
+    };
+    let carried = Message {
+        id: MessageId::new(),
+        from: remote_sender,
+        to: party(recipient),
+        reply_to: None,
+        body: "from desktop".into(),
+        wait_until_ms: None,
+        state: Delivery::Pending,
+        created_ms: 130,
+    };
+    let carried_run = queue_message(&mut registry, &carried, Some("desktop"), 131);
+    let outcome = registry
+        .drop_waiting_run(
+            agent,
+            carried_run,
+            false,
+            "Removed",
+            "Worker",
+            Some("Worker"),
+            Some(hosted.id()),
+            132,
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(outcome.cross_device_reply.as_deref(), Some("desktop"));
+    assert_eq!(
+        registry.message(carried.id).unwrap().unwrap().state,
+        Delivery::Read
+    );
+    // Unnamed agent preserves `title: None` while formatting `body` with `agent_label`.
+    let carried_unnamed = Message {
+        id: MessageId::new(),
+        from: carried.from.clone(),
+        to: party(recipient),
+        reply_to: None,
+        body: "from desktop unnamed".into(),
+        wait_until_ms: None,
+        state: Delivery::Pending,
+        created_ms: 135,
+    };
+    let carried_unnamed_run = queue_message(&mut registry, &carried_unnamed, Some("desktop"), 136);
+    let outcome = registry
+        .drop_waiting_run(
+            agent,
+            carried_unnamed_run,
+            false,
+            "Removed",
+            "abcd1234",
+            None,
+            Some(hosted.id()),
+            137,
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(outcome.cross_device_reply.as_deref(), Some("desktop"));
+    // Restart claim recovery must not touch durable `state = 'read'` removal replies.
+    registry
+        .recover_conversation_claims(uuid::Uuid::new_v4(), &BTreeMap::new(), &BTreeSet::new())
+        .unwrap();
+    let pending = registry.pending_device_removal_replies("desktop").unwrap();
+    assert_eq!(pending.len(), 2);
+    assert_eq!(pending[0].reply_id, removal_reply_id(carried.id));
+    assert_eq!(pending[0].original_id, carried.id);
+    assert_eq!(pending[0].lineage, recipient);
+    assert_eq!(pending[0].session, Some(hosted.id()));
+    assert_eq!(pending[0].title.as_deref(), Some("Worker"));
+    assert!(pending[0].body.contains("Worker's chat"));
+    assert_eq!(pending[1].original_id, carried_unnamed.id);
+    assert_eq!(pending[1].title, None);
+    assert!(pending[1].body.contains("abcd1234's chat"));
+    // Exact-blob compare-and-clear ignores a mismatched blob and clears on match.
+    registry
+        .clear_device_removal_reply(carried.id, b"wrong-blob")
+        .unwrap();
+    assert_eq!(
+        registry
+            .pending_device_removal_replies("desktop")
+            .unwrap()
+            .len(),
+        2
+    );
+    registry
+        .clear_device_removal_reply(carried.id, &pending[0].claim_blob)
+        .unwrap();
+    registry
+        .clear_device_removal_reply(carried_unnamed.id, &pending[1].claim_blob)
+        .unwrap();
+    assert!(
+        registry
+            .pending_device_removal_replies("desktop")
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn same_dispatch_agent_accepts_confirmed_identity_learning_and_rejects_mutations() {
+    let agent_with = |session: Option<HostedSession>| {
+        let mut agent = Agent::fixture_placed_in(ChannelId::new());
+        agent.session = session;
+        agent
+    };
+
+    // ACP providers (`ReconnectOnly`): first identity learning is allowed.
+    for provider in [Provider::Antigravity, Provider::Muse] {
+        {
+            let HostedSession::Chat(mut unnamed) = source() else {
+                unreachable!()
+            };
+            unnamed.launch.provider = provider;
+            unnamed.launch.recipe.program = provider.executable().into();
+            unnamed.launch.session_id = None;
+            unnamed.native_continuity = crate::chat::NativeContinuity::ReconnectOnly;
+
+            let mut named = unnamed.clone();
+            named.launch.session_id = Some("acp-session-1".into());
+
+            let accepted = agent_with(Some(HostedSession::Chat(unnamed)));
+            let mut current = accepted.clone();
+            current.session = Some(HostedSession::Chat(named.clone()));
+            assert!(same_dispatch_agent(&current, &accepted));
+            assert!(dispatch_agent_differences(&current, &accepted).is_empty());
+
+            // Moving placement simultaneously with identity learning is still allowed.
+            let mut moved = current.clone();
+            moved.placement = Placement::Channel(ChannelId::new());
+            assert!(same_dispatch_agent(&moved, &accepted));
+            assert!(dispatch_agent_differences(&moved, &accepted).is_empty());
+
+            // Already-bound conversation changing to another ID is rejected.
+            let mut other = named.clone();
+            other.launch.session_id = Some("acp-session-2".into());
+            let mut rebound = current.clone();
+            rebound.session = Some(HostedSession::Chat(other));
+            assert!(!same_dispatch_agent(&rebound, &current));
+            assert_eq!(
+                dispatch_agent_differences(&rebound, &current),
+                vec!["session.launch.session_id"]
+            );
+
+            // Clearing an already-bound conversation ID is rejected.
+            assert!(!same_dispatch_agent(&accepted, &current));
+            assert_eq!(
+                dispatch_agent_differences(&accepted, &current),
+                vec!["session.launch.session_id"]
+            );
+
+            // Promoting an ACP session to Codex Durable continuity is rejected.
+            let mut durable_acp = named.clone();
+            durable_acp.native_continuity = crate::chat::NativeContinuity::Durable {
+                provider_version: "0.157.1".into(),
+            };
+            let mut bad_continuity = current.clone();
+            bad_continuity.session = Some(HostedSession::Chat(durable_acp));
+            assert!(!same_dispatch_agent(&bad_continuity, &accepted));
+            assert!(
+                dispatch_agent_differences(&bad_continuity, &accepted)
+                    .contains(&"session.native_continuity")
+            );
+        }
+    }
+
+    // Codex on its own listener: learning first UUID and optional Durable promotion.
+    let codex_unnamed = owned_codex();
+    let codex_accepted = agent_with(Some(HostedSession::Chat(codex_unnamed.clone())));
+    let mut codex_named = with_thread(&codex_unnamed, &Uuid::new_v4().to_string());
+    let mut codex_current = codex_accepted.clone();
+    codex_current.session = Some(HostedSession::Chat(codex_named.clone()));
+    assert!(same_dispatch_agent(&codex_current, &codex_accepted));
+    assert!(dispatch_agent_differences(&codex_current, &codex_accepted).is_empty());
+
+    codex_named.native_continuity = crate::chat::NativeContinuity::Durable {
+        provider_version: "0.157.1".into(),
+    };
+    codex_current.session = Some(HostedSession::Chat(codex_named.clone()));
+    assert!(same_dispatch_agent(&codex_current, &codex_accepted));
+    assert!(dispatch_agent_differences(&codex_current, &codex_accepted).is_empty());
+
+    // Codex without an owned listener cannot learn an identity.
+    let mut shared_codex = codex_unnamed.clone();
+    shared_codex.owned_codex_listener = None;
+    let mut shared_named = shared_codex.clone();
+    shared_named.launch.session_id = Some(Uuid::new_v4().to_string());
+    let shared_accepted = agent_with(Some(HostedSession::Chat(shared_codex)));
+    let mut shared_current = shared_accepted.clone();
+    shared_current.session = Some(HostedSession::Chat(shared_named));
+    assert!(!same_dispatch_agent(&shared_current, &shared_accepted));
+
+    // Claude / Omp retained actors: first UUID learning is allowed, changing an existing UUID is rejected.
+    for provider in [Provider::Claude, Provider::Omp] {
+        let HostedSession::Chat(mut unnamed) = source() else {
+            unreachable!()
+        };
+        unnamed.launch.provider = provider;
+        unnamed.launch.recipe.program = provider.executable().into();
+        unnamed.launch.session_id = None;
+        unnamed.native_continuity = crate::chat::NativeContinuity::RetainedClaudeActor {
+            protocol: crate::chat::NativeContinuity::RETAINED_ACTOR_PROTOCOL,
+        };
+        let mut first_named = unnamed.clone();
+        first_named.launch.session_id = Some(Uuid::new_v4().to_string());
+        let mut second_named = unnamed.clone();
+        second_named.launch.session_id = Some(Uuid::new_v4().to_string());
+
+        let accepted = agent_with(Some(HostedSession::Chat(unnamed)));
+        let mut current = accepted.clone();
+        current.session = Some(HostedSession::Chat(first_named));
+        assert!(same_dispatch_agent(&current, &accepted));
+
+        let mut switched = current.clone();
+        switched.session = Some(HostedSession::Chat(second_named));
+        assert!(!same_dispatch_agent(&switched, &current));
+        assert_eq!(
+            dispatch_agent_differences(&switched, &current),
+            vec!["session.launch.session_id"]
+        );
+    }
+
+    // Plain (non-retained) Claude cannot learn an identity.
+    let HostedSession::Chat(mut plain_claude) = source() else {
+        unreachable!()
+    };
+    plain_claude.launch.session_id = None;
+    let mut plain_named = plain_claude.clone();
+    plain_named.launch.session_id = Some(Uuid::new_v4().to_string());
+    let plain_accepted = agent_with(Some(HostedSession::Chat(plain_claude)));
+    let mut plain_current = plain_accepted.clone();
+    plain_current.session = Some(HostedSession::Chat(plain_named));
+    assert!(!same_dispatch_agent(&plain_current, &plain_accepted));
+
+    // Process, provider, recipe, ownership, spec, and unbound->bound changes must all fail.
+    let HostedSession::Chat(mut base_session) = source() else {
+        unreachable!()
+    };
+    base_session.launch.provider = Provider::Antigravity;
+    base_session.launch.recipe.program = Provider::Antigravity.executable().into();
+    base_session.launch.session_id = None;
+    let base = agent_with(Some(HostedSession::Chat(base_session.clone())));
+
+    let mut diff_terminal = base.clone();
+    let mut next = base_session.clone();
+    next.id = TerminalId::new();
+    next.launch.session_id = Some("acp-session-1".into());
+    diff_terminal.session = Some(HostedSession::Chat(next));
+    assert!(!same_dispatch_agent(&diff_terminal, &base));
+    assert!(dispatch_agent_differences(&diff_terminal, &base).contains(&"session.id"));
+
+    let mut diff_proof = base.clone();
+    let mut next = base_session.clone();
+    next.proof = Some(HostSessionProof {
+        host_incarnation: HostIncarnation::new("other"),
+        ..base_session.proof.clone().unwrap()
+    });
+    next.launch.session_id = Some("acp-session-1".into());
+    diff_proof.session = Some(HostedSession::Chat(next));
+    assert!(!same_dispatch_agent(&diff_proof, &base));
+    assert!(dispatch_agent_differences(&diff_proof, &base).contains(&"session.proof"));
+
+    let mut diff_provider = base.clone();
+    let mut next = base_session.clone();
+    next.launch.provider = Provider::Muse;
+    next.launch.session_id = Some("acp-session-1".into());
+    diff_provider.session = Some(HostedSession::Chat(next));
+    assert!(!same_dispatch_agent(&diff_provider, &base));
+    assert!(dispatch_agent_differences(&diff_provider, &base).contains(&"session.launch.provider"));
+
+    let mut diff_cwd = base.clone();
+    let mut next = base_session.clone();
+    next.launch.recipe.working_directory = "/elsewhere".into();
+    next.launch.session_id = Some("acp-session-1".into());
+    diff_cwd.session = Some(HostedSession::Chat(next));
+    assert!(!same_dispatch_agent(&diff_cwd, &base));
+    assert!(dispatch_agent_differences(&diff_cwd, &base).contains(&"session.launch.recipe"));
+
+    let mut diff_origin = base.clone();
+    diff_origin.origin = Origin::Automation { id: Uuid::new_v4() };
+    assert!(!same_dispatch_agent(&diff_origin, &base));
+    assert_eq!(
+        dispatch_agent_differences(&diff_origin, &base),
+        vec!["origin"]
+    );
+
+    let mut diff_spec = base.clone();
+    diff_spec.spec.target.directory = "/elsewhere".into();
+    assert!(!same_dispatch_agent(&diff_spec, &base));
+    assert_eq!(dispatch_agent_differences(&diff_spec, &base), vec!["spec"]);
+
+    let mut unbound = base.clone();
+    unbound.session = None;
+    assert!(!same_dispatch_agent(&base, &unbound));
+    assert_eq!(dispatch_agent_differences(&base, &unbound), vec!["session"]);
+}
+
+#[test]
+fn validate_and_claim_dispatch_accept_confirmed_identity_learning_and_return_current_agent() {
+    let (mut registry, _directory, mut request) = fixture();
+    let Destination::New(spec) = &mut request.destination else {
+        unreachable!()
+    };
+    spec.provider = Provider::Antigravity;
+    let first = registry.submit_agent(&Origin::User, &request, 1).unwrap();
+
+    let HostedSession::Chat(mut unnamed) = source() else {
+        unreachable!()
+    };
+    unnamed.launch.provider = Provider::Antigravity;
+    unnamed.launch.recipe.program = Provider::Antigravity.executable().into();
+    unnamed.launch.session_id = None;
+    let proof = unnamed.proof.clone().unwrap();
+
+    registry
+        .bind_agent(first.agent.id, None, HostedSession::Chat(unnamed.clone()))
+        .unwrap();
+    registry
+        .report_agent_run(
+            first.run.id,
+            first.run.revision,
+            Update::Finished {
+                state: State::Failed,
+                result: Default::default(),
+            },
+            2,
+        )
+        .unwrap();
+
+    let follow_up = registry
+        .submit_agent(
+            &Origin::User,
+            &Submit {
+                name: None,
+                destination: Destination::Existing(first.agent.id),
+                prompt: "Retry first prompt".into(),
+                idempotency_key: "identity-learning-followup".into(),
+            },
+            3,
+        )
+        .unwrap();
+    assert_eq!(
+        follow_up.agent.session,
+        Some(HostedSession::Chat(unnamed.clone()))
+    );
+
+    let mut named = unnamed.clone();
+    named.launch.session_id = Some("acp-confirmed-1".into());
+    assert!(
+        registry
+            .adopt_authenticated_agent_session(
+                &[HostedSession::Chat(unnamed)],
+                &HostedSession::Chat(named.clone()),
+            )
+            .unwrap()
+    );
+
+    let current = registry.validate_agent_dispatch(&follow_up).unwrap();
+    assert_eq!(current.session, Some(HostedSession::Chat(named.clone())));
+
+    let mut wrong_id = follow_up.clone();
+    let mut other = named;
+    other.launch.session_id = Some("acp-confirmed-2".into());
+    wrong_id.agent.session = Some(HostedSession::Chat(other));
+    assert!(registry.validate_agent_dispatch(&wrong_id).is_err());
+    assert!(
+        registry
+            .claim_agent_dispatch_staged(&wrong_id, &proof, 4)
+            .is_err()
+    );
+
+    assert!(
+        registry
+            .claim_agent_dispatch_staged(&follow_up, &proof, 5)
+            .unwrap()
+            .is_some()
+    );
 }

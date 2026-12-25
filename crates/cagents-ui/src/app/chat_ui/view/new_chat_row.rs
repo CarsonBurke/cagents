@@ -209,10 +209,10 @@ impl Runtime {
                 .menu()
                 .id(scope_row_control(target.card, index))
                 .on_press_maybe(row.available.then(|| choose(&row.choice)));
-            if let Some(detail) = &row.detail {
+            if let Some(detail) = row.shown_detail(rows, query.unwrap_or_default()) {
                 item = match &row.choice {
-                    ScopeChoice::Project(_) => item.caption_path(detail.clone()),
-                    ScopeChoice::Device(_) => item.caption(detail.clone()),
+                    ScopeChoice::Project(_) => item.caption_path(detail.to_owned()),
+                    ScopeChoice::Device(_) => item.caption(detail.to_owned()),
                 };
             }
             // The row Enter takes shows its key, as the search's answer.
@@ -248,7 +248,7 @@ impl Runtime {
                         design::scrollbar(),
                     ))
                     .height(Length::Shrink),
-                design::component_base,
+                design::floating_fill,
             ))
             .max_height(design::MODEL_POPUP_CEILING)
             .into(),

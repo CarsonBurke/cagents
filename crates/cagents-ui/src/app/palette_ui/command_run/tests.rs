@@ -164,6 +164,39 @@ fn a_command_takes_the_pull_request_open_in_the_focused_pane() {
         Some(SubjectKind::PullRequest)
     );
 
+    // With no workspace selected, whatever needs only a project runs in the
+    // pull request's; one that takes something else keeps asking for it.
+    app.active_workspace = None;
+    assert_eq!(app.active_workspace_destination(), None);
+    let anywhere = app.command_context(Accepts::Nothing);
+    assert_eq!(anywhere.project, context.project);
+    assert_eq!(anywhere.label.as_deref(), Some("app"));
+    assert_eq!(anywhere.subject, None);
+    let issue = app.command_context(Accepts::Issue);
+    assert_eq!(
+        (issue.project, issue.subject),
+        (context.project.clone(), None)
+    );
+    let _ = app.update_palette(super::super::Action::OpenCommands);
+    let row = app
+        .palette_entries()
+        .into_iter()
+        .find(|(label, _, _)| label == "Review")
+        .unwrap();
+    assert_eq!(
+        row.1, "PR #48 \u{b7} app",
+        "with its project, as none is selected"
+    );
+    let _ = app.update_palette(super::super::Action::Close);
+    // The list itself says which project it is of.
+    if let CardKind::PullRequests(view) = &mut app.card_state_mut(card).unwrap().kind {
+        view.selected_number = None;
+    }
+    assert_eq!(app.command_context(Accepts::Nothing), anywhere);
+    if let CardKind::PullRequests(view) = &mut app.card_state_mut(card).unwrap().kind {
+        view.selected_number = Some(48);
+    }
+
     let _ = app.update_command_run(Action::Ask(review.id));
     assert!(matches!(flow(&app).stage, Stage::Asking(None)));
     assert_eq!(flow(&app).subject, "48");
@@ -323,6 +356,37 @@ fn slash_lists_saved_commands_and_the_ways_to_make_them() {
     assert_eq!(app.palette.query.as_deref(), Some("/"));
 }
 
+/// Under `/`, Enter runs a command, also right after one was made or edited.
+#[test]
+fn making_a_command_does_not_put_that_ahead_of_running_one() {
+    let review = summary("Review", Accepts::PullRequest, None);
+    let mut app = app_with(vec![
+        summary("Tidy up", Accepts::Nothing, None),
+        review.clone(),
+    ]);
+    // As settings saved by an earlier version may have it.
+    app.settings.palette_recents = vec![
+        "command:manage_saved_commands".into(),
+        "command:new_saved_command".into(),
+        format!("saved-command:{}", review.id),
+    ];
+    let _ = app.update_palette(super::super::Action::OpenCommands);
+    let labels: Vec<_> = app
+        .palette_entries()
+        .into_iter()
+        .map(|(label, _, _)| label)
+        .collect();
+    assert_eq!(
+        labels,
+        [
+            "Review",
+            "Tidy up",
+            "New command\u{2026}",
+            "Manage commands"
+        ]
+    );
+}
+
 /// "Load commands again" is offered under `/` alone, whatever is typed, and
 /// its coming and going never leaves Enter without a result to run.
 #[test]
@@ -410,6 +474,54 @@ fn commands_that_failed_to_load_are_loaded_again_from_the_palette() {
     assert_eq!(highlighted(&app), None);
     read(&mut app, tidy());
     assert_eq!(highlighted(&app).as_deref(), Some("Tidy up"));
+}
+
+/// The next process of a window lists its saved commands only once they are
+/// read. The one that was highlighted is highlighted then, and another one only
+/// if it is gone.
+#[test]
+fn the_command_highlighted_before_waits_until_the_commands_are_read() {
+    use crate::command_ui::Catalog;
+
+    let highlighted = |app: &Cagents| {
+        app.selected_palette_index()
+            .and_then(|index| app.palette.results().nth(index))
+            .map(|entry| entry.label.clone())
+    };
+    let commands = || {
+        vec![
+            summary("Review", Accepts::Nothing, None),
+            summary("Tidy up", Accepts::Nothing, None),
+        ]
+    };
+    let read = |app: &mut Cagents, result| {
+        let _ = app.update_commands(crate::app::command_ui::Action::Read(Arc::new(result)));
+    };
+    let next = || {
+        let mut app = app_with(commands());
+        let _ = app.update_palette(super::super::Action::OpenCommands);
+        for _ in 0..app.palette.results().count() {
+            if highlighted(&app).as_deref() != Some("Tidy up") {
+                let _ = app.step_palette_selection(crate::interaction::ListStep::Next);
+            }
+        }
+        assert_eq!(highlighted(&app).as_deref(), Some("Tidy up"));
+        let kept = app.kept_palette().unwrap();
+        let mut next = app_with(Vec::new());
+        next.commands.catalog = Catalog::Reading;
+        let _ = next.reopen_palette(kept);
+        next
+    };
+
+    let mut app = next();
+    read(&mut app, Err("The background service stopped".to_owned()));
+    assert_eq!(highlighted(&app), None);
+    read(&mut app, Ok(commands()));
+    assert_eq!(highlighted(&app).as_deref(), Some("Tidy up"));
+
+    let mut app = next();
+    read(&mut app, Ok(commands()[..1].to_vec()));
+    assert!(highlighted(&app).is_some());
 }
 
 /// With no project to run in, the refusal leads to opening one.

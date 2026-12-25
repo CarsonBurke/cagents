@@ -91,6 +91,7 @@ impl EditorDocument {
             auto_close: false,
             closers: Default::default(),
             matched_brackets: Default::default(),
+            conflicts: Default::default(),
         }
     }
 
@@ -715,9 +716,10 @@ impl EditorDocument {
         }
     }
 
-    /// Gives up the copy of the unsaved text once there is none.
+    /// Gives up the copy of the unsaved text once there is none, unless the
+    /// disk didn't confirm the last save: a power cut can still undo that.
     fn settle_unsaved_copy(&mut self) {
-        if !self.dirty {
+        if !self.dirty && self.durability_warning.is_none() {
             self.unsaved_copy.clear();
         }
     }
@@ -740,16 +742,6 @@ impl EditorDocument {
         } else {
             DiskVersionOrigin::Undone
         })
-    }
-
-    /// Whether the reader is only asked about text a window that is gone left
-    /// behind: the file is still the one that text was made from.
-    pub(super) fn recovered_over_its_own_file(&self) -> bool {
-        self.disk_version
-            .as_ref()
-            .is_some_and(|version| version.origin == DiskVersionOrigin::Recovered)
-            && self.older_than_file().is_none()
-            && !self.save_was_refused_for_newer()
     }
 
     /// Whether the last save found the file changed. What it holds now may
@@ -799,18 +791,17 @@ impl EditorDocument {
     }
 
     /// Puts text a window that is gone never saved over the file just read,
-    /// as edits the reader decides about. Reported like
-    /// [`EditorDocument::step_history`].
+    /// as the unsaved edits it was, asking about it if the file has changed
+    /// since. Reported like [`EditorDocument::step_history`].
     pub(super) fn recover_unsaved(
         &mut self,
         recovered: crate::editor::unsaved::Recovered,
     ) -> Vec<Option<LspTextEdit>> {
-        let edits = self.carry_text_made_from(&recovered.text, recovered.base, true);
+        let base = recovered.base(Some(self.disk_hash));
+        let edits = self.carry_text_made_from(&recovered.text, base, true);
         self.unsaved_copy = crate::editor::unsaved::UnsavedCopy::recovered(recovered);
         self.settle_unsaved_copy();
-        if self.dirty {
-            self.ask_about(DiskVersionOrigin::Recovered);
-        }
+        self.ask_if_older();
         edits
     }
 
@@ -944,8 +935,8 @@ impl EditorDocument {
         self.saved_snapshot = self.content.text_snapshot();
         self.saved_history_revision = self.history.revision();
         self.dirty = false;
-        self.settle_unsaved_copy();
         self.durability_warning = None;
+        self.settle_unsaved_copy();
         self.resolve_disk_state();
         self.history.set_basis(self.file_basis.clone());
         edits

@@ -238,6 +238,145 @@ fn only_what_the_person_writes_lifts_their_stop() {
     handle.close().unwrap();
 }
 
+/// A prompt answered aside lifts a Stop only once the provider accepts it,
+/// not while pending, not when refused, and never for a newer Stop.
+#[test]
+fn unanswered_prompt_lifts_stop_only_when_accepted() {
+    use crate::{
+        chat::runtime::Deliveries,
+        host::unfinished::{self, Who, tests::on_disk},
+    };
+    use std::sync::mpsc;
+
+    struct GateAdapter {
+        gate: mpsc::Receiver<Result<(), String>>,
+    }
+
+    impl Adapter for GateAdapter {
+        fn initialize(&mut self) -> Result<Step, String> {
+            Ok(Step::default())
+        }
+
+        fn command(&mut self, command: Command) -> Result<Step, String> {
+            match command {
+                Command::Prompt { .. } => {
+                    self.gate.recv().unwrap()?;
+                    Ok(Step::default())
+                }
+                _ => Ok(Step::default()),
+            }
+        }
+
+        fn receive(&mut self, _: Value) -> Result<Step, String> {
+            Ok(Step::default())
+        }
+    }
+
+    let directory = tempfile::tempdir().unwrap();
+    let host = completion_wake_host();
+    let chat = TerminalId::new();
+    let (send_answer, gate) = mpsc::channel();
+    let recipe = LaunchRecipe {
+        program: "/bin/sh".into(),
+        arguments: vec!["-c".into(), "exec /bin/cat".into()],
+        working_directory: directory.path().into(),
+        environment: BTreeMap::new(),
+        unset_environment: Default::default(),
+    };
+    let spec = ProcessSpec::from(&recipe);
+    let mut initial = Step::default();
+    let store = chat::runtime::preflight(&spec, &mut initial).unwrap();
+    let handle = Handle::start(
+        spec,
+        Box::new(GateAdapter { gate }),
+        initial,
+        store,
+        None,
+        |_| {},
+    )
+    .unwrap();
+    let launch = chat::Launch {
+        provider: Provider::Omp,
+        recipe,
+        session_id: None,
+        draft_model: None,
+    };
+    completion_wake_record(&host, chat, uuid::Uuid::new_v4(), handle.clone(), launch);
+    host.lock()
+        .unwrap()
+        .chats
+        .get_mut(&chat)
+        .unwrap()
+        .stream()
+        .subscribers
+        .insert(1, true);
+    let chats_path = directory.path().join("chats.sqlite3");
+    let (chats, _writer) = unfinished::Handle::at(&chats_path).unwrap();
+    host.services().set_unfinished(Some(chats));
+    host.services()
+        .set_chat_deliveries(Some(Arc::new(Deliveries::in_memory().unwrap())));
+    let registry = Arc::new(Mutex::new(
+        super::super::model::Registry::at(&directory.path().join("registry.sqlite3")).unwrap(),
+    ));
+    host.services()
+        .set_execution_registry(Some(Arc::clone(&registry)));
+
+    let halted = || unfinished::is_halted(&host, &registry.lock().unwrap(), chat).unwrap();
+    let prompt = Command::Prompt {
+        text: "Go on".into(),
+        mode: crate::chat::PromptMode::Send,
+        attachments: Vec::new(),
+    };
+
+    let send = || match begin_chat_command(
+        &host,
+        1,
+        chat,
+        prompt.clone(),
+        Some(uuid::Uuid::new_v4()),
+        None,
+    )
+    .unwrap()
+    {
+        Begun::Unanswered(unanswered) => unanswered,
+        Begun::Done(response) => panic!("expected unanswered delivery, got {response:?}"),
+    };
+
+    attached_command(&host, 1, chat, Command::Interrupt).unwrap();
+    assert_eq!(halted(), Some(true));
+    assert_eq!(on_disk(&chats_path, "halted"), 1);
+
+    // Pending -> Refused: Stop stays intact both while pending and after refusal.
+    let unanswered = send();
+    assert_eq!(halted(), Some(true));
+    assert_eq!(on_disk(&chats_path, "halted"), 1);
+    send_answer.send(Err("busy".into())).unwrap();
+    let error = unanswered.settle().unwrap_err();
+    assert_eq!(error.code, ProtocolErrorCode::NotAdmitted);
+    assert_eq!(halted(), Some(true));
+    assert_eq!(on_disk(&chats_path, "halted"), 1);
+
+    // Pending -> Accepted: Stop stays intact while pending, then lifts on Ok(()).
+    let unanswered = send();
+    assert_eq!(halted(), Some(true));
+    send_answer.send(Ok(())).unwrap();
+    assert_eq!(unanswered.settle().unwrap(), ServerResponse::Accepted);
+    assert_eq!(halted(), Some(false));
+    assert_eq!(on_disk(&chats_path, "halted"), 0);
+
+    // A Stop pressed while the prompt is still unanswered is not lifted when
+    // that prompt is later accepted.
+    let unanswered = send();
+    unfinished::interrupted(&host, chat, Who::Person);
+    assert_eq!(halted(), Some(true));
+    send_answer.send(Ok(())).unwrap();
+    assert_eq!(unanswered.settle().unwrap(), ServerResponse::Accepted);
+    assert_eq!(halted(), Some(true));
+    assert_eq!(on_disk(&chats_path, "halted"), 1);
+
+    handle.close().unwrap();
+}
+
 fn completion_wait_until(mut ready: impl FnMut() -> bool) {
     let deadline = Instant::now() + Duration::from_secs(5);
     while !ready() {
@@ -832,19 +971,16 @@ IFS= read -r finish < finish
         },
     };
     let (spec, adapter) = chat::protocol::create(&source.launch).unwrap();
-    let prepared = adapter
-        .provider_metadata()
-        .prepared_claude_identity()
-        .unwrap();
+    let prepared = chat::protocol::Prepared::of(&source.launch, adapter.as_ref()).unwrap();
     let weak = Arc::downgrade(&host);
     let owner = Arc::new(std::sync::OnceLock::new());
     let callback_owner = owner.clone();
     let handle = Handle::start_remote_owned(
         spec,
         source.clone(),
-        Some(prepared),
+        prepared,
         BTreeMap::new(),
-        None,
+        Vec::new(),
         move |update| {
             if let Some(instance) = callback_owner.get() {
                 changed_owned(&weak, id, *instance, update);
@@ -2784,6 +2920,164 @@ fn missing_claude_directory_restores_a_hosted_history_reader_without_authority()
     handle.close().unwrap();
 }
 
+/// All to one question, so its plan stays the one in hand.
+const LONG_ANSWERS: usize = 300;
+
+/// A saved Claude conversation too long to read at once, which wrote its plan
+/// before its first answer, and `last` after its newest answer.
+fn long_saved_claude(last: Option<Value>) -> (tempfile::TempDir, SharedHost, Session) {
+    use std::io::Write as _;
+
+    let (root, host, saved) = upgrade_fixture();
+    let registry =
+        crate::host::model::Registry::at(&root.path().join("long-chat-model.sqlite")).unwrap();
+    host.services()
+        .set_execution_registry(Some(Arc::new(std::sync::Mutex::new(registry))));
+    let cwd = root.path().join("deleted-project");
+    let config = root.path().join("claude-config");
+    let project: String = cwd
+        .to_str()
+        .unwrap()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
+    let mut session = saved.source;
+    let id = session.launch.session_id.clone().unwrap();
+    let transcript = config
+        .join("projects")
+        .join(project)
+        .join(format!("{id}.jsonl"));
+    std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+    let mut file = std::io::BufWriter::new(std::fs::File::create(&transcript).unwrap());
+    let mut parent = None;
+    let mut write = |uuid: String, mut record: Value| {
+        record["uuid"] = json!(uuid);
+        record["parentUuid"] = json!(parent.replace(uuid));
+        record["sessionId"] = json!(id);
+        writeln!(file, "{record}").unwrap();
+    };
+    // What a tool kept beside its result makes a transcript long, not its rows.
+    let kept = "x".repeat(24 * 1024);
+    write(
+        "ask".into(),
+        json!({"type":"user","message":{"role":"user","content":"Question"}}),
+    );
+    write(
+        "plan".into(),
+        json!({"type":"assistant","message":{"role":"assistant","content":[
+            {"type":"tool_use","id":"todo","name":"TodoWrite","input":{"todos":[
+                {"content":"Land the fix","status":"in_progress"}
+            ]}},
+            {"type":"tool_use","id":"build","name":"Bash","input":{"command":"make"}}
+        ]}}),
+    );
+    write(
+        "planned".into(),
+        json!({"type":"user","message":{"role":"user","content":[
+            {"type":"tool_result","tool_use_id":"todo","content":"Todos have been modified successfully."}
+        ]}}),
+    );
+    for turn in 0..LONG_ANSWERS {
+        write(
+            format!("answer-{turn}"),
+            json!({"type":"assistant","kept":[&kept, &kept, &kept],
+                "message":{"role":"assistant","content":[{"type":"text","text":format!("Answer {turn}")}]}}),
+        );
+    }
+    if let Some(last) = last {
+        write("last".into(), last);
+    }
+    drop(file);
+    let length = std::fs::metadata(&transcript).unwrap().len();
+    assert!(
+        chat::protocol::claude_history_endings(length)
+            .next()
+            .is_some(),
+        "{length} bytes are read at once"
+    );
+    session.launch.provider = Provider::Claude;
+    session.launch.recipe.program = "claude".into();
+    session.launch.recipe.working_directory = cwd;
+    session.launch.recipe.environment = BTreeMap::from([(
+        "CLAUDE_CONFIG_DIR".into(),
+        config.to_string_lossy().into_owned(),
+    )]);
+    session.proof = None;
+    (root, host, session)
+}
+
+/// Opens `session` as the Resume picker does.
+fn open_long_saved(host: &SharedHost, session: Session) -> (Handle, chat::Snapshot) {
+    let id = session.id;
+    let response = super::capacity::open_saved_history(host, 1, session).unwrap();
+    assert!(matches!(response, ServerResponse::ChatAttached { .. }));
+    let handle = host.lock().unwrap_or_else(|p| p.into_inner()).chats[&id]
+        .handle()
+        .clone();
+    handle.set_visible(true);
+    let opened = crate::test_timing::wait_for("the saved reader to apply its frame", || {
+        handle.snapshot(None).filter(|snapshot| snapshot.exited)
+    });
+    (handle, opened)
+}
+
+/// A saved Claude conversation too long to read at once opens on its newest
+/// messages, and paging back reads all of it.
+#[test]
+fn a_long_saved_claude_conversation_opens_from_its_end_and_pages_to_its_start() {
+    let (_root, host, session) = long_saved_claude(None);
+    let (handle, opened) = open_long_saved(&host, session);
+    let last = opened.items.last().unwrap();
+    assert!(
+        matches!(&last.content, chat::ItemContent::Text { text, .. } if text == &format!("Answer {}", LONG_ANSWERS - 1)),
+        "{last:?}"
+    );
+    assert!(opened.has_earlier);
+    assert!(
+        opened.plan.is_empty(),
+        "the plan is only in what was not read yet: {:?}",
+        opened.plan
+    );
+    let first = |snapshot: &chat::Snapshot| {
+        snapshot.items.first().is_some_and(|item| {
+            matches!(&item.content, chat::ItemContent::Text { text, .. } if text == "Question")
+        })
+    };
+    let error = opened.error.clone();
+    let mut snapshot = opened;
+    for _ in 0..LONG_ANSWERS {
+        if first(&snapshot) {
+            break;
+        }
+        handle.command(chat::Command::LoadEarlier).unwrap();
+        snapshot = crate::test_timing::wait_for("the earlier page", || {
+            handle
+                .snapshot(None)
+                .filter(|snapshot| !snapshot.history_loading)
+        });
+        assert_eq!(snapshot.error, error);
+    }
+    assert!(first(&snapshot), "{:?}", snapshot.items.first());
+    assert!(!snapshot.has_earlier);
+    assert_eq!(snapshot.plan.len(), 1);
+    handle.close().unwrap();
+}
+
+/// Its newest message answers a call from its start, so no end of it is
+/// enough to show that message.
+#[test]
+fn a_long_saved_claude_conversation_whose_end_needs_its_start_is_read_whole() {
+    let (_root, host, session) = long_saved_claude(Some(
+        json!({"type":"user","message":{"role":"user","content":[
+            {"type":"tool_result","tool_use_id":"build","content":"Built"}
+        ]}}),
+    ));
+    let (handle, opened) = open_long_saved(&host, session);
+    assert!(opened.has_earlier);
+    assert_eq!(opened.plan.len(), 1);
+    handle.close().unwrap();
+}
+
 #[test]
 fn distinct_recovery_candidates_share_one_conversation_spawn_claim() {
     let (_directory, host, saved) = upgrade_fixture();
@@ -4104,7 +4398,8 @@ fn legacy_codex_upgrade_publishes_issued_arguments_and_hydrates_the_exact_thread
                         ]}],"nextCursor":null}})
                 }
                 // The adapter reads Codex's effective configuration for where it compacts.
-                "config/read" => serde_json::json!({"config":{}}),
+                "config/read" => serde_json::json!({"config":{},"layers":[]}),
+                "thread/goal/get" => serde_json::json!({"goal":null}),
                 "model/list"
                 | "skills/list"
                 | "thread/list"
@@ -6255,4 +6550,469 @@ fn chat_metadata_and_working_directory_queries_do_not_block_on_host_mutex() {
     host.lock().unwrap().retiring_providers.remove(&chat_id);
     assert!(!host.chat_presentation().is_retiring(chat_id));
     let _ = handle.close();
+}
+
+#[test]
+fn has_native_owner_ignores_prior_boot_and_abandoned_claude_records() {
+    if isolated_chat_case("CAGENTS_TEST_CLAUDE_HAS_NATIVE_OWNER") {
+        return;
+    }
+    use crate::daemon::holder_registry::{self as holders, Kind};
+
+    let native = holders::directory(Kind::Native).unwrap();
+    crate::secure_file::prepare_private_directory(&native).unwrap();
+    let project = crate::fixture_tempdir().unwrap();
+    let mut build = holders::BuildIdentity::current(Kind::Native);
+    build
+        .capabilities
+        .push(holders::RETAINED_CLAUDE_CAPABILITY.into());
+    let live = holders::Process::read(std::process::id() as i32).unwrap();
+    let boot = crate::daemon::read_boot_id().unwrap();
+
+    for provider in [Provider::Claude, Provider::Antigravity] {
+        let session = Session {
+            id: TerminalId::new(),
+            launch: chat::Launch {
+                provider,
+                session_id: None,
+                recipe: LaunchRecipe {
+                    program: "provider".into(),
+                    arguments: Vec::new(),
+                    working_directory: project.path().to_path_buf(),
+                    environment: Default::default(),
+                    unset_environment: Default::default(),
+                },
+                draft_model: None,
+            },
+            proof: None,
+            terminal: None,
+            owned_codex_listener: None,
+            native_continuity: chat::runtime::retained_continuity(provider),
+        };
+        assert!(!has_native_owner(&session).unwrap());
+
+        // A record left by an earlier kernel boot proves its processes are gone.
+        let prior = holders::Record {
+            version: 4,
+            build: Some(build.clone()),
+            kind: Kind::Native,
+            application: crate::instance::APPLICATION_ID.into(),
+            boot: BootId::new("prior-boot"),
+            terminal: session.id,
+            holder: live.clone(),
+            root: live.clone(),
+        };
+        prior.create(&native).unwrap();
+        assert!(!has_native_owner(&session).unwrap());
+        prior.remove_record(&native).unwrap();
+
+        // A malformed or whitespace-padded boot string still fails closed.
+        let padded = holders::Record {
+            boot: BootId::new(" prior-boot "),
+            ..prior.clone()
+        };
+        padded.create(&native).unwrap();
+        assert!(has_native_owner(&session).is_err());
+        padded.remove_record(&native).unwrap();
+
+        // A live same-boot holder still owns the allocation.
+        let running = holders::Record {
+            boot: boot.clone(),
+            ..prior
+        };
+        running.create(&native).unwrap();
+        assert!(has_native_owner(&session).unwrap());
+        running.remove_record(&native).unwrap();
+
+        // A dead same-boot holder is ignored on Linux and keeps Darwin's refusal.
+        let dead = holders::Record {
+            version: 4,
+            build: Some(build.clone()),
+            kind: Kind::Native,
+            application: crate::instance::APPLICATION_ID.into(),
+            boot: boot.clone(),
+            terminal: session.id,
+            holder: holders::Process {
+                pid: i32::MAX - 1,
+                start: 1,
+            },
+            root: holders::Process {
+                pid: i32::MAX - 2,
+                start: 1,
+            },
+        };
+        dead.create(&native).unwrap();
+        #[cfg(target_os = "linux")]
+        assert!(!has_native_owner(&session).unwrap());
+        #[cfg(target_os = "macos")]
+        assert!(
+            has_native_owner(&session)
+                .unwrap_err()
+                .message
+                .contains("Cannot confirm detached provider cleanup")
+        );
+        dead.remove_record(&native).unwrap();
+
+        // An unsupported same-boot record version still fails closed.
+        let unsupported = holders::Record {
+            version: 99,
+            ..dead
+        };
+        unsupported.create(&native).unwrap();
+        assert!(has_native_owner(&session).is_err());
+        unsupported.remove_record(&native).unwrap();
+    }
+}
+
+#[test]
+fn reconcile_retired_actors_forgets_abandoned_pending_and_isolates_corrupt_receipts() {
+    if isolated_chat_case("CAGENTS_TEST_RECONCILE_ABANDONED_PENDING") {
+        return;
+    }
+    use crate::chat::runtime::retained_receipt_fixture::{self as fixture, Stage};
+    use crate::daemon::holder_registry::{self as holders, Kind};
+    use crate::host::model::ActorMutationError;
+    use std::os::unix::fs::PermissionsExt;
+
+    let proof = HostSessionProof {
+        host_session_id: HostSessionId::new("reconcile-pending-fixture"),
+        boot_id: crate::daemon::read_boot_id().unwrap(),
+        host_incarnation: HostIncarnation::new("reconcile-pending"),
+    };
+    let paths = crate::daemon::RuntimePaths::discover().unwrap();
+    let lease = crate::daemon::HostLease::acquire(&paths, &proof).unwrap();
+    let native = holders::directory(Kind::Native).unwrap();
+    crate::secure_file::prepare_private_directory(&native).unwrap();
+    let root = crate::fixture_tempdir().unwrap();
+    let db_path = root.path().join("registry.sqlite3");
+    let mut state = HostState::new(proof.clone());
+    state.install_model(super::super::model::Registry::at(&db_path).unwrap());
+    let host = Arc::new(HostLock::new(state));
+    let registry = super::super::agent_execution::registry(&host).unwrap();
+
+    let mut child = std::process::Command::new("/bin/cat")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let ended = holders::Process::read(child.id() as i32).unwrap();
+    child.kill().unwrap();
+    child.wait().unwrap();
+
+    let scope = "fixture has no account scope";
+    // Ordered UUIDs ensure corrupt and mismatched receipts are inspected before
+    // both the pending rows and the healthy verified retirement in one page.
+    let corrupt_id = uuid::Uuid::from_u128(1);
+    let mismatch_id = uuid::Uuid::from_u128(2);
+    let pending_id = uuid::Uuid::from_u128(3);
+    let bound_pending_id = uuid::Uuid::from_u128(4);
+    let installed_unproved_id = uuid::Uuid::from_u128(5);
+    let healthy_id = uuid::Uuid::from_u128(6);
+
+    let corrupt = fixture::publish(corrupt_id, &proof, &ended, Stage::Verified);
+    std::fs::write(&corrupt.retirement_receipt, b"{").unwrap();
+    std::fs::set_permissions(
+        &corrupt.retirement_receipt,
+        std::fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
+    assert!(Handle::inspect_retained_retirement(&corrupt.record, &proof).is_err());
+
+    let mismatch = fixture::publish(mismatch_id, &proof, &ended, Stage::Verified);
+
+    let mut remote_build = holders::BuildIdentity::current(Kind::Native);
+    remote_build
+        .capabilities
+        .push(holders::RETAINED_CLAUDE_CAPABILITY.into());
+    let claude_source = |terminal| Session {
+        id: terminal,
+        launch: chat::Launch {
+            provider: Provider::Claude,
+            session_id: None,
+            recipe: LaunchRecipe {
+                program: "claude".into(),
+                arguments: Vec::new(),
+                working_directory: root.path().to_path_buf(),
+                environment: Default::default(),
+                unset_environment: Default::default(),
+            },
+            draft_model: None,
+        },
+        proof: Some(proof.clone()),
+        terminal: None,
+        owned_codex_listener: None,
+        native_continuity: chat::NativeContinuity::RetainedClaudeActor {
+            protocol: chat::NativeContinuity::RETAINED_ACTOR_PROTOCOL,
+        },
+    };
+    let ended_record = |terminal, build| holders::Record {
+        version: 4,
+        build: Some(build),
+        kind: Kind::Native,
+        application: crate::instance::APPLICATION_ID.into(),
+        boot: proof.boot_id.clone(),
+        terminal,
+        holder: ended.clone(),
+        root: ended.clone(),
+    };
+
+    let pending_terminal = TerminalId::new();
+    let pending_record = ended_record(pending_terminal, remote_build.clone());
+    let pending_source = claude_source(pending_terminal);
+    pending_record.create(&native).unwrap();
+    assert!(matches!(
+        Handle::inspect_retained_retirement(&pending_record, &proof).unwrap(),
+        chat::runtime::RetirementInspection::ExitedUnproved
+    ));
+
+    let bound_pending_terminal = TerminalId::new();
+    let bound_pending_record = ended_record(bound_pending_terminal, remote_build.clone());
+    let bound_pending_source = claude_source(bound_pending_terminal);
+    bound_pending_record.create(&native).unwrap();
+
+    let installed_unproved_terminal = TerminalId::new();
+    let installed_unproved_record = ended_record(installed_unproved_terminal, remote_build);
+    let installed_unproved_source = claude_source(installed_unproved_terminal);
+    assert!(matches!(
+        Handle::inspect_retained_retirement(&installed_unproved_record, &proof).unwrap(),
+        chat::runtime::RetirementInspection::ExitedUnproved
+    ));
+
+    let healthy = fixture::publish(healthy_id, &proof, &ended, Stage::Verified);
+
+    {
+        use crate::agent_execution::{Destination, Origin, Spec, Submit, Surface, Target};
+        let mut registry = registry.lock().unwrap();
+        registry
+            .apply(&crate::workspace_model::ModelEdit::OpenProject {
+                repository: root.path().to_path_buf(),
+                name: "Reconcile fixture".into(),
+                kind: crate::model::ProjectKind::Folder,
+            })
+            .unwrap();
+        let accepted = registry
+            .submit_agent(
+                &Origin::User,
+                &Submit {
+                    name: None,
+                    destination: Destination::New(Spec {
+                        provider: Provider::Claude,
+                        account: None,
+                        target: Target {
+                            repository: root.path().to_path_buf(),
+                            directory: root.path().to_path_buf(),
+                            placement: None,
+                        },
+                        surface: Surface::Chat,
+                        model: None,
+                        permission_mode: None,
+                        reasoning_effort: None,
+                    }),
+                    prompt: "bound pending".into(),
+                    idempotency_key: "bound-pending".into(),
+                },
+                1,
+            )
+            .unwrap();
+        registry
+            .bind_agent(
+                accepted.agent.id,
+                None,
+                crate::agent_execution::HostedSession::Chat(bound_pending_source.clone()),
+            )
+            .unwrap();
+        registry
+            .register_native_actor_ownership(
+                corrupt_id,
+                &corrupt.record,
+                &corrupt.source,
+                Err(scope),
+            )
+            .unwrap();
+        registry
+            .register_native_actor_ownership(
+                mismatch_id,
+                &mismatch.record,
+                &mismatch.source,
+                Err("different fixture account scope"),
+            )
+            .unwrap();
+        registry
+            .register_pending_native_actor_ownership(
+                pending_id,
+                &pending_record,
+                &pending_source,
+                Err(scope),
+            )
+            .unwrap();
+        registry
+            .register_pending_native_actor_ownership(
+                bound_pending_id,
+                &bound_pending_record,
+                &bound_pending_source,
+                Err(scope),
+            )
+            .unwrap();
+        registry
+            .register_native_actor_ownership(
+                installed_unproved_id,
+                &installed_unproved_record,
+                &installed_unproved_source,
+                Err(scope),
+            )
+            .unwrap();
+        registry
+            .register_native_actor_ownership(
+                healthy_id,
+                &healthy.record,
+                &healthy.source,
+                Err(scope),
+            )
+            .unwrap();
+
+        // Actor-local guard/validation refusals stay distinct from storage errors.
+        assert!(matches!(
+            registry.forget_uninstalled_native_actor_checked(
+                &chat::runtime::ActorIdentity {
+                    instance: installed_unproved_id,
+                    record: installed_unproved_record,
+                },
+                &installed_unproved_source,
+            ),
+            Err(ActorMutationError::ActorLocal(_))
+        ));
+        assert!(matches!(
+            registry.commit_native_actor_retirement_checked(
+                uuid::Uuid::new_v4(),
+                &healthy.record,
+                &healthy.source,
+                Err(scope),
+                healthy.source.launch.session_id.as_deref(),
+            ),
+            Err(ActorMutationError::ActorLocal(_))
+        ));
+    }
+
+    let fault = rusqlite::Connection::open(&db_path).unwrap();
+    // Write-only SQLite failures must propagate without deadlocking or being swallowed.
+    #[cfg(target_os = "linux")]
+    {
+        fault
+            .execute_batch(
+                "CREATE TRIGGER reject_pending_forget BEFORE DELETE ON native_actor_ownerships
+                 BEGIN SELECT RAISE(ABORT, 'fixture forget storage failure'); END;",
+            )
+            .unwrap();
+        let error = retained_actor::reconcile_retired_actors(&host).unwrap_err();
+        assert!(error.contains("fixture forget storage failure"), "{error}");
+        fault
+            .execute_batch("DROP TRIGGER reject_pending_forget;")
+            .unwrap();
+    }
+
+    fault
+        .execute_batch(
+            "CREATE TRIGGER reject_retirement_commit BEFORE INSERT ON native_actor_retirements
+             BEGIN SELECT RAISE(ABORT, 'fixture commit storage failure'); END;",
+        )
+        .unwrap();
+    let error = retained_actor::reconcile_retired_actors(&host).unwrap_err();
+    assert!(error.contains("fixture commit storage failure"), "{error}");
+    fault
+        .execute_batch("DROP TRIGGER reject_retirement_commit;")
+        .unwrap();
+    drop(fault);
+
+    retained_actor::reconcile_retired_actors(&host).unwrap();
+
+    {
+        let registry = registry.lock().unwrap();
+        assert!(
+            registry
+                .native_actor_ownership(corrupt_id)
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            registry
+                .native_actor_retirement(corrupt_id)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            registry
+                .native_actor_ownership(mismatch_id)
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            registry
+                .native_actor_retirement(mismatch_id)
+                .unwrap()
+                .is_none()
+        );
+        #[cfg(target_os = "linux")]
+        {
+            assert!(
+                registry
+                    .native_actor_ownership(pending_id)
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(
+                !holders::socket(&native, pending_terminal)
+                    .with_extension("json")
+                    .exists()
+            );
+        }
+        #[cfg(target_os = "macos")]
+        {
+            assert!(
+                registry
+                    .native_actor_ownership(pending_id)
+                    .unwrap()
+                    .is_some()
+            );
+            assert!(
+                holders::socket(&native, pending_terminal)
+                    .with_extension("json")
+                    .exists()
+            );
+        }
+        // A dead pending row still bound to an agent stays recorded so close
+        // and resume keep exact owner evidence instead of seeing Unproved.
+        assert!(
+            registry
+                .native_actor_ownership(bound_pending_id)
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            holders::socket(&native, bound_pending_terminal)
+                .with_extension("json")
+                .exists()
+        );
+        assert!(
+            registry
+                .native_actor_ownership(installed_unproved_id)
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            registry
+                .native_actor_retirement(installed_unproved_id)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            registry
+                .native_actor_retirement(healthy_id)
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    // Losing the daemon lease still stops reconciliation with an error.
+    drop(lease);
+    assert!(retained_actor::reconcile_retired_actors(&host).is_err());
 }

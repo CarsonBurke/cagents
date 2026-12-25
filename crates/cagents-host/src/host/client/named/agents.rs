@@ -232,10 +232,15 @@ pub(super) fn interrupt(
     proof: &HostSessionProof,
 ) -> Result<(NamedEnvelope, Vec<ServerMessage>), ProtocolError> {
     let InterruptAgent {
-        authority,
+        mut authority,
         agent,
         including_subagents,
     } = payload::<InterruptAgent>(frame)?;
+    // Tells the person typing in a shell, or an agent run in another's
+    // terminal, from the session whose terminal it is.
+    if let Some(presenter) = host.client_standing().presenter(client_id) {
+        authority.presented_by(presenter);
+    }
     let gate = control_gate(host);
     let _shared = gate.shared();
     // Admitted as the baseline interrupt is.
@@ -327,7 +332,12 @@ pub(super) fn lost(
     frame: &NamedEnvelope,
     proof: &HostSessionProof,
 ) -> Result<(NamedEnvelope, Vec<ServerMessage>), ProtocolError> {
-    let AgentsLost { authority } = payload::<AgentsLost>(frame)?;
+    let AgentsLost { mut authority } = payload::<AgentsLost>(frame)?;
+    // Tells the person typing in a shell, or an agent run in another's
+    // terminal, from the session whose terminal it is.
+    if let Some(presenter) = host.client_standing().presenter(client_id) {
+        authority.presented_by(presenter);
+    }
     let gate = control_gate(host);
     let _shared = gate.shared();
     // Admitted as the baseline listing of the caller's own agents is.
@@ -429,7 +439,14 @@ pub(super) fn hook_activity(
     client_id: ClientId,
     frame: &NamedEnvelope,
     proof: &HostSessionProof,
-) -> Result<(NamedEnvelope, Vec<ServerMessage>), ProtocolError> {
+) -> Result<
+    (
+        NamedEnvelope,
+        Vec<ServerMessage>,
+        Option<crate::host::model::ConversationClaim>,
+    ),
+    ProtocolError,
+> {
     use crate::agent_execution::{Operation, mailbox::Hook};
     let request = payload::<TerminalHookActivity>(frame)?;
     let hook = Hook {
@@ -448,7 +465,7 @@ pub(super) fn hook_activity(
     crate::host::account_lifecycle::admit(host, &baseline)?;
     crate::host::worktree_removal::admit(host, &baseline)?;
     let peer = host.client_standing().peer_pid(client_id);
-    let text = crate::host::agent_execution::mailbox::take_for_hook(
+    let delivery = crate::host::agent_execution::mailbox::take_for_hook(
         host,
         &request.authority,
         hook,
@@ -458,7 +475,19 @@ pub(super) fn hook_activity(
     .map_err(|error| {
         ProtocolError::new(ProtocolErrorCode::NotAdmitted, error.to_string(), false)
     })?;
-    reply::<TerminalHookActivity>(frame, proof, text, Vec::new())
+    match reply::<TerminalHookActivity>(frame, proof, delivery.text, Vec::new()) {
+        Ok((envelope, extras)) => Ok((envelope, extras, delivery.claim)),
+        Err(error) => {
+            if let Some(claim) = delivery.claim {
+                crate::host::agent_execution::mailbox::settle_hook_claim(
+                    host,
+                    claim,
+                    crate::host::model::ClaimOutcome::ReturnPending,
+                );
+            }
+            Err(error)
+        }
+    }
 }
 
 pub(super) fn mobile_sessions(

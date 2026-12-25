@@ -9,14 +9,6 @@
 //! it: editing the application does not recompile them, and their tests
 //! build without it.
 
-#![cfg_attr(
-    test,
-    allow(
-        clippy::cloned_ref_to_slice_refs,
-        reason = "an assertion's expected `[value.clone()]` reads as the value it expects"
-    )
-)]
-
 // Track the configured checkout identity in compiler dep-info, including when
 // another worktree's source mtimes predate the shared cached artifact.
 const _: Option<&str> = option_env!("CAGENTS_CHECKOUT_ROOT");

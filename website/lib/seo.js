@@ -183,7 +183,7 @@ function questions(links) {
     + (downloads.length ? ` Download ${downloads.join(" or ")} from this page.` : "");
   return [
     ["What is cagents?", "cagents is a desktop app for coding agents, terminals and Git worktrees. You can follow several conversations and review or edit their changes in the same window."],
-    ["Which agents and accounts can I use?", "cagents supports Claude Code, Codex, Antigravity, Muse and Oh My Pi. You can add several Claude Code and Codex accounts, see their reported allowances and choose which account to use for a conversation."],
+    ["Which agents and accounts can I use?", "cagents supports Claude Code, Codex, Antigravity, Muse and Oh My Pi. You can add several Claude Code, Codex and Antigravity accounts, see their reported usage limits and choose which account to use for a chat."],
     ["Is cagents free and open source?", "Yes. cagents is free software under the MIT License. You sign in to your agents with your existing provider accounts, which may have their own costs."],
     ["Can I use cagents on Linux, macOS or Windows?", platforms],
     ["How do updates work?", `cagents looks for new releases and tells you when one is out. ${links.linux.direct ? "Installations from the AppImage or the verified installer" : "Installations from the verified installer"} on Linux, and installations on a Mac, update in the app. cagents checks the release's signature and files, then shows what the update does to your running chats and terminals and asks before it installs. The Debian package doesn't update in the app: download each newer .deb and install it with apt.`],

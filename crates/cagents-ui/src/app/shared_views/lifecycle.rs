@@ -45,7 +45,8 @@ impl Cagents {
         if typing && runtime.is_dirty() {
             return Task::none();
         }
-        repository_task(runtime.preview_fragment(card, &format!("L{}", reveal.line)))
+        let task = repository_task(runtime.preview_fragment(card, &format!("L{}", reveal.line)));
+        Task::batch([task, self.note_editor_place(card)])
     }
 
     fn observe_shared_reveal(
@@ -164,6 +165,18 @@ impl Cagents {
     /// close without a word (#4380).
     pub(super) fn awaits_first_publication(&self, id: CardId, view: &View) -> bool {
         self.unpublished_pane(id) && !view.retired.contains(&id)
+    }
+
+    /// Whether `id` is a restored chat `view` leaves out, as one the registry
+    /// can't take, that still waits for a view to admit it.
+    ///
+    /// It keeps its place here, and the release that follows the projection
+    /// opens it as this window's own (see `restore_released_chat`). Kept as a
+    /// local-only pane instead, it would pass for a copy of an unsent message.
+    fn awaits_release(&self, id: CardId, view: &View) -> bool {
+        self.shared_views.held_chats.contains(&id)
+            && !view.retired.contains(&id)
+            && self.held_chat_source(id).is_some()
     }
 
     /// Whether `id` is a pane this window will share but has not asked any
@@ -553,6 +566,9 @@ impl Cagents {
             {
                 continue;
             }
+            if self.awaits_release(id, view) {
+                continue;
+            }
             // A refused first publication keeps its chat, started or not,
             // local until the user closes it. Persisted local-only custody
             // survives UI reopen, but never overrides canonical retirement.
@@ -918,6 +934,21 @@ impl Cagents {
                     } else {
                         false
                     };
+                    // A chat this window couldn't attach while its conversation
+                    // had no name attaches once the service lists the name, as
+                    // one a new window opens on would.
+                    let named_since_it_failed = !keeps_reopening
+                        && matches!(self.cards.get(&pane.id), Some(CardRuntime::Failed(_)))
+                        && matches!((&*saved, &pane.kind),
+                            (CardKind::Chat(saved), CardKind::Chat(canonical))
+                                if saved.id == canonical.id
+                                    && saved.launch.provider == canonical.launch.provider
+                                    && saved.launch.recipe == canonical.launch.recipe
+                                    && names_hosted_chat(saved, canonical)
+                                    && canonical
+                                        .proof
+                                        .as_ref()
+                                        .is_some_and(crate::model::HostSessionProof::is_complete));
                     if (*saved != pane.kind || replaced) && !keeps_chat_start {
                         // Runtime metadata can change, but an exact live actor
                         // remains attached unless the session identity changes.
@@ -949,8 +980,9 @@ impl Cagents {
                             // when the reader never saw the intermediate draft.
                             // What the runtime shows decides, not the stored
                             // descriptor, which may already name a started
-                            // conversation. Text written to a started
-                            // conversation is not handed to a different one.
+                            // conversation. Text written to a connected
+                            // conversation is not handed to a different one;
+                            // one still opening keeps it, and says so.
                             if let CardKind::Chat(canonical) = &pane.kind
                                 && matches!(self.cards.get(&pane.id),
                                     Some(CardRuntime::Chat(runtime)) if runtime.session.is_unstarted())
@@ -962,7 +994,7 @@ impl Cagents {
                                     pane.id, &runtime.session, canonical,
                                 ))
                             {
-                                self.stash_unsent_chat(pane.id);
+                                self.stash_for_successor(pane.id);
                                 self.carry_unsent_answers(pane.id, canonical);
                             } else if let CardKind::Terminal(terminal) = &pane.kind
                                 && (matches!(&*saved, CardKind::Chat(_))
@@ -978,6 +1010,10 @@ impl Cagents {
                             ) = (&*saved, &pane.kind)
                             {
                                 self.reclaim_shared_terminal_draft(pane.id, terminal.id, canonical);
+                            } else if let CardKind::Chat(canonical) = &pane.kind
+                                && self.page_awaits_connection(pane.id)
+                            {
+                                self.release_superseded_page(pane.id, canonical);
                             }
                             self.cards.remove(&pane.id);
                             self.lifecycle.remove(pane.id);
@@ -1035,6 +1071,10 @@ impl Cagents {
                         if !keeps_chat_start {
                             current.kind = kind.into_owned();
                         }
+                        // The daemon can say so before the terminal itself.
+                        if observed_exit.is_none() {
+                            self.terminal_end_seen(pane.id);
+                        }
                     }
                     // Publishing a locally opened chat can echo its pane
                     // before the provider handshake creates a runtime. Its
@@ -1047,8 +1087,17 @@ impl Cagents {
                         // behind does once it has stopped its conversation.
                     } else if !self.cards.contains_key(&pane.id) && !starting {
                         tasks.push(self.attach_shared_pane(pane));
+                    } else if let CardKind::Chat(session) = &pane.kind
+                        && !starting
+                        && self.page_awaits_first_start(pane.id)
+                    {
+                        // Its saved page is there already, but of the
+                        // conversation that start was for.
+                        self.release_superseded_page(pane.id, session);
+                        tasks.push(self.attach_shared_pane(pane));
                     } else if let CardKind::Chat(session) = &pane.kind {
-                        if self.release_chat_returned_to_draft(pane.id, session)
+                        if named_since_it_failed
+                            || self.release_chat_returned_to_draft(pane.id, session)
                             || self.release_draft_started_elsewhere(pane.id, session)
                         {
                             tasks.push(self.attach_shared_pane(pane));
@@ -1149,7 +1198,8 @@ impl Cagents {
                     && (self.keeps_local_projection(*id)
                         || self.keeps_interacting_automation_pane(*id, view)
                         || self.shared_views.retained.contains(id)
-                        || (!owned.contains(id) && self.awaits_new_placement(*id))
+                        || (!owned.contains(id)
+                            && (self.awaits_new_placement(*id) || self.awaits_release(*id, view)))
                         || self.reopen_pending(*id)
                         || self.awaits_first_publication(*id, view)
                         || (view.panes.is_empty() && self.chat_is_unused_default(*id))
@@ -1330,8 +1380,11 @@ impl Cagents {
             // Storage decides at the write whether anything is left to adopt,
             // including a return to the conversation it already holds.
             Entry::Occupied(mut entry) => entry.get_mut().canonical = canonical.clone(),
+            // It takes a name only together with the proof it holds, and may
+            // not hold the one the card followed its view to yet.
             Entry::Vacant(entry)
-                if crate::persistence::chat_identity_change(&stored, canonical).is_some() =>
+                if crate::persistence::chat_identity_change(&stored, canonical).is_some()
+                    || names_hosted_chat(&stored, canonical) =>
             {
                 entry.insert(crate::session::ChatIdentityAdoption {
                     card,
@@ -2130,4 +2183,12 @@ impl Cagents {
             self.workspace.discard_widget_focus_request(card);
         }
     }
+}
+
+/// Whether `canonical` names the conversation of a chat whose service hosted
+/// it without a name when `saved` was read.
+fn names_hosted_chat(saved: &crate::chat::Session, canonical: &crate::chat::Session) -> bool {
+    saved.proof.is_some()
+        && saved.launch.session_id.is_none()
+        && canonical.launch.session_id.is_some()
 }

@@ -24,6 +24,8 @@ async fn selected_home_probes_remove_inherited_credentials_but_system_keeps_them
                 child.env(name, "fixture-only");
             }
         }
+        // Requests go to a cloud provider, which keeps all that is set beside it.
+        child.env("CLAUDE_CODE_USE_BEDROCK", "1");
         assert!(child.status().unwrap().success());
         return;
     }
@@ -87,6 +89,54 @@ async fn a_probe_never_runs_inside_the_session_cagents_was_started_from() {
         .await
         .unwrap();
     assert!(output.status.success(), "{:?}", output.status);
+}
+
+/// A check finds the plan that the key of cagents's own shell would hide, as
+/// chats on it do, and keeps a key that is all there is to sign in with.
+#[test]
+fn a_check_goes_without_an_inherited_key_where_a_plan_is_signed_in() {
+    const CHILD: &str = "CAGENTS_PROBE_SHELL_KEY_TEST";
+    let account = Account::system(Provider::Claude);
+    let Some(home) = std::env::var_os("HOME").filter(|_| std::env::var_os(CHILD).is_some()) else {
+        let directory = tempfile::tempdir().unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "account::probe::tests::a_check_goes_without_an_inherited_key_where_a_plan_is_signed_in",
+                "--nocapture",
+            ])
+            .env_clear()
+            .env(CHILD, "1")
+            .env("HOME", directory.path())
+            .env("ANTHROPIC_API_KEY", "fake-key")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    };
+    let removed = |command: &Command| {
+        command
+            .as_std()
+            .get_envs()
+            .any(|(name, value)| name == "ANTHROPIC_API_KEY" && value.is_none())
+    };
+    let (command, shell) = prepared_command(&account, Path::new("claude"), None);
+    assert!(!removed(&command) && shell.keeps_credential());
+
+    let home = PathBuf::from(home).join(".claude");
+    std::fs::create_dir(&home).unwrap();
+    shell_key::store_fake_sign_in(&home);
+    let (command, shell) = prepared_command(&account, Path::new("claude"), None);
+    assert!(removed(&command) && !shell.keeps_credential());
+    let probed = Probed::state(UsageStatus::Ok, "", 1, None);
+    let Ok(probed) = note_shell_key(Ok(probed), &shell) else {
+        panic!("the check succeeded");
+    };
+    assert_eq!(probed.snapshot.key_setting, None);
+    assert_eq!(
+        probed.snapshot.shell_key.unwrap().withheld,
+        ["ANTHROPIC_API_KEY"]
+    );
 }
 
 #[test]
@@ -524,6 +574,7 @@ async fn a_full_claude_read_budgets_both_serial_observations() {
     for (timeout, completes) in [
         (probe_timeout(Provider::Claude, Reuse::Reading), true),
         (probe_timeout(Provider::Claude, Reuse::Never), true),
+        (probe_timeout(Provider::Claude, Reuse::Refresh), true),
         (probe_timeout(Provider::Claude, Reuse::Login), false),
         (TIMEOUT, false),
     ] {
@@ -1083,6 +1134,7 @@ async fn codex_sparse_quota_fails_without_publishing_a_replacement_after_late_mo
                         }
                     );
                     assert_eq!(catalog.unwrap().observed_at, 30);
+                    assert_eq!(snapshot.off_plan, account_kind == 2);
                     // A key is a sign-in, though it names nobody.
                     assert_eq!(identity.is_some(), matches!(account_kind, 0 | 2));
                 }
@@ -1090,6 +1142,108 @@ async fn codex_sparse_quota_fails_without_publishing_a_replacement_after_late_mo
             }
         }
     }
+}
+
+/// Codex asks for no login where another provider takes the work. Its
+/// settings name that provider, also where a check fails for it.
+#[test]
+fn codex_on_another_provider_is_not_on_a_plan() {
+    let mut answers = CodexAnswers::default();
+    answers.take(
+        json!({"id":2,"result":{"account":null,"requiresOpenaiAuth":false}}),
+        || 1,
+    );
+    answers.take(json!({"id":3,"error":{"code":-1,"message":"none"}}), || 1);
+    answers.take(json!({"id":4,"result":{"data":[]}}), || 1);
+    let probed = name_redirect(finish_codex_probe(Ok(answers.finish())), "model_provider").unwrap();
+    assert!(probed.snapshot.off_plan && probed.snapshot.pays_by_use());
+    assert_eq!(
+        probed.snapshot.key_setting.as_deref(),
+        Some("model_provider")
+    );
+
+    let failed = name_redirect(Err("Codex failed".into()), "openai_base_url")
+        .err()
+        .unwrap();
+    assert_eq!(
+        failed.message,
+        "Codex failed. Its config.toml sets openai_base_url, which changes how its requests are sent"
+    );
+}
+
+/// The figures belong to the login a key in the account's settings outranks,
+/// so none of them is published, and what was read about the login stays.
+#[test]
+fn a_key_in_the_settings_stands_in_place_of_the_plans_usage() {
+    let status = || {
+        Ok(Observed {
+            value: json!({"loggedIn":true,"email":"fixture@example.test","subscriptionType":"max"}),
+            observed_at: 1,
+        })
+    };
+    let usage = || {
+        Ok(ClaudeSession {
+            catalog: None,
+            usage: Observed {
+                value: Ok(json!({"subscription_type":"max","rate_limits":{"limits":[
+                    {"kind":"session","group":"session","percent":100,"resets_at":null}]}})),
+                observed_at: 2,
+            },
+        })
+    };
+    let unchanged = charge_to_setting(finish_claude_probe(status(), usage()), None).unwrap();
+    assert_eq!(unchanged.snapshot.status, UsageStatus::Limited);
+
+    let mut read = finish_claude_probe(status(), usage()).unwrap();
+    read.resets_unread(
+        &Account::system(Provider::Claude),
+        reset_transport::UnreadResets::ALL,
+        "fixture".into(),
+    );
+    let failed = finish_claude_probe(status(), Err("no answer".into()));
+    assert!(failed.is_err());
+    for (probed, plan) in [(Ok(read), Some("max")), (failed, None)] {
+        let probed = charge_to_setting(probed, Some("ANTHROPIC_API_KEY")).unwrap();
+        assert!(probed.unread_resets.is_none());
+        assert_eq!(
+            probed.identity.as_ref().unwrap().email.as_deref(),
+            Some("fixture@example.test")
+        );
+        let snapshot = probed.snapshot;
+        assert_eq!(snapshot.status, UsageStatus::Unavailable);
+        assert_eq!(snapshot.key_setting.as_deref(), Some("ANTHROPIC_API_KEY"));
+        assert!(snapshot.windows.is_empty() && snapshot.resets.is_empty());
+        assert_eq!(snapshot.unread_resets(), None);
+        assert_eq!(snapshot.plan.is_some(), plan.is_some());
+        #[cfg(feature = "host")]
+        assert!(background::publishable(
+            Provider::Claude,
+            probed.identity.as_ref(),
+            &snapshot,
+            None
+        ));
+    }
+
+    // A gateway leaves the figures: the login may be what pays there.
+    let elsewhere =
+        name_redirect(finish_claude_probe(status(), usage()), "ANTHROPIC_BASE_URL").unwrap();
+    assert!(elsewhere.snapshot.payer_unknown() && !elsewhere.snapshot.plan_unused());
+    assert_eq!(elsewhere.snapshot.windows.len(), 1);
+
+    // Claude counts a key as a sign-in, so one it calls signed out is.
+    let signed_out = charge_to_setting(
+        finish_claude_probe(
+            Ok(Observed {
+                value: json!({"loggedIn":false}),
+                observed_at: 1,
+            }),
+            usage(),
+        ),
+        Some("ANTHROPIC_API_KEY"),
+    )
+    .unwrap();
+    assert_eq!(signed_out.snapshot.status, UsageStatus::NeedsLogin);
+    assert_eq!(signed_out.snapshot.key_setting, None);
 }
 
 /// A fake CLI stands in for the provider's: the probe has to speak the
@@ -1211,6 +1365,52 @@ cat >/dev/null
     assert!(snapshot.windows.is_empty());
 }
 
+/// A check that can be killed at any moment asks Codex to renew nothing, and
+/// each way Codex 0.177.1 answers for a dead login still asks for a sign-in.
+#[tokio::test]
+async fn a_routing_check_finds_a_dead_codex_login_without_renewing_it() {
+    let account = r#"{"id":2,"result":{"account":{"type":"chatgpt","email":"user@example.com","planType":"plus"},"requiresOpenaiAuth":true}}"#;
+    let unauthorized = r#"{"id":2,"error":{"code":-32603,"message":"workspace routing discovery unauthorized (401)"}}"#;
+    let revoked = r#"{"id":2,"error":{"code":-32603,"message":"Your access token could not be refreshed because your refresh token was revoked. Please log out and sign in again."}}"#;
+    let limits = include_str!("../../../fixtures/accounts/codex-rate-limits-401.json").trim();
+    for (answer, identified) in [(account, true), (unauthorized, false), (revoked, false)] {
+        let directory = tempfile::tempdir().unwrap();
+        let script = directory.path().join("codex");
+        std::fs::write(
+            &script,
+            format!(
+                r#"#!/bin/sh
+read initialize
+echo '{{"id":1,"result":{{}}}}'
+read initialized
+read account
+case "$account" in *refresh*) exit 7 ;; esac
+printf '%s\n' '{answer}'
+read limits
+printf '%s\n' '{limits}'
+read models
+echo '{{"id":4,"result":{{"data":[]}}}}'
+read config
+echo '{{"id":5,"result":{{}}}}'
+cat >/dev/null
+"#
+            ),
+        )
+        .unwrap();
+        make_executable(&script);
+        let probed = probe_codex_with_path(
+            &Account::system(Provider::Codex),
+            &script,
+            current_search_path().as_deref(),
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(probed.snapshot.status, UsageStatus::NeedsLogin, "{answer}");
+        assert_eq!(probed.identity.is_some(), identified, "{answer}");
+    }
+}
+
 #[tokio::test]
 async fn codex_account_sessions_use_private_temp_directories() {
     use std::os::unix::fs::PermissionsExt;
@@ -1255,17 +1455,13 @@ exec /bin/cat >/dev/null
     assert_ne!(first_path, second_path);
     first.close().await;
     assert!(first_path.starts_with(fixture.path().canonicalize().unwrap()));
-    // Reclamation needs a complete census. The focused codex_temp tests
-    // cover that proof and retention under churn independently.
-    #[cfg(target_os = "macos")]
     assert!(
         first_path.is_dir(),
-        "Darwin retains potentially occupied directories"
+        "the daemon's sweep finds out who uses it"
     );
     assert!(second_path.is_dir());
     second.close().await;
-    #[cfg(target_os = "macos")]
-    assert!(second_path.is_dir());
+    assert!(!second_path.exists());
 }
 
 #[tokio::test]
@@ -1301,6 +1497,185 @@ async fn logout_selects_the_managed_home_and_refuses_the_system_account() {
         Some(Some(home.as_os_str()))
     );
     assert!(logout(Account::system(Provider::Codex)).await.is_err());
+}
+
+#[cfg(feature = "host")]
+#[test]
+fn explicit_signed_out_checks_reject_empty_or_malformed_answers() {
+    assert!(claude_confirms_signed_out(&json!({"loggedIn": false})));
+    for value in [
+        json!({}),
+        json!(null),
+        json!({"loggedIn": true}),
+        json!({"loggedIn": null}),
+        json!({"loggedIn": "false"}),
+    ] {
+        assert!(!claude_confirms_signed_out(&value), "{value}");
+    }
+
+    for value in [
+        json!({"account": null, "requiresOpenaiAuth": true}),
+        json!({"account": null, "requiresOpenaiAuth": false}),
+    ] {
+        assert!(codex_confirms_signed_out(&value), "{value}");
+    }
+    for value in [
+        json!({}),
+        json!(null),
+        json!({"account": {"type": "chatgpt", "email": "user@example.com"}}),
+        json!({"account": {"type": "apiKey"}}),
+        json!({"account": false}),
+    ] {
+        assert!(!codex_confirms_signed_out(&value), "{value}");
+    }
+}
+
+#[cfg(feature = "host")]
+#[test]
+fn logout_confirms_signed_out_on_nonzero_exit() {
+    use super::super::{
+        home::Homes,
+        registry::{Registered, Store},
+    };
+    use std::os::unix::fs::PermissionsExt;
+
+    const CHILD: &str = "CAGENTS_LOGOUT_RECOVERY_FIXTURE";
+    let Some(root) = std::env::var_os(CHILD).map(PathBuf::from) else {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let tmp = root.join("tmp");
+        std::fs::create_dir(&tmp).unwrap();
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let bin = root.join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        let claude = bin.join("claude");
+        std::fs::write(
+            &claude,
+            r#"#!/bin/sh
+if [ "$1 $2" = "auth logout" ]; then
+    exit 1
+fi
+if [ "$1 $2 $3" = "auth status --json" ]; then
+    IFS= read -r status < "$CLAUDE_CONFIG_DIR/status" || true
+    printf '%s' "$status"
+    exit 1
+fi
+exit 2
+"#,
+        )
+        .unwrap();
+        make_executable(&claude);
+        let codex = bin.join("codex");
+        std::fs::write(
+            &codex,
+            r#"#!/bin/sh
+if [ "$1" = logout ]; then
+    exit 1
+fi
+if [ "$1" = app-server ]; then
+    IFS= read -r mode < "$CODEX_HOME/mode" || true
+    while IFS= read -r line; do
+        case "$line" in
+            *'"method":"initialize"'*)
+                printf '%s\n' '{"id":1,"result":{"userAgent":"fixture"}}'
+                ;;
+            *'"method":"account/read"'*)
+                case "$mode" in
+                    signed-out) printf '%s\n' '{"id":2,"result":{"account":null,"requiresOpenaiAuth":true}}' ;;
+                    empty) printf '%s\n' '{"id":2,"result":{}}' ;;
+                    error) printf '%s\n' '{"id":2,"error":{"code":-32000,"message":"not logged in"}}' ;;
+                    signed-in) printf '%s\n' '{"id":2,"result":{"account":{"type":"chatgpt","email":"user@example.com"}}}' ;;
+                    crash) exit 2 ;;
+                esac
+                ;;
+        esac
+    done
+    exit 0
+fi
+exit 2
+"#,
+        )
+        .unwrap();
+        make_executable(&codex);
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "account::probe::tests::logout_confirms_signed_out_on_nonzero_exit",
+            ])
+            .env_clear()
+            .env(CHILD, &root)
+            .env("HOME", &root)
+            .env("PATH", "/usr/bin:/bin")
+            .env("TMPDIR", &tmp)
+            .env("XDG_DATA_HOME", root.join("data"))
+            .env("XDG_CACHE_HOME", root.join("cache"))
+            .env("XDG_CONFIG_HOME", root.join("config"))
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    };
+
+    let search = std::env::join_paths([
+        root.join("bin"),
+        PathBuf::from("/usr/bin"),
+        PathBuf::from("/bin"),
+    ])
+    .unwrap();
+    SHELL_PATH.set(Some(search)).unwrap();
+    let homes = Homes::installation().unwrap();
+    let store = Store::installation().unwrap();
+    let register_pending_sign_out = |provider| {
+        let (key, home) = homes.create(provider, None).unwrap();
+        store
+            .update(|registry| {
+                registry
+                    .register(
+                        Registered {
+                            key,
+                            provider,
+                            linked_home: None,
+                            label: None,
+                            email: None,
+                            organization: None,
+                            added_at: 1,
+                        },
+                        &[],
+                    )
+                    .unwrap();
+                registry.record_sign_out_pending(key);
+            })
+            .unwrap();
+        (Account::managed(provider, key, home.clone()), home)
+    };
+    let (claude_account, claude_home) = register_pending_sign_out(Provider::Claude);
+    let (codex_account, codex_home) = register_pending_sign_out(Provider::Codex);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    std::fs::write(claude_home.join("status"), r#"{"loggedIn":false}"#).unwrap();
+    assert!(runtime.block_on(logout(claude_account.clone())).is_ok());
+    for rejected in [
+        "{}",
+        r#"{"loggedIn":true,"email":"user@example.com"}"#,
+        r#"{"loggedIn":null}"#,
+        "not json",
+        "",
+    ] {
+        std::fs::write(claude_home.join("status"), rejected).unwrap();
+        let result = runtime.block_on(logout(claude_account.clone()));
+        assert!(result.is_err(), "claude must refuse {rejected:?}");
+    }
+
+    std::fs::write(codex_home.join("mode"), "signed-out").unwrap();
+    assert!(runtime.block_on(logout(codex_account.clone())).is_ok());
+    for rejected in ["empty", "error", "signed-in", "crash"] {
+        std::fs::write(codex_home.join("mode"), rejected).unwrap();
+        let result = runtime.block_on(logout(codex_account.clone()));
+        assert!(result.is_err(), "codex must refuse {rejected}");
+    }
 }
 
 /// A shell's startup files decide where a terminal finds the CLI, and
@@ -1531,6 +1906,7 @@ fn only_a_complete_cached_reading_answers_an_ordinary_probe_for_usage() {
     let partial = Some(observed_at - 2 * STALE_AFTER);
     assert!(answers_from_cache(Some(observed_at), Reuse::Reading));
     assert!(!answers_from_cache(Some(observed_at), Reuse::Never));
+    assert!(!answers_from_cache(Some(observed_at), Reuse::Refresh));
     assert!(!answers_from_cache(partial, Reuse::Reading));
     assert!(!answers_from_cache(None, Reuse::Reading));
     // Asking only who is signed in, any recent answer serves.
@@ -1613,8 +1989,11 @@ fn an_acp_account_is_probed_only_when_its_answer_can_have_changed() {
     store(UsageStatus::Ok);
     assert_eq!(reused(Reuse::Reading), Some(UsageStatus::Ok));
     assert_eq!(reused(Reuse::Never), None);
+    assert_eq!(reused(Reuse::Refresh), None);
     store(UsageStatus::NeedsLogin);
     assert_eq!(reused(Reuse::Reading), Some(UsageStatus::NeedsLogin));
+    // Someone may have signed in since, so work asks before it goes elsewhere.
+    assert_eq!(reused(Reuse::Routing), None);
     // No allowance changes with a subscription bought elsewhere.
     store(UsageStatus::Limited);
     assert_eq!(reused(Reuse::Reading), None);
@@ -1635,10 +2014,12 @@ fn an_acp_account_is_probed_only_when_its_answer_can_have_changed() {
         _ => panic!("an Antigravity that never ran was started"),
     }
     // The reader asking, or a sign-in's check, asks the agent anyway.
-    assert!(matches!(
-        prepare(&agy, Some(&cache), Reuse::Never, now, path),
-        Prepared::Probe { .. }
-    ));
+    for reuse in [Reuse::Refresh, Reuse::Never] {
+        assert!(matches!(
+            prepare(&agy, Some(&cache), reuse, now, path),
+            Prepared::Probe { .. }
+        ));
+    }
     // A cached sign-in stands when the home is absent. Once the usage
     // schedule is due, even an old input fingerprint cannot skip the probe.
     let mut snapshot = UsageSnapshot::state(
@@ -1687,6 +2068,30 @@ fn an_acp_account_is_probed_only_when_its_answer_can_have_changed() {
         prepare(&agy, Some(&cache), Reuse::Routing, now, path),
         Prepared::Probe { .. }
     ));
+    // One answer that nobody is signed in serves every start that waited.
+    let signed_out = Entry {
+        identity: None,
+        snapshot: UsageSnapshot::state(UsageStatus::NeedsLogin, "", now),
+        inventory_observed_at: Some(now),
+    };
+    cache.store(&key, signed_out).unwrap();
+    assert!(matches!(
+        prepare(&agy, Some(&cache), Reuse::Routing, now, path),
+        Prepared::Done(Outcome::Answered { snapshot, .. })
+            if snapshot.source == UsageSource::Cache
+    ));
+}
+
+/// Trying again by hand must not cost the reader the figures they had, while
+/// a sign-in's check can't pass off another login's as its own.
+#[test]
+fn only_a_check_that_may_find_another_login_drops_earlier_figures() {
+    for reuse in [Reuse::Reading, Reuse::Refresh, Reuse::Routing] {
+        assert!(reuse.keeps_figures(), "{reuse:?}");
+    }
+    for reuse in [Reuse::Never, Reuse::Login] {
+        assert!(!reuse.keeps_figures(), "{reuse:?}");
+    }
 }
 
 #[test]

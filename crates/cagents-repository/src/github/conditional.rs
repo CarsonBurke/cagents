@@ -194,7 +194,7 @@ impl<E: ProcessExecutor> GitHubService<E> {
         cancellation: &CancellationToken,
     ) -> Result<Revalidation, GitHubError> {
         self.with_transport_scope(&repository.authority(), "core", || {
-            repository.validate()?;
+            repository.validate_plain()?;
             if let Some(limit) = polling::rate_limit(&repository.authority()) {
                 return Err(GitHubError::RateLimited { limit });
             }
