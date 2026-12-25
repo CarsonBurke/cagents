@@ -1656,7 +1656,7 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
                 .workspace_candidate
                 .as_ref()
                 .is_some_and(|path| path.canonicalize().is_ok_and(|path| path == executable)));
-    let _lease = acquire_runtime(admission.lease.take())?;
+    let lease = acquire_runtime(admission.lease.take())?;
     // The lease excludes daemons only in this runtime directory. Before this
     // daemon restores, publishes or saves anything, it also claims the saved
     // data, which a daemon in another runtime directory may already serve.
@@ -1722,7 +1722,10 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
             |dirs| dirs.data_dir().to_path_buf(),
         );
     #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
-    let mut state = HostState::new(proof);
+    let mut state = HostState::new(crate::model::DaemonRun {
+        proof,
+        turn: lease.turn(),
+    });
     if saved_state_claim.is_some() {
         // Only other computers need the ID, and they refuse a daemon that
         // reports none. Everything on this one opens without it.

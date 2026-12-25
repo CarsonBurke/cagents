@@ -705,7 +705,7 @@ pub struct UnconfirmedMessage {
 pub struct MessageSending {
     pub key: crate::chat::DeliveryKey,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub service: Option<HostSessionProof>,
+    pub service: Option<DaemonRun>,
     /// Whether what it was sent to went down before the conversation showed
     /// it, so that nothing has it unless the conversation does.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -953,6 +953,58 @@ impl HostSessionProof {
         !self.host_session_id.as_str().is_empty()
             && !self.boot_id.as_str().is_empty()
             && !self.host_incarnation.as_str().is_empty()
+    }
+}
+
+/// How many daemons, this one included, have taken over from each other since
+/// this boot's first. Read from and written with the daemon's lease.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct DaemonTurn(std::num::NonZeroU64);
+
+impl DaemonTurn {
+    pub const FIRST: Self = Self(std::num::NonZeroU64::MIN);
+
+    /// The turn of the daemon that takes over from this one.
+    #[must_use]
+    pub fn next(self) -> Self {
+        Self(self.0.saturating_add(1))
+    }
+}
+
+impl std::fmt::Display for DaemonTurn {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(formatter)
+    }
+}
+
+impl std::str::FromStr for DaemonTurn {
+    type Err = std::num::ParseIntError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        value.parse().map(Self)
+    }
+}
+
+/// One run of a daemon. Two runs that share a proof host the same sessions
+/// under the same names. Only the same run still has what a daemon keeps in
+/// memory alone: its counters, and what it would know had it arrived.
+///
+/// Never store or send this where a helper or a receipt compares a whole
+/// [`HostSessionProof`]; the turn goes beside it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DaemonRun {
+    #[serde(flatten)]
+    pub proof: HostSessionProof,
+    /// `None` for a daemon that names no turn. Those take a new proof at every
+    /// start, so the pair still tells their runs apart.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn: Option<DaemonTurn>,
+}
+
+impl From<HostSessionProof> for DaemonRun {
+    fn from(proof: HostSessionProof) -> Self {
+        Self { proof, turn: None }
     }
 }
 
