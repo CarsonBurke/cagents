@@ -1537,15 +1537,14 @@ impl Cagents {
     }
 
     /// Once the changes a held edit waits on are read, what opens it. Someone
-    /// who went on typing, pressing, scrolling or to another pane is not
-    /// brought back.
+    /// who went on typing, pressing or to another pane is not brought back;
+    /// one who only scrolled still waits for what they pressed.
     pub(in crate::app) fn held_edit_due(&mut self) -> Option<Task<Message>> {
         let held = (self.input_focus.held_edit.as_ref()).filter(|held| !held.released)?;
         if self.workspace.focused() != held.focused
             || self.window_exit.update_prepared
             || self.workspace_inputs_blocked()
             || self.input_focus.input_trace.pressed_since(held.since)
-            || self.input_focus.input_trace.scrolled_since(held.since)
         {
             self.input_focus.held_edit = None;
             return None;
@@ -1591,11 +1590,19 @@ impl Cagents {
             Some(format!("Still reading the changes to “{name}”"))
         } else {
             self.source_control_model(&worktree)
-                .is_some_and(|source| {
+                .filter(|source| {
                     matches!(source.data_state, crate::sidebar::SidebarDataState::Ready)
                         && source.failure().is_none()
                 })
-                .then(|| format!("No uncommitted changes to “{name}”"))
+                .map(|source| {
+                    // It may be a new file that wasn't listed.
+                    let kind = if source.omits_untracked() {
+                        "tracked"
+                    } else {
+                        "uncommitted"
+                    };
+                    format!("No {kind} changes to “{name}”")
+                })
         };
         if let Some(reason) = reason {
             self.status = Some(TransientNotice::success(
