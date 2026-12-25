@@ -442,9 +442,21 @@ impl ControlClient {
         std::collections::BTreeMap<crate::model::TerminalId, crate::agent::standing::Standing>,
         ControlError,
     > {
+        self.agent_standings_before(authority, None)
+    }
+
+    /// [`Self::agent_standings`], answered by `deadline` where there is one.
+    pub fn agent_standings_before(
+        &mut self,
+        authority: crate::agent_execution::Authority,
+        deadline: Option<Instant>,
+    ) -> Result<
+        std::collections::BTreeMap<crate::model::TerminalId, crate::agent::standing::Standing>,
+        ControlError,
+    > {
         use crate::agent::standing::Standing;
         Ok(self
-            .agents_doing(authority)?
+            .agents_doing_before(authority, deadline)?
             .into_iter()
             .filter_map(|agent| Some((agent.session, Standing::named(&agent.standing)?)))
             .collect())
@@ -456,12 +468,24 @@ impl ControlClient {
         &mut self,
         authority: crate::agent_execution::Authority,
     ) -> Result<Vec<crate::terminal_ipc::named::AgentStanding>, ControlError> {
+        self.agents_doing_before(authority, None)
+    }
+
+    fn agents_doing_before(
+        &mut self,
+        authority: crate::agent_execution::Authority,
+        deadline: Option<Instant>,
+    ) -> Result<Vec<crate::terminal_ipc::named::AgentStanding>, ControlError> {
         use crate::terminal_ipc::named::AgentStandings;
         if !self.supports(AgentStandings::CAPABILITY) {
             return Ok(Default::default());
         }
-        let authority = self.device_authority(authority)?;
-        let reply = self.request_named(AgentStandings { authority })?;
+        let authority = self.device_authority_before(authority, deadline)?;
+        let request = AgentStandings { authority };
+        let reply = match deadline {
+            Some(deadline) => self.request_named_until(request, deadline)?,
+            None => self.request_named(request)?,
+        };
         Ok(reply.unwrap_or_default().0)
     }
 
@@ -735,13 +759,21 @@ impl ControlClient {
         &mut self,
         authority: crate::agent_execution::Authority,
     ) -> Result<crate::agent_execution::Authority, ControlError> {
+        self.device_authority_before(authority, None)
+    }
+
+    fn device_authority_before(
+        &mut self,
+        authority: crate::agent_execution::Authority,
+        deadline: Option<Instant>,
+    ) -> Result<crate::agent_execution::Authority, ControlError> {
         let request = self.for_device_with(
             crate::terminal_ipc::ClientRequest::Agent {
                 authority,
                 operation: crate::agent_execution::Operation::List,
             },
             sign_here,
-            None,
+            deadline,
         )?;
         let crate::terminal_ipc::ClientRequest::Agent { authority, .. } = request else {
             unreachable!("device authority preserves an agent request")

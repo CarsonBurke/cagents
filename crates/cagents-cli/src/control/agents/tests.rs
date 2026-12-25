@@ -1768,6 +1768,194 @@ fn an_interrupt_says_what_it_withdrew_and_what_runs_next() {
 }
 
 #[test]
+fn an_interrupt_says_what_it_left_running_once_the_turn_has_ended() {
+    use cagents::agent::{
+        ActivityState,
+        background::{Background, Task, Tasks},
+        standing::Standing,
+    };
+    let sample = |state, standing, command: Option<&str>| {
+        let mut entry = super::super::sessions::tests::entry();
+        entry.state = state;
+        let mut member = super::super::sessions::tests::live(entry);
+        member.standing = standing;
+        member.background = command.map(|command| Background {
+            tasks: Tasks::new([Task::new(None, command, true)]),
+            ..Default::default()
+        });
+        member
+    };
+    // What is said, with how many times the agent was read.
+    let said = |samples: Vec<Member>, timeout| {
+        let mut reads = 0;
+        let member = once_interrupted(
+            |_| {
+                let member = samples.get(reads).or(samples.last()).cloned();
+                reads += 1;
+                member
+            },
+            Duration::ZERO,
+            timeout,
+        );
+        let (mut human, mut data) = ("Interrupted agent 1234".to_owned(), json!({}));
+        tell_left_running(&mut human, &mut data, member.as_ref(), 0);
+        (human, data, reads)
+    };
+    let long = Duration::from_secs(60);
+    let stopping = || sample(ActivityState::Working, Some(Standing::Stopping), None);
+    let idle = || sample(ActivityState::Idle, Some(Standing::Idle), None);
+    let left = |standing| sample(ActivityState::LeftRunning, standing, Some("npm run dev"));
+    let says = "A background command is still running: npm run dev";
+
+    // The turn ends, and only then is what still runs known.
+    let (human, data, reads) = said(
+        vec![stopping(), idle(), left(Some(Standing::Background))],
+        long,
+    );
+    assert_eq!(human, format!("Interrupted agent 1234\n{says}"));
+    assert_eq!(
+        data,
+        json!({"standing": Standing::Background.name(), "background": says})
+    );
+    assert_eq!(reads, 3);
+
+    // A turn that waited for the command no longer does once it ended.
+    let waiting = sample(
+        ActivityState::Background,
+        Some(Standing::Background),
+        Some("npm run dev"),
+    );
+    let (human, ..) = said(vec![waiting, left(Some(Standing::Background))], long);
+    assert_eq!(human, format!("Interrupted agent 1234\n{says}"));
+
+    // A daemon that predates standings.
+    let working = |standing| sample(ActivityState::Working, standing, None);
+    let (human, data, _) = said(vec![working(None), left(None)], long);
+    assert_eq!(human, format!("Interrupted agent 1234\n{says}"));
+    assert_eq!(data, json!({"background": says}));
+
+    // A saved request is named ahead of the turn that was told to stop.
+    let hidden = || working(Some(Standing::Approval));
+    let (human, _, reads) = said(
+        vec![hidden(), hidden(), left(Some(Standing::Background))],
+        long,
+    );
+    assert_eq!(human, format!("Interrupted agent 1234\n{says}"));
+    assert_eq!(reads, 3);
+
+    // Nothing left, other work under way, or an agent that can't be read.
+    for (samples, count) in [
+        (vec![idle()], 2),
+        (vec![working(Some(Standing::Working))], 2),
+        (Vec::new(), 1),
+    ] {
+        let (human, data, reads) = said(samples, long);
+        assert_eq!(human, "Interrupted agent 1234");
+        assert!(data.get("background").is_none(), "{data}");
+        assert_eq!(reads, count);
+    }
+
+    let (human, data, _) = said(vec![stopping()], Duration::ZERO);
+    assert_eq!(
+        human,
+        "Interrupted agent 1234\nIt was told to stop, and its turn hasn't ended yet."
+    );
+    assert_eq!(data["standing"], Standing::Stopping.name());
+
+    // Once it can't be read any more, what was read last is told.
+    let mut samples = [stopping()].into_iter();
+    let last = once_interrupted(|_| samples.next(), Duration::ZERO, long);
+    assert_eq!(last, Some(stopping()));
+}
+
+/// A service that stops answering, at either of the two reads, holds up an
+/// interrupt that worked no longer than its look-again may take. It isn't
+/// asked again, and no other is started for it.
+#[test]
+fn an_interrupt_waits_only_briefly_for_a_service_that_stopped_answering() {
+    use cagents::{
+        agent::{
+            ActivityState,
+            background::{Background, Task, Tasks},
+        },
+        agent_execution::directory::Sessions,
+        terminal::ipc::capabilities::Capabilities,
+    };
+    use std::io::Read as _;
+
+    let mut entry = super::super::sessions::tests::entry();
+    entry.state = ActivityState::LeftRunning;
+    let agent = entry.delegation.as_ref().unwrap().agent;
+    let mut member = super::super::sessions::tests::live(entry);
+    member.background = Some(Background {
+        tasks: Tasks::new([Task::new(None, "npm run dev", true)]),
+        ..Default::default()
+    });
+    for listed in [None, Some(member)] {
+        let (client, mut stream) = UnixStream::pair().unwrap();
+        let sessions = listed.clone();
+        let service = thread::spawn(move || {
+            let hello: ClientEnvelope = read_frame(&mut stream).unwrap().unwrap();
+            let welcome = ServerEnvelope {
+                version: PROTOCOL_VERSION,
+                request_id: Some(hello.request_id),
+                proof: proof(),
+                message: ServerMessage::Response {
+                    response: connected(),
+                },
+            };
+            let offer = Capabilities::only(Capability::AgentStandings);
+            write_frame(&mut stream, &offer.with_frame(welcome)).unwrap();
+            if let Some(member) = sessions {
+                answer(
+                    &mut stream,
+                    |request| {
+                        matches!(
+                            request,
+                            ClientRequest::Agent {
+                                operation: Operation::Sessions(Scope::All),
+                                ..
+                            }
+                        )
+                    },
+                    ServerResponse::Agent(Reply::Sessions(Sessions {
+                        caller: None,
+                        scope: Scope::All,
+                        sessions: vec![member],
+                    })),
+                );
+            }
+            // The next request gets no answer, and then the caller is gone.
+            let mut unanswered = Vec::new();
+            stream.read_to_end(&mut unanswered).unwrap();
+            assert!(!unanswered.is_empty());
+        });
+
+        let mut session = Session::new(&ServiceRequestContext::capture());
+        session.connection = Some(ControlClient::from_stream(client).unwrap());
+        let started = Instant::now();
+        let mut reads = 0;
+        let last = once_interrupted(
+            |deadline| {
+                reads += 1;
+                session.members_before(&[agent], Some(deadline)).pop()
+            },
+            Duration::ZERO,
+            Duration::from_millis(300),
+        );
+        assert!(started.elapsed() < IO_TIMEOUT, "{:?}", started.elapsed());
+        assert_eq!(reads, 1);
+        // What the first read said is still told.
+        assert_eq!(last, listed);
+        assert!(session.connection.is_none());
+        let deadline = Instant::now() + Duration::from_secs(60);
+        assert!(session.members_before(&[agent], Some(deadline)).is_empty());
+        assert!(session.connection.is_none(), "it started none");
+        service.join().unwrap();
+    }
+}
+
+#[test]
 fn an_interrupting_prompt_that_stopped_nothing_is_not_to_be_retried() {
     let run = cagents::model::RunId::new();
     let message = format!(
