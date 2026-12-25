@@ -4133,6 +4133,7 @@ fn settled_decline_only_note(state: State, has_actions: bool) -> String {
         )
     }
 }
+#[cfg(test)]
 fn requests_lines(agent: AgentId, requests: &[cagents::chat::Request], handles: Handles) -> String {
     requests_lines_for_run(agent, requests, None, handles)
 }
