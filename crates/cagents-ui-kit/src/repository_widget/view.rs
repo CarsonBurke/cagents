@@ -626,10 +626,14 @@ fn file_chrome<'a, M: Clone + 'a>(
             )
             .chord(chords.save.clone())
             .selected(runtime.is_dirty())
-            .on_press_maybe(runtime.can_save().then(|| RepositoryAction::Save {
-                card,
-                overwrite: false,
-            }))
+            .on_press_maybe(
+                (runtime.can_save() && !runtime.has_editor_recovery()).then(|| {
+                    RepositoryAction::Save {
+                        card,
+                        overwrite: false,
+                    }
+                }),
+            )
             .into()
         });
         // A note's only way to a file of its own is also listed by name

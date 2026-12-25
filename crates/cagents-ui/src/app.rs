@@ -2584,6 +2584,10 @@ impl Application for Cagents {
             self.notices
                 .record(TransientNotice::warning(Raised::Background, notice));
         }
+        while let Some(notice) = crate::editor::unsaved::take_notice() {
+            self.notices
+                .record(TransientNotice::warning(Raised::Background, notice));
+        }
         // An update can run inside another's admission, before that one's
         // handler: its postlude answers only for its own messages.
         let enclosing_scope_changed = std::mem::take(&mut self.attention_scope_changed);

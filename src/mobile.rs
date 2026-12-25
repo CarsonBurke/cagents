@@ -9,6 +9,17 @@ pub mod phones;
 pub mod push;
 pub mod reach;
 
+/// What tells this computer from another one that reads the same home folder.
+pub fn machine_id() -> Option<String> {
+    #[cfg(target_os = "linux")]
+    if let Ok(id) = std::fs::read_to_string("/etc/machine-id")
+        && !id.trim().is_empty()
+    {
+        return Some(id.trim().to_owned());
+    }
+    host_name()
+}
+
 /// This computer's host name.
 pub fn host_name() -> Option<String> {
     let mut buffer = [0u8; 256];

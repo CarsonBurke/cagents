@@ -3609,6 +3609,8 @@ fn references_support_explicit_position_and_line_previews() {
     .unwrap();
     let binary_path = directory.path().join("blob.bin");
     std::fs::write(&binary_path, b"\x00\x01binary\nline two\n").unwrap();
+    let marked_path = directory.path().join("marked.rs");
+    std::fs::write(&marked_path, "\u{feff}  use a::b;\n").unwrap();
     let generation = app.lsp.generation();
 
     // Context-menu Find references passes an explicit position distinct from the caret.
@@ -3641,6 +3643,7 @@ fn references_support_explicit_position_and_line_previews() {
             range: LspRange::new(LspPosition::new(0, 0), LspPosition::new(0, 4)),
             coordinates: LspCoordinates::Utf16,
         },
+        location_at(&marked_path, 0, 3),
     ];
     let task = app.update(Message::Lsp(
         generation,
@@ -3679,6 +3682,11 @@ fn references_support_explicit_position_and_line_previews() {
     assert_eq!(
         list.items[2].preview, None,
         "binary files do not produce bogus line previews"
+    );
+    assert_eq!(
+        list.items[3].preview.as_deref(),
+        Some("use a::b;"),
+        "the byte order mark is no part of the first line"
     );
 
     // Format helper trims whitespace, strips controls, and bounds huge lines.
@@ -6920,6 +6928,30 @@ fn window_shutdown_retries_a_session_that_was_captured_but_not_written() {
             .paths,
         vec![PathBuf::from("/workspace/a.rs")]
     );
+}
+
+/// A save that stopped with the app left a version nothing makes up for.
+#[test]
+fn what_a_stopped_save_left_is_told_at_the_next_start() {
+    if cagents_ui_kit::repository_widget::test_support::isolated_test(
+        "app::tests::what_a_stopped_save_left_is_told_at_the_next_start",
+    ) {
+        return;
+    }
+    let directory = tempfile::tempdir().unwrap();
+    let (file, copies) = (
+        directory.path().join("file"),
+        directory.path().join("copies"),
+    );
+    std::fs::write(&file, "text").unwrap();
+    let left = cagents_ui_kit::editor::retained_save::leave_for_test(&copies, &file);
+    let start = cagents_ui_kit::editor::unsaved::keep_in(copies).expect("nothing is kept yet");
+    start.join().unwrap();
+    let mut app = editor();
+    drop(app.update(Message::ToggleTabFocus));
+    let told = cagents_ui_kit::ui_controls::display_path(&left);
+    assert!(app.notice.as_deref().unwrap().contains(&*told));
+    assert!(left.exists());
 }
 
 #[test]

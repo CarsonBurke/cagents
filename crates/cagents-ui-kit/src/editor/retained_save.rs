@@ -17,8 +17,8 @@
 //! between the two, and stays so when the app stops there; the text is then in
 //! the private folder.
 //!
-//! Nothing finds a folder left by a stop at the next start: it stays, named
-//! `.cagents-save-*`, until a person removes it.
+//! What a stop leaves in the private folder, named `.cagents-save-*`, is found
+//! again at the next start: see the `left_behind` module.
 //!
 //! Neither path can exclude a noncooperating writer holding an already-open file
 //! descriptor after the final content/metadata fence. The protected INTERNAL
@@ -33,6 +33,11 @@ use crate::{
     recovery_authority::{RecoveryAuthority, RecoverySlot},
     repository::editor_file::KEPT_ANOTHER_VERSION,
 };
+
+mod left_behind;
+#[cfg(any(test, feature = "test-support"))]
+pub use left_behind::leave_for_test;
+pub(super) use left_behind::settle;
 
 #[derive(Debug, Clone, thiserror::Error)]
 pub enum RetainedSaveError {
@@ -621,6 +626,8 @@ struct Holding {
     // Directory durability is an observation, separate from live namespace
     // and content custody. Only unresolved artifacts retain authority.
     directory_warnings: Vec<String>,
+    /// Tells the next start of this folder, for as long as it is there.
+    record: Option<left_behind::SaveRecord>,
 }
 impl Holding {
     fn create(
@@ -663,6 +670,7 @@ impl Holding {
             slot: Some(slot),
             files: vec![source],
             directory_warnings,
+            record: None,
         })
     }
     fn root(&self) -> &Root {
@@ -775,7 +783,14 @@ impl Holding {
             self.directory_warnings
                 .push(format!("source directory durability unconfirmed: {error}"));
         }
+        self.forget_record();
         Ok(())
+    }
+    /// Once the folder is gone.
+    fn forget_record(&mut self) {
+        if let Some(record) = self.record.take() {
+            record.forget();
+        }
     }
     fn location(&self) -> String {
         format!(
@@ -847,6 +862,7 @@ fn publish_with_hooks(
     );
     let result = with_directory_warnings(result, std::mem::take(&mut holding.directory_warnings));
     if holding.publication.is_removed() {
+        holding.forget_record();
         return result.map(|durability| (durability, published_revision));
     }
     // Publication cleanup may have acquired an unexpected entry. Preserve the
@@ -907,6 +923,10 @@ fn publish_in_holding(
     // Pin the actual O_WRONLY created inode before ownership/ACL/write/sync or
     // readable-open can fail. Never depend on later successful preparation.
     let mut temporary = holding.keep_file(temporary)?;
+    let new = blake3::hash(bytes);
+    // Before the text goes in, so that a stop can't leave any unrecorded.
+    holding.record =
+        left_behind::SaveRecord::keep(holding, parent, name, &temporary_name, baseline.hash, new);
     let mut temporary_baseline = None;
     let mut readable_temporary = None;
     let prepare = (|| {
@@ -961,7 +981,7 @@ fn publish_in_holding(
         if !same_file(&written, &opened) || full_version(&written) != full_version(&opened) {
             return Err(changed());
         }
-        let mut prepared = SaveBaseline::capture(readable, Some(blake3::hash(bytes)))?;
+        let mut prepared = SaveBaseline::capture(readable, Some(new))?;
         prepared.hash_limit = bytes.len() as u64;
         prepared.verify(readable, false)?;
         temporary_baseline = Some(prepared);
@@ -1296,7 +1316,7 @@ fn move_then_publish(
     baseline: &SaveBaseline,
     after_acquire: impl FnOnce(&Root, &Root) -> io::Result<()>,
 ) -> Result<Displaced<'static>, FileIoError> {
-    let previous = OsStr::new("previous");
+    let previous = OsStr::new(left_behind::PREVIOUS);
     if let Err(error) =
         fs_safety::rename_new_between(parent, name.as_os_str(), holding.root(), previous)
     {
