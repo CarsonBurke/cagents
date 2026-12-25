@@ -902,13 +902,14 @@ because the workflow only admits commits in main's history.
 3. Once the workflow has left the draft, `mise run release -- rehearse
    VERSION --from-draft` rehearses the in-app update to it, as
    [Publishing](#publishing) describes. It refuses while the tag's workflow
-   run is still going, or if it did not succeed. The build host downloads the
-   draft itself, so `gh` there must be logged in with access to the
-   repository's drafts (push access). It serves the draft in a file feed under
-   its published names, so the published build reads the same metadata names,
-   signatures and bridges it will read from GitHub. A pass records the
-   SHA-256 of the draft's own metadata, which names every file's digest, the
-   release it updated from, and the harness commit.
+   run is still going, or if it did not succeed, and then names the jobs that
+   ended it and the `gh run rerun RUN_ID --failed` that runs those again. The
+   build host downloads the draft itself, so `gh` there must be logged in with
+   access to the repository's drafts (push access). It serves the draft in a
+   file feed under its published names, so the published build reads the same
+   metadata names, signatures and bridges it will read from GitHub. A pass
+   records the SHA-256 of the draft's own metadata, which names every file's
+   digest, the release it updated from, and the harness commit.
 
    For a rehearsal fix made after cutting the draft, append
    `--harness SHA`, using the full SHA of a commit on `origin/main`
@@ -979,17 +980,21 @@ The workflow's jobs:
   version metadata, launcher, bundled archive and installer), and reuse it
   without rebuilding when every check passes. When no valid prepared artifact
   exists, they export the admitted commit on an Apple Silicon runner, build and
-  smoke-test the archive and verify the disk image. If `macos-15` runner
-  acquisition is cancelled by GitHub capacity constraints,
-  **build-macos-fallback** automatically runs on `macos-14` (reusing any
-  completed shards or prepared bundle) so the release still completes without
-  manual reruns. The artifact contains the archive, installer, checksums, and
-  both disk image names. The app bundle uses macOS ad hoc code signing.
+  smoke-test the archive and verify the disk image. When GitHub has no
+  `macos-15` runner to give, it ends the job after about 15 minutes, and
+  **build-macos-fallback** runs on `macos-26`, reusing the shards if both are
+  complete, or the prepared bundle. It does not run after a step failed. The
+  whole run still ends as failed, though its release is complete; `rehearse
+  --from-draft` and `publish --actions` look at the jobs. If there is no
+  `macos-26` runner either, rerun the failed jobs later. The artifact contains
+  the archive, installer, checksums, and both disk image names. The app bundle
+  uses macOS ad hoc code signing.
 - **files** has no signing secrets. It takes both artifacts by ID, and makes and
   checks the [file lists and pieces](#file-lists-and-pieces) of both platforms.
-  A manual Release run does the same with what it built, so a fault in them
-  shows before a tag is pushed. It keeps nothing, and makes them of the Linux
-  archive alone when the run has no Apple Silicon one.
+  A manual Release run does the same with what it built, and `publish --actions`
+  pushes no tag of a commit that didn't pass there, so a fault in them shows
+  before a tag is pushed. That run keeps nothing, and makes them of the Linux
+  archive alone when it has no Apple Silicon one.
 - **sign** takes the three artifacts by ID and verifies them as one inventory
   before signing its metadata. The `release` environment exposes `RELEASE_SIGNING_KEY`
   to this job's signing step on `v*` tags. The step uses memory-backed storage

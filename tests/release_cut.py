@@ -1966,9 +1966,10 @@ exec /usr/bin/git "$@"
         url = "https://github.com/CarsonBurke/cagents/actions/runs/7"
         for run, said in ((f'[{{"status": "in_progress", "conclusion": "", "url": "{url}"}}]',
                            f"the release workflow run of v0.2.4 is still in_progress: its draft is not finished yet ({url})"),
-                          (f'[{{"status": "completed", "conclusion": "failure", "url": "{url}"}}]',
-                           f"the release workflow run of v0.2.4 ended failure, so its draft may be incomplete or "
-                           f"unverified; rerun its failed jobs ({url})"),
+                          (f'[{{"databaseId": 7, "status": "completed", "conclusion": "failure", "url": "{url}"}}]',
+                           f"the release workflow run of v0.2.4 ended failure, so its draft is missing, or may be "
+                           f"incomplete or unverified; rerun its failed jobs: gh run rerun 7 --failed "
+                           f"-R CarsonBurke/cagents ({url})"),
                           ("[]", "no release workflow run of v0.2.4 is found")):
             runs.write_text(run)
             for command in (("rehearse", "0.2.4", "--from-draft"), ("publish", "0.2.4", "--actions", "--yes")):
@@ -2219,6 +2220,40 @@ exec /usr/bin/git "$@"
         self.assertEqual(self.git("rev-parse", "v0.2.4^{commit}"), self.fix)
         self.assertNotIn("Selected GitHub Actions qualified commit", waited.stdout)
         self.assertFalse(any("release.yml/runs" in line for line in self.log("gh.log")))
+
+    def test_a_run_that_got_no_mac_runner_is_named_until_the_fallback_left_a_draft(self):
+        """GitHub ends the job as cancelled and the run as failed, with or without a fallback that worked."""
+        self.drafted()
+        (self.root / "runs").write_text(json.dumps([{"databaseId": 77, "status": "completed", "conclusion": "failure",
+                                                     "url": "https://github.com/CarsonBurke/cagents/actions/runs/77"}]))
+
+        def jobs(fallback, draft):
+            (self.root / "run-jobs-77").write_text(json.dumps({"jobs": [
+                {"name": "Qualify the Linux bundle", "status": "completed", "conclusion": "success", "steps": [{}]},
+                {"name": "Qualify the Apple Silicon bundle", "status": "completed", "conclusion": "cancelled", "steps": []},
+                {"name": "Qualify the Apple Silicon bundle (fallback)", "status": "completed", "conclusion": fallback,
+                 "steps": []},
+                {"name": "Leave the release as a draft", "status": "completed", "conclusion": draft, "steps": []}]}))
+
+        jobs("cancelled", "skipped")
+        said = ('the release workflow run of v0.2.4 ended failure ("Qualify the Apple Silicon bundle" got no runner, '
+                '"Qualify the Apple Silicon bundle (fallback)" got no runner), so its draft is missing')
+        self.assertIn(said, self.release("rehearse", "0.2.4", "--from-draft").stderr)
+        # Nothing was signed, so there is no draft either: publish says why, and what runs the jobs again.
+        self.state("none")
+        sha = self.git("rev-parse", "v0.2.4^{commit}")
+        (self.root / "statuses").mkdir()
+        (self.root / "statuses" / sha).write_text(json.dumps(
+            {"sha": sha, "statuses": [{"context": "cagents/fw16-tests", "state": "success"}]}))
+        refused = self.release("publish", "0.2.4", "--actions", "--yes")
+        self.assertEqual(refused.returncode, 1)
+        self.assertIn(f"v0.2.4 is pushed and has no draft yet: {said}", refused.stderr)
+        self.assertIn("gh run rerun 77 --failed -R CarsonBurke/cagents", refused.stderr)
+
+        self.state("draft")
+        jobs("success", "success")
+        accepted = self.release("rehearse", "0.2.4", "--from-draft")
+        self.assertEqual(accepted.returncode, 0, accepted.stderr)
 
     def test_draft_accepts_cancelled_run_when_fallback_and_publish_succeeded(self):
         self.drafted()

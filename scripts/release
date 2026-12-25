@@ -1686,11 +1686,12 @@ release_state() {
 }
 
 # Why TAG's draft is not ready yet, if it is not: the release workflow run of
-# the tag must have finished and succeeded, or (when macOS runner capacity
-# cancelled the primary job and the fallback finished the release) its publish
-# job must have completed and succeeded with no failed jobs.
+# the tag must have finished and succeeded. A run in which GitHub had no runner
+# for a Mac job never succeeds, even once the fallback finished the release; the
+# job itself is cancelled, not failed, so such a run counts when its publish job
+# succeeded and none failed.
 draft_not_ready() {
-    local runs run_id status conclusion url jobs
+    local runs run_id status conclusion url jobs ended
     runs=$(gh run list -R "$GITHUB_REPOSITORY" --workflow release.yml --branch "$TAG" --event push --limit 1 \
         --json databaseId,status,conclusion,url) || { printf 'cannot read the release workflow run of %s' "$TAG"; return; }
     run_id=$(jq -r '.[0].databaseId // ""' <<< "$runs")
@@ -1701,19 +1702,22 @@ draft_not_ready() {
         printf 'no release workflow run of %s is found, so its draft was not left by the workflow' "$TAG"
     elif [[ $status != completed ]]; then
         printf 'the release workflow run of %s is still %s: its draft is not finished yet (%s)' "$TAG" "$status" "$url"
-    elif [[ $conclusion == cancelled && $run_id =~ ^[1-9][0-9]*$ ]]; then
-        if jobs=$(gh api --method GET "repos/$GITHUB_REPOSITORY/actions/runs/$run_id/jobs" -F per_page=100 2>/dev/null) \
-            && jq -e '
+    elif [[ $conclusion != success ]]; then
+        jobs=$(gh api --method GET "repos/$GITHUB_REPOSITORY/actions/runs/$run_id/jobs" -F per_page=100 2>/dev/null) || jobs=
+        if jq -e '
                 ([.jobs[] | select(.name == "Leave the release as a draft" and .status == "completed" and .conclusion == "success")] | length == 1)
                 and ([.jobs[] | select(.conclusion == "failure")] | length == 0)
             ' <<< "$jobs" >/dev/null 2>&1; then
             return 0
         fi
-        printf 'the release workflow run of %s ended %s, so its draft may be incomplete or unverified; rerun its failed jobs (%s)' \
-            "$TAG" "$conclusion" "$url"
-    elif [[ $conclusion != success ]]; then
-        printf 'the release workflow run of %s ended %s, so its draft may be incomplete or unverified; rerun its failed jobs (%s)' \
-            "$TAG" "$conclusion" "$url"
+        # A cancelled job without a step, in a run nobody cancelled, never had a runner.
+        ended=$(jq -r --arg run "$conclusion" '
+            [.jobs[] | select(.conclusion | IN("failure", "cancelled", "timed_out"))
+                | "\"\(.name)\" " + if $run == "failure" and .conclusion == "cancelled" and (.steps // [] | length) == 0
+                    then "got no runner" else "ended \(.conclusion)" end]
+            | if length == 0 then "" else " (\(join(", ")))" end' <<< "$jobs" 2>/dev/null) || ended=
+        printf 'the release workflow run of %s ended %s%s, so its draft is missing, or may be incomplete or unverified; rerun its failed jobs: gh run rerun %s --failed -R %s (%s)' \
+            "$TAG" "$conclusion" "$ended" "$run_id" "$GITHUB_REPOSITORY" "$url"
     fi
 }
 

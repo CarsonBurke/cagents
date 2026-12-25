@@ -151,10 +151,8 @@ class ReleaseWorkflow(unittest.TestCase):
         self.assertIn("needs.admit.result == 'success' && needs.admit.outputs.sign == 'true'", macos)
         self.assertIn("needs.qualify.result == 'success' && inputs.verify_macos", macos)
         self.assertIn("needs: [admit, qualify, build-macos-shard, build-macos]", macos_fallback)
-        self.assertIn("runs-on: macos-14", macos_fallback)
+        self.assertIn("runs-on: macos-26", macos_fallback)
         self.assertIn("!cancelled()", macos_fallback)
-        self.assertIn("(needs.build-macos-shard.result == 'cancelled' || needs.build-macos.result == 'cancelled')",
-                      macos_fallback)
         self.assertIn("ref: ${{ needs.admit.outputs.commit || needs.qualify.outputs.commit }}", macos_fallback)
         self.assertNotIn("RELEASE_SIGNING_KEY", macos_fallback)
         self.assertRegex(workflow(), r"(?m)^      verify_macos:\n        description: .+\n"
@@ -162,6 +160,42 @@ class ReleaseWorkflow(unittest.TestCase):
         self.assertIn("github.event_name == 'push'", sign)
         self.assertIn("needs: [admit, sign]", release_jobs["publish"])
         self.assertIn("  cancel-in-progress: false\n", workflow())
+
+    def test_the_mac_fallback_runs_for_want_of_a_runner_and_not_after_a_failed_step(self):
+        release_jobs = jobs()
+        condition = " ".join(release_jobs["build-macos-fallback"].split("    if: >-\n", 1)[1]
+                             .split("    runs-on:", 1)[0].split())
+        for name, value in ((r"&&", " and "), (r"\|\|", " or "), (r"!(?!=)", " not "), (r"\binputs\.verify_macos\b", "True"),
+                            (r"needs\.([\w-]+)\.result", r"result['\1']"),
+                            (r"needs\.([\w-]+)\.outputs\.(\w+)", r"outputs.get('\1.\2', '')")):
+            condition = re.sub(name, value, condition)
+
+        def runs(shard, bundle, *failed, cancelled=False):
+            return eval(condition, {"cancelled": lambda: cancelled, "outputs": dict.fromkeys(failed, "true"), "result": {
+                "admit": "skipped", "qualify": "success", "build-macos-shard": shard, "build-macos": bundle}})
+
+        # GitHub gives a job without a runner the same result as a failed one, or, it says, `cancelled`.
+        for lost in ("failure", "cancelled"):
+            self.assertTrue(runs(lost, "skipped"))
+            self.assertTrue(runs("success", lost))
+            self.assertTrue(runs("skipped", lost))
+            self.assertFalse(runs(lost, "skipped", cancelled=True))
+        self.assertFalse(runs("success", "success"))
+        for shard in ("ui", "core"):
+            self.assertFalse(runs("failure", "skipped", f"build-macos-shard.failed_{shard}"))
+        self.assertFalse(runs("success", "failure", "build-macos.failed"))
+
+        # The outputs come from a last step that runs only after a failed one, each shard's under its own name:
+        # shards that set one name would overwrite each other.
+        shard, bundle = release_jobs["build-macos-shard"], release_jobs["build-macos"]
+        for name in ("ui", "core"):
+            self.assertIn(f"      failed_{name}: ${{{{ steps.failed.outputs.{name} }}}}\n", shard)
+        self.assertIn("      failed: ${{ steps.failed.outputs.failed }}\n", bundle)
+        for job, setting in ((shard, 'echo "$SHARD=true" >> "$GITHUB_OUTPUT"'),
+                             (bundle, "echo 'failed=true' >> \"$GITHUB_OUTPUT\"")):
+            last = job.rsplit("      - name: ", 1)[1]
+            self.assertIn("        id: failed\n        if: failure()\n", last)
+            self.assertIn(f"        run: {setting}\n", last)
 
     def test_a_dispatched_run_builds_the_commit_it_names_and_only_once_it_is_admitted(self):
         self.assertIn("\nrun-name: ${{ inputs.commit && format('Qualify {0}', inputs.commit) || '' }}\n", workflow())
