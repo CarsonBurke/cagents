@@ -831,15 +831,23 @@ impl<'a, E: ProcessExecutor> Stashes<'a, E> {
             .cloned()
             .collect::<BTreeSet<_>>();
         let within = self.listing(&["ls-files", "--stage", "-z"], &folders, cancellation)?;
-        if let Some(path) = at
+        for path in at
             .into_iter()
             .filter_map(|at| RepoPath::parse(at).ok())
             .chain(listed_submodules(&within))
-            .find(|at| {
-                let git = self.worktree.join(at.as_path()).join(".git");
-                git.symlink_metadata().is_ok()
-            })
         {
+            let git = self.worktree.join(path.as_path()).join(".git");
+            if git.symlink_metadata().is_err() {
+                continue;
+            }
+            // Git restores files it tracks beside another repository's own.
+            if !folders.contains(&path) {
+                let at = BTreeSet::from([path.clone()]);
+                let tracked = self.listing(&["ls-files", "--stage", "-z"], &at, cancellation)?;
+                if !tracked.is_empty() && listed_submodules(&tracked).all(|at| at != path) {
+                    continue;
+                }
+            }
             return Ok(Some(repository_in_the_way("Restoring", &path)));
         }
         // Git doesn't list what is in a submodule that isn't checked out.
@@ -869,12 +877,20 @@ impl<'a, E: ProcessExecutor> Stashes<'a, E> {
             arguments.push("HEAD");
             self.read(&arguments, cancellation)
         };
-        // A submodule that is left alone clashes only once it is staged.
-        let unstaged = differing_here(&["--ignore-submodules=none"])?;
+        // A submodule that is left alone clashes only once it is staged, and
+        // so does one that was moved away, which leaves nothing to lose.
+        let unstaged =
+            paths(&differing_here(&["--ignore-submodules=none"])?).collect::<BTreeSet<_>>();
+        let tree = ["ls-tree", "-z", "--full-tree", "HEAD"];
+        let submodules = listed_submodules(&self.listing(&tree, &unstaged, cancellation)?)
+            .collect::<HashSet<_>>();
         let staged = differing_here(&["--cached", "--ignore-submodules=none"])?;
-        let mut here = paths(&unstaged)
-            .filter(|path| {
-                !left_alone.contains(path) || !matches!(self.obstacle(path), Some(Obstacle::Folder))
+        let mut here = unstaged
+            .into_iter()
+            .filter(|path| match self.obstacle(path) {
+                Some(Obstacle::Folder) => !left_alone.contains(path),
+                Some(Obstacle::File(_)) => true,
+                None => !submodules.contains(path),
             })
             .chain(paths(&staged));
         let above = changes

@@ -480,7 +480,34 @@ fn a_submodule_where_the_stash_has_a_file_is_never_lost() {
         assert_eq!(fixture.read("sub/new").as_deref(), Some("only here\n"));
         assert!(sub.join(".git").is_dir());
         assert_eq!(fixture.messages(), ["file"]);
+
+        // Doing as it says is enough.
+        fs::rename(&sub, &aside).unwrap();
+        assert!(applied(&fixture.restore(&stash)));
+        assert_eq!(fixture.read("sub").as_deref(), Some("a file now\n"));
+        assert!(aside.join(".git").is_dir());
+        assert!(fixture.list().is_empty());
     }
+}
+
+#[test]
+fn a_tracked_file_beside_another_repository_comes_back() {
+    let fixture = Fixture::new();
+    let folder = fixture.work.join("folder");
+    fs::create_dir(&folder).unwrap();
+    fixture.write("folder/file", "one\n");
+    git(&fixture.work, &["add", "folder"]);
+    git(&fixture.work, &["commit", "-m", "folder"]);
+    git(&folder, &["init"]);
+    git(&folder, &["commit", "--allow-empty", "-m", "its own"]);
+    fixture.write("folder/file", "two\n");
+    assert!(applied(&fixture.push("file")));
+
+    let stash = fixture.list().remove(0);
+    assert!(applied(&fixture.restore(&stash)));
+    assert_eq!(fixture.read("folder/file").as_deref(), Some("two\n"));
+    assert!(folder.join(".git").is_dir());
+    assert!(fixture.list().is_empty());
 }
 
 #[test]
