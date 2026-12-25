@@ -335,19 +335,22 @@ Sending a message or closing the chat keeps it from being asked to finish, and
 once it works again Stop stops it as usual. The message goes to an account with
 usage left, and takes the chat there. With none left it stays in the composer,
 and the chat waits for you to send it. A message you lined up before the account
-ran out comes instead of the stopped turn too. If the window holding that
-message hasn't sent it within five minutes, or no window is open, the chat is
-asked to finish the stopped turn first. If the chat's process has already ended
-by then, the chat still arrives under the other account and waits for you there,
-or is closed there; a message sent in that moment is refused and stays in the
-composer. The chat does not return to an account before that account's usage
-does. If the other account can't run it just then, the chat is opened again where
-it was. The conversation of an agent's run is opened again by the next attempt.
-The move is tried up to four times in all, or ten for an agent's run, with a
-longer pause after each. An automation's run whose process has already ended is
-tried again every five minutes, for up to a day. Each time, an account that
-hasn't failed yet goes first while one has usage left. A message you write while a move fails ends the
-attempts. A chat that said when it continues tries again then.
+ran out comes instead of the stopped turn too, also if you closed its window
+since: open it again and the message goes first. If the window stays closed, or
+an open one hasn't sent the message, for five minutes from when the chat could
+go on, the chat is asked to finish the stopped turn first. **Start now** and
+**Try now** don't wait for the message. If the chat's process has already ended
+by the time you send a message, the chat still arrives under the other account
+and waits for you there, or is closed there; a message sent in that moment is
+refused and stays in the composer. The chat does not return to an account
+before that account's usage does. If the other account can't run it just then,
+the chat is opened again where it was. The conversation of an agent's run is
+opened again by the next attempt. The move is tried up to four times in all, or
+ten for an agent's run, with a longer pause after each. An automation's run
+whose process has already ended is tried again every five minutes, for up to a
+day. Each time, an account that hasn't failed yet goes first while one has usage
+left. A message you write while a move fails ends the attempts. A chat that said
+when it continues tries again then.
 
 A chat whose sign-in ran out during a turn never moves by itself. Beside **Sign
 in again** it offers **Continue on** another account that has usage left, or
