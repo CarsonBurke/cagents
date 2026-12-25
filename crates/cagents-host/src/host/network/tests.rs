@@ -537,3 +537,36 @@ fn what_keeps_a_version_away_is_told_to_those_who_wait_for_it() {
     // It runs already.
     assert_eq!(shown(Some("0.2.20"), Preparing::OFFLINE), (false, false));
 }
+
+#[test]
+fn a_second_update_during_trial_asks_supervisor_to_keep_now() {
+    let mut world = World::new().goes_on_as(1);
+    world.supervisor().healthy();
+    world.network.press("0.2.22", true, false).unwrap();
+    let shown = world.step();
+    assert_eq!(shown.here.updating, some("0.2.22"));
+    assert!(
+        world.supervisor().keep_requested(),
+        "a wanted newer version during trial must request keep_now instead of stalling 60s"
+    );
+
+    // Once keep finishes and selects 0.2.21, wait_until_selected wakes and proceeds.
+    let install = world.network.install.clone();
+    let tree = world.trees[1].clone();
+    let handle = world.network.handle.clone();
+    let host = Arc::clone(&world.host);
+    let network = Arc::new(Mutex::new(world.network));
+    let selector = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(20));
+        let lock = install.lock().unwrap();
+        install.keep(&lock, &tree).unwrap();
+        handle.changed().notify();
+    });
+    let selected = wait_until_selected(&host, &network, &host_handle(&network), &|| false);
+    selector.join().unwrap();
+    assert_eq!(selected, Ok(true));
+}
+
+fn host_handle(network: &Mutex<Network>) -> Handle {
+    lock(network).handle.clone()
+}
