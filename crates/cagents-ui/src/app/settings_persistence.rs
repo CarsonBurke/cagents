@@ -338,7 +338,20 @@ impl Cagents {
     }
 
     pub(super) fn capture_window_view(&self) -> WindowView {
-        let mut view = WindowView {
+        let mut view = self.capture_view_but_strip();
+        // The workspace's camera is not the scope's under it.
+        view.scroll_strip(
+            self.slots_ui.installed,
+            self.durable.active_channel,
+            self.active_workspace.as_deref(),
+            self.workspace.camera().offset(),
+        );
+        view
+    }
+
+    /// The window's view, but for how far the strip it shows is scrolled now.
+    pub(super) fn capture_view_but_strip(&self) -> WindowView {
+        let view = WindowView {
             user_titles: (*self.chrome_ui.user_titles).clone(),
             published_titles: self.chrome_ui.published_titles.clone(),
             titles_separated: self.chrome_ui.forgotten_titles.is_empty(),
@@ -372,24 +385,12 @@ impl Cagents {
             slots_offset: None,
             unknown: self.settings_persistence.unknown_view.clone(),
         };
-        // The workspace's camera is not the scope's under it.
-        if self.slots_ui.installed {
-            view.slots_offset = Some(self.workspace.camera().offset());
-        } else {
-            if let Some(channel) = self.durable.active_channel {
-                view.channel_offsets
-                    .insert(channel, self.workspace.camera().offset());
-            } else if let Some(path) = &self.active_workspace {
-                view.worktree_offsets
-                    .insert(path.clone(), self.workspace.camera().offset());
-            }
-        }
         #[cfg(test)]
         terminal_output_tests::record_captured_view(&view.sidebar);
         view
     }
 
-    /// What [`Self::capture_window_view`] would find now, and the place it
+    /// What [`Self::capture_view_but_strip`] would find now, and the place it
     /// shows, as a number that stays the same while none of it changes. Asked
     /// after every update, so it copies nothing.
     pub(super) fn window_view_stamp(&self) -> u64 {
@@ -418,7 +419,7 @@ impl Cagents {
         focused
             .is_some_and(|card| self.pane_inspectors.is_open(card))
             .hash(&mut stamp);
-        self.saved_inspector_choices().hash(&mut stamp);
+        self.inspector_choices_stamp().hash(&mut stamp);
         self.context_sections.hash(&mut stamp);
         self.sidebar_state.hash_saved_view(&mut stamp);
         self.sidebar_state.active_worktree().hash(&mut stamp);
@@ -443,8 +444,6 @@ impl Cagents {
         }
         self.window_geometry.frame().hash(&mut stamp);
         self.slots_ui.installed.hash(&mut stamp);
-        let offset = self.workspace.camera().offset();
-        offset.to_bits().hash(&mut stamp);
         self.durable.active_channel.hash(&mut stamp);
         self.active_workspace.hash(&mut stamp);
         self.remembered_focus().hash(&mut stamp);

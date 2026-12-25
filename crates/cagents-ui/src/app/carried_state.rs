@@ -25,6 +25,7 @@ const FACETS: &[&str] = &[
     typed::UNSENT,
     typed::UNSENT_ASIDE,
     window::VIEW,
+    window::STRIP,
     looks::PLACES,
     looks::LOOK,
 ];
@@ -70,6 +71,7 @@ pub(super) struct State {
     /// What [`Cagents::window_view_stamp`] was when the window's view was last
     /// handed over.
     view: Option<u64>,
+    strip: Option<window::Strip>,
     #[cfg(test)]
     last_view: Option<serde_json::Value>,
 }

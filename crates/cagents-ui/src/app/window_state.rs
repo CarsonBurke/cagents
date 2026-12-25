@@ -273,6 +273,24 @@ impl WindowView {
         view.unknown = missing_from(saved, &serde_json::to_value(&view)?).map(Arc::new);
         Ok(view)
     }
+
+    /// Has the strip it shows, that of the `slots` or else the channel's or the
+    /// worktree's, scrolled to `offset`.
+    pub(super) fn scroll_strip(
+        &mut self,
+        slots: bool,
+        channel: Option<crate::model::ChannelId>,
+        worktree: Option<&Path>,
+        offset: f32,
+    ) {
+        if slots {
+            self.slots_offset = Some(offset);
+        } else if let Some(channel) = channel {
+            self.channel_offsets.insert(channel, offset);
+        } else if let Some(worktree) = worktree {
+            self.worktree_offsets.insert(worktree.to_owned(), offset);
+        }
+    }
 }
 
 /// A view as it is saved: with what an earlier or a later version wrote in it
