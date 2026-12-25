@@ -844,7 +844,7 @@ checkout; `--device` is not supported for Linear.
 ```sh
 cagents linear issue ENG-123 --full --json
 cagents linear search "terminal crash" --limit 20 --json
-cagents linear list --team ENG --assignee me --priority 2 --json
+cagents linear list --team ENG --assignee me --priority high --json
 cagents linear team states ENG --json
 cagents linear project list --json
 ```
@@ -860,7 +860,7 @@ Link a ticket explicitly to the current Git worktree to use `--current`:
 ```sh
 cagents linear --workspace WORK link ENG-123
 cagents linear issue --current --full --json
-cagents linear set --current priority 2
+cagents linear set --current priority high
 cagents linear status set --current "In Review"
 cagents linear attach --current --url https://github.com/org/repo/pull/123 --title "PR #123"
 cagents linear comment add --current --body-file completion.md
