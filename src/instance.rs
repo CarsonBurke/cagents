@@ -114,6 +114,8 @@ pub const CONFIRM_DAEMON_STOP_MODE: &str = "--confirm-daemon-stop";
 pub const STARTUP_ERROR_MODE: &str = "--startup-error";
 pub const STARTUP_UPDATE_MODE: &str = "--startup-update";
 pub const STARTUP_WAIT_MODE: &str = "--startup-wait";
+/// The wait notice for a closed window whose process is still finishing.
+pub const STARTUP_WAIT_CLOSING: &str = "--closing";
 pub const RENDER_PAGE_MODE: &str = "--internal-render-page";
 pub const RENDER_DIAGRAM_MODE: &str = "--internal-render-diagram";
 /// A device window that could not reopen explains why and tries again.
@@ -775,7 +777,6 @@ impl WindowLease {
 
 /// The detached notice a starting window shows while it waits for the daemon,
 /// with the lock that makes it the only one on screen.
-#[cfg(feature = "ui")]
 static STARTUP_WAIT_NOTICE: std::sync::Mutex<Option<(process::Child, OwnedLock)>> =
     std::sync::Mutex::new(None);
 
@@ -784,7 +785,6 @@ static STARTUP_WAIT_NOTICE: std::sync::Mutex<Option<(process::Child, OwnedLock)>
 /// Launches that wait together wait for the same daemon, so one notice speaks
 /// for all of them: while another starting window shows one, this does
 /// nothing. The lock outside the window slot namespace ends with its holder.
-#[cfg(feature = "ui")]
 pub fn show_startup_wait_notice(
     spawn: impl FnOnce() -> io::Result<process::Child>,
 ) -> io::Result<()> {
@@ -807,9 +807,41 @@ pub fn show_startup_wait_notice(
     Ok(())
 }
 
+/// Starts `executable`, a `cagents-ui`, as the wait notice that `kind` names.
+pub fn spawn_startup_wait_notice(executable: &Path, kind: &[&str]) -> io::Result<process::Child> {
+    use std::os::unix::process::CommandExt as _;
+    let parent = process::id();
+    let mut command = process::Command::new(executable);
+    command
+        .arg(STARTUP_WAIT_MODE)
+        .args(kind)
+        .env_remove(UI_LAUNCH_HANDSHAKE_ENV)
+        .env_remove(UI_LAUNCH_RECOVERY_PROGRESS_ENV)
+        .stdin(process::Stdio::null())
+        .stdout(process::Stdio::null())
+        .stderr(process::Stdio::null())
+        .process_group(0);
+    // SAFETY: the hook makes only async-signal-safe syscalls before exec.
+    unsafe {
+        command.pre_exec(move || {
+            // A notice must not outlive the startup it describes, even when
+            // that process dies without dismissing it. Darwin has no parent
+            // death signal; the notice watches its parent itself instead.
+            #[cfg(target_os = "linux")]
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) == -1 {
+                return Err(io::Error::last_os_error());
+            }
+            if libc::getppid() as u32 != parent {
+                return Err(io::Error::other("the waiting process has exited"));
+            }
+            Ok(())
+        });
+    }
+    command.spawn()
+}
+
 /// Close the wait notice, if one is showing: the window it stood in for has
 /// opened, or startup has ended in another way that explains itself.
-#[cfg(feature = "ui")]
 pub fn dismiss_startup_wait_notice() {
     if let Some((notice, _lock)) = take_startup_wait_notice() {
         close_startup_wait_notice(notice);
@@ -825,7 +857,6 @@ pub fn dismiss_startup_wait_notice_before_exec() {
     }
 }
 
-#[cfg(feature = "ui")]
 fn take_startup_wait_notice() -> Option<(process::Child, OwnedLock)> {
     STARTUP_WAIT_NOTICE
         .lock()
@@ -833,12 +864,11 @@ fn take_startup_wait_notice() -> Option<(process::Child, OwnedLock)> {
         .take()
 }
 
-#[cfg(feature = "ui")]
 fn close_startup_wait_notice(mut notice: process::Child) {
     // The notice holds no state. Signal it here and reap it elsewhere, so
     // neither the UI thread nor an exiting launch waits for its teardown.
     let _ = notice.kill();
-    let _ = thread::Builder::new()
+    let _ = std::thread::Builder::new()
         .name("cagents-startup-notice-reaper".into())
         .spawn(move || {
             let _ = notice.wait();
@@ -1300,8 +1330,8 @@ fn window_database_paths_at(primary: PathBuf, include_devices: bool) -> io::Resu
     Ok(paths)
 }
 
-/// Whether window `slot` is open, or opening.
-#[cfg(feature = "ui")]
+/// Whether window `slot` is open, or opening, or closed with its process
+/// still finishing.
 pub fn window_running(slot: &str) -> io::Result<bool> {
     Ok(running_window_slots(&runtime_directory()?)?
         .iter()

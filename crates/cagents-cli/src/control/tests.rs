@@ -3069,3 +3069,43 @@ fn terminal_write_types_its_text_and_presses_enter_where_asked() {
     let id = cagents::model::TerminalId::new().to_string();
     assert!(super::Cli::try_parse_from(["cagents", "terminal", "write", &id]).is_err());
 }
+
+#[test]
+fn opening_cagents_waits_for_a_closed_window_as_long_as_the_person_knows_why() {
+    use std::cell::Cell;
+    let long_ago = || PredecessorWait {
+        since: Instant::now() - UI_PREDECESSOR_EXIT_TIMEOUT,
+        told: None,
+        retried: false,
+    };
+    let polls = |count: u32| {
+        let left = Cell::new(count);
+        move || left.replace(left.get().saturating_sub(1)) > 0
+    };
+
+    // Someone who sees why waits past the usual exit, and is told once.
+    let told = Cell::new(0);
+    let mut wait = long_ago();
+    let exit = wait.wait(
+        || Ok(false),
+        polls(2),
+        || {
+            told.set(told.get() + 1);
+            true
+        },
+    );
+    assert_eq!(exit.unwrap(), PredecessorExit::Released);
+    assert_eq!(told.get(), 1);
+    let exit = wait.wait(|| Ok(false), polls(0), || panic!("told twice"));
+    assert_eq!(exit.unwrap(), PredecessorExit::TimedOut);
+
+    // A program, which sees nothing, gets its answer after the usual exit.
+    let exit = long_ago().wait(|| Ok(false), || true, || false);
+    assert_eq!(exit.unwrap(), PredecessorExit::TimedOut);
+
+    // A quick exit needs no word, and a window opened meanwhile is raised.
+    let exit = PredecessorWait::new().wait(|| Ok(false), polls(0), || panic!("told at once"));
+    assert_eq!(exit.unwrap(), PredecessorExit::Released);
+    let exit = PredecessorWait::new().wait(|| Ok(true), || true, || panic!("told at once"));
+    assert_eq!(exit.unwrap(), PredecessorExit::Raised);
+}

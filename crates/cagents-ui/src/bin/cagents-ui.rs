@@ -464,42 +464,14 @@ fn spawn_startup_error_dialog(message: &str, trouble: StartupTrouble) -> std::io
 
 /// Explain what needs to finish before the workspace can open.
 fn spawn_startup_wait_notice(kind: StartupWaitKind) -> std::io::Result<std::process::Child> {
-    let parent = std::process::id();
-    let mut command = std::process::Command::new(cagents::process::current_executable()?);
-    command
-        .arg(STARTUP_WAIT)
-        .env_remove(cagents::instance::UI_LAUNCH_HANDSHAKE_ENV)
-        .env_remove(cagents::instance::UI_LAUNCH_RECOVERY_PROGRESS_ENV)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .process_group(0);
-    match &kind {
-        StartupWaitKind::Daemon => {}
-        StartupWaitKind::Update => {
-            command.arg(STARTUP_WAIT_UPDATE);
-        }
-        StartupWaitKind::Device(name) => {
-            command.args([STARTUP_WAIT_DEVICE, name]);
-        }
-    }
-    // SAFETY: the hook makes only async-signal-safe syscalls before exec.
-    unsafe {
-        command.pre_exec(move || {
-            // A notice must not outlive the startup it describes, even when
-            // that process dies without dismissing it. Darwin has no parent
-            // death signal; the notice watches its parent itself instead.
-            #[cfg(target_os = "linux")]
-            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) == -1 {
-                return Err(std::io::Error::last_os_error());
-            }
-            if libc::getppid() as u32 != parent {
-                return Err(std::io::Error::other("the waiting window has exited"));
-            }
-            Ok(())
-        });
-    }
-    command.spawn()
+    let executable = cagents::process::current_executable()?;
+    let kind = match &kind {
+        StartupWaitKind::Daemon => vec![],
+        StartupWaitKind::Update => vec![STARTUP_WAIT_UPDATE],
+        StartupWaitKind::Device(name) => vec![STARTUP_WAIT_DEVICE, name.as_str()],
+        StartupWaitKind::Closing => vec![cagents::instance::STARTUP_WAIT_CLOSING],
+    };
+    cagents::instance::spawn_startup_wait_notice(&executable, &kind)
 }
 
 /// Ends this process with SIGTERM once the process that started it exits, as
@@ -628,6 +600,11 @@ fn run_internal(arguments: &[String]) -> Result<(), Box<dyn std::error::Error>> 
         arguments.next();
         let kind = if arguments.next_if_eq(&STARTUP_WAIT_UPDATE).is_some() {
             StartupWaitKind::Update
+        } else if arguments
+            .next_if_eq(&cagents::instance::STARTUP_WAIT_CLOSING)
+            .is_some()
+        {
+            StartupWaitKind::Closing
         } else if arguments.next_if_eq(&STARTUP_WAIT_DEVICE).is_some() {
             let name = arguments.next().ok_or("missing device name")?;
             cagents::device::validate_name(name)?;
@@ -1131,6 +1108,8 @@ enum StartupWaitKind {
     Update,
     /// A device window connecting to its device.
     Device(String),
+    /// `cagents ui` waiting for a closed window's process to finish.
+    Closing,
 }
 
 fn show_startup_wait_notice(kind: StartupWaitKind) {
@@ -1199,6 +1178,11 @@ impl cosmic::Application for StartupWait {
                 format!("Connecting to {name}…"),
                 format!("This window opens as soon as {name} answers."),
                 "Hiding this message does not stop the window from opening.",
+            ),
+            StartupWaitKind::Closing => (
+                "Finishing up before opening".to_owned(),
+                "The window you closed is still finishing something, such as creating a worktree. cagents opens as soon as that is done.".to_owned(),
+                "Hiding this message does not stop cagents from opening.",
             ),
         };
         let heading = cosmic::widget::row::with_children(vec![
